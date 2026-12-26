@@ -11,6 +11,7 @@ import (
 	admin "go.temporal.io/server/api/adminservice/v1"
 	common "go.temporal.io/server/api/common/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -59,11 +60,24 @@ func adminGuards(ctx context.Context, svc admin.AdminServiceClient) error {
 	_, remove := svc.RemoveTask(ctx, &admin.RemoveTaskRequest{ShardId: 1, Category: -1})
 	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	stream, streamErr := svc.StreamWorkflowReplicationMessages(streamCtx)
-	if streamErr == nil {
-		_, streamErr = stream.Recv()
+	// Go's stream handler bypasses unary error translation. Compare the
+	// actual final wire code and message for both missing and malformed IDs.
+	for _, tc := range []struct {
+		ctx  context.Context
+		want string
+	}{
+		{streamCtx, "missing cluster & shard ID metadata"},
+		{metadata.AppendToOutgoingContext(streamCtx, "temporal-client-cluster-id", "bad"), `unable to parse metadata key temporal-client-cluster-id: strconv.Atoi: parsing "bad": invalid syntax`},
+	} {
+		stream, err := svc.StreamWorkflowReplicationMessages(tc.ctx)
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != tc.want {
+			return fmt.Errorf("Admin stream expected Unknown %q, got %v", tc.want, err)
+		}
 	}
-	for name, err := range map[string]error{"purge": purge, "merge": merge, "describe": describe, "cancel": cancelJob, "restore": closeRestore, "batch": batch, "migrate": migrate, "remove": remove, "stream": streamErr} {
+	for name, err := range map[string]error{"purge": purge, "merge": merge, "describe": describe, "cancel": cancelJob, "restore": closeRestore, "batch": batch, "migrate": migrate, "remove": remove} {
 		if status.Code(err) != codes.InvalidArgument {
 			return fmt.Errorf("Admin guard %s expected InvalidArgument, got %v", name, err)
 		}

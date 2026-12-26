@@ -19,7 +19,10 @@ impl AdminHandler {
         &self,
         request: Request<Streaming<StreamWorkflowReplicationMessagesRequest>>,
     ) -> Result<Response<BoxStream<StreamWorkflowReplicationMessagesResponse>>, Status> {
-        let (client, server) = decode_cluster_shards(request.metadata())?;
+        // Go returns the metadata error directly from the stream handler,
+        // bypassing unary service-error translation. Keep History's typed error.
+        let (client, server) = decode_cluster_shards(request.metadata())
+            .map_err(|err| Status::unknown(err.message()))?;
         let history = self
             .streams
             .as_ref()

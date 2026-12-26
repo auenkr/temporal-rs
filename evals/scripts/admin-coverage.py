@@ -55,5 +55,5 @@ for path, code in sorted(paired):
     print(inventory[path], path, code)
 # The cluster lifecycle pair belongs to a separate destructive fixture.
 expected = set(inventory) - {prefix + m for m in ('AddOrUpdateRemoteCluster', 'RemoveRemoteCluster')}
-if not expected <= seen or (prefix + 'StreamWorkflowReplicationMessages', 'InvalidArgument') not in paired:
+if not expected <= seen or (prefix + 'StreamWorkflowReplicationMessages', 'Unknown') not in paired:
     raise ValueError(sorted(expected - seen))
