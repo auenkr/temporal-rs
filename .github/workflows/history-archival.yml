@@ -8,6 +8,9 @@ on:
       - rust/crates/temporal-common/tests/archival.rs
       - rust/crates/temporal-persistence/src/archival.rs
       - rust/crates/temporal-persistence/tests/archival.rs
+      - rust/crates/temporal-history/src/engine/delete/archival.rs
+      - rust/crates/temporal-history/src/engine/delete/archival/**
+      - rust/crates/temporal-history/src/engine/delete.rs
       - rust/crates/temporal-server/src/services/frontend/production.rs
       - rust/crates/temporal-frontend/src/workflow_handler/histories.rs
       - rust/crates/temporal-frontend/src/workflow_handler/histories/**
@@ -49,6 +52,9 @@ jobs:
           (cd rust && cargo test --locked -p temporal-persistence --test archival -- --include-ignored)
           test -d "$ARCHIVE_DIR/sqlite"
           READ_RUST=sqlite compare
+          (cd rust && cargo test --locked -p temporal-history --lib archive_task_guards -- --ignored) | tee "$RUNNER_TEMP/task.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/task.log"
+          test -d "$ARCHIVE_DIR/task"
           frontend="$PWD/evals/archival/testdata/frontend_test.go"
           target="$PWD/go/service/frontend/rust_archival_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$frontend" > "$RUNNER_TEMP/frontend.json"
@@ -58,4 +64,4 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/frontend.log"
           (cd rust && cargo check --locked -p temporal-server)
           test -z "$(gofmt -l "$source" "$frontend")"
-          (cd rust && cargo fmt -p temporal-common -p temporal-persistence -p temporal-server -p temporal-frontend --check)
+          (cd rust && cargo fmt -p temporal-common -p temporal-persistence -p temporal-server -p temporal-frontend -p temporal-history --check)

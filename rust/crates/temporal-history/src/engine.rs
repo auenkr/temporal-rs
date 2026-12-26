@@ -56,6 +56,7 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    history_provider: Option<temporal_persistence::archival::HistoryProvider>,
     search: Option<Arc<HistorySearchAttributes>>,
     replication_clients: Option<Arc<dyn temporal_client::Bean>>,
     reset_versions: Option<Arc<reset_versions::ResetVersions>>,
@@ -132,6 +133,7 @@ impl WorkflowApi {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            history_provider: None,
             search: None,
             replication_clients: None,
             reset_versions: None,

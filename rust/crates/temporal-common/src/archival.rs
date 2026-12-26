@@ -124,7 +124,12 @@ pub fn write_with_modes(
         .map_err(internal)?;
     let mut file = files.tempfile_in(directory).map_err(internal)?;
     serde_json::to_writer(&mut file, &messages).map_err(internal)?;
+    file.as_file().sync_all().map_err(internal)?;
     file.persist(directory.join(format!("{}_{version}.history", prefix(ids))))
+        .map_err(internal)?;
+    #[cfg(unix)]
+    std::fs::File::open(directory)
+        .and_then(|dir| dir.sync_all())
         .map_err(internal)?;
     Ok(())
 }

@@ -22,7 +22,7 @@ import (
 func (s *WorkflowHandlerSuite) TestRustArchivedReads() {
 	dir := os.Getenv("ARCHIVE_DIR")
 	s.Require().NotEmpty(dir)
-	uri := "file://" + dir
+	uri := "file://" + filepath.Join(dir, "task")
 	store, err := filestore.NewHistoryArchiver(nil, nil, nil, &config.FilestoreArchiver{FileMode: "0600", DirMode: "0700"})
 	s.Require().NoError(err)
 	entry := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, &persistencespb.NamespaceConfig{HistoryArchivalUri: uri}, "")

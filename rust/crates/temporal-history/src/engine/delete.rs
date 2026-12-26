@@ -16,6 +16,9 @@ use temporal_persistence::manager::history::DeleteHistoryBranchRequest;
 use temporal_persistence_visibility_manager::{DeleteWorkflowExecutionRequest, VisibilityManager};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 
+mod archival;
+use archival::ArchivePlan;
+
 /// Old tasks have no archetype.
 fn archetype(id: u32) -> u32 {
     if id == 0 { workflow_archetype_id() } else { id }
@@ -305,8 +308,6 @@ impl WorkflowApi {
         Ok(())
     }
 
-    /// Archives the closed run, then starts its retention. Without an archiver only runs of
-    /// namespaces that archive nothing any more can be handled.
     pub async fn archive_execution(&self, task: &Task) -> Result<()> {
         let TaskKind::ArchiveExecution { version } = task.kind else {
             return Err(Error::NotPorted("not an archival task"));
@@ -316,19 +317,38 @@ impl WorkflowApi {
             .any_run(&shard, &task.workflow_key, workflow_archetype_id())
             .await?;
         let state = lease.state().expect("loaded");
-        if state.is_running()
+        if state.execution_state().state() != WorkflowExecutionState::Completed
             || (state.namespace().is_global() && state.close_version()? != version)
         {
             return lease.release();
         }
         if state.is_archival_enabled() {
-            return Err(Error::NotPorted("archivers"));
+            let key = &task.workflow_key;
+            let settings = (self.settings)(&key.namespace_id);
+            let plan = ArchivePlan::capture(state, &settings)?;
+            lease.release()?;
+            let manager = &shard.services().execution_manager;
+            plan.write(self.history_provider, manager, shard.shard_id(), key)
+                .await?;
+            lease = self
+                .cache
+                .acquire_run(
+                    shard.as_ref(),
+                    key.clone(),
+                    workflow_archetype_id(),
+                    Priority::Low,
+                )
+                .await?;
+            lease.clear();
+            let settings = (self.settings)(&key.namespace_id);
+            lease = lease.load_ready(shard.clone(), settings.clone()).await?;
+            let current = lease.state().expect("loaded");
+            plan.revalidate(ArchivePlan::capture(current, &settings)?)?;
         }
+        let state = lease.state().expect("loaded");
         let close_time = loader(shard.as_ref()).close_time(state).await?;
         let retention = state.retention()?;
         let retention_task = state.delete_history_event_task(close_time, retention)?;
-        // The write leaves the run as it is, so its lease can end first.
-        lease.release()?;
         let key = &task.workflow_key;
         shard
             .add_tasks(AddTasksRequest {
@@ -337,6 +357,7 @@ impl WorkflowApi {
                 archetype_id: workflow_archetype_id(),
                 tasks: [(Category::TIMER, vec![retention_task])].into(),
             })
-            .await
+            .await?;
+        lease.release()
     }
 }

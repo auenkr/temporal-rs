@@ -33,7 +33,7 @@ async fn compare_archived_reads() {
     ] {
         let config = testing::config(&[]);
         let mut record = testing::namespace(NAMESPACE, CURRENT);
-        let uri = format!("file://{}", directory.display());
+        let uri = format!("file://{}", directory.join("task").display());
         record
             .namespace
             .config
