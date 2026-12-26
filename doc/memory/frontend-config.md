@@ -1,5 +1,15 @@
 # Frontend configuration coverage
 
+## New-controller validation and internal History transport
+
+`frontend_config` passed on fresh pairs in Actions `52001160728` (`979324c783d0c27b20bc92a971025a08aab6821a`) and `52001979576` (`ec7a076ba64313c7c2ddb97bbaf01f92f959b47a`). Both runs required two independent successful proposed-controller validations before creating the deployment version, then one existing-controller validation per Frontend, with exactly three OK traces. The existing compute mutation/readback, all other configuration checks, formatting and five Rust deployment tests also passed. Only Frontend changed; History, Matching and Worker remained pinned Go.
+
+**Default Go limitation:** run `52000287410` returned InvalidArgument/context deadline exceeded after about 35 seconds even though the Go worker finished ValidateSpec and the temporary validation workflow closed successfully at event 15 in about 24 ms. Pinned `go.temporal.io/auto-scaled-workers` `v0.0.0-20261113173819-782664acf475`, `wci/client/workflow_interaction.go:95`, polls only `resp.GetHistory().GetEvents()`. Go History defaults to returning events inside `response.history` instead. Setting `history.sendRawHistoryBetweenInternalServices=true` puts the batch in the outer `history` field, as in `go/tests/testcore/dynamic_config_overrides.go`. Leave `frontend.sendRawWorkflowHistory` false. No production defaults were changed.
+
+With that setting, run `52000371973` passed Go but timed out on Rust despite a completed workflow. Rust's controller poll now takes the final event from the outer batch or falls back to nested history. The fixture helper emits the required internal transport flag alongside `workercontroller.enabled=true` and `workercontroller.compute_providers.enabled=[test-invoke]`; use its complete output with the provider protobuf and the pinned Go per-namespace worker. This is not acceptance of the default Go configuration or of a real cloud provider.
+
+## Original existing-controller comparison
+
 `Frontend configuration parity` run `51999310803` passed at `37fda3a8a575115b930b9e11a272c29bf5871964` on `t3/codex-frontend-config`. `EVALS_SCENARIO=frontend_config` runs once per fresh PostgreSQL pair at `127.0.0.1:7233`, changing only `FRONTEND_IMPL=go` to `rust`. History, Matching and Worker stay Go. The workflow checks listener ownership, 17 required OK methods, eval results, stable observations including error codes/messages, and formatting. No Rust production discrepancy was demonstrated.
 
 ## Successful calls
