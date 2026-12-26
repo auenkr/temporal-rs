@@ -21,6 +21,7 @@ pub mod swim;
 pub use host_info::HostInfo;
 pub use monitor::{
     Monitor, MonitorConfig, MonitorError, RingpopMonitor, ServiceName, broadcast_host_port,
+    next_aligned,
 };
 pub use resolver::{ChangedEvent, ResolverError, RingpopResolver, ServiceResolver};
 pub use store::{
