@@ -265,11 +265,8 @@ pub(super) fn child(
     if command.namespace.is_empty() {
         command.namespace = state.namespace().name().to_owned();
     }
-    if command.namespace != state.namespace().name()
-        || command.versioning_override.is_some()
-        || !command.cron_schedule.is_empty()
-    {
-        return Err(Error::NotPorted("cross-namespace, versioned or cron child start").into());
+    if command.namespace != state.namespace().name() || command.versioning_override.is_some() {
+        return Err(Error::NotPorted("cross-namespace or versioned child start").into());
     }
     let max = limits.max_id;
     let id = command.workflow_id.clone();

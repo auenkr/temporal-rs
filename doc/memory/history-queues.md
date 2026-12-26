@@ -391,3 +391,24 @@ including the persistence harness. It keeps M1's full-precision limiter timer
 guard. Auto-reset supplies no post-reset operations. Both reset paths reapply
 Nexus outcomes through the same HSM code. A failed replay must propagate to
 the queue executor so that unsupported work remains available for redrive.
+
+### Cron child transfer
+
+Go's active transfer copies the initiated cron schedule into the child start
+and calls CreateHistoryStartWorkflowRequest. Use temporal_validation's
+history_request with the transfer clock for the same first-task backoff,
+initiator and execution expiration. Keep the stable creation request ID,
+parent clock and root identity. The command validator already checks cron
+syntax. Cross-namespace and versioned children remain gated.
+
+The child_workflow comparison starts an hourly child, waits for its run ID
+and closes the parent with termination policy. The parent initiation and
+child start must agree on schedule and linkage. A cron initiator and roughly
+one hour of backoff must precede termination at event 2, with no task in
+between. This covers delayed startup and closure before the first tick.
+
+Actions at 7cff78ff passed focused child_workflow 8/8 (51870859918) and
+full CI 352/352 (51870773350), including 16 child_workflow results across
+both Worker implementations. The dedicated official SDK grid was skipped.
+The underlying SQL fences at f47e6e1a passed supplemental CI 51869442364
+with 352/352 results. These runs do not test a second cron occurrence.
