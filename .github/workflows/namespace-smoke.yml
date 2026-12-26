@@ -349,6 +349,14 @@ jobs:
           MIXED_REAPPLY: ${{ inputs.mixed_reapply || inputs.active_restart }}
           ACTIVE_REAPPLY_RESTART: ${{ inputs.active_restart }}
         run: |
+          if [[ -n "${NEXUS_TLS_DIR:-}" ]]; then
+            cp "$DYNAMIC_CONFIG" "$RUNNER_TEMP/global-nexus.yaml"
+            export DYNAMIC_CONFIG="$RUNNER_TEMP/global-nexus.yaml"
+            cat >> "$DYNAMIC_CONFIG" <<'YAML'
+          frontend.nexusRequestHeadersBlacklist:
+            - value: [accept-encoding, x-forwarded-for, xdc-redirection, xdc-redirection-api, temporal-nexus-failure-support, 'temporal-internal-nexus-cloud-caller-*', authorization]
+          YAML
+          fi
           if [[ "$RESTORE_RUST_PEERS" == child-* ]]; then
             export MATCHING_CHILD_GATE="$RESULTS/hold-child"
             export RESTORE_RUST_PEERS="xdc-${RESTORE_RUST_PEERS#child-}"
