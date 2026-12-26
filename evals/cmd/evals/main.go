@@ -209,6 +209,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "frontend_rollout" {
 		selected = []scenarios.Scenario{{Name: "frontend_rollout", Once: true, Run: frontendRollout}}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_nexus" {
+		selected = []scenarios.Scenario{scenarios.FrontendNexus()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
