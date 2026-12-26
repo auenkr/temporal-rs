@@ -5,6 +5,34 @@ use temporal_proto::temporal::server::api::historyservice::v1::complete_nexus_op
 
 use super::*;
 use crate::engine::machines::{NexusCompletion, Unsuccessful};
+use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
+    RequestCancelNexusOperationRequest, RequestCancelNexusOperationResponse,
+    nexus_operation_service_server::NexusOperationService,
+};
+
+#[tonic::async_trait]
+impl NexusOperationService for HistoryHandler {
+    async fn request_cancel_nexus_operation(
+        &self,
+        request: Request<RequestCancelNexusOperationRequest>,
+    ) -> std::result::Result<Response<RequestCancelNexusOperationResponse>, Status> {
+        let input = request.into_inner();
+        let cancel = input
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing cancellation request"))?;
+        let engine = self
+            .engine(&input.namespace_id, &cancel.operation_id)
+            .await
+            .map_err(|error| self.status(error))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        api.request_operation_cancel(&input.namespace_id, cancel, &self.nexus_endpoints)
+            .await
+            .map_err(|error| self.status(error))?;
+        Ok(Response::new(RequestCancelNexusOperationResponse {}))
+    }
+}
 
 impl HistoryHandler {
     pub(super) async fn complete_operation(

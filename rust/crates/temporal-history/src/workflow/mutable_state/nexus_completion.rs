@@ -246,6 +246,37 @@ impl MutableState {
         Ok(true)
     }
 
+    pub(crate) fn request_operation_cancel(
+        &mut self,
+        cancel: temporal_proto::temporal::api::workflowservice::v1::RequestCancelNexusOperationExecutionRequest,
+        metrics: &Handler,
+    ) -> Result<Option<String>> {
+        use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::CancellationState;
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        let endpoint = tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| {
+                let request = CancellationState {
+                    request_id: cancel.request_id,
+                    identity: cancel.identity,
+                    reason: cancel.reason,
+                    requested_time: Some(to_proto_timestamp(ctx.now())),
+                    ..Default::default()
+                };
+                if !nexus_operation::request_cancel_if_new(ctx, root, request)? {
+                    return Ok(None);
+                }
+                Ok(Some(ctx.data(root)?.endpoint_id.clone()))
+            },
+        )?;
+        if endpoint.is_some() {
+            Self::commit_tree(tree, &mut backend)?;
+        }
+        Ok(endpoint)
+    }
+
     pub(crate) fn operation_cancel(
         &mut self,
         task: &Chasm,

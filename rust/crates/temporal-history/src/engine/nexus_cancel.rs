@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use temporal_chasm::type_id::generate_type_id;
 use temporal_common::backoff::Exponential;
 use temporal_dynamicconfig::keys::nexus_operation;
+use temporal_persistence::manager::NexusEndpointManager;
+use temporal_proto::temporal::api::workflowservice::v1::RequestCancelNexusOperationExecutionRequest;
+use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 
 use super::*;
 use crate::tasks::{Chasm, Task, TaskKind};
@@ -34,6 +37,33 @@ fn outbound(task: &Task) -> Result<&Chasm> {
 }
 
 impl WorkflowApi {
+    pub(crate) async fn request_operation_cancel(
+        &self,
+        namespace_id: &str,
+        cancel: RequestCancelNexusOperationExecutionRequest,
+        endpoints: &NexusEndpointManager,
+    ) -> Result<()> {
+        let shard = self.shard()?;
+        let key = WorkflowKey::new(namespace_id, &cancel.operation_id, &cancel.run_id);
+        let archetype = generate_type_id("nexusoperation.operation");
+        let mut lease = self.any_run(&shard, &key, archetype).await?;
+        let state = lease.state().expect("loaded");
+        super::child::require_active(state, shard.as_ref())?;
+        let Some(endpoint_id) = state.request_operation_cancel(cancel, &shard.services().metrics)?
+        else {
+            return lease.release();
+        };
+        let entry = endpoints.get_nexus_endpoint(&endpoint_id).await?;
+        let target = entry.endpoint.spec.as_ref().and_then(|spec| spec.target.as_ref());
+        let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref()) else {
+            return Err(Error::NotPorted("external Nexus cancellation"));
+        };
+        if worker.namespace_id != namespace_id {
+            return Err(Error::NotPorted("cross-namespace Nexus cancellation"));
+        }
+        persist_cancel(lease, shard.as_ref()).await
+    }
+
     pub async fn prepare_operation_cancel(&self, task: &Task) -> Result<Option<Cancellation>> {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
@@ -54,15 +84,19 @@ impl WorkflowApi {
         if !state.save_operation_cancel(outbound(task)?, &shard.services().metrics, outcome, &policy)? {
             return lease.release();
         }
-        lease
-            .persist(
-                shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                TransactionPolicy::Active,
-                None,
-                WriteEffects::default(),
-            )
-            .await?
-            .release()
+        persist_cancel(lease, shard.as_ref()).await
     }
+}
+
+async fn persist_cancel(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
+    lease
+        .persist(
+            shard,
+            Write::Update(UpdateWorkflowMode::UpdateCurrent),
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await?
+        .release()
 }

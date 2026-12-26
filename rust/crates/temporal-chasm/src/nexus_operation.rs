@@ -530,12 +530,20 @@ pub fn request_cancel(
     this: Handle<Operation>,
     request: CancellationState,
 ) -> Result<(), ServiceError> {
+    request_cancel_if_new(ctx, this, request).map(|_| ())
+}
+
+pub fn request_cancel_if_new(
+    ctx: &mut MutableContext<'_>,
+    this: Handle<Operation>,
+    request: CancellationState,
+) -> Result<bool, ServiceError> {
     let earlier = match ctx.component(this, CANCELLATION)? {
         Some(cancellation) => Some(ctx.data(cancellation)?.request_id.clone()),
         None => None,
     };
     if earlier.as_ref() == Some(&request.request_id) {
-        return Ok(());
+        return Ok(false);
     }
     let state = ctx.data_mut(this)?;
     if !OPEN.contains(&state.status()) {
@@ -552,7 +560,7 @@ pub fn request_cancel(
     if started {
         cancellation::schedule(ctx, cancellation, &endpoint)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn on_started(

@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,8 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const cancelReason = "standalone handoff"
@@ -49,23 +52,49 @@ func cancelAttempt(ctx context.Context, env *Env, id string, attempt int) error 
 	return err
 }
 
+func requestCancellation(ctx context.Context, env *Env, req *historyservice.CompleteNexusOperationChasmRequest, closed bool) error {
+	_, id, run, err := commonnexus.CompletionTarget(req.Completion)
+	if err != nil {
+		return err
+	}
+	wf := env.Client.WorkflowService()
+	request := &workflowservice.RequestCancelNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: id, RequestId: "cancel-" + id, Reason: cancelReason,
+	}
+	for _, runID := range []string{"", run} {
+		request.RunId = runID
+		if _, err := wf.RequestCancelNexusOperationExecution(ctx, request); err != nil {
+			return fmt.Errorf("cancel request run=%q closed=%v: %w", runID, closed, err)
+		}
+	}
+	request.RequestId = uuid.NewString()
+	_, err = wf.RequestCancelNexusOperationExecution(ctx, request)
+	want := "cancellation already requested"
+	if closed {
+		want = "operation already completed"
+	}
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
+		return fmt.Errorf("conflicting cancellation expected %q: %v", want, err)
+	}
+	return nil
+}
+
 func seedCancellation(ctx context.Context, env *Env, req *historyservice.CompleteNexusOperationChasmRequest) (time.Time, error) {
+	if err := requestCancellation(ctx, env, req, false); err != nil {
+		return time.Time{}, err
+	}
 	_, id, run, err := commonnexus.CompletionTarget(req.Completion)
 	if err != nil {
 		return time.Time{}, err
 	}
-	wf := env.Client.WorkflowService()
-	request := &workflowservice.RequestCancelNexusOperationExecutionRequest{
-		Namespace: env.Namespace, OperationId: id, RunId: run, RequestId: uuid.NewString(), Reason: cancelReason,
-	}
-	for range 2 {
-		if _, err := wf.RequestCancelNexusOperationExecution(ctx, request); err != nil {
-			return time.Time{}, err
-		}
-	}
 	if err := cancelAttempt(ctx, env, id, 1); err != nil {
 		return time.Time{}, err
 	}
+	return cancellationBackoff(ctx, env, id, run)
+}
+
+func cancellationBackoff(ctx context.Context, env *Env, id, run string) (time.Time, error) {
+	wf := env.Client.WorkflowService()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		desc, err := wf.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
@@ -83,4 +112,73 @@ func seedCancellation(ctx context.Context, env *Env, req *historyservice.Complet
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func resumeCancellation(ctx context.Context, env *Env, req *historyservice.CompleteNexusOperationChasmRequest, retryAt time.Time) error {
+	if !time.Now().Before(retryAt) {
+		return fmt.Errorf("handoff missed cancellation backoff: %v", retryAt)
+	}
+	_, id, _, err := commonnexus.CompletionTarget(req.Completion)
+	if err != nil {
+		return err
+	}
+	if err := requestCancellation(ctx, env, req, false); err != nil {
+		return err
+	}
+	for _, attempt := range []int{2, 3} {
+		if err := cancelAttempt(ctx, env, id, attempt); err != nil {
+			return err
+		}
+		if time.Now().Before(retryAt.Add(-time.Second)) {
+			return fmt.Errorf("attempt %d bypassed cancellation backoff", attempt)
+		}
+		retryAt = time.Now().Add(8 * time.Second)
+	}
+	return nil
+}
+
+func checkCancellation(info *nexuspb.NexusOperationExecutionCancellationInfo) error {
+	if info.GetState() != enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED || info.GetAttempt() != 3 || info.GetReason() != cancelReason || info.GetRequestedTime() == nil || info.GetLastAttemptCompleteTime() == nil || info.GetLastAttemptFailure() != nil || info.GetNextAttemptScheduleTime() != nil {
+		return fmt.Errorf("cancellation after handoff: %v", info)
+	}
+	return nil
+}
+
+func finishReverseCancellation(ctx context.Context, env *Env, history historyservice.HistoryServiceClient, req *historyservice.CompleteNexusOperationChasmRequest) error {
+	_, id, run, err := commonnexus.CompletionTarget(req.Completion)
+	if err != nil {
+		return err
+	}
+	retryAt, err := cancellationBackoff(ctx, env, id, run)
+	if err != nil {
+		return err
+	}
+	if err := resumeCancellation(ctx, env, req, retryAt); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
+			Namespace: env.Namespace, OperationId: id, RunId: run,
+		})
+		if err != nil {
+			return err
+		}
+		if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING {
+			return fmt.Errorf("acceptance closed operation: %v", desc)
+		}
+		if err := checkCancellation(desc.GetInfo().GetCancellationInfo()); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := history.CompleteNexusOperationChasm(ctx, req); err != nil {
+		return err
+	}
+	if _, err := history.CompleteNexusOperationChasm(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		return fmt.Errorf("reverse completion replay: %v", err)
+	}
+	return requestCancellation(ctx, env, req, true)
 }
