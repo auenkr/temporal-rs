@@ -148,7 +148,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace)
 	}
 	replyLog := filepath.Join(logs, "history-start-replies.log")
-	if os.Getenv("EVALS_SCENARIO") == "frontend_start" {
+	if os.Getenv("EVALS_SCENARIO") == "frontend_start" && os.Getenv("EVALS_UNMODIFIED_GO") != "1" {
 		serverEnv = append(serverEnv, "EVALS_FRONTEND_REPLY_LOG="+replyLog)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
@@ -383,7 +383,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_start" {
-		selected = []scenarios.Scenario{scenarios.FrontendStart(), scenarios.FrontendStartLost(replyLog)}
+		selected = []scenarios.Scenario{scenarios.FrontendStart()}
+		// Lost replies require a separate Go server build with the fault overlay.
+		if os.Getenv("EVALS_UNMODIFIED_GO") != "1" {
+			selected = append(selected, scenarios.FrontendStartLost(replyLog))
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "official_sdk" {
 		selected = []scenarios.Scenario{scenarios.OfficialSDK()}

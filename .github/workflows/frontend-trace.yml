@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 jobs:
+  sdk:
+    if: github.event_name == 'push' && github.ref_name == 'wip/m5-frontend-candidate'
+    uses: ./.github/workflows/frontend-acceptance.yml
+  internal:
+    if: github.event_name == 'push' && github.ref_name == 'wip/m5-frontend-candidate'
+    uses: ./.github/workflows/internal-frontend.yml
   trace:
     runs-on: ubuntu-latest
     timeout-minutes: 65
@@ -27,6 +33,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
       SQL_USER: temporal
