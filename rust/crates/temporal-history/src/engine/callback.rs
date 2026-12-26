@@ -24,7 +24,7 @@ pub struct CallbackInvocation {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub result: Option<Payload>,
-    pub link: temporal_proto::temporal::api::common::v1::Link,
+    pub link: Option<temporal_proto::temporal::api::common::v1::Link>,
     pub failure: Option<(bool, temporal_proto::temporal::api::failure::v1::Failure)>,
     pub start_time: String,
     pub close_time: String,
@@ -113,26 +113,35 @@ impl WorkflowApi {
             shard_id: shard.shard_id(),
             shard_uuid: shard.owner().to_owned(),
         };
-        let update = outbound.info.path.len() == 4;
-        let event = if update {
+        let update = (outbound.info.path.len() == 4)
+            .then(|| state.callback_update(&outbound.info.path[1]))
+            .transpose()?;
+        let rejection = update.as_ref().and_then(|data| data.rejection_failure.as_ref());
+        let event = if rejection.is_some() {
+            None
+        } else if update.is_some() {
             use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
             let id = &outbound.info.path[1];
             let info = state.execution_info().update_infos.get(id);
-            let Some(Value::Completion(pointer)) = info.and_then(|info| info.value.as_ref()) else {
-                return Err(Error::NotPorted("callback without update completion"));
-            };
-            loader
-                .event(state, pointer.event_id, pointer.event_batch_id)
-                .await?
+            match info.and_then(|info| info.value.as_ref()) {
+                Some(Value::Completion(pointer)) => Some(
+                    loader
+                        .event(state, pointer.event_id, pointer.event_batch_id)
+                        .await?,
+                ),
+                _ => Some(loader.completion_event(state).await?),
+            }
         } else {
-            loader.completion_event(state).await?
+            Some(loader.completion_event(state).await?)
         };
-        let (result, failure) = match &event.attributes {
-            Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) if !update => {
+        let (result, failure) = match event.as_ref().and_then(|event| event.attributes.as_ref()) {
+            Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed))
+                if update.is_none() =>
+            {
                 (completed.result.as_ref(), None)
             }
             Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed))
-                if update =>
+                if update.is_some() =>
             {
                 use temporal_proto::temporal::api::update::v1::outcome::Value;
                 if completed.meta.as_ref().map(|meta| &meta.update_id) != outbound.info.path.get(1)
@@ -149,17 +158,28 @@ impl WorkflowApi {
                     None => return Err(Error::internal("missing update callback outcome")),
                 }
             }
+            _ if update.is_some() => (
+                None,
+                Some((
+                    false,
+                    rejection
+                        .cloned()
+                        .unwrap_or_else(crate::workflow::update::workflow_completed_failure),
+                )),
+            ),
             _ => return Err(Error::NotPorted("non-successful callback completion")),
         };
         let payloads = result.map(|p| p.payloads.as_slice()).unwrap_or_default();
         // Nexus has a single return value even when a workflow returns several.
         let execution = state.execution_state();
         let updated = EventType::WorkflowExecutionOptionsUpdated as i32;
-        let reference = if update {
+        let reference = if let Some(update) = &update {
             Reference::RequestIdRef(RequestIdReference {
                 request_id: cb.request_id.clone(),
-                event_type: state
-                    .update_attachment_type(&outbound.info.path[1], &cb.request_id)?
+                event_type: update
+                    .callback_attachment_event_references
+                    .get(&cb.request_id)
+                    .map(|reference| reference.event_type)
                     .unwrap_or(EventType::WorkflowExecutionUpdateAccepted as i32),
             })
         } else if execution
@@ -184,11 +204,12 @@ impl WorkflowApi {
             reference: Some(reference),
         };
         let start = time::from_proto_timestamp(execution.start_time.as_ref());
-        let close = time::from_proto_timestamp(event.event_time.as_ref());
+        let event_time = event.as_ref().and_then(|event| event.event_time);
+        let close = time::from_proto_timestamp(event_time.as_ref());
         let internal = if cfg!(feature = "eval-scheduler-delivery")
             && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
         {
-            if task.destination() != Some(nexus.url.as_str()) || event.event_time.is_none() {
+            if task.destination() != Some(nexus.url.as_str()) || event_time.is_none() {
                 return Err(Error::invalid_argument("invalid internal callback task"));
             }
             let token = crate::workflow::mutable_state::callbacks::scheduler_token(
@@ -198,7 +219,7 @@ impl WorkflowApi {
             )?;
             Some(Box::new(api::CompleteNexusOperationChasmRequest {
                 completion: Some(token),
-                close_time: event.event_time,
+                close_time: event_time,
                 outcome: Some(
                     api::complete_nexus_operation_chasm_request::Outcome::Success(
                         payloads.first().cloned().unwrap_or_default(),
@@ -211,11 +232,11 @@ impl WorkflowApi {
         };
         let invocation = CallbackInvocation {
             internal,
-            link: temporal_proto::temporal::api::common::v1::Link {
+            link: rejection.is_none().then_some(temporal_proto::temporal::api::common::v1::Link {
                 variant: Some(
                     temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link),
                 ),
-            },
+            }),
             failure,
             start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
             close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),

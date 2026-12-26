@@ -183,13 +183,13 @@ impl MutableState {
         let close = crate::time::time_value(backend.state.execution_info().close_time.as_ref());
         Ok(Some(crate::engine::callback::CallbackInvocation {
             internal: None,
-            link: Link {
+            link: Some(Link {
                 variant: Some(link::Variant::NexusOperation(link::NexusOperation {
                     namespace: backend.state.namespace().name().into(),
                     operation_id: key.workflow_id.clone(),
                     run_id: key.run_id.clone(),
                 })),
-            },
+            }),
             start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
             close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
             url: nexus.url,

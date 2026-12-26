@@ -134,9 +134,8 @@ impl EventStore for WithEffects<'_> {
         self.state.is_running()
     }
 
-    /// Only CHASM stores callbacks of updates, and runs with CHASM nodes are refused.
-    fn reject(&mut self, _: &str, _: Option<&Failure>) -> Result<()> {
-        Ok(())
+    fn reject(&mut self, update_id: &str, failure: Option<&Failure>) -> Result<()> {
+        self.state.reject_update_callbacks(update_id, failure)
     }
 
     fn has_callbacks(&self, update_id: &str, request_id: &str) -> Result<bool> {
