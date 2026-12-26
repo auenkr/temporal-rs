@@ -32,6 +32,17 @@ case "$1" in
     docker exec m1-db1 cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':3};"
     sed -n '/^CREATE TABLE cluster_metadata_info /,/};/p; /^CREATE TABLE cluster_membership$/,/};/p; /^CREATE INDEX cm_/p' go/schema/cassandra/temporal/schema.cql | docker exec -i m1-db1 cqlsh -k matching_test
     ;;
+  freeze) docker pause m1-db1 m1-db2 m1-db3 ;;
+  quorum-loss)
+    docker kill m1-db2 m1-db3
+    docker unpause m1-db1
+    wait_ring 1 2
+    ;;
+  restore)
+    docker start m1-db2 m1-db3
+    wait_ring 3 0
+    for n in 2 3; do docker exec "m1-db$n" nodetool status; done
+    ;;
   loss) docker kill m1-db3; wait_ring 2 1 ;;
   recovery) docker start m1-db3; wait_ring 3 0; docker exec m1-db3 nodetool status ;;
   *) exit 2 ;;
