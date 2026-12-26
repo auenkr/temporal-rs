@@ -1,5 +1,9 @@
 # Empty visibility batch handoff
 
+## Native component and SQL cursor handoff (paused)
+
+83b721cf2e415ffe561afe6158de4be55b836eb9 packages the existing native batch clients in `batcher::Component`, preserving the opt-in namespace selector. `TestWorkerCLI/visibility-{go-to-rust,rust-to-go}` uses Go Frontend's `frontend.visibilityMaxPageSize=2`, not a Worker override, checks an actual persisted cursor against SQL, crashes the owner and replaces only that service. Check Worker compatibility 51930334955 and CI 51930348227 before integration; validation was pending when priority changed to Matching. Coordinate with M3's separate restore registration.
+
 Pinned Go `processWorkflowsWithProactiveFetching` calls `recordCompletedPages` only on a task result. An empty first and final visibility page has no result, so the returned checkpoint stays at page zero. The native Rust batcher already returns its current progress here. The SDK drainage worker now also returns before incrementing the page or replacing the token. This does not change production polling or attempt to reproduce Go's wait for a heartbeat tick.
 
 `TestDeploymentDrainage/batch-empty-handoff` uses the disposable cluster before its normal queue pollers start. Compare a pinned Go run with a Go workflow-only owner stopped after scheduling and a Rust activity and workflow finisher. Both histories go through both replayers. This is not a mid-page crash or multi-page concurrency test.
