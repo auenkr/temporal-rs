@@ -1,0 +1,94 @@
+name: Operator lifecycle
+on:
+  push:
+    branches: [wip/m3-operator-lifecycle]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CGO_ENABLED: "0"
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results/operator
+      DYNAMIC_CONFIG: ${{ github.workspace }}/results/operator/dynamic.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare fixture and format patch
+        run: |
+          mkdir -p "$RESULTS"
+          cat evals/config/matrix.yaml evals/config/global-restore.yaml > "$DYNAMIC_CONFIG"
+          gofmt -w evals/internal/scenarios/operator_lifecycle.go
+          (cd rust && cargo fmt -p temporal-frontend -p temporal-server)
+          git diff > "$RUNNER_TEMP/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatting
+          path: ${{ runner.temp }}/format.patch
+      - name: Build pinned Go and create independent databases
+        working-directory: go
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          go build -o ../bin/evals ./cmd/evals
+          for db in operator_go operator_rust; do
+            bash scripts/setup-postgres.sh "$db" "${db}_visibility"
+          done
+      - name: All Go
+        working-directory: evals
+        run: bash scripts/operator-lifecycle.sh go
+      - name: Build and check Rust Frontend
+        if: '!cancelled()'
+        working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server
+          cargo clippy --locked -p temporal-frontend -p temporal-server --all-targets -- -D warnings
+      - name: Rust Frontend with Go peers
+        if: '!cancelled()'
+        working-directory: evals
+        run: |
+          bash scripts/operator-lifecycle.sh rust
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: operator-lifecycle
+          path: results/operator

@@ -358,6 +358,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "reset_nexus" {
 		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "operator_lifecycle" {
+		selected = []scenarios.Scenario{scenarios.OperatorLifecycle}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "official_sdk" {
 		selected = []scenarios.Scenario{scenarios.OfficialSDK()}
 	}
