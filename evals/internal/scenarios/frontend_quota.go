@@ -56,12 +56,16 @@ var FrontendQuota = Scenario{Name: "frontend_quota", Once: true, Run: func(ctx c
 			return ctx.Err()
 		case <-time.After(2200 * time.Millisecond):
 		}
+		// Both hosts must consume their shares inside a single refill interval.
+		burst, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		for _, i := range []int{round, 1 - round} {
-			if err := quotaReads(ctx, hosts[i], env.Namespace); err != nil {
+			if err := quotaReads(burst, hosts[i], env.Namespace); err != nil {
+				cancel()
 				return fmt.Errorf("round %d host %d: %w", round, i, err)
 			}
 			fmt.Printf("QUOTA round=%d host=%d visibility=2+1 registration=2+1\n", round, i)
 		}
+		cancel()
 	}
 	if err := quotaPolls(ctx, hosts, env); err != nil {
 		return err
@@ -70,8 +74,6 @@ var FrontendQuota = Scenario{Name: "frontend_quota", Once: true, Run: func(ctx c
 }}
 
 func quotaReads(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
-	ctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	defer cancel()
 	for i := range 3 {
 		var h, t metadata.MD
 		_, err := api.ScanWorkflowExecutions(ctx, &wf.ScanWorkflowExecutionsRequest{Namespace: ns}, grpc.Header(&h), grpc.Trailer(&t))

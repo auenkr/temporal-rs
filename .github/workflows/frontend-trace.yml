@@ -106,7 +106,7 @@ jobs:
           if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_history frontend_throttle frontend_quota); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
-            if [[ $scenario == frontend_quota ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-quota.yaml"; fi
+            if [[ $scenario == frontend_quota ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-quota-pair.yaml"; fi
             if [[ $scenario == frontend_throttle ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-throttle.yaml"; fi
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi

@@ -1,0 +1,15 @@
+# Two Frontends divide global namespace quotas. Keep fallback limits distinct.
+frontend.globalNamespaceRPS.visibility:
+  - value: 2
+frontend.namespaceRPS.visibility:
+  - value: 20
+frontend.namespaceBurstRatio.visibility:
+  - value: 2.0
+frontend.globalNamespaceCount:
+  - value: 2
+frontend.namespaceCount:
+  - value: 20
+frontend.rps.namespaceReplicationInducingAPIs:
+  - value: 1
+frontend.namespaceRPS.namespaceReplicationInducingAPIs:
+  - value: 20
