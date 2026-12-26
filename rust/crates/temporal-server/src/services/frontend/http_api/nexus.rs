@@ -188,11 +188,11 @@ impl Call<'_> {
     ) -> Result<temporal_proto::temporal::api::common::v1::Payload> {
         let header = self
             .headers
-            .iter()
-            .filter_map(|(key, value)| {
+            .keys()
+            .filter_map(|key| {
                 Some((
                     key.as_str().strip_prefix("content-")?.to_owned(),
-                    value.to_str().ok()?.to_owned(),
+                    self.headers.get(key)?.to_str().ok()?.to_owned(),
                 ))
             })
             .collect();
@@ -516,18 +516,31 @@ impl Call<'_> {
             ..Default::default()
         };
         let mut callback_header = std::collections::BTreeMap::new();
-        for (key, value) in self.headers {
+        for key in self.headers.keys() {
+            let Ok(value) = self.headers[key].to_str() else {
+                continue;
+            };
             let key = key.as_str();
-            let Ok(value) = value.to_str() else { continue };
-            if let Some(key) = key.strip_prefix("nexus-callback-") {
-                callback_header.insert(key.to_owned(), value.to_owned());
-            } else if !key.starts_with("content-")
-                && !key.starts_with("nexus-")
-                && !matches!(
-                    key,
-                    "host" | "connection" | "authorization" | "cookie" | "proxy-authorization"
-                )
-                && !blacklist.is_match(key)
+            let callback_key = key.strip_prefix("nexus-callback-");
+            if !cancel {
+                if let Some(name) = callback_key {
+                    callback_header.insert(name.to_owned(), value.to_owned());
+                    continue;
+                }
+                if key.starts_with("content-") {
+                    continue;
+                }
+            }
+            if !matches!(
+                callback_key.unwrap_or(key),
+                "host"
+                    | "connection"
+                    | "authorization"
+                    | "cookie"
+                    | "proxy-authorization"
+                    | "nexus-operation-token"
+                    | "temporal-callback-token"
+            ) && !blacklist.is_match(key)
             {
                 request.header.insert(key.to_owned(), value.to_owned());
             }
