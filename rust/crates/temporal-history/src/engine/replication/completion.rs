@@ -58,8 +58,7 @@ pub(crate) fn closing_task<'a>(
         }
         previous = marker.event_id;
     }
-    previous != done.event_id
-        && previous.checked_add(1) == Some(close.event_id)
+    previous.checked_add(1) == Some(close.event_id)
         && close.event_type() == EventType::WorkflowExecutionCompleted
         && close.version == done.version
         && close.task_id > 0
@@ -220,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn only_accept_the_same_tasks_internal_marker_and_terminal_close() {
+    fn only_accept_the_same_tasks_optional_markers_and_terminal_close() {
         let done = event(
             6,
             WorkflowTaskCompletedEventAttributes {
@@ -279,6 +278,14 @@ mod tests {
         assert!(!closing_task(events.iter()));
         let mut terminal = close("");
         terminal.event_id = 7;
+        assert!(closing_task([&events[0], &terminal].into_iter()));
+        let mut successor = close("next");
+        successor.event_id = 7;
+        assert!(!closing_task([&events[0], &successor].into_iter()));
+        terminal.version = 11;
+        assert!(!closing_task([&events[0], &terminal].into_iter()));
+        terminal.version = 2;
+        terminal.event_type = EventType::WorkflowExecutionTerminated as i32;
         assert!(!closing_task([&events[0], &terminal].into_iter()));
     }
 }

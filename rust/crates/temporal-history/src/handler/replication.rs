@@ -303,7 +303,7 @@ impl Sender {
             && history
                 .next_event_id
                 .checked_sub(history.first_event_id)
-                .is_some_and(|len| len >= 3)
+                .is_some_and(|len| len >= 2)
             && history.new_run_id.is_empty()
             && info.base_execution_info.is_none()
             && info.transition_history.is_empty()
