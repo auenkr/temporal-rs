@@ -33,6 +33,7 @@ awk '
   postgres && /^        visibility:/ { postgres=0; skip=0 }
   !skip {print}
 ' ../go/common/config/config_template_embedded.yaml > "$MATCHING_CASSANDRA_CONFIG"
+if [[ "${2:-}" == setup-only ]]; then return 0; fi
 report="$RESULTS/$label.json"
 ../bin/evals run -label "$label" -iterations 1 -out "$report" -logs "$RESULTS/$label-logs"
 count=4
