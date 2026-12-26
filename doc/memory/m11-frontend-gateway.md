@@ -62,3 +62,29 @@ and cleanup. HTTP decisions are in the job log, not the gRPC inventory.
 The missing-method and wrong-window controls passed. No additional production
 gap was demonstrated. This does not cover JWKS rotation, custom claims,
 other services' role requirements, or audit of denied operations' storage.
+
+## Public WorkflowService namespace lifecycle
+
+Actions **51997934609** passed `frontend-trace.yml`, `scenario=frontend_lifecycle`,
+`strict=false`, on `5ba1dcf4111f755ffb986724c1a87120866aea69` from
+`wip/m11-frontend-lifecycle`. Same isolated signed fixture, gRPC only. Use
+one iteration per fresh database because names are fixed for status comparison.
+Artifact 17931073715 contains listener proofs, paired calls, and Go reference
+protos in JSON. All five focused methods had paired OK completions; the
+inventory's negative controls removed DeprecateNamespace and changed windows.
+
+- Namespace admin registered, updated and deprecated its own namespace;
+  reader described it. A system admin looked it up by UUID, registered two
+  more names and listed all four including temporal-system. Page sizes 1 and
+  2 reproduced the default list exactly before and after deprecation, with
+  no duplicates or omissions. Tokens and UUID ordering are local to each DB.
+- Compare registered, updated and deprecated protobuf messages across sides
+  after checking and clearing only the generated ID. The update changes
+  retention from 24 to 48 hours and merges data while preserving owner email.
+- All nine error status protos matched, including typed namespace duplicate
+  and missing details, four authorization denials, missing retention and
+  simultaneous name/ID with strong and weak consistency. The two identifier
+  errors differ in whitespace in Go; keep both literal messages.
+
+No production change was needed. No Operator deletion, archival, replication,
+cross-database page token handoff or weak-cache freshness assertions here.
