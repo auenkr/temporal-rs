@@ -3,18 +3,18 @@ package scenarios
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -144,8 +144,9 @@ func heartbeatTakeover(ctx context.Context, e *Env, next string) error {
 		return err
 	}
 	err = complete(first.TaskToken, "stale-"+checkpoint)
-	if status.Code(err) != codes.NotFound || status.Convert(err).Message() != "invalid activityID or activity already timed out or invoking workflow is completed" {
-		return fmt.Errorf("unexpected stale response: %v", err)
+	var stale *serviceerror.NotFound
+	if !errors.As(err, &stale) || stale.Error() != "invalid activityID or activity already timed out or invoking workflow is completed" {
+		return fmt.Errorf("unexpected stale response: %T %v", err, err)
 	}
 	if err := describe(2); err != nil {
 		return err
