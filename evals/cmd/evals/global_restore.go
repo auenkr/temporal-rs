@@ -146,6 +146,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 			config = strings.ReplaceAll(config, "127.0.0.1:7233", c.relayAddress)
 		}
 	}
+	if dir := os.Getenv("BOOTSTRAP_CERT_DIR"); dir != "" && offset == 0 {
+		config = strings.Replace(config, "    tls:\n        refreshInterval:", "    tls:\n"+bootstrapTLSSettings(dir)+"        refreshInterval:", 1)
+	}
 	c.httpPort = 7243 + offset
 	if dir := os.Getenv("NEXUS_TLS_DIR"); dir != "" {
 		c.gateway, err = startNexusTLS(dir, c.httpPort)
@@ -177,7 +180,11 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", c.httpPort))
 	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
-	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if os.Getenv("BOOTSTRAP_TRACE_DIR") != "" {
+		opts = append(opts, grpc.WithUnaryInterceptor(bootstrapTrace(c.address)))
+	}
+	c.conn, err = grpc.NewClient(c.address, opts...)
 	if err != nil {
 		return err
 	}
@@ -333,7 +340,20 @@ func globalRestore() (err error) {
 		return err
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_bootstrap" {
-		return frontendBootstrap(ctx, active, standby)
+		for _, c := range []*restoreCluster{active, standby} {
+			if err := bootstrapProof(c, "before"); err != nil {
+				return err
+			}
+		}
+		if err := frontendBootstrap(ctx, active, standby); err != nil {
+			return err
+		}
+		for _, c := range []*restoreCluster{active, standby} {
+			if err := bootstrapProof(c, "after"); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}

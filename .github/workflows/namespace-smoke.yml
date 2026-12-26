@@ -321,6 +321,28 @@ jobs:
             evals/scripts/setup-postgres.sh global_active visibility_active
             evals/scripts/setup-postgres.sh global_standby visibility_standby
           fi
+      - name: Issue ephemeral certificates for remote cluster discovery
+        if: inputs.global_restore && inputs.frontend_bootstrap
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/bootstrap.XXXXXXXX")
+          cd "$dir"
+          for ca in trusted foreign; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$ca" -keyout "$ca.key" -out "$ca.pem"
+          done
+          for role in server client wrong untrusted; do
+            issuer=trusted
+            host=cluster.test
+            usage=serverAuth
+            if [[ $role == untrusted ]]; then issuer=foreign; fi
+            if [[ $role == wrong ]]; then host=wrong.test; fi
+            if [[ $role == client ]]; then host=caller.test; usage=clientAuth; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$role.key" -out "$role.csr"
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=%s\n' "$host" "$usage" > extensions
+            openssl x509 -req -days 1 -in "$role.csr" -CA "$issuer.pem" -CAkey "$issuer.key" -CAcreateserial -extfile extensions -out "$role.pem"
+          done
+          echo "BOOTSTRAP_CERT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Issue temporary certificates for the two Nexus gateways
         if: inputs.nexus_tls
         run: |
@@ -372,6 +394,7 @@ jobs:
           if [[ "$RESTORE_RUST_PEERS" == bootstrap-* ]]; then
             export FRONTEND_IMPL="${RESTORE_RUST_PEERS#bootstrap-}"
             export EVALS_SCENARIO=frontend_bootstrap
+            export BOOTSTRAP_TRACE_DIR="$RESULTS/bootstrap-trace"
             export RESTORE_RUST_PEERS=go
           fi
           if [[ -n "${NEXUS_TLS_DIR:-}" ]]; then
@@ -455,3 +478,28 @@ jobs:
         with:
           name: namespace-frontend-logs${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}
           path: results/namespace-logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.global_restore && inputs.frontend_bootstrap
+        with:
+          name: bootstrap-trace-${{ matrix.peers }}
+          path: results/bootstrap-trace
+          if-no-files-found: error
+  bootstrap-pair:
+    if: inputs.global_restore && inputs.frontend_bootstrap
+    needs: namespace-smoke
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare completed calls separately on both verified listeners
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for side in go rust; do
+            gh run download "$GITHUB_RUN_ID" -n "bootstrap-trace-bootstrap-$side" -D "$RUNNER_TEMP/traces/$side"
+          done
+          python3 evals/scripts/bootstrap-pair.py "$RUNNER_TEMP/traces"
