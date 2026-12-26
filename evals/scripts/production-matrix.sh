@@ -42,7 +42,7 @@ run_candidate() {
   local label=$1 service
   shift
   export DBNAME="temporal_$label" VISIBILITY_DBNAME="temporal_visibility_$label"
-  scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+  bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
   for service in "${services[@]}"; do export "${service^^}_IMPL=go"; done
   for service in "$@"; do export "${service^^}_IMPL=rust"; done
   ../bin/evals run "${run_flags[@]}" -label "$label" -iterations "$ITERATIONS" \

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,25 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+// Use the same binary key and protobuf checks on both disposable SQL fixtures.
+func childSQL(ctx context.Context, key, postgres, mysql string) (string, error) {
+	if os.Getenv("CHILD_MYSQL") != "1" {
+		return chainSQL(ctx, key, postgres)
+	}
+	db := os.Getenv("DBNAME")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (db != "temporal_baseline" && db != "temporal_rust_matching") {
+		return "", fmt.Errorf("unexpected MySQL child fixture %q", db)
+	}
+	cmd := exec.CommandContext(ctx, "mysql", "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1", "-P", "33306", "-u", os.Getenv("SQL_USER"), "--batch", "--raw", "--skip-column-names", db)
+	cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader("SET @lookup = UNHEX('" + hex.EncodeToString([]byte(key)) + "');\n" + mysql)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("mysql: %w (%s)", err, out)
+	}
+	return strings.ReplaceAll(strings.TrimSpace(string(out)), "\t", "|"), nil
+}
 
 // Fairness levels sort by pass first. Priority levels have a zero pass.
 type childLevel struct {
@@ -37,9 +58,12 @@ func (c *redirectChild) stored(ctx context.Context, runs map[string]client.Workf
 	if fair {
 		store = "fair"
 	}
-	rows, err := chainSQL(ctx, c.race.queue, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store,pass FROM (
+	const stores = ` FROM (
  SELECT task_queue_id,task_id,data,'priority' AS store,0 AS pass FROM tasks UNION ALL SELECT task_queue_id,task_id,data,'fair',pass FROM tasks_v2
- ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,5,2;`)
+ ) t `
+	rows, err := childSQL(ctx, c.race.queue,
+		`SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store,pass`+stores+`WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,5,2;`,
+		`SELECT LOWER(HEX(task_queue_id)),task_id,HEX(data),store,pass`+stores+`WHERE LOCATE(@lookup,task_queue_id)>0 ORDER BY 1,5,2;`)
 	if err != nil || rows == "" {
 		return "", counts, high, fmt.Errorf("missing stored tasks for %s (%v)", c.race.queue, err)
 	}
@@ -89,12 +113,14 @@ func (c *redirectChild) storageKey(partition int) string {
 
 func (c *redirectChild) ack(ctx context.Context, partition int, high childLevel, fair bool) error {
 	// A migration probe can create metadata in both stores. Select the owning lease.
-	query := `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`
+	table := "task_queues"
 	if fair {
-		query = `SELECT encode(data,'hex') FROM task_queues_v2 WHERE task_queue_id=decode(:'wid','hex');`
+		table = "task_queues_v2"
 	}
 	return eventually(ctx, 45*time.Second, func() error {
-		row, err := chainSQL(ctx, c.storageKey(partition), query)
+		row, err := childSQL(ctx, c.storageKey(partition),
+			`SELECT encode(data,'hex') FROM `+table+` WHERE task_queue_id=decode(:'wid','hex');`,
+			`SELECT HEX(data) FROM `+table+` WHERE task_queue_id=UNHEX(@lookup);`)
 		if err != nil {
 			return err
 		}
@@ -120,7 +146,10 @@ func (c *redirectChild) ack(ctx context.Context, partition int, high childLevel,
 			return fmt.Errorf("partition %d ack=%v want >=%v backlog=%d", partition, ack, high, info.GetApproximateBacklogCount())
 		}
 		if fair {
-			remaining, err := chainSQL(ctx, c.storageKey(partition), fmt.Sprintf(`SELECT count(*) FROM tasks_v2 WHERE task_queue_id=decode(:'wid','hex') AND (pass,task_id) > (%d,%d);`, ack.pass, ack.id))
+			beyond := fmt.Sprintf(` AND (pass,task_id) > (%d,%d);`, ack.pass, ack.id)
+			remaining, err := childSQL(ctx, c.storageKey(partition),
+				`SELECT count(*) FROM tasks_v2 WHERE task_queue_id=decode(:'wid','hex')`+beyond,
+				`SELECT count(*) FROM tasks_v2 WHERE task_queue_id=UNHEX(@lookup)`+beyond)
 			if err != nil || remaining != "0" {
 				return fmt.Errorf("partition %d beyond fair ack %v: %s (%v)", partition, ack, remaining, err)
 			}

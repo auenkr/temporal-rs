@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -46,9 +46,13 @@ jobs:
   evals:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: ${{ fromJSON(inputs.scenario == 'build_mysql' && '["build_child","build_fair"]' || '["default"]') }}
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ matrix.fixture == 'default' && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -58,10 +62,22 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      mysql:
+        image: ${{ matrix.fixture != 'default' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
     env:
+      CHILD_MYSQL: ${{ matrix.fixture != 'default' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
+      SQL_PORT: ${{ matrix.fixture != 'default' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.fixture != 'default' && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -70,7 +86,7 @@ jobs:
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
       ITERATIONS: ${{ inputs.iterations || '10' }}
-      EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      EVALS_SCENARIO: ${{ matrix.fixture != 'default' && matrix.fixture || inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
       EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
@@ -142,7 +158,7 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           for run in baseline negative; do
-            evals/scripts/setup-postgres.sh "temporal_$run" "temporal_visibility_$run"
+            bash evals/scripts/setup-evals.sh "temporal_$run" "temporal_visibility_$run"
           done
       - name: Baseline (all services in Go)
         working-directory: evals
@@ -204,6 +220,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: evals
+          name: ${{ matrix.fixture == 'default' && 'evals' || format('mysql-{0}', matrix.fixture) }}
           path: results
           if-no-files-found: error
