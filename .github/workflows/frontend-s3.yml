@@ -43,7 +43,7 @@ jobs:
           AWS_EC2_METADATA_DISABLED: 'true'
           AWS_DEFAULT_REGION: us-east-1
         run: |
-          docker run -d --name archive -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+          docker run -d --name archive -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
           curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:9000/minio/health/ready
           aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://archive-fixture
           mkdir -p bin results
