@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"os"
 	"strings"
 	"time"
 
@@ -204,11 +205,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	if _, err := matchingRows(ctx, id, name, runs, seen); err != nil && !errors.Is(err, errPendingDispatch) {
 		return err
 	}
-	if err := eventually(ctx, 30*time.Second, func() error { return inspect(total) }); err != nil {
-		return err
-	}
 	before, err := awaitMatchingRows(ctx, id, name, runs, seen)
 	if err != nil {
+		return err
+	}
+	if err := eventually(ctx, 30*time.Second, func() error { return inspect(total) }); err != nil {
 		return err
 	}
 	split := owners
@@ -439,6 +440,11 @@ func awaitMatchingRows(ctx context.Context, ns, name string, runs []client.Workf
 		rows, err := matchingRows(bounded, ns, name, runs, seen)
 		if !errors.Is(err, errPendingDispatch) {
 			return rows, err
+		}
+		if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" {
+			if err := os.WriteFile(dir+"/release", nil, 0600); err != nil {
+				return "", err
+			}
 		}
 		select {
 		case <-bounded.Done():

@@ -8,6 +8,7 @@ def instrument(text):
     text = text.replace('import (', '''import (
     "fmt"
     "hash/fnv"
+    "strings"
     "time"
     "sync/atomic"
     "google.golang.org/grpc/metadata"
@@ -18,6 +19,19 @@ def instrument(text):
     if dir := os.Getenv("MATCHING_RECEIPTS"); dir != "" {
         if ids := metadata.ValueFromIncomingContext(ctx, "x-eval-add"); len(ids) == 1 {
             writeRoute(dir+"/receipts.tsv", fmt.Sprintf("%s\t%s\t%d\tgo\n", ids[0], time.Now().UTC().Format(time.RFC3339Nano), os.Getpid()))
+            if os.Getenv("MATCHING_GRPC_PORT") == "7335" && strings.HasPrefix(in.GetTaskQueue().GetName(), "/_sys/hosts-") {
+                if _, err := os.Stat(dir+"/release"); os.IsNotExist(err) {
+                    writeRoute(dir+"/held.tsv", ids[0]+"\n")
+                    for os.IsNotExist(err) {
+                        select {
+                        case <-ctx.Done(): return nil, ctx.Err()
+                        case <-time.After(5*time.Millisecond):
+                        }
+                        _, err = os.Stat(dir+"/release")
+                    }
+                    if err != nil { panic(err) }
+                }
+            }
         }
     }
     ''' + text[i:]
@@ -70,12 +84,20 @@ func writeRoute(path, line string) {
 def report(directory):
     from collections import Counter
     receipts = Counter(row.split('\t')[0] for row in (directory / 'receipts.tsv').read_text().splitlines())
+    held = set()
+    if directory.name in ('baseline', 'rust_go'):
+        held = set((directory / 'held.tsv').read_text().splitlines())
+        assert held
+        print(directory.name, 'held after receipt', sorted(held))
     control = set()
     ready = set()
     attempts, replies, statuses, peers = Counter(), Counter(), Counter(), Counter()
     with (directory / 'attempts.tsv').open('w') as out:
         for line in (directory / 'routes.tsv').read_text().splitlines():
             seq, _, wid, run, event, queue, target, peer, code, error, wire = line.split('\t')
+            if seq in held:
+                assert code == wire == 'OK' and receipts[seq] == 1 and peer == '127.0.0.1:7335'
+                held.remove(seq)
             if 'peer-ready-' in queue and code == 'OK':
                 assert peer == '127.0.0.1:7335' and receipts[seq] == 1
                 ready.add(run)
@@ -94,6 +116,7 @@ def report(directory):
     print(directory.name, 'status/receipt', statuses, 'successful destinations', peers,
           'retries', sum(attempts.values()) - len(attempts), 'distinct schedules', len(attempts),
           'duplicate OK for same schedule', sum(replies.values()) - len(replies))
+    assert not held
     assert len(ready) == 2
     assert set(peers) == {'127.0.0.1:7235', '127.0.0.1:7335'}
     assert len({(wid, run) for wid, run, _ in replies}) == 145
