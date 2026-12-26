@@ -5,3 +5,5 @@ callback.allowedAddresses:
         AllowInsecure: true
 history.enableUpdateCallbacks:
   - value: true
+callback.maxPerExecution:
+  - value: 5
