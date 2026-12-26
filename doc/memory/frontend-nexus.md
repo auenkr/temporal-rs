@@ -125,3 +125,36 @@ The successful RPC set is now 16, not 13. The `results/frontend/{go,rust}`
 directories retain `calls.tsv`, `proof.tsv`, `statuses.txt` and `replies.txt`.
 Only successful polls count toward coverage; background poll cancellation
 remains visible in raw traces. These are public Frontend, not Matching, RPCs.
+
+## HTTP 520: dispatch deadline versus Matching response
+
+`t3/codex-frontend-nexus-timeouts`, `5681f50081e5bd9115fa944f5faa14fb1abe12a3`.
+Actions `namespace-smoke.yml nexus_history=true keep_go_history=true` passed
+52005679185 (default) and 52006090682 (`nexus_header_filter=true`). Only
+Frontend changed. Both runs matched 19 validation and 14 worker cases and Go
+durably reread workflow and standalone outcomes. No header policy changed.
+
+Pinned Go `matchingEngineImpl.DispatchNexusTask` reserves a one-second buffer
+for ordinary queues before waiting for dispatch. A typed Matching timeout is
+a successful RPC with an unsuccessful dispatch outcome: `recordDispatchOutcome`
+sets `Temporal-Nexus-Failure-Source: worker` even with no worker. The message
+is `upstream timeout`. A gRPC deadline instead goes through `ConvertGRPCError`
+and produces `request timeout` without a source. Both are HTTP 520 with Nexus
+`UPSTREAM_TIMEOUT`. Neither source can be inferred from the status alone.
+
+- Deterministic start and cancel controls compare exact bodies and headers.
+  A 750 ms budget is below the Matching buffer. Pausing only the disposable
+  Go Matching process for a 150 ms call forces the local deadline instead.
+  Both pairs passed on both implementations. Do not assume an exact dispatch
+  wait from subtracting one buffer: 52004410834 saw a 1500 ms Go probe return
+  the explicit timeout in 7 ms.
+- Cold queue probes at 1 ms and 100 ms require one of those two complete
+  signatures, never a mix. In 52005679185 all 12 per side at 1 ms were local;
+  at 100 ms Go returned 12 upstream, Rust 11 upstream and one local. In
+  52006090682 all 12 per side at 100 ms were upstream. Counts are diagnostics,
+  not an equality requirement. This explains the cross-run 520 source change.
+- Pre-fix 52004906931 exposed a distinct Rust 1 ms HTTP 500 `canceled`.
+  Rust now measures the dispatch budget from timeout parsing, passes only the
+  remaining time to Matching, and bounds the full dispatch future. Cancellation
+  at or after that deadline maps to local 520; earlier cancellation is unchanged.
+  These controls cover local start/cancel dispatch, not forwarded TLS deadlines.

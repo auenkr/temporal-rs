@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -231,7 +232,76 @@ func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowS
 	return nil
 }
 
-func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
+func nexusTimeouts(ctx context.Context, ns, side string, matching int) ([]nexusHTTPResult, error) {
+	local := nexusHTTPResult{Status: 520, Type: "application/json", Body: `{"message":"request timeout","metadata":{"type":"nexus.HandlerError"},"details":{"type":"UPSTREAM_TIMEOUT"}}`}
+	upstream := nexusHTTPResult{Status: 520, Type: "application/json", Source: "worker", Body: `{"message":"upstream timeout","metadata":{"type":"nexus.HandlerError"},"details":{"type":"UPSTREAM_TIMEOUT"}}`}
+	probe := func(timeout, suffix string) (nexusHTTPResult, time.Duration, error) {
+		call, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		path := "http://127.0.0.1:7243/namespaces/" + ns + "/task-queues/timeout-" + uuid.NewString() + "/nexus-services/svc/op" + suffix
+		req, err := http.NewRequestWithContext(call, http.MethodPost, path, nil)
+		if err != nil {
+			return nexusHTTPResult{}, 0, err
+		}
+		req.Header.Set("Request-Timeout", timeout)
+		if suffix != "" {
+			req.Header.Set("Nexus-Operation-Token", "synthetic")
+		}
+		started := time.Now()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nexusHTTPResult{}, time.Since(started), err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return recordNexusHTTP(resp, body), time.Since(started), err
+	}
+	var results []nexusHTTPResult
+	for _, suffix := range []string{"", "/cancel"} {
+		got, elapsed, err := probe("750ms", suffix)
+		fmt.Printf("%s Nexus buffered%s HTTP %d source=%q elapsed=%s\n", side, suffix, got.Status, got.Source, elapsed)
+		if err != nil || got != upstream || elapsed > 750*time.Millisecond {
+			return nil, fmt.Errorf("buffered timeout%s: %+v %v", suffix, got, err)
+		}
+		results = append(results, got)
+		if matching <= 1 {
+			return nil, fmt.Errorf("missing disposable Matching PID")
+		}
+		if err := syscall.Kill(matching, syscall.SIGSTOP); err != nil {
+			return nil, err
+		}
+		got, elapsed, err = probe("150ms", suffix)
+		if resumeErr := syscall.Kill(matching, syscall.SIGCONT); resumeErr != nil {
+			return nil, resumeErr
+		}
+		fmt.Printf("%s Nexus paused%s HTTP %d source=%q elapsed=%s\n", side, suffix, got.Status, got.Source, elapsed)
+		if err != nil || got != local || elapsed < 100*time.Millisecond || elapsed > time.Second {
+			return nil, fmt.Errorf("local timeout%s: %+v %v", suffix, got, err)
+		}
+		results = append(results, got)
+	}
+	for _, timeout := range []string{"1ms", "100ms"} {
+		var localCount, upstreamCount int
+		for range 12 {
+			got, elapsed, err := probe(timeout, "")
+			if err != nil || elapsed > time.Second {
+				return nil, fmt.Errorf("short deadline %s after %s: %v", timeout, elapsed, err)
+			}
+			switch got {
+			case local:
+				localCount++
+			case upstream:
+				upstreamCount++
+			default:
+				return nil, fmt.Errorf("unexpected %s timeout: %+v", timeout, got)
+			}
+		}
+		fmt.Printf("%s Nexus race %s local=%d upstream=%d\n", side, timeout, localCount, upstreamCount)
+	}
+	return results, nil
+}
+
+func nexusDispatchValidation(ctx context.Context, ns, side string, matching int) ([]nexusHTTPResult, error) {
 	var results []nexusHTTPResult
 	for _, tc := range []struct{ path, timeout, link string }{
 		{"op", "1h", ""},
@@ -243,7 +313,6 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		{"op/abc%2Fdef/cancel", "invalid", ""},
 		{"op", "0ms", ""},
 		{"op", "1.25m", ""},
-		{"op", "100ms", ""},
 	} {
 		call, cancel := context.WithTimeout(ctx, 3*time.Second)
 		path := "http://127.0.0.1:7243/namespaces/" + ns + "/task-queues/nexus-validate/nexus-services/svc/" + tc.path
@@ -253,9 +322,7 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 			return nil, err
 		}
 		req.Header.Set("Request-Timeout", tc.timeout)
-		if tc.timeout != "100ms" {
-			req.Header.Set("Content-Type", "application/x-temporal-payload")
-		}
+		req.Header.Set("Content-Type", "application/x-temporal-payload")
 		if tc.link != "" {
 			req.Header.Set("Nexus-Link", tc.link)
 		}
@@ -302,7 +369,8 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		fmt.Printf("callback validation %v: %+v\n", tc, result)
 		results = append(results, result)
 	}
-	return results, nil
+	timeouts, err := nexusTimeouts(ctx, ns, side, matching)
+	return append(results, timeouts...), err
 }
 
 // Issue paired tokens with Go and keep the same databases while replacing
@@ -340,7 +408,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	var validation []nexusHTTPResult
 	var dispatch []nexusHTTPResult
 	if swapFrontend && !swapHistory {
-		validation, err = nexusDispatchValidation(ctx, ns)
+		validation, err = nexusDispatchValidation(ctx, ns, "Go", c.PIDs()["matching"])
 		if err != nil {
 			return err
 		}
@@ -390,7 +458,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		return fmt.Errorf("Rust standalone: %w", err)
 	}
 	if validation != nil {
-		actual, err := nexusDispatchValidation(ctx, ns)
+		actual, err := nexusDispatchValidation(ctx, ns, "Rust", c.PIDs()["matching"])
 		if err != nil {
 			return err
 		}

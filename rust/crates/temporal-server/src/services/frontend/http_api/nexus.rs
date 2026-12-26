@@ -477,7 +477,8 @@ impl Call<'_> {
         } else {
             self.links("invalid \"nexus-link\" header")?
         };
-        let timeout = request_timeout(self.header("request-timeout"))?;
+        let deadline = request_timeout(self.header("request-timeout"))?
+            .map(|timeout| tokio::time::Instant::now() + timeout);
         let ns = shared
             .namespaces
             .by_name(&name)
@@ -582,15 +583,31 @@ impl Call<'_> {
         };
         let client = shared.matching().map_err(|_| internal())?;
         let mut request = tonic::Request::new(req);
-        if let Some(timeout) = timeout {
-            request.set_timeout(timeout);
+        let expired = || Status::deadline_exceeded("request timeout");
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(downstream_error(expired()));
+            }
+            request.set_timeout(remaining);
         }
-        let response =
-            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request))
-                .await
-                .map_err(downstream_error)?
-                .into_inner();
-        dispatch_response(response, cancel)
+        let dispatch =
+            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request));
+        let response = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, dispatch).await {
+                Ok(Err(status))
+                    if status.code() == tonic::Code::Cancelled
+                        && tokio::time::Instant::now() >= deadline =>
+                {
+                    Err(expired())
+                }
+                Ok(result) => result,
+                Err(_) => Err(expired()),
+            },
+            None => dispatch.await,
+        }
+        .map_err(downstream_error)?;
+        dispatch_response(response.into_inner(), cancel)
     }
 }
 
