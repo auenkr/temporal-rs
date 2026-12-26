@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -68,6 +69,46 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 	direct := "/namespaces/" + ns + "/task-queues/" + url.PathEscape(queue) + "/nexus-services/"
 	byID := "/nexus/endpoints/" + ep.Id + "/services/"
 	var results []nexusHTTPResult
+	observe := func(phase string, status int, message string) error {
+		started := time.Now()
+		return awaitRestore(ctx, "endpoint converged: "+phase, func(attempt context.Context) error {
+			req, err := http.NewRequestWithContext(attempt, http.MethodPost, base+byID+"svc/echo", nil)
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Request-Timeout", "1h")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != status || !strings.Contains(string(body), message) {
+				return fmt.Errorf("%s: HTTP %d %q: %v", phase, resp.StatusCode, body, err)
+			}
+			fmt.Printf("endpoint %s HTTP %d after %s\n", phase, status, time.Since(started))
+			return nil
+		})
+	}
+	if extended {
+		if err := observe("create", 400, "invalid request timeout header"); err != nil {
+			return nil, err
+		}
+		worker := ep.Spec.Target
+		external := &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_External_{External: &nexuspb.EndpointTarget_External{Url: "https://example.org"}}}
+		for index, target := range []*nexuspb.EndpointTarget{external, worker} {
+			updated, err := op.UpdateNexusEndpoint(ctx, &operatorservice.UpdateNexusEndpointRequest{
+				Id: ep.Id, Version: ep.Version, Spec: &nexuspb.EndpointSpec{Name: name, Target: target},
+			})
+			if err != nil {
+				return nil, err
+			}
+			ep = updated.Endpoint
+			if err := observe([]string{"external", "worker"}[index], 400, []string{"invalid endpoint target", "invalid request timeout header"}[index]); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if forwarded {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+direct+"svc/echo", nil)
 		if err != nil {
@@ -84,6 +125,21 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			return nil, fmt.Errorf("disabled forwarding: %d %q, %v", resp.StatusCode, body, err)
 		}
 		results = append(results, recordNexusHTTP(resp, body))
+		if os.Getenv("NEXUS_TLS_DIR") != "" {
+			req.Header.Del("xdc-redirection")
+			req.Header.Set("Authorization", "Bearer rejected")
+			denied, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, err := io.ReadAll(denied.Body)
+			denied.Body.Close()
+			if err != nil || denied.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "gateway denied") {
+				return nil, fmt.Errorf("unauthorized forwarding: %d %q, %v", denied.StatusCode, body, err)
+			}
+			results = append(results, recordNexusHTTP(denied, body))
+			fmt.Println("unauthorized Nexus forwarding rejected at mTLS gateway")
+		}
 	}
 	type dispatchTrial struct{ prefix, suffix, kind, content, body, encoding string }
 	trials := []dispatchTrial{
@@ -114,6 +170,9 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			return nil, err
 		}
 		req.Header.Set("X-Echo", "present")
+		if forwarded && os.Getenv("NEXUS_TLS_DIR") != "" {
+			req.Header.Set("Authorization", nexusGatewayCredential)
+		}
 		req.Header.Set("Nexus-Request-Id", "request-id")
 		expectedToken := "async-token"
 		if trial.kind == "cancel" {
@@ -140,6 +199,10 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 				return
 			}
 			input := task.GetRequest()
+			if _, present := input.GetHeader()["authorization"]; present {
+				done <- fmt.Errorf("worker received authorization header")
+				return
+			}
 			expectedEndpoint := ""
 			if trial.prefix == byID && !forwarded {
 				expectedEndpoint = name
@@ -224,5 +287,8 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 		results = append(results, recordNexusHTTP(resp, body))
 	}
 	_, err = op.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{Id: ep.Id, Version: ep.Version})
+	if extended && err == nil {
+		err = observe("delete", 404, "nexus endpoint not found")
+	}
 	return results, err
 }

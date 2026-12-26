@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,10 +45,23 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	if err != nil {
 		return nil, err
 	}
-	start, err := wf.StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
+	request := &workflowservice.StartNexusOperationExecutionRequest{
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
 		CompletionCallbacks: callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-	})
+	}
+	start, err := wf.StartNexusOperationExecution(ctx, request)
+	if callback != nil && err != nil {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		for err != nil && strings.Contains(err.Error(), "could not find Nexus endpoint by name: "+queue) {
+			select {
+			case <-wait.Done():
+				return nil, err
+			case <-time.After(250 * time.Millisecond):
+				start, err = wf.StartNexusOperationExecution(wait, request)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

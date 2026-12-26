@@ -16,7 +16,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/google/uuid"
 )
+
+var nexusGatewayCredential = "Bearer " + uuid.NewString()
 
 // Advertise the TLS proxy only in remote cluster metadata. The operator,
 // worker and local HTTP clients continue using the normal service addresses.
@@ -71,6 +75,12 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/nexus-services/") {
+			if r.Header.Get("Authorization") != nexusGatewayCredential {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"message":"gateway denied"}`)
+				return
+			}
 			g.connections.Store(r.RemoteAddr, true)
 			g.calls.Add(1)
 		}
