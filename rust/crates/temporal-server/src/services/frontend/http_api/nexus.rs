@@ -591,7 +591,8 @@ impl Call<'_> {
             }
             request.set_timeout(remaining);
         }
-        let dispatch = headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request));
+        let dispatch =
+            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request));
         let response = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, dispatch).await {
                 Ok(Err(status))
