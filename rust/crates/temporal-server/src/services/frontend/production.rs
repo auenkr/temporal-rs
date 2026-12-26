@@ -28,13 +28,14 @@ impl RemoteFrontends for Remote {
 
 struct Destinations(HistoryProvider, VisibilityProvider);
 
+#[async_trait::async_trait]
 impl ArchivalUris for Destinations {
-    fn validate_history(&self, uri: &str) -> Result<(), ServiceError> {
-        self.0.resolve(uri).map(|_| ())
+    async fn validate_history(&self, uri: &str) -> Result<(), ServiceError> {
+        self.0.validate(uri).await
     }
 
-    fn validate_visibility(&self, uri: &str) -> Result<(), ServiceError> {
-        self.1.resolve(uri).map(|_| ())
+    async fn validate_visibility(&self, uri: &str) -> Result<(), ServiceError> {
+        self.1.validate(uri).await
     }
 }
 
@@ -68,7 +69,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .map_err(|error| error.to_string())?;
     let visibility = VisibilityProvider::register(&shared.config.archival.visibility)
         .map_err(|error| error.to_string())?;
-    let destinations = Arc::new(Destinations(provider, visibility));
+    let destinations = Arc::new(Destinations(provider.clone(), visibility.clone()));
     let handler = namespace_handler(shared, destinations, unsupported.clone()).await?;
     let archival = temporal_namespace::archival::ArchivalMetadata::new(
         &shared.dynamic_config,

@@ -204,6 +204,7 @@ impl WorkflowHandler {
         }
         let provider = self
             .visibility_reads
+            .as_ref()
             .ok_or_else(|| ServiceError::unimplemented("visibility archiver unavailable"))?;
         let uri = namespace.visibility_archival().uri;
         let id = namespace.id().to_owned();
@@ -213,20 +214,15 @@ impl WorkflowHandler {
             max
         };
         let types = self.search_attributes.types().await?;
-        let page = tokio::task::spawn_blocking(move || {
-            let directory = provider
-                .resolve(&uri)
-                .map_err(|_| ServiceError::invalid_argument("URI is invalid"))?;
-            temporal_common::archival::query_visibility_page(
-                &directory,
-                &id,
+        let page = provider
+            .query(
+                uri,
+                id,
                 size as usize,
-                &request.next_page_token,
-                &request.query,
+                request.next_page_token.to_vec(),
+                request.query,
             )
-        })
-        .await
-        .map_err(|error| ServiceError::internal(error.to_string()))??;
+            .await?;
         let mut executions = Vec::with_capacity(page.records.len());
         for record in page.records {
             use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};

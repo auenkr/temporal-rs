@@ -1,0 +1,111 @@
+name: Frontend S3 archive
+on:
+  push:
+    branches: [t3/m5-s3-archive]
+    paths: ['rust/**', 'evals/**', '.github/workflows/frontend-s3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      ARCHIVE_S3_CONFIG: ${{ github.workspace }}/bin/s3.yaml
+      EVALS_SCENARIO: frontend_s3
+      HISTORY_IMPL: go
+      WORKER_IMPL: go
+      MATCHING_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Disposable loopback S3
+        env:
+          AWS_ACCESS_KEY_ID: archive-fixture
+          AWS_SECRET_ACCESS_KEY: archive-fixture-only
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          "$RUNNER_TEMP/moto/bin/pip" install -q 'moto[server]==5.1.11'
+          "$RUNNER_TEMP/moto/bin/moto_server" -H 127.0.0.1 -p 9000 > "$RUNNER_TEMP/moto.log" 2>&1 &
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:9000/
+          aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://archive-fixture
+          mkdir -p bin results
+          sed '/^      filestore:$/i\      s3store:\n        endpoint: "http://127.0.0.1:9000"\n        region: "us-east-1"\n        s3ForcePathStyle: true' go/common/config/config_template_embedded.yaml > "$ARCHIVE_S3_CONFIG"
+          test "$(grep -c 's3store:' "$ARCHIVE_S3_CONFIG")" = 2
+          printf '\nfrontend.namespaceRPS.visibility:\n  - value: 100\n' >> evals/config/frontend-archive.yaml
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Go Frontend with Go History publication
+        working-directory: evals
+        env:
+          FRONTEND_IMPL: go
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: |
+          go build -o ../bin/evals ./cmd/evals
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - name: Rust Frontend with Go History publication
+        working-directory: evals
+        env:
+          FRONTEND_IMPL: rust
+          DBNAME: temporal_rust_frontend
+          VISIBILITY_DBNAME: temporal_visibility_rust_frontend
+        run: |
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          ../bin/evals compare ../results/go.json ../results/rust.json
+          for side in go rust; do
+            jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
+              .status == "passed" and (.scenarios | map(.name)) == ["frontend_s3"] and
+              (.services | keys) == ["frontend","history","matching","worker"] and
+              ([.services[].pid] | unique | length) == 4 and
+              (.services | to_entries | all(.[]; (if .key == "frontend" then $side else "go" end) as $impl |
+                .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
+            ' "../results/$side.json"
+          done
+      - if: failure()
+        run: |
+          tail -30 "$RUNNER_TEMP/moto.log" || true
+          grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frontend-s3
+          path: results/*.json

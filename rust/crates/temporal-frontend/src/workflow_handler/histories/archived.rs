@@ -1,4 +1,4 @@
-use temporal_common::archival::{HistoryRequest, read_history_page};
+use temporal_common::archival::HistoryRequest;
 use temporal_common::error::ServiceError;
 use temporal_namespace::archival::ClusterArchival;
 use temporal_persistence::archival::HistoryProvider;
@@ -61,25 +61,17 @@ impl ArchiveReads {
                 "Requested workflow history not found, may have passed retention period.",
             ));
         }
-        let provider = self.provider;
         let first = request.next_page_token.is_empty();
-        let page = tokio::task::spawn_blocking(move || {
-            let directory = provider
-                .resolve(&uri)
-                .map_err(|_| ServiceError::invalid_argument("URI is invalid"))?;
-            let execution = request.execution.expect("validated execution");
-            let read = HistoryRequest {
-                namespace_id: &namespace_id,
-                workflow_id: &execution.workflow_id,
-                run_id: &execution.run_id,
-                close_failover_version: None,
-                next_page_token: (!first).then_some(request.next_page_token.as_ref()),
-                page_size: request.maximum_page_size.into(),
-            };
-            read_history_page(&directory, &read)
-        })
-        .await
-        .map_err(|error| ServiceError::internal(error.to_string()))??;
+        let execution = request.execution.expect("validated execution");
+        let read = HistoryRequest {
+            namespace_id: &namespace_id,
+            workflow_id: &execution.workflow_id,
+            run_id: &execution.run_id,
+            close_failover_version: None,
+            next_page_token: (!first).then_some(request.next_page_token.as_ref()),
+            page_size: request.maximum_page_size.into(),
+        };
+        let page = self.provider.read(uri, read).await?;
         let history = History {
             events: page
                 .batches

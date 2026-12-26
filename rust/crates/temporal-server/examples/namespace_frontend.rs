@@ -27,12 +27,13 @@ impl RemoteFrontends for Local {
     }
 }
 
+#[async_trait]
 impl ArchivalUris for Local {
-    fn validate_history(&self, _: &str) -> Result<(), ServiceError> {
+    async fn validate_history(&self, _: &str) -> Result<(), ServiceError> {
         Err(ServiceError::invalid_argument("archival disabled"))
     }
 
-    fn validate_visibility(&self, _: &str) -> Result<(), ServiceError> {
+    async fn validate_visibility(&self, _: &str) -> Result<(), ServiceError> {
         Err(ServiceError::invalid_argument("archival disabled"))
     }
 }
