@@ -65,14 +65,18 @@ func (c queueReplica) verify(ctx context.Context, want *p.TaskQueueUserData, loa
 			}
 		}
 	}
-	row, err := c.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM task_queue_user_data WHERE namespace_id=decode('%s','hex') AND task_queue_name='%s' AND version=%d", strings.ReplaceAll(c.id, "-", ""), c.queue, root.Version))
+	return c.verifyDisk(ctx, root.Version, want)
+}
+
+func (c queueReplica) verifyDisk(ctx context.Context, version int64, want *p.TaskQueueUserData) error {
+	row, err := c.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM task_queue_user_data WHERE namespace_id=decode('%s','hex') AND task_queue_name='%s' AND version=%d", strings.ReplaceAll(c.id, "-", ""), c.queue, version))
 	if err != nil {
 		return err
 	}
 	payload, err := hex.DecodeString(row)
 	var disk p.TaskQueueUserData
 	if err != nil || row == "" || proto.Unmarshal(payload, &disk) != nil || !proto.Equal(&disk, want) {
-		return fmt.Errorf("%s queue row version %d mismatch: %v", c.name, root.Version, &disk)
+		return fmt.Errorf("%s queue row version %d mismatch: %v", c.name, version, &disk)
 	}
 	return nil
 }
@@ -198,7 +202,14 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 		return err
 	}
 	fmt.Println("queued green, duplicate green, stale blue with standby still blue and propagation deadline")
-	recovery, done := context.WithTimeout(ctx, 90*time.Second)
+	gate := os.Getenv("MATCHING_CHILD_GATE")
+	if gate != "" {
+		if err := os.WriteFile(gate, []byte("/_sys/"+q+"/2"), 0600); err != nil {
+			return err
+		}
+		defer os.Remove(gate)
+	}
+	recovery, done := context.WithTimeout(ctx, 150*time.Second)
 	defer done()
 	wait := make(chan error, 1)
 	go func() { wait <- b.propagation(recovery, prior.Version+1) }()
@@ -206,11 +217,24 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err != nil {
 		return err
 	}
-	if err := <-wait; err != nil {
-		return fmt.Errorf("recovery propagation: %w", err)
-	}
 	if err := probe.sourceCommitted(ctx, "green duplicate and stale blue"); err != nil {
 		return err
+	}
+	if gate != "" {
+		if err := b.checkHeldChild(ctx, prior, green); err != nil {
+			return err
+		}
+		select {
+		case err := <-wait:
+			return fmt.Errorf("propagation returned before child release: %v", err)
+		default:
+		}
+		if err := os.Remove(gate); err != nil {
+			return err
+		}
+	}
+	if err := <-wait; err != nil {
+		return fmt.Errorf("recovery propagation: %w", err)
 	}
 	if letters, err := deadLetters(ctx, standby.conn); err != nil || len(letters) != 0 {
 		return fmt.Errorf("standby DLQ %v: %v", letters, err)
@@ -218,6 +242,7 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err := b.verify(ctx, green, true); err != nil {
 		return err
 	}
+	fmt.Println("standby propagation recovered on all six loaded partitions and disk")
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
 		return err
 	}
@@ -248,4 +273,41 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	fmt.Printf("%s Matching delivered recovered green run %s on promoted standby\n", os.Getenv("RESTORE_RUST_PEERS"), run.RunId)
 	_, err = standby.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: task.WorkflowExecution, Reason: "dispatch verified"})
 	return err
+}
+
+// Only the standby workflow child /2 is held. An unloaded partition would be
+// skipped by propagation, so require every partition to already be resident.
+func (c queueReplica) checkHeldChild(ctx context.Context, prior *p.VersionedTaskQueueUserData, green *p.TaskQueueUserData) error {
+	var version int64
+	check := func(ctx context.Context) error {
+		root, err := c.read(ctx, 0, enums.TASK_QUEUE_TYPE_WORKFLOW, true)
+		if err != nil || root.GetVersion() <= prior.Version || !proto.Equal(root.GetData(), green) {
+			return fmt.Errorf("expected green root after acknowledgment, got %v: %v", root, err)
+		}
+		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+			for i := 0; i < 3; i++ {
+				want := root
+				if kind == enums.TASK_QUEUE_TYPE_WORKFLOW && i == 2 {
+					want = prior
+				}
+				got, err := c.read(ctx, i, kind, true)
+				if err != nil || !proto.Equal(got, want) {
+					return fmt.Errorf("held child check %v/%d got %v want %v: %v", kind, i, got, want, err)
+				}
+			}
+		}
+		version = root.Version
+		return c.verifyDisk(ctx, version, green)
+	}
+	if err := awaitRestore(ctx, "five green caches and green disk, only workflow child 2 blue", check); err != nil {
+		return err
+	}
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := c.propagation(short, version)
+	if status.Code(err) != codes.DeadlineExceeded {
+		return fmt.Errorf("propagation with one lagging child at %d targeting %d: %v", prior.Version, version, err)
+	}
+	fmt.Printf("child 2 at %d blocked propagation to %d until deadline\n", prior.Version, version)
+	return check(ctx)
 }

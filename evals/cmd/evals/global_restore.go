@@ -177,6 +177,21 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if os.Getenv("MATCHING_XDC") == "true" {
+		if mode == "go-rust" || mode == "rust-go" {
+			if (mode == "go-rust") == (offset != 0) {
+				mode = "matching"
+			} else {
+				mode = "go"
+			}
+		}
+		gate := os.Getenv("MATCHING_CHILD_GATE")
+		if offset == 0 {
+			gate = ""
+		}
+		c.env = append(c.env, "MATCHING_CHILD_GATE="+gate)
+		fmt.Printf("%s Matching mode=%s child gate=%t\n", c.name, mode, gate != "")
+	}
 	if mode == "sender-rust" {
 		mode = "history"
 	}
