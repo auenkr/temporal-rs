@@ -169,6 +169,22 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 	initial := &compute.ComputeConfig{ScalingGroups: map[string]*compute.ComputeConfigScalingGroup{"proof": {
 		Provider: provider, Scaler: &compute.ComputeScaler{Type: "no-sync"}, TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW},
 	}}}
+	proposal := &wf.ValidateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, Identity: identity,
+		ComputeConfigScalingGroups: map[string]*compute.ComputeConfigScalingGroupUpdate{"proof": {ScalingGroup: initial.ScalingGroups["proof"]}}}
+	_, err = service.ValidateWorkerDeploymentVersionComputeConfig(ctx, proposal)
+	if err != nil {
+		list, listErr := service.ListWorkflowExecutions(ctx, &wf.ListWorkflowExecutionsRequest{Namespace: ns, Query: "TemporalNamespaceDivision = 'TemporalWorkerControllerInstance'"})
+		fmt.Printf("controller list: %v %v\n", list, listErr)
+		for _, item := range list.GetExecutions() {
+			page, historyErr := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: item.Execution})
+			fmt.Printf("controller history: %v\n", historyErr)
+			for _, event := range page.GetHistory().GetEvents() {
+				fmt.Printf("controller event: %v\n", event)
+			}
+		}
+		return fmt.Errorf("new controller: %w", err)
+	}
+	fmt.Println("REPORT new-controller=validated")
 	_, err = service.CreateWorkerDeploymentVersion(ctx, &wf.CreateWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, RequestId: "create-version", ComputeConfig: initial})
 	if err != nil {
 		return fmt.Errorf("version: %w", err)

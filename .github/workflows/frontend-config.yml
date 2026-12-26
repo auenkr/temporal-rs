@@ -50,6 +50,10 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
+          go mod download go.temporal.io/auto-scaled-workers
+          module=$(go list -m -f '{{.Dir}}' go.temporal.io/auto-scaled-workers)
+          grep -rn -E 'ValidateWorkerControllerInstanceSpec|PollWorkflowExecutionHistory|GetWorkflowExecutionHistory|ValidateWorkflow|RegisterWorkflow' "$module/wci" --include='*.go' | grep -v _test.go | head -80
+          grep -rn -B8 -A55 'GetWorkflowExecutionHistory(ctx\|GetWorkflowExecutionHistory(.*Context\|PollWorkflowExecutionHistory(' "$module/wci/client" --include='*.go' | head -90 || true
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cp ../evals/config/frontend-reporting.yaml "$DYNAMIC_CONFIG"
