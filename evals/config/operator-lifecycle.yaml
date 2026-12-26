@@ -5,7 +5,7 @@ frontend.enableNamespaceSoftDelete:
 frontend.namespaceRestoreConvergenceWait:
   - value: 45s
 frontend.deleteNamespaceNamespaceDeleteDelay:
-  - value: 2h
+  - value: 4s
 frontend.deleteNamespaceDeleteActivityRPS:
   - value: 37
 frontend.deleteNamespaceDeletePageSize:
