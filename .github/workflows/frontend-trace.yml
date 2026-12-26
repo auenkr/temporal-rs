@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_history]
         default: suite
       strict:
         type: boolean
@@ -72,7 +72,7 @@ jobs:
       - name: Inventory pinned descriptors and build traced client
         working-directory: evals
         run: |
-          gofmt -d internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
+          gofmt -d internal/scenarios/frontend_history.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
           test ! -s "$RUNNER_TEMP/activity.diff"
           mkdir -p "$RESULTS"
           go mod download google.golang.org/grpc
@@ -103,7 +103,7 @@ jobs:
           set -eo pipefail
           source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_history); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
@@ -131,6 +131,17 @@ jobs:
             done
             ../bin/evals compare "$dir/go/result.json" "$dir/rust/result.json"
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout || $scenario == frontend_config ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
+            if [[ $scenario == frontend_history ]]; then
+              for side in go rust; do
+                grep '^HISTORY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/history.txt"
+                grep -E '/(GetWorkflowExecutionHistoryReverse|ListOpenWorkflowExecutions|ListClosedWorkflowExecutions|ScanWorkflowExecutions|RespondWorkflowTaskFailed)[[:space:]]' "$dir/$side/calls.tsv" | sort -u > "$dir/$side/history.tsv"
+                for code in OK InvalidArgument; do
+                  test "$(awk -v code="$code" '$3==code {print $2}' "$dir/$side/history.tsv" | sort -u | wc -l)" = 5
+                done
+              done
+              diff -u "$dir/"{go,rust}/history.txt
+              diff -u "$dir/"{go,rust}/history.tsv
+            fi
             if [[ $scenario == frontend_activity ]]; then
               for side in go rust; do
                 grep '^ACTIVITY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/terminal.txt"
