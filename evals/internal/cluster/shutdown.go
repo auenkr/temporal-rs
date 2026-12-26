@@ -10,7 +10,8 @@ import (
 )
 
 func (c *Cluster) waitForExit(service string, p *process, started time.Time) error {
-	trace := service == "history" && c.cfg.Impl[service] == Go && os.Getenv("EVALS_SCENARIO") == "heartbeat_graceful"
+	goHistory := service == "history" && c.cfg.Impl[service] == Go
+	trace := goHistory && os.Getenv("EVALS_SCENARIO") == "heartbeat_graceful"
 	var sample <-chan time.Time
 	if trace {
 		sample = time.After(3 * time.Second)
@@ -18,7 +19,13 @@ func (c *Cluster) waitForExit(service string, p *process, started time.Time) err
 			fmt.Printf("history SIGTERM frontend=%s matching=%s pid=%d elapsed=%s exit=%s log=%s\n", c.cfg.Impl["frontend"], c.cfg.Impl["matching"], p.cmd.Process.Pid, time.Since(started), p.cmd.ProcessState, p.logPath)
 		}()
 	}
-	deadline := time.After(stopTimeout)
+	timeout := stopTimeout
+	if goHistory {
+		// Ringpop serviceResolver.Stop can hold listenerLock while waiting a
+		// minute for refreshRingWorker. Allow Go to release it and exit itself.
+		timeout = time.Minute + 15*time.Second
+	}
+	deadline := time.After(timeout)
 	for {
 		select {
 		case <-p.done:
@@ -42,7 +49,7 @@ func (c *Cluster) waitForExit(service string, p *process, started time.Time) err
 				_ = p.cmd.Process.Kill()
 				<-p.done
 			}
-			return fmt.Errorf("%s failed to exit within %s of SIGTERM", service, stopTimeout)
+			return fmt.Errorf("%s failed to exit within %s of SIGTERM", service, timeout)
 		}
 	}
 }
