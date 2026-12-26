@@ -1,0 +1,44 @@
+name: History archival cross-read
+on:
+  push:
+    paths:
+      - go
+      - evals/archival/**
+      - rust/crates/temporal-common/src/archival.rs
+      - rust/crates/temporal-common/tests/archival.rs
+      - .github/workflows/history-archival.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - run: |
+          export ARCHIVE_DIR=$(mktemp -d)
+          trap 'rm -rf "$ARCHIVE_DIR"' EXIT
+          source="$PWD/evals/archival/testdata/history_test.go"
+          target="$PWD/go/common/archiver/filestore/rust_history_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          compare() {
+            (cd go && go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustHistoryPage$' ./common/archiver/filestore)
+          }
+          compare
+          test -s "$ARCHIVE_DIR/go.token"
+          (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-common --test archival -- --ignored)
+          test -s "$ARCHIVE_DIR/rust.token"
+          READ_RUST=yes compare
+          (cd rust && cargo fmt -p temporal-common --check)
+          test -z "$(gofmt -l "$source")"
