@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_history, frontend_throttle, frontend_quota]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_history, frontend_throttle, frontend_quota, frontend_rejoin]
         default: suite
       strict:
         type: boolean
@@ -72,7 +72,7 @@ jobs:
       - name: Inventory pinned descriptors and build traced client
         working-directory: evals
         run: |
-          gofmt -d internal/cluster/frontend_peer.go internal/scenarios/frontend_quota.go internal/scenarios/frontend_throttle.go internal/scenarios/frontend_history.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
+          gofmt -d internal/scenarios/frontend_rejoin.go internal/cluster/frontend_peer.go internal/scenarios/frontend_quota.go internal/scenarios/frontend_throttle.go internal/scenarios/frontend_history.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
           test ! -s "$RUNNER_TEMP/activity.diff"
           mkdir -p "$RESULTS"
           go mod download google.golang.org/grpc
@@ -106,7 +106,7 @@ jobs:
           if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_history frontend_throttle frontend_quota); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
-            if [[ $scenario == frontend_quota ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-quota-pair.yaml"; fi
+            if [[ $scenario == frontend_quota || $scenario == frontend_rejoin ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-quota-pair.yaml"; fi
             if [[ $scenario == frontend_throttle ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-throttle.yaml"; fi
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
@@ -121,6 +121,7 @@ jobs:
             dir="$RESULTS/pairs/$scenario"
             for side in go rust; do
               export FRONTEND_IMPL="$side" FRONTEND_TRACE_DIR="$dir/$side"
+              if [[ $scenario == frontend_rejoin ]]; then export FRONTEND_PEER_IMPL="$side"; fi
               mkdir -p "$FRONTEND_TRACE_DIR"
               frontend_databases "$scenario" "$side"
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -133,6 +134,9 @@ jobs:
             done
             ../bin/evals compare "$dir/go/result.json" "$dir/rust/result.json"
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout || $scenario == frontend_config ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
+            if [[ $scenario == frontend_rejoin ]]; then
+              bash scripts/frontend-rejoin.sh "$dir"
+            fi
             if [[ $scenario == frontend_quota ]]; then
               for side in go rust; do
                 grep '^QUOTA ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/quota.txt"

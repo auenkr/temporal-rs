@@ -6,7 +6,10 @@ import sys
 out, scenario, pid = sys.argv[1:]
 proc = Path('/proc') / pid
 exe = (proc / 'exe').resolve(strict=True)
-expected = Path(os.environ[os.environ['FRONTEND_IMPL'].upper() + '_SERVER'])
+impl = 'FRONTEND_IMPL'
+if scenario == 'frontend_quota_peer' and os.environ.get('EVALS_SCENARIO') == 'frontend_rejoin':
+    impl = 'FRONTEND_PEER_IMPL'
+expected = Path(os.environ[os.environ[impl].upper() + '_SERVER'])
 args = (proc / 'cmdline').read_bytes().split(b'\0')
 expected_args = [b'--allow-no-auth', b'start', b'--service', b'frontend', b'']
 if scenario.startswith('admin_remote/') and os.getenv('ADMIN_TRACE_CONFIG'):

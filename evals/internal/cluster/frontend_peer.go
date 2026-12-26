@@ -14,11 +14,19 @@ import (
 const FrontendPeer = "127.0.0.1:7333"
 
 func (c *Cluster) StartFrontendPeer(ctx context.Context) (*Cluster, error) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "frontend_quota" || os.Getenv("FRONTEND_TRACE_DIR") == "" {
+	scenario := os.Getenv("EVALS_SCENARIO")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "frontend_quota" && scenario != "frontend_rejoin") || os.Getenv("FRONTEND_TRACE_DIR") == "" {
 		return nil, fmt.Errorf("frontend quota requires disposable Actions trace")
 	}
 	cfg := c.cfg
-	cfg.Impl = map[string]string{"frontend": c.cfg.Impl["frontend"]}
+	impl := c.cfg.Impl["frontend"]
+	if scenario == "frontend_rejoin" {
+		impl = os.Getenv("FRONTEND_PEER_IMPL")
+		if impl != Go && impl != Rust {
+			return nil, fmt.Errorf("unknown Frontend peer %q", impl)
+		}
+	}
+	cfg.Impl = map[string]string{"frontend": impl}
 	cfg.LogDir = filepath.Join(cfg.LogDir, "peer")
 	cfg.Env = append(append([]string{}, cfg.Env...), "FRONTEND_GRPC_PORT=7333", "FRONTEND_HTTP_PORT=7343", "FRONTEND_MEMBERSHIP_PORT=7033")
 	if err := os.MkdirAll(cfg.LogDir, 0o755); err != nil {
@@ -55,4 +63,22 @@ func (c *Cluster) CheckFrontendPair(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "python3", "scripts/frontend-proof.py", os.Getenv("FRONTEND_TRACE_DIR"), "frontend_quota_peer", fmt.Sprint(c.PIDs()["frontend"]))
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// ExitFrontendPeer waits for a clean process exit and the primary's one-member ring.
+func (c *Cluster) ExitFrontendPeer(ctx context.Context, peer *Cluster) error {
+	if err := peer.StopService("frontend"); err != nil {
+		return err
+	}
+	return c.waitFor(ctx, c.probe)
+}
+
+func (c *Cluster) RejoinFrontendPeer(ctx context.Context) error {
+	if len(c.processes) != 0 || len(c.cfg.Impl) != 1 || c.cfg.Impl["frontend"] == "" {
+		return fmt.Errorf("expected stopped Frontend peer")
+	}
+	if err := c.launch("frontend"); err != nil {
+		return err
+	}
+	return c.waitFor(ctx, c.CheckFrontendPair)
 }

@@ -197,7 +197,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}
 	env := &scenarios.Env{Cluster: c}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_quota" && focus != "frontend_gateway" && focus != "frontend_roles" && focus != "frontend_lifecycle" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_rejoin" && focus != "frontend_quota" && focus != "frontend_gateway" && focus != "frontend_roles" && focus != "frontend_lifecycle" {
 		env, err = scenarios.SetupNamespace(ctx, c, namespace)
 		if err != nil {
 			return fmt.Errorf("set up scenarios: %w", err)
@@ -365,6 +365,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "frontend_archive" {
 		selected = []scenarios.Scenario{scenarios.FrontendArchive}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_rejoin" {
+		selected = []scenarios.Scenario{scenarios.FrontendRejoin}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_quota" {
 		selected = []scenarios.Scenario{scenarios.FrontendQuota}
 	}
@@ -515,7 +518,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	for range iterations {
-		iterationCtx, cancel := context.WithTimeout(ctx, scenarioTimeout)
+		timeout := scenarioTimeout
+		if scenario.Name == "frontend_rejoin" {
+			timeout = 6 * time.Minute
+		}
+		iterationCtx, cancel := context.WithTimeout(ctx, timeout)
 		started := time.Now()
 		err := scenario.Run(iterationCtx, env)
 		cancel()

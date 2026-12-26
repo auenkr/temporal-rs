@@ -59,7 +59,7 @@ var FrontendQuota = Scenario{Name: "frontend_quota", Once: true, Run: func(ctx c
 		// Both hosts must consume their shares inside a single refill interval.
 		burst, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 		for _, i := range []int{round, 1 - round} {
-			if err := quotaReads(burst, hosts[i], env.Namespace); err != nil {
+			if err := quotaReads(burst, hosts[i], env.Namespace, 2); err != nil {
 				cancel()
 				return fmt.Errorf("round %d host %d: %w", round, i, err)
 			}
@@ -73,11 +73,11 @@ var FrontendQuota = Scenario{Name: "frontend_quota", Once: true, Run: func(ctx c
 	return peer.CheckFrontendPair(ctx)
 }}
 
-func quotaReads(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
-	for i := range 3 {
+func quotaReads(ctx context.Context, api wf.WorkflowServiceClient, ns string, capacity int) error {
+	for i := 0; i <= capacity; i++ {
 		var h, t metadata.MD
 		_, err := api.ScanWorkflowExecutions(ctx, &wf.ScanWorkflowExecutionsRequest{Namespace: ns}, grpc.Header(&h), grpc.Trailer(&t))
-		if i == 2 {
+		if i == capacity {
 			if err := quotaError(err, h, t, enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, "namespace rate limit exceeded"); err != nil {
 				return err
 			}
