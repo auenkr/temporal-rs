@@ -3,6 +3,8 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -54,14 +56,26 @@ func (pending *pendingUpdate) checkAccepted(ctx context.Context, env *Env) error
 }
 
 func (pending *pendingUpdate) complete(ctx context.Context, env *Env) error {
-	if err := pending.checkAccepted(ctx, env); err != nil {
-		return err
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := pending.checkAccepted(ctx, env)
+		if err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), "dial tcp 127.0.0.1:7234: connect: connection refused") || time.Now().After(deadline) {
+			return fmt.Errorf("poll after takeover: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	options := pending.options
 	options.Args = []any{99}
 	retry, err := env.Client.UpdateWorkflow(ctx, options)
 	if err != nil {
-		return err
+		return fmt.Errorf("retry accepted ID: %w", err)
 	}
 	if err := pending.checkAccepted(ctx, env); err != nil {
 		return err
@@ -72,7 +86,7 @@ func (pending *pendingUpdate) complete(ctx context.Context, env *Env) error {
 	for _, handle := range []client.WorkflowUpdateHandle{pending.handle, retry} {
 		var value int
 		if err := handle.Get(ctx, &value); err != nil {
-			return err
+			return fmt.Errorf("poll completion: %w", err)
 		}
 		if err := equal("recovered update result", value, 2); err != nil {
 			return err
