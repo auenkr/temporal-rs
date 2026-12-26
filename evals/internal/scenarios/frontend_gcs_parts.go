@@ -62,7 +62,7 @@ func checkGCSParts(ctx context.Context, service wf.WorkflowServiceClient, namesp
 		return err
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("delete GCS part: %s", response.Status)
 	}
 	for _, cursor := range []string{partBoundaries[1], partBoundaries[2]} {
