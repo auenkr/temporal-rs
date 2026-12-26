@@ -3,8 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
- "time"
-
+	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -23,7 +22,7 @@ func SchedulerBufferOne(original string) Scenario {
 	return schedulerScenario(original, "scheduler_buffer_one")
 }
 func SchedulerMixed(original string) []Scenario {
-return []Scenario{schedulerScenario(original,"scheduler_mixed_skip"),schedulerScenario(original,"scheduler_mixed_buffer")}
+	return []Scenario{schedulerScenario(original, "scheduler_mixed_skip"), schedulerScenario(original, "scheduler_mixed_buffer")}
 }
 func bufferedWorkflow(ctx workflow.Context, input string) (string, error) {
 	return input + ":" + workflow.GetInfo(ctx).WorkflowExecution.ID, nil
@@ -33,19 +32,21 @@ func bufferedWorkflow(ctx workflow.Context, input string) (string, error) {
 func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, owner, recovery, name string) error {
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
-	buffer,skip:=enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,enumspb.SCHEDULE_OVERLAP_POLICY_SKIP
- policies:=[]enumspb.ScheduleOverlapPolicy{buffer,buffer,buffer}
- deferredIndex:=1
- switch name {
- case "scheduler_mixed_skip":
- // A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
- policies=[]enumspb.ScheduleOverlapPolicy{skip,skip,buffer,skip,buffer};deferredIndex=2
- case "scheduler_mixed_buffer":
- // Neither later SKIP nor BUFFER_ONE can displace the first waiting trigger.
- policies=[]enumspb.ScheduleOverlapPolicy{buffer,skip,skip,buffer,buffer,skip};deferredIndex=3
- }
- skipped:=int64(len(policies)-2)
- s.Schedule.Policies.OverlapPolicy = buffer
+	buffer, skip := enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE, enumspb.SCHEDULE_OVERLAP_POLICY_SKIP
+	policies := []enumspb.ScheduleOverlapPolicy{buffer, buffer, buffer}
+	deferredIndex := 1
+	switch name {
+	case "scheduler_mixed_skip":
+		// A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
+		policies = []enumspb.ScheduleOverlapPolicy{skip, skip, buffer, skip, buffer}
+		deferredIndex = 2
+	case "scheduler_mixed_buffer":
+		// Neither later SKIP nor BUFFER_ONE can displace the first waiting trigger.
+		policies = []enumspb.ScheduleOverlapPolicy{buffer, skip, skip, buffer, buffer, skip}
+		deferredIndex = 3
+	}
+	skipped := int64(len(policies) - 2)
+	s.Schedule.Policies.OverlapPolicy = buffer
 	target := s.Schedule.Action.GetStartWorkflow()
 	target.WorkflowType.Name = "completeWorkflow"
 	dc := converter.GetDefaultDataConverter()
@@ -56,16 +57,23 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	target.Input = input
 	var batch []*schedulespb.BufferedStart
 	now := time.Now().UTC().Truncate(time.Second)
-	for n,policy:=range policies {
+	for n, policy := range policies {
 		t := now.Add(time.Duration(n-len(policies)) * time.Second)
 		at := timestamppb.New(t)
 		batch = append(batch, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
 	}
 	seed.State.InvokerState.BufferedStarts = batch
- starts:=[]*schedulespb.BufferedStart{batch[0],batch[deferredIndex]}
- counts:=func(actions int64)error{
- _,root,err:=schedulerRoot(ctx,ns,id,true);if err!=nil{return err};if root.GetInfo().GetActionCount()!=actions || root.GetInfo().GetOverlapSkipped()!=skipped{return fmt.Errorf("persisted counts want actions=%d skipped=%d got %v",actions,skipped,root.GetInfo())};return nil
- }
+	starts := []*schedulespb.BufferedStart{batch[0], batch[deferredIndex]}
+	counts := func(actions int64) error {
+		_, root, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		if root.GetInfo().GetActionCount() != actions || root.GetInfo().GetOverlapSkipped() != skipped {
+			return fmt.Errorf("persisted counts want actions=%d skipped=%d got %v", actions, skipped, root.GetInfo())
+		}
+		return nil
+	}
 	var first, second string
 	var done *schedulerpb.InvokerState
 	env.Cluster.HoldSchedulerReply = true
@@ -95,9 +103,13 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 			if first == "" || !env.Cluster.SchedulerReplyHeld(a.RequestId, a.WorkflowId, first) {
 				return fmt.Errorf("waiting for first reply %v", i)
 			}
-			if a.OverlapPolicy!=starts[0].OverlapPolicy || b.OverlapPolicy!=starts[1].OverlapPolicy{return fmt.Errorf("wrong retained policies %v",i)}
- if err:=counts(0);err!=nil{return err}
- pending, waiting = a, b
+			if a.OverlapPolicy != starts[0].OverlapPolicy || b.OverlapPolicy != starts[1].OverlapPolicy {
+				return fmt.Errorf("wrong retained policies %v", i)
+			}
+			if err := counts(0); err != nil {
+				return err
+			}
+			pending, waiting = a, b
 			return singleSchedulerTarget(ctx, ns, id)
 		}); err != nil {
 			return err
@@ -108,8 +120,10 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		if err := replaceSchedulerOwner(ctx, env, ns, id, pending, first, owner, recovery, waiting); err != nil {
 			return err
 		}
-		if err:=counts(0);err!=nil{return err}
- if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
+		if err := counts(0); err != nil {
+			return err
+		}
+		if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
 			return err
 		}
 		return eventually(ctx, 40*time.Second, func() error {
@@ -131,7 +145,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	for phase, impl := range []string{recovery, recovery, cluster.Go} {
 		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
- if err:=counts(1);err!=nil{return err}
+				if err := counts(1); err != nil {
+					return err
+				}
 				if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 					return err
 				}
@@ -161,11 +177,13 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				if a.RunId != first || b.RunId == "" || b.RunId == first || a.RequestId != starts[0].RequestId || b.RequestId != starts[1].RequestId || !proto.Equal(b.DesiredTime, a.GetCompleted().GetCloseTime()) || a.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || !a.HasCallback || !b.HasCallback {
 					return fmt.Errorf("order %v", i)
 				}
-				if done != nil && (!proto.Equal(done.BufferedStarts[0],a)|| !proto.Equal(done.BufferedStarts[1], b)) {
+				if done != nil && (!proto.Equal(done.BufferedStarts[0], a) || !proto.Equal(done.BufferedStarts[1], b)) {
 					return fmt.Errorf("changed completed action %v", i)
 				}
-				if err:=counts(2);err!=nil{return err}
- done = i
+				if err := counts(2); err != nil {
+					return err
+				}
+				done = i
 				second = b.RunId
 				return schedulerTargetCount(ctx, ns, id, 2)
 			}); err != nil {
@@ -199,7 +217,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					return fmt.Errorf("Go counts/order %v", info)
 				}
 			}
-			fmt.Printf("scheduler buffer batch=%s skipped=%d deferredIndex=%d from=%s to=%s phase=%d first=%s second=%s executions=2 ordered=true payloads=true\n", name,skipped,deferredIndex,owner, recovery, phase, first, second)
+			fmt.Printf("scheduler buffer batch=%s skipped=%d deferredIndex=%d from=%s to=%s phase=%d first=%s second=%s executions=2 ordered=true payloads=true\n", name, skipped, deferredIndex, owner, recovery, phase, first, second)
 			return nil
 		})
 		if err != nil {

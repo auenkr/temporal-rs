@@ -27,15 +27,18 @@ func SchedulerMigration(original string) Scenario {
 // The schedule workflow ID may have a timestamp suffix. Query authoritative
 // executions as well as the asynchronously updated public schedule listing.
 func migrationRows(ctx context.Context, ns, id string) (string, *schedulerpb.SchedulerState, error) {
-	return schedulerRoot(ctx,ns,id,false)
+	return schedulerRoot(ctx, ns, id, false)
 }
+
 // Paused migration must also detect unintended targets. Active trials count those separately.
-func schedulerRoot(ctx context.Context,ns,id string,exact bool)(string,*schedulerpb.SchedulerState,error){
- cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
+func schedulerRoot(ctx context.Context, ns, id string, exact bool) (string, *schedulerpb.SchedulerState, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	query:=`SELECT e.workflow_id,encode(e.run_id,'hex'),encode(c.data,'hex') FROM executions e LEFT JOIN chasm_node_maps c ON e.shard_id=c.shard_id AND e.namespace_id=c.namespace_id AND e.workflow_id=c.workflow_id AND e.run_id=c.run_id AND octet_length(c.chasm_path)=0 WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND starts_with(e.workflow_id,:'wid');`
- if exact {query=strings.Replace(query,"starts_with(e.workflow_id,:'wid')","e.workflow_id=:'wid'",1)}
- cmd.Stdin=strings.NewReader(query)
+	query := `SELECT e.workflow_id,encode(e.run_id,'hex'),encode(c.data,'hex') FROM executions e LEFT JOIN chasm_node_maps c ON e.shard_id=c.shard_id AND e.namespace_id=c.namespace_id AND e.workflow_id=c.workflow_id AND e.run_id=c.run_id AND octet_length(c.chasm_path)=0 WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND starts_with(e.workflow_id,:'wid');`
+	if exact {
+		query = strings.Replace(query, "starts_with(e.workflow_id,:'wid')", "e.workflow_id=:'wid'", 1)
+	}
+	cmd.Stdin = strings.NewReader(query)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", nil, fmt.Errorf("inspect migrations: %w %s", err, out)
