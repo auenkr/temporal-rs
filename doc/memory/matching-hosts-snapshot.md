@@ -72,3 +72,21 @@ history checks. Each pairing had 146 successful schedules and no duplicate OK.
 This demonstrates an incomplete read during dispatch without loss. The
 control does not reproduce the original estimate timing or prove the cause
 of that particular estimate. Keep the unmodified original failure for comparison.
+
+## Teardown integration `843ef0dd42ae902086b6cffbad4534e1666f40bd`
+
+All eight focused runs passed. Poll restart 51970647977, force 51970650420,
+polls 51970653663, dispatch 51970656271, stream 51970659048, recovery
+51970661660, replication 51970664295 and hosts 51970666931. Each host
+pairing recorded 146 successful schedules and zero duplicate successes.
+Additional Unavailable attempts without receipts numbered 14 Go/Go, 0
+Rust/Rust, 6 Go/Rust and 11 Rust/Go.
+
+With describe 51970361425 and combined 51970392019, gate 51973089915
+correctly failed at 42/44 on both sides. QueryWorkflow and
+RespondQueryTaskCompleted need the broad trace. Broad 51970398443 failed
+in restart_matching_with_backlog. Activity deadline mode returned empty
+DeadlineExceeded after 9.259 ms with an 8 ms deadline, while OK and cancel
+modes also returned the requested codes. The fixture additionally requires
+ctx.Err() to be non-nil at the instant of checking. The artifact does not
+record that value. No broad retry or override by M5.
