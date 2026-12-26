@@ -29,7 +29,14 @@ case "$1" in
       done
       docker exec "m1-db$n" cqlsh -e 'describe cluster'
     done
-    if [[ ${RPC_QUORUM:-} == true ]]; then exit 0; fi
+    if [[ ${RPC_QUORUM:-} == true ]]; then
+      # Three JVMs share a runner. Allow the first Paxos writes to finish during startup.
+      for n in 1 2 3; do
+        docker exec "m1-db$n" nodetool settimeout cascontention 8000
+        docker exec "m1-db$n" nodetool settimeout write 8000
+      done
+      exit 0
+    fi
     docker exec m1-db1 cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':3};"
     sed -n '/^CREATE TABLE cluster_metadata_info /,/};/p; /^CREATE TABLE cluster_membership$/,/};/p; /^CREATE INDEX cm_/p' go/schema/cassandra/temporal/schema.cql | docker exec -i m1-db1 cqlsh -k matching_test
     ;;
