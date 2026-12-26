@@ -11,7 +11,9 @@ import (
 )
 
 func main() {
-	fmt.Printf("\n%s:\n  - value: true\n    constraints:\n      namespace: commands-enabled\n  - value: false\n    constraints:\n      namespace: commands-disabled\n", dynamicconfig.WorkerCommandsEnabled.Key())
+	for _, key := range []string{string(dynamicconfig.WorkerCommandsEnabled.Key()), string(dynamicconfig.WorkflowRulesAPIsEnabled.Key())} {
+		fmt.Printf("\n%s:\n  - value: true\n    constraints:\n      namespace: commands-enabled\n  - value: false\n    constraints:\n      namespace: commands-disabled\n", key)
+	}
 	fixture := provider.TestInvokeComputeProviderValidComputeProvider()
 	data, err := proto.Marshal(fixture)
 	if err != nil {

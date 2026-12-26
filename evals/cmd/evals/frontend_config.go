@@ -250,7 +250,11 @@ func limitedFrontend(ctx context.Context, conn *grpc.ClientConn, ns string) erro
 			case unknown:
 				want = serviceerror.NewNamespaceNotFound(name)
 			}
-			check(name+"/"+method, got, want)
+			label := name
+			if name == ns {
+				label = "default"
+			}
+			check(label+"/"+method, got, want)
 		}
 		deprecated := serviceerror.NewUnimplemented("Deployments are deprecated and no longer supported, use Worker Deployments instead")
 		_, err := client.DescribeDeployment(ctx, &wf.DescribeDeploymentRequest{Namespace: name})
@@ -265,6 +269,8 @@ func limitedFrontend(ctx context.Context, conn *grpc.ClientConn, ns string) erro
 		reject("ListDeployments", err, deprecated)
 		_, err = client.FetchWorkerConfig(ctx, &wf.FetchWorkerConfigRequest{Namespace: name})
 		reject("FetchWorkerConfig", err, serviceerror.NewUnimplemented("FetchWorkerConfig command is not enabled."))
+		_, err = client.TriggerWorkflowRule(ctx, &wf.TriggerWorkflowRuleRequest{Namespace: name})
+		reject("TriggerWorkflowRule", err, serviceerror.NewUnimplemented("method TriggerWorkflowRule not supported"))
 		update := serviceerror.NewUnimplemented("UpdateWorkerConfig command is not enabled.")
 		missing := update
 		if name != disabled {
