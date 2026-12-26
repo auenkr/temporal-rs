@@ -25,13 +25,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func MatchingHosts(peer *cluster.Cluster) Scenario {
-	return Scenario{Name: "matching_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
-		return e.matchingHosts(ctx, peer)
+func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
+	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
+		return e.matchingHosts(ctx, peer, scenario == "matching_eviction")
 	}}
 }
 
-func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
+func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool) error {
 	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
 	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -76,11 +76,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	}
 	// List hashes the supplied root name verbatim. Ask both resolvers for
 	// the actual default RoutingKey, then independently check local loads.
-	route := func(name string, part int) (string, error) {
+	route := func(name string, part int, kind enums.TaskQueueType) (string, error) {
 		if part != 0 {
 			name = fmt.Sprintf("/_sys/%s/%d", name, part)
 		}
-		key := fmt.Sprintf("%s:%s:1", id, name)
+		key := fmt.Sprintf("%s:%s:%d", id, name, kind)
 		var owner string
 		for addr, svc := range hosts {
 			r, err := svc.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: e.Namespace, NamespaceId: id, TaskQueue: &tq.TaskQueue{Name: key}})
@@ -100,7 +100,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err := eventually(ctx, 45*time.Second, func() error {
 		name = "hosts-" + uuid.NewString()
 		for i := range owners {
-			owners[i], err = route(name, i)
+			owners[i], err = route(name, i, enums.TASK_QUEUE_TYPE_WORKFLOW)
 			if err != nil {
 				return err
 			}
@@ -158,7 +158,47 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	peer.Kill()
+	var polls []evictionPoll
+	if graceful {
+		bounded, cancel := context.WithTimeout(ctx, 40*time.Second)
+		defer cancel()
+		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_NEXUS} {
+			probe := pollProbe{service: hosts[second], namespace: e.Namespace, ns: id, kind: kind}
+			if err := eventually(bounded, 10*time.Second, func() error {
+				probe.queue = &tq.TaskQueue{Name: "evict-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
+				owner, err := route(probe.queue.Name, 0, kind)
+				if err != nil {
+					return err
+				}
+				return equal("departing owner", owner, second)
+			}); err != nil {
+				return err
+			}
+			poll := evictionPoll{probe: probe, id: uuid.NewString(), worker: uuid.NewString()}
+			poll.result, err = probe.start(bounded, poll.id, poll.worker)
+			if err != nil {
+				return fmt.Errorf("register %s on peer: %w", kind, err)
+			}
+			polls = append(polls, poll)
+		}
+		for _, poll := range polls {
+			select {
+			case err := <-poll.result:
+				return fmt.Errorf("%s ended before SIGTERM: %v", poll.probe.kind, err)
+			default:
+			}
+		}
+		if err := peer.StopService("matching"); err != nil {
+			return err
+		}
+		for _, poll := range polls {
+			if err := awaitEmptyPoll(poll.result); err != nil {
+				return fmt.Errorf("%s during eviction: %w", poll.probe.kind, err)
+			}
+		}
+	} else {
+		peer.Kill()
+	}
 	delete(hosts, second)
 	if err := membership(1); err != nil {
 		return err
@@ -166,9 +206,25 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
 		return err
 	}
+	for _, poll := range polls {
+		probe := poll.probe
+		if err := eventually(ctx, 30*time.Second, func() error {
+			owner, err := route(probe.queue.Name, 0, probe.kind)
+			if err != nil {
+				return err
+			}
+			return equal("surviving owner", owner, primary)
+		}); err != nil {
+			return err
+		}
+		if err := poll.retry(ctx, hosts[primary]); err != nil {
+			return fmt.Errorf("retry %s: %w", probe.kind, err)
+		}
+		fmt.Printf("%s %s %s -> %s: SIGTERM empty OK, retry registered and canceled OK\n", probe.kind, probe.queue.Name, second, primary)
+	}
 	if err := eventually(ctx, 30*time.Second, func() error {
 		for i := range owners {
-			owners[i], err = route(name, i)
+			owners[i], err = route(name, i, enums.TASK_QUEUE_TYPE_WORKFLOW)
 			if err != nil {
 				return err
 			}

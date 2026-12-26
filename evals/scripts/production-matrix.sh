@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ ${EVALS_SCENARIO:-} == matching_hosts ]]; then
+if [[ ${EVALS_SCENARIO:-} == matching_hosts || ${EVALS_SCENARIO:-} == matching_eviction ]]; then
   export MATCHING_PEER=rust
   run_candidate rust_matching matching
   if [[ -n ${MATCHING_TRACE_DIR:-} ]]; then export MATCHING_TRACE_DIR="$RESULTS/trace/go_rust"; fi
