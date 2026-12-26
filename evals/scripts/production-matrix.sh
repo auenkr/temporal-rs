@@ -115,7 +115,7 @@ if [[ ${EVALS_SCENARIO:-} == matching_recovery || ${EVALS_SCENARIO:-} == matchin
   run_candidate rust_matching matching
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == official_sdk ]]; then
+if [[ ${EVALS_SCENARIO:-} == official_sdk || ${EVALS_SCENARIO:-} == frontend_updates ]]; then
   run_candidate rust_frontend frontend
   exit 0
 fi
