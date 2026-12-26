@@ -1,13 +1,13 @@
 name: Frontend paired RPC inventory
 on:
   push:
-    branches: [wip/m5-frontend-trace, wip/m5-frontend-candidate]
+    branches: [wip/m3-pause-time, wip/m5-frontend-trace, wip/m5-frontend-candidate]
     paths: ['evals/**', '.github/workflows/frontend-trace.yml', 'rust/**', 'go']
   workflow_dispatch:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time]
         default: suite
       strict:
         type: boolean
@@ -41,7 +41,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
-      SELECTOR: ${{ inputs.scenario || 'suite' }}
+      SELECTOR: ${{ inputs.scenario || (github.ref_name == 'wip/m3-pause-time' && 'frontend_pause_time') || 'suite' }}
       DYNAMIC_CONFIG: config/matrix.yaml
       RESULTS: ${{ github.workspace }}/results/frontend
     steps:
@@ -72,7 +72,7 @@ jobs:
       - name: Inventory pinned descriptors and build traced client
         working-directory: evals
         run: |
-          gofmt -d internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
+          gofmt -d internal/scenarios/frontend_pause_time.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
           test ! -s "$RUNNER_TEMP/activity.diff"
           mkdir -p "$RESULTS"
           go mod download google.golang.org/grpc
@@ -103,9 +103,10 @@ jobs:
           set -eo pipefail
           source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
+            if [[ $scenario == frontend_pause_time ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-pause-time.yaml"; fi
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
             unset CONFIG_PROVIDER
@@ -131,6 +132,16 @@ jobs:
             done
             ../bin/evals compare "$dir/go/result.json" "$dir/rust/result.json"
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout || $scenario == frontend_config ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
+            if [[ $scenario == frontend_pause_time ]]; then
+              for side in go rust; do
+                grep '^PAUSE_TIME ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/terminal.txt"
+                grep -E '/(PauseWorkflowExecution|UnpauseWorkflowExecution|PollWorkflowExecutionTimeSkipping)[[:space:]]' "$dir/$side/calls.tsv" | sort > "$dir/$side/pause.tsv"
+                test "$(awk '$3=="OK" {print $2}' "$dir/$side/pause.tsv" | sort -u | wc -l)" = 3
+                cat "$dir/$side/pause.tsv"
+              done
+              diff -u "$dir/"{go,rust}/terminal.txt
+              diff -u "$dir/"{go,rust}/pause.tsv
+            fi
             if [[ $scenario == frontend_activity ]]; then
               for side in go rust; do
                 grep '^ACTIVITY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/terminal.txt"

@@ -228,6 +228,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			return frontendGateway(ctx, env.Cluster, impl["frontend"])
 		}}}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_pause_time" {
+		selected = []scenarios.Scenario{scenarios.FrontendPauseTime}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_config" {
 		selected = []scenarios.Scenario{{Name: "frontend_config", Once: true, Run: frontendConfig}}
 	}
