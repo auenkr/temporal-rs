@@ -316,8 +316,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "child_cross" || focus == "child_cross_disabled" {
-        selected = []scenarios.Scenario{scenarios.CrossChild(impl["history"], focus)}
-    }
+		selected = []scenarios.Scenario{scenarios.CrossChild(impl["history"], focus)}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "child_cron_handoff" {
 		selected = []scenarios.Scenario{scenarios.ChildCronHandoff(impl["history"])}
 	}
