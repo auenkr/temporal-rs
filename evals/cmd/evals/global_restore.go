@@ -285,7 +285,16 @@ func globalRestore() (err error) {
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
-	if os.Getenv("GAP_ORDER") != "" {
+	var resetReplay *gapRelay
+	if os.Getenv("RESET_REPLAY") == "true" {
+		resetReplay = &gapRelay{source: standby.conn}
+		address, stop, err := resetReplay.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.address = address
+	} else if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
 		if os.Getenv("STREAM_COMMIT") != "" {
 			standby.reverse.disconnect = make(chan struct{})
@@ -386,6 +395,9 @@ func globalRestore() (err error) {
 			if err := compareFailover(ctx, active, standby, nil, true, kind); err != nil {
 				return fmt.Errorf("%s: %w", kind, err)
 			}
+		}
+		if resetReplay != nil && !resetReplay.replayed.Load() {
+			return fmt.Errorf("missing reset termination replay")
 		}
 		return nil
 	}
@@ -889,12 +901,15 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
-			if standby.reverse != nil || os.Getenv("MIXED_REAPPLY") == "true" {
+			if standby.reverse != nil || os.Getenv("MIXED_REAPPLY") == "true" || os.Getenv("RESET_REPLAY") == "true" {
 				desc, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
 				if err != nil {
 					return err
 				}
 				prefix := "gap-"
+				if os.Getenv("RESET_REPLAY") == "true" {
+					prefix = successor + "-"
+				}
 				if successor == "reset-gap" {
 					prefix = "reset-gap-"
 				}
