@@ -10,7 +10,8 @@ use temporal_proto::temporal::api::history::v1::{
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
 pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
-    if events.len() != 3 || !closing_task(&events[0], &events[1], &events[2]) || batches.len() != 1 {
+    if events.len() != 3 || !closing_task(&events[0], &events[1], &events[2]) || batches.len() != 1
+    {
         return false;
     }
     let [failed, scheduled] = batches[0].as_slice() else {
@@ -27,7 +28,11 @@ pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryE
         })
 }
 
-pub(crate) fn closing_task(done: &HistoryEvent, marker: &HistoryEvent, close: &HistoryEvent) -> bool {
+pub(crate) fn closing_task(
+    done: &HistoryEvent,
+    marker: &HistoryEvent,
+    close: &HistoryEvent,
+) -> bool {
     done.event_type() == EventType::WorkflowTaskCompleted
         && marker.event_type() == EventType::MarkerRecorded
         && close.event_type() == EventType::WorkflowExecutionCompleted
@@ -182,4 +187,61 @@ pub(super) async fn retain(
         .await?;
     lease.notify();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event<A: EventAttributes>(event_id: i64, attrs: A) -> HistoryEvent {
+        HistoryEvent {
+            event_id,
+            task_id: event_id,
+            version: 2,
+            event_type: A::TYPE as i32,
+            attributes: Some(attrs.into_attributes()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_accept_the_same_tasks_internal_marker_and_terminal_close() {
+        let done = event(
+            6,
+            WorkflowTaskCompletedEventAttributes {
+                scheduled_event_id: 2,
+                started_event_id: 5,
+                ..Default::default()
+            },
+        );
+        let marker = |id| {
+            event(
+                7,
+                MarkerRecordedEventAttributes {
+                    marker_name: "checkpoint".into(),
+                    workflow_task_completed_event_id: id,
+                    ..Default::default()
+                },
+            )
+        };
+        let close = |next: &str| {
+            event(
+                8,
+                WorkflowExecutionCompletedEventAttributes {
+                    workflow_task_completed_event_id: 6,
+                    new_execution_run_id: next.into(),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(closing_task(&done, &marker(6), &close("")));
+        assert!(!closing_task(&done, &marker(4), &close("")));
+        assert!(!closing_task(&done, &marker(6), &close("next")));
+        let mut changed = marker(6);
+        changed.version = 11;
+        assert!(!closing_task(&done, &changed, &close("")));
+        changed = marker(6);
+        changed.event_type = EventType::WorkflowExecutionSignaled as i32;
+        assert!(!closing_task(&done, &changed, &close("")));
+    }
 }
