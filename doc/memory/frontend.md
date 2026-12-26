@@ -1210,3 +1210,35 @@ trust roots, forced session revocation, or recovery from partial writes.
 Full CI 51716451356 passed at c89f0c8a, including the Go comparison
 matrix in job 159878039011. This follow-up stays separate from the
 Worker recovery integration.
+
+### Pinned OpenAPI documents and combined History verification
+
+`30f23dd0` combines `4fdb7324` and `d6ecaf7c` while retaining child cron,
+scheduler and both heartbeat handoff selectors. Actions 51899798416 passed
+the ten-iteration official Rust SDK grid across 16 service combinations.
+Artifacts contain 1,440 passing samples, 1,760 workflow starts, 1,280
+durable activity starts and 160 heartbeat retries plus 30 control retries.
+Crash run 51899803091 passed 16 workflows in eight combinations. Graceful
+run 51899800769 passed 40 restarts and four final exits in four combinations.
+All 44 SIGTERM records show status zero in under 31 ms. The rare Ringpop
+resolver delay documented in worker.md did not recur. Natural process exit
+after its one-minute wait is still unverified.
+
+`2e3c7452` adds GET prefix handlers for `/swagger.json` and `/openapi.yaml`.
+The lock workflow copies the compressed documents and MIT license from the
+Go API module pinned by evals/go.mod. Run lock.yml on a branch after an API
+upgrade. The Rust binary embeds both gzip files, inflates each once on first
+use and shares immutable bytes across requests. There is no runtime Go or
+network dependency for these documents. The handlers preserve the Rust
+allowed-host check and use the existing OpenAPI host quota categories.
+
+Actions 51900881796 swapped Go → Rust → Go. At each step it compared both
+routes in plain, query and prefix forms with the pinned uncompressed bytes.
+All 18 requests returned status 200, `text/plain; charset=utf-8` and no
+content encoding with identity requested. Go's handler accepts media type
+arguments but leaves the response type to net/http sniffing. The v2 JSON
+is 987,730 bytes and the v3 YAML is 884,673 bytes. These cases do not
+exercise quota exhaustion, disallowed hosts or alternate methods.
+
+Full CI passed on both revisions, 51899795777 for `30f23dd0` and
+51900640218 for `2e3c7452`, including the eight isolated Worker controls.
