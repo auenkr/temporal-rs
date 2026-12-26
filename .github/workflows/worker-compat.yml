@@ -157,6 +157,8 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          jq --arg path "$PWD/cmd/evals/restore_activities_test.go" --arg fixture "$PWD/worker/testdata/restore_activities_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/restore.json"
+          mv "$RUNNER_TEMP/restore.json" "$RUNNER_TEMP/drainage.json"
           jq --arg path "$PWD/cmd/evals/paused_migration_test.go" --arg fixture "$PWD/worker/testdata/paused_migration_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/paused.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/paused.json" -v -count=1 -timeout 10m -run '^TestPausedMigrationWorker$' ./cmd/evals | tee "$RUNNER_TEMP/paused.log"
           for history in go rust; do
