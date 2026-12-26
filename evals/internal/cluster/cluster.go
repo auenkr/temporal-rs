@@ -291,6 +291,13 @@ func (c *Cluster) StopService(service string) error {
 		}
 		offset = info.Size()
 	}
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service == "matching" {
+		marker := filepath.Join(dir, "stopping")
+		if err := os.WriteFile(marker, nil, 0600); err != nil {
+			return err
+		}
+		defer os.Remove(marker)
+	}
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}

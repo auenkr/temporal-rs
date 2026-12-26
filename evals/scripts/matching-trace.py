@@ -35,11 +35,23 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 	default:
 		code = "NoFinish" + status.Code(err).String()
 	}
+	end, readErr := os.ReadFile(c.dir + "/window")
+	if os.IsNotExist(readErr) {
+		end = []byte("outside")
+	} else if readErr != nil {
+		panic(readErr)
+	}
+	phase := "normal"
+	if _, statErr := os.Stat(c.dir + "/stopping"); statErr == nil {
+		phase = "stopping"
+	} else if !os.IsNotExist(statErr) {
+		panic(statErr)
+	}
 	out, openErr := os.OpenFile(c.dir+"/calls.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if openErr != nil {
 		panic(openErr)
 	}
-	if _, writeErr := out.WriteString(string(window)+"\t"+c.caller+"\t"+method+"\t"+code+"\n"); writeErr != nil {
+	if _, writeErr := out.WriteString(string(window)+"\t"+c.caller+"\t"+method+"\t"+code+"\t"+string(end)+"\t"+phase+"\n"); writeErr != nil {
 		panic(writeErr)
 	}
 	if closeErr := out.Close(); closeErr != nil {
@@ -71,6 +83,7 @@ def report(results):
     output = results / 'trace'
     traces = []
     windows = []
+    finishes = []
     for label in ['baseline', 'rust_matching']:
         run = json.loads((results / (label + '.json')).read_text())
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
@@ -79,13 +92,21 @@ def report(results):
         assert len(names) == len(run['scenarios']) == 22
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
+        ends = collections.Counter()
         for line in (output / label / 'calls.tsv').read_text().splitlines():
-            scenario, caller, path, code = line.split('\t')
+            scenario, caller, path, code, end, phase = line.split('\t')
             method = path.removeprefix(PREFIX)
             assert path.startswith(PREFIX) and method in methods and scenario in names
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
+            ends[method, end, phase, code] += 1
+        finishes.append(ends)
         traces.append(calls)
+    with (output / 'completion.tsv').open('w') as f:
+        print('rpc\tfinish\tphase\tstatus\tgo\trust', file=f)
+        a, b = finishes
+        for key in sorted(a.keys() | b.keys()):
+            print(*key, a[key], b[key], sep='\t', file=f)
     assert windows[0] == windows[1]
     go, rust = traces
     observed = set(go) | set(rust)
