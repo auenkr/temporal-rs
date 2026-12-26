@@ -253,7 +253,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.LimiterDispatch(impl["frontend"], impl["history"], focus == "limiter_redrive")}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "heartbeat_handoff" {
-		selected = []scenarios.Scenario{scenarios.HeartbeatHandoff(impl["history"])}
+		selected = []scenarios.Scenario{scenarios.HeartbeatHandoff(impl["history"], result.Label == "baseline")}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}

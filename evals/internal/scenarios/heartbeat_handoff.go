@@ -27,10 +27,13 @@ func heartbeatHandoffWorkflow(ctx workflow.Context, queue string) (string, error
 	return value, err
 }
 
-func HeartbeatHandoff(original string) Scenario {
+func HeartbeatHandoff(original string, baseline bool) Scenario {
 	return Scenario{Name: "heartbeat_handoff", Once: true, Run: func(ctx context.Context, e *Env) error {
 		other := "rust"
 		if original == "rust" {
+			other = "go"
+		}
+		if baseline {
 			other = "go"
 		}
 		for _, next := range []string{original, other} {
