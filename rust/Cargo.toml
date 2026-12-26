@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/h2"]
+exclude = ["vendor/h2", "vendor/scylla"]
 
 [patch.crates-io]
 # grpc-go membership targets have an empty :authority (see vendor/h2/TEMPORAL.md).

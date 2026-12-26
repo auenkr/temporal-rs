@@ -35,6 +35,7 @@ awk '
       print "                        serialConsistency: SERIAL"
     }
     print "                hosts: " ENVIRON["CQL_HOST"]
+    print "                writeTimeout: 3s"
     print "                keyspace: " ENVIRON["DBNAME"]
     skip=1
   }

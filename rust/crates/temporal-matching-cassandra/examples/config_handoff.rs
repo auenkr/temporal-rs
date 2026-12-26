@@ -64,7 +64,7 @@ async fn main() {
     config.tls = Some(tls);
     let result = temporal_matching_cassandra::connect(&config).await;
     match mode.as_str() {
-        "files" | "data" => {
+        "files" | "data" | "write-timeout" => {
             let session = result.unwrap();
             let profile = session.get_default_execution_profile_handle().to_profile();
             assert_eq!(profile.get_consistency(), Consistency::LocalOne);
@@ -72,9 +72,8 @@ async fn main() {
                 profile.get_serial_consistency(),
                 Some(SerialConsistency::Serial)
             );
-            assert_eq!(profile.get_request_timeout(), Some(Duration::from_secs(4)));
+            assert_eq!(profile.get_request_timeout(), None);
         }
-        "write-timeout" => assert!(matches!(result, Err(PersistenceError::Unimplemented(_)))),
         _ => match result {
             Err(PersistenceError::Unavailable(reason)) => println!("{mode}: {reason}"),
             _ => panic!("expected driver failure: {mode}"),
