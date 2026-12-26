@@ -30,3 +30,29 @@ start. The SQL count is a readiness barrier, not an ack or storage comparison.
 
 This is bounded backlog evidence, not a guarantee under continuous arrivals,
 multiple partitions, failover, live rate changes or other persistence engines.
+
+## Two partitions with ongoing arrivals and a live rate increase
+
+Actions Evals 51938224861 passed on `1854d793c6a3e5ed475a15e7694565faeed0f5e0`
+(`wip/m11-matching-stream`). Use the same trace and service inputs as above
+with `scenario=matching_stream`, three iterations. No production changes.
+
+Each iteration requires 72 seed tasks across two distinct PostgreSQL queue
+IDs before starting 12 pollers. Eighteen further workflows submit eight
+activities every 500 ms. The queue cap changes from 8 to 24 RPS after 48
+deliveries, strictly between arrival waves. Both sides checked 648/648
+expected activity IDs against their workflow/run and first attempt, rejected
+duplicates, and completed all tokens. M5 trace recorded 648 AddActivityTask,
+686 PollActivityTaskQueue and six UpdateTaskQueueConfig calls per side; all
+eight observed RPCs had identical caller/window/status sets.
+
+- First to 48th delivery (including initial burst): Go 4.748–4.751 s,
+  Rust 4.748–4.751 s. Update acknowledgement to delivery 168: Go 5.052–5.064 s,
+  Rust 5.060–5.065 s. Both track the new aggregate cap, not 24 RPS per partition.
+- With 3:1 weights, the heavy key took 73/72/72 of the first 96 deliveries
+  in Go and 69/72/72 in Rust. No run of 18 consecutive responses for either
+  key in this prefix. Random routing and concurrent RPC completion mean
+  identical order is not the contract. No reproducible behavioral gap found.
+- This covers a bounded stream, a rate increase, and two logical partitions
+  on one Matching host. It does not test rebalancing, a rate decrease, or
+  indefinite starvation freedom. SQL checks only establish seed readiness.
