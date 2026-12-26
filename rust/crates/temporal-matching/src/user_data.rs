@@ -451,7 +451,7 @@ impl UserDataManager {
         deadline: Option<Instant>,
         update: impl FnOnce(&TaskQueueUserData) -> Result<Change> + Send,
     ) -> Result<i64> {
-        self.update_observed(options,deadline,update,None).await
+        self.update_observed(options, deadline, update, None).await
     }
 
     pub(crate) async fn update_observed(
@@ -466,10 +466,16 @@ impl UserDataManager {
                 "can only mutate user data on root workflow task queue",
             ));
         }
-        if let Some(t)=trace.as_deref_mut(){t.stage="initialization_wait";}
+        if let Some(t) = trace.as_deref_mut() {
+            t.stage = "initialization_wait";
+        }
         self.wait_until_initialized().await?;
-        let (version, to_replicate) = self.write(options, deadline, update,trace.as_deref_mut()).await?;
-        if let Some(t)=trace.as_deref_mut(){t.stage="follow_up_namespace_lookup";}
+        let (version, to_replicate) = self
+            .write(options, deadline, update, trace.as_deref_mut())
+            .await?;
+        if let Some(t) = trace.as_deref_mut() {
+            t.stage = "follow_up_namespace_lookup";
+        }
         let Some(data) = to_replicate else {
             return Ok(version);
         };
@@ -485,9 +491,20 @@ impl UserDataManager {
             user_data: data.data.clone(),
         };
         let client = &self.parts.client;
-        if let Some(t)=trace.as_deref_mut(){t.stage="follow_up_publication";}
-        let publication=client.replicate_task_queue_user_data(request, deadline).await;
-        if let Some(t)=trace {t.fields["follow_up_publication_status"]=serde_json::json!(publication.as_ref().err().map_or("OK",|e|temporal_common::error::code_name(e.code())));}
+        if let Some(t) = trace.as_deref_mut() {
+            t.stage = "follow_up_publication";
+        }
+        let publication = client
+            .replicate_task_queue_user_data(request, deadline)
+            .await;
+        if let Some(t) = trace {
+            t.fields["follow_up_publication_status"] = serde_json::json!(
+                publication
+                    .as_ref()
+                    .err()
+                    .map_or("OK", |e| temporal_common::error::code_name(e.code()))
+            );
+        }
         if let Err(error) = publication {
             tracing::error!(
                 %error,
@@ -509,11 +526,15 @@ impl UserDataManager {
         update: impl FnOnce(&TaskQueueUserData) -> Result<Change> + Send,
         mut trace: Option<&mut crate::replication_events::WriteObservation>,
     ) -> Result<(i64, UserData)> {
-        if let Some(t)=trace.as_deref_mut(){t.stage="cached_user_data";}
+        if let Some(t) = trace.as_deref_mut() {
+            t.stage = "cached_user_data";
+        }
         let _updates = self.updates.lock().await;
         let current = self.user_data()?;
         let version = current.as_ref().map_or(0, |data| data.version);
-        if let Some(t)=trace.as_deref_mut(){t.fields["cached_storage_version"]=serde_json::json!(version);}
+        if let Some(t) = trace.as_deref_mut() {
+            t.fields["cached_storage_version"] = serde_json::json!(version);
+        }
         if options.known_version > 0 && options.known_version != version {
             return Err(Error::failed_precondition(format!(
                 "user data version mismatch: requested: {}, current: {version}",
@@ -570,15 +591,19 @@ impl UserDataManager {
             replication_info: options.replication_info,
         };
         let client = &self.parts.client;
-        if let Some(t)=trace.as_deref_mut(){t.stage="owner_rpc";}
-        let outcome=client.update_task_queue_user_data(request, deadline).await;
-        if let Some(t)=trace {t.owner(outcome.as_ref().err());}
+        if let Some(t) = trace.as_deref_mut() {
+            t.stage = "owner_rpc";
+        }
+        let outcome = client.update_task_queue_user_data(request, deadline).await;
+        if let Some(t) = trace {
+            t.owner(outcome.as_ref().err());
+        }
         outcome.inspect_err(|error| {
-                tracing::error!(
-                    %error,
-                    "failed to push new user data to owning matching node for namespace"
-                );
-            })?;
+            tracing::error!(
+                %error,
+                "failed to push new user data to owning matching node for namespace"
+            );
+        })?;
 
         let version = version + 1;
         let data = Arc::new(VersionedTaskQueueUserData {

@@ -31,10 +31,18 @@ use crate::version_sets::{
     build_id_deltas, clear_tombstones, find_build_id, merge_versioning_data,
 };
 
-fn clock_details(current:Option<&TaskQueueUserData>, incoming:&TaskQueueUserData)->serde_json::Value {
-    let mut fields=serde_json::json!({});
-    for (key,clock) in [("incoming_hlc",incoming.clock.as_ref()),("current_hlc",current.and_then(|c|c.clock.as_ref()))] {
-        if let Some(c)=clock {fields[key]=serde_json::json!({"wall_clock":c.wall_clock,"version":c.version,"cluster_id":c.cluster_id});}
+fn clock_details(
+    current: Option<&TaskQueueUserData>,
+    incoming: &TaskQueueUserData,
+) -> serde_json::Value {
+    let mut fields = serde_json::json!({});
+    for (key, clock) in [
+        ("incoming_hlc", incoming.clock.as_ref()),
+        ("current_hlc", current.and_then(|c| c.clock.as_ref())),
+    ] {
+        if let Some(c) = clock {
+            fields[key] = serde_json::json!({"wall_clock":c.wall_clock,"version":c.version,"cluster_id":c.cluster_id});
+        }
     }
     fields
 }
@@ -76,9 +84,9 @@ impl Engine {
             &self.services.queues.current_cluster,
             &self.services.local_host,
         );
-        let mut write=crate::replication_events::WriteObservation::default();
-        let mut fields=serde_json::Value::Null;
-        let mut snapshots=None;
+        let mut write = crate::replication_events::WriteObservation::default();
+        let mut fields = serde_json::Value::Null;
+        let mut snapshots = None;
         let incoming = request.user_data.unwrap_or_default();
         let mut stage = "namespace_lookup";
         let result: Result<_> = async {
@@ -182,13 +190,22 @@ impl Engine {
         }
         .await;
         if let Some(info) = observation {
-            if let Some((cached,result))=snapshots && let Some(summary)=crate::replication_events::summary::summarize([&incoming,&cached,&result]) {fields["deployment_merge"]=summary;}
-            if !write.stage.is_empty(){stage=write.stage;}
+            if let Some((cached, result)) = snapshots
+                && let Some(summary) =
+                    crate::replication_events::summary::summarize([&incoming, &cached, &result])
+            {
+                fields["deployment_merge"] = summary;
+            }
+            if !write.stage.is_empty() {
+                stage = write.stage;
+            }
             crate::replication_events::root_apply(
                 &info,
                 &request.namespace_id,
                 &request.task_queue,
-                stage,write,fields,
+                stage,
+                write,
+                fields,
                 result.as_ref().err(),
             );
         }

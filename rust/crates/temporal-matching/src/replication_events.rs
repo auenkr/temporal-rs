@@ -66,8 +66,10 @@ pub(crate) fn root_apply(
     error: Option<&Error>,
 ) {
     let mut details = details(info, queue);
-    for fields in [write.fields,merge] {
-        if let Value::Object(map)=fields { details.as_object_mut().unwrap().extend(map); }
+    for fields in [write.fields, merge] {
+        if let Value::Object(map) = fields {
+            details.as_object_mut().unwrap().extend(map);
+        }
     }
     if let Some(err) = error {
         details["outcome"] = json!("failed");
