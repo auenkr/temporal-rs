@@ -180,7 +180,11 @@ fn merge(
     if detail.config_version < task.config_version {
         changed = true;
         detail.info = Some(info(task));
-        let local = if repair { detail.config.take().unwrap_or_default() } else { NamespaceConfig::default() };
+        let local = if repair {
+            detail.config.take().unwrap_or_default()
+        } else {
+            NamespaceConfig::default()
+        };
         detail.config = Some(config(task, local));
         let replication = detail.replication_config.get_or_insert_default();
         replication.clusters = new.clusters;
@@ -277,10 +281,23 @@ impl TaskExecutor {
 
     /// Apply an authoritative delivery. A removed peer must persist the new version
     /// even if the earlier addition has not arrived yet.
-    pub async fn apply_mutation(&self, task: &NamespaceTaskAttributes, repair: bool, removed: bool) -> Result<ApplyOutcome, ServiceError> {
+    pub async fn apply_mutation(
+        &self,
+        task: &NamespaceTaskAttributes,
+        repair: bool,
+        removed: bool,
+    ) -> Result<ApplyOutcome, ServiceError> {
         validate(task)?;
-        if removed && (task.namespace_operation() != NamespaceOperation::Update || replication_config(task).clusters.is_empty() || replication_config(task).clusters.contains(&self.current_cluster)) {
-            return Err(ServiceError::invalid_argument("removed_peer requires an update whose cluster list excludes the receiver"));
+        if removed
+            && (task.namespace_operation() != NamespaceOperation::Update
+                || replication_config(task).clusters.is_empty()
+                || replication_config(task)
+                    .clusters
+                    .contains(&self.current_cluster))
+        {
+            return Err(ServiceError::invalid_argument(
+                "removed_peer requires an update whose cluster list excludes the receiver",
+            ));
         }
         if !self.is_admitted(task, removed).await? {
             return Ok(ApplyOutcome::NotAdmitted);
@@ -315,7 +332,11 @@ impl TaskExecutor {
     }
 
     /// `shouldProcessTask`
-    async fn is_admitted(&self, task: &NamespaceTaskAttributes, removed: bool) -> Result<bool, ServiceError> {
+    async fn is_admitted(
+        &self,
+        task: &NamespaceTaskAttributes,
+        removed: bool,
+    ) -> Result<bool, ServiceError> {
         let Some(stored) = self.by_name(name(task)).await? else {
             let clusters = replication_config(task).clusters;
             return Ok(removed || clusters.contains(&self.current_cluster));
@@ -380,7 +401,11 @@ impl TaskExecutor {
         }
     }
 
-    async fn update(&self, task: &NamespaceTaskAttributes, repair: bool) -> Result<ApplyOutcome, ServiceError> {
+    async fn update(
+        &self,
+        task: &NamespaceTaskAttributes,
+        repair: bool,
+    ) -> Result<ApplyOutcome, ServiceError> {
         validate_state(task)?;
         // Read before the namespace, so that the write fails if anything changes in between.
         let notification_version = self.metadata.get_metadata().await?;
@@ -388,8 +413,12 @@ impl TaskExecutor {
             // The task that creates it may come later, or never to a new cluster.
             return self.create(task).await;
         };
-        if stored(&namespace).id != task.id { return Err(collision()); }
-        if !namespace.is_global { return Ok(ApplyOutcome::NotAdmitted); }
+        if stored(&namespace).id != task.id {
+            return Err(collision());
+        }
+        if !namespace.is_global {
+            return Ok(ApplyOutcome::NotAdmitted);
+        }
         if !merge(&mut namespace.detail, task, notification_version, repair) {
             return Ok(ApplyOutcome::NoOpStale);
         }

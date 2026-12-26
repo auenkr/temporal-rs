@@ -56,7 +56,14 @@ pub(crate) const LIST_CLUSTERS_PAGE_SIZE: i32 = 100;
 /// What the handlers need to know about the hosts of this cluster.
 pub trait Hosts: Send + Sync {
     fn available_history(&self) -> Result<Vec<String>, ServiceError> {
-        Ok(self.membership()?.rings.into_iter().filter(|r| r.role == "history").flat_map(|r| r.members).map(|h| h.identity).collect())
+        Ok(self
+            .membership()?
+            .rings
+            .into_iter()
+            .filter(|r| r.role == "history")
+            .flat_map(|r| r.members)
+            .map(|h| h.identity)
+            .collect())
     }
 
     fn membership(&self) -> Result<MembershipInfo, ServiceError>;

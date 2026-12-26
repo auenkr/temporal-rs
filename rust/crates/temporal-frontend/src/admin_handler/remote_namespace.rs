@@ -56,7 +56,11 @@ impl AdminHandler {
         })
     }
 
-    async fn verified_peer(&self, context: &Context, name: &str) -> Result<Arc<dyn temporal_client::AdminClient>, Status> {
+    async fn verified_peer(
+        &self,
+        context: &Context,
+        name: &str,
+    ) -> Result<Arc<dyn temporal_client::AdminClient>, Status> {
         let quoted = quote(name);
         if name == self.parts.current_cluster {
             return Err(ServiceError::invalid_argument(format!(
@@ -111,67 +115,139 @@ impl AdminHandler {
 }
 
 impl AdminHandler {
-    pub(super) async fn apply_remote_cluster_namespace_repair(&self, ctx: Context, req: ApplyRemoteClusterNamespaceRepairRequest) -> Result<ApplyRemoteClusterNamespaceRepairResponse, Status> {
-        if req.cluster_name.is_empty() { return Err(ServiceError::invalid_argument("cluster name is required").into()); }
-        let mutation = req.mutation.ok_or_else(|| ServiceError::invalid_argument("mutation is required"))?;
-        if mutation.shadow { return Err(ServiceError::invalid_argument("shadow mutations are not relayed").into()); }
-        if !mutation.attribution.as_ref().is_some_and(|a| a.origin == 1) { return Err(ServiceError::invalid_argument("only operator-repair mutations are relayed").into()); }
+    pub(super) async fn apply_remote_cluster_namespace_repair(
+        &self,
+        ctx: Context,
+        req: ApplyRemoteClusterNamespaceRepairRequest,
+    ) -> Result<ApplyRemoteClusterNamespaceRepairResponse, Status> {
+        if req.cluster_name.is_empty() {
+            return Err(ServiceError::invalid_argument("cluster name is required").into());
+        }
+        let mutation = req
+            .mutation
+            .ok_or_else(|| ServiceError::invalid_argument("mutation is required"))?;
+        if mutation.shadow {
+            return Err(ServiceError::invalid_argument("shadow mutations are not relayed").into());
+        }
+        if !mutation.attribution.as_ref().is_some_and(|a| a.origin == 1) {
+            return Err(ServiceError::invalid_argument(
+                "only operator-repair mutations are relayed",
+            )
+            .into());
+        }
         // The default repair policy allows all namespaces. The peer also validates attribution.
         let peer = self.verified_peer(&ctx, &req.cluster_name).await?;
-        let response = peer.apply_namespace_mutation(ctx.call(mutation)).await?.into_inner();
-        Ok(ApplyRemoteClusterNamespaceRepairResponse {cluster_name:req.cluster_name, response:Some(response)})
+        let response = peer
+            .apply_namespace_mutation(ctx.call(mutation))
+            .await?
+            .into_inner();
+        Ok(ApplyRemoteClusterNamespaceRepairResponse {
+            cluster_name: req.cluster_name,
+            response: Some(response),
+        })
     }
 
-    pub(super) async fn apply_namespace_mutation(&self, _: Context, req: ApplyNamespaceMutationRequest) -> Result<ApplyNamespaceMutationResponse, Status> {
-        use prost::Message;
-        use temporal_proto::temporal::server::api::replication::v1::NamespaceTaskAttributes;
-        use temporal_namespace_store::replication::ApplyOutcome;
+    pub(super) async fn apply_namespace_mutation(
+        &self,
+        _: Context,
+        req: ApplyNamespaceMutationRequest,
+    ) -> Result<ApplyNamespaceMutationResponse, Status> {
         use apply_namespace_mutation_response::Outcome;
+        use prost::Message;
+        use temporal_namespace_store::replication::ApplyOutcome;
+        use temporal_proto::temporal::server::api::replication::v1::NamespaceTaskAttributes;
         let invalid = |msg: &str| Status::from(ServiceError::invalid_argument(msg.to_owned()));
         let attribution = req.attribution.unwrap_or_default();
         let repair = match attribution.origin {
-            0 if !attribution.repair_id.is_empty() || !attribution.reason.is_empty() => return Err(invalid("namespace mutation attribution origin is required")),
+            0 if !attribution.repair_id.is_empty() || !attribution.reason.is_empty() => {
+                return Err(invalid("namespace mutation attribution origin is required"));
+            }
             0 => false,
             1 if req.shadow => return Err(invalid("operator repair cannot use shadow apply")),
-            1 if attribution.repair_id.is_empty() || attribution.reason.is_empty() => return Err(invalid("operator repair attribution requires repair_id and reason")),
+            1 if attribution.repair_id.is_empty() || attribution.reason.is_empty() => {
+                return Err(invalid(
+                    "operator repair attribution requires repair_id and reason",
+                ));
+            }
             1 => true,
             _ => return Err(invalid("unknown namespace mutation attribution origin")),
         };
-        if !self.remote.as_ref().is_some_and(|p| p.clusters.is_global_namespace_enabled()) {
-            return Err(ServiceError::failed_precondition("global namespace replication is disabled on this cluster").into());
+        if !self
+            .remote
+            .as_ref()
+            .is_some_and(|p| p.clusters.is_global_namespace_enabled())
+        {
+            return Err(ServiceError::failed_precondition(
+                "global namespace replication is disabled on this cluster",
+            )
+            .into());
         }
-        if req.removed_peer && req.shadow {return Err(invalid("removed_peer is only valid for authoritative updates"));}
-        if req.namespace_task_payload.is_empty() {return Err(invalid("namespace_task_payload is required"));}
+        if req.removed_peer && req.shadow {
+            return Err(invalid(
+                "removed_peer is only valid for authoritative updates",
+            ));
+        }
+        if req.namespace_task_payload.is_empty() {
+            return Err(invalid("namespace_task_payload is required"));
+        }
         let legacy = if req.shadow {
-            if req.shadow_legacy_task_payload.is_empty() {return Err(invalid("shadow_legacy_task_payload is required"));}
+            if req.shadow_legacy_task_payload.is_empty() {
+                return Err(invalid("shadow_legacy_task_payload is required"));
+            }
             Some(NamespaceTaskAttributes::decode(&req.shadow_legacy_task_payload[..]).map_err(|_| invalid("decode shadow_legacy_task_payload: proto: cannot parse invalid wire-format data"))?)
-        } else {None};
-        let task = NamespaceTaskAttributes::decode(&req.namespace_task_payload[..]).map_err(|_| invalid("decode namespace_task_payload: proto: cannot parse invalid wire-format data"))?;
+        } else {
+            None
+        };
+        let task =
+            NamespaceTaskAttributes::decode(&req.namespace_task_payload[..]).map_err(|_| {
+                invalid(
+                    "decode namespace_task_payload: proto: cannot parse invalid wire-format data",
+                )
+            })?;
         if !req.target_cluster.is_empty() && req.target_cluster != self.parts.current_cluster {
-            return Err(ServiceError::failed_precondition(format!("namespace mutation addressed to cluster {} reached cluster {}",quote(&req.target_cluster),quote(&self.parts.current_cluster))).into());
+            return Err(ServiceError::failed_precondition(format!(
+                "namespace mutation addressed to cluster {} reached cluster {}",
+                quote(&req.target_cluster),
+                quote(&self.parts.current_cluster)
+            ))
+            .into());
         }
         let outcome = if let Some(reference) = legacy {
-            if reference == task { Outcome::ShadowMatch } else { Outcome::ShadowMismatch }
+            if reference == task {
+                Outcome::ShadowMatch
+            } else {
+                Outcome::ShadowMismatch
+            }
         } else {
-            let executor = self.namespace_executor.as_ref().ok_or_else(|| Status::unavailable("namespace executor unavailable"))?;
+            let executor = self
+                .namespace_executor
+                .as_ref()
+                .ok_or_else(|| Status::unavailable("namespace executor unavailable"))?;
             let mut delay = 20;
             loop {
-                match executor.apply_mutation(&task, repair, req.removed_peer).await {
+                match executor
+                    .apply_mutation(&task, repair, req.removed_peer)
+                    .await
+                {
                     Err(e) if e.code() == tonic::Code::Unavailable && delay <= 40 => {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                         delay *= 2;
                     }
                     Err(e) => return Err(e.into()),
-                    Ok(value) => break match value {
-                        ApplyOutcome::Created => Outcome::Created,
-                        ApplyOutcome::Applied => Outcome::Applied,
-                        ApplyOutcome::Duplicate => Outcome::Duplicate,
-                        ApplyOutcome::NoOpStale => Outcome::NoOpStale,
-                        ApplyOutcome::NotAdmitted => Outcome::NotAdmitted,
-                    },
+                    Ok(value) => {
+                        break match value {
+                            ApplyOutcome::Created => Outcome::Created,
+                            ApplyOutcome::Applied => Outcome::Applied,
+                            ApplyOutcome::Duplicate => Outcome::Duplicate,
+                            ApplyOutcome::NoOpStale => Outcome::NoOpStale,
+                            ApplyOutcome::NotAdmitted => Outcome::NotAdmitted,
+                        };
+                    }
                 }
             }
         };
-        Ok(ApplyNamespaceMutationResponse {outcome:outcome as i32})
+        Ok(ApplyNamespaceMutationResponse {
+            outcome: outcome as i32,
+        })
     }
 }
