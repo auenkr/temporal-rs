@@ -9,12 +9,48 @@ use temporal_persistence::{
 use temporal_proto::temporal::api::{
     enums::v1::{NexusOperationIdConflictPolicy as Conflict, NexusOperationIdReusePolicy as Reuse},
     errordetails::v1::NexusOperationExecutionAlreadyStartedFailure,
-    workflowservice::v1::StartNexusOperationExecutionResponse as Response,
+    workflowservice::v1::{
+        PollNexusOperationExecutionRequest, PollNexusOperationExecutionResponse,
+        StartNexusOperationExecutionResponse as Response,
+    },
 };
 use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
 
 impl WorkflowApi {
+    pub(crate) async fn poll_operation(
+        &self,
+        namespace: &str,
+        poll: PollNexusOperationExecutionRequest,
+        deadline: Option<crate::time::Time>,
+    ) -> Result<PollNexusOperationExecutionResponse> {
+        use temporal_dynamicconfig::keys::nexus_operation::{LONG_POLL_BUFFER, LONG_POLL_TIMEOUT};
+        let shard = self.shard()?;
+        let timeout = LONG_POLL_TIMEOUT.get(&self.dynamic).value(&poll.namespace);
+        let buffer = LONG_POLL_BUFFER.get(&self.dynamic).value(&poll.namespace);
+        let budget = deadline.map_or(timeout, |end| {
+            timeout.min(crate::time::sub(end, shard.now()) - buffer)
+        });
+        let mut key = WorkflowKey::new(namespace, &poll.operation_id, &poll.run_id);
+        let archetype = generate_type_id("nexusoperation.operation");
+        let wait = async {
+            loop {
+                let mut lease = self.any_run(&shard, &key, archetype).await?;
+                let state = lease.state().expect("loaded operation");
+                key = state.workflow_key();
+                let result = state.poll_operation(poll.wait_stage(), &shard.services().metrics)?;
+                lease.release()?;
+                if let Some(response) = result {
+                    return Ok(response);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(budget.to_std(), wait)
+            .await
+            .unwrap_or_else(|_| Ok(Default::default()))
+    }
+
     pub(crate) async fn start_operation(
         &self,
         input: StartNexusOperationRequest,

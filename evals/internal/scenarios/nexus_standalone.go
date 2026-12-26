@@ -98,13 +98,11 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	if err != nil || business != id || run != start.RunId {
 		return nil, fmt.Errorf("wrong standalone completion target: %s %s %v", business, run, err)
 	}
-	if !checkStart {
-		_, err = wf.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{
-			Namespace: env.Namespace, OperationId: id, RunId: run, WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
-		})
-		if err != nil {
-			return nil, err
-		}
+	started, err := wf.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: id, RunId: run, WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
+	})
+	if err != nil || started.GetRunId() != run || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != "async-token" {
+		return nil, fmt.Errorf("waiting for durable start: %v %v", started, err)
 	}
 	req := &historyservice.CompleteNexusOperationChasmRequest{Completion: completion}
 	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED {

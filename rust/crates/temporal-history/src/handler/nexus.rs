@@ -6,6 +6,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::complete_nexus_op
 use super::*;
 use crate::engine::machines::{NexusCompletion, Unsuccessful};
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
+    PollNexusOperationRequest, PollNexusOperationResponse,
     RequestCancelNexusOperationRequest, RequestCancelNexusOperationResponse,
     StartNexusOperationRequest, StartNexusOperationResponse,
     nexus_operation_service_server::NexusOperationService,
@@ -13,6 +14,32 @@ use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
 
 #[tonic::async_trait]
 impl NexusOperationService for HistoryHandler {
+    async fn poll_nexus_operation(
+        &self,
+        request: Request<PollNexusOperationRequest>,
+    ) -> std::result::Result<Response<PollNexusOperationResponse>, Status> {
+        let now = chrono::Utc::now();
+        let deadline = crate::engine::query_deadline::deadline(request.metadata(), now);
+        let input = request.into_inner();
+        let poll = input
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing poll request"))?;
+        let engine = self
+            .engine(&input.namespace_id, &poll.operation_id)
+            .await
+            .map_err(|error| self.status(error))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        let response = api
+            .poll_operation(&input.namespace_id, poll, deadline)
+            .await
+            .map_err(|error| self.status(error))?;
+        Ok(Response::new(PollNexusOperationResponse {
+            frontend_response: Some(response),
+        }))
+    }
+
     async fn start_nexus_operation(
         &self,
         request: Request<StartNexusOperationRequest>,

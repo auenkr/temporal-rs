@@ -7,6 +7,8 @@ use temporal_chasm::registry::Registry;
 use temporal_chasm::{callback, nexus_operation, scheduler as schedule, visibility, workflow};
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::common::v1::{Memo, Payload, SearchAttributes};
+use temporal_proto::temporal::api::enums::v1::NexusOperationWaitStage;
+use temporal_proto::temporal::api::workflowservice::v1::PollNexusOperationExecutionResponse;
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
 
@@ -15,6 +17,25 @@ use crate::engine::nexus_cancel::{Delivery, Outcome};
 use crate::tasks::Chasm;
 
 impl MutableState {
+    pub(crate) fn poll_operation(
+        &mut self,
+        stage: NexusOperationWaitStage,
+        metrics: &Handler,
+    ) -> Result<Option<PollNexusOperationExecutionResponse>> {
+        let (tree, backend) = self.operation_tree(metrics)?;
+        let response = tree.read::<nexus_operation::Operation, _>(
+            &backend,
+            &ComponentRef::default(),
+            |ctx, root| {
+                if nexus_operation::is_wait_stage_reached(ctx.data(root)?.status(), stage) {
+                    return nexus_operation::poll_response(ctx, root).map(Some);
+                }
+                Ok(None)
+            },
+        )?;
+        Ok(response)
+    }
+
     pub(crate) fn complete_chasm_operation(
         &mut self,
         reference: &ComponentRef,
