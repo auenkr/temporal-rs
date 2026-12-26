@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -198,10 +199,16 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		}
 		runs = append(runs, run)
 	}
+	// Capture the dispatch window before checking the approximate estimate.
+	// A row already observed here must survive every later snapshot.
+	seen := make(map[string]string)
+	if _, err := matchingRows(ctx, id, name, runs, seen); err != nil && !errors.Is(err, errPendingDispatch) {
+		return err
+	}
 	if err := eventually(ctx, 30*time.Second, func() error { return inspect(total) }); err != nil {
 		return err
 	}
-	before, err := matchingRows(ctx, id, name, runs)
+	before, err := awaitMatchingRows(ctx, id, name, runs, seen)
 	if err != nil {
 		return err
 	}
@@ -306,7 +313,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		return err
 	}
 	fmt.Println("loss converged", name, time.Since(lost))
-	after, err := matchingRows(ctx, id, name, runs)
+	after, err := matchingRows(ctx, id, name, runs, nil)
 	if err != nil {
 		return err
 	}
@@ -438,8 +445,28 @@ func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []clien
 	return nil
 }
 
+var errPendingDispatch = errors.New("pending Matching dispatch")
+
+// Only the pre-crash barrier can wait for incomplete dispatch. A malformed,
+// duplicated, changed or disappearing task fails on the first observation.
+func awaitMatchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string) (string, error) {
+	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		rows, err := matchingRows(bounded, ns, name, runs, seen)
+		if !errors.Is(err, errPendingDispatch) {
+			return rows, err
+		}
+		select {
+		case <-bounded.Done():
+			return "", fmt.Errorf("%w: %v", bounded.Err(), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // Read the exact persisted tasks, independent of the owner's checkpointed estimate.
-func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun) (string, error) {
+func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string) (string, error) {
 	rows, err := chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
  SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL
  SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
@@ -461,6 +488,9 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 		keys[strings.ReplaceAll(ns, "-", "")+hex.EncodeToString([]byte(key))+"01"] = i
 	}
 	for _, row := range strings.Split(rows, "\n") {
+		if rows == "" {
+			break
+		}
 		fields := strings.Split(row, "|")
 		part, ok := keys[fields[0]]
 		if !ok || len(fields) != 4 {
@@ -475,8 +505,26 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 		if info.GetNamespaceId() != ns || info.GetRunId() == "" || pending[info.WorkflowId] != info.RunId {
 			return "", fmt.Errorf("wrong or duplicate task %v", info)
 		}
+		if seen != nil {
+			if old, ok := seen[info.WorkflowId]; ok && old != row {
+				return "", fmt.Errorf("stored task changed for %s", dispatchKey(info.WorkflowId))
+			} else if !ok {
+				fmt.Println("stored task", dispatchKey(info.WorkflowId), dispatchKey(info.RunId), part, fields[1], fields[3])
+				seen[info.WorkflowId] = row
+			}
+		}
 		delete(pending, info.WorkflowId)
 		counts[part]++
+	}
+	if len(pending) != 0 && seen != nil {
+		for wid, run := range pending {
+			if _, ok := seen[wid]; ok {
+				return "", fmt.Errorf("stored task disappeared for %s", dispatchKey(wid))
+			}
+			fmt.Println("pending task", dispatchKey(wid), dispatchKey(run))
+		}
+		fmt.Println("incomplete SQL snapshot", counts, "missing", len(pending))
+		return "", fmt.Errorf("%w: missing %d tasks: %v", errPendingDispatch, len(pending), counts)
 	}
 	if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
 		return "", fmt.Errorf("missing %d tasks or no split delivery: %v", len(pending), counts)
