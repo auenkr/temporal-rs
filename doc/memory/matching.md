@@ -606,3 +606,17 @@ replacements including both mixed directions. Run CI and the default
 scanner matrix on that same merge. The 35 scanner jobs include the two
 read-only execution comparisons and both independent SQL guard suites.
 The fixture cursor limitation is documented in m9-scanner.md.
+
+### Query dispatch and sticky fallback with Go peers
+
+`matching_query` runs only the all-Go baseline and Rust Matching with Go
+Frontend, History and Worker. The initial comparison 51931235539 found that
+Rust returned `task expired or already completed` for duplicate query replies.
+Go returns NotFound with `query task not found, or already expired`. Map the
+missing reply in the query handler only, leaving Nexus pending replies intact.
+At b8af757b, Actions 51933215600 passed five iterations per side. Each verifies
+sticky answers and typed QueryFailed responses with empty history, fallback
+when only the normal queue is polled, and a subsequent normal query. Both
+normal deliveries replay all four events. All 40 duplicates matched the Go
+error. Matching 51933218774 also passed. This covers single-host unversioned
+queues and does not establish cross-host forwarding or session behavior.
