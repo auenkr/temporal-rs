@@ -1,0 +1,62 @@
+name: Matching Cassandra leases
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/matching-cassandra-queues]
+
+permissions:
+  contents: read
+
+jobs:
+  leases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      cassandra:
+        image: cassandra:4.1
+        ports: ["9042:9042"]
+        env:
+          MAX_HEAP_SIZE: 1G
+          HEAP_NEWSIZE: 256M
+        options: >-
+          --health-cmd "cqlsh -e 'describe cluster'"
+          --health-interval 5s --health-timeout 10s --health-retries 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Install pinned Go queue tables
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+        run: |
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+          sed -n '/^CREATE TABLE tasks (/,/^};\|^  };/p; /^CREATE TABLE tasks_v2 (/,/^};\|^  };/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-matching-cassandra
+          cargo metadata --format-version 1 >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: generated
+          path: |
+            rust/Cargo.lock
+            rust/crates/temporal-matching-cassandra
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: cargo build --locked -p temporal-matching-cassandra --example lease_handoff
+      - name: Cross-read classic and fairness leases
+        working-directory: go
+        env:
+          RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/lease_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/matching/testdata/cassandra/lease_test.go
+      - working-directory: rust
+        run: cargo clippy --locked -p temporal-matching-cassandra --all-targets -- -D warnings
