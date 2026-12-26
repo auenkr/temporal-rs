@@ -35,6 +35,7 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 		{byName(peer.name, name+"-absent"), codes.NotFound},
 	}
 	baseline := make([]string, len(cases))
+	var previous *adminEffects
 	for i, impl := range []string{"go", "rust", "go-return"} {
 		if i > 0 {
 			binary := os.Getenv("RUST_SERVER")
@@ -79,9 +80,18 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 		if err := adminExecutionPositives(ctx, local, peer, name, want.Info.Id, i); err != nil {
 			return fmt.Errorf("%s Admin execution: %w", impl, err)
 		}
-		if err := adminLifecyclePositives(ctx, local, client, impl); err != nil {
+		var current adminEffects
+		if err := adminLifecyclePositives(ctx, local, client, impl, &current); err != nil {
 			return fmt.Errorf("%s Admin lifecycle: %w", impl, err)
 		}
+		if previous == nil {
+			previous = &current
+		}
+		if err := previous.verify(ctx, local.workflow, client); err != nil {
+			return fmt.Errorf("%s reading %s: %w", impl, previous.name, err)
+		}
+		fmt.Printf("%s verified persisted schedule, batch and refreshed clock for %s\n", impl, previous.name)
+		previous = &current
 		if err := adminWindow("admin_remote", impl, local.frontend.Process.Pid, local.config, false); err != nil {
 			return err
 		}
