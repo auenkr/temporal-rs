@@ -133,12 +133,20 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
 	}
-	if os.Getenv("EVALS_SCENARIO") == "frontend_s3" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "frontend_s3" || focus == "frontend_gcs" {
 		config := os.Getenv("ARCHIVE_S3_CONFIG")
-		if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(config) || os.Getenv("SQL_HOST") != "127.0.0.1" || impl["history"] != cluster.Go || impl["worker"] != cluster.Go || impl["matching"] != cluster.Go {
-			return errors.New("frontend_s3 requires disposable Actions storage and Go peers")
+		if focus == "frontend_gcs" {
+			config = os.Getenv("ARCHIVE_GCS_CONFIG")
 		}
-		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=archive-fixture", "AWS_SECRET_ACCESS_KEY=archive-fixture-only")
+		if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(config) || os.Getenv("SQL_HOST") != "127.0.0.1" || impl["history"] != cluster.Go || impl["worker"] != cluster.Go || impl["matching"] != cluster.Go {
+			return errors.New("cloud archive requires disposable Actions storage and Go peers")
+		}
+		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
+		if focus == "frontend_gcs" {
+			serverEnv = append(serverEnv, "STORAGE_EMULATOR_HOST=http://127.0.0.1:4443")
+		} else {
+			serverEnv = append(serverEnv, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=archive-fixture", "AWS_SECRET_ACCESS_KEY=archive-fixture-only")
+		}
 	}
 	namespace := "evals-" + uuid.NewString()
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
@@ -341,6 +349,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "frontend_s3" {
 		selected = []scenarios.Scenario{scenarios.FrontendS3}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_gcs" {
+		selected = []scenarios.Scenario{scenarios.FrontendGCS}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
 	}
@@ -519,7 +530,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "frontend_archive" || focus == "frontend_s3" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "frontend_archive" || focus == "frontend_s3" || focus == "frontend_gcs" {
 		dynamicConfig, err = filepath.Abs("config/frontend-archive.yaml")
 	}
 	if err != nil {

@@ -11,6 +11,8 @@ async-trait.workspace = true
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "rustls"] }
 url = "2"
 percent-encoding = "2"
+gcp_auth = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 base64 = "0.22"
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

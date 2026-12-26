@@ -1,0 +1,108 @@
+name: Frontend GCS archive
+on:
+  push:
+    branches: [t3/m5-gcs-archive]
+    paths: ['rust/**', 'evals/**', '.github/workflows/frontend-gcs.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      ARCHIVE_GCS_CONFIG: ${{ github.workspace }}/bin/gcs.yaml
+      EVALS_SCENARIO: frontend_gcs
+      HISTORY_IMPL: go
+      WORKER_IMPL: go
+      MATCHING_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Start loopback GCS and synthetic token endpoint
+        run: |
+          mkdir -p bin results
+          GOBIN="$RUNNER_TEMP" go install github.com/fsouza/fake-gcs-server@v1.52.3
+          "$RUNNER_TEMP/fake-gcs-server" -scheme http -host 127.0.0.1 -port 4443 -backend memory -public-host 127.0.0.1:4443 > "$RUNNER_TEMP/gcs.log" 2>&1 &
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 -H 'Content-Type: application/json' -d '{"name":"archive-fixture"}' 'http://127.0.0.1:4443/storage/v1/b?project=archive'
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/test.pem"
+          jq -n --rawfile key "$RUNNER_TEMP/test.pem" '{type:"service_account",project_id:"archive",private_key_id:"fixture",private_key:$key,client_email:"fixture@archive.invalid",client_id:"1234",token_uri:"http://127.0.0.1:4444/token"}' > "$RUNNER_TEMP/gcs.json"
+          python3 evals/scripts/gcs-token.py > "$RUNNER_TEMP/token.log" 2>&1 &
+          sed '/^      filestore:$/i\      gstorage:\n        credentialsPath: "'"$RUNNER_TEMP"'/gcs.json"' go/common/config/config_template_embedded.yaml > "$ARCHIVE_GCS_CONFIG"
+          test "$(grep -c 'gstorage:' "$ARCHIVE_GCS_CONFIG")" = 2
+          printf '\nfrontend.namespaceRPS.visibility:\n  - value: 100\n' >> evals/config/frontend-archive.yaml
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Go Frontend with Go History publication
+        working-directory: evals
+        env:
+          FRONTEND_IMPL: go
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: |
+          go build -o ../bin/evals ./cmd/evals
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - name: Rust Frontend with Go History publication
+        working-directory: evals
+        env:
+          FRONTEND_IMPL: rust
+          DBNAME: temporal_rust_frontend
+          VISIBILITY_DBNAME: temporal_visibility_rust_frontend
+        run: |
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          ../bin/evals compare ../results/go.json ../results/rust.json
+          for side in go rust; do
+            jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
+              .status == "passed" and (.scenarios | map(.name)) == ["frontend_gcs"] and
+              (.services | keys) == ["frontend","history","matching","worker"] and
+              ([.services[].pid] | unique | length) == 4 and
+              (.services | to_entries | all(.[]; (if .key == "frontend" then $side else "go" end) as $impl |
+                .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
+            ' "../results/$side.json"
+          done
+      - if: failure()
+        run: |
+          tail -30 "$RUNNER_TEMP/gcs.log" || true
+          grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frontend-gcs
+          path: results/*.json

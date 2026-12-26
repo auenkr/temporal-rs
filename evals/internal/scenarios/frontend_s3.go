@@ -22,8 +22,12 @@ import (
 )
 
 var FrontendS3 = Scenario{Name: "frontend_s3", Once: true, Run: frontendS3}
+var FrontendGCS = Scenario{Name: "frontend_gcs", Once: true, Run: func(ctx context.Context, env *Env) error {return frontendCloud(ctx,env,true)}}
 
 func frontendS3(ctx context.Context, env *Env) error {
+return frontendCloud(ctx,env,false)
+}
+func frontendCloud(ctx context.Context, env *Env,gcs bool) error {
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -36,7 +40,15 @@ func frontendS3(ctx context.Context, env *Env) error {
 		HistoryArchivalState: enumspb.ARCHIVAL_STATE_ENABLED, HistoryArchivalUri: "s3://archive-fixture/root/history",
 		VisibilityArchivalState: enumspb.ARCHIVAL_STATE_ENABLED, VisibilityArchivalUri: "s3://archive-fixture/root/visibility",
 	}
-	for uri, hash := range map[string]string{"s3:///missing": "78caa285", "s3://absent-bucket/prefix": "4db73244"} {
+ invalidURIs:=map[string]string{"s3:///missing": "78caa285", "s3://absent-bucket/prefix": "4db73244"}
+ payloadSize:=800000
+ if gcs {
+ register.HistoryArchivalUri="gs://archive-fixture/root_with_under/history"
+ register.VisibilityArchivalUri="gs://archive-fixture/root_with_under/visibility"
+ invalidURIs=map[string]string{"gs:///missing":"","gs://archive-fixture":"","gs://absent-bucket/prefix":""}
+ payloadSize=64000
+ }
+ for uri, hash := range invalidURIs {
 		for _, history := range []bool{true, false} {
 			invalid := proto.Clone(register).(*wf.RegisterNamespaceRequest)
 			if history {
@@ -46,13 +58,13 @@ func frontendS3(ctx context.Context, env *Env) error {
 			}
 			_, err := service.RegisterNamespace(ctx, invalid)
 			fmt.Printf("uri=%s history=%t: %v\n", uri, history, err)
-			if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
+ if status.Code(err) != codes.Unknown || hash!="" && status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
 				return fmt.Errorf("invalid archive URI: %v", err)
 			}
 		}
 	}
 	if _, err := service.RegisterNamespace(ctx, register); err != nil {
-		return fmt.Errorf("register S3: %w", err)
+ return fmt.Errorf("register archive: %w", err)
 	}
 	read := func(execution *commonpb.WorkflowExecution, archived bool) (*historypb.History, error) {
 		request := &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution, MaximumPageSize: 1, SkipArchival: !archived}
@@ -71,7 +83,9 @@ func frontendS3(ctx context.Context, env *Env) error {
 				return result, nil
 			}
 			if archived {
-				if string(page.NextPageToken) != fmt.Sprintf(`{"CloseFailoverVersion":0,"BatchIdx":%d}`, index+1) {
+ expected:=fmt.Sprintf(`{"CloseFailoverVersion":0,"BatchIdx":%d}`, index+1)
+ if gcs {expected=fmt.Sprintf(`{"CloseFailoverVersion":0,"HighestPart":0,"CurrentPart":0,"BatchIdxOffset":%d}`,index+1)}
+ if string(page.NextPageToken) != expected {
 					return nil, fmt.Errorf("unexpected S3 cursor: %s", page.NextPageToken)
 				}
 				fmt.Printf("S3 history token: %s\n", page.NextPageToken)
@@ -93,7 +107,7 @@ func frontendS3(ctx context.Context, env *Env) error {
 			return err
 		}
 		for range 3 {
-			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, SignalName: "payload", RequestId: uuid.NewString(), Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: bytes.Repeat([]byte("x"), 800000)}}}})
+ _, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, SignalName: "payload", RequestId: uuid.NewString(), Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: bytes.Repeat([]byte("x"), payloadSize)}}}})
 			if err != nil {
 				return err
 			}
@@ -116,7 +130,9 @@ func frontendS3(ctx context.Context, env *Env) error {
 		if err != nil || !proto.Equal(archive, live[id]) {
 			return fmt.Errorf("history mismatch: %v", err)
 		}
-		for _, token := range [][]byte{nil, []byte(`{"CloseFailoverVersion":0,"BatchIdx":99}`), []byte("bad")} {
+ missingPart:=[]byte(`{"CloseFailoverVersion":0,"BatchIdx":99}`)
+ if gcs {missingPart=[]byte(`{"HighestPart":99,"CurrentPart":99}`)}
+ for _, token := range [][]byte{nil, missingPart, []byte("bad")} {
 			missing := proto.Clone(execution).(*commonpb.WorkflowExecution)
 			want := codes.NotFound
 			message := "requested workflow history does not exist"
@@ -125,13 +141,15 @@ func frontendS3(ctx context.Context, env *Env) error {
 			} else if string(token) == "bad" {
 				want = codes.InvalidArgument
 				message = "next page token is corrupted"
+ } else if gcs {want=codes.Unavailable;message="storage: object doesn't exist"
 			}
 			_, err := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: missing, NextPageToken: token})
 			if status.Code(err) != want || status.Convert(err).Message() != message {
 				return fmt.Errorf("missing history token %s: %v", token, err)
 			}
 		}
-		page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: fmt.Sprintf("WorkflowId = '%s'", id)})
+ if gcs {continue}
+ page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: fmt.Sprintf("WorkflowId = '%s'", id)})
 		if err != nil || len(page.GetExecutions()) != 1 || !proto.Equal(page.Executions[0].Execution, execution) {
 			return fmt.Errorf("ID lookup: %v", err)
 		}
@@ -144,7 +162,9 @@ func frontendS3(ctx context.Context, env *Env) error {
 			}
 		}
 	}
-	for _, query := range []string{"", "WorkflowType = 'archive'"} {
+ queries:=[]string{"", "WorkflowType = 'archive'"}
+ if gcs {queries=queries[:1]}
+ for _, query := range queries {
 		request := &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1, Query: query}
 		seen := map[string]bool{}
 		for index := range 4 {
@@ -158,6 +178,14 @@ func frontendS3(ctx context.Context, env *Env) error {
 					return fmt.Errorf("duplicate or unexpected record %s", id)
 				}
 				seen[id] = true
+ if gcs {
+ if index==0 && string(page.NextPageToken)!=`{"Offset":1}` || index==1 && len(page.NextPageToken)!=0 {return fmt.Errorf("GCS cursor %s",page.NextPageToken)}
+ for field,stamp:=range map[string]time.Time{"StartTime":info.StartTime.AsTime(),"CloseTime":info.CloseTime.AsTime()} {
+ query:=fmt.Sprintf("%s = '%s' AND SearchPrecision = 'Second' AND WorkflowType = 'archive' AND WorkflowId = '%s' AND RunId = '%s'",field,stamp.Format(time.RFC3339),id,info.Execution.RunId)
+ filtered,err:=service.ListArchivedWorkflowExecutions(ctx,&wf.ListArchivedWorkflowExecutionsRequest{Namespace:ns,Query:query})
+ if err!=nil || len(filtered.GetExecutions())!=1 || !proto.Equal(info,filtered.Executions[0]) {return fmt.Errorf("GCS %s: %v",query,err)}
+ }
+ }
 			}
 			request.NextPageToken = page.NextPageToken
 			if len(request.NextPageToken) == 0 {
@@ -168,7 +196,13 @@ func frontendS3(ctx context.Context, env *Env) error {
 			return fmt.Errorf("incomplete S3 pagination for %q", query)
 		}
 	}
-	page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "WorkflowId = 'absent'"})
+ if gcs {
+ for _,request:=range []*wf.ListArchivedWorkflowExecutionsRequest{{Namespace:ns,Query:"WorkflowId = 'absent'"},{Namespace:ns,NextPageToken:[]byte("bad")}} {
+ _,err:=service.ListArchivedWorkflowExecutions(ctx,request);if status.Code(err)!=codes.InvalidArgument{return fmt.Errorf("GCS invalid request %v: %v",request,err)}
+ }
+ return nil
+ }
+ page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "WorkflowId = 'absent'"})
 	if err != nil || len(page.GetExecutions()) != 0 || len(page.NextPageToken) != 0 {
 		return fmt.Errorf("empty S3 prefix: %v", err)
 	}
