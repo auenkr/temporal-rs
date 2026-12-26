@@ -23,7 +23,7 @@ import (
 func BuildHandoff(original, focus string) Scenario {
 	return Scenario{Name: focus, Once: true, Run: func(ctx context.Context, e *Env) error {
 		for _, next := range []string{original, cluster.Go, original} {
-			if err := buildTakeover(ctx, e, next, focus == "build_crash"); err != nil {
+			if err := buildTakeover(ctx, e, next, focus); err != nil {
 				return fmt.Errorf("takeover by %s: %w", next, err)
 			}
 		}
@@ -31,7 +31,7 @@ func BuildHandoff(original, focus string) Scenario {
 	}}
 }
 
-func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
+func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	queue := "compat-" + uuid.NewString()
 	service := e.Client.WorkflowService()
 	update := func(id, previous string) error {
@@ -111,7 +111,11 @@ func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
 		return fmt.Errorf("persist winner backlog: %w", err)
 	}
 	var version int64
-	if crash {
+	if focus == "build_ack" {
+		if err := race.loseAcknowledgment(ctx, e, next); err != nil {
+			return err
+		}
+	} else if focus == "build_crash" {
 		version, err = race.crashUpdate(ctx, e, next)
 		if err != nil {
 			return err
@@ -138,10 +142,12 @@ func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
 	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
 	}
-	if err := race.afterRestart(ctx, e); err != nil {
+	if focus != "build_ack" {
+		if err := race.afterRestart(ctx, e); err != nil {
 		return err
+		}
 	}
-	if crash {
+	if focus == "build_crash" {
 		if err := race.checkRetry(ctx, e, version); err != nil {
 			return err
 		}

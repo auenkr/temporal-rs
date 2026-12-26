@@ -23,6 +23,10 @@ type assignmentRace struct {
 }
 
 func (r *assignmentRace) write(ctx context.Context, e *Env, token []byte, target string, insert bool) (*wf.UpdateWorkerVersioningRulesResponse, error) {
+	return e.Client.WorkflowService().UpdateWorkerVersioningRules(ctx, r.request(e, token, target, insert))
+}
+
+func (r *assignmentRace) request(e *Env, token []byte, target string, insert bool) *wf.UpdateWorkerVersioningRulesRequest {
 	req := &wf.UpdateWorkerVersioningRulesRequest{Namespace: e.Namespace, TaskQueue: r.queue, ConflictToken: token}
 	rule := &tq.BuildIdAssignmentRule{TargetBuildId: target}
 	if insert {
@@ -30,7 +34,7 @@ func (r *assignmentRace) write(ctx context.Context, e *Env, token []byte, target
 	} else {
 		req.Operation = &wf.UpdateWorkerVersioningRulesRequest_ReplaceAssignmentRule{ReplaceAssignmentRule: &wf.UpdateWorkerVersioningRulesRequest_ReplaceBuildIdAssignmentRule{Rule: rule}}
 	}
-	return e.Client.WorkflowService().UpdateWorkerVersioningRules(ctx, req)
+	return req
 }
 
 func (r *assignmentRace) read(ctx context.Context, e *Env) (*wf.GetWorkerVersioningRulesResponse, error) {
