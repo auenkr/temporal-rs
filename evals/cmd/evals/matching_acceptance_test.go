@@ -19,12 +19,16 @@ import (
 // Verify the executable and the actual listening socket, not just the requested
 // service map. Each server is started with exactly one --service argument.
 func matchingOwners(t *testing.T, c *cluster.Cluster, impl string, prior map[string]int, restart bool) map[string]int {
+	return serviceOwners(t, c, "matching", 7235, impl, prior, restart)
+}
+
+func serviceOwners(t *testing.T, c *cluster.Cluster, target string, port int, impl string, prior map[string]int, restart bool) map[string]int {
 	t.Helper()
 	pids := c.PIDs()
 	for _, service := range []string{"matching", "history", "frontend", "worker"} {
 		pid := pids[service]
 		want := cluster.Go
-		if service == "matching" {
+		if service == target {
 			want = impl
 		}
 		path, err := verifiedExecutable(pid, want)
@@ -39,15 +43,15 @@ func matchingOwners(t *testing.T, c *cluster.Cluster, impl string, prior map[str
 		if !slices.Equal(args[1:], []string{"--allow-no-auth", "start", "--service", service}) {
 			t.Fatalf("unexpected %s command %q", service, args)
 		}
-		if prior != nil && (prior[service] != pid) != (restart && service == "matching") {
+		if prior != nil && (prior[service] != pid) != (restart && service == target) {
 			t.Fatalf("unexpected PID transition for %s: %d -> %d", service, prior[service], pid)
 		}
 		t.Logf("%s %s pid=%d executable=%s", service, want, pid, path)
 	}
-	out, err := exec.Command("ss", "-H", "-ltnp", "sport = :7235").CombinedOutput()
+	out, err := exec.Command("ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", port)).CombinedOutput()
 	listener := strings.TrimSpace(string(out))
-	if err != nil || strings.Contains(listener, "\n") || strings.Count(listener, "pid=") != 1 || !strings.Contains(listener, fmt.Sprintf("pid=%d,", pids["matching"])) {
-		t.Fatalf("expected only Matching pid %d on 7235: %s %v", pids["matching"], listener, err)
+	if err != nil || strings.Contains(listener, "\n") || strings.Count(listener, "pid=") != 1 || !strings.Contains(listener, fmt.Sprintf("pid=%d,", pids[target])) {
+		t.Fatalf("expected only %s pid %d on %d: %s %v", target, pids[target], port, listener, err)
 	}
 	t.Log(listener)
 	return pids
