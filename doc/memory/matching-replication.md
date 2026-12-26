@@ -32,3 +32,18 @@ Actions 51941588794 passed both jobs on a815f097630fc0ed768a1941b02e4686763e2a7a
 * The dedicated standby Go Worker stopped while both Matching services stayed up. SyncDeploymentUserData published revision 3 green. ReplicateTaskQueueUserData then published a duplicate green and stale blue. The harness decoded all three ordered source queue payloads and checked namespace, queue and full data. The standby propagation request for its next version reached DeadlineExceeded and its loaded partitions and database still held blue.
 * Restarting the standby Go Worker released a pending propagation check. Both runs acknowledged through message 4 with an empty namespace DLQ. The standby database and six loaded partitions matched the green source snapshot after stale delivery. Independent local CAS counters are checked against each local row, not against each other.
 * After promoting standby to failover version 2 with forwarding disabled on the probe calls, the versioned green worker received a task token for the exact workflow and run IDs. The harness terminated the workflow after dispatch. It does not test workflow completion, an individually stalled child partition, multiple Matching hosts per cluster or a mixed-language pair of Matching servers. Lag is introduced at the cross-cluster consumer.
+
+## Mixed Matching and single-child lag
+
+Both matrices passed first attempt on 994444e0ade55891e26b1a60b7e67143dc8fb760 with Go pinned at 6f1263af4e13f70502187053004d4680d582e043. Use namespace-smoke.yml with `global_restore=true` and one of `matching_xdc=true` (unmodified servers, run 51942781924) or `matching_child_lag=true` (one held standby child, run 51942754120). Use separate refs for concurrent runs because this workflow cancels older runs on the same branch. Direction denotes active sender to standby receiver before promotion. Frontend, History and Worker stay Go throughout.
+
+| Matching direction | Unmodified job | Held child job |
+| --- | --- | --- |
+| Go → Go | 160596917912 | 160596825291 |
+| Go → Rust | 160596918268 | 160596824875 |
+| Rust → Go | 160596918215 | 160596825375 |
+| Rust → Rust | 160596918231 | 160596825306 |
+
+All eight trials kept the consumer outage, ordered green, duplicate green and stale blue publications, source acknowledgment through 4, empty DLQ and versioned dispatch checks. The child trials additionally used an Actions-only Go build overlay or a temporary Rust include in the disposable runner checkout. Each pauses cache installation after the parent response on the named standby workflow child `/2`. The active server receives an empty gate path. The hook does not change the propagation RPC, storage, acknowledgment or dispatch logic.
+
+After acknowledgment, PostgreSQL and five resident caches were green at local row version 4. Only workflow child 2 remained blue at version 1. The short propagation RPC for version 4 returned DeadlineExceeded after two seconds. The harness reread all six caches and disk, required the earlier wait for version 2 to still be outstanding, then released the child. The earlier wait succeeded, propagation to the final version succeeded and all six loaded caches matched the stored green protobuf. After failover the green poll returned the exact new run and task token. These tests use one Matching host per cluster. They simulate a delayed cache installation and do not cover host loss, partition reassignment or workflow completion.
