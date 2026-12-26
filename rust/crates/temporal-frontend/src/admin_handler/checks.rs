@@ -34,7 +34,8 @@ impl AdminHandler {
         let namespace_id = self.namespace_id(&req.namespace).await?;
         let mut batches = req.history_batches;
         for batch in &mut batches {
-            let mut events = deserialize_stored_events(batch)
+            let mut events = temporal_persistence::DataBlob::try_from(batch.clone())
+                .and_then(|blob| deserialize_stored_events(&blob))
                 .map_err(|e| ServiceError::invalid_argument(e.to_string()))?;
             let mut changed = false;
             for event in &mut events {
@@ -54,7 +55,7 @@ impl AdminHandler {
             }
             if changed {
                 *batch = serialize_events(&events)
-                    .map_err(|e| ServiceError::invalid_argument(e.to_string()))?;
+                    .map_err(|e| ServiceError::invalid_argument(e.to_string()))?.into();
             }
         }
         let response = self

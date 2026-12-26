@@ -633,3 +633,26 @@ async fn lists_hidden_dead_letters_without_changing_them() {
     assert_eq!(stored(&queue).await, ["one", "two", "three"]);
     assert_eq!(queue.get_dlq_ack_level().await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn repair_keeps_local_rules_and_removed_peer_fences_delayed_addition() {
+    let f = standby("replication-operator-repair").await;
+    let mut task = update(ID, "repair");
+    let mut removal = task.clone();
+    removal.config_version += 1;
+    removal.replication_config.as_mut().unwrap().clusters.retain(|c| c.cluster_name != "standby");
+    assert!(f.executor.apply_mutation(&task, true, true).await.is_err());
+    assert!(f.read("repair").await.is_none());
+    assert_eq!(f.executor.apply_mutation(&removal, true, true).await.unwrap(), ApplyOutcome::Created);
+    assert_eq!(f.executor.apply_mutation(&task, true, false).await.unwrap(), ApplyOutcome::NoOpStale);
+    let mut local = f.read("repair").await.unwrap();
+    assert_eq!(local.detail.replication_config.as_ref().unwrap().clusters, ["active"]);
+    local.detail.config.as_mut().unwrap().workflow_rules.insert("local".into(), WorkflowRule::default());
+    local.notification_version = f.metadata.get_metadata().await.unwrap();
+    f.metadata.update_namespace(&local).await.unwrap();
+    task.config_version += 2;
+    assert_eq!(f.executor.apply_mutation(&task, true, false).await.unwrap(), ApplyOutcome::Applied);
+    let updated = f.read("repair").await.unwrap();
+    assert!(updated.detail.config.as_ref().unwrap().workflow_rules.contains_key("local"));
+    assert_eq!(updated.detail.config_version, task.config_version);
+}
