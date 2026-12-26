@@ -99,7 +99,7 @@ func MatchingNexusHosts(impl string, verify func(int, string) (string, error)) S
 		}
 		fmt.Println("Nexus endpoint and deployment reloaded", before.TableVersion, sync.Version)
 		options := &deploymentpb.WorkerDeploymentOptions{DeploymentName: version.DeploymentName, BuildId: version.BuildId, WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED}
-		local := errors.Join(externalNexus(ctx, env, spec.Name, observed), probe.route(ctx, "complete", "5s", probe, probe, options), probe.route(ctx, "fail", "bad", probe, probe, options), nexusMetrics(ctx, env.Namespace))
+		local := errors.Join(externalNexus(ctx, env, spec.Name, observed), probe.directed(ctx, options), nexusMetrics(ctx, env.Namespace))
 		peer, err := env.Cluster.StartMatchingPeer("go")
 		if err != nil {
 			return errors.Join(local, err)
@@ -110,6 +110,26 @@ func MatchingNexusHosts(impl string, verify func(int, string) (string, error)) S
 		}
 		return errors.Join(local, probe.split(ctx, env, before))
 	}}
+}
+
+func (probe nexusMatchingProbe) directed(ctx context.Context, options *deploymentpb.WorkerDeploymentOptions) error {
+	call, cancel := context.WithCancel(ctx)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		response, err := probe.poll(call, uuid.NewString())
+		if len(response.GetTaskToken()) != 0 || (err != nil && status.Code(err) != codes.Canceled) {
+			finished <- fmt.Errorf("unversioned poll: %v %v", response, err)
+			return
+		}
+		finished <- nil
+	}()
+	if err := nexusMetrics(ctx, "", "PollNexusTaskQueue"); err != nil {
+		return err
+	}
+	result := errors.Join(probe.route(ctx, "complete", "5s", probe, probe, options), probe.route(ctx, "fail", "bad", probe, probe, options))
+	cancel()
+	return errors.Join(result, <-finished)
 }
 
 func externalNexus(ctx context.Context, env *Env, name string, observed chan string) error {
@@ -210,7 +230,12 @@ func (probe nexusMatchingProbe) split(ctx context.Context, env *Env, before *mat
 	return failures
 }
 
-func nexusMetrics(ctx context.Context, namespace string) error {
+func nexusMetrics(ctx context.Context, namespace string, initial ...string) error {
+	namespace = strings.ReplaceAll(namespace, "-", "_")
+	counts := map[string]string{"PollNexusTaskQueue": " 3", "RespondNexusTaskCompleted": " 2", "RespondNexusTaskFailed": " 2"}
+	if len(initial) != 0 {
+		counts = map[string]string{initial[0]: " 1"}
+	}
 	return eventually(ctx, 15*time.Second, func() error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
 		if err != nil {
@@ -231,10 +256,10 @@ func nexusMetrics(ctx context.Context, namespace string) error {
 				samples = append(samples, line)
 			}
 		}
-		for _, op := range []string{"PollNexusTaskQueue", "RespondNexusTaskCompleted", "RespondNexusTaskFailed"} {
+		for op, count := range counts {
 			found := false
 			for _, line := range samples {
-				if strings.Contains(line, `operation="`+op+`"`) && strings.Contains(line, `namespace="`+namespace+`"`) && strings.Contains(line, `is_internal="false"`) && strings.Contains(line, `client_name="_unknown_"`) && strings.HasSuffix(line, " 2") {
+				if strings.Contains(line, `operation="`+op+`"`) && (namespace == "" || strings.Contains(line, `namespace="`+namespace+`"`)) && strings.Contains(line, `is_internal="false"`) && strings.Contains(line, `client_name="_unknown_"`) && strings.HasSuffix(line, count) {
 					found = true
 				}
 			}
