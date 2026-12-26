@@ -19,3 +19,11 @@ Actions 51931616440 on `ae9cef39` passed Go and failed Rust on both workflow and
 | GrantEagerDispatch | 3 | 9 | Empty normal activity queue granted 2 and 1 in request order. Sticky partition and zero/negative item counts returned exact errors. |
 
 Each direct workflow/activity poll method had 24 OK, 3 Canceled and 3 InvalidArgument per side. Background peer traffic is not counted in these direct totals. This does not establish multi-host fan-out, populated session backlog unbinding, exclusive session recovery, fairness or rate-limited eager grants, or arbitrary concurrent cancellation order.
+
+## Two-host SIGTERM and same-ID retries
+
+Actions 51943433025 on `9413cd690` (corrected base `16d877fc3`, PostgreSQL, `matching_eviction`, `matching_trace=true`, info logs) passed once for each primary/peer pair: Go/Go, Rust/Rust, Go/Rust and Rust/Go. Matching describe also passed in 51943432989. The older `matching_hosts` selector retains SIGKILL.
+
+Both Matching resolvers had to agree on the departing peer for each `namespaceID:queue:type` root key. Direct workflow, activity and Nexus polls were visible in poller history and still outstanding before SIGTERM. All 12 returned empty OK. After Frontend and Go History converged to one member and the survivor reported ownership, all 12 retries using the same queue, poller ID and worker registered there and returned empty OK on explicit cancellation. Separately, the split workflow backlog retained its exact persisted rows across takeover; 48 workflows per pair (192 total) completed with one workflow-task completion each.
+
+Artifact `matching-trace` 17910594589 gates two direct OK polls per type and three OK cancellations per pair. Across Go/Go and Rust/Rust, 10 of 11 observed methods had identical overall status sets. This tests explicit retries after convergence, not automatic retries, calls arriving during shutdown, delayed alignment or peer rejoin. In particular, M5's broader 51941325965 observed 67 Unavailable responses in the first Rust shutdown window; this focused result does not classify those calls.
