@@ -406,3 +406,9 @@ and closes the parent with termination policy. The parent initiation and
 child start must agree on schedule and linkage. A cron initiator and roughly
 one hour of backoff must precede termination at event 2, with no task in
 between. This covers delayed startup and closure before the first tick.
+
+Actions at 7cff78ff passed focused child_workflow 8/8 (51870859918) and
+full CI 352/352 (51870773350), including 16 child_workflow results across
+both Worker implementations. The dedicated official SDK grid was skipped.
+The underlying SQL fences at f47e6e1a passed supplemental CI 51869442364
+with 352/352 results. These runs do not test a second cron occurrence.
