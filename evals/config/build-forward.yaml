@@ -1,0 +1,9 @@
+# Force writes to root. The fixture polls partition 1 directly through Matching.
+frontend.workerVersioningDataAPIs:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - value: 2
+matching.numTaskqueueWritePartitions:
+  - value: 1
+frontend.workerVersioningRuleAPIs:
+  - value: true

@@ -42,7 +42,7 @@ run_candidate() {
   local label=$1 service
   shift
   export DBNAME="temporal_$label" VISIBILITY_DBNAME="temporal_visibility_$label"
-  scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+  bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
   for service in "${services[@]}"; do export "${service^^}_IMPL=go"; done
   for service in "$@"; do export "${service^^}_IMPL=rust"; done
   ../bin/evals run "${run_flags[@]}" -label "$label" -iterations "$ITERATIONS" \
@@ -97,7 +97,7 @@ fi
 
 verify_processes baseline
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
-if [[ ${EVALS_SCENARIO:-} == build_handoff ]]; then
+if [[ ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == build_crash || ${EVALS_SCENARIO:-} == build_ack || ${EVALS_SCENARIO:-} == build_redirect || ${EVALS_SCENARIO:-} == build_forward || ${EVALS_SCENARIO:-} == build_child || ${EVALS_SCENARIO:-} == build_fair ]]; then
   run_candidate rust_matching matching
   exit 0
 fi

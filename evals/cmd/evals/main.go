@@ -191,8 +191,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
-	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
-		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "build_forward" || focus == "build_child" || focus == "build_fair" {
+		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"], focus)}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
@@ -384,7 +384,16 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
-	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
+	if os.Getenv("EVALS_SCENARIO") == "build_fair" {
+		dynamicConfig, err = filepath.Abs("config/build-fair.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "build_child" {
+		dynamicConfig, err = filepath.Abs("config/build-child.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "build_forward" {
+		dynamicConfig, err = filepath.Abs("config/build-forward.yaml")
+	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
@@ -411,14 +420,23 @@ func serverEnvironment() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	db, prefix := "postgres12", "POSTGRES"
+	if os.Getenv("CHILD_MYSQL") == "1" {
+		focus, name := os.Getenv("EVALS_SCENARIO"), os.Getenv("DBNAME")
+		if (focus != "build_child" && focus != "build_fair") || (name != "temporal_baseline" && name != "temporal_rust_matching" && name != "temporal_negative") ||
+			os.Getenv("VISIBILITY_DBNAME") != strings.Replace(name, "temporal_", "temporal_visibility_", 1) || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return nil, errors.New("child MySQL requires disposable Actions databases")
+		}
+		db, prefix = "mysql8", "MYSQL"
+	}
 	return []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.Getenv("HOME"),
-		"DB=postgres12",
-		"POSTGRES_SEEDS=" + getenv("SQL_HOST", "127.0.0.1"),
+		"DB=" + db,
+		prefix + "_SEEDS=" + getenv("SQL_HOST", "127.0.0.1"),
 		"DB_PORT=" + getenv("SQL_PORT", "5432"),
-		"POSTGRES_USER=" + getenv("SQL_USER", "temporal"),
-		"POSTGRES_PWD=" + getenv("SQL_PASSWORD", "temporal"),
+		prefix + "_USER=" + getenv("SQL_USER", "temporal"),
+		prefix + "_PWD=" + getenv("SQL_PASSWORD", "temporal"),
 		"DBNAME=" + getenv("DBNAME", "temporal"),
 		"VISIBILITY_DBNAME=" + getenv("VISIBILITY_DBNAME", "temporal_visibility"),
 		"NUM_HISTORY_SHARDS=4",
