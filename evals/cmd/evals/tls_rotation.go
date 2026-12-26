@@ -27,7 +27,7 @@ func publishTLS(dir, generation string) error {
 	return os.Rename(tmp, filepath.Join(base, "live"))
 }
 
-func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir string) (err error) {
+func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir string, clusterID *string) (err error) {
 	next := filepath.Join(filepath.Dir(dir), "replacement")
 	pem, err := os.ReadFile(filepath.Join(next, "ca.pem"))
 	if err != nil {
@@ -77,10 +77,41 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 			return err
 		}
 	}
+	persistent, err := listenerConnection(initial)
+	if err != nil {
+		return err
+	}
+	defer persistent.Close()
+	if err := listenerIdentity(ctx, persistent, dir, impl+" initial", clusterID); err != nil {
+		return err
+	}
+	if err := rejectListenerTrust(ctx, initial, true); err != nil {
+		return err
+	}
+	if err := rejectClient(ctx, initial, &tls.Certificate{}, "h2", publicGRPC, "tls: certificate required"); err != nil {
+		return err
+	}
 	if err := publishTLS(dir, "replacement"); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, publishTLS(dir, "initial")) }()
+	if err := awaitRestore(ctx, impl+" refreshed gRPC listener", func(ctx context.Context) error {
+		return freshListener(ctx, cfg, next, impl+" rotated", clusterID)
+	}); err != nil {
+		return err
+	}
+	if err := listenerIdentity(ctx, persistent, dir, impl+" persistent", clusterID); err != nil {
+		return err
+	}
+	if err := rejectListenerTrust(ctx, initial, false); err != nil {
+		return err
+	}
+	if err := rejectClient(ctx, cfg, &initial.Certificates[0], "h2", publicGRPC, "tls: unknown certificate authority"); err != nil {
+		return err
+	}
+	if err := freshListener(ctx, cfg, next, impl+" reconnect", clusterID); err != nil {
+		return err
+	}
 	for _, proto := range protocols {
 		fresh := client(cfg, proto)
 		defer fresh.CloseIdleConnections()
@@ -105,7 +136,7 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 		if !errors.As(staleErr, &unknown) {
 			return fmt.Errorf("%s expected rejection by old server trust roots, got %v", impl, staleErr)
 		}
-		if err := rejectOldClient(ctx, cfg, &initial.Certificates[0], proto); err != nil {
+		if err := rejectClient(ctx, cfg, &initial.Certificates[0], proto, "127.0.0.1:7243", "tls: unknown certificate authority"); err != nil {
 			return fmt.Errorf("%s %s old client certificate: %w", impl, proto, err)
 		}
 		fresh.CloseIdleConnections()
@@ -133,7 +164,7 @@ func matchesRotationProtocol(proto, negotiated string) bool {
 // TLS 1.3 can report handshake success to the client before the server
 // verifies its certificate. Read the alert before sending HTTP data, since
 // writing a request to a closing socket can hide the alert behind a reset.
-func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate, proto string) error {
+func rejectClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate, proto, address, alert string) error {
 	stale := cfg.Clone()
 	stale.NextProtos = rotationALPN(proto)
 	presented := false
@@ -143,7 +174,7 @@ func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:7243")
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
@@ -160,10 +191,10 @@ func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate,
 	}
 	state := conn.ConnectionState()
 	var remote *net.OpError
-	if !presented || !matchesRotationProtocol(proto, state.NegotiatedProtocol) || !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != "tls: unknown certificate authority" {
-		return fmt.Errorf("expected unknown CA alert, presented=%t ALPN=%q, got %v", presented, state.NegotiatedProtocol, err)
+	if !presented || !matchesRotationProtocol(proto, state.NegotiatedProtocol) || !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != alert {
+		return fmt.Errorf("expected %s on %s, presented=%t ALPN=%q, got %v", alert, address, presented, state.NegotiatedProtocol, err)
 	}
-	fmt.Printf("%s old client %s rejected: %v\n", proto, raw.LocalAddr(), err)
+	fmt.Printf("%s client %s rejected by %s: %v\n", proto, raw.LocalAddr(), address, err)
 	return nil
 }
 
