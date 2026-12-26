@@ -4,16 +4,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use temporal_common::error::ServiceError;
 use temporal_frontend::{
-    admin_handler::{AdminHandler, Database, Hosts, Parts},
+    admin_handler::{AdminHandler, Database, Hosts, Parts, remote::RemoteClusters},
     workflow_handler::Stores,
 };
 use temporal_membership::{Monitor, ServiceName};
 use temporal_persistence::{
     PersistenceError,
-    manager::{
-        ClusterMetadataManager, MetadataManager, TaskManager, metadata::Namespace,
-        task::GetTasksResponse,
-    },
+    manager::{MetadataManager, TaskManager, metadata::Namespace, task::GetTasksResponse},
     types::{
         GetClusterMembersRequest, GetClusterMembersResponse, GetNamespaceRequest, GetTasksRequest,
         PageRequest,
@@ -83,7 +80,7 @@ impl Hosts for Members {
 
 struct Tables {
     namespaces: MetadataManager,
-    clusters: ClusterMetadataManager,
+    clusters: RemoteClusters,
     tasks: TaskManager,
     /// `None` if the database has no table for fairness.
     fair_tasks: Option<TaskManager>,
@@ -91,8 +88,12 @@ struct Tables {
 
 #[async_trait]
 impl Database for Tables {
+    fn remote_clusters(&self) -> &RemoteClusters {
+        &self.clusters
+    }
+
     async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> {
-        Ok(self.clusters.delete_cluster_metadata(name).await?)
+        Ok(self.clusters.manager.delete_cluster_metadata(name).await?)
     }
 
     async fn namespace(&self, key: &GetNamespaceRequest) -> Result<Namespace, ServiceError> {
@@ -100,7 +101,7 @@ impl Database for Tables {
     }
 
     async fn cluster(&self, name: &str) -> Result<ClusterMetadata, ServiceError> {
-        let cluster = self.clusters.get_cluster_metadata(name).await?;
+        let cluster = self.clusters.manager.get_cluster_metadata(name).await?;
         Ok(cluster.metadata.into_message())
     }
 
@@ -113,7 +114,7 @@ impl Database for Tables {
             page_size,
             next_page_token,
         };
-        let page = self.clusters.list_cluster_metadata(&page).await?;
+        let page = self.clusters.manager.list_cluster_metadata(&page).await?;
         let clusters = page.cluster_metadata.into_iter();
         let clusters = clusters.map(|cluster| cluster.metadata.into_message());
         // All three pinned Go SQL plugins omit cluster_name from the SELECT.
@@ -130,7 +131,7 @@ impl Database for Tables {
         &self,
         request: &GetClusterMembersRequest,
     ) -> Result<GetClusterMembersResponse, ServiceError> {
-        Ok(self.clusters.get_cluster_members(request).await?)
+        Ok(self.clusters.manager.get_cluster_members(request).await?)
     }
 
     async fn tasks(
@@ -154,7 +155,23 @@ pub(super) fn handler(shared: &Shared, stores: Stores) -> Result<AdminHandler, S
     let persistence = &shared.persistence;
     let database = Tables {
         namespaces: persistence.metadata_manager().map_err(error)?,
-        clusters: persistence.cluster_metadata_manager().map_err(error)?,
+        clusters: RemoteClusters {
+            manager: persistence.cluster_metadata_manager().map_err(error)?,
+            metadata: shared.cluster.clone(),
+            shards: shared.config.persistence.num_history_shards,
+            client: {
+                let rpc = shared.rpc.clone();
+                Box::new(move |address| {
+                    let connection = rpc
+                        .remote_frontend(address)
+                        .map_err(ServiceError::unavailable)?;
+                    Ok(Arc::new(temporal_client::DirectClient::new(
+                        connection,
+                        temporal_client::Timeouts::ADMIN,
+                    )))
+                })
+            },
+        },
         tasks: persistence.task_manager().map_err(error)?,
         fair_tasks: persistence.fair_task_manager().ok(),
     };

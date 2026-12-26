@@ -182,7 +182,18 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	c.workflow, c.operator = wf.NewWorkflowServiceClient(c.conn), op.NewOperatorServiceClient(c.conn)
-	c.frontend, err = c.launch(ctx, os.Getenv("GO_SERVER"), "go", "frontend")
+	binary, label := os.Getenv("GO_SERVER"), "go"
+	if os.Getenv("EVALS_SCENARIO") == "frontend_bootstrap" {
+		switch os.Getenv("FRONTEND_IMPL") {
+		case "rust":
+			binary, label = os.Getenv("RUST_SERVER"), "rust"
+		case "go":
+		default:
+			return fmt.Errorf("missing bootstrap implementation")
+		}
+		fmt.Printf("fresh %s frontend %s at %s binary=%s\n", c.name, label, c.address, binary)
+	}
+	c.frontend, err = c.launch(ctx, binary, label, "frontend")
 	if err != nil {
 		return err
 	}
@@ -320,6 +331,9 @@ func globalRestore() (err error) {
 	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_bootstrap" {
+		return frontendBootstrap(ctx, active, standby)
 	}
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}

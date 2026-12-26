@@ -206,6 +206,10 @@ fn cluster(name: &str) -> ClusterMetadata {
 
 #[async_trait]
 impl Database for Peers {
+    fn remote_clusters(&self) -> &super::remote::RemoteClusters {
+        panic!("unexpected remote cluster upsert")
+    }
+
     async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> {
         panic!("unexpected cluster deletion: {name}")
     }

@@ -4,6 +4,7 @@
 mod batch;
 mod dlq;
 mod migration;
+pub mod remote;
 mod replication;
 mod stream;
 #[cfg(test)]
@@ -62,6 +63,8 @@ pub trait Hosts: Send + Sync {
 /// The tables that the handlers read.
 #[async_trait]
 pub trait Database: Send + Sync {
+    fn remote_clusters(&self) -> &remote::RemoteClusters;
+
     async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError>;
 
     async fn namespace(&self, key: &NamespaceKey) -> Result<metadata::Namespace, ServiceError>;
@@ -1010,6 +1013,7 @@ handlers! {
     reapply_events: ReapplyEventsRequest => ReapplyEventsResponse,
     rebuild_mutable_state: RebuildMutableStateRequest => RebuildMutableStateResponse,
     refresh_workflow_tasks: RefreshWorkflowTasksRequest => RefreshWorkflowTasksResponse,
+    add_or_update_remote_cluster: AddOrUpdateRemoteClusterRequest => AddOrUpdateRemoteClusterResponse,
     remove_remote_cluster: RemoveRemoteClusterRequest => RemoveRemoteClusterResponse,
     remove_search_attributes: RemoveSearchAttributesRequest => RemoveSearchAttributesResponse,
     remove_task: RemoveTaskRequest => RemoveTaskResponse,
