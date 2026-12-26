@@ -17,7 +17,7 @@ def instrument(text):
 		result := completion{time.Now().UnixNano(), status.Code(e).String(), "-"}
 		if status.Code(e) == codes.Unavailable {
 			result.reason = "other"
-			for _, reason := range []string{"connection refused", "GOAWAY", "goaway", "connection reset", "connection closed", "transport is closing", "EOF"} {
+			for _, reason := range []string{"task queue closed", "connection refused", "GOAWAY", "goaway", "connection reset", "connection closed", "transport is closing", "EOF"} {
 				if strings.Contains(e.Error(), reason) { result.reason = reason; break }
 			}
 		}
