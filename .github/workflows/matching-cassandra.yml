@@ -3,7 +3,7 @@ name: Matching Cassandra stores
 on:
   workflow_dispatch:
   push:
-    branches: [t3/matching-cassandra-queues]
+    branches: [t3/matching-cassandra-queues, wip/m4-matching-final]
 
 permissions:
   contents: read
