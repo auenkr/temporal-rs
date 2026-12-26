@@ -5,6 +5,7 @@ use crate::{
     dlq::{self, Dlq},
     parent_close,
     per_namespace::WorkerPlan,
+    restore_namespace::{self, activities::Activities},
     runtime::{NamespaceRuntime, RuntimeError},
     scanner,
 };
@@ -40,6 +41,7 @@ pub struct Global {
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
     history_scan: Option<HistoryScan>,
+    restore: Option<Arc<Activities>>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
 
@@ -69,7 +71,13 @@ impl Global {
             forwarding,
             scanner: None,
             history_scan: None,
+            restore: None,
         })
+    }
+
+    pub fn with_restore(mut self, activities: Activities) -> Self {
+        self.restore = Some(Arc::new(activities));
+        self
     }
 
     pub fn with_scanner(mut self, tasks: TaskManager, client: Arc<dyn WorkflowService>) -> Self {
@@ -93,6 +101,10 @@ impl Global {
 
     fn queues(&self, parent_enabled: bool) -> Vec<(&'static str, Registry)> {
         let mut default = Registry::new();
+        if let Some(activities) = &self.restore {
+            restore_namespace::register_workflow(&mut default);
+            restore_namespace::activities::register(&mut default, activities.clone());
+        }
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));

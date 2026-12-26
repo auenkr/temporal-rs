@@ -104,3 +104,40 @@ CI 51913638240 passed on `5c2b546c`. For the merge, verify the SDK job lists
 all ten restore cases (five scenarios with both initial owners) independently
 of the service swap matrix. These fixture comparisons do not exercise live
 cross-cluster namespace mutation.
+
+### System Worker registration audit and live restore probe
+
+The combined `df48cc7d` passed CI 51922145195 and Worker 51922145204.
+SDK job 160533092725 ran all ten cases. The retry handoffs took 12.12 s
+(Go to Rust) and 12.13 s (Rust to Go).
+
+Compare Go `service/worker/fx.go` and component registrations with Rust
+`global.rs`, `components.rs` and server `services/worker.rs` before enabling
+shared polling. Rust has isolated DLQ and parent-close workers and opt-in task
+queue and History scanners. The namespace runtime has scheduler, dummy and
+batch components. Namespace replication is an independent consumer. A complete
+shared Worker still needs these Go registrations and dependencies:
+
+- DeleteNamespace, ReclaimResources and DeleteExecutions, including their local
+  activities, visibility and deletion activities.
+- Catchup, ForceReplication and V2, NamespaceHandover and V2, task queue user
+  data replication, the sharded parent, shard and task queue workflows, and
+  both migration activity sets. Scheduler migration alone does not cover these.
+- Execution scanner and deployment/version/drainage registrations on the
+  correct production queues. Isolated example replay does not enable them.
+- Restore with dynamic cluster routing, registry convergence, configurable
+  concurrency and rate, authenticated clients and shared queue interoperability.
+  Rust History also guards task refresh for non-workflow CHASM archetypes.
+
+`TestRestoreWorkerCLI` swaps only the Worker binary on Rust Frontend, History
+and Matching, using fresh PostgreSQL stores. Go runs the operator's original
+system job. Rust copies its validated input to an isolated namespace, checks
+both task types for zero system pollers and terminates the unpolled original.
+This tests a live single-cluster restore with a visible open execution. It does
+not demonstrate production system-queue ownership or remote-cluster routing.
+
+Rust requires `worker-batch`, `TEMPORAL_WORKER_RESTORE_EVAL=1`, Actions,
+`TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=evals-restore-<unique>`, PostgreSQL
+`temporal_restore_eval` on 127.0.0.1:5432 over TCP without connection attributes,
+and a local plaintext Frontend on 127.0.0.1:7233. The target must be that
+namespace plus `-target`. This scope check runs before refresh or close.

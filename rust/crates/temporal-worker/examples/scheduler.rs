@@ -222,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
             &mut restore,
             Arc::new(Activities {
                 current: "active".into(),
+                target_namespace: "fixture".into(),
                 admins,
                 visibility,
                 requests_per_second: 100u32.try_into()?,

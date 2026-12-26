@@ -35,6 +35,7 @@ struct Checkpoint {
 
 pub struct Activities {
     pub current: String,
+    pub target_namespace: String,
     pub admins: HashMap<String, AdminServiceClient<Channel>>,
     pub visibility: WorkflowServiceClient<Channel>,
     pub requests_per_second: std::num::NonZeroU32,
@@ -82,6 +83,11 @@ impl Activities {
                 _ => retry(err),
             })?
             .into_inner();
+        // Check scope before any close, including a failed close after failover.
+        let info = ns.info.as_ref().ok_or_else(|| retry("missing namespace"))?;
+        if info.id != job.namespace_id || info.name != self.target_namespace {
+            return Err(stopped("restore outside the configured namespace"));
+        }
         let restore = ns.restore_info.clone().unwrap_or_default();
         if complete && restore.restore_id == job.restore_id && restore.state() == State::Completed {
             return Ok(ns);
@@ -101,10 +107,6 @@ impl Activities {
                 job.restore_id,
                 restore.state()
             )));
-        }
-        let info = ns.info.as_ref().ok_or_else(|| retry("missing namespace"))?;
-        if info.id != job.namespace_id || info.name.is_empty() {
-            return Err(retry("restore namespace identity mismatch"));
         }
         let routing = ns
             .replication_config

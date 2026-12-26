@@ -142,6 +142,11 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         shared.dynamic_config.clone(),
         move |name| Ok(clients.remote_frontend(name)?.client),
     );
+    let restore = if std::env::var("TEMPORAL_WORKER_RESTORE_EVAL").as_deref() == Ok("1") {
+        Some(restore_clients(shared, &namespace)?)
+    } else {
+        None
+    };
     let global = temporal_worker::global::Global::isolated(
         namespace,
         Frontend::new(shared.rpc.local_frontend()),
@@ -150,6 +155,10 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         Arc::new(dlq),
         forwarding,
     )?;
+    let global = match restore {
+        Some(activities) => global.with_restore(activities),
+        None => global,
+    };
     let global = if scanner_target::enabled(
         &shared.config.persistence,
         std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1"),
@@ -174,6 +183,46 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
     };
     let hostname = format!("rust-global-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(global))
+}
+
+/// Only run copies of restore jobs against the paired disposable namespace.
+#[cfg(feature = "worker-batch")]
+fn restore_clients(
+    shared: &Shared,
+    namespace: &str,
+) -> Result<temporal_worker::restore_namespace::activities::Activities, String> {
+    use temporal_proto::temporal::{
+        api::workflowservice::v1::workflow_service_client::WorkflowServiceClient,
+        server::api::adminservice::v1::admin_service_client::AdminServiceClient,
+    };
+    use tonic::transport::Endpoint;
+
+    let stores = &shared.config.persistence;
+    let sql = stores
+        .data_stores
+        .get(&stores.default_store)
+        .and_then(|store| store.sql.as_ref())
+        .ok_or("restore eval requires PostgreSQL")?;
+    if !namespace.starts_with("evals-restore-")
+        || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || sql.plugin_name != "postgres12"
+        || sql.database_name != "temporal_restore_eval"
+        || sql.connect_addr != "127.0.0.1:5432"
+        || sql.connect_protocol != "tcp"
+        || !sql.connect_attributes.is_empty()
+    {
+        return Err("restore eval requires an isolated Actions store and namespace".into());
+    }
+    let channel = Endpoint::from_static("http://127.0.0.1:7233").connect_lazy();
+    let current = shared.cluster.current_cluster_name().to_owned();
+    let admin = AdminServiceClient::new(channel.clone());
+    Ok(temporal_worker::restore_namespace::activities::Activities {
+        admins: [(current.clone(), admin)].into(),
+        current,
+        target_namespace: format!("{namespace}-target"),
+        visibility: WorkflowServiceClient::new(channel),
+        requests_per_second: std::num::NonZeroU32::new(100).expect("positive rate"),
+    })
 }
 
 /// Opt in for one namespace. No wildcard registration is safe while other per-namespace components

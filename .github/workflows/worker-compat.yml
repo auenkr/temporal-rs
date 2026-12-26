@@ -167,6 +167,15 @@ jobs:
             done
           done
           if [[ "${{ inputs.migration_only }}" == "true" ]]; then exit 0; fi
+          jq --arg path "$PWD/cmd/evals/restore_live_test.go" --arg fixture "$PWD/worker/testdata/restore_live_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/restore-live.json"
+          for impl in rust go; do
+            store=temporal_restore_eval
+            if [[ "$impl" == go ]]; then store+=_go; fi
+            scripts/setup-postgres.sh "$store" "${store}_visibility"
+            RESTORE_IMPL="$impl" DBNAME="$store" VISIBILITY_DBNAME="${store}_visibility" \
+              go test -mod=mod -overlay "$RUNNER_TEMP/restore-live.json" -v -count=1 -run '^TestRestoreWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/restore-$impl.log"
+            grep -F "restore owner $impl processed=1 skipped=0 completed" "$RUNNER_TEMP/restore-$impl.log"
+          done
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-worker.log"
           grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-worker.log"
           scripts/setup-postgres.sh temporal_global_scanner_eval temporal_global_scanner_visibility
