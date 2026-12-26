@@ -177,6 +177,21 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if os.Getenv("MATCHING_XDC") == "true" {
+		if mode == "go-rust" || mode == "rust-go" {
+			if (mode == "go-rust") == (offset != 0) {
+				mode = "matching"
+			} else {
+				mode = "go"
+			}
+		}
+		gate := os.Getenv("MATCHING_CHILD_GATE")
+		if offset == 0 {
+			gate = ""
+		}
+		c.env = append(c.env, "MATCHING_CHILD_GATE="+gate)
+		fmt.Printf("%s Matching mode=%s child gate=%t\n", c.name, mode, gate != "")
+	}
 	if mode == "sender-rust" {
 		mode = "history"
 	}
@@ -193,6 +208,14 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
 	goServices := []string{"worker"}
+	if offset != 0 && os.Getenv("MATCHING_XDC") == "true" {
+		worker, err := c.launch(ctx, os.Getenv("GO_SERVER"), "worker-before-lag", "worker")
+		if err != nil {
+			return err
+		}
+		c.peers = append(c.peers, worker)
+		goServices = nil
+	}
 	for _, service := range []string{"matching", "history"} {
 		if isolateHistory && service == "history" && mode == "go" {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
@@ -343,6 +366,9 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if os.Getenv("MATCHING_XDC") == "true" {
+		return matchingXDC(ctx, active, standby, name)
 	}
 	if os.Getenv("MIXED_REAPPLY") == "true" {
 		standby.conflict = &signalConflict{relay: relay}
