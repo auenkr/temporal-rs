@@ -128,7 +128,7 @@ func compareAdminImport(ctx context.Context, local *restoreCluster, svc admin.Ad
 	if _, err = local.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, Reason: "export"}); err != nil {
 		return err
 	}
-	raw, err := svc.GetWorkflowExecutionRawHistoryV2(ctx, &admin.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns.Info.Id, Execution: source, MaximumPageSize: 100})
+	raw, err := svc.GetWorkflowExecutionRawHistoryV2(ctx, &admin.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns.Info.Id, Execution: source, StartEventVersion: ns.FailoverVersion, MaximumPageSize: 100})
 	if err != nil || len(raw.GetHistoryBatches()) < 2 || len(raw.NextPageToken) != 0 {
 		return fmt.Errorf("export batches %d: %v", len(raw.GetHistoryBatches()), err)
 	}
@@ -147,7 +147,7 @@ func compareAdminImport(ctx context.Context, local *restoreCluster, svc admin.Ad
 	if err != nil || len(resp.GetToken()) != 0 {
 		return fmt.Errorf("commit import: %v", err)
 	}
-	actual, err := svc.GetWorkflowExecutionRawHistoryV2(ctx, &admin.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns.Info.Id, Execution: target, MaximumPageSize: 100})
+	actual, err := svc.GetWorkflowExecutionRawHistoryV2(ctx, &admin.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns.Info.Id, Execution: target, StartEventVersion: ns.FailoverVersion, MaximumPageSize: 100})
 	if err != nil || len(actual.GetHistoryBatches()) != len(raw.HistoryBatches) {
 		return fmt.Errorf("read imported history: %v", err)
 	}
