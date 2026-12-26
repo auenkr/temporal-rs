@@ -26,7 +26,7 @@ async fn main() {
     };
     let session = temporal_matching_cassandra::connect(&config).await.unwrap();
     let mut query = Statement::new(format!(
-        "SELECT key FROM system.local /*{}*/",
+        "/* probe */ SELECT key FROM system.local /*{}*/",
         "x".repeat(16 << 20)
     ));
     query.set_request_timeout(Some(Duration::from_secs(6)));

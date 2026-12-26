@@ -46,7 +46,8 @@ func TestBlockedSocket(t *testing.T) {
 				session, err := cluster.CreateSession()
 				require.NoError(t, err)
 				defer session.Close()
-				query := session.Query("SELECT key FROM system.local /*" + strings.Repeat("x", 16<<20) + "*/")
+				query := session.Query("/* probe */ SELECT key FROM system.local /*" + strings.Repeat("x", 16<<20) + "*/")
+				query.RoutingKey([]byte("local"))
 				attempt := &writeAttempt{}
 				query.Observer(attempt)
 				require.NoError(t, os.WriteFile(path("armed"), nil, 0600))
