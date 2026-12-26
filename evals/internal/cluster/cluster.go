@@ -419,6 +419,16 @@ func tail(s string, n int) string {
 	return s
 }
 
+func (c *Cluster) GatewayFrontend(ctx context.Context, config string, auth bool) error {
+	previous := c.cfg.Env
+	defer func() { c.cfg.Env = previous }()
+	c.cfg.Env = append(append([]string{}, previous...), "DYNAMIC_CONFIG_FILE_PATH="+config)
+	if auth {
+		c.cfg.Env = append(c.cfg.Env, "TEMPORAL_AUTH_AUTHORIZER=default", "TEMPORAL_AUTH_CLAIM_MAPPER=default")
+	}
+	return c.SwapQuotaFrontend(ctx, c.cfg.Impl["frontend"])
+}
+
 // SwapQuotaFrontend starts a fresh host bucket after the caller has stopped
 // the Worker. Only the Frontend serves the document requests under test.
 func (c *Cluster) SwapQuotaFrontend(ctx context.Context, impl string) error {

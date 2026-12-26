@@ -58,7 +58,7 @@ impl Format {
             (true, true) => "application/json+pretty+no-payload-shorthand",
             (true, false) => "application/json+pretty",
             (false, true) => "application/json+no-payload-shorthand",
-            (false, false) => "application/json",
+            (false, false) => "*",
         }
     }
 }

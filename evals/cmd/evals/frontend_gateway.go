@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+type gatewayObservation struct {
+	Status  int
+	Type    string
+	Code    int
+	Message string
+	Name    string
+}
+
+func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string) error {
+	if services.PIDs()["worker"] != 0 {
+		if err := services.StopService("worker"); err != nil {
+			return err
+		}
+	}
+	start := func(file string, auth bool) error {
+		config, err := filepath.Abs("config/" + file + ".yaml")
+		if err != nil {
+			return err
+		}
+		if err := services.GatewayFrontend(ctx, config, auth); err != nil {
+			return err
+		}
+		_, err = verifiedExecutable(services.PIDs()["frontend"], impl)
+		return err
+	}
+	if err := start("frontend-gateway", false); err != nil {
+		return err
+	}
+	if err := checkOpenAPI(ctx, impl); err != nil {
+		return err
+	}
+	const namespace = "/api/v1/namespaces/temporal-system"
+	observed := map[string]gatewayObservation{}
+	probe := func(label, method, path, host, token string) error {
+		request, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:7243"+path, nil)
+		if err != nil {
+			return err
+		}
+		if host != "" {
+			request.Host = host
+		}
+		if token != "" {
+			request.Header.Set("Authorization", token)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		var body struct {
+			Code          int
+			Message       string
+			NamespaceInfo struct{ Name string }
+		}
+		if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&body); err != nil {
+			return fmt.Errorf("%s %s: %w", label, response.Status, err)
+		}
+		observed[label] = gatewayObservation{response.StatusCode, response.Header.Get("Content-Type"), body.Code, body.Message, body.NamespaceInfo.Name}
+		fmt.Printf("gateway %s %s %+v\n", impl, label, observed[label])
+		return nil
+	}
+	for _, test := range []struct{ label, method, path, host string }{
+		{"namespace", "GET", namespace, ""},
+		{"allowed", "GET", namespace + "?pretty", "one.gateway.test"},
+		{"denied", "GET", namespace + "?pretty", "outside.test"},
+		{"missing", "GET", namespace + "-absent", ""},
+		{"unknown", "GET", "/unregistered", ""},
+		{"wrong-method", "PUT", "/system-info", ""},
+		{"pretty-error", "GET", "/unregistered?pretty", ""},
+		{"duplicate-query", "GET", "/api/v1/namespaces?pageSize=1&pageSize=2", ""},
+	} {
+		if err := probe(test.label, test.method, test.path, test.host, ""); err != nil {
+			return err
+		}
+	}
+	if err := start("frontend-gateway", true); err != nil {
+		return err
+	}
+	if err := probe("anonymous", "GET", namespace, "", ""); err != nil {
+		return err
+	}
+	if err := probe("invalid-token", "GET", namespace, "", "Bearer malformed"); err != nil {
+		return err
+	}
+	if err := probe("public", "GET", "/system-info", "", ""); err != nil {
+		return err
+	}
+	if err := checkOpenAPI(ctx, impl); err != nil {
+		return err
+	}
+	if err := start("frontend-quota", false); err != nil {
+		return err
+	}
+	time.Sleep(2200 * time.Millisecond)
+	for index, path := range []string{"/swagger.json", "/openapi.yaml", "/swagger.json", "/openapi.yaml", "/swagger.json"} {
+		if index == 4 {
+			time.Sleep(1200 * time.Millisecond)
+		}
+		response, body, err := openAPIRequest(ctx, "GET", path)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("gateway %s quota %d %d bytes=%d\n", impl, index, response.StatusCode, len(body))
+		if index == 2 || index == 3 {
+			if response.StatusCode != 429 || len(body) != 0 || response.Header.Get("Content-Type") != "" {
+				return fmt.Errorf("quota rejection %d: %s bytes=%d", index, response.Status, len(body))
+			}
+		} else if response.StatusCode != 200 || len(body) == 0 {
+			return fmt.Errorf("quota admission %d: %s", index, response.Status)
+		}
+	}
+	file := filepath.Join(os.Getenv("RESULTS"), "gateway-go.json")
+	if impl == cluster.Go {
+		if observed["allowed"].Name != "temporal-system" || observed["denied"].Status != 403 || observed["anonymous"].Status != 403 || observed["invalid-token"].Status != 403 || observed["public"].Status != 200 {
+			return fmt.Errorf("unexpected Go control: %v", observed)
+		}
+		data, err := json.MarshalIndent(observed, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(file, data, 0600)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	var expected map[string]gatewayObservation
+	if err := json.Unmarshal(data, &expected); err != nil {
+		return err
+	}
+	var differences []error
+	for label, want := range expected {
+		if got := observed[label]; got != want {
+			differences = append(differences, fmt.Errorf("%s: got %+v want %+v", label, got, want))
+		}
+	}
+	return errors.Join(differences...)
+}
