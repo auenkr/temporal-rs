@@ -45,15 +45,15 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	if err != nil {
 		return nil, err
 	}
-	var startToClose *durationpb.Duration
-	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TIMED_OUT {
-		startToClose = durationpb.New(40 * time.Second)
-	}
 	request := &workflowservice.StartNexusOperationExecutionRequest{
-		NexusHeader:         map[string]string{"x-cancel-control": id},
-		StartToCloseTimeout: startToClose,
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
 		CompletionCallbacks: callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+	}
+	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TIMED_OUT {
+		request.StartToCloseTimeout = durationpb.New(40 * time.Second)
+	}
+	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED {
+		request.NexusHeader = map[string]string{"x-cancel-control": id}
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	start, err := wf.StartNexusOperationExecution(ctx, request)
