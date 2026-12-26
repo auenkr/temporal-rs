@@ -115,3 +115,45 @@ func shardControl(ctx context.Context, c *cluster.Cluster) error {
 	}
 	return nil
 }
+
+// Synchronize on the first persisted update, so both Frontends see the
+// post-acquisition counter. Never retry a mismatching Admin response.
+func renewedShard(ctx context.Context, admin adminservice.AdminServiceClient) (*adminservice.GetShardResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	history := historyservice.NewHistoryServiceClient(conn)
+	var first *persistencespb.ShardInfo
+	for {
+		resp, err := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: 1})
+		if err != nil {
+			return nil, err
+		}
+		info := resp.GetShardInfo()
+		if info.GetShardId() != 1 || info.Owner == "" || info.RangeId <= 0 {
+			return nil, fmt.Errorf("invalid History shard %v", info)
+		}
+		if first == nil {
+			first = info
+		}
+		if first.Owner != info.Owner || first.RangeId != info.RangeId {
+			return nil, fmt.Errorf("shard ownership changed: %v -> %v", first, info)
+		}
+		switch info.StolenSinceRenew {
+		case 1:
+			time.Sleep(250 * time.Millisecond)
+		case 0:
+			got, err := admin.GetShard(ctx, &adminservice.GetShardRequest{ShardId: 1})
+			if err != nil {
+				return nil, err
+			}
+			return got, checkShardForwarding(info, got.GetShardInfo())
+		default:
+			return nil, fmt.Errorf("unexpected acquisition count %v", info)
+		}
+	}
+}
