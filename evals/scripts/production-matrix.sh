@@ -97,7 +97,7 @@ fi
 
 verify_processes baseline
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
-if [[ ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == build_crash || ${EVALS_SCENARIO:-} == build_ack || ${EVALS_SCENARIO:-} == build_redirect || ${EVALS_SCENARIO:-} == build_forward || ${EVALS_SCENARIO:-} == build_child || ${EVALS_SCENARIO:-} == build_fair ]]; then
+if [[ ${EVALS_SCENARIO:-} == matching_query || ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == build_crash || ${EVALS_SCENARIO:-} == build_ack || ${EVALS_SCENARIO:-} == build_redirect || ${EVALS_SCENARIO:-} == build_forward || ${EVALS_SCENARIO:-} == build_child || ${EVALS_SCENARIO:-} == build_fair ]]; then
   run_candidate rust_matching matching
   exit 0
 fi

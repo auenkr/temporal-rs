@@ -191,6 +191,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_query" {
+		selected = []scenarios.Scenario{scenarios.MatchingQuery}
+	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "build_forward" || focus == "build_child" || focus == "build_fair" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"], focus)}
 	}

@@ -340,7 +340,8 @@ impl MatchingService for Handler {
         };
         self.engine
             .queries
-            .deliver(&r.namespace_id, &r.task_id, result)?;
+            .deliver(&r.namespace_id, &r.task_id, result)
+            .map_err(|_| Error::not_found("query task not found, or already expired"))?;
         Ok(Response::new(Default::default()))
     }
     async fn add_workflow_task(
