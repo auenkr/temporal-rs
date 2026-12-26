@@ -9,6 +9,7 @@ import (
 
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
@@ -36,7 +37,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 	if err != nil {
 		return err
 	}
+	var received atomic.Bool
 	go func() {
+		first := true
 		for {
 			req := new(admin.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil || up.Send(req) != nil {
@@ -44,6 +47,11 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if first && received.Load() && ack > 0 {
+				fmt.Printf("Admin stream initial ack=%d\n", ack)
+				close(r.ready)
+				first = false
+			}
 			if id := r.last.Load(); id > 0 && ack > id {
 				r.ack.Store(ack)
 				if up.CloseSend() != nil {
@@ -53,7 +61,6 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			}
 		}
 	}()
-	first := true
 	for {
 		resp, err := up.Recv()
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
@@ -62,14 +69,27 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		if err != nil {
 			return fmt.Errorf("stream ended task=%d ack=%d: %w", r.last.Load(), r.ack.Load(), err)
 		}
-		if first {
-			close(r.ready)
-			first = false
-		}
+		received.Store(true)
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
 			a := task.GetHistoryTaskAttributes()
-			if a.GetWorkflowId() == r.workflow && len(a.GetVersionHistoryItems()) > 0 && a.VersionHistoryItems[len(a.VersionHistoryItems)-1].EventId == 3 {
-				r.last.Store(task.SourceTaskId)
+			if a.GetWorkflowId() != r.workflow {
+				continue
+			}
+			blobs := a.EventsBatches
+			if a.Events != nil {
+				blobs = []*common.DataBlob{a.Events}
+			}
+			for _, blob := range blobs {
+				var events history.History
+				if err := proto.Unmarshal(blob.Data, &events); err != nil {
+					return err
+				}
+				for _, event := range events.Events {
+					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if event.EventId == 3 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+						r.last.Store(task.SourceTaskId)
+					}
+				}
 			}
 		}
 		if err := down.SendMsg(resp); err != nil {

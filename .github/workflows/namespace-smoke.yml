@@ -434,7 +434,7 @@ jobs:
             export HISTORY_FORK=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#fork-}"
           fi
-          if [[ -n "$FORMER_PREFIX" || "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
+          if [[ "$REMOTE_NAMESPACE" == true || -n "$FORMER_PREFIX" || "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
