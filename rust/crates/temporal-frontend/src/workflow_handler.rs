@@ -126,6 +126,8 @@ pub struct Services {
 }
 
 pub struct WorkflowHandler {
+    archive_reads: Option<histories::ArchiveReads>,
+    visibility_reads: Option<temporal_persistence::archival::VisibilityProvider>,
     activity_client: Option<Arc<dyn ActivityService>>,
     nexus_client: Option<Arc<dyn NexusOperationService>>,
     scheduler_client: Option<Arc<dyn SchedulerService>>,
@@ -257,6 +259,8 @@ impl WorkflowHandler {
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
+            archive_reads: None,
+            visibility_reads: None,
             activity_client: None,
             nexus_client: None,
             scheduler_client: None,

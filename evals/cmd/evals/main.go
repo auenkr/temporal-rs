@@ -345,6 +345,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		selected = []scenarios.Scenario{scenarios.Retention}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_archive" {
+		selected = []scenarios.Scenario{scenarios.FrontendArchive}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
 	}
@@ -528,6 +531,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_archive" {
+		dynamicConfig, err = filepath.Abs("config/frontend-archive.yaml")
 	}
 	if err != nil {
 		return nil, err
