@@ -73,6 +73,7 @@ pub async fn workflow_service(
     let operator = Intercepted::new(
         chain.clone(),
         Arc::new(Operator {
+            dynamic_config: shared.dynamic_config.clone(),
             remote_admin: {
                 let clients = shared.clients.clone();
                 Box::new(move |host| Ok(clients.admin(host)?))
