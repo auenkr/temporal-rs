@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,6 +13,7 @@ import (
 	rep "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	admin "go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -129,6 +132,9 @@ func frontendBootstrap(ctx context.Context, active, standby *restoreCluster) err
 			return err
 		}
 	}
+	if err := bootstrapConflicts(ctx, active, standby, ids[1]); err != nil {
+		return err
+	}
 	name := "bootstrap-" + uuid.NewString()
 	if err := awaitRestore(ctx, "registered replicated namespace", func(ctx context.Context) error {
 		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: name, IsGlobalNamespace: true, ActiveClusterName: active.name, Clusters: []*rep.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}}, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
@@ -136,10 +142,21 @@ func frontendBootstrap(ctx context.Context, active, standby *restoreCluster) err
 	}); err != nil {
 		return err
 	}
+	var namespaceID string
 	for _, c := range pair {
 		if err := c.waitState(ctx, name, enums.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 			return err
 		}
+		ns, err := c.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+		if err != nil { return err }
+		policy := ns.GetReplicationConfig()
+		if namespaceID == "" { namespaceID = ns.GetNamespaceInfo().GetId() }
+		members := map[string]bool{}
+		for _, member := range policy.GetClusters() { members[member.GetClusterName()] = true }
+		if uuid.Validate(namespaceID) != nil || namespaceID != ns.GetNamespaceInfo().GetId() || policy.GetActiveClusterName() != active.name || len(policy.GetClusters()) != 2 || !members[active.name] || !members[standby.name] {
+			return fmt.Errorf("%s namespace identity or replication policy mismatch: %v", c.name, ns)
+		}
+		fmt.Printf("%s namespace id=%s active=%s members=active,standby\n",c.name, namespaceID, policy.GetActiveClusterName())
 	}
 	for i, c := range pair {
 		for _, operator := range []bool{false, true} {
@@ -151,6 +168,51 @@ func frontendBootstrap(ctx context.Context, active, standby *restoreCluster) err
 			return err
 		}
 		fmt.Println(c.name, "Admin and Operator retained referenced remote with original identity and policy")
+	}
+	return nil
+}
+
+// Only the rejection controls use a synthetic descriptor. Successful bootstrap
+// always discovers the other running Frontend directly.
+type bootstrapDescriptor struct {
+	admin.UnimplementedAdminServiceServer
+	response atomic.Pointer[admin.DescribeClusterResponse]
+}
+
+func (d *bootstrapDescriptor) DescribeCluster(context.Context, *admin.DescribeClusterRequest) (*admin.DescribeClusterResponse, error) {
+	return d.response.Load(), nil
+}
+
+func bootstrapConflicts(ctx context.Context, local, remote *restoreCluster, id *admin.DescribeClusterResponse) error {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil { return err }
+	server := grpc.NewServer()
+	defer server.Stop()
+	d := &bootstrapDescriptor{}
+	admin.RegisterAdminServiceServer(server, d)
+	go server.Serve(listener)
+	probe := &restoreCluster{address: listener.Addr().String()}
+	for _, test := range []struct{
+		name string
+		change func(*admin.DescribeClusterResponse)
+	}{
+		{"immutable ID",func(r *admin.DescribeClusterResponse){ r.ClusterId = uuid.NewString() }},
+		{"increment",func(r *admin.DescribeClusterResponse){ r.FailoverVersionIncrement++ }},
+		{"zero shards",func(r *admin.DescribeClusterResponse){ r.HistoryShardCount = 0 }},
+		{"nonmultiple",func(r *admin.DescribeClusterResponse){ r.HistoryShardCount = 3 }},
+		{"global disabled",func(r *admin.DescribeClusterResponse){ r.IsGlobalNamespaceEnabled = false }},
+		{"local version",func(r *admin.DescribeClusterResponse){ r.InitialFailoverVersion = 1 }},
+		{"upper bound",func(r *admin.DescribeClusterResponse){ r.InitialFailoverVersion = r.FailoverVersionIncrement }},
+		{"empty name",func(r *admin.DescribeClusterResponse){ r.ClusterName = "" }},
+	} {
+		candidate := proto.Clone(id).(*admin.DescribeClusterResponse)
+		test.change(candidate)
+		d.response.Store(candidate)
+		for _, operator := range []bool{false,true} {
+			if err := bootstrapUpsert(ctx,local,probe,operator,false,false); status.Code(err) != codes.InvalidArgument { return fmt.Errorf("%s operator=%t: %v",test.name,operator,err) }
+			if err := bootstrapRows(ctx,local,remote,id,true,true,true); err != nil { return err }
+		}
+		fmt.Println("both APIs rejected and preserved original row:",test.name)
 	}
 	return nil
 }
