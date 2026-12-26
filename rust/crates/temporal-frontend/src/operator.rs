@@ -165,6 +165,20 @@ fn allocate(
 
 #[tonic::async_trait]
 impl OperatorService for Operator {
+    async fn add_or_update_remote_cluster(
+        &self,
+        request: Request<AddOrUpdateRemoteClusterRequest>,
+    ) -> Result<Response<AddOrUpdateRemoteClusterResponse>, Status> {
+        let request = request.into_inner();
+        self.database.remote_clusters().upsert(
+            crate::admin_handler::remote::Api::Operator,
+            request.frontend_address,
+            request.enable_remote_cluster_connection,
+            request.enable_replication,
+        ).await?;
+        Ok(Response::new(AddOrUpdateRemoteClusterResponse {}))
+    }
+
     async fn remove_remote_cluster(
         &self,
         request: Request<RemoveRemoteClusterRequest>,
