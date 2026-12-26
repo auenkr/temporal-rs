@@ -5,10 +5,16 @@ use temporal_common::error::code_name;
 use temporal_persistence::manager::task::UserDataUpdateOutcome;
 use temporal_proto::temporal::server::api::matchingservice::v1::TaskQueueUserDataReplicationInfo as Info;
 
-pub(crate) fn root_info(enabled: bool, source: Option<&Info>, cluster: &str, host: &str) -> Option<Info> {
+pub(crate) fn root_info(
+    enabled: bool,
+    source: Option<&Info>,
+    cluster: &str,
+    host: &str,
+) -> Option<Info> {
     enabled.then(|| {
         let mut info = source.cloned().unwrap_or_else(|| Info {
-            target_cluster: cluster.to_owned(), ..Default::default()
+            target_cluster: cluster.to_owned(),
+            ..Default::default()
         });
         info.call_id = uuid::Uuid::new_v4().to_string();
         host.clone_into(&mut info.root_host);
@@ -31,7 +37,13 @@ fn details(info: &Info, queue: &str) -> Value {
     value
 }
 
-pub(crate) fn root_apply(info: &Info, namespace_id: &str, queue: &str, stage: &str, error: Option<&Error>) {
+pub(crate) fn root_apply(
+    info: &Info,
+    namespace_id: &str,
+    queue: &str,
+    stage: &str,
+    error: Option<&Error>,
+) {
     let mut details = details(info, queue);
     if let Some(err) = error {
         details["outcome"] = json!("failed");
@@ -45,7 +57,13 @@ pub(crate) fn root_apply(info: &Info, namespace_id: &str, queue: &str, stage: &s
     tracing::info!(phase = "task_queue_user_data_root_apply", namespace = info.namespace, namespace_id, details = %details, "namespace_lifecycle");
 }
 
-fn write_details(info: &Info, queue: &str, version: i64, overwritten: bool, status: &UserDataUpdateOutcome) -> Value {
+fn write_details(
+    info: &Info,
+    queue: &str,
+    version: i64,
+    overwritten: bool,
+    status: &UserDataUpdateOutcome,
+) -> Value {
     let mut details = details(info, queue);
     details["expected_storage_version"] = json!(version);
     details["outcome"] = if overwritten {
@@ -58,11 +76,20 @@ fn write_details(info: &Info, queue: &str, version: i64, overwritten: bool, stat
             details["observed_storage_version"] = json!(observed);
         }
         json!("conditional_write_conflict")
-    } else { json!("unknown") };
+    } else {
+        json!("unknown")
+    };
     details
 }
 
-pub(crate) fn target_write(info: &Info, namespace_id: &str, queue: &str, version: i64, overwritten: bool, status: &UserDataUpdateOutcome) {
+pub(crate) fn target_write(
+    info: &Info,
+    namespace_id: &str,
+    queue: &str,
+    version: i64,
+    overwritten: bool,
+    status: &UserDataUpdateOutcome,
+) {
     let details = write_details(info, queue, version, overwritten, status);
     tracing::info!(phase = "task_queue_user_data_target_write", namespace = info.namespace, namespace_id, details = %details, "namespace_lifecycle");
 }
@@ -72,24 +99,37 @@ mod tests {
     use super::*;
     #[test]
     fn matching_telemetry_replication_correlation_and_batch() {
-        let source = Info { delivery_id: "delivery".into(), worker_attempt: 1, ..Default::default() };
+        let source = Info {
+            delivery_id: "delivery".into(),
+            worker_attempt: 1,
+            ..Default::default()
+        };
         assert!(root_info(false, Some(&source), "cluster", "host").is_none());
         let next = || root_info(true, Some(&source), "cluster", "host").unwrap();
         let first = next();
         assert_ne!(first.call_id, next().call_id);
         assert!(source.call_id.is_empty());
         assert_eq!(first.delivery_id, "delivery");
-        assert_eq!(root_info(true,None,"cluster","host").unwrap().target_cluster,"cluster");
+        assert_eq!(
+            root_info(true, None, "cluster", "host")
+                .unwrap()
+                .target_cluster,
+            "cluster"
+        );
         let mut status = UserDataUpdateOutcome::default();
         let observe = |overwritten, s| write_details(&first, "q", 392, overwritten, s);
-        assert_eq!(observe(false,&status)["outcome"], "unknown");
+        assert_eq!(observe(false, &status)["outcome"], "unknown");
         status.applied = true;
-        assert_eq!(observe(true,&status)["outcome"], "overwritten_in_batch");
-        assert!(observe(true,&status).get("committed_storage_version").is_none());
-        assert_eq!(observe(false,&status)["committed_storage_version"], 393);
+        assert_eq!(observe(true, &status)["outcome"], "overwritten_in_batch");
+        assert!(
+            observe(true, &status)
+                .get("committed_storage_version")
+                .is_none()
+        );
+        assert_eq!(observe(false, &status)["committed_storage_version"], 393);
         status.applied = false;
         status.conflicting = true;
         status.conflict_version = Some(395);
-        assert_eq!(observe(false,&status)["observed_storage_version"], 395);
+        assert_eq!(observe(false, &status)["observed_storage_version"], 395);
     }
 }

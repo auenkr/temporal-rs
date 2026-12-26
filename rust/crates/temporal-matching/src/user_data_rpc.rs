@@ -68,7 +68,15 @@ async fn write_batch(
     namespace_id: String,
     batch: Vec<UserDataWrite>,
 ) -> Vec<Result<()>> {
-    let observations: Vec<_> = batch.iter().enumerate().filter_map(|(i,w)| w.observation.as_ref().map(|info| (i, info.clone(), w.update.user_data.version))).collect();
+    let observations: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            w.observation
+                .as_ref()
+                .map(|info| (i, info.clone(), w.update.user_data.version))
+        })
+        .collect();
     let task_queues: Vec<_> = batch.iter().map(|w| w.task_queue.clone()).collect();
     // Of several updates of a task queue only the last one is written.
     let updates: BTreeMap<_, _> = batch
@@ -84,7 +92,14 @@ async fn write_batch(
     for (index, info, expected_storage_version) in observations {
         let task_queue = &task_queues[index];
         let status = outcomes.get(task_queue).cloned().unwrap_or_default();
-        crate::replication_events::target_write(&info, &namespace_id, task_queue, expected_storage_version, task_queues[index + 1..].contains(task_queue), &status);
+        crate::replication_events::target_write(
+            &info,
+            &namespace_id,
+            task_queue,
+            expected_storage_version,
+            task_queues[index + 1..].contains(task_queue),
+            &status,
+        );
     }
     batch_results(&task_queues, &result, &outcomes)
 }
@@ -521,7 +536,11 @@ impl Engine {
             .user_data
             .ok_or_else(|| Error::invalid_argument("missing user data"))?;
         let write = UserDataWrite {
-            observation: request.replication_info.filter(|_| keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&self.config).get()),
+            observation: request.replication_info.filter(|_| {
+                keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS
+                    .get(&self.config)
+                    .get()
+            }),
             task_queue: request.task_queue,
             update: UserDataUpdate {
                 user_data: VersionedUserData {
