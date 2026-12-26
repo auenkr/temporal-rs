@@ -10,6 +10,8 @@ use temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord;
 
 use crate::{error::ServiceError, farm::fingerprint64};
 
+mod query;
+
 const MISSING: &str = "requested workflow history does not exist";
 const CORRUPT: &str = "next page token is corrupted";
 
@@ -220,7 +222,7 @@ struct VisibilityToken {
     run_id: String,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct VisibilityPage {
     pub records: Vec<VisibilityRecord>,
     pub next_page_token: Vec<u8>,
@@ -232,8 +234,22 @@ pub fn read_visibility_page(
     page_size: usize,
     token: &[u8],
 ) -> Result<VisibilityPage, ServiceError> {
+    query_visibility_page(directory, namespace, page_size, token, "")
+}
+
+pub fn query_visibility_page(
+    directory: &Path,
+    namespace: &str,
+    page_size: usize,
+    token: &[u8],
+    query: &str,
+) -> Result<VisibilityPage, ServiceError> {
     if !valid_namespace(namespace) || page_size == 0 {
         return Err(ServiceError::invalid_argument("invalid visibility request"));
+    }
+    let filter = query::Filter::parse(query).map_err(ServiceError::invalid_argument)?;
+    if filter.empty {
+        return Ok(VisibilityPage::default());
     }
     let cursor = if token.is_empty() {
         None
@@ -267,14 +283,16 @@ pub fn read_visibility_page(
         }
     }
     files.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-    let now = chrono::Utc::now();
     for (_, path) in files {
         let record = read_visibility(&path)?;
         if record.namespace_id != namespace {
             return Err(internal("visibility namespace mismatch"));
         }
         let close = crate::timestamp::from_proto_timestamp(record.close_time.as_ref());
-        if close > now {
+        if close < filter.earliest {
+            break;
+        }
+        if close > filter.latest || !filter.matches(&record) {
             continue;
         }
         if page.records.len() + 1 == page_size {

@@ -25,6 +25,7 @@ serde = { workspace = true }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
 temporal-proto = { workspace = true }
+temporal-sqlparser = { path = "../temporal-sqlparser" }
 thiserror = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }

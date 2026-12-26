@@ -205,9 +205,6 @@ impl WorkflowHandler {
         let provider = self
             .visibility_reads
             .ok_or_else(|| ServiceError::unimplemented("visibility archiver unavailable"))?;
-        if !request.query.trim().is_empty() {
-            return Err(ServiceError::unimplemented("archived visibility filters").into());
-        }
         let uri = namespace.visibility_archival().uri;
         let id = namespace.id().to_owned();
         let size = if request.page_size > 0 {
@@ -218,11 +215,12 @@ impl WorkflowHandler {
         let types = self.search_attributes.types().await?;
         let page = tokio::task::spawn_blocking(move || {
             let directory = provider.resolve(&uri)?;
-            temporal_common::archival::read_visibility_page(
+            temporal_common::archival::query_visibility_page(
                 &directory,
                 &id,
                 size as usize,
                 &request.next_page_token,
+                &request.query,
             )
         })
         .await

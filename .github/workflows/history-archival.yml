@@ -5,6 +5,7 @@ on:
       - go
       - evals/archival/**
       - rust/crates/temporal-common/src/archival.rs
+      - rust/crates/temporal-common/src/archival/**
       - rust/crates/temporal-common/tests/archival.rs
       - rust/crates/temporal-persistence/src/archival.rs
       - rust/crates/temporal-persistence/tests/archival.rs

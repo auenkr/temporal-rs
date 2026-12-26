@@ -36,6 +36,57 @@ fn cross_read_visibility() {
 
 #[test]
 #[ignore = "requires pinned Go filestore fixtures"]
+fn cross_read_filters() {
+    use temporal_common::archival::{query_visibility_page, read_visibility_page, write_visibility};
+    use temporal_common::error::ErrorKind;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Case {
+        query: String,
+        input: String,
+        output: String,
+        runs: Vec<String>,
+        error: String,
+    }
+
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let data = fs::read(root.join("go.filtered.json")).unwrap();
+    let cases: Vec<Case> = serde_json::from_slice(&data).unwrap();
+    let all = read_visibility_page(&root, "filters", 20, &[]).unwrap();
+    assert_eq!(all.records.len(), 10);
+    for record in &all.records {
+        write_visibility(&root.join("rust"), record, 0o600, 0o700).unwrap();
+    }
+    let mut tokens = Vec::new();
+    for case in cases {
+        let query = &case.query;
+        let result = query_visibility_page(&root, "filters", 2, case.input.as_bytes(), query);
+        if !case.error.is_empty() {
+            let error = result.expect_err(query);
+            assert!(matches!(error.kind(), ErrorKind::InvalidArgument), "{query}");
+            if query != "CloseTime = 'bad'" {
+                assert_eq!(error.message(), case.error, "{query}");
+            }
+            tokens.push(String::new());
+            continue;
+        }
+        let page = result.expect(query);
+        let token = String::from_utf8(page.next_page_token).unwrap();
+        assert_eq!(token, case.output, "{query}");
+        tokens.push(token);
+        assert_eq!(page.records.len(), case.runs.len(), "{query}");
+        for (record, run) in page.records.iter().zip(case.runs) {
+            let expected = all.records.iter().find(|item| item.run_id == run).unwrap();
+            assert_eq!(record, expected, "{query}");
+        }
+    }
+    let data = serde_json::to_vec(&tokens).unwrap();
+    fs::write(root.join("rust.filtered.json"), data).unwrap();
+}
+
+#[test]
+#[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_history() {
     let directory = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
     let mut request = HistoryRequest {

@@ -3457,6 +3457,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "temporal-proto",
+ "temporal-sqlparser",
  "thiserror",
  "tokio",
  "tonic",

@@ -1,6 +1,8 @@
 package filestore
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,10 +13,12 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/serviceerror"
 	archiverpb "go.temporal.io/server/api/archiver/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/searchattribute"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -39,6 +43,7 @@ func TestRustVisibility(t *testing.T) {
 		SearchAttributes:   map[string]string{"CustomKeywordField": "雪"},
 		HistoryArchivalUri: "file:///history",
 	}
+	compareFilters(t, store, uri, dir, source, record)
 	if source == "" {
 		require.NoError(t, store.Archive(t.Context(), uri, record))
 		other := proto.Clone(record).(*archiverpb.VisibilityRecord)
@@ -66,6 +71,91 @@ func TestRustVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, next.Executions, 1)
 	require.NotEqual(t, page.Executions[0].Execution.RunId, next.Executions[0].Execution.RunId)
+}
+
+func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, dir, source string, base *archiverpb.VisibilityRecord) {
+	t.Helper()
+	records := map[string]*archiverpb.VisibilityRecord{}
+	for index, code := range []int32{2, 3, 4, 5, 6, 7, 2, 3, 2, 2} {
+		record := proto.Clone(base).(*archiverpb.VisibilityRecord)
+		record.NamespaceId = "filters"
+		record.RunId = fmt.Sprintf("run-%d", index)
+		record.Status = enumspb.WorkflowExecutionStatus(code)
+		record.CloseTime = timestamppb.New(base.CloseTime.AsTime().Add(time.Duration(index / 2)))
+		if index%2 == 1 {
+			record.WorkflowTypeName = "alternate"
+		}
+		records[record.RunId] = record
+		if source == "" {
+			require.NoError(t, store.Archive(t.Context(), uri, record))
+		}
+	}
+	type result struct {
+		Query  string
+		Input  string
+		Output string
+		Runs   []string
+		Error  string
+	}
+	var results []result
+	var tokens []string
+	if source != "" {
+		data, err := os.ReadFile(filepath.Join(dir, "rust.filtered.json"))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(data, &tokens))
+	}
+	for _, query := range []string{
+		`WorkflowId = "workflow/雪"`, `RunId = 'run-3'`, `RunId = 'missing'`, `WorkflowType = 'sample'`,
+		`(WorkflowType = 'sample' AND (WorkflowId='workflow/雪' AND ExecutionStatus = 2))`,
+		`ExecutionStatus = ' COMPLETED '`, `ExecutionStatus = 'Failed'`, `ExecutionStatus = 'Canceled'`,
+		`ExecutionStatus = 'Terminated'`, `ExecutionStatus = 'continued_as_new'`, `ExecutionStatus = 'TimedOut'`,
+		`ExecutionStatus = '6'`, `ExecutionStatus = 7`, `ExecutionStatus = 'timed_out'`, `ExecutionStatus = 'ContinuedAsNew'`,
+		`CloseTime = 1700000001123456790`, `CloseTime > 1700000001123456789 AND CloseTime <= 1700000001123456792`,
+		`CloseTime >= '2023-11-14T22:13:21.12345679Z' AND CloseTime < '2023-11-14T23:13:21.123456793+01:00'`,
+		`RunId='run-1' AND RunId='run-2'`, `ExecutionStatus=2 AND ExecutionStatus=3`, `CloseTime < 1`,
+		`WorkflowId=1`, `WorkflowType > 'x'`, `ExecutionStatus='Running'`, `ExecutionStatus=8`,
+		`CloseTime != 1`, `CloseTime = 'bad'`, `WorkflowId = RunId`, `workflowid = 'x'`,
+		`WorkflowType='sample' OR RunId='run-1'`, `StartTime=1`, `RunId IN ('x', 'y')`, `RunId =`,
+	} {
+		request := &archiver.QueryVisibilityRequest{NamespaceID: "filters", Query: query, PageSize: 2}
+		for pageIndex := 0; ; pageIndex++ {
+			require.Less(t, pageIndex, 7)
+			result := result{Query: query, Input: string(request.NextPageToken), Runs: []string{}}
+			page, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+			if err != nil {
+				require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code(), query)
+				result.Error = serviceerror.ToStatus(err).Message()
+			} else {
+				for _, info := range page.Executions {
+					run := info.Execution.RunId
+					want, err := convertToExecutionInfo(records[run], searchattribute.TestNameTypeMap())
+					require.NoError(t, err)
+					require.True(t, proto.Equal(info, want), query)
+					result.Runs = append(result.Runs, run)
+				}
+				result.Output = string(page.NextPageToken)
+			}
+			if source != "" {
+				require.Equal(t, result.Output, tokens[len(results)], query)
+				result.Output = tokens[len(results)]
+			}
+			results = append(results, result)
+			if result.Output == "" {
+				break
+			}
+			request.NextPageToken = []byte(result.Output)
+		}
+	}
+	path := filepath.Join(dir, "go.filtered.json")
+	data, err := json.Marshal(results)
+	require.NoError(t, err)
+	if source == "" {
+		require.NoError(t, os.WriteFile(path, data, 0600))
+	} else {
+		want, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.JSONEq(t, string(want), string(data))
+	}
 }
 
 func TestRustHistoryPage(t *testing.T) {

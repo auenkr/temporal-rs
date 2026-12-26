@@ -245,7 +245,10 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 			return err == nil && archived && proto.Equal(live, after)
 		})
 		t.Logf("%s frontend read %d archived events", frontend, len(live.Events))
-		query := &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1}
+		query := &wf.ListArchivedWorkflowExecutionsRequest{
+			Namespace: ns, PageSize: 1,
+			Query: fmt.Sprintf("WorkflowId = '%s' AND (ExecutionStatus = 'Terminated' AND RunId = '%s')", id, run),
+		}
 		page, err := service.ListArchivedWorkflowExecutions(ctx, query)
 		check(err)
 		if len(page.Executions) != 1 || page.Executions[0].GetExecution().GetRunId() != run || len(page.NextPageToken) == 0 {
@@ -261,6 +264,17 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 		check(err)
 		if len(last.Executions) != 0 || len(last.NextPageToken) != 0 {
 			t.Fatalf("unexpected final visibility page: %v", last)
+		}
+		query.NextPageToken = nil
+		query.Query = "ExecutionStatus = 'Completed'"
+		empty, err := service.ListArchivedWorkflowExecutions(ctx, query)
+		check(err)
+		if len(empty.Executions) != 0 || len(empty.NextPageToken) != 0 {
+			t.Fatalf("unexpected filtered execution: %v", empty)
+		}
+		query.Query = "ExecutionStatus = 'Running'"
+		if _, err := service.ListArchivedWorkflowExecutions(ctx, query); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("%s invalid filter: %v", frontend, err)
 		}
 	}
 }
