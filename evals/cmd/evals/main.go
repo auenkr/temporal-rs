@@ -188,6 +188,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
+		selected = []scenarios.Scenario{scenarios.MatchingForce()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_hosts" {
 		peerImpl := getenv("MATCHING_PEER", cluster.Go)
 		peer, err := c.StartMatchingPeer(peerImpl)
