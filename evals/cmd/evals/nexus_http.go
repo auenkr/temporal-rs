@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -231,6 +232,51 @@ func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowS
 
 // Issue paired tokens with Go and keep the same databases while replacing
 // Frontend, History or both with their production Rust binaries.
+func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
+	var results []nexusHTTPResult
+	for _, tc := range []struct{ path, timeout, link string }{
+		{"op", "1h", ""},
+		{"op", "-1s", ""},
+		{"op", "1.5s", "broken"},
+		{"op", "invalid", `<https://example.org/a>; type="test",broken`},
+		{"op/cancel?token=abc", "invalid", ""},
+		{"op/abc%2Fdef/cancel", "invalid", ""},
+		{"op", "0ms", ""},
+		{"op", "1.25m", ""},
+		{"op", "100ms", ""},
+	} {
+		call, cancel := context.WithTimeout(ctx, 3*time.Second)
+		path := "http://127.0.0.1:7243/namespaces/" + ns + "/task-queues/nexus-validate/nexus-services/svc/" + tc.path
+		req, err := http.NewRequestWithContext(call, http.MethodPost, path, strings.NewReader("bad"))
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("Request-Timeout", tc.timeout)
+		if tc.timeout != "100ms" {
+			req.Header.Set("Content-Type", "application/x-temporal-payload")
+		}
+		if tc.link != "" {
+			req.Header.Set("Nexus-Link", tc.link)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("dispatch validation %v: %w", tc, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if err != nil || resp.StatusCode < 400 {
+			return nil, fmt.Errorf("dispatch validation %v: %d %v", tc, resp.StatusCode, err)
+		}
+		result := recordNexusHTTP(resp, body)
+		fmt.Printf("dispatch validation %v: %+v\n", tc, result)
+		results = append(results, result)
+	}
+	return results, nil
+}
+
 func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	ns := "http-" + uuid.NewString()
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})
@@ -261,6 +307,13 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	}
 	swapHistory := os.Getenv("KEEP_GO_HISTORY") != "true"
 	swapFrontend := os.Getenv("KEEP_GO_FRONTEND") != "true"
+	var validation []nexusHTTPResult
+	if swapFrontend && !swapHistory {
+		validation, err = nexusDispatchValidation(ctx, ns)
+		if err != nil {
+			return err
+		}
+	}
 	if !swapHistory && !swapFrontend {
 		return fmt.Errorf("Nexus comparison must replace at least one service")
 	}
@@ -300,6 +353,21 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	}
 	if err := standalone.complete(ctx, ns, 1); err != nil {
 		return fmt.Errorf("Rust standalone: %w", err)
+	}
+	if validation != nil {
+		actual, err := nexusDispatchValidation(ctx, ns)
+		if err != nil {
+			return err
+		}
+		var differences error
+		for index, expected := range validation {
+			if actual[index] != expected {
+				differences = errors.Join(differences, fmt.Errorf("dispatch validation %d Go %+v Rust %+v", index, expected, actual[index]))
+			}
+		}
+		if differences != nil {
+			return differences
+		}
 	}
 	if swapFrontend {
 		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
