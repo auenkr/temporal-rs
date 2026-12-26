@@ -1,0 +1,65 @@
+name: Cassandra stock transport controls
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/cassandra-transport-controls]
+permissions:
+  contents: read
+jobs:
+  blocked:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      cassandra:
+        image: cassandra:4.1
+        ports: ["9042:9042"]
+        env:
+          CASSANDRA_BROADCAST_RPC_ADDRESS: 127.0.0.1
+          MAX_HEAP_SIZE: 1G
+          HEAP_NEWSIZE: 256M
+        options: >-
+          --health-cmd "cqlsh -e 'describe cluster'"
+          --health-interval 5s --health-timeout 10s --health-retries 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          cargo fmt -p temporal-matching-cassandra
+          gofmt -w ../evals/matching/testdata/cassandra/transport_test.go
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatted
+          path: |
+            rust/crates/temporal-matching-cassandra/examples/transport_handoff.rs
+            evals/matching/testdata/cassandra/transport_test.go
+      - working-directory: rust
+        run: cargo build --locked -p temporal-matching-cassandra --example transport_handoff
+      - name: Compare blocked and delayed CQL traffic
+        working-directory: go
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+          RUST_PROBE: ${{ github.workspace }}/rust/target/debug/examples/transport_handoff
+        run: |
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+          docker exec "$CASSANDRA" cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
+          export TLS_DIR=$(mktemp -d)
+          bash ../evals/matching/testdata/cassandra/tls.sh &
+          tls=$!
+          timeout 20 bash -c 'until test -f "$TLS_DIR/ready"; do sleep 0.2; done'
+          (cd "$TLS_DIR" && exec python3 "$GITHUB_WORKSPACE/evals/matching/testdata/cassandra/transport.py") &
+          proxy=$!
+          trap 'kill "$tls" "$proxy" || true; rm -rf "$TLS_DIR"' EXIT
+          timeout 20 bash -c 'until test -f "$TLS_DIR/ready" && test -f "$TLS_DIR/transport-ready"; do sleep 0.2; done'
+          go test -tags disable_grpc_modules,test_dep -timeout 3m -count=1 -v ../evals/matching/testdata/cassandra/transport_test.go
