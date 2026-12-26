@@ -316,7 +316,7 @@ func awaitVisibleCount(t *testing.T, ctx context.Context, cli client.Client, nam
 }
 
 func TestDeploymentDrainage(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
 	if err != nil {
@@ -364,6 +364,11 @@ func TestDeploymentDrainage(t *testing.T) {
 	schedule := scheduler.ActivitiesForEval(env.Namespace, ns.NamespaceInfo.Id, cli.WorkflowService(), historyservice.NewHistoryServiceClient(historyConn))
 	schedule.SchedulerClient = scheduler.SchedulerForEval(historyConn)
 	t.Run("standalone", func(t *testing.T) { verifyStandalone(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id) })
+	for _, owners := range []string{"go-go", "go-rust", "rust-go"} {
+		t.Run("batch-restart-"+owners, func(t *testing.T) {
+			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners)
+		})
+	}
 	startGo := func(t *testing.T) func() {
 		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
 		w.RegisterWorkflow(compareDrainage)

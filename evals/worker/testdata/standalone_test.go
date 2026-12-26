@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
 	"os/exec"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,19 +17,209 @@ import (
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	batchspb "go.temporal.io/server/api/batch/v1"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/batcher"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func TestBatchRestartOwner(t *testing.T) {
+	queue := os.Getenv("EVAL_BATCH_OWNER_QUEUE")
+	if !strings.HasPrefix(queue, "eval-batch-restart-") {
+		t.Skip("subprocess of the disposable batch restart fixture")
+	}
+	ns := os.Getenv("TEMPORAL_NAMESPACE")
+	dial := func(addr string) client.Client {
+		cli, err := client.Dial(client.Options{HostPort: addr, Namespace: ns, DataConverter: sdk.PreferProtoDataConverter})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cli
+	}
+	cli := dial(cluster.FrontendAddress)
+	defer cli.Close()
+	proxy := dial(strings.TrimPrefix(os.Getenv("BATCH_FRONTEND_URL"), "http://"))
+	defer proxy.Close()
+	owner := worker.New(cli, queue, worker.Options{Identity: "go-" + queue})
+	owner.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
+	owner.RegisterActivity(batcher.BatchForEval(ns, os.Getenv("TEMPORAL_NAMESPACE_ID"), proxy).BatchActivityWithProtobuf)
+	if err := owner.Run(worker.InterruptCh()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns, id, owners string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	queue := "eval-batch-restart-" + owners
+	var targets []*workflowpb.WorkflowExecutionInfo
+	for index := range 5 {
+		target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue + "-" + strconv.Itoa(index), TaskQueue: "batch-unpolled"}, pinnedExecution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.TerminateWorkflow(ctx, target.GetID(), target.GetRunID(), "cleanup")
+		targets = append(targets, &workflowpb.WorkflowExecutionInfo{Execution: &commonpb.WorkflowExecution{WorkflowId: target.GetID(), RunId: target.GetRunID()}})
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := []byte{0xff, 0, 1}
+	blocked := make(chan struct{})
+	var lock sync.Mutex
+	var counts int
+	var pages []string
+	var calls []*api.SignalWorkflowExecutionRequest
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(callCtx context.Context, request any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		switch req := request.(type) {
+		case *api.GetSystemInfoRequest:
+			return cli.WorkflowService().GetSystemInfo(callCtx, req)
+		case *api.CountWorkflowExecutionsRequest:
+			lock.Lock()
+			counts++
+			lock.Unlock()
+			return &api.CountWorkflowExecutionsResponse{Count: 5}, nil
+		case *api.ListWorkflowExecutionsRequest:
+			lock.Lock()
+			pages = append(pages, string(req.NextPageToken))
+			lock.Unlock()
+			if len(req.NextPageToken) == 0 {
+				return &api.ListWorkflowExecutionsResponse{Executions: targets[:2], NextPageToken: token}, nil
+			}
+			if bytes.Equal(req.NextPageToken, token) {
+				return &api.ListWorkflowExecutionsResponse{Executions: targets[2:]}, nil
+			}
+		case *api.SignalWorkflowExecutionRequest:
+			lock.Lock()
+			calls = append(calls, proto.Clone(req).(*api.SignalWorkflowExecutionRequest))
+			ordinal := len(calls)
+			lock.Unlock()
+			response, err := cli.WorkflowService().SignalWorkflowExecution(callCtx, req)
+			if ordinal == 4 && err == nil {
+				close(blocked)
+				<-callCtx.Done()
+				return nil, callCtx.Err()
+			}
+			return response, err
+		}
+		return nil, status.Error(codes.InvalidArgument, "unexpected batch RPC or token")
+	}))
+	api.RegisterWorkflowServiceServer(server, &api.UnimplementedWorkflowServiceServer{})
+	go server.Serve(listener)
+	defer server.Stop()
+	start := func(language string) func() {
+		cmd := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
+		if language == "go" {
+			cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBatchRestartOwner$")
+		}
+		cmd.Env = append(os.Environ(), "EVAL_BATCH_OWNER_QUEUE="+queue, "DRAINAGE_QUEUE="+queue, "TEMPORAL_IDENTITY=rust-"+queue,
+			"TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+ns, "TEMPORAL_NAMESPACE_ID="+id, "BATCH_FRONTEND_URL=http://"+listener.Addr().String())
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return sync.OnceFunc(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+	}
+	first, second, _ := strings.Cut(owners, "-")
+	stop := start(first)
+	defer stop()
+	input := &batchspb.BatchOperationInput{
+		NamespaceId: id, BatchType: enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW, Concurrency: 1, ActivityHeartbeatTimeout: durationpb.New(4 * time.Second),
+		Request: &api.StartBatchOperationRequest{
+			Namespace: ns, JobId: queue, Reason: "restart", VisibilityQuery: "WorkflowId STARTS_WITH '" + queue + "-'",
+			Operation: &api.StartBatchOperationRequest_SignalOperation{SignalOperation: &batchpb.BatchOperationSignal{Signal: "restart", Identity: identity}},
+		},
+	}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: queue}, batcher.BatchWFTypeProtobufName, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal("fourth signal never reached the target")
+	}
+	for {
+		desc, err := cli.DescribeWorkflowExecution(ctx, queue, run.GetRunID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(desc.PendingActivities) == 1 && desc.PendingActivities[0].HeartbeatDetails != nil {
+			pending := desc.PendingActivities[0]
+			var progress batcher.HeartBeatDetails
+			if err := sdk.PreferProtoDataConverter.FromPayloads(pending.HeartbeatDetails, &progress); err != nil {
+				t.Fatal(err)
+			}
+			if pending.Attempt != 1 || progress.CurrentPage != 1 || !bytes.Equal(progress.PageToken, token) || progress.SuccessCount != 2 || progress.ErrorCount != 0 || progress.TotalEstimate != 5 {
+				t.Fatalf("unexpected persisted checkpoint: attempt %d %+v", pending.Attempt, progress)
+			}
+			t.Logf("%s checkpoint %+v", owners, progress)
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stop()
+	defer start(second)()
+	var result batcher.HeartBeatDetails
+	if err := run.Get(ctx, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.CurrentPage != 2 || result.PageToken != nil || result.TotalEstimate != 5 || result.SuccessCount != 5 || result.ErrorCount != 0 {
+		t.Fatalf("final checkpoint: %+v", result)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if counts != 1 || !reflect.DeepEqual(pages, []string{"", string(token), string(token)}) || len(calls) != 7 {
+		t.Fatalf("counts=%d pages=%q signals=%d", counts, pages, len(calls))
+	}
+	for ordinal, index := range []int{0, 1, 2, 3, 2, 3, 4} {
+		if !proto.Equal(calls[ordinal].WorkflowExecution, targets[index].Execution) || calls[ordinal].RequestId == "" || (ordinal == 4 || ordinal == 5) && !proto.Equal(calls[ordinal], calls[index]) {
+			t.Fatalf("unexpected signal %d: %v", ordinal, calls[ordinal])
+		}
+	}
+	for _, target := range targets {
+		events := cli.GetWorkflowHistory(ctx, target.Execution.WorkflowId, target.Execution.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		signals := 0
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event.GetWorkflowExecutionSignaledEventAttributes() != nil {
+				signals++
+			}
+		}
+		if signals != 1 {
+			t.Fatalf("%s received %d signals", target.Execution.WorkflowId, signals)
+		}
+	}
+	full := &historypb.History{}
+	events := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		full.Events = append(full.Events, event)
+	}
+	replayHistory(t, ctx, full, queue)
+}
 
 // Both workers run real workflows and activities. Capture their final target
 // RPCs because standalone activity and Nexus execution are feature-gated.
