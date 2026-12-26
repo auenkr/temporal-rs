@@ -24,8 +24,8 @@ import (
 func (c *redirectChild) stored(ctx context.Context, runs map[string]client.WorkflowRun) (string, [2]int, [2]int64, error) {
 	var counts [2]int
 	var high [2]int64
-	rows, err := chainSQL(ctx, c.race.queue, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex') FROM (
- SELECT task_queue_id,task_id,data FROM tasks UNION ALL SELECT task_queue_id,task_id,data FROM tasks_v2
+	rows, err := chainSQL(ctx, c.race.queue, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
+ SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
  ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,2,3;`)
 	if err != nil || rows == "" {
 		return "", counts, high, fmt.Errorf("missing stored tasks for %s (%v)", c.race.queue, err)
@@ -33,7 +33,7 @@ func (c *redirectChild) stored(ctx context.Context, runs map[string]client.Workf
 	pending := maps.Clone(runs)
 	for _, row := range strings.Split(rows, "\n") {
 		fields := strings.Split(row, "|")
-		if len(fields) != 3 {
+		if len(fields) != 4 || fields[3] != "priority" {
 			return "", counts, high, fmt.Errorf("unexpected task row %q", row)
 		}
 		partition := 0
@@ -71,16 +71,16 @@ func (c *redirectChild) storageKey(partition int) string {
 
 func (c *redirectChild) ack(ctx context.Context, partition int, high int64) error {
 	return eventually(ctx, 45*time.Second, func() error {
-		row, err := chainSQL(ctx, c.storageKey(partition), `SELECT encode(data,'hex') FROM (
- SELECT task_queue_id,data FROM task_queues UNION ALL SELECT task_queue_id,data FROM task_queues_v2
- ) q WHERE task_queue_id=decode(:'wid','hex');`)
+		// A migration probe can create metadata in the other store even when all
+		// tasks are in the priority store. Read the lease that owns these rows.
+		row, err := chainSQL(ctx, c.storageKey(partition), `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`)
 		if err != nil {
 			return err
 		}
 		var info persistence.TaskQueueInfo
 		data, err := hex.DecodeString(row)
 		if err != nil || len(data) == 0 || proto.Unmarshal(data, &info) != nil {
-			return fmt.Errorf("expected one queue metadata row for partition %d", partition)
+			return fmt.Errorf("expected one priority metadata row for partition %d, got %d hex characters", partition, len(row))
 		}
 		if info.GetAckLevel() < high || info.GetApproximateBacklogCount() != 0 {
 			return fmt.Errorf("partition %d ack=%d want >=%d backlog=%d", partition, info.GetAckLevel(), high, info.GetApproximateBacklogCount())
@@ -158,7 +158,7 @@ func childTakeover(ctx context.Context, e *Env, next string) error {
 		_, err = e.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
 			Namespace: e.Namespace, Identity: "compat-" + r.winner, TaskToken: task.TaskToken,
 			WorkerVersionStamp: &common.WorkerVersionStamp{BuildId: r.winner, UseVersioning: true},
-			Commands: []*command.Command{{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
+			Commands:           []*command.Command{{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}},
 		})
 		if err != nil {
 			return err
