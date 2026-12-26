@@ -81,8 +81,13 @@ func schedulerScenario(original, name string) Scenario {
 				return err
 			}
 			interval = time.Hour
-			id = "chain-concurrent-" + uuid.NewString()
-			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), cluster.Go)
+			for _, recovery := range []string{cluster.Rust, cluster.Go} {
+				id = "chain-concurrent-" + uuid.NewString()
+				if err := checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), recovery); err != nil {
+					return fmt.Errorf("concurrent recovery by %s: %w", recovery, err)
+				}
+			}
+			return nil
 		}
 		if name == "scheduler_ownership" {
 			id := "chain-fence-" + real
