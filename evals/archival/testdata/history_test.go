@@ -71,6 +71,8 @@ func TestRustHistoryPage(t *testing.T) {
 		require.NoError(t, err)
 		name := constructHistoryFilename(request.NamespaceID, request.WorkflowID, request.RunID, version)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0600))
+		frontend := constructHistoryFilename("test-namespace-id", "workflow-id", "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b", version)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, frontend), data, 0600))
 	}
 	page, err := store.Get(t.Context(), uri, request)
 	require.NoError(t, err)

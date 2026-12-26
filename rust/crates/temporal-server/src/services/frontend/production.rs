@@ -60,7 +60,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }
     }
     tracing::warn!(
-        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, archival reads and worker state RPCs are unavailable"
+        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, cloud archival reads and worker state RPCs are unavailable"
     );
     let unsupported = Arc::new(Unsupported);
     let chain = interceptor_chain(shared, Arc::new(Remote(shared.clients.clone())))?;
@@ -68,6 +68,13 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .map_err(|error| error.to_string())?;
     let destinations = Arc::new(Destinations(provider));
     let handler = namespace_handler(shared, destinations, unsupported.clone()).await?;
-    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false).await?;
+    let archival = temporal_namespace::archival::ArchivalMetadata::new(
+        &shared.dynamic_config,
+        &shared.config.archival,
+        &shared.config.namespace_defaults.archival,
+    )?;
+    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false)
+        .await?
+        .with_archive_reads(archival.history, provider);
     workflow_service(shared, chain, workflow, handler).await
 }

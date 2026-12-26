@@ -20,6 +20,9 @@ use tonic::Status;
 
 use super::{Context, WorkflowHandler, validate_execution};
 
+mod archived;
+pub(super) use archived::ArchiveReads;
+
 /// The most events of a page, whatever the settings and the request say.
 const MAX_PAGE_SIZE: i32 = 256;
 
@@ -50,7 +53,6 @@ impl WorkflowHandler {
         Ok(namespace_id)
     }
 
-    /// TODO: Read archived histories.
     pub(super) async fn get_workflow_execution_history(
         &self,
         context: Context,
@@ -65,6 +67,15 @@ impl WorkflowHandler {
                 &mut request.maximum_page_size,
             )
             .await?;
+        if let Some(reads) = &self.archive_reads
+            && !request.skip_archival
+            && reads.config.is_read_enabled()
+            && self.history_missing(&context, &namespace_id, &request).await
+        {
+            let namespace = self.registry.by_id(&namespace_id).await?;
+            let uri = namespace.history_archival().uri;
+            return Ok(reads.get(uri, namespace_id, request).await?);
+        }
         let view = View {
             close_event_only: request.history_event_filter_type()
                 == HistoryEventFilterType::CloseEvent,

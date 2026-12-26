@@ -12,6 +12,87 @@ use temporal_proto::temporal::api::{
 
 use super::*;
 
+#[tokio::test]
+#[ignore = "requires pinned Go Frontend responses"]
+async fn compare_archived_reads() {
+    use prost::Message;
+    use temporal_config::{Archival, ArchiverProvider, FilestoreArchiver};
+    use temporal_namespace::archival::ArchivalMetadata;
+    use temporal_persistence::archival::HistoryProvider;
+
+    let directory = std::path::PathBuf::from(std::env::var_os("ARCHIVE_DIR").unwrap());
+    let mut token = prost::bytes::Bytes::new();
+    for name in ["first", "next", "skip", "disabled", "live", "unavailable", "current"] {
+        let config = testing::config(&[]);
+        let mut record = testing::namespace(NAMESPACE, CURRENT);
+        let uri = format!("file://{}", directory.display());
+        record.namespace.config.as_mut().unwrap().history_archival_uri = uri;
+        let registry = testing::Store::new(vec![record]).registry();
+        let history = Arc::new(History::default());
+        let services = Services {
+            history: history.clone(),
+            matching: Arc::new(Matching::default()),
+            matching_routes: None,
+            worker_states: Arc::new(WorkerStates::default()),
+            stores: visibility::stores(),
+        };
+        let mut settings = Archival::default();
+        if name != "disabled" {
+            settings.history.state = "enabled".into();
+            settings.history.enable_read = true;
+            settings.history.provider = Some(ArchiverProvider {
+                filestore: Some(FilestoreArchiver {
+                    file_mode: "0600".into(),
+                    dir_mode: "0700".into(),
+                }),
+                ..Default::default()
+            });
+        }
+        let metadata = ArchivalMetadata::new(&config, &settings, &Default::default()).unwrap();
+        let provider = HistoryProvider::register(&settings.history).unwrap();
+        let handler = plain_handler(&config, registry, services)
+            .with_archive_reads(metadata.history, provider);
+        let mut input = request(2);
+        input.skip_archival = name == "skip";
+        if name == "next" {
+            input.next_page_token = token.clone();
+        }
+        if name == "current" {
+            input.execution = execution("");
+        }
+        if name != "live" {
+            let error = if name == "unavailable" {
+                Status::unavailable("retry")
+            } else {
+                Status::not_found("missing")
+            };
+            history.answers.push::<history::GetMutableStateResponse>("get_mutable_state", Err(error));
+        }
+        let live = GetWorkflowExecutionHistoryResponse {
+            next_page_token: "live".into(),
+            ..Default::default()
+        };
+        history.answers.push(
+            "get_workflow_execution_history",
+            Ok(history::GetWorkflowExecutionHistoryResponse {
+                response: Some(live),
+                ..Default::default()
+            }),
+        );
+        let response = WorkflowService::get_workflow_execution_history(&handler, Request::new(input))
+            .await
+            .unwrap()
+            .into_inner();
+        let data = std::fs::read(directory.join(format!("{name}.pb"))).unwrap();
+        let expected = GetWorkflowExecutionHistoryResponse::decode(data.as_slice()).unwrap();
+        assert_eq!(response, expected, "{name}");
+        token = response.next_page_token;
+        let calls = lock(&history.requests);
+        assert_eq!(calls.get_history.is_empty(), response.archived);
+        assert_eq!(calls.state.is_empty(), matches!(name, "skip" | "disabled" | "current"));
+    }
+}
+
 pub fn stored_attributes() -> Option<SearchAttributes> {
     let field = ("Keyword01".to_owned(), payload::from_string("value"));
     Some(SearchAttributes {

@@ -3509,6 +3509,7 @@ dependencies = [
  "temporal-chasm",
  "temporal-client",
  "temporal-common",
+ "temporal-config",
  "temporal-dynamicconfig",
  "temporal-namespace",
  "temporal-namespace-store",
