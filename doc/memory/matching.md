@@ -697,3 +697,13 @@ unchanged. The probe workflow belongs only on wip/m4-sketch-repro.
 Both tests passed independently in CI job 160339728216 and Matching job
 160341646303 on 5469104f. Matching 51862250786 passed all six jobs,
 including the Go reference and PostgreSQL, MySQL and SQLite backlogs.
+
+## Integrated routing recovery and sketch checks (2026-12-26)
+
+983a0c4e combines 5cba9a7f, 83a1003f and 98f68135. The randomized stress
+workflow add7373f is absent. Matching 51871730470 passed all six jobs.
+Actions 51871733326 verified 30 pre-commit rollbacks at version 2, and
+51873532085 verified 30 graceful takeovers. Each scenario ran five
+iterations per side, totaling 15 Go controls and five each of Rust→Rust,
+Rust→Go and Go→Rust. Both left and right won graceful assignment races.
+Full CI 51871727582 passed on 983a0c4e including all eight Worker controls.
