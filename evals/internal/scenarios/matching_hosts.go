@@ -71,6 +71,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err := membership(2); err != nil {
 		return err
 	}
+	if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+		return err
+	}
 	// List hashes the supplied root name verbatim. Ask both resolvers for
 	// the actual default RoutingKey, then independently check local loads.
 	route := func(name string, part int) (string, error) {
@@ -158,6 +161,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	peer.Kill()
 	delete(hosts, second)
 	if err := membership(1); err != nil {
+		return err
+	}
+	if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
 		return err
 	}
 	if err := eventually(ctx, 30*time.Second, func() error {
