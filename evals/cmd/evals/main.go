@@ -198,7 +198,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "matching_hosts" {
+	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "matching_hosts" || scenario == "matching_eviction" {
 		peerImpl := getenv("MATCHING_PEER", cluster.Go)
 		peer, err := c.StartMatchingPeer(peerImpl)
 		if err != nil {
@@ -211,7 +211,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			return err
 		}
 		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
-		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer)}
+		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer, scenario)}
 		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
