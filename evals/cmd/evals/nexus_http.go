@@ -262,13 +262,13 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			cancel()
-			return nil, fmt.Errorf("dispatch validation %v: %w", tc, err)
+			return nil, fmt.Errorf("dispatch validation %d: HTTP request failed", len(results))
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		cancel()
 		if err != nil || resp.StatusCode < 400 {
-			return nil, fmt.Errorf("dispatch validation %v: %d %v", tc, resp.StatusCode, err)
+			return nil, fmt.Errorf("dispatch validation %d: %d %v", len(results), resp.StatusCode, err)
 		}
 		result := recordNexusHTTP(resp, body)
 		fmt.Printf("dispatch validation %d HTTP %d\n", len(results), result.Status)

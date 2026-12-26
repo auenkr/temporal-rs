@@ -177,8 +177,11 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 		req.Header.Set("Nexus-Request-Id", "request-id")
 		probe := extended && (trial.kind == "echo" || trial.kind == "cancel")
 		if probe {
-			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization", "X-Probe-Block-One", "X-Probe-Exact", "X-Probe-Upper", "Nexus-Probe", "Nexus-Callback-X-Probe-Exact", "Content-Probe", "X-Forwarded-For"} {
+			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization", "X-Probe-Block-One", "X-Probe-Exact", "X-Probe-Upper", "Nexus-Probe", "Nexus-Callback-X-Probe-Exact", "X-Forwarded-For"} {
 				req.Header.Set(key, "synthetic")
+			}
+			if trial.kind == "cancel" {
+				req.Header.Set("Content-Probe", "synthetic")
 			}
 			req.Header.Add("X-PrObE-Multi", "first")
 			req.Header.Add("x-probe-multi", "second")
@@ -194,6 +197,9 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			}
 		} else {
 			req.Header.Set("Content-Type", trial.content)
+			if probe {
+				req.Header.Add("Content-Type", "text/plain")
+			}
 			req.Header.Set("Nexus-Callback-Test", "callback-value")
 			if trial.kind == "links" {
 				req.Header.Add("Nexus-Link", `<https://example.org/a>; type="url", <https://example.org/b>; type="url"`)
@@ -285,7 +291,7 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			cancel()
-			return nil, fmt.Errorf("dispatch %s: %v, poll %v", trial.kind, err, <-done)
+			return nil, fmt.Errorf("dispatch %s: HTTP request failed, poll %v", trial.kind, <-done)
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
