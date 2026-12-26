@@ -2,7 +2,9 @@ package scenarios
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -14,11 +16,13 @@ import (
 	"go.temporal.io/sdk/worker"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	queue "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func MatchingHosts(peer *cluster.Cluster) Scenario {
@@ -125,7 +129,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				backlog[i] = r.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount()
 			}
 		}
-		if backlog[0]+backlog[1]+backlog[2]+backlog[3] != want || want > 0 && (backlog[0] == 0 || backlog[1] == 0) {
+		if want >= 0 && (backlog[0]+backlog[1]+backlog[2]+backlog[3] != want || want > 0 && (backlog[0] == 0 || backlog[1] == 0)) {
 			return fmt.Errorf("expected %d tasks including root and child, got %v", want, backlog)
 		}
 		fmt.Println("verified local partitions", owners, "backlog", backlog)
@@ -147,6 +151,10 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err := eventually(ctx, 30*time.Second, func() error { return inspect(total) }); err != nil {
 		return err
 	}
+	before, err := matchingRows(ctx, id, name, runs)
+	if err != nil {
+		return err
+	}
 	peer.Kill()
 	delete(hosts, second)
 	if err := membership(1); err != nil {
@@ -159,9 +167,17 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				return err
 			}
 		}
-		return inspect(total)
+		// Go can retain a zero estimate for newly acquired partitions.
+		return inspect(-1)
 	}); err != nil {
 		return err
+	}
+	after, err := matchingRows(ctx, id, name, runs)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return fmt.Errorf("persisted backlog changed across takeover")
 	}
 	w := worker.New(e.Client, name, worker.Options{})
 	w.RegisterWorkflow(completeWorkflow)
@@ -179,4 +195,51 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	}
 	fmt.Println("delivered after owner loss", len(runs))
 	return nil
+}
+
+// Read the exact persisted tasks, independent of the owner's checkpointed estimate.
+func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun) (string, error) {
+	rows, err := chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
+ SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL
+ SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
+ ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,2;`)
+	if err != nil {
+		return "", err
+	}
+	pending := map[string]string{}
+	for _, run := range runs {
+		pending[run.GetID()] = run.GetRunID()
+	}
+	var counts [4]int
+	keys := map[string]int{}
+	for i := range counts {
+		key := name
+		if i > 0 {
+			key = fmt.Sprintf("/_sys/%s/%d", name, i)
+		}
+		keys[strings.ReplaceAll(ns, "-", "")+hex.EncodeToString([]byte(key))+"01"] = i
+	}
+	for _, row := range strings.Split(rows, "\n") {
+		fields := strings.Split(row, "|")
+		part, ok := keys[fields[0]]
+		if !ok || len(fields) != 4 {
+			return "", fmt.Errorf("unexpected queue key %q", fields[0])
+		}
+		var task persistence.AllocatedTaskInfo
+		data, err := hex.DecodeString(fields[2])
+		if err != nil || proto.Unmarshal(data, &task) != nil || fmt.Sprint(task.TaskId) != fields[1] {
+			return "", fmt.Errorf("invalid stored task %s", fields[1])
+		}
+		info := task.GetData()
+		if info.GetNamespaceId() != ns || info.GetRunId() == "" || pending[info.WorkflowId] != info.RunId {
+			return "", fmt.Errorf("wrong or duplicate task %v", info)
+		}
+		delete(pending, info.WorkflowId)
+		counts[part]++
+	}
+	if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
+		return "", fmt.Errorf("missing %d tasks or no split delivery: %v", len(pending), counts)
+	}
+	fmt.Println("exact stored task identities by partition", counts)
+	return rows, nil
 }
