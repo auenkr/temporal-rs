@@ -55,6 +55,7 @@ def overlay(tmp):
 
 
 def report(results):
+    polls = os.environ['EVALS_SCENARIO'] == 'matching_polls'
     proto = (ROOT / 'go/proto/internal' / API).read_text()
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
     assert len(methods) == 44
@@ -66,7 +67,10 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == len(run['scenarios']) == 22
+        if polls:
+            assert names == {'matching_polls'} and len(run['scenarios']) == 1
+        else:
+            assert len(names) == len(run['scenarios']) == 22
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
         for line in (output / label / 'calls.tsv').read_text().splitlines():
@@ -101,6 +105,21 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if polls:
+        iterations = int(os.environ['ITERATIONS'])
+        for method, counts in {
+            'CancelOutstandingWorkerPollsPartition': {'OK': 6},
+            'DrainSessionWorkerQueue': {'OK': 2, 'InvalidArgument': 1},
+            'GrantEagerDispatch': {'OK': 1, 'InvalidArgument': 3},
+            'CancelOutstandingPoll': {'OK': 4},
+            'PollWorkflowTaskQueue': {'OK': 8, 'Canceled': 1, 'InvalidArgument': 1},
+            'PollActivityTaskQueue': {'OK': 8, 'Canceled': 1, 'InvalidArgument': 1},
+        }.items():
+            for calls in traces:
+                direct = {code: count for (window, role, code), count in calls[method].items()
+                          if window == 'matching_polls' and role == 'evals'}
+                assert direct == {code: n * iterations for code, n in counts.items()}, (method, direct)
+        return
     for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
         for method, role in [(f'Add{task}Task', 'history'), (f'Poll{task}TaskQueue', 'frontend')]:
             assert (window, role, 'OK') in go[method].keys() & rust[method].keys(), method
