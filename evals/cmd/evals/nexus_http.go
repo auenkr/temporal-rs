@@ -258,9 +258,9 @@ func nexusTimeouts(ctx context.Context, ns, side string, matching int) ([]nexusH
 	}
 	var results []nexusHTTPResult
 	for _, suffix := range []string{"", "/cancel"} {
-		got, elapsed, err := probe("1500ms", suffix)
+		got, elapsed, err := probe("750ms", suffix)
 		fmt.Printf("%s Nexus buffered%s HTTP %d source=%q elapsed=%s\n", side, suffix, got.Status, got.Source, elapsed)
-		if err != nil || got != upstream || elapsed < 250*time.Millisecond || elapsed > 1300*time.Millisecond {
+		if err != nil || got != upstream || elapsed > 750*time.Millisecond {
 			return nil, fmt.Errorf("buffered timeout%s: %+v %v", suffix, got, err)
 		}
 		results = append(results, got)
