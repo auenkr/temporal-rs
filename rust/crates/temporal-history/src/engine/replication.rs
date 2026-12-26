@@ -263,7 +263,8 @@ impl WorkflowApi {
             let base = task.base_execution_info.as_ref().unwrap();
             reset::validate(base, &key, &history, first, None)?;
         }
-        if reset_close || (former && !redrive && ns.active_cluster_name() == source && !reset_start) {
+        if reset_close || (former && !redrive && ns.active_cluster_name() == source && !reset_start)
+        {
             // This also covers A replaying its own first epoch to B.
             return backfill::verify_replay(
                 shard.as_ref(),
