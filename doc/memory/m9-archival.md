@@ -126,3 +126,7 @@ history file readable, and never attempted a retention insert through the
 20-second post-restart window. This is a bounded negative check, not proof of
 permanent retention. Both services must see the same file URI. This does not
 simulate storage loss, cross-host mount behavior or a crash mid-rename.
+
+Full CI 51912833057 passed at 705e5251, including the service swap and
+isolated Worker matrices. Only the dedicated restart workflow, fixtures and
+these notes changed afterward. No server discrepancy required a code fix.
