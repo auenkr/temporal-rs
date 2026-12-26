@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle]
         default: suite
       strict:
         type: boolean
@@ -84,10 +84,14 @@ jobs:
           export HISTORY_IMPL=go MATCHING_IMPL=go WORKER_IMPL=go
           set -eo pipefail
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
+            if [[ $scenario == operator_lifecycle ]]; then
+              export DYNAMIC_CONFIG="$RUNNER_TEMP/operator.yaml"
+              cat config/matrix.yaml config/operator-lifecycle.yaml > "$DYNAMIC_CONFIG"
+            fi
             dir="$RESULTS/pairs/$scenario"
             for side in go rust; do
               export FRONTEND_IMPL="$side" FRONTEND_TRACE_DIR="$dir/$side"
