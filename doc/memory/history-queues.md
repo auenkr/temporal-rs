@@ -474,3 +474,29 @@ child_cross_disabled 51895885702 passed eight combinations with the same
 Rust code. It requires InvalidArgument, the bad-child workflow task failure,
 a replacement task and no child in the target namespace. The live cases
 do not exercise global namespace routing or versioned worker dispatch.
+
+### Legacy versioned child dispatch
+
+The isolated integration 93dfd10b combines 4fdb7324 and 107e47fe. Actions
+passed eight service combinations each for child_cross 51902852155,
+child_cross_disabled 51902855355 and child_cron_handoff 51902861213.
+
+For the separate child_versioned comparison use evals.yml with iterations=1.
+Only that scenario and build_handoff opt into the legacy compatibility APIs
+and single-partition config. The cross-namespace switch stays off. An
+unversioned parent creates a same-namespace child on its own queue. Build
+a1 completes its first task. Add compatible a2, make unrelated b1 the new
+default, replace History, then signal the same child. Require NewerBuildExists
+naming a2 on a stale a1 poll, both completion stamps, the original child run,
+one signal and a single linked completion on the parent. Reverse the handoff
+with a new chain. This is compatible-set routing, not deployment overrides,
+assignment-rule redirects, or inheritance from a versioned parent.
+
+The unmodified History control 6180fac0 in 51903191470 passed pinned Go
+but returned no first a1 task with Rust History. In both Matching servers,
+legacy version sets clear the poll's build ID before RecordWorkflowTaskStarted.
+Permit this hidden-ID case and preserve the guard on deployment and visible
+versioned IDs. Use the shared workflow-task directive for initial assignment
+and subsequent routing by the recorded worker stamp. Do not store a v2
+assigned build ID for a legacy set. The fixed 72747ad6 passed all eight in
+51903523101. This scenario does not run as part of default CI.
