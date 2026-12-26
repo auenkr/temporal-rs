@@ -13,6 +13,7 @@ use crate::startup::{Service, Services, Shared};
 /// Production entry points. Registration does not imply full API parity.
 pub const IMPLEMENTED: &[ServiceName] = &[
     ServiceName::Frontend,
+    ServiceName::InternalFrontend,
     ServiceName::History,
     ServiceName::Matching,
 ];
@@ -27,7 +28,10 @@ impl Services for Implementations {
         if shared.name == ServiceName::Worker {
             return worker::build(shared).await;
         }
-        if shared.name == ServiceName::Frontend {
+        if matches!(
+            shared.name,
+            ServiceName::Frontend | ServiceName::InternalFrontend
+        ) {
             return frontend::build(shared).await;
         }
         if shared.name == ServiceName::Matching {
