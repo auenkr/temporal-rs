@@ -91,8 +91,8 @@ def arrivals(directory):
         else:
             assert state == 'delivered'
             delivered[key, run] += 1
-    assert phases['signal'] < phases['draining'] < phases['exited']
-    assert len(stored) == 64 and set(stored) == set(delivered) and set(delivered.values()) == {1}
+    assert phases['signal'] < phases['draining'] < phases['closed'] < phases['exited']
+    assert len(stored) == 72 and set(stored) == set(delivered) and set(delivered.values()) == {1}
     adds, polls = collections.defaultdict(list), collections.defaultdict(list)
     for line in (directory / 'attempts.tsv').read_text().splitlines():
         start, end, key, run, event, method, address, code = line.split('\t')
@@ -113,17 +113,21 @@ def arrivals(directory):
         if phase == 'before':
             assert first < phases['signal']
         elif phase == 'during':
-            assert phases['draining'] <= first < phases['exited']
+            assert phases['draining'] <= first < phases['closed']
+        elif phase == 'closed':
+            assert phases['closed'] <= first < phases['exited']
         else:
             assert first >= phases['exited']
-    assert counts == {'before': 48, 'during': 8, 'after': 8}
+    assert counts == {'before': 48, 'during': 8, 'closed': 8, 'after': 8}
     for key, attempts in polls.items():
         first, *middle, retry = sorted(attempts)
         assert first[2:] == ('127.0.0.1:7335', 'OK') and first[1] >= phases['signal'], (key, attempts)
         assert retry[2:] == ('127.0.0.1:7235', 'OK') and retry[0] >= phases['exited']
         if middle:
-            assert phases['draining'] <= first[0] < phases['exited']
-            assert len(middle) == 1 and middle[0][0] >= phases['exited'] and middle[0][3] == 'Unavailable'
+            assert phases['draining'] <= first[0] < phases['closed']
+            late, stale = middle
+            assert phases['closed'] <= late[0] <= late[1] < phases['exited'] <= stale[0], (key, attempts)
+            assert late[3] == stale[3] == 'Unavailable'
         else:
             assert first[0] < phases['signal']
     print(directory.name, 'acknowledged and delivered', counts, 'Add retries', sum(map(len, adds.values())) - len(adds),
@@ -244,7 +248,7 @@ def report(results):
             if focus == 'matching_arrivals':
                 for method in ('PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue'):
                     assert calls[method][focus, 'evals', 'OK'] == 4, method
-                    assert calls[method][focus, 'evals', 'Unavailable'] == 1, method
+                    assert calls[method][focus, 'evals', 'Unavailable'] == 2, method
                 assert calls['CancelOutstandingPoll'][focus, 'evals', 'OK'] == 6
         return
     if force:

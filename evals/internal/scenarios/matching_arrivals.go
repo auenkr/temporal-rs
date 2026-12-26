@@ -49,6 +49,7 @@ func drainArrivals(ctx context.Context, peer *cluster.Cluster, address string, p
 	if err := recordArrival("phase", address, "signal"); err != nil {
 		return nil, err
 	}
+	pid := peer.PIDs()["matching"]
 	stopped := make(chan error, 1)
 	go func() { stopped <- peer.StopService("matching") }()
 	var more []evictionPoll
@@ -76,6 +77,28 @@ func drainArrivals(ctx context.Context, peer *cluster.Cluster, address string, p
 		last, err := service.Check(ctx, request)
 		if err != nil || last.GetStatus() != health.HealthCheckResponse_NOT_SERVING {
 			return fmt.Errorf("missed drain interval: %v %v", last, err)
+		}
+		if err := eventually(ctx, 6*time.Second, func() error {
+			_, err := service.Check(ctx, request)
+			return equal("peer no longer accepting RPCs", status.Code(err), codes.Unavailable)
+		}); err != nil {
+			return err
+		}
+		if err := recordArrival("phase", address, "closed"); err != nil {
+			return err
+		}
+		for _, poll := range more {
+			if err := poll.probe.poll(ctx, poll.id, poll.worker); status.Code(err) != codes.Unavailable {
+				return fmt.Errorf("%s on closed listener: %v", poll.probe.kind, err)
+			}
+		}
+		for range 8 {
+			if err := submit("closed"); err != nil {
+				return err
+			}
+		}
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid)); err != nil {
+			return fmt.Errorf("peer exited before late arrivals finished: %w", err)
 		}
 		return nil
 	}()
