@@ -1,0 +1,83 @@
+"""Actions-only instrumentation for the matching_hosts fixture."""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def instrument(text):
+    text = text.replace('import (', '''import (
+    "fmt"
+    "time"
+    "sync/atomic"
+    "google.golang.org/grpc/metadata"
+    "google.golang.org/grpc/peer"''', 1)
+    marker = 'func _MatchingService_AddWorkflowTask_Handler('
+    i = text.index('if interceptor == nil {', text.index(marker))
+    text = text[:i] + r'''
+    if dir := os.Getenv("MATCHING_RECEIPTS"); dir != "" {
+        if ids := metadata.ValueFromIncomingContext(ctx, "x-eval-add"); len(ids) == 1 {
+            writeRoute(dir+"/receipts.tsv", fmt.Sprintf("%s\t%s\t%d\tgo\n", ids[0], time.Now().UTC().Format(time.RFC3339Nano), os.Getpid()))
+        }
+    }
+    ''' + text[i:]
+    marker = '\terr = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)'
+    assert text.count(marker) == 1
+    text = text.replace(marker, r'''
+    add, record := args.(*AddWorkflowTaskRequest)
+    record = record && c.caller == "history" && string(window) == "matching_hosts"
+    var remote peer.Peer
+    var id, target string
+    if record {
+        id = fmt.Sprintf("%d-%d", os.Getpid(), evalAddSeq.Add(1))
+        ctx = metadata.AppendToOutgoingContext(ctx, "x-eval-add", id)
+        opts = append(opts, grpc.Peer(&remote))
+        if cc, ok := c.ClientConnInterface.(interface{ Target() string }); ok { target = cc.Target() }
+    }
+    err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+    if record {
+        writeRoute(c.dir+"/routes.tsv", fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%v\t%s\t%q\n", id, time.Now().UTC().Format(time.RFC3339Nano), add.GetExecution().GetWorkflowId(), add.GetExecution().GetRunId(), add.GetScheduledEventId(), add.GetTaskQueue().GetName(), target, remote.Addr, status.Code(err), fmt.Sprint(err)))
+    }''')
+    handler = ROOT / 'rust/crates/temporal-matching/src/handler.rs'
+    rust = handler.read_text()
+    i = rust.index('let r = request.get_ref();', rust.index('async fn add_workflow_task('))
+    handler.write_text(rust[:i] + r'''
+        if let (Ok(dir), Some(id)) = (std::env::var("MATCHING_RECEIPTS"), request.metadata().get("x-eval-add")) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/receipts.tsv")).unwrap();
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            f.write_all(format!("{}\t{ns}\t{}\trust\n", id.to_str().unwrap(), std::process::id()).as_bytes()).unwrap();
+        }
+        ''' + rust[i:])
+    return text + r'''
+var evalAddSeq atomic.Uint64
+func writeRoute(path, line string) {
+    f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+    if err != nil { panic(err) }
+    if _, err := f.WriteString(line); err != nil { panic(err) }
+    if err := f.Close(); err != nil { panic(err) }
+}
+'''
+
+
+def report(directory):
+    from collections import Counter
+    receipts = Counter(row.split('\t')[0] for row in (directory / 'receipts.tsv').read_text().splitlines())
+    attempts, replies, statuses, peers = Counter(), Counter(), Counter(), Counter()
+    with (directory / 'attempts.tsv').open('w') as out:
+        for line in (directory / 'routes.tsv').read_text().splitlines():
+            seq, _, wid, run, event, queue, target, peer, code, error = line.split('\t')
+            if 'hosts-' not in queue:
+                continue
+            key = wid, run, event
+            attempts[key] += 1
+            statuses[code, receipts[seq]] += 1
+            print(attempts[key], receipts[seq], line, sep='\t', file=out)
+            if code == 'OK':
+                assert receipts[seq] == 1, line
+                replies[key] += 1
+                peers[peer] += 1
+    print(directory.name, 'status/receipt', statuses, 'successful destinations', peers,
+          'retries', sum(attempts.values()) - len(attempts), 'distinct schedules', len(attempts),
+          'duplicate OK for same schedule', sum(replies.values()) - len(replies))
+    assert set(peers) == {'127.0.0.1:7235', '127.0.0.1:7335'}
+    assert len({(wid, run) for wid, run, _ in replies}) == 144

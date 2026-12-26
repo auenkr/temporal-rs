@@ -50,7 +50,11 @@ def overlay(tmp):
 	}
 	''' + constructor)
     copy = tmp / source.name
-    copy.write_text(text + WRAPPER)
+    text += WRAPPER
+    if os.environ.get('EVALS_SCENARIO') == 'matching_hosts':
+        from matching_routes import instrument
+        text = instrument(text)
+    copy.write_text(text)
     (tmp / 'matching.json').write_text(json.dumps({'Replace': {str(source): str(copy)}}))
 
 
@@ -84,6 +88,9 @@ def report(results):
             assert path.startswith(PREFIX) and method in methods and scenario in names
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
+        if hosts:
+            from matching_routes import report as route_report
+            route_report(output / label)
         traces.append(calls)
     assert windows[0] == windows[1]
     go, rust = traces[:2]
