@@ -18,12 +18,15 @@ import (
 	"go.temporal.io/sdk/client"
 )
 
-// Each owner publishes a successor that the other must run and terminate.
+// Each owner publishes a successor that the other must run. Reverse the chain too.
 func ChildCronHandoff(original string) Scenario {
 	return Scenario{Name: "child_cron_handoff", Once: true, Run: func(ctx context.Context, e *Env) error {
-		for _, next := range []string{cluster.Go, original} {
-			if err := cronAcrossOwners(ctx, e, e, next, false); err != nil {
-				return fmt.Errorf("handoff to %s: %w", next, err)
+		for _, owners := range [][2]string{{original, cluster.Go}, {cluster.Go, original}} {
+			if err := cronAcrossOwners(ctx, e, e, owners[1], owners[0], false); err != nil {
+				return fmt.Errorf("handoff %s to %s and back: %w", owners[0], owners[1], err)
+			}
+			if err := e.Cluster.SwapHistory(ctx, owners[1]); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -38,10 +41,10 @@ func CrossChild(original, focus string) Scenario {
 		}
 		defer target.Close()
 		if focus == "child_cross_disabled" {
-			return cronAcrossOwners(ctx, e, target, original, true)
+			return cronAcrossOwners(ctx, e, target, original, "", true)
 		}
 		for _, next := range []string{cluster.Go, original} {
-			if err := cronAcrossOwners(ctx, e, target, next, false); err != nil {
+			if err := cronAcrossOwners(ctx, e, target, next, "", false); err != nil {
 				return fmt.Errorf("cross namespace to %s: %w", next, err)
 			}
 		}
@@ -49,7 +52,7 @@ func CrossChild(original, focus string) Scenario {
 	}}
 }
 
-func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled bool) error {
+func cronAcrossOwners(ctx context.Context, e, target *Env, next, back string, disabled bool) error {
 	var name, targetID string
 	if target != e {
 		name = target.Namespace
@@ -130,10 +133,32 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 	if err := e.Cluster.SwapHistory(ctx, next); err != nil {
 		return err
 	}
-	if err := c.completeTask(ctx, second, false); err != nil {
+	if err := c.completeTask(ctx, second, back != ""); err != nil {
 		return fmt.Errorf("second occurrence: %w", err)
 	}
-	if err := target.Client.TerminateWorkflow(ctx, c.id, second, "stop cron"); err != nil {
+	runs := []string{first, second}
+	if back != "" {
+		h, err := c.history(ctx, second)
+		if err != nil {
+			return err
+		}
+		if len(h) != 5 {
+			return fmt.Errorf("second history %v", h)
+		}
+		third := h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId()
+		if third == "" || third == first || third == second {
+			return fmt.Errorf("invalid third occurrence %v", h[4])
+		}
+		if err := e.Cluster.SwapHistory(ctx, back); err != nil {
+			return err
+		}
+		if err := c.completeTask(ctx, third, false); err != nil {
+			return fmt.Errorf("third occurrence: %w", err)
+		}
+		runs = append(runs, third)
+	}
+	last := runs[len(runs)-1]
+	if err := target.Client.TerminateWorkflow(ctx, c.id, last, "stop cron"); err != nil {
 		return err
 	}
 	if err := p.completeTask(ctx, pr, true); err != nil {
@@ -150,10 +175,14 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 	if target != e && (end.GetNamespace() != name || end.GetNamespaceId() != targetID) {
 		return fmt.Errorf("wrong terminal namespace %v", end)
 	}
-	if end.GetInitiatedEventId() != 5 || end.GetStartedEventId() != 6 || end.GetWorkflowExecution().GetRunId() != second || end.GetWorkflowExecution().GetWorkflowId() != c.id {
+	if end.GetInitiatedEventId() != 5 || end.GetStartedEventId() != 6 || end.GetWorkflowExecution().GetRunId() != last || end.GetWorkflowExecution().GetWorkflowId() != c.id {
 		return fmt.Errorf("terminal notification %v", events[9])
 	}
-	for run, prev := range map[string]string{first: "", second: first} {
+	for i, run := range runs {
+		prev := ""
+		if i > 0 {
+			prev = runs[i-1]
+		}
 		h, err := c.history(ctx, run)
 		if err != nil {
 			return err
@@ -166,10 +195,10 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 		if a.GetParentWorkflowNamespace() != e.Namespace || a.GetCronSchedule() != schedule || delay <= 0 || delay > 2*time.Second || a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetFirstExecutionRunId() != first || a.GetContinuedExecutionRunId() != prev || a.GetParentWorkflowExecution().GetRunId() != pr || a.GetParentInitiatedEventId() != 5 {
 			return fmt.Errorf("unexpected child %s start %v", run, a)
 		}
-		if run == first && h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId() != second {
-			return fmt.Errorf("changed first history %v", h)
+		if run != last && h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId() != runs[i+1] {
+			return fmt.Errorf("changed successor of %s: %v", run, h)
 		}
-		if run == second && h[4].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != "stop cron" {
+		if run == last && h[4].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != "stop cron" {
 			return fmt.Errorf("unexpected final history %v", h)
 		}
 	}
@@ -178,7 +207,7 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 		return err
 	}
 	info := current.GetWorkflowExecutionInfo()
-	if info.GetExecution().GetRunId() != second || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+	if info.GetExecution().GetRunId() != last || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED {
 		return fmt.Errorf("unexpected current child %v", info)
 	}
 	return nil
