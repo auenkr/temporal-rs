@@ -300,7 +300,10 @@ impl Sender {
             && prefix.version == history.version
             && winner.version > history.version
             && prefix.event_id.checked_add(1) == Some(history.first_event_id)
-            && history.next_event_id.checked_sub(history.first_event_id).is_some_and(|len| len >= 3)
+            && history
+                .next_event_id
+                .checked_sub(history.first_event_id)
+                .is_some_and(|len| len >= 3)
             && history.new_run_id.is_empty()
             && info.base_execution_info.is_none()
             && info.transition_history.is_empty()

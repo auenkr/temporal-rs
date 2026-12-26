@@ -27,7 +27,9 @@ pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryE
         })
 }
 
-pub(crate) fn closing_task<'a>(mut events: impl DoubleEndedIterator<Item = &'a HistoryEvent>) -> bool {
+pub(crate) fn closing_task<'a>(
+    mut events: impl DoubleEndedIterator<Item = &'a HistoryEvent>,
+) -> bool {
     let Some(done) = events.next() else {
         return false;
     };
@@ -37,9 +39,8 @@ pub(crate) fn closing_task<'a>(mut events: impl DoubleEndedIterator<Item = &'a H
     if done.event_type() != EventType::WorkflowTaskCompleted
         || done.event_id <= 1
         || done.task_id <= 0
-        || !WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
-            a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0
-        })
+        || !WorkflowTaskCompletedEventAttributes::get(done)
+            .is_some_and(|a| a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0)
     {
         return false;
     }
