@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,10 +18,12 @@ import (
 	queuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	internalpb "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -331,7 +335,121 @@ func TestMatchingDescribeParity(t *testing.T) {
 				compare("token-"+token, page)
 			}
 		}
+		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
 		check(direct.Close())
+	}
+}
+
+func inspectTransfer(t *testing.T, ctx context.Context, servers *cluster.Cluster, frontend admin.AdminServiceClient, direct *grpc.ClientConn, namespace, id string, compare func(string, proto.Message)) {
+	t.Helper()
+	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
+	peer, err := servers.StartMatchingPeer(cluster.Go)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Kill()
+	conn, err := grpc.NewClient(second, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	survivor, departing := matching.NewMatchingServiceClient(direct), matching.NewMatchingServiceClient(conn)
+	wait := func(label string, ready func(context.Context) bool) {
+		t.Helper()
+		deadline, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		for !ready(deadline) {
+			select {
+			case <-deadline.Done():
+				t.Fatalf("timeout: %s", label)
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+	members := func(ctx context.Context, count int32) bool {
+		response, err := frontend.DescribeCluster(ctx, &admin.DescribeClusterRequest{})
+		if err == nil {
+			for _, ring := range response.GetMembershipInfo().GetRings() {
+				if ring.Role == "matching" && ring.MemberCount == count {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var name string
+	routes := func(ctx context.Context, client matching.MatchingServiceClient, host string) bool {
+		key := id + ":" + name + ":1"
+		response, err := client.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{
+			Namespace: namespace, NamespaceId: id, TaskQueue: &queuepb.TaskQueue{Name: key},
+		})
+		parts := response.GetWorkflowTaskQueuePartitions()
+		return err == nil && len(parts) == 2 && parts[0].Key == key && parts[0].OwnerHostName == host
+	}
+	wait("two resolvers agree on departing root", func(ctx context.Context) bool {
+		name = "transfer-" + uuid.NewString()
+		return members(ctx, 2) && routes(ctx, survivor, second) && routes(ctx, departing, second)
+	})
+	partition := &internalpb.TaskQueuePartition{TaskQueue: name, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+	versions := &queuepb.TaskQueueVersionSelection{Unversioned: true}
+	request := &matching.DescribeTaskQueuePartitionRequest{NamespaceId: id, TaskQueuePartition: partition, Versions: versions, OnlyIfLoaded: true, ReportStats: true}
+	load := func(ctx context.Context) bool {
+		_, err := frontend.DescribeTaskQueuePartition(ctx, &admin.DescribeTaskQueuePartitionRequest{Namespace: namespace, TaskQueuePartition: partition, BuildIds: versions})
+		return err == nil
+	}
+	wait("frontend load", load)
+	_, err = survivor.DescribeTaskQueuePartition(ctx, request)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("unexpected non-owner response: %v", err)
+	}
+	compare("transfer-non-owner", status.Convert(err).Proto())
+	_, err = departing.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+		NamespaceId: id, TaskQueue: &queuepb.TaskQueue{Name: name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, ScheduledEventId: 2,
+		Execution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspect := func(client matching.MatchingServiceClient, label string) {
+		t.Helper()
+		response, err := client.DescribeTaskQueuePartition(ctx, request)
+		if err != nil || response.GetVersionsInfoInternal()[""] == nil {
+			t.Fatalf("%s: %v %v", label, response, err)
+		}
+		info := response.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo()
+		if label == "before" && info.GetTaskQueueStats().GetApproximateBacklogCount() != 1 {
+			t.Fatalf("missing task before transfer: %v", response)
+		}
+		normalizeDescribeStats(info.TaskQueueStats)
+		for _, stats := range info.TaskQueueStatsByPriorityKey {
+			normalizeDescribeStats(stats)
+		}
+		compare("transfer-"+label, response)
+	}
+	stored := func() string {
+		t.Helper()
+		key := strings.ReplaceAll(id, "-", "") + hex.EncodeToString([]byte(name)) + "01"
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ON_ERROR_STOP=1", "-v", "key="+key)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT task_id, encode(data,'hex') FROM tasks WHERE task_queue_id=decode(:'key','hex')
+UNION ALL SELECT task_id, encode(data,'hex') FROM tasks_v2 WHERE task_queue_id=decode(:'key','hex');`)
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.Count(string(out), "\n") != 1 || !strings.Contains(string(out), "|") {
+			t.Fatalf("expected one persisted task: %s %v", out, err)
+		}
+		return string(out)
+	}
+	time.Sleep(2 * time.Second)
+	inspect(departing, "before")
+	before := stored()
+	peer.Kill()
+	wait("survivor owns root", func(ctx context.Context) bool {
+		return members(ctx, 1) && routes(ctx, survivor, primary) && load(ctx)
+	})
+	inspect(survivor, "after")
+	if stored() != before {
+		t.Fatal("persisted task changed during takeover")
 	}
 }
 
