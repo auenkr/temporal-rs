@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use temporal_common::error::ServiceError;
 use temporal_frontend::{chain::RemoteFrontends, namespace_handler::ArchivalUris};
+use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
 use temporal_proto::temporal::server::chasm::lib::{
     namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
@@ -25,13 +26,15 @@ impl RemoteFrontends for Remote {
     }
 }
 
-impl ArchivalUris for Unsupported {
-    fn validate_history(&self, _: &str) -> Result<(), ServiceError> {
-        Err(ServiceError::unimplemented("history archival"))
+struct Destinations(HistoryProvider, VisibilityProvider);
+
+impl ArchivalUris for Destinations {
+    fn validate_history(&self, uri: &str) -> Result<(), ServiceError> {
+        self.0.resolve(uri).map(|_| ())
     }
 
-    fn validate_visibility(&self, _: &str) -> Result<(), ServiceError> {
-        Err(ServiceError::unimplemented("visibility archival"))
+    fn validate_visibility(&self, uri: &str) -> Result<(), ServiceError> {
+        self.1.resolve(uri).map(|_| ())
     }
 }
 
@@ -57,11 +60,24 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }
     }
     tracing::warn!(
-        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, archival reads and worker state RPCs are unavailable"
+        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, cloud archival reads and worker state RPCs are unavailable"
     );
     let unsupported = Arc::new(Unsupported);
     let chain = interceptor_chain(shared, Arc::new(Remote(shared.clients.clone())))?;
-    let handler = namespace_handler(shared, unsupported.clone(), unsupported.clone()).await?;
-    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false).await?;
+    let provider = HistoryProvider::register(&shared.config.archival.history)
+        .map_err(|error| error.to_string())?;
+    let visibility = VisibilityProvider::register(&shared.config.archival.visibility)
+        .map_err(|error| error.to_string())?;
+    let destinations = Arc::new(Destinations(provider, visibility));
+    let handler = namespace_handler(shared, destinations, unsupported.clone()).await?;
+    let archival = temporal_namespace::archival::ArchivalMetadata::new(
+        &shared.dynamic_config,
+        &shared.config.archival,
+        &shared.config.namespace_defaults.archival,
+    )?;
+    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false)
+        .await?
+        .with_archive_reads(archival.history, provider)
+        .with_visibility_reads(visibility);
     workflow_service(shared, chain, workflow, handler).await
 }

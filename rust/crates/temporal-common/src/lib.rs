@@ -2,6 +2,7 @@
 //! server. See `doc/memory/common.md` for the Go packages covered here.
 
 pub mod api;
+pub mod archival;
 pub mod authorization;
 pub mod backoff;
 pub mod baggage;
