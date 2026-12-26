@@ -77,13 +77,28 @@ mod tests {
         assert_eq!(rows["nexus_task_requests"].len(), 4);
         assert_eq!(rows["forwarded"][0][1]["operation"], "AddWorkflowTask");
         assert_eq!(rows["forwarded_per_tl"][0][1]["operation"], "PollWorkflowTaskQueue");
-        let actual = json!([rows, keys::MATCHING_THROTTLED_LOG_RPS.get(&config).get(), keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&config).get(), keys::MATCHING_ENABLE_WORKER_CONFIG_EVENTS.get(&config).value("ns"), keys::MATCHING_ENABLE_WORKER_METRICS_EVENTS.get(&config).value("ns"), keys::MATCHING_WORKER_METRICS_EVENT_INTERVAL.get(&config).value("ns").0]);
+        let mut actual = json!([rows, keys::MATCHING_THROTTLED_LOG_RPS.get(&config).get(), keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&config).get(), keys::MATCHING_ENABLE_WORKER_CONFIG_EVENTS.get(&config).value("ns"), keys::MATCHING_ENABLE_WORKER_METRICS_EVENTS.get(&config).value("ns"), keys::MATCHING_WORKER_METRICS_EVENT_INTERVAL.get(&config).value("ns").0]);
+        let _settings = [
+            settings.override_setting(&keys::MATCHING_THROTTLED_LOG_RPS, 0),
+            settings.override_setting(&keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS, true),
+            settings.override_setting(&keys::MATCHING_ENABLE_WORKER_CONFIG_EVENTS, false),
+            settings.override_setting(&keys::MATCHING_ENABLE_WORKER_METRICS_EVENTS, false),
+            settings.override_setting(&keys::MATCHING_WORKER_METRICS_EVENT_INTERVAL, temporal_common::go::Duration(0)),
+        ];
+        let rate = keys::MATCHING_THROTTLED_LOG_RPS.get(&config);
+        let allowed = temporal_common::quotas::DynamicRateLimiter::outgoing(move || rate.get() as f64).allow();
+        assert!(!allowed);
+        actual.as_array_mut().unwrap().extend([
+            json!(keys::MATCHING_THROTTLED_LOG_RPS.get(&config).get()),
+            json!(keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&config).get()),
+            json!(keys::MATCHING_ENABLE_WORKER_CONFIG_EVENTS.get(&config).value("ns")),
+            json!(keys::MATCHING_ENABLE_WORKER_METRICS_EVENTS.get(&config).value("ns")),
+            json!(keys::MATCHING_WORKER_METRICS_EVENT_INTERVAL.get(&config).value("ns").0),
+            json!(allowed),
+        ]);
         if let Ok(path) = std::env::var("MATCHING_REFERENCE") {
             let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(actual, expected);
         }
-        let _disabled = settings.override_setting(&keys::MATCHING_THROTTLED_LOG_RPS, 0);
-        let rate = keys::MATCHING_THROTTLED_LOG_RPS.get(&config);
-        assert!(!temporal_common::quotas::DynamicRateLimiter::outgoing(move || rate.get() as f64).allow());
     }
 }

@@ -4,6 +4,10 @@ import (
  "encoding/json"
  "os"
  "testing"
+ "time"
+ "go.temporal.io/server/common/dynamicconfig"
+ "go.temporal.io/server/common/log"
+ "go.temporal.io/server/common/quotas"
  "github.com/stretchr/testify/require"
  enumspb "go.temporal.io/api/enums/v1"
  taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -35,7 +39,15 @@ func TestMatchingTelemetryReference(t *testing.T) {
   for _, r := range records { rows[name] = append(rows[name], []any{r.Value,r.Tags}) }
  }
  cfg := h.config
- data,err := json.Marshal([]any{rows, cfg.ThrottledLogRPS(), cfg.TaskQueueUserDataReplicationEvents(), cfg.EnableWorkerConfigEvents("ns"), cfg.EnableWorkerMetricsEvents("ns"), cfg.WorkerMetricsEventInterval("ns").Nanoseconds()})
+ settings := dynamicconfig.NewMemoryClient()
+ settings.OverrideValue(dynamicconfig.MatchingThrottledLogRPS.Key(), 0)
+ settings.OverrideValue(dynamicconfig.TaskQueueUserDataReplicationEvents.Key(), true)
+ settings.OverrideValue(dynamicconfig.MatchingEnableWorkerConfigEvents.Key(), false)
+ settings.OverrideValue(dynamicconfig.MatchingEnableWorkerMetricsEvents.Key(), false)
+ settings.OverrideValue(dynamicconfig.MatchingWorkerMetricsEventInterval.Key(), time.Duration(0))
+ off := NewConfig(dynamicconfig.NewCollection(settings, log.NewNoopLogger()))
+ limiter := quotas.NewDefaultOutgoingRateLimiter(func() float64 { return float64(off.ThrottledLogRPS()) })
+ data,err := json.Marshal([]any{rows, cfg.ThrottledLogRPS(), cfg.TaskQueueUserDataReplicationEvents(), cfg.EnableWorkerConfigEvents("ns"), cfg.EnableWorkerMetricsEvents("ns"), cfg.WorkerMetricsEventInterval("ns").Nanoseconds(), off.ThrottledLogRPS(), off.TaskQueueUserDataReplicationEvents(), off.EnableWorkerConfigEvents("ns"), off.EnableWorkerMetricsEvents("ns"), off.WorkerMetricsEventInterval("ns").Nanoseconds(), limiter.Allow()})
  require.NoError(t,err)
  t.Log(string(data))
  require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE"),data,0600))
