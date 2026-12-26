@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      reset_fences:
+        description: Exercise atomic reset ownership and record fences on disposable SQL stores
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       selected:
@@ -19,8 +24,59 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  reset-fences:
+    if: inputs.reset_fences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [postgres12, mysql8, sqlite]
+    services:
+      postgres:
+        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+          POSTGRES_DB: reset_fences
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal -d reset_fences"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+          MYSQL_DATABASE: reset_fences
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s --health-timeout 5s --health-retries 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - if: matrix.store == 'postgres12'
+        run: PGPASSWORD=temporal psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d reset_fences -f go/schema/postgresql/v12/temporal/schema.sql
+      - if: matrix.store == 'mysql8'
+        run: MYSQL_PWD=temporal mysql -h 127.0.0.1 -P 33306 -u root reset_fences < go/schema/mysql/v8/temporal/schema.sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Verify stale writes and retry on the real store
+        working-directory: rust
+        env:
+          RESET_FENCE_STORE: ${{ matrix.store }}
+        run: |
+          cargo test --locked -p temporal-persistence sql::reset_signal_tests::reset_signal_fences_both_records_and_rolls_back_tasks_and_nodes -- --exact --nocapture | tee "$RUNNER_TEMP/fences.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
+
   affected:
-    if: ${{ !inputs.selected }}
+    if: ${{ !inputs.selected && !inputs.reset_fences }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop

@@ -22,6 +22,10 @@ on:
         description: Compare Go and Rust HTTP completions across a History takeover
         type: boolean
         default: false
+      reset_mysql:
+        description: Use MySQL 8 for the global reset interruption matrix
+        type: boolean
+        default: false
       reset_atomic:
         description: Test interrupted reset publication with Rust on at least one side of takeover
         type: boolean
@@ -99,7 +103,7 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ !(inputs.reset_mysql && inputs.global_restore && (inputs.reset_atomic || inputs.reset_cut)) && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -109,10 +113,22 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      mysql:
+        image: ${{ inputs.reset_mysql && inputs.global_restore && (inputs.reset_atomic || inputs.reset_cut) && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
     env:
+      SQL_PLUGIN: ${{ inputs.reset_mysql && inputs.global_restore && (inputs.reset_atomic || inputs.reset_cut) && 'mysql8' || 'postgres12' }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
+      SQL_PORT: ${{ inputs.reset_mysql && inputs.global_restore && (inputs.reset_atomic || inputs.reset_cut) && '33306' || '5432' }}
+      SQL_USER: ${{ inputs.reset_mysql && inputs.global_restore && (inputs.reset_atomic || inputs.reset_cut) && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -185,8 +201,18 @@ jobs:
       - name: Install separate active and standby databases
         if: inputs.global_restore
         run: |
-          evals/scripts/setup-postgres.sh global_active visibility_active
-          evals/scripts/setup-postgres.sh global_standby visibility_standby
+          if [[ "$SQL_PLUGIN" == mysql8 ]]; then
+            for db in global_active visibility_active global_standby visibility_standby; do
+              kind=temporal
+              if [[ "$db" == visibility_* ]]; then kind=visibility; fi
+              "$SQL_TOOL" --db "$db" create
+              "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+              "$SQL_TOOL" --db "$db" update-schema -d "$PWD/go/schema/mysql/v8/$kind/versioned"
+            done
+          else
+            evals/scripts/setup-postgres.sh global_active visibility_active
+            evals/scripts/setup-postgres.sh global_standby visibility_standby
+          fi
       - name: Issue temporary certificates for the two Nexus gateways
         if: inputs.nexus_tls
         run: |
