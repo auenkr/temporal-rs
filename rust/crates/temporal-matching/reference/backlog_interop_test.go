@@ -161,6 +161,8 @@ type interopQueue struct {
 }
 
 type interopTask struct {
+	writer interopOwner
+	failure error
 	info *persistencespb.TaskInfo
 	// written is false if the write failed. The task may exist nevertheless.
 	written  bool
@@ -269,7 +271,7 @@ func (q *interopQueue) spool(owner interopOwner, n int) (int, error) {
 				FairnessWeight: float32(1 + rand.Intn(3)),
 			},
 		}
-		q.tasks[q.nextID] = &interopTask{info: infos[i]}
+		q.tasks[q.nextID] = &interopTask{info: infos[i], writer: owner}
 	}
 	q.mu.Unlock()
 
@@ -278,6 +280,9 @@ func (q *interopQueue) spool(owner interopOwner, n int) (int, error) {
 	for i, err := range owner.spool(infos) {
 		if err != nil {
 			failure = err
+			q.mu.Lock()
+			q.tasks[infos[i].ScheduledEventId].failure = err
+			q.mu.Unlock()
 			continue
 		}
 		written++
@@ -443,6 +448,8 @@ func testContention(q *interopQueue) {
 		kind ownerKind
 	}
 	var mu sync.Mutex
+	labels := make(map[interopOwner]string)
+	transitions := make(map[interopOwner]string)
 	var current *node
 	get := func() *node {
 		mu.Lock()
@@ -470,6 +477,7 @@ func testContention(q *interopQueue) {
 	for start := time.Now(); time.Since(start) < 20*time.Second; owners++ {
 		kind := randomOwner()
 		owner := &node{q.newOwner(kind, false), kind}
+		labels[owner] = fmt.Sprintf("%d-%s", owners, kind)
 		q.t.Logf("owner %d kind=%s start=%s", owners, kind, time.Now())
 		if err := owner.start(); err != nil {
 			// Nobody else takes the lease at this moment.
@@ -488,7 +496,9 @@ func testContention(q *interopQueue) {
 			}
 		})
 		if previous != nil {
-			switch rand.Intn(3) {
+			action := rand.Intn(3)
+			transitions[previous] = fmt.Sprintf("%s/%s", labels[owner], []string{"stop", "kill", "leave"}[action])
+			switch action {
 			case 0:
 				_ = previous.stop()
 			case 1:
@@ -506,9 +516,14 @@ func testContention(q *interopQueue) {
 	// outstanding() excludes those repeats, and Count is only an estimate.
 	// Wait for every reader to reach the end before checking the next lease.
 	last := q.newOwner(kind, true)
+	labels[last] = fmt.Sprintf("drain-%s", kind)
+	transitions[current] = labels[last]
 	q.NoError(last.start())
 	q.finishDraining(kind, last)
 	q.checkEmpty()
+	if os.Getenv("SQLITE_PROBE") == "true" {
+		q.retryOutcomes(labels, transitions)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var written, unique, ambiguous, missing, sameOwner int
@@ -537,6 +552,54 @@ func testContention(q *interopQueue) {
 	q.Zero(sameOwner)
 	q.Equal(written+ambiguous, unique)
 	q.Equal(unique+q.repeated, q.delivered[goOwner]+q.delivered[rustOwner])
+}
+
+// Repeat the exact protobuf after the original owner and both empty checks.
+// Separate accounting keeps explicit caller retries out of original redeliveries.
+func (q *interopQueue) retryOutcomes(labels, transitions map[interopOwner]string) {
+	var retry []*persistencespb.TaskInfo
+	for id, task := range q.tasks {
+		if task.failure == nil {
+			continue
+		}
+		var readers []string
+		for _, reader := range task.finishedBy {
+			readers = append(readers, labels[reader])
+		}
+		q.t.Logf("WRITE id=%d writer=%s next=%s type=%T error=%q delivered=%t readers=%v", id, labels[task.writer], transitions[task.writer], task.failure, task.failure.Error(), task.finished, readers)
+		if strings.Contains(task.failure.Error(), "Too many outstanding appends") || strings.Contains(task.failure.Error(), "range ID was") {
+			q.False(task.finished, "definitive rejection delivered ID %d", id)
+		}
+		retry = append(retry, task.info)
+	}
+	if len(retry) == 0 {
+		return
+	}
+	kinds := []ownerKind{goOwner}
+	if os.Getenv("GO_CONTROL") != "true" {
+		kinds = append(kinds, rustOwner)
+	}
+	for _, kind := range kinds {
+		// Keep the queue key and database, with fresh delivery assertions per retry epoch.
+		r := &interopQueue{Assertions: q.Assertions, t: q.t, db: q.db, namespaceID: q.namespaceID, name: q.name,
+			tasks: make(map[int64]*interopTask), delivered: make(map[ownerKind]int)}
+		owner := r.start(kind)
+		for _, batch := range slices.Chunk(retry, 10) {
+			errs := owner.spool(batch)
+			r.Len(errs, len(batch))
+			for i, err := range errs {
+				r.NoError(err)
+				info := batch[i]
+				r.tasks[info.ScheduledEventId] = &interopTask{info: info, written: true}
+			}
+		}
+		r.finishAll(kind, owner)
+		r.stopEmpty(kind, owner)
+		r.Equal(len(retry), r.delivered[kind])
+		r.Zero(r.repeated)
+		r.checkEmpty()
+		q.t.Logf("RETRY writer=%s attempts=%d unique=%d repeats=%d", kind, len(retry), r.delivered[kind], r.repeated)
+	}
 }
 
 // testNewerMetadata checks that Rust keeps fields of a newer server, and what Go reads after it.
