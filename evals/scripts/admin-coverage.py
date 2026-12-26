@@ -43,6 +43,11 @@ for scenario, phases in windows.items():
             for method in ('AddSearchAttributes', 'CloseNamespaceRestore', 'MigrateSchedule', 'StartAdminBatchOperation'):
                 if not calls[name][prefix + method, 'OK']:
                     raise ValueError(f'missing {method} success in {name}')
+        if scenario == 'admin_remote':
+            for method in ('GetDLQReplicationMessages', 'MergeDLQMessages', 'PurgeDLQMessages', 'GetDLQTasks',
+                           'MergeDLQTasks', 'PurgeDLQTasks', 'DescribeDLQJob', 'CancelDLQJob'):
+                if not calls[name][prefix + method, 'OK']:
+                    raise ValueError((name, method, 'missing DLQ success'))
         folder = root / scenario / phase
         folder.mkdir(parents=True, exist_ok=True)
         metadata = dict(commit=os.environ['GITHUB_SHA'], phase=phase, scenario=scenario, pid=pid,
@@ -56,6 +61,19 @@ for scenario, phases in windows.items():
         if calls[name] != calls[scenario + '/go']:
             raise ValueError((name, calls[name] - calls[scenario + '/go'], calls[scenario + '/go'] - calls[name]))
     paired.update(calls[scenario + '/go'].keys() & calls[scenario + '/rust'].keys())
+
+for order in [('go', 'rust', 'go'), ('rust', 'go', 'rust')]:
+    for index, owner in enumerate(order):
+        name = f'admin_remote/dlq-{order[0]}-{index}/{owner}'
+        before, after = proofs[name]
+        pid, exe, inode = before
+        expected_calls = Counter({(prefix + 'GetDLQMessages', 'OK'): 1})
+        if index == 0:
+            expected_calls[prefix + 'MergeDLQMessages', 'OK'] += 1
+        if before != after or pid <= 0 or inode <= 0 or pid in processes or calls[name] != expected_calls:
+            raise ValueError((name, proofs[name], calls[name]))
+        processes.add(pid)
+        print(name, 'calls', calls[name].total(), 'pid', pid, exe)
 
 seen = {path for path, code in paired}
 ok = {path for path, code in paired if code == 'OK'}

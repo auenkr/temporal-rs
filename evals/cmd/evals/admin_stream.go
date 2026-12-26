@@ -141,5 +141,5 @@ func adminStreamRound(parent context.Context, local, peer *restoreCluster, name,
 		return fmt.Errorf("standby history mismatch events=%d: %v", len(got.GetEvents()), err)
 	}
 	fmt.Printf("Admin stream round=%d shard=1 task=%d ack=%d exact events=3 EOF\n", round, r.last.Load(), r.ack.Load())
-	return nil
+	return adminDLQReplication(ctx, local, ns, run, r.last.Load(), want.Events[2])
 }
