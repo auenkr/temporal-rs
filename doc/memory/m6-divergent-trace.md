@@ -57,3 +57,21 @@ The isolated namespace ref prevented cancellation of M2's reset_atomic
 51860920536, which passed 6/6. The earlier 13-workflow result belongs only
 to the earlier commit. Track CI 51860905946 and persistence 51861023408
 separately for the atomic change.
+
+## Atomic repair compatibility matrix, December 26, 2026 UTC
+
+All 15 workflows passed on attempt one at `5cba9a7f901d4c97c0433f6d1d4f4c7e19715d53`.
+Remote `wip/m2-reset-atomic-fences` and all eight `wip/m6-5cba-*` refs
+pointed to that commit. Remote main `b925725a22c801a13145fdbd6c3491f43a060edd`
+was an ancestor (0 behind, 32 ahead). The 22-file delta (+1609/-58) covers
+History replication, shard writes, SQL publication and tests, server stream
+handling, Go comparisons, namespace workflow selection and notes.
+
+In addition to the three focused and History runs above, CI 51860905946
+logged 352 scenario passes and eight Rust Worker replacements. Persistence
+51861023408, CHASM 51862189456, scanner 51862193307 (35 jobs), and the
+application_worker SDK matrix 51862196117 passed. Live global restore
+51862167755 passed all 28 jobs. Separate refs ran stream commit 51862170787,
+mixed stream 51862173902, active restart 51862177048, mixed reapply
+51862180356, history backfill 51862183391 and former prefix 51862186361.
+These results exclude subsequent database fence test changes on `0de7cef7`.
