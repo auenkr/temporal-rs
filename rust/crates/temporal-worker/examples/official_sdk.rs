@@ -38,16 +38,24 @@ impl Order {
     }
 }
 
-async fn exercise(client: Client, id: &str) -> Result<()> {
+async fn exercise(client: Client, id: &str, phase: Option<&str>) -> Result<()> {
     let options = || WorkflowStartOptions::new(id.to_owned(), id.to_owned()).build();
-    let handle = client
-        .start_workflow(Order::run, 7, options())
-        .await
-        .context("start")?;
-    let run = handle
-        .run_id()
-        .filter(|s| !s.is_empty())
-        .context("missing run ID")?;
+    let handle = if phase == Some("resume") {
+        client.get_workflow_handle::<Order>(id.to_owned())
+    } else {
+        client
+            .start_workflow(Order::run, 7, options())
+            .await
+            .context("start")?
+    };
+    let saved = std::env::var("SAVED_RUN_ID").ok();
+    let run = if phase == Some("resume") {
+        saved.as_deref()
+    } else {
+        handle.run_id()
+    }
+    .filter(|s| !s.is_empty())
+    .context("missing run ID")?;
     let duplicate = client.start_workflow(Order::run, 7, options()).await.err();
     ensure!(
         matches!(&duplicate, Some(WorkflowStartError::AlreadyStarted { run_id, .. }) if run_id.as_deref() == Some(run)),
@@ -61,15 +69,21 @@ async fn exercise(client: Client, id: &str) -> Result<()> {
         matches!(missing, Err(WorkflowQueryError::NotFound(_))),
         "missing workflow query: {missing:?}"
     );
-    handle
-        .signal(Order::deliver, 3, WorkflowSignalOptions::default())
-        .await
-        .context("first signal")?;
+    if phase != Some("resume") {
+        handle
+            .signal(Order::deliver, 3, WorkflowSignalOptions::default())
+            .await
+            .context("first signal")?;
+    }
     let received = handle
         .query(Order::received_units, (), WorkflowQueryOptions::default())
         .await
         .context("query")?;
     ensure!(received == 3, "received {received} after first signal");
+    if phase == Some("pause") {
+        println!("paused run={run} query={received}");
+        return Ok(());
+    }
     handle
         .signal(Order::deliver, 4, WorkflowSignalOptions::default())
         .await
@@ -102,6 +116,24 @@ async fn main() -> Result<()> {
     let id = args.next().context("workflow ID")?;
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let connection = Connection::connect(ConnectionOptions::new(endpoint).build()).await?;
+    let phase = args.next();
+    if phase.as_deref() == Some("register") {
+        use temporalio_common::protos::temporal::api::workflowservice::v1 as api;
+        use tonic::IntoRequest;
+        let mut service = connection.workflow_service();
+        let retention = std::time::Duration::from_secs(86400);
+        service
+            .register_namespace(
+                api::RegisterNamespaceRequest {
+                    namespace,
+                    workflow_execution_retention_period: Some(retention.try_into()?),
+                    ..Default::default()
+                }
+                .into_request(),
+            )
+            .await?;
+        return Ok(());
+    }
     let client = Client::new(connection, ClientOptions::new(namespace).build())?;
     let options = WorkerOptions::new(id.clone())
         .register_workflow::<Order>()?
@@ -109,7 +141,7 @@ async fn main() -> Result<()> {
     let mut worker = Worker::new(&runtime, client.clone(), options)?;
     let shutdown = worker.shutdown_handle();
     let (poll, probe) = tokio::join!(worker.run(), async {
-        let result = exercise(client, &id).await;
+        let result = exercise(client, &id, phase.as_deref()).await;
         shutdown();
         result
     });
