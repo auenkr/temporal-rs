@@ -348,6 +348,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "frontend_archive" {
 		selected = []scenarios.Scenario{scenarios.FrontendArchive}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_activity" {
+		selected = []scenarios.Scenario{scenarios.FrontendActivity}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
 	}
