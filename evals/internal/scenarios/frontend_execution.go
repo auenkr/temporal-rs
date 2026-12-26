@@ -60,6 +60,9 @@ func executionErrors(ctx context.Context, namespace, impl string) error {
 		}
 		wire := status.Convert(err).Proto()
 		fmt.Printf("frontend_execution %s %s %v\n", impl, name, wire)
+		if strings.HasPrefix(wire.Message, "error parsing UpdateMask: proto:\u00a0") {
+			wire.Message = strings.Replace(wire.Message, "proto:\u00a0", "proto: ", 1)
+		}
 		path := filepath.Join(os.Getenv("RESULTS"), "execution-"+name+".pb")
 		if impl == "go" {
 			data, err := proto.Marshal(wire)
@@ -102,6 +105,8 @@ func executionErrors(ctx context.Context, namespace, impl string) error {
 	check("nested-mask", "UpdateWorkflowExecutionOptions", options)
 	options.UpdateMask.Paths = []string{"priority.\x00"}
 	check("control-mask", "UpdateWorkflowExecutionOptions", options)
+	options.UpdateMask.Paths = []string{"priority.\a\x7f"}
+	check("escaped-mask", "UpdateWorkflowExecutionOptions", options)
 	return errors.Join(failures...)
 }
 
