@@ -1203,3 +1203,38 @@ no remaining buffer or running workflows. CI 51908241326, BUFFER_ONE regression
 This covers explicit per-trigger overrides in migrated batches on a paused
 schedule with BUFFER_ONE default. Live patching, unspecified policies, active
 automatic overlap and retry backoff remain outside this comparison.
+
+### Live manual PatchSchedule handoff
+
+`worker/m1-scheduler-patch` starts with an empty paused migration. The eval
+calls the CHASM SchedulerService.PatchSchedule RPC on History for each trigger.
+Pinned Go runs an immediate backfiller. Rust materializes its single entry in
+the patch transaction and uses the existing processBuffer and execute tasks.
+Both use the trigger timestamp, a random backfiller UUID and the time-derived
+UUID computed from the namespace ID, schedule ID, incremented conflict token
+and nominal/actual milliseconds. Go target IDs use whole UTC seconds, so the
+eval separates the two retained triggers by at least one second.
+
+CHASM update request IDs live in the tree request IDs node, independently of
+workflow start IDs. Rust uses the pinned defaults of 50 IDs and seven days.
+Replaying a successful patch returns success without changing the conflict
+token or appending work. The controlled stale write test still holds the
+initial dispatcher and lets a new History process own the shard.
+
+Actions 51917082046 on 8a353ff0b52f3f37a9e45b5bc53855dc6ac37fd6 passed
+four trials per Go→Go, Go→Rust, Rust→Go and Rust→Rust handoff. The initial
+SKIP, SKIP, BUFFER_ONE, SKIP, BUFFER_ONE calls selected positions 1 and 3.
+All initial IDs were retried immediately and on the replacement. After the
+first acknowledgment, another SKIP and BUFFER_ONE could not displace the
+waiting action. Seven distinct patches produced two ordered executions and
+five skips. All 16 stale owners were fenced. The 48 completion, restart and
+Go reread phases checked SQL counts, conflict token, result propagation,
+retained run IDs and replay safety. Final Go Describe confirmed the order
+and empty buffer. CI 51917084999 and regressions for mixed policies
+51920802438, BUFFER_ONE 51920805719 and SKIP 51920808617 passed on that SHA.
+
+The Rust handler is gated by eval-scheduler-chain for isolated paused schedules
+with BUFFER_ONE default, explicit SKIP or BUFFER_ONE immediate triggers and
+nonempty request IDs. This does not cover public Frontend routing, concurrent
+same-second target collisions, general backfiller persistence, range or combined
+patches, dynamic retention settings, or automatic active-schedule overlap.
