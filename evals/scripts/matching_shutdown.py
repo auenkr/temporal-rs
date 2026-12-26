@@ -79,7 +79,10 @@ def report(directory):
             print(directory.name, window, 'poll start/status', dict(summary))
             if os.environ.get('MATCHING_SHUTDOWN_CONTROL') == 'true':
                 for kind in ('Workflow', 'Activity', 'Nexus'):
-                    assert sum(count for key, count in counts.items()
-                               if key[:3] == ('evals', f'Poll{kind}TaskQueue', 'open') and key[4] == 'OK') == 1, counts
+                    direct = Counter()
+                    for key, count in counts.items():
+                        if key[:3] == ('evals', f'Poll{kind}TaskQueue', 'open'):
+                            direct[key[4]] += count
+                    assert sum(direct.values()) == 3 and direct['OK'] >= 1, counts
             assert all(any(key[1] == f'Poll{kind}TaskQueue' and key[2] == 'before' for key in counts)
                        for kind in ('Workflow', 'Activity', 'Nexus')), counts

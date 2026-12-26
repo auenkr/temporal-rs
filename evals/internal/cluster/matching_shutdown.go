@@ -81,15 +81,18 @@ func (probe *shutdownProbe) check() error {
 
 func (probe *shutdownProbe) observe() {
 	if probe.queue != nil {
-		finished := make(chan error, len(shutdownKinds))
+		modes := []codes.Code{codes.OK, codes.DeadlineExceeded, codes.Canceled}
+		finished := make(chan error, len(shutdownKinds)*len(modes))
 		for _, kind := range shutdownKinds {
-			go func() {
-				time.Sleep(20 * time.Millisecond)
-				finished <- probe.poll(kind)
-			}()
+			for _, mode := range modes {
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					finished <- probe.poll(kind, mode)
+				}()
+			}
 		}
 		defer func() {
-			for range shutdownKinds {
+			for range cap(finished) {
 				if err := <-finished; err != nil && probe.err == nil {
 					probe.err = err
 				}
@@ -113,9 +116,17 @@ func (probe *shutdownProbe) observe() {
 
 var shutdownKinds = []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_NEXUS}
 
-func (probe *shutdownProbe) poll(kind enums.TaskQueueType) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (probe *shutdownProbe) poll(kind enums.TaskQueueType, mode codes.Code) error {
+	timeout := 10 * time.Second
+	if mode == codes.DeadlineExceeded {
+		timeout = 8 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if mode == codes.Canceled {
+		timer := time.AfterFunc(8*time.Millisecond, cancel)
+		defer timer.Stop()
+	}
 	client := matching.NewMatchingServiceClient(probe.conn)
 	const ns, name = primitives.SystemNamespaceID, primitives.SystemLocalNamespace
 	id := uuid.NewString()
@@ -139,7 +150,11 @@ func (probe *shutdownProbe) poll(kind enums.TaskQueueType) error {
 			Request: &wf.PollNexusTaskQueueRequest{Namespace: name, TaskQueue: probe.queue, Identity: id},
 		})
 	}
-	fmt.Printf("shutdown control %s %s start=%s duration=%s size=%d err=%v\n", probe.window, kind, start.Sub(time.Unix(0, probe.signal)), time.Since(start), proto.Size(response), err)
+	fmt.Printf("shutdown control %s %s mode=%s start=%s duration=%s size=%d err=%v\n", probe.window, kind, mode, start.Sub(time.Unix(0, probe.signal)), time.Since(start), proto.Size(response), err)
+	// Shutdown can finish before the caller deadline or cancellation wins.
+	if mode != codes.OK && status.Code(err) == mode && ctx.Err() != nil && proto.Size(response) == 0 {
+		return nil
+	}
 	if err != nil || proto.Size(response) != 0 {
 		return fmt.Errorf("expected empty %s shutdown poll: %v, %v", kind, response, err)
 	}

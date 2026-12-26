@@ -3,7 +3,7 @@ name: Matching Cassandra metadata
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-matching-metadata, wip/m3-matching-rename, wip/m4-matching-rename, wip/m4-matching-paired, wip/m4-matching-quorum, wip/m4-matching-driver, wip/m4-matching-shutdown, wip/m4-matching-drain-final]
+    branches: [wip/m3-matching-metadata, wip/m3-matching-rename, wip/m4-matching-rename, wip/m4-matching-paired, wip/m4-matching-quorum, wip/m4-matching-driver, wip/m4-matching-shutdown, wip/m4-matching-drain-final, wip/m4-matching-teardown]
 
 permissions:
   contents: read
