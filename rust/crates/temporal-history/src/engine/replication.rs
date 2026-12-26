@@ -1,4 +1,5 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod completion;
 mod divergent;
 mod reapply;
 mod reset;
@@ -345,6 +346,9 @@ impl WorkflowApi {
                         {
                             return Box::pin(self.delayed_reset_signal(lease, history, batches))
                                 .await;
+                        }
+                        if !direct && task.base_execution_info.is_none() && first.event_type() == EventType::WorkflowTaskCompleted {
+                            return Box::pin(completion::retain(self, lease, history, batches)).await;
                         }
                         return Err(Error::NotPorted("former-owner branch conflict"));
                     }
@@ -784,9 +788,10 @@ impl WorkflowApi {
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
+            let closing = expected == first.event_id && page.next_page_token.is_empty() && completion::closing_task(&page.history_events);
             for event in page.history_events {
                 if event.event_id != expected
-                    || !matches!(
+                    || (!closing && !matches!(
                         event.event_type(),
                         EventType::WorkflowTaskCompleted
                             | EventType::WorkflowTaskFailed
@@ -796,7 +801,7 @@ impl WorkflowApi {
                             | EventType::WorkflowExecutionCompleted
                             | EventType::WorkflowExecutionFailed
                             | EventType::WorkflowExecutionTimedOut
-                    )
+                    ))
                 {
                     return Err(Error::NotPorted(
                         "replication fork has non-discardable events",
