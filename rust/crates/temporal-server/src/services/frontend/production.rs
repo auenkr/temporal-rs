@@ -77,6 +77,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     )?;
     let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false)
         .await?
-        .with_archive_reads(archival.history, provider);
+        .with_archive_reads(archival.history, provider)
+        .with_visibility_reads(visibility);
     workflow_service(shared, chain, workflow, handler).await
 }

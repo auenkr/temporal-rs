@@ -232,6 +232,7 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	if !info.ModTime().After(marker) {
 		t.Fatal("replacement History did not rewrite the archive")
 	}
+	var goPage *wf.ListArchivedWorkflowExecutionsResponse
 	for _, frontend := range []string{cluster.Go, cluster.Rust} {
 		if frontend == cluster.Rust {
 			check(servers.SwapNamespaceFrontend(ctx, frontend))
@@ -244,5 +245,22 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 			return err == nil && archived && proto.Equal(live, after)
 		})
 		t.Logf("%s frontend read %d archived events", frontend, len(live.Events))
+		query := &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1}
+		page, err := service.ListArchivedWorkflowExecutions(ctx, query)
+		check(err)
+		if len(page.Executions) != 1 || page.Executions[0].GetExecution().GetRunId() != run || len(page.NextPageToken) == 0 {
+			t.Fatalf("%s visibility page: %v", frontend, page)
+		}
+		if goPage == nil {
+			goPage = page
+		} else if !proto.Equal(goPage, page) {
+			t.Fatalf("visibility pages differ: Go=%v Rust=%v", goPage, page)
+		}
+		query.NextPageToken = goPage.NextPageToken
+		last, err := service.ListArchivedWorkflowExecutions(ctx, query)
+		check(err)
+		if len(last.Executions) != 0 || len(last.NextPageToken) != 0 {
+			t.Fatalf("unexpected final visibility page: %v", last)
+		}
 	}
 }

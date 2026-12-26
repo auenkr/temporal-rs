@@ -2,6 +2,14 @@ use super::*;
 use crate::namespace_handler::NamespaceHandler;
 
 impl WorkflowHandler {
+    pub fn with_visibility_reads(
+        mut self,
+        provider: temporal_persistence::archival::VisibilityProvider,
+    ) -> Self {
+        self.visibility_reads = Some(provider);
+        self
+    }
+
     /// Installs the namespace operations shared with OperatorService.
     pub fn with_namespaces(mut self, handler: Arc<NamespaceHandler>) -> Self {
         self.namespaces = Some(handler);
@@ -194,6 +202,67 @@ impl WorkflowHandler {
             )
             .into());
         }
-        Err(ServiceError::unimplemented("visibility archiver unavailable").into())
+        let provider = self
+            .visibility_reads
+            .ok_or_else(|| ServiceError::unimplemented("visibility archiver unavailable"))?;
+        if !request.query.trim().is_empty() {
+            return Err(ServiceError::unimplemented("archived visibility filters").into());
+        }
+        let uri = namespace.visibility_archival().uri;
+        let id = namespace.id().to_owned();
+        let size = if request.page_size > 0 {
+            request.page_size
+        } else {
+            max
+        };
+        let types = self.search_attributes.types().await?;
+        let page = tokio::task::spawn_blocking(move || {
+            let directory = provider.resolve(&uri)?;
+            temporal_common::archival::read_visibility_page(
+                &directory,
+                &id,
+                size as usize,
+                &request.next_page_token,
+            )
+        })
+        .await
+        .map_err(|error| ServiceError::internal(error.to_string()))??;
+        let mut executions = Vec::with_capacity(page.records.len());
+        for record in page.records {
+            use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};
+            use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionInfo;
+
+            let (search_attributes, error) =
+                temporal_searchattribute::parse(&record.search_attributes, Some(&types));
+            if let Some(error) = error {
+                return Err(ServiceError::internal(error.to_string()).into());
+            }
+            let execution_time = record
+                .execution_time
+                .filter(|time| time.seconds != -62_135_596_800 || time.nanos != 0)
+                .or(record.start_time);
+            executions.push(WorkflowExecutionInfo {
+                execution: Some(WorkflowExecution {
+                    workflow_id: record.workflow_id,
+                    run_id: record.run_id,
+                }),
+                r#type: Some(WorkflowType {
+                    name: record.workflow_type_name,
+                }),
+                start_time: record.start_time,
+                execution_time,
+                close_time: record.close_time,
+                execution_duration: record.execution_duration,
+                status: record.status,
+                history_length: record.history_length,
+                memo: record.memo,
+                search_attributes,
+                ..Default::default()
+            });
+        }
+        Ok(ListArchivedWorkflowExecutionsResponse {
+            executions,
+            next_page_token: page.next_page_token.into(),
+        })
     }
 }

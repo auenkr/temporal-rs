@@ -14,6 +14,7 @@ on:
       - rust/crates/temporal-history/src/shard/tests/executors.rs
       - rust/crates/temporal-server/src/services/frontend/production.rs
       - rust/crates/temporal-frontend/src/workflow_handler/histories.rs
+      - rust/crates/temporal-frontend/src/workflow_handler/namespaces.rs
       - rust/crates/temporal-frontend/src/workflow_handler/histories/**
       - rust/crates/temporal-frontend/src/workflow_handler/tests/histories.rs
       - .github/workflows/history-archival.yml

@@ -41,7 +41,9 @@ func TestRustVisibility(t *testing.T) {
 	}
 	if source == "" {
 		require.NoError(t, store.Archive(t.Context(), uri, record))
-		return
+		other := proto.Clone(record).(*archiverpb.VisibilityRecord)
+		other.RunId = "other"
+		require.NoError(t, store.Archive(t.Context(), uri, other))
 	}
 	name := constructVisibilityFilename(record.CloseTime.AsTime(), record.RunId)
 	data, err := os.ReadFile(filepath.Join(dir, source, record.NamespaceId, name))
@@ -49,10 +51,21 @@ func TestRustVisibility(t *testing.T) {
 	got, err := decodeVisibilityRecord(data)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(record, got))
-	page, err := store.Query(t.Context(), uri, &archiver.QueryVisibilityRequest{NamespaceID: "ns", PageSize: 2}, searchattribute.TestNameTypeMap())
+	request := &archiver.QueryVisibilityRequest{NamespaceID: "ns", PageSize: 1}
+	page, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
 	require.NoError(t, err)
 	require.Len(t, page.Executions, 1)
-	require.Equal(t, record.RunId, page.Executions[0].Execution.RunId)
+	if source == "" {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.visibility.token"), page.NextPageToken, 0600))
+		return
+	}
+	request.NextPageToken, err = os.ReadFile(filepath.Join(dir, "rust.visibility.token"))
+	require.NoError(t, err)
+	require.Equal(t, page.NextPageToken, request.NextPageToken)
+	next, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Len(t, next.Executions, 1)
+	require.NotEqual(t, page.Executions[0].Execution.RunId, next.Executions[0].Execution.RunId)
 }
 
 func TestRustHistoryPage(t *testing.T) {

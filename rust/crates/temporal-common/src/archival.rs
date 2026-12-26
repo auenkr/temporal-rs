@@ -44,8 +44,7 @@ static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
 });
 
 static HISTORY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
-    POOL
-        .get_message_by_name(&History::full_name())
+    POOL.get_message_by_name(&History::full_name())
         .expect("history descriptor")
 });
 
@@ -115,7 +114,7 @@ pub fn write_with_modes(
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?;
     let name = format!("{}_{version}.history", prefix(ids));
-    publish(directory, name, &messages, file_mode, dir_mode)
+    publish(directory, directory, name, &messages, file_mode, dir_mode)
 }
 
 static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
@@ -132,6 +131,10 @@ pub fn read_visibility(path: &Path) -> Result<VisibilityRecord, ServiceError> {
     VisibilityRecord::decode(message.encode_to_vec().as_slice()).map_err(internal)
 }
 
+fn valid_namespace(namespace: &str) -> bool {
+    !namespace.is_empty() && !namespace.contains(['/', '\\']) && !matches!(namespace, "." | "..")
+}
+
 pub fn write_visibility(
     directory: &Path,
     record: &VisibilityRecord,
@@ -143,9 +146,7 @@ pub fn write_visibility(
     let start = record.start_time.ok_or_else(invalid)?;
     let close = record.close_time.ok_or_else(invalid)?;
     if directory.as_os_str().is_empty()
-        || namespace.is_empty()
-        || namespace.contains(['/', '\\'])
-        || matches!(namespace.as_str(), "." | "..")
+        || !valid_namespace(namespace)
         || record.namespace.is_empty()
         || record.workflow_id.is_empty()
         || record.workflow_type_name.is_empty()
@@ -164,10 +165,18 @@ pub fn write_visibility(
     let name = format!("{nanos}_{hash}.visibility");
     let message = DynamicMessage::decode(VISIBILITY.clone(), record.encode_to_vec().as_slice())
         .map_err(internal)?;
-    publish(&directory.join(namespace), name, &message, file_mode, dir_mode)
+    publish(
+        directory,
+        &directory.join(namespace),
+        name,
+        &message,
+        file_mode,
+        dir_mode,
+    )
 }
 
 fn publish(
+    staging: &Path,
     directory: &Path,
     name: String,
     messages: &impl Serialize,
@@ -186,7 +195,7 @@ fn publish(
         .recursive(true)
         .create(directory)
         .map_err(internal)?;
-    let mut file = files.tempfile_in(directory).map_err(internal)?;
+    let mut file = files.tempfile_in(staging).map_err(internal)?;
     serde_json::to_writer(&mut file, &messages).map_err(internal)?;
     file.as_file().sync_all().map_err(internal)?;
     file.persist(directory.join(name)).map_err(internal)?;
@@ -194,7 +203,93 @@ fn publish(
     std::fs::File::open(directory)
         .and_then(|dir| dir.sync_all())
         .map_err(internal)?;
+    #[cfg(unix)]
+    if staging != directory {
+        std::fs::File::open(staging)
+            .and_then(|dir| dir.sync_all())
+            .map_err(internal)?;
+    }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct VisibilityToken {
+    #[serde(rename = "LastCloseTime")]
+    close: String,
+    #[serde(rename = "LastRunID")]
+    run_id: String,
+}
+
+#[derive(Default)]
+pub struct VisibilityPage {
+    pub records: Vec<VisibilityRecord>,
+    pub next_page_token: Vec<u8>,
+}
+
+pub fn read_visibility_page(
+    directory: &Path,
+    namespace: &str,
+    page_size: usize,
+    token: &[u8],
+) -> Result<VisibilityPage, ServiceError> {
+    if !valid_namespace(namespace) || page_size == 0 {
+        return Err(ServiceError::invalid_argument("invalid visibility request"));
+    }
+    let cursor = if token.is_empty() {
+        None
+    } else {
+        let invalid = || ServiceError::invalid_argument(CORRUPT);
+        let token: VisibilityToken = serde_json::from_slice(token).map_err(|_| invalid())?;
+        let nanos = chrono::DateTime::parse_from_rfc3339(&token.close)
+            .map_err(|_| invalid())?
+            .timestamp_nanos_opt()
+            .ok_or_else(invalid)?;
+        Some((nanos, fingerprint64(token.run_id.as_bytes()).to_string()))
+    };
+    let mut page = VisibilityPage::default();
+    let entries = match std::fs::read_dir(directory.join(namespace)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(page),
+        Err(error) => return Err(internal(error)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(internal)?;
+        let name = entry.file_name();
+        let (time, hash) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".visibility"))
+            .and_then(|name| name.split_once('_'))
+            .ok_or_else(|| internal("invalid visibility filename"))?;
+        let key = (time.parse::<i64>().map_err(internal)?, hash.to_owned());
+        if cursor.as_ref().is_none_or(|last| &key < last) {
+            files.push((key, entry.path()));
+        }
+    }
+    files.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+    let now = chrono::Utc::now();
+    for (_, path) in files {
+        let record = read_visibility(&path)?;
+        if record.namespace_id != namespace {
+            return Err(internal("visibility namespace mismatch"));
+        }
+        let close = crate::timestamp::from_proto_timestamp(record.close_time.as_ref());
+        if close > now {
+            continue;
+        }
+        if page.records.len() + 1 == page_size {
+            let stamp = close.format("%Y-%m-%dT%H:%M:%S%.9f").to_string();
+            let token = VisibilityToken {
+                close: format!("{}Z", stamp.trim_end_matches('0').trim_end_matches('.')),
+                run_id: record.run_id.clone(),
+            };
+            page.next_page_token = serde_json::to_vec(&token).map_err(internal)?;
+            page.records.push(record);
+            break;
+        }
+        page.records.push(record);
+    }
+    Ok(page)
 }
 
 fn highest_version(directory: &Path, prefix: &str) -> Result<i64, ServiceError> {
