@@ -507,8 +507,6 @@ Rust leaves more is not explained; one run is too little to rule out chance.
 
 Different from Go:
 
-- `describe.rs`: if the enhanced mode finds only some build IDs in the cache of the root partition,
-  Go adds the new numbers to the cached ones and counts partitions twice. Rust starts from zero.
 - `describe.rs`: frontends older than 1.24 read pollers and status from fields 1 and 2 of the
   response. Rust does not fill those.
 - `user_data_replication.rs`: Go asks visibility about removed build IDs while it holds the lock of

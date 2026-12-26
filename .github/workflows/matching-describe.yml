@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/matching-describe.yml
       - evals/testdata/matching/describe*
+      - evals/scripts/matching-trace.py
       - rust/crates/temporal-matching/src/describe.rs
       - rust/crates/temporal-matching/src/handler.rs
       - rust/crates/temporal-matching/src/stats.rs
@@ -65,9 +66,26 @@ jobs:
         run: |
           source="$PWD/testdata/matching/describe_test.go"
           target="$PWD/cmd/evals/matching_describe_test.go"
-          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          python3 scripts/matching-trace.py overlay "$RUNNER_TEMP"
+          jq --arg target "$target" --arg source "$source" '.Replace[$target]=$source' "$RUNNER_TEMP/matching.json" > "$RUNNER_TEMP/overlay.json"
+          for owner in go rust; do
+            mkdir -p "$RESULTS/trace/$owner"
+            printf %s matching_describe > "$RESULTS/trace/$owner/window"
+          done
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestMatchingDescribeParity$' ./cmd/evals | tee "$RUNNER_TEMP/describe.log"
           grep -F -- '--- PASS: TestMatchingDescribeParity' "$RUNNER_TEMP/describe.log"
+          prefix=$'matching_describe\tevals\t/temporal.server.api.matchingservice.v1.MatchingService/'
+          for owner in go rust; do
+            calls="$RESULTS/trace/$owner/calls.tsv"
+            for rpc in CountWorkers DescribeTaskQueuePartition DescribeVersionedTaskQueues DescribeWorker ListTaskQueuePartitions ListWorkers; do
+              grep -Fx "${prefix}${rpc}"$'\tOK' "$calls"
+            done
+            grep -Fx "${prefix}DescribeWorker"$'\tNotFound' "$calls"
+            grep -Fx "${prefix}DescribeTaskQueuePartition"$'\tInvalidArgument' "$calls"
+            grep -Fx "${prefix}DescribeTaskQueuePartition"$'\tFailedPrecondition' "$calls"
+            sort -u "$calls" > "$RESULTS/trace/$owner/statuses.tsv"
+          done
+          diff -u "$RESULTS/trace/"{go,rust}/statuses.tsv
           gofmt -d "$source"
           test -z "$(gofmt -l "$source")"
       - working-directory: rust
