@@ -297,7 +297,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | SoftDeleteNamespace | no |  |
 | RestoreNamespace | no |  |
 | DescribeNamespaceRestore | partial |  |
-| AddOrUpdateRemoteCluster | no |  |
+| AddOrUpdateRemoteCluster | yes |  |
 | RemoveRemoteCluster | yes |  |
 | ListClusters | yes |  |
 | GetNexusEndpoint | yes | GET `/cluster/nexus/endpoints/{id}` |
@@ -331,7 +331,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | DescribeCluster | yes |
 | ListClusters | yes |
 | ListClusterMembers | yes |
-| AddOrUpdateRemoteCluster | no |
+| AddOrUpdateRemoteCluster | yes |
 | RemoveRemoteCluster | yes |
 | GetDLQMessages | yes |
 | PurgeDLQMessages | yes |
@@ -1230,3 +1230,5 @@ first Go quota request hit 429. System Worker logs showed competing RPCs
 hitting the host limit. Stop the Worker and replace even the initial Go
 Frontend before sampling so each limiter starts without Worker traffic or
 reservations left by shutdown. Keep the ordinary swap checks separate.
+
+See [remote cluster bootstrap](frontend-remote-clusters.md) for the Admin and Operator gRPC comparison on fresh two-cluster stores.
