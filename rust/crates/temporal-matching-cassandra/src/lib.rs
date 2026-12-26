@@ -1,10 +1,23 @@
-//! Matching queue leases in the Cassandra `tasks` and `tasks_v2` partitions.
+//! Cassandra persistence for Matching.
 
+mod connection;
+mod factory;
+mod nexus;
+mod replication;
+pub use connection::connect;
+pub use factory::CassandraFactory;
+pub mod cluster;
+
+pub mod metadata;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use scylla::client::session::Session;
 use scylla::response::query_result::QueryResult;
+use scylla::response::{PagingState, PagingStateResponse};
+use scylla::statement::batch::Batch;
+use scylla::statement::unprepared::Statement;
+use scylla::value::CqlValue::{BigInt, Blob, Int, Text};
 use scylla::value::{CqlValue, Row};
 use temporal_persistence::store::TaskStore;
 use temporal_persistence::types::*;
@@ -64,8 +77,85 @@ fn applied(result: QueryResult, operation: &str, queue: &str) -> Result<()> {
     }
 }
 
-fn unsupported() -> PersistenceError {
-    PersistenceError::Unimplemented("Cassandra Matching task and user data rows".into())
+fn partition(id: &str, name: &str, kind: i32) -> Result<Vec<CqlValue>> {
+    Ok(vec![
+        CqlValue::Uuid(namespace(id)?),
+        Text(name.into()),
+        Int(kind),
+    ])
+}
+
+fn row_type(subqueue: u32) -> CqlValue {
+    Int((subqueue << 2) as i32)
+}
+
+impl CassandraQueues {
+    async fn page(
+        &self,
+        query: String,
+        args: Vec<CqlValue>,
+        size: i32,
+        token: &[u8],
+    ) -> Result<(QueryResult, Vec<u8>)> {
+        let mut statement = Statement::new(query);
+        if size > 0 {
+            statement.set_page_size(size);
+        }
+        let state = if token.is_empty() {
+            PagingState::start()
+        } else {
+            PagingState::new_from_raw_bytes(token)
+        };
+        let (rows, next) = self
+            .session
+            .query_single_page(statement, args, state)
+            .await
+            .map_err(unavailable)?;
+        let token = match next {
+            PagingStateResponse::HasMorePages { state } => state
+                .as_bytes_slice()
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_default(),
+            PagingStateResponse::NoMorePages => Vec::new(),
+        };
+        Ok((rows, token))
+    }
+
+    async fn fenced(
+        &self,
+        mut batch: Batch,
+        mut values: Vec<Vec<CqlValue>>,
+        key: Vec<CqlValue>,
+        range: i64,
+        metadata: Option<&DataBlob>,
+        operation: &str,
+    ) -> Result<()> {
+        let mut args = vec![BigInt(range)];
+        let extra = if let Some(info) = metadata {
+            args.extend([
+                Blob(info.data.clone()),
+                Text(info.encoding_type.as_str().into()),
+            ]);
+            ", task_queue = ?, task_queue_encoding = ?"
+        } else {
+            ""
+        };
+        batch.append_statement(Statement::new(format!(
+            "UPDATE {} SET range_id = ?{extra} WHERE {PARTITION} AND {} IF range_id = ?",
+            self.table(),
+            self.key()
+        )));
+        let Text(name) = &key[1] else { unreachable!() };
+        args.extend_from_slice(&key);
+        args.push(BigInt(range));
+        values.push(args);
+        let result = self
+            .session
+            .batch(&batch, values)
+            .await
+            .map_err(unavailable)?;
+        applied(result, operation, name)
+    }
 }
 
 #[async_trait]
@@ -188,41 +278,370 @@ impl TaskStore for CassandraQueues {
         Err(unavailable("unsupported operation"))
     }
 
-    async fn create_tasks(&self, _: &CreateTasksRequest) -> Result<CreateTasksResponse> {
-        Err(unsupported())
+    async fn create_tasks(&self, request: &CreateTasksRequest) -> Result<CreateTasksResponse> {
+        let key = partition(
+            &request.namespace_id,
+            &request.task_queue,
+            request.task_type,
+        )?;
+        let mut batch = Batch::default();
+        let mut values = Vec::new();
+        for task in &request.tasks {
+            let mut args = key.clone();
+            args.push(row_type(task.subqueue));
+            let mut query = match self.schema {
+                Schema::Classic => {
+                    if task.task_pass != 0 {
+                        return Err(PersistenceError::Internal(
+                            "invalid non-fair queue task with pass number".into(),
+                        ));
+                    }
+                    "INSERT INTO tasks (namespace_id,task_queue_name,task_queue_type,type,task_id,task,task_encoding) VALUES (?,?,?,?,?,?,?)".to_owned()
+                }
+                Schema::Fair => {
+                    if task.task_pass == 0 {
+                        return Err(PersistenceError::Internal(
+                            "invalid fair queue task missing pass number".into(),
+                        ));
+                    }
+                    args.push(BigInt(task.task_pass));
+                    "INSERT INTO tasks_v2 (namespace_id,task_queue_name,task_queue_type,type,pass,task_id,task,task_encoding) VALUES (?,?,?,?,?,?,?,?)".to_owned()
+                }
+            };
+            args.extend([
+                BigInt(task.task_id),
+                Blob(task.task.data.clone()),
+                Text(task.task.encoding_type.as_str().into()),
+            ]);
+            if let Some(expiry) = task
+                .expiry_time
+                .filter(|expiry| self.schema == Schema::Classic && *expiry != time::zero())
+            {
+                let remaining = expiry - time::now();
+                let ttl =
+                    (remaining.num_seconds() + i64::from(remaining.subsec_nanos() > 0)).max(1);
+                if ttl <= 315_360_000 {
+                    query.push_str(" USING TTL ?");
+                    args.push(Int(ttl as i32));
+                }
+            }
+            batch.append_statement(Statement::new(query));
+            values.push(args);
+        }
+        self.fenced(
+            batch,
+            values,
+            key,
+            request.range_id,
+            request.update_metadata.then_some(&request.task_queue_info),
+            "CreateTasks",
+        )
+        .await?;
+        Ok(CreateTasksResponse {
+            updated_metadata: request.update_metadata,
+        })
     }
 
-    async fn get_tasks(&self, _: &GetTasksRequest) -> Result<GetTasksResponse> {
-        Err(unsupported())
+    async fn get_tasks(&self, request: &GetTasksRequest) -> Result<GetTasksResponse> {
+        let mut args = partition(
+            &request.namespace_id,
+            &request.task_queue,
+            request.task_type,
+        )?;
+        let kind = row_type(request.subqueue);
+        let mut query = format!(
+            "SELECT task_id, task, task_encoding FROM {} WHERE {PARTITION} AND ",
+            self.table()
+        );
+        match self.schema {
+            Schema::Classic => {
+                if request.inclusive_min_pass != 0 {
+                    return Err(PersistenceError::Internal(
+                        "invalid GetTasks request on queue: InclusiveMinPass is not supported"
+                            .into(),
+                    ));
+                }
+                query.push_str("type=? AND task_id>=? AND task_id<?");
+                args.extend([
+                    kind,
+                    BigInt(request.inclusive_min_task_id),
+                    BigInt(request.exclusive_max_task_id),
+                ]);
+            }
+            Schema::Fair => {
+                if request.inclusive_min_pass < 1 {
+                    return Err(PersistenceError::Internal(
+                        "invalid GetTasks request on fair queue: InclusiveMinPass must be >= 1"
+                            .into(),
+                    ));
+                }
+                if request.exclusive_max_task_id != i64::MAX {
+                    return Err(PersistenceError::Internal("invalid GetTasks request on fair queue: ExclusiveMaxTaskID is not supported".into()));
+                }
+                query.push_str("(type,pass,task_id)>=(?,?,?) AND (type,pass,task_id)<(?,?,?)");
+                args.extend([
+                    kind.clone(),
+                    BigInt(request.inclusive_min_pass),
+                    BigInt(request.inclusive_min_task_id),
+                    kind,
+                    BigInt(i64::MAX),
+                    BigInt(i64::MAX),
+                ]);
+                if request.use_limit {
+                    query.push_str(" LIMIT ?");
+                    args.push(Int(request.page_size));
+                }
+            }
+        }
+        let (result, next_page_token) = self
+            .page(query, args, request.page_size, &request.next_page_token)
+            .await?;
+        let rows = result.into_rows_result().map_err(unavailable)?;
+        let tasks = rows
+            .rows::<(i64, Vec<u8>, String)>()
+            .map_err(unavailable)?
+            .map(|row| {
+                let (_, data, encoding) = row.map_err(unavailable)?;
+                Ok(DataBlob::from_row(data, &encoding))
+            })
+            .collect::<Result<_>>()?;
+        Ok(GetTasksResponse {
+            tasks,
+            next_page_token,
+        })
     }
 
-    async fn complete_tasks_less_than(&self, _: &CompleteTasksLessThanRequest) -> Result<i64> {
-        Err(unsupported())
+    async fn complete_tasks_less_than(
+        &self,
+        request: &CompleteTasksLessThanRequest,
+    ) -> Result<i64> {
+        let key = partition(
+            &request.namespace_id,
+            &request.task_queue_name,
+            request.task_type,
+        )?;
+        let mut args = key.clone();
+        let kind = row_type(request.subqueue);
+        let mut query = format!("DELETE FROM {} WHERE {PARTITION} AND ", self.table());
+        match self.schema {
+            Schema::Classic => {
+                if request.exclusive_max_pass != 0 || request.condition_range_id != 0 {
+                    return Err(PersistenceError::Internal(
+                        "invalid CompleteTasksLessThan request on queue".into(),
+                    ));
+                }
+                query.push_str("type=? AND task_id<?");
+                args.extend([kind, BigInt(request.exclusive_max_task_id)]);
+            }
+            Schema::Fair => {
+                if request.exclusive_max_pass < 1 {
+                    return Err(PersistenceError::Internal(
+                        "invalid CompleteTasksLessThan request on fair queue".into(),
+                    ));
+                }
+                query.push_str("(type,pass,task_id)>=(?,?,?) AND (type,pass,task_id)<(?,?,?)");
+                args.extend([
+                    kind.clone(),
+                    BigInt(0),
+                    BigInt(0),
+                    kind,
+                    BigInt(request.exclusive_max_pass),
+                    BigInt(request.exclusive_max_task_id),
+                ]);
+            }
+        }
+        if request.condition_range_id == 0 {
+            self.session
+                .query_unpaged(query, args)
+                .await
+                .map_err(unavailable)?;
+        } else {
+            let mut batch = Batch::default();
+            batch.append_statement(Statement::new(query));
+            self.fenced(
+                batch,
+                vec![args],
+                key,
+                request.condition_range_id,
+                None,
+                "CompleteTasksLessThan",
+            )
+            .await?;
+        }
+        Ok(UNKNOWN_NUM_ROWS_AFFECTED)
     }
 
-    async fn get_task_queue_user_data(&self, _: &str, _: &str) -> Result<TaskQueueUserData> {
-        Err(unsupported())
+    async fn get_task_queue_user_data(&self, id: &str, name: &str) -> Result<TaskQueueUserData> {
+        let query = "SELECT data,data_encoding,version FROM task_queue_user_data \
+                     WHERE namespace_id=? AND build_id='' AND task_queue_name=?";
+        let result = self
+            .session
+            .query_unpaged(query, (namespace(id)?, name))
+            .await
+            .map_err(unavailable)?;
+        let (data, encoding, version) = result
+            .into_rows_result()
+            .map_err(unavailable)?
+            .maybe_first_row::<(Vec<u8>, String, i64)>()
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                PersistenceError::NotFound(
+                    "operation GetTaskQueueUserData encountered not found".into(),
+                )
+            })?;
+        Ok(TaskQueueUserData {
+            version,
+            user_data: DataBlob::from_row(data, &encoding),
+        })
     }
 
     async fn update_task_queue_user_data(
         &self,
-        _: &mut UpdateTaskQueueUserDataRequest,
+        request: &mut UpdateTaskQueueUserDataRequest,
     ) -> Result<()> {
-        Err(unsupported())
+        let id = CqlValue::Uuid(namespace(&request.namespace_id)?);
+        let mut batch = Batch::default();
+        let mut values = Vec::new();
+        for (name, update) in &mut request.updates {
+            update.applied = false;
+            update.conflicting = false;
+            update.conflict_version = None;
+            let queue = Text(name.clone());
+            let data = Blob(update.user_data.data.clone());
+            let encoding = Text(update.user_data.encoding_type.as_str().into());
+            if update.version == 0 {
+                batch.append_statement("INSERT INTO task_queue_user_data (namespace_id,build_id,task_queue_name,data,data_encoding,version) VALUES (?,'',?,?,?,1) IF NOT EXISTS");
+                values.push(vec![id.clone(), queue.clone(), data, encoding]);
+            } else {
+                batch.append_statement("UPDATE task_queue_user_data SET data=?,data_encoding=?,version=? WHERE namespace_id=? AND build_id='' AND task_queue_name=? IF version=?");
+                values.push(vec![
+                    data,
+                    encoding,
+                    BigInt(update.version.wrapping_add(1)),
+                    id.clone(),
+                    queue.clone(),
+                    BigInt(update.version),
+                ]);
+            }
+            for build in &update.build_ids_added {
+                batch.append_statement("INSERT INTO task_queue_user_data (namespace_id,build_id,task_queue_name) VALUES (?,?,?)");
+                values.push(vec![id.clone(), Text(build.clone()), queue.clone()]);
+            }
+            for build in &update.build_ids_removed {
+                batch.append_statement("DELETE FROM task_queue_user_data WHERE namespace_id=? AND build_id=? AND task_queue_name=?");
+                values.push(vec![id.clone(), Text(build.clone()), queue.clone()]);
+            }
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        let rows = self
+            .session
+            .batch(&batch, values)
+            .await
+            .map_err(unavailable)?
+            .into_rows_result()
+            .map_err(unavailable)?;
+        let specs = rows.column_specs();
+        let name_index = specs
+            .iter()
+            .position(|column| column.name() == "task_queue_name");
+        let version_index = specs.iter().position(|column| column.name() == "version");
+        for row in rows.rows::<Row>().map_err(unavailable)? {
+            let row = row.map_err(unavailable)?;
+            if matches!(row.columns.first(), Some(Some(CqlValue::Boolean(true)))) {
+                for update in request.updates.values_mut() {
+                    update.applied = true;
+                }
+                return Ok(());
+            }
+            let (Some(name_index), Some(version_index)) = (name_index, version_index) else {
+                break;
+            };
+            if let (Some(Text(name)), Some(BigInt(version))) =
+                (&row.columns[name_index], &row.columns[version_index])
+                && let Some(update) = request.updates.get_mut(name)
+                && update.version != *version
+            {
+                update.conflicting = true;
+                update.conflict_version = Some(*version);
+                return Err(PersistenceError::ConditionFailed(format!(
+                    "Failed to update task queues: task queue {name:?} version {} != {version}",
+                    update.version
+                )));
+            }
+        }
+        Err(PersistenceError::ConditionFailed(
+            "Failed to update task queues: unknown conflict".into(),
+        ))
     }
 
     async fn list_task_queue_user_data_entries(
         &self,
-        _: &ListTaskQueueUserDataEntriesRequest,
+        request: &ListTaskQueueUserDataEntriesRequest,
     ) -> Result<ListTaskQueueUserDataEntriesResponse> {
-        Err(unsupported())
+        let query = "SELECT task_queue_name,data,data_encoding,version FROM task_queue_user_data \
+                     WHERE namespace_id=? AND build_id=''";
+        let args = vec![CqlValue::Uuid(namespace(&request.namespace_id)?)];
+        let (result, next_page_token) = self
+            .page(
+                query.into(),
+                args,
+                request.page_size,
+                &request.next_page_token,
+            )
+            .await?;
+        let rows = result.into_rows_result().map_err(unavailable)?;
+        let entries = rows
+            .rows::<(String, Vec<u8>, String, i64)>()
+            .map_err(unavailable)?
+            .map(|row| {
+                let (task_queue, data, encoding, version) = row.map_err(unavailable)?;
+                Ok(TaskQueueUserDataEntry {
+                    task_queue,
+                    data: DataBlob::from_row(data, &encoding),
+                    version,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(ListTaskQueueUserDataEntriesResponse {
+            entries,
+            next_page_token,
+        })
     }
 
-    async fn get_task_queues_by_build_id(&self, _: &str, _: &str) -> Result<Vec<String>> {
-        Err(unsupported())
+    async fn get_task_queues_by_build_id(&self, id: &str, build: &str) -> Result<Vec<String>> {
+        let args = vec![CqlValue::Uuid(namespace(id)?), Text(build.into())];
+        let mut token = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            let query = "SELECT task_queue_name FROM task_queue_user_data WHERE namespace_id=? AND build_id=?";
+            let (result, next) = self.page(query.into(), args.clone(), 100, &token).await?;
+            let rows = result.into_rows_result().map_err(unavailable)?;
+            for row in rows.rows::<(String,)>().map_err(unavailable)? {
+                names.push(row.map_err(unavailable)?.0);
+            }
+            if next.is_empty() {
+                return Ok(names);
+            }
+            token = next;
+        }
     }
 
-    async fn count_task_queues_by_build_id(&self, _: &str, _: &str) -> Result<i64> {
-        Err(unsupported())
+    async fn count_task_queues_by_build_id(&self, id: &str, build: &str) -> Result<i64> {
+        let result = self
+            .session
+            .query_unpaged(
+                "SELECT COUNT(*) FROM task_queue_user_data WHERE namespace_id=? AND build_id=?",
+                (namespace(id)?, build),
+            )
+            .await
+            .map_err(unavailable)?;
+        Ok(result
+            .into_rows_result()
+            .map_err(unavailable)?
+            .first_row::<(i64,)>()
+            .map_err(unavailable)?
+            .0)
     }
 }

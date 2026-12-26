@@ -3739,6 +3739,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "scylla",
+ "temporal-config",
  "temporal-persistence",
  "temporal-proto",
  "tokio",
@@ -4014,6 +4015,7 @@ dependencies = [
  "temporal-frontend",
  "temporal-history",
  "temporal-matching",
+ "temporal-matching-cassandra",
  "temporal-membership",
  "temporal-namespace",
  "temporal-namespace-store",

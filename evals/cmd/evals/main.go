@@ -126,6 +126,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if err != nil {
 		return err
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "matching_cassandra" || (focus == "build_handoff" && os.Getenv("MATCHING_CASSANDRA_CONFIG") != "") {
+		config := os.Getenv("MATCHING_CASSANDRA_CONFIG")
+		if !filepath.IsAbs(config) {
+			return errors.New("matching_cassandra requires an absolute MATCHING_CASSANDRA_CONFIG")
+		}
+		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
+	}
 	namespace := "evals-" + uuid.NewString()
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
 	applicationCandidate := application && os.Getenv("APPLICATION_IMPL") != ""
@@ -359,6 +366,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
 	for _, scenario := range selected {
+		if os.Getenv("EVALS_SCENARIO") == "matching_cassandra" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" && scenario.Name != "restart_matching" && scenario.Name != "restart_matching_with_backlog" {
+			continue
+		}
 		if os.Getenv("EVALS_SCENARIO") == "restarts" && !strings.HasPrefix(scenario.Name, "restart_") {
 			continue
 		}

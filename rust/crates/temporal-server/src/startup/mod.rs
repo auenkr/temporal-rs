@@ -200,7 +200,7 @@ struct Server {
     metrics: Handler,
     services: Vec<Running>,
     /// Go never closes a SQLite database either, which would be lost if it is in memory.
-    _database: Arc<Db>,
+    _database: Option<Arc<Db>>,
 }
 
 impl Server {
@@ -211,7 +211,7 @@ impl Server {
         services: &dyn Services,
     ) -> Result<Self, String> {
         reject_unsupported(&config)?;
-        let database = persistence::verify_versions(&config.persistence).await?;
+        let database = persistence::verify_versions(&config.persistence, names).await?;
         let metrics = metrics(&config)?;
         count_conflicts_in(metrics.clone());
         let dynamic_config: Arc<dyn Client> = match &config.dynamic_config_client {
