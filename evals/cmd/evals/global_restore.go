@@ -120,6 +120,19 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	config := strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)
+	if os.Getenv("MATCHING_XDC_CASSANDRA") == "true" {
+		before, sql, ok := strings.Cut(config, `{{- else if eq $db "postgres12" "postgres12_pgx" }}`)
+		_, visibility, found := strings.Cut(sql, "        visibility:")
+		if !ok || !found || os.Getenv("MATCHING_XDC") != "true" {
+			return fmt.Errorf("missing Matching Cassandra template or selector")
+		}
+		config = before + `{{- else if eq $db "postgres12" "postgres12_pgx" }}
+        default:
+            cassandra:
+                hosts: 127.0.0.1
+                keyspace: global_` + c.name + `
+        visibility:` + visibility
+	}
 	config = strings.Replace(config, `policy: "noop"`, `policy: "selected-apis-forwarding"`, 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)

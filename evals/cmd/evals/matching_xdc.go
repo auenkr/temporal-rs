@@ -32,6 +32,7 @@ import (
 type queueReplica struct {
 	*workerCluster
 	id, queue string
+	cassandra *queueCassandra
 }
 
 func (c queueReplica) read(ctx context.Context, partition int, kind enums.TaskQueueType, loaded bool) (*p.VersionedTaskQueueUserData, error) {
@@ -69,6 +70,9 @@ func (c queueReplica) verify(ctx context.Context, want *p.TaskQueueUserData, loa
 }
 
 func (c queueReplica) verifyDisk(ctx context.Context, version int64, want *p.TaskQueueUserData) error {
+	if c.cassandra != nil {
+		return c.cassandra.verify(ctx, c.id, c.queue, version, want)
+	}
 	row, err := c.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM task_queue_user_data WHERE namespace_id=decode('%s','hex') AND task_queue_name='%s' AND version=%d", strings.ReplaceAll(c.id, "-", ""), c.queue, version))
 	if err != nil {
 		return err
@@ -99,7 +103,7 @@ func (c queueReplica) route(ctx context.Context, rev int64, build string) (*p.Ta
 }
 
 func (c queueReplica) publications(ctx context.Context, expected ...*p.TaskQueueUserData) error {
-	rows, err := c.sql(ctx, "SELECT encode(message_payload,'hex') FROM queue WHERE queue_type=1 ORDER BY message_id")
+	rows, err := c.publicationRows(ctx)
 	if err != nil {
 		return err
 	}
@@ -143,7 +147,14 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 			return err
 		}
 		defer conn.Close()
-		c := queueReplica{&workerCluster{restoreCluster: cluster, matching: m.NewMatchingServiceClient(conn)}, ns.NamespaceInfo.Id, q}
+		c := queueReplica{workerCluster: &workerCluster{restoreCluster: cluster, matching: m.NewMatchingServiceClient(conn)}, id: ns.NamespaceInfo.Id, queue: q}
+		if os.Getenv("MATCHING_XDC_CASSANDRA") == "true" {
+			c.cassandra, err = openQueueCassandra(cluster.name)
+			if err != nil {
+				return err
+			}
+			defer c.cassandra.session.Close()
+		}
 		if err := awaitRestore(ctx, cluster.name+" local Matching ready", func(ctx context.Context) error {
 			_, err := c.read(ctx, 0, enums.TASK_QUEUE_TYPE_WORKFLOW, false)
 			return err
@@ -153,7 +164,13 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 		replicas = append(replicas, c)
 	}
 	a, b := replicas[0], replicas[1]
-	probe := deadLetterProbe{replicationPair: replicationPair{a.workerCluster, b.workerCluster}}
+	committed := func(label string) error {
+		if a.cassandra != nil {
+			return a.cassandra.committed(ctx, b.name, label)
+		}
+		probe := deadLetterProbe{replicationPair: replicationPair{a.workerCluster, b.workerCluster}}
+		return probe.sourceCommitted(ctx, label)
+	}
 	blue, err := a.route(ctx, 1, "blue")
 	if err != nil {
 		return err
@@ -163,7 +180,7 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 			return err
 		}
 	}
-	if err := probe.sourceCommitted(ctx, "blue"); err != nil {
+	if err := committed("blue"); err != nil {
 		return err
 	}
 	// The dedicated standby Worker is the only namespace queue consumer we stop.
@@ -217,7 +234,7 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err != nil {
 		return err
 	}
-	if err := probe.sourceCommitted(ctx, "green duplicate and stale blue"); err != nil {
+	if err := committed("green duplicate and stale blue"); err != nil {
 		return err
 	}
 	if gate != "" {
@@ -272,6 +289,9 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	}
 	fmt.Printf("%s Matching delivered recovered green run %s on promoted standby\n", os.Getenv("RESTORE_RUST_PEERS"), run.RunId)
 	_, err = standby.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: task.WorkflowExecution, Reason: "dispatch verified"})
+	if err == nil && b.cassandra != nil {
+		return b.verifyVisibility(ctx, req.WorkflowId, run.RunId)
+	}
 	return err
 }
 
