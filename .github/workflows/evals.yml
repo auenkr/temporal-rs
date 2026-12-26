@@ -199,6 +199,10 @@ jobs:
             python3 ../evals/scripts/scheduler-reverse-overlay.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/scheduler-overlay.json")
           fi
+          if [[ "$EVALS_SCENARIO" == frontend_start ]]; then
+            python3 ../evals/scripts/frontend-start-overlay.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/frontend-start.json")
+          fi
           go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Check exact Matching descriptor comparison
@@ -241,7 +245,7 @@ jobs:
         working-directory: rust
         run: |
           cargo fmt -p temporal-frontend --check
-          test -z "$(gofmt -l ../evals/internal/scenarios/frontend_start.go)"
+          test -z "$(gofmt -l ../evals/internal/scenarios/frontend_start*.go)"
       - name: Build the Rust server
         working-directory: rust
         run: |
