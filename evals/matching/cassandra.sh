@@ -33,6 +33,11 @@ awk '
   postgres && /^        visibility:/ { postgres=0; skip=0 }
   !skip {print}
 ' ../go/common/config/config_template_embedded.yaml > "$MATCHING_CASSANDRA_CONFIG"
+if [[ ${RPC_QUORUM:-} == true ]]; then
+  for n in 1 2 3; do
+    docker exec "m1-db$n" cqlsh -k "$DBNAME" -e "CONSISTENCY ALL; SELECT * FROM schema_version;" | grep -F '1.13'
+  done
+fi
 report="$RESULTS/$label.json"
 ../bin/evals run -label "$label" -iterations 1 -out "$report" -logs "$RESULTS/$label-logs"
 count=4

@@ -33,7 +33,7 @@ func QuorumRPC(impl string) Scenario {
 		}
 		defer conn.Close()
 		matching := matchingservice.NewMatchingServiceClient(conn)
-		type probe struct{ method, suffix, name, id, queue string }
+		type probe struct{ method, suffix, name, id, queue, cache string }
 		var probes []probe
 		verify := func(p probe) (string, error) {
 			cmd := exec.CommandContext(ctx, "../bin/rename-fixture", "healthy", p.name, p.suffix)
@@ -45,18 +45,6 @@ func QuorumRPC(impl string) Scenario {
 			id := strings.TrimSpace(string(raw))
 			_, err = uuid.Parse(id)
 			return id, err
-		}
-		for _, method := range []string{"GetTaskQueueUserData", "DescribeTaskQueue"} {
-			suffix := uuid.NewString()
-			p := probe{method: method, suffix: suffix, name: "evals-rename-" + suffix, queue: "cold-" + suffix}
-			if err := e.registerNamespace(ctx, p.name); err != nil {
-				return err
-			}
-			p.id, err = verify(p)
-			if err != nil {
-				return err
-			}
-			probes = append(probes, p)
 		}
 		ring := func(mode string) error {
 			out, err := exec.CommandContext(ctx, "bash", "matching/testdata/cassandra/ring.sh", mode).CombinedOutput()
@@ -85,28 +73,58 @@ func QuorumRPC(impl string) Scenario {
 					}
 				}
 			}
-			fmt.Printf("quorum impl=%s phase=%s pid=%d id=%s method=%s code=%s namespaceMissing=%t err=%v\n", impl, phase, e.Cluster.PIDs()["matching"], p.id, p.method, code, missing, err)
+			fmt.Printf("quorum impl=%s phase=%s cache=%s pid=%d id=%s method=%s code=%s namespaceMissing=%t err=%v\n", impl, phase, p.cache, e.Cluster.PIDs()["matching"], p.id, p.method, code, missing, err)
 			if phase == "outage" {
+				if p.cache == "loaded" {
+					return err
+				}
 				if code == codes.Unavailable && !missing {
 					return nil
 				}
-				if impl == "go" && code == codes.NotFound && missing {
+				if p.cache == "cold" && code == codes.NotFound && missing {
 					return nil
 				}
 				return fmt.Errorf("unexpected outage status %s %v", code, err)
 			}
 			return err
 		}
+		for _, cache := range []string{"loaded", "cold"} {
+			suffix := uuid.NewString()
+			p := probe{suffix: suffix, name: "evals-rename-" + suffix, cache: cache}
+			if err := e.registerNamespace(ctx, p.name); err != nil {
+				return err
+			}
+			p.id, err = verify(p)
+			if err != nil {
+				return err
+			}
+			for _, method := range []string{"DescribeTaskQueue", "GetTaskQueueUserData"} {
+				p.method, p.queue = method, "queue-"+uuid.NewString()
+				probes = append(probes, p)
+				if cache == "loaded" {
+					if err := call(p, "prime"); err != nil {
+						return err
+					}
+					warm := p
+					warm.cache, warm.queue = "warm", "new-"+uuid.NewString()
+					probes = append(probes, warm)
+				}
+			}
+		}
 		if err := ring("outage"); err != nil {
 			return err
 		}
 		var failure error
+		checked := make(map[string]bool)
 		for _, p := range probes {
-			cmd := exec.CommandContext(ctx, "../bin/rename-fixture", "outage", p.name, p.suffix)
-			cmd.Env = append(os.Environ(), "PROBE_ID="+p.id)
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil {
-				failure = fmt.Errorf("storage probe: %w", err)
+			if !checked[p.id] {
+				checked[p.id] = true
+				cmd := exec.CommandContext(ctx, "../bin/rename-fixture", "outage", p.name, p.suffix)
+				cmd.Env = append(os.Environ(), "PROBE_ID="+p.id)
+				cmd.Stderr = os.Stderr
+				if err := cmd.Run(); err != nil {
+					failure = fmt.Errorf("storage probe: %w", err)
+				}
 			}
 			if err := call(p, "outage"); err != nil {
 				failure = err
