@@ -102,6 +102,12 @@ func (w resetWorkflow) frontendVisible(ctx context.Context, api wf.WorkflowServi
 	ns := w.env.Namespace
 	filter := &filterpb.WorkflowExecutionFilter{WorkflowId: w.id}
 	err := eventually(ctx, 15*time.Second, func() error {
+		// Budget three reads per observation under Go's 10 visibility requests/s.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(600 * time.Millisecond):
+		}
 		open, err := api.ListOpenWorkflowExecutions(ctx, &wf.ListOpenWorkflowExecutionsRequest{Namespace: ns, Filters: &wf.ListOpenWorkflowExecutionsRequest_ExecutionFilter{ExecutionFilter: filter}})
 		if err != nil {
 			return err
