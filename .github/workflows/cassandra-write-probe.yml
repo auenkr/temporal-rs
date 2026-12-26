@@ -1,0 +1,73 @@
+name: Cassandra socket write experiment
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/cassandra-write-probe]
+permissions:
+  contents: read
+jobs:
+  blocked:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      cassandra:
+        image: cassandra:4.1
+        ports: ["9042:9042"]
+        env:
+          CASSANDRA_BROADCAST_RPC_ADDRESS: 127.0.0.1
+          MAX_HEAP_SIZE: 1G
+          HEAP_NEWSIZE: 256M
+        options: >-
+          --health-cmd "cqlsh -e 'describe cluster'"
+          --health-interval 5s --health-timeout 10s --health-retries 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Patch an isolated copy of the locked driver and connector
+        working-directory: rust
+        run: |
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          manifest=$(jq -er '.packages[] | select(.name=="scylla" and .version=="1.10.0") | .manifest_path' "$RUNNER_TEMP/metadata.json")
+          cp -r "$(dirname "$manifest")" "$RUNNER_TEMP/scylla"
+          patch -d "$RUNNER_TEMP/scylla" --fuzz=0 -p1 < experiments/cassandra-write/scylla.patch
+          patch --fuzz=0 -p1 < experiments/cassandra-write/connector.patch
+          cp experiments/cassandra-write/write_probe.rs crates/temporal-matching-cassandra/examples/
+          cargo fmt -p temporal-matching-cassandra
+          gofmt -w ../evals/matching/testdata/cassandra/write_test.go
+          printf '[patch.crates-io]\nscylla = { path = "%s/scylla" }\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/probe.toml"
+          cargo metadata --offline --config "$RUNNER_TEMP/probe.toml" --format-version 1 >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatted-probe
+          path: |
+            rust/crates/temporal-matching-cassandra/examples/write_probe.rs
+            evals/matching/testdata/cassandra/write_test.go
+      - working-directory: rust
+        run: cargo build --locked --config "$RUNNER_TEMP/probe.toml" -p temporal-matching-cassandra --example write_probe
+      - name: Stall CQL traffic after connection setup and verify recovery
+        working-directory: go
+        env:
+          CASSANDRA: ${{ job.services.cassandra.id }}
+          RUST_PROBE: ${{ github.workspace }}/rust/target/debug/examples/write_probe
+        run: |
+          docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+          docker exec "$CASSANDRA" cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
+          export TLS_DIR=$(mktemp -d)
+          bash ../evals/matching/testdata/cassandra/tls.sh &
+          tls=$!
+          (cd "$TLS_DIR" && exec python3 "$GITHUB_WORKSPACE/evals/matching/testdata/cassandra/stall.py") &
+          proxy=$!
+          trap 'kill "$tls" "$proxy" || true; rm -rf "$TLS_DIR"' EXIT
+          timeout 20 bash -c 'until test -f "$TLS_DIR/ready" && test -f "$TLS_DIR/stall-ready"; do sleep 0.2; done'
+          go test -tags disable_grpc_modules,test_dep -timeout 3m -count=1 -v ../evals/matching/testdata/cassandra/write_test.go

@@ -1,0 +1,57 @@
+--- a/src/client/session.rs
++++ b/src/client/session.rs
+@@ -294,1 +294,2 @@
+     pub connect_timeout: Duration,
++    pub socket_write_timeout: Option<Duration>,
+@@ -494,1 +495,2 @@
+             connect_timeout: Duration::from_secs(5),
++            socket_write_timeout: None,
+@@ -1504,1 +1506,2 @@
+             connect_timeout: config.connect_timeout,
++            socket_write_timeout: config.socket_write_timeout,
+--- a/src/client/session_builder.rs
++++ b/src/client/session_builder.rs
+@@ -877,1 +877,6 @@
+     }
++
++    pub fn socket_write_timeout(mut self, duration: Duration) -> Self {
++        self.config.socket_write_timeout = Some(duration);
++        self
++    }
+--- a/src/network/connection.rs
++++ b/src/network/connection.rs
+@@ -282,1 +282,2 @@
+     pub(crate) connect_timeout: std::time::Duration,
++    pub(crate) socket_write_timeout: Option<Duration>,
+@@ -334,1 +335,2 @@
+             connect_timeout: self.connect_timeout,
++            socket_write_timeout: self.socket_write_timeout,
+@@ -363,1 +365,2 @@
+     pub(crate) connect_timeout: std::time::Duration,
++    pub(crate) socket_write_timeout: Option<Duration>,
+@@ -395,1 +398,2 @@
+             connect_timeout: std::time::Duration::from_secs(5),
++            socket_write_timeout: None,
+@@ -432,1 +436,2 @@
+             connect_timeout: std::time::Duration::from_secs(5),
++            socket_write_timeout: None,
+@@ -1655,1 +1660,2 @@
+             write_coalescing_delay,
++            config.socket_write_timeout,
+@@ -1735,1 +1741,2 @@
+         write_coalescing_delay: Option<WriteCoalescingDelay>,
++        socket_write_timeout: Option<Duration>,
+@@ -1740,1 +1747,2 @@
+         while let Some(mut req) = request_receiver.recv().await {
++            let batch = async {
+@@ -1779,1 +1787,10 @@
+                 .map_err(BrokenConnectionErrorKind::WriteError)?;
++                Ok::<(), BrokenConnectionError>(())
++            };
++            match socket_write_timeout {
++                None => batch.await?,
++                Some(limit) => tokio::time::timeout(limit, batch).await.map_err(|_| {
++                    BrokenConnectionErrorKind::WriteError(std::io::Error::new(
++                        std::io::ErrorKind::TimedOut, "CQL socket write deadline"))
++                })??,
++            }

@@ -1,0 +1,16 @@
+--- a/crates/temporal-matching-cassandra/src/connection.rs
++++ b/crates/temporal-matching-cassandra/src/connection.rs
+@@ -183,5 +183,5 @@
+-    if config.write_timeout.0 > 0 && config.write_timeout.to_std() != timeout {
+-        return Err(PersistenceError::Unimplemented(
+-            "separate Cassandra write timeout".into(),
+-        ));
+-    }
++    let socket_timeout = if config.write_timeout.0 > 0 {
++        config.write_timeout.to_std()
++    } else {
++        timeout
++    };
+@@ -203,1 +203,2 @@
+         .connection_timeout(connect_timeout)
++        .socket_write_timeout(socket_timeout)
