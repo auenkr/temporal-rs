@@ -171,7 +171,11 @@ impl Engine {
             if let Some(error) = call.error() {
                 return Err(error);
             }
-            let (m, _) = self.load_for(&p, exclusive_worker).await?;
+            let (m, _) = match self.load_for(&p, exclusive_worker).await {
+                Ok(loaded) => loaded,
+                Err(error) if self.partitions.poll_ended_by_shutdown(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let _counts = m.report_counts();
             m.check_counts(false)?;
             let start = crate::clock::unix_nanos(self.services.queues.time.as_ref());

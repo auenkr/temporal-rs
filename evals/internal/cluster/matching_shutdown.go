@@ -77,17 +77,18 @@ func (probe *shutdownProbe) check() error {
 
 func (probe *shutdownProbe) observe() {
 	if probe.queue != nil {
-		finished := make(chan struct{}, len(shutdownKinds))
+		finished := make(chan error, len(shutdownKinds))
 		for _, kind := range shutdownKinds {
 			go func() {
 				time.Sleep(20 * time.Millisecond)
-				probe.poll(kind)
-				finished <- struct{}{}
+				finished <- probe.poll(kind)
 			}()
 		}
 		defer func() {
 			for range shutdownKinds {
-				<-finished
+				if err := <-finished; err != nil && probe.err == nil {
+					probe.err = err
+				}
 			}
 		}()
 	}
@@ -108,7 +109,7 @@ func (probe *shutdownProbe) observe() {
 
 var shutdownKinds = []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_NEXUS}
 
-func (probe *shutdownProbe) poll(kind enums.TaskQueueType) {
+func (probe *shutdownProbe) poll(kind enums.TaskQueueType) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client := matching.NewMatchingServiceClient(probe.conn)
@@ -135,6 +136,10 @@ func (probe *shutdownProbe) poll(kind enums.TaskQueueType) {
 		})
 	}
 	fmt.Printf("shutdown control %s %s start=%s duration=%s size=%d err=%v\n", probe.window, kind, start.Sub(time.Unix(0, probe.signal)), time.Since(start), proto.Size(response), err)
+	if err != nil || proto.Size(response) != 0 {
+		return fmt.Errorf("expected empty %s shutdown poll: %v, %v", kind, response, err)
+	}
+	return nil
 }
 
 func (probe *shutdownProbe) write(exit time.Time) error {
