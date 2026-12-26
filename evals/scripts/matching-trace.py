@@ -173,10 +173,11 @@ def report(results):
         return
     if force:
         for calls in traces:
-            for method, status, count in [('ForceLoadTaskQueuePartition', 'OK', 12),
+            for method, status, count in [('ForceLoadTaskQueuePartition', 'OK', 16),
+                                          ('ForceUnloadTaskQueue', 'OK', 8),
                                           ('ForceUnloadTaskQueuePartition', 'OK', 16),
-                                          ('DescribeTaskQueuePartition', 'OK', 12),
-                                          ('DescribeTaskQueuePartition', 'FailedPrecondition', 16)]:
+                                          ('DescribeTaskQueuePartition', 'OK', 16),
+                                          ('DescribeTaskQueuePartition', 'FailedPrecondition', 24)]:
                 assert calls[method]['matching_force', 'evals', status] == count * int(os.environ['ITERATIONS']), method
         return
     for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
