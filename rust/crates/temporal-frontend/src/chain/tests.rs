@@ -93,6 +93,62 @@ async fn passes_requests_to_the_handler() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn start_ids_survive_handler_retries() {
+    use temporal_proto::temporal::api::workflowservice::v1 as wf;
+
+    let (chain, _) = Setup::default().chain();
+    let ids = Mutex::new(Vec::new());
+    let attempt = |id: String| {
+        let mut seen = ids.lock().unwrap();
+        seen.push(id);
+        if seen.len() % 2 == 1 {
+            Err(Status::unavailable("lost reply"))
+        } else {
+            Ok(())
+        }
+    };
+    for supplied in ["", "caller"] {
+        let mut request = start_request();
+        request.get_mut().request_id = supplied.into();
+        chain
+            .unary(START, request, |request| {
+                let result = attempt(request.into_inner().request_id);
+                async move { result.map(|()| Response::new(StartWorkflowExecutionResponse::default())) }
+            })
+            .await
+            .unwrap();
+        let signal = wf::SignalWithStartWorkflowExecutionRequest {
+            namespace: NAMESPACE.into(),
+            request_id: supplied.into(),
+            ..Default::default()
+        };
+        chain
+            .unary(
+                "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution",
+                Request::new(signal),
+                |request| {
+                    let result = attempt(request.into_inner().request_id);
+                    async move {
+                        result.map(|()| {
+                            Response::new(wf::SignalWithStartWorkflowExecutionResponse::default())
+                        })
+                    }
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let ids = ids.into_inner().unwrap();
+    assert_eq!(ids.len(), 8);
+    for pair in ids.chunks_exact(2) {
+        assert_eq!(pair[0], pair[1]);
+    }
+    assert_ne!(ids[0], ids[2]);
+    assert!(ids[..4].iter().all(|id| uuid::Uuid::parse_str(id).is_ok()));
+    assert!(ids[4..].iter().all(|id| id == "caller"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn repeats_calls_that_may_succeed() {
     let (chain, _) = Setup::default().chain();
     let calls = AtomicUsize::new(0);

@@ -381,7 +381,6 @@ impl Chain {
         target: &dyn Invoke,
     ) -> Result<Reply, ServiceError> {
         self.namespaces.fill_in(request).await?;
-        let request = &*request;
         call.namespace = self.namespaces.name(call.method, request).await;
         tracing::debug!(
             { log_tags::WORKFLOW_NAMESPACE } = call.namespace(),
@@ -404,6 +403,8 @@ impl Chain {
             )
             .await?;
         call.claims = claims;
+        default_start_id(request);
+        let request = &*request;
 
         let (waited, result) = self
             .namespaces
@@ -592,6 +593,26 @@ fn certificate(extensions: &Extensions) -> Option<&[u8]> {
     extensions
         .get::<ClientCertificate>()
         .map(|certificate| &*certificate.0)
+}
+
+/// Handler attempts clone the message. Generate a missing start ID once after
+/// authorization so a lost reply cannot turn a retry into another signal.
+fn default_start_id(request: &mut dyn ApiRequest) {
+    use temporal_proto::temporal::api::workflowservice::v1 as wf;
+
+    let message = request as &mut dyn Any;
+    let id = if let Some(start) = message.downcast_mut::<wf::StartWorkflowExecutionRequest>() {
+        &mut start.request_id
+    } else if let Some(signal) =
+        message.downcast_mut::<wf::SignalWithStartWorkflowExecutionRequest>()
+    {
+        &mut signal.request_id
+    } else {
+        return;
+    };
+    if id.is_empty() {
+        *id = uuid::Uuid::new_v4().to_string();
+    }
 }
 
 /// Who the handler works for. The namespace always comes from the request.
