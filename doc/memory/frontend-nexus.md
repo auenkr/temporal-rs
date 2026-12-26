@@ -68,3 +68,60 @@ Do not assume Go strips caller credentials. The TLS fixture explicitly adds
 `authorization` to `frontend.nexusRequestHeadersBlacklist` on both clusters
 and asserts absence at the worker while the gateway still checks it. No Rust
 change was needed under this policy; default worker header parity remains open.
+
+## Worker header scope — synthetic markers only
+
+`t3/codex-frontend-nexus-headers`, `daa72ce64f26dcb580559619bf4d4c967991f8ea`:
+`namespace-smoke.yml nexus_history=true keep_go_history=true` passed default
+52002237345 and `nexus_header_filter=true` 52001181032. Each side checked two
+starts and four cancels through real worker polls, within 14 worker dispatches
+and 16 HTTP validation cases. The checks report mismatched key names, not
+values. No real credentials were used. Run 52000642131 exposed Rust dropping
+Nexus fields and selecting later repeated values. Both implementations now:
+
+- Lowercase ordinary keys and use the first value for repeated request,
+  callback and content-type fields. Structured link parsing remains separate.
+- On start, keep `nexus-request-id` and `nexus-probe` in the worker header.
+  `content-*` feeds payload decoding; `nexus-callback-*` goes to the separate
+  prefix-stripped callback map. The request blacklist does **not** filter that
+  map. Never put client credentials in callback metadata.
+- On cancel, ordinary `content-probe` and `nexus-callback-multi` are worker
+  headers, subject to filtering. The consumed operation token is not duplicated
+  into the worker header. The worker still receives the typed cancel argument.
+- Filter lowercase names against case-sensitive patterns. `X-Probe-Upper`
+  does not filter `x-probe-upper`; `x-probe-block-*` filters a matching key.
+  The last pattern `x-probe-exact` also matches a suffixed name such as
+  `nexus-callback-x-probe-exact` because Go anchors the entire alternation
+  without grouping. Do not rely on every entry being an exact match.
+
+Default difference intentionally retained: Go passes synthetic `authorization`,
+`cookie` and `proxy-authorization` markers to workers; Rust strips all three.
+For consistent protection on both sides, configure **every receiving cluster**.
+The list replaces rather than extends defaults. Example retaining internal
+filters and adding credential exclusions:
+
+```yaml
+frontend.nexusRequestHeadersBlacklist:
+  - value: [accept-encoding, x-forwarded-for, xdc-redirection, xdc-redirection-api, temporal-nexus-failure-support, 'temporal-internal-nexus-cloud-caller-*', authorization, cookie, proxy-authorization]
+```
+
+This is a worker-delivery policy, not a forwarding or authentication policy.
+The configured run also adds the three synthetic probe patterns above.
+Run 52001724223 failed before Rust header checks: the 100 ms no-worker
+deadline returned HTTP 520 on both sides but Go reported request timeout and
+Rust worker upstream timeout. The unchanged rerun passed; the exact comparison
+remains enabled and the deadline race is not resolved by this header change.
+
+## Paired Frontend worker RPC traces
+
+`evals.yml` 52002310210 passed on `843a987222853379cbc0943253c60b0cf197c4a0`,
+`scenario=frontend_nexus frontend=rust history=go matching=go worker=go iterations=1`.
+The same scenario window now includes ten HTTP dispatches driving real gRPC
+polls and replies. Both listener-proven clients at `127.0.0.1:7233` recorded
+`PollNexusTaskQueue OK`, eight `RespondNexusTaskCompleted OK` and two
+`RespondNexusTaskFailed OK`. The latter acknowledge a legacy handler error
+and a typed failure; the HTTP callers received 400 and 503 respectively.
+The successful RPC set is now 16, not 13. The `results/frontend/{go,rust}`
+directories retain `calls.tsv`, `proof.tsv`, `statuses.txt` and `replies.txt`.
+Only successful polls count toward coverage; background poll cancellation
+remains visible in raw traces. These are public Frontend, not Matching, RPCs.
