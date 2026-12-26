@@ -500,3 +500,8 @@ versioned IDs. Use the shared workflow-task directive for initial assignment
 and subsequent routing by the recorded worker stamp. Do not store a v2
 assigned build ID for a legacy set. The fixed 72747ad6 passed all eight in
 51903523101. This scenario does not run as part of default CI.
+
+Full CI passed 352/352 on 93dfd10b (51902842896) and 72747ad6
+(51903457575). On 72747ad6 build_handoff passed both cases (51903529275),
+and child_cross (51903532021), child_cross_disabled (51903534767) and
+child_cron_handoff (51903537671) each passed eight combinations.
