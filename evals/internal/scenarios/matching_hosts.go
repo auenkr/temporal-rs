@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"time"
 
@@ -27,8 +28,44 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster) Scenario {
 	return Scenario{Name: "matching_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
-		return e.matchingHosts(ctx, peer)
+		for cycle := 1; cycle <= 2; cycle++ {
+			fmt.Println("Matching membership cycle", cycle, "peer", peer.PIDs())
+			if err := e.matchingHosts(ctx, peer); err != nil {
+				return fmt.Errorf("cycle %d: %w", cycle, err)
+			}
+		}
+		return e.matchingScheduleControl(ctx)
 	}}
+}
+
+// Lose one poll response deliberately to separate a new schedule from an RPC retry.
+func (e *Env) matchingScheduleControl(ctx context.Context) error {
+	name := "hosts-timeout-" + uuid.NewString()
+	wid := uuid.NewString()
+	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: wid, TaskQueue: name, WorkflowTaskTimeout: 2 * time.Second, WorkflowExecutionTimeout: time.Minute,
+	}, completeWorkflow, wid)
+	if err != nil {
+		return err
+	}
+	task, err := e.Client.WorkflowService().PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+		Namespace: e.Namespace, TaskQueue: &tq.TaskQueue{Name: name}, Identity: "lost-poll-control",
+	})
+	if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || task.GetAttempt() != 1 {
+		return fmt.Errorf("control poll attempt %d: %v", task.GetAttempt(), err)
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, 1)
+	}); err != nil {
+		return err
+	}
+	if err := e.deliverMatchingRuns(ctx, name, []client.WorkflowRun{run}); err != nil {
+		return err
+	}
+	if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 2); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, 2)
 }
 
 func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
@@ -60,6 +97,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				return err
 			}
 			for _, ring := range r.GetMembershipInfo().GetRings() {
+				if ring.Role == "matching" {
+					fmt.Println("Frontend view", time.Now().UTC(), ring.Members, "want", count)
+				}
 				if ring.Role == "matching" && ring.MemberCount == count {
 					fmt.Println("Matching members", ring.Members)
 					return nil
@@ -88,6 +128,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				return "", fmt.Errorf("%s: %w", addr, err)
 			}
 			parts := r.WorkflowTaskQueuePartitions
+			if len(parts) > 0 {
+				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
+			}
 			if len(parts) != 4 || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
 				return "", fmt.Errorf("%s resolver for %s disagrees with %q: %v", addr, key, owner, parts)
 			}
@@ -158,8 +201,18 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	peer.Kill()
+	split := owners
+	peerClient := hosts[second]
+	lost := time.Now()
+	if err := peer.CrashService("matching"); err != nil {
+		return err
+	}
 	delete(hosts, second)
+	observe := func(phase string) {
+		owner, err := route(name, 1)
+		fmt.Println(phase, time.Now().UTC(), "child resolver", owner, err)
+	}
+	observe("immediately after loss")
 	if err := membership(1); err != nil {
 		return err
 	}
@@ -178,6 +231,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	}); err != nil {
 		return err
 	}
+	fmt.Println("loss converged", name, time.Since(lost))
 	after, err := matchingRows(ctx, id, name, runs)
 	if err != nil {
 		return err
@@ -185,6 +239,99 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if before != after {
 		return fmt.Errorf("persisted backlog changed across takeover")
 	}
+	if err := e.deliverMatchingRuns(ctx, name, runs); err != nil {
+		return err
+	}
+	joined := time.Now()
+	if err := peer.RejoinMatchingPeer(); err != nil {
+		return err
+	}
+	fmt.Println("peer restarting", time.Now().UTC(), peer.PIDs())
+	observe("immediately after launch")
+	var transition []client.WorkflowRun
+	start := func(phase string) error {
+		for range 12 {
+			wid := uuid.NewString()
+			run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: 5 * time.Minute}, completeWorkflow, wid)
+			if err != nil {
+				return err
+			}
+			transition = append(transition, run)
+			fmt.Println(phase, time.Now().UTC(), name, wid, run.GetRunID())
+		}
+		return nil
+	}
+	if err := start("during rejoin"); err != nil {
+		return err
+	}
+	observe("after transition starts")
+	hosts[second] = peerClient
+	if err := membership(2); err != nil {
+		return err
+	}
+	if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+		return err
+	}
+	owners = split
+	if err := eventually(ctx, 30*time.Second, func() error {
+		for i, want := range split {
+			got, err := route(name, i)
+			if err != nil || got != want {
+				return fmt.Errorf("rejoin partition %d expected %s got %s: %v", i, want, got, err)
+			}
+		}
+		err := inspect(-1)
+		if err != nil {
+			fmt.Println("rejoin local view", err)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	fmt.Println("rejoin converged", name, time.Since(joined))
+	if err := start("after rejoin"); err != nil {
+		return err
+	}
+	if err := inspect(-1); err != nil {
+		return err
+	}
+	if err := e.deliverMatchingRuns(ctx, name, transition); err != nil {
+		return err
+	}
+	// A refreshed resolver does not imply that History's cached connection
+	// has recovered. Use a fresh queue whose every write targets the peer.
+	// Keep the transition traffic above outside this readiness barrier.
+	for attempt := 0; attempt < 256; attempt++ {
+		probe := "peer-ready-" + uuid.NewString()
+		allPeer := true
+		for i := range owners {
+			got, err := route(probe, i)
+			if err != nil {
+				return err
+			}
+			if got != second {
+				allPeer = false
+				break
+			}
+		}
+		if !allPeer {
+			continue
+		}
+		wid := uuid.NewString()
+		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: probe, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
+		if err != nil {
+			return err
+		}
+		if err := e.deliverMatchingRuns(ctx, probe, []client.WorkflowRun{run}); err != nil {
+			return err
+		}
+		fmt.Println("peer dispatch confirmed", name, time.Since(joined))
+		return nil
+	}
+	return fmt.Errorf("no all-peer queue found for readiness probe")
+}
+
+func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []client.WorkflowRun) error {
 	w := worker.New(e.Client, name, worker.Options{})
 	w.RegisterWorkflow(completeWorkflow)
 	if err := w.Start(); err != nil {
@@ -195,11 +342,22 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 		if err := wantResult(ctx, run, "completed:"+run.GetID()); err != nil {
 			return err
 		}
+		events := e.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for events.HasNext() {
+			ev, err := events.Next()
+			if err != nil {
+				return err
+			}
+			switch ev.EventType {
+			case enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				fmt.Println("dispatch history", dispatchKey(run.GetID()), dispatchKey(run.GetRunID()), ev.EventId, ev.EventType, ev.GetWorkflowTaskScheduledEventAttributes().GetAttempt(), ev.GetWorkflowTaskStartedEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskTimedOutEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId())
+			}
+		}
 		if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 1); err != nil {
 			return err
 		}
 	}
-	fmt.Println("delivered after owner loss", len(runs))
+	fmt.Println("delivered", name, len(runs))
 	return nil
 }
 
@@ -248,4 +406,10 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 	}
 	fmt.Println("exact stored task identities by partition", counts)
 	return rows, nil
+}
+
+func dispatchKey(value string) string {
+	h := fnv.New64a()
+	h.Write([]byte(value))
+	return fmt.Sprintf("%x", h.Sum64())
 }
