@@ -5,8 +5,9 @@ case "$1" in
   *) exit 2 ;;
 esac
 export FRONTEND_IMPL=go HISTORY_IMPL=go WORKER_IMPL=go
-export DBNAME="temporal_$MATCHING_IMPL" VISIBILITY_DBNAME="visibility_$MATCHING_IMPL"
-export MATCHING_CASSANDRA_CONFIG="$RUNNER_TEMP/matching-$MATCHING_IMPL.yaml"
+label="${EVALS_SCENARIO}_$MATCHING_IMPL"
+export DBNAME="temporal_$label" VISIBILITY_DBNAME="visibility_$label"
+export MATCHING_CASSANDRA_CONFIG="$RUNNER_TEMP/$label.yaml"
 mkdir -p "$RESULTS"
 docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE $DBNAME WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
 docker exec -i "$CASSANDRA" cqlsh -k "$DBNAME" < ../go/schema/cassandra/temporal/schema.cql
@@ -26,11 +27,13 @@ awk '
   postgres && /^        visibility:/ { postgres=0; skip=0 }
   !skip {print}
 ' ../go/common/config/config_template_embedded.yaml > "$MATCHING_CASSANDRA_CONFIG"
-report="$RESULTS/$MATCHING_IMPL.json"
-../bin/evals run -label "$MATCHING_IMPL" -iterations 1 -out "$report" -logs "$RESULTS/$MATCHING_IMPL-logs"
-jq -e --arg impl "$MATCHING_IMPL" '.services.matching.impl == $impl and .services.matching.pid > 0 and (.scenarios | length == 4)' "$report"
-docker exec "$CASSANDRA" cqlsh -k "$DBNAME" -e 'SELECT COUNT(*) FROM tasks WHERE type=1 ALLOW FILTERING;' | tee "$RESULTS/$MATCHING_IMPL-leases.txt"
-grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' "$RESULTS/$MATCHING_IMPL-leases.txt"
+report="$RESULTS/$label.json"
+../bin/evals run -label "$label" -iterations 1 -out "$report" -logs "$RESULTS/$label-logs"
+count=4
+if [[ "$EVALS_SCENARIO" == build_handoff ]]; then count=1; fi
+jq -e --arg impl "$MATCHING_IMPL" --argjson count "$count" '.services.matching.impl == $impl and .services.matching.pid > 0 and (.scenarios | length == $count)' "$report"
+docker exec "$CASSANDRA" cqlsh -k "$DBNAME" -e 'SELECT COUNT(*) FROM tasks WHERE type=1 ALLOW FILTERING;' | tee "$RESULTS/$label-leases.txt"
+grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' "$RESULTS/$label-leases.txt"
 if [[ "$MATCHING_IMPL" == rust ]]; then
-  ../bin/evals compare "$RESULTS/go.json" "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+  ../bin/evals compare "$RESULTS/${EVALS_SCENARIO}_go.json" "$report" | tee -a "$GITHUB_STEP_SUMMARY"
 fi

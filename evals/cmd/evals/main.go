@@ -126,7 +126,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if err != nil {
 		return err
 	}
-	if os.Getenv("EVALS_SCENARIO") == "matching_cassandra" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "matching_cassandra" || (focus == "build_handoff" && os.Getenv("MATCHING_CASSANDRA_CONFIG") != "") {
 		config := os.Getenv("MATCHING_CASSANDRA_CONFIG")
 		if !filepath.IsAbs(config) {
 			return errors.New("matching_cassandra requires an absolute MATCHING_CASSANDRA_CONFIG")
