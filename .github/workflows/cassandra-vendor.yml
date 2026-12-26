@@ -20,10 +20,13 @@ jobs:
           ls -la
           rev=$(jq -er .git.sha1 .cargo_vcs_info.json)
           echo "$rev"
-          if ! test -f LICENSE; then
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/scylladb/scylla-rust-driver/$rev/LICENSE" -o LICENSE
-          fi
-          head LICENSE
+          test "$rev" = c241e54c3b0a0316e5a9828fecafd4e293e7ea5a
+          curl -fsSL --retry 3 "https://codeload.github.com/scylladb/scylla-rust-driver/tar.gz/$rev" -o /tmp/upstream.tar.gz
+          tar xzf /tmp/upstream.tar.gz -C /tmp
+          root=/tmp/scylla-rust-driver-$rev
+          find "$root" -maxdepth 2 -iname '*licen*' -o -iname '*notice*'
+          find "$root" "$root/scylla" -maxdepth 1 -type f \( -iname '*licen*' -o -iname '*notice*' \) -exec cp {} . \;
+          head *LICEN*
           grep -E 'license|repository' Cargo.toml
           rm -f Cargo.lock
           cd ../../..
