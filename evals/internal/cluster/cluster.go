@@ -146,6 +146,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	if service == "history" && impl == Go && os.Getenv("EVALS_SCENARIO") == "heartbeat_graceful" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "PPROF_PORT=16060")
+	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
@@ -288,16 +291,13 @@ func (c *Cluster) StopService(service string) error {
 		}
 		offset = info.Size()
 	}
+	started := time.Now()
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
 	delete(c.processes, service)
-	select {
-	case <-p.done:
-	case <-time.After(stopTimeout):
-		_ = p.cmd.Process.Kill()
-		<-p.done
-		return fmt.Errorf("%s ignored SIGTERM for %s", service, stopTimeout)
+	if err := c.waitForExit(service, p, started); err != nil {
+		return err
 	}
 	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
 		output, _ := os.ReadFile(p.logPath)

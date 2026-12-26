@@ -37,7 +37,7 @@ func HeartbeatHandoff(original string, baseline bool) Scenario {
 			other = "go"
 		}
 		for _, next := range []string{original, other} {
-			if err := heartbeatTakeover(ctx, e, next); err != nil {
+			if err := heartbeatTakeover(ctx, e, next, e.Cluster.CrashHistory); err != nil {
 				return fmt.Errorf("History %s -> %s: %w", original, next, err)
 			}
 		}
@@ -45,7 +45,7 @@ func HeartbeatHandoff(original string, baseline bool) Scenario {
 	}}
 }
 
-func heartbeatTakeover(ctx context.Context, e *Env, next string) error {
+func heartbeatTakeover(ctx context.Context, e *Env, next string, replace func(context.Context, string) error) error {
 	svc := e.Client.WorkflowService()
 	ns, err := svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -111,7 +111,7 @@ func heartbeatTakeover(ctx context.Context, e *Env, next string) error {
 		return err
 	}
 	pid := e.Cluster.PIDs()["history"]
-	if err := e.Cluster.CrashHistory(ctx, next); err != nil {
+	if err := replace(ctx, next); err != nil {
 		return err
 	}
 	retry, err := poll(2)
@@ -155,4 +155,19 @@ func heartbeatTakeover(ctx context.Context, e *Env, next string) error {
 		return err
 	}
 	return verifyHeartbeatRetry(ctx, e, run, checkpoint)
+}
+
+// Repeat the shutdown on the replacement process, where the original stall occurred.
+func HeartbeatGraceful(original string) Scenario {
+	return Scenario{Name: "heartbeat_graceful", Run: func(ctx context.Context, e *Env) error {
+		if original != "go" {
+			return fmt.Errorf("graceful control requires Go History, got %s", original)
+		}
+		for i := 1; i <= 2; i++ {
+			if err := heartbeatTakeover(ctx, e, original, e.Cluster.SwapHistory); err != nil {
+				return fmt.Errorf("graceful restart %d: %w", i, err)
+			}
+		}
+		return nil
+	}}
 }
