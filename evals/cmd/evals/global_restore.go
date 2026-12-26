@@ -129,7 +129,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		config = before + `{{- else if eq $db "postgres12" "postgres12_pgx" }}
         default:
             cassandra:
-                hosts: 127.0.0.1
+                hosts: ` + queueCassandraSeed() + `
                 keyspace: global_` + c.name + `
         visibility:` + visibility
 	}
