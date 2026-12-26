@@ -1,0 +1,16 @@
+system.namespaceCacheRefreshInterval:
+  - value: 1s
+frontend.enableNamespaceSoftDelete:
+  - value: true
+frontend.namespaceRestoreConvergenceWait:
+  - value: 45s
+frontend.deleteNamespaceNamespaceDeleteDelay:
+  - value: 2h
+frontend.deleteNamespaceDeleteActivityRPS:
+  - value: 37
+frontend.deleteNamespaceDeletePageSize:
+  - value: 81
+frontend.deleteNamespacePagesPerExecution:
+  - value: 16
+frontend.deleteNamespaceConcurrentDeleteExecutionsActivities:
+  - value: 2

@@ -1,5 +1,6 @@
 //! OperatorService: namespace-scoped aliases backed by preallocated SQL visibility fields, and Nexus
 //! endpoints.
+mod delete;
 mod restore;
 use crate::{
     namespace_handler::ALLOCATED,
@@ -26,6 +27,7 @@ pub type RemoteOperator =
     dyn Fn(&str) -> Result<Arc<dyn OperatorService>, ServiceError> + Send + Sync;
 
 pub struct Operator {
+    pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub remote_admin: Box<RemoteAdmin>,
     pub remote_operator: Box<RemoteOperator>,
     pub clusters: Arc<temporal_namespace::cluster::Metadata>,
@@ -205,6 +207,14 @@ impl OperatorService for Operator {
             ))
         })?;
         Ok(Response::new(RemoveRemoteClusterResponse {}))
+    }
+
+    async fn delete_namespace(
+        &self,
+        request: Request<DeleteNamespaceRequest>,
+    ) -> Result<Response<DeleteNamespaceResponse>, Status> {
+        let (context, request) = Context::split(request);
+        self.run_delete(&context, request).await.map(Response::new)
     }
 
     async fn soft_delete_namespace(
