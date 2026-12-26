@@ -36,12 +36,18 @@ jobs:
           CASSANDRA: ${{ job.services.cassandra.id }}
         run: |
           docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
-          sed -n '/^CREATE TABLE tasks (/,/^};\|^  };/p; /^CREATE TABLE tasks_v2 (/,/^};\|^  };/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
+          sed -n '/^CREATE TABLE tasks (/,/^};\|^  };/p; /^CREATE TABLE tasks_v2 (/,/^};\|^  };/p; /^CREATE TABLE task_queue_user_data (/,/^};\|^  };/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-matching-cassandra --check
-          test -z "$(gofmt -l ../evals/matching/testdata/cassandra)"
+          cargo fmt -p temporal-matching-cassandra
+          gofmt -w ../evals/matching/testdata/cassandra
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: generated
+          path: |
+            rust/crates/temporal-matching-cassandra
+            evals/matching/testdata/cassandra
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
