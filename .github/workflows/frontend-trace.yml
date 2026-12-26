@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config]
         default: suite
       strict:
         type: boolean
@@ -73,6 +73,8 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cp ../evals/config/frontend-reporting.yaml "$RUNNER_TEMP/frontend-config.yaml"
+          CONFIG_PROVIDER="$RUNNER_TEMP/provider.pb" go run ../evals/testdata/frontend-config/main.go >> "$RUNNER_TEMP/frontend-config.yaml"
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -86,11 +88,15 @@ jobs:
           export HISTORY_IMPL=go MATCHING_IMPL=go WORKER_IMPL=go
           set -eo pipefail
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
+            unset CONFIG_PROVIDER
+            if [[ $scenario == frontend_config ]]; then
+              export CONFIG_PROVIDER="$RUNNER_TEMP/provider.pb" DYNAMIC_CONFIG="$RUNNER_TEMP/frontend-config.yaml"
+            fi
             if [[ $scenario == operator_lifecycle ]]; then
               export DYNAMIC_CONFIG="$RUNNER_TEMP/operator.yaml"
               cat config/matrix.yaml config/operator-lifecycle.yaml > "$DYNAMIC_CONFIG"
@@ -106,10 +112,10 @@ jobs:
               if [[ $scenario != all ]]; then
                 jq -e --arg name "$scenario" '[.scenarios[].name]==[$name]' "$FRONTEND_TRACE_DIR/result.json"
               fi
-              if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then grep '^REPORT ' "$log.txt" > "$log.report"; fi
+              if [[ $scenario == frontend_reporting || $scenario == frontend_rollout || $scenario == frontend_config ]]; then grep '^REPORT ' "$log.txt" > "$log.report"; fi
             done
             ../bin/evals compare "$dir/go/result.json" "$dir/rust/result.json"
-            if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
+            if [[ $scenario == frontend_reporting || $scenario == frontend_rollout || $scenario == frontend_config ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
             if [[ $scenario == frontend_activity ]]; then
               for side in go rust; do
                 grep '^ACTIVITY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/terminal.txt"

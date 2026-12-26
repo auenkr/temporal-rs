@@ -1,7 +1,7 @@
 name: Frontend S3 archive
 on:
   push:
-    branches: [t3/m5-s3-archive]
+    branches: [t3/m5-s3-archive, wip/m5-frontend-candidate]
     paths: ['rust/**', 'evals/**', '.github/workflows/frontend-s3.yml']
   workflow_dispatch:
 permissions:
