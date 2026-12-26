@@ -40,8 +40,8 @@ jobs:
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
           manifest=$(jq -er '.packages[] | select(.name=="scylla" and .version=="1.10.0") | .manifest_path' "$RUNNER_TEMP/metadata.json")
           cp -r "$(dirname "$manifest")" "$RUNNER_TEMP/scylla"
-          patch -d "$RUNNER_TEMP/scylla" --fuzz=0 -p1 < experiments/cassandra-write/scylla.patch
-          patch --fuzz=0 -p1 < experiments/cassandra-write/connector.patch
+          git -C "$RUNNER_TEMP/scylla" apply --unidiff-zero "$PWD/experiments/cassandra-write/scylla.patch"
+          git apply --unidiff-zero --directory=rust experiments/cassandra-write/connector.patch
           cp experiments/cassandra-write/write_probe.rs crates/temporal-matching-cassandra/examples/
           cargo fmt -p temporal-matching-cassandra
           gofmt -w ../evals/matching/testdata/cassandra/write_test.go
