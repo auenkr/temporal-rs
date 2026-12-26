@@ -81,3 +81,18 @@ Run `51949455869` stopped at compilation on a stray character in the preflight c
 | Go → Rust | 160618502770 | `01a2b268-fd2f-7e62-9bf8-b9a0da8d9168` | `01a2b269-3447-7c32-8ecf-dd63eabe0340` |
 | Rust → Go | 160618502830 | `01a2b269-7b56-7b6f-a6f6-204b29451302` | `01a2b269-ba8c-7b9c-88de-ed69d1abd274` |
 | Rust → Rust | 160618502680 | `01a2b26a-1f8e-7151-89a2-2e524f49b4d9` | `01a2b26a-6298-7291-b6f8-b1734e7d816a` |
+
+## Destination quorum loss with a live replication consumer
+
+Run `51951066928` passed 4/4 on attempt 1 at `d788228e283c446cf609fa2f3aa2802fe0b2c0bc`. The Go and Rust production trees match `e5abe9821`. Dispatch `namespace-smoke.yml` with `global_restore=true matching_rf3=true matching_quorum=true` on disposable Actions runners. The source uses a separate RF1 Cassandra container at `172.29.48.14` so it retains publication and acknowledgment access. Only the destination uses the three-node RF3 cluster. Both use PostgreSQL visibility. Frontend, History and both live Workers are pinned Go.
+
+After blue reached all caches and both primary stores, the fixture paused destination db2 and db3. It decoded green, duplicate green and stale blue from the source queue in order. Every destination LOCAL_QUORUM read timed out and the standby Worker logged a failure for the specific queue. Both legacy and JSON source acknowledgments still read 1 with high watermark 4. Only then did the fixture resume both nodes. The first matching root and ALL disk snapshot was blue version 1 in every job. The fixture issued no compensating update. The Worker recovered through 4, green matched the full persisted protobuf and local version on each side and all twelve loaded caches, and both persisted and admin DLQs were empty. After promotion the green poll returned the exact workflow and run, followed by a terminated PostgreSQL visibility row.
+
+| Matching pair | Job | Worker log artifact | First delivery error | Dispatched run |
+| --- | --- | --- | --- | --- |
+| Go → Go | 160622889917 | 17913313591 | UpdateTaskQueueUserData deadline | `01a2b27a-ba39-7686-b71d-d6cf99154acd` |
+| Go → Rust | 160622889905 | 17913073649 | context deadline | `01a2b27a-768e-779b-8121-7d6459d5157e` |
+| Rust → Go | 160622889916 | 17913952255 | UpdateTaskQueueUserData timed out after one response | `01a2b27b-7313-788f-8b42-7a8c6b641d7d` |
+| Rust → Rust | 160622889684 | 17914055568 | context deadline | `01a2b279-7702-7c53-a90d-c69af0e3b543` |
+
+A deadline alone leaves the write outcome unknown. The first consistent readback distinguishes the observed old and new states. A green readback could include an automatic retry, and ALL can repair replicas. These runs establish eventual convergence and retention of the newest routing update, without attributing an individual mutation to a specific attempt. The acknowledgment is sampled during the outage and after recovery. This covers a temporary destination pause with intact volumes, not a prolonged outage beyond the Worker retry budget, source quorum loss or a namespace lookup fault.
