@@ -727,3 +727,13 @@ right winners. Full CI 51871917770 passed. This covers caller-side reply
 loss after Frontend success on PostgreSQL. It does not inject a database
 COMMIT transport failure or a Matching-to-Frontend disconnect. No server
 changes were required.
+
+## Routing recovery on 04cbaf5f (2026-12-26)
+
+`wip/m4-routing-main` merges 53231107 into 04cbaf5f at bc3c22d0.
+The temporary randomized sketch diagnostic add7373f stays isolated.
+Matching 51881901682 passed. Five iterations per side produced 30 graceful
+handoffs in 51885211353, 30 interrupted writes rolled back to version 2 in
+51883795976 and 30 committed writes recovered at version 3 after reply loss
+in 51881904585. These use the disposable single-partition PostgreSQL setup.
+Full CI 51881898669 passed on bc3c22d0 including all eight Worker controls.
