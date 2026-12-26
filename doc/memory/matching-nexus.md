@@ -47,7 +47,38 @@ subtract elapsed time before truncating to milliseconds, and leave malformed
 headers untouched. Translate missing reply registrations at the Nexus boundary
 so queries retain their own error behavior.
 
-This does not establish multi-host forwarding, endpoint owner reload after
-restart, external transport, worker deployment routing, or metrics parity.
 The trace checks caller-visible gRPC statuses, not internal server receipt;
 the payload and table assertions are independent of that trace.
+
+## Multi-host and restart control
+
+Actions 51941924902 passed `matching_nexus_hosts` once per implementation at
+`4f719facdb0817449cf374aa58e69d9235fa1f2f`. Only the primary Matching
+implementation changes. The peer, Frontend, History and Worker stay pinned Go.
+Matching 51941974340 passed clippy, component tests, reference and SQLite,
+MySQL and PostgreSQL backlog checks at the same SHA.
+
+- Restart the sole Matching process against the same PostgreSQL store. Verify
+  its PID and executable, compare the complete external endpoint entry and
+  table version, and re-read the Nexus CURRENT deployment, routing config and
+  queue version. The loopback fixture receives one POST to `/completion/capture`
+  with a request ID and JSON input. Describe returns the completed result.
+  Go History performs the HTTP transport; this is not a Rust HTTP client test.
+- An unversioned poll competes with CURRENT polls for success and failure.
+  Check worker requests, tokens, dispatch outcomes and duplicate NotFound.
+  M4's Nexus handler counters from `17f581fc` coexist with the prior reply
+  translation. Live `nexus_task_requests` samples on both primaries: 3 polls,
+  2 completed and 2 failed replies including duplicates, noninternal with
+  `_unknown_` client. Run 51940506352 exposed a harness assumption: Tally
+  converts namespace hyphens to underscores. Background internal polls vary
+  with scrape time and are not asserted.
+- Use M6's peer helper from `b392ba91`. Wait for History's two-host resolver,
+  one endpoint reader and one Aborted nonowner, and both Matching resolvers
+  agreeing on split Nexus root/child keys. In each owner orientation forward
+  a child dispatch to a root poll and a child poll to a root dispatch. Verify
+  responses and late rejection at the root. Delete through the endpoint owner
+  and verify the empty table and version increment.
+
+This covers clean restart and peer join, not a kill during a pending request,
+Rust-only peer pairs, deployment ramping, or asynchronous external callbacks.
+No additional Matching behavior divergence appeared in this control.
