@@ -247,9 +247,24 @@ impl WorkflowApi {
                 && batches[0].len() == 1
                 && first.event_type() == EventType::WorkflowTaskStarted
                 && successor.history.is_empty();
-        if former && !redrive && ns.active_cluster_name() == source && !reset_start {
-            // After A -> B -> A, restarting A may replay A's first epoch
-            // from its persisted cursor. This path must never write history.
+        // After A -> B -> A, B can replay a reset termination already stored
+        // on A before failback. Only a single post-fork close is eligible for
+        // this read-only proof. Missing or different history must stop the ack.
+        let reset_close = former
+            && !direct
+            && ns.active_cluster_name() == local
+            && successor.history.is_empty()
+            && first.event_id == last.event_id
+            && first.event_type() == EventType::WorkflowExecutionTerminated
+            && task.base_execution_info.as_ref().is_some_and(|base| {
+                first.event_id > base.lowest_common_ancestor_event_id.saturating_add(1)
+            });
+        if reset_close {
+            let base = task.base_execution_info.as_ref().unwrap();
+            reset::validate(base, &key, &history, first, None)?;
+        }
+        if reset_close || (former && !redrive && ns.active_cluster_name() == source && !reset_start) {
+            // This also covers A replaying its own first epoch to B.
             return backfill::verify_replay(
                 shard.as_ref(),
                 &key,
