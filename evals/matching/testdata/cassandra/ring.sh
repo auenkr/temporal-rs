@@ -30,6 +30,7 @@ case "$1" in
       docker exec "m1-db$n" cqlsh -e 'describe cluster'
     done
     if [[ ${RPC_QUORUM:-} == true ]]; then
+      if [[ ${EVALS_SCENARIO:-} != quorum_rpc ]]; then exit 0; fi
       # Three JVMs share a runner. Allow the first Paxos writes to finish during startup.
       for n in 1 2 3; do
         docker exec "m1-db$n" nodetool settimeout cascontention 8000

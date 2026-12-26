@@ -183,6 +183,19 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err := committed("blue"); err != nil {
 		return err
 	}
+	rf3 := os.Getenv("MATCHING_RF3") == "true"
+	if os.Getenv("MATCHING_DEST_QUORUM") == "true" {
+		green, err := destinationQuorum(ctx, a, b, blue)
+		if err != nil {
+			return err
+		}
+		return promoteQueue(ctx, a, b, name, green, false)
+	}
+	if rf3 {
+		if err := changeQueueRing(ctx, "loss"); err != nil {
+			return err
+		}
+	}
 	// The dedicated standby Worker is the only namespace queue consumer we stop.
 	worker := standby.peers[0]
 	standby.peers[0] = nil
@@ -260,6 +273,11 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 		return err
 	}
 	fmt.Println("standby propagation recovered on all six loaded partitions and disk")
+	return promoteQueue(ctx, a, b, name, green, rf3)
+}
+
+func promoteQueue(ctx context.Context, a, b queueReplica, name string, green *p.TaskQueueUserData, restoreReplica bool) error {
+	active, standby := a.restoreCluster, b.restoreCluster
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
 		return err
 	}
@@ -272,6 +290,20 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	}); err != nil {
 		return err
 	}
+	if err := b.dispatchGreen(ctx, name); err != nil {
+		return err
+	}
+	if !restoreReplica {
+		return nil
+	}
+	if err := changeQueueRing(ctx, "recovery"); err != nil {
+		return err
+	}
+	return verifyReturnedReplica(ctx, a, b, name, green)
+}
+
+func (b queueReplica) dispatchGreen(ctx context.Context, name string) error {
+	standby, q := b.restoreCluster, b.queue
 	req := &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: uuid.NewString(), RequestId: uuid.NewString(), WorkflowType: &common.WorkflowType{Name: "routing"}, TaskQueue: &tq.TaskQueue{Name: q}, WorkflowTaskTimeout: durationpb.New(30 * time.Second)}
 	var run *wf.StartWorkflowExecutionResponse
 	if err := awaitRestore(ctx, "started on promoted standby", func(ctx context.Context) error {

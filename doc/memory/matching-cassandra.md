@@ -75,3 +75,7 @@ use ordinary classic queues; fair-store interoperability is exercised
 directly through both languages' persistence managers.
 
 Live global queue coverage is recorded in [Matching replication](matching-replication.md#cassandra-primary-with-postgresql-visibility). Actions 51945023434 and 51946305388 cover all four Matching language directions with Cassandra primary and PostgreSQL visibility, including consumer recovery and an isolated delayed partition.
+
+For two global Temporal clusters on a shared three-node RF3 ring, see [replica loss, rejoin and reverse publication](matching-replication.md#global-matching-during-loss-and-return-of-a-cassandra-replica).
+
+[Destination quorum loss with live replication](matching-replication.md#destination-quorum-loss-with-a-live-replication-consumer) isolates the source Cassandra store and records both acknowledgment formats, readback and dispatch.
