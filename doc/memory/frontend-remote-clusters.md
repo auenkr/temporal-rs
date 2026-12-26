@@ -6,7 +6,7 @@ The first lookup must use the supplied gRPC address. A name-based client require
 
 The initial pair passed `51992400479` on `e687f3b96`. The stronger follow-up changes only the eval. It compares Workflow `GetClusterInfo` to Admin `DescribeCluster`, creates and updates through opposite APIs, reads both `ListClusters` views, removes unused links, recreates them, and verifies the replicated namespace via Workflow `RegisterNamespace` and `DescribeNamespace`. It checks `FailedPrecondition` and the retained rows after Admin and Operator `RemoveRemoteCluster`. Only invalid metadata controls use a synthetic local Admin responder. Successful `AddOrUpdateRemoteCluster` calls always target a real peer.
 
-Scope is plaintext loopback gRPC and PostgreSQL. This does not establish client certificate behavior, audit event parity, concurrent conflicting writers, or a production failover workload.
+The initial comparison used plaintext loopback gRPC and PostgreSQL. This does not establish client certificate behavior, audit event parity, concurrent conflicting writers, or a production failover workload.
 
 ## Paired results
 
@@ -18,3 +18,21 @@ Actions `51993291219` passed both jobs at `8918c7062deb8645eec22d4bb6496cf819271
 | Rust | 160756294149 | `eca00831-2d9c-4c25-90c6-c5e932c05f73` |
 
 Each namespace listed `active` as owner and both `active` and `standby` as members. The Rust clusters had distinct IDs `3e6d8f44-22ed-42dc-ace8-10d7ad7ddc08` and `184dd0f2-05de-4e33-ac8f-6a129a2ba89a`, four shards each and initial versions 1 and 2. Each API rejected a self-upsert and eight invalid peer descriptions with `InvalidArgument`. The cases changed the immutable ID, changed the increment, supplied zero or nonmultiple shards, disabled global namespaces, collided with the local initial version, reached the increment upper bound, or omitted the name. Both listings retained the original identity and policy after every rejection.
+
+## Outbound discovery trust and concurrent policy updates
+
+The same `global_restore=true frontend_bootstrap=true` selector at `6e9b7d55aa7b79d41259d86fde79cad6dba7bd70` passed all three jobs in `52002519203`. Production code is unchanged from `d891d809a`. The runner generates one-day certificates under a private temporary directory. The active Frontend looks up the remote through a TLS gateway on `127.0.0.2` or an mTLS gateway on `127.0.0.3`. Each forwards `DescribeCluster` to the real standby. Both APIs negotiated `cluster.test` and the mutual case verified the client chain and `caller.test`. Wrong SAN, foreign CA and absent client credentials all returned `Unavailable` with zero calls reaching the handler and no change to the PostgreSQL protobuf or row version. Go and Rust transport diagnostics and handshake retry counts differ. The comparison checks wire codes and effects. The public harness connections and the gateway-to-standby hop remain plaintext. This does not test native Frontend listener mTLS or certificate rotation.
+
+Run `52001337228` caught an unregistered gateway service. After registration, `52001900973` disproved the one-success assumption on both servers. Go's Frontend retries Internal and Unavailable handler errors. To test this deterministically, the final fixture holds the PostgreSQL standby row until two writers are blocked at `SELECT FOR UPDATE`. A disposable transactional trigger records every committed row. Admin wrote versions 7 and 8 and Operator wrote 9 and 10. Both requests in each race succeeded. Both opposing connection/replication policies were committed once each. The final full row equaled the second commit. The order varies. The standby identity stayed `026ae315-bf21-429d-8f5d-aff68b5cf9d8` for Rust and `2d5ef671-1898-4a92-93b3-fb380705c9a7` for Go. This covers updates of an existing identity, with changed IDs separately rejected.
+
+### Paired completed RPCs
+
+Go job `160785879565` uploaded `bootstrap-trace-bootstrap-go` (17933750893). Rust job `160785879219` uploaded `bootstrap-trace-bootstrap-rust` (17933467591). Each artifact has separate `7233` and `8233` directories with `target.json` and `calls.tsv`. The process check follows the M5/M6 proof format, verifying executable, arguments, PID and listener inode before and after. The unary interceptor checks the actual gRPC peer at completion. The rows contain `frontend_bootstrap`, the full method path and the wire code separated by tabs. Pair job `160788133487` requires identical method/code sets and paired OK for each requested method on each port. Counts below matched exactly on this run. Cache visibility retries can change counts on future runs.
+
+| Service and method | 7233 OK per side | 7233 errors per side | 8233 OK per side | 8233 errors per side |
+| --- | ---: | --- | ---: | --- |
+| Operator AddOrUpdateRemoteCluster | 8 | 9 InvalidArgument, 3 Unavailable | 2 | 1 InvalidArgument |
+| Operator ListClusters | 31 | none | 9 | none |
+| Operator RemoveRemoteCluster | 1 | 1 FailedPrecondition, 2 NotFound | 1 | 1 FailedPrecondition, 2 NotFound |
+| Admin AddOrUpdateRemoteCluster | 7 | 9 InvalidArgument, 3 Unavailable | 3 | 1 InvalidArgument |
+| Admin RemoveRemoteCluster | 2 | 1 FailedPrecondition | 2 | 1 FailedPrecondition |
