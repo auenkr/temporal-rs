@@ -42,7 +42,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: rename_rpc
-      RENAME_CONFIG: ${{ runner.temp }}/rename.yaml
+      RENAME_CONFIG: ${{ github.workspace }}/rename.yaml
       DYNAMIC_CONFIG: config/matrix.yaml
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
