@@ -1,5 +1,7 @@
 //! Namespace restore orchestration from `service/worker/restorenamespace`.
 //! Only register on queues where both restore activities are served.
+pub mod activities;
+
 use serde::{Deserialize, Serialize};
 use temporal_common::timestamp::to_proto_duration;
 use temporal_proto::temporal::api::common::v1::{Memo, RetryPolicy};

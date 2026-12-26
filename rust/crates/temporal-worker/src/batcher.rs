@@ -3,6 +3,7 @@
 
 mod activity;
 mod admin;
+pub(crate) use admin::archetype_id;
 mod operations;
 mod pages;
 mod reset;
