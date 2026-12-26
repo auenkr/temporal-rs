@@ -106,7 +106,7 @@ func (f *restoreFixture) ListWorkflowExecutions(ctx context.Context, r *workflow
 	case bytes.Equal(r.NextPageToken, []byte{0, 255, 3}):
 		f.record("second")
 		f.mu.Lock()
-		cut := f.scenario == "recovery" && !f.cut
+		cut := f.interrupt() && !f.cut
 		f.cut = true
 		f.mu.Unlock()
 		if cut {
@@ -200,7 +200,7 @@ func (p *restorePeer) CloseNamespaceRestore(_ context.Context, r *adminservice.C
 		return nil, fmt.Errorf("bad close %v", r)
 	}
 	p.f.record(p.cluster + "/" + r.State.String())
-	if p.f.scenario == "recovery" {
+	if p.f.interrupt() {
 		p.f.mu.Lock()
 		p.f.closed = true
 		p.f.mu.Unlock()
@@ -263,24 +263,48 @@ func (a restoreAdmin) CloseNamespaceRestore(ctx context.Context, r *adminservice
 	return a.peer.CloseNamespaceRestore(ctx, r)
 }
 
+func (f *restoreFixture) interrupt() bool {
+	return f.scenario == "recovery" || f.scenario == "swap"
+}
+
+// Wait for History to commit the failure as well as the heartbeat. Stopping
+// the first poller earlier would test a timeout instead of a retry handoff.
+func (f *restoreFixture) waitForRetry(t *testing.T, ctx context.Context, runID, owner string) time.Time {
+	t.Helper()
+	for {
+		d, err := f.client.DescribeWorkflowExecution(ctx, f.id, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range d.PendingActivities {
+			if a.Attempt < 2 {
+				continue
+			}
+			if a.ActivityType.GetName() != restore.RefreshExecutionsActivityName || a.Attempt != 2 || a.State != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED || a.LastWorkerIdentity != owner || a.LastFailure == nil {
+				t.Fatalf("unexpected retry from %s: %v", owner, a)
+			}
+			var hb restore.RefreshHeartbeat
+			if err := sdk.PreferProtoDataConverter.FromPayloads(a.HeartbeatDetails, &hb); err != nil || !bytes.Equal(hb.PageToken, []byte{0, 255, 3}) || hb.ListingDone || hb.ProcessedCount != 2 || hb.TotalEstimate != 4 || hb.SkippedCount != 0 || hb.RefreshStartTime.IsZero() {
+				t.Fatalf("invalid retry checkpoint %+v: %v", hb, err)
+			}
+			return hb.RefreshStartTime
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Client, command func(...string) *exec.Cmd) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Fatal("requires disposable Actions server")
 	}
-	for _, scenario := range []string{"success", "recovery", "superseded", "failover"} {
+	for _, scenario := range []string{"success", "recovery", "swap", "superseded", "failover"} {
 		for _, rust := range []bool{false, true} {
 			queue := fmt.Sprintf("restore-fixture-%s-rust-activities-%t", scenario, rust)
 			t.Run(queue, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 				defer cancel()
 				f := &restoreFixture{scenario: scenario, client: cli, id: queue}
-				mode := "--restore-only"
-				if rust {
-					mode = "--restore-activities"
-				}
-				cmd := command(mode)
-				cmd.Env = append(cmd.Env, "TASK_QUEUE="+queue)
-				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				env := []string{"TASK_QUEUE=" + queue}
 				for _, name := range []string{"active", "standby"} {
 					l, err := net.Listen("tcp4", "127.0.0.1:0")
 					if err != nil {
@@ -291,35 +315,65 @@ func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Clien
 					adminservice.RegisterAdminServiceServer(s, &restorePeer{f: f, cluster: name})
 					workflowservice.RegisterWorkflowServiceServer(s, f)
 					go func() { _ = s.Serve(l) }()
-					cmd.Env = append(cmd.Env, fmt.Sprintf("RESTORE_%s=%d", name, l.Addr().(*net.TCPAddr).Port))
+					env = append(env, fmt.Sprintf("RESTORE_%s=%d", name, l.Addr().(*net.TCPAddr).Port))
 				}
-				w := worker.New(cli, queue, worker.Options{Identity: "go-restore", LocalActivityWorkerOnly: rust, DisableWorkflowWorker: !rust})
-				if rust {
-					w.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restore.WorkflowName})
-				} else {
-					a := restore.NewActivities(restoreVisibility{f: f}, restoreRegistry{f: f}, restoreBean{f: f}, "active", dynamicconfig.GetIntPropertyFnFilteredByNamespace(100), dynamicconfig.GetIntPropertyFn(1), metrics.NoopMetricsHandler, log.NewNoopLogger(), log.NewNoopLogger())
-					w.RegisterActivityWithOptions(a.RefreshExecutions, activity.RegisterOptions{Name: restore.RefreshExecutionsActivityName})
-					w.RegisterActivityWithOptions(a.CompleteRestore, activity.RegisterOptions{Name: restore.CompleteRestoreActivityName})
+				start := func(useRust, activities bool) func() {
+					if useRust {
+						mode := "--restore-only"
+						if activities {
+							mode = "--restore-activities"
+						}
+						cmd := command(mode)
+						cmd.Env = append(cmd.Env, env...)
+						cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+						if err := cmd.Start(); err != nil {
+							t.Fatal(err)
+						}
+						return func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+					}
+					w := worker.New(cli, queue, worker.Options{Identity: "go-restore", LocalActivityWorkerOnly: !activities, DisableWorkflowWorker: activities})
+					if !activities {
+						w.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restore.WorkflowName})
+					} else {
+						a := restore.NewActivities(restoreVisibility{f: f}, restoreRegistry{f: f}, restoreBean{f: f}, "active", dynamicconfig.GetIntPropertyFnFilteredByNamespace(100), dynamicconfig.GetIntPropertyFn(1), metrics.NoopMetricsHandler, log.NewNoopLogger(), log.NewNoopLogger())
+						w.RegisterActivityWithOptions(a.RefreshExecutions, activity.RegisterOptions{Name: restore.RefreshExecutionsActivityName})
+						w.RegisterActivityWithOptions(a.CompleteRestore, activity.RegisterOptions{Name: restore.CompleteRestoreActivityName})
+					}
+					if err := w.Start(); err != nil {
+						t.Fatal(err)
+					}
+					return w.Stop
 				}
-				if err := w.Start(); err != nil {
-					t.Fatal(err)
-				}
-				defer w.Stop()
-				if err := cmd.Start(); err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+				stopWorkflow := start(!rust, false)
+				defer stopWorkflow()
+				stopActivity := start(rust, true)
+				defer func() { stopActivity() }()
 				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: queue}, restore.WorkflowName, restore.RestoreJobInput{NamespaceID: restoreNS, RestoreID: restoreID, RestoreVersion: 47})
 				if err != nil {
 					t.Fatal(err)
 				}
+				var checkpoint time.Time
+				first, replacement := "go-restore", rustScheduler
+				if rust {
+					first, replacement = replacement, first
+				}
+				if scenario == "swap" {
+					checkpoint = f.waitForRetry(t, ctx, run.GetRunID(), first)
+					stopActivity()
+					stopActivity = func() {}
+					stopActivity = start(!rust, true)
+					t.Logf("refresh retry %s -> %s at %s", first, replacement, checkpoint)
+				}
 				var stats restore.RefreshStats
 				err = run.Get(ctx, &stats)
 				want := "count first active/transient active/transient standby/transient active/gone standby/gone second active/corrupt standby/corrupt active/division standby/division active/" + enumspb.NAMESPACE_RESTORE_STATE_COMPLETED.String()
-				if scenario == "recovery" {
+				if f.interrupt() {
 					want = strings.Replace(want, " second ", " second checkpoint second ", 1)
 				}
-				if scenario == "success" || scenario == "recovery" {
+				if scenario == "success" || f.interrupt() {
+					if scenario == "swap" && !stats.RefreshStartTime.Equal(checkpoint) {
+						t.Fatalf("refresh restarted at %s, checkpoint %s: %v", stats.RefreshStartTime, checkpoint, err)
+					}
 					if err != nil || stats.TotalEstimate != 4 || stats.ProcessedCount != 4 || stats.SkippedCount != 1 || stats.RefreshStartTime.IsZero() {
 						t.Fatalf("stats %+v err %v", stats, err)
 					}
@@ -340,19 +394,26 @@ func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Clien
 					t.Fatalf("got %q want %q", got, want)
 				}
 				h := &historypb.History{}
+				starts := 0
 				it := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 				for it.HasNext() {
 					e, err := it.Next()
 					if err != nil {
 						t.Fatal(err)
 					}
-					if a := e.GetActivityTaskStartedEventAttributes(); a != nil && scenario == "recovery" && a.Attempt != 2 {
-						t.Fatalf("expected checkpoint and lost-close retries on attempt 2: %v", a)
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil && f.interrupt() {
+						starts++
+						if a.Attempt != 2 || a.LastFailure == nil || (scenario == "swap" && a.Identity != replacement) {
+							t.Fatalf("unexpected refresh or lost-close retry: %v", a)
+						}
 					}
 					if e.GetWorkflowTaskFailedEventAttributes() != nil {
 						t.Fatal(e)
 					}
 					h.Events = append(h.Events, e)
+				}
+				if f.interrupt() && starts != 2 {
+					t.Fatalf("expected refresh and completion retries, got %d starts", starts)
 				}
 				replayer := worker.NewWorkflowReplayer()
 				replayer.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restore.WorkflowName})

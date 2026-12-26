@@ -73,3 +73,19 @@ The Go activity trial took 12.11 seconds and Rust took 12.18 seconds.
 This proves same-implementation retry across activity attempts. The
 workflow owner uses the other implementation. A worker process swap in
 the middle of the heartbeat retry remains untested.
+
+### Cross-language activity retry handoff
+
+The two `restore-fixture-swap` cases keep the workflow poller running and replace
+only the activity poller, Go to Rust and Rust to Go. Wait for the scheduled
+second refresh attempt with the first owner's identity and failure in History.
+A heartbeat alone does not prove that the failed attempt has finished. Before
+stopping that owner, decode the persisted binary token `00 ff 03`, two of four
+processed, zero skipped and the original start time. The replacement must keep
+that timestamp, resume page two without recounting or repeating page one, and
+produce the same ordered two-cluster refresh calls and one skipped execution.
+The fixture commits completion but loses its reply. The replacement retries
+completion against completed state with exactly one close in the trace. Both
+retried activities must show the replacement identity on attempt two. Replay
+each history in both languages. These are loopback Actions fixtures only. The
+production Worker still does not poll for restore activities.
