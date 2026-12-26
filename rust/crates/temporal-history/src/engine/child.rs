@@ -251,10 +251,9 @@ impl WorkflowApi {
             return Err(Error::internal("invalid child initiation event"));
         };
         let info = state.execution_info();
-        let request = api::StartWorkflowExecutionRequest {
-            namespace_id: target_namespace_id.clone(),
-            attempt: 1,
-            start_request: Some(StartWorkflowExecutionRequest {
+        let request = temporal_validation::start::history_request(
+            target_namespace_id.clone(),
+            StartWorkflowExecutionRequest {
                 namespace: child.namespace.clone(),
                 workflow_id: target_workflow_id.clone(),
                 workflow_type: a.workflow_type.clone(),
@@ -268,13 +267,14 @@ impl WorkflowApi {
                 workflow_id_reuse_policy: a.workflow_id_reuse_policy,
                 workflow_id_conflict_policy: WorkflowIdConflictPolicy::Fail as i32,
                 retry_policy: a.retry_policy.clone(),
+                cron_schedule: a.cron_schedule.clone(),
                 memo: a.memo.clone(),
                 search_attributes: a.search_attributes.clone(),
                 priority: a.priority.clone(),
                 user_metadata: event.user_metadata.clone(),
                 ..Default::default()
-            }),
-            parent_execution_info: Some(ParentExecutionInfo {
+            },
+            Some(ParentExecutionInfo {
                 namespace_id: parent.namespace_id.clone(),
                 namespace: state.namespace().name().to_owned(),
                 execution: Some(WorkflowExecution {
@@ -289,14 +289,14 @@ impl WorkflowApi {
                 }),
                 ..Default::default()
             }),
-            root_execution_info: Some(RootExecutionInfo {
+            Some(RootExecutionInfo {
                 execution: Some(WorkflowExecution {
                     workflow_id: info.root_workflow_id.clone(),
                     run_id: info.root_run_id.clone(),
                 }),
             }),
-            ..Default::default()
-        };
+            state.now(),
+        );
         lease.release()?;
         Ok(Some(ChildTransfer::Start(Box::new(request))))
     }
