@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -190,7 +191,31 @@ func (q *interopQueue) taskManager() persistence.TaskManager {
 	}
 	store, err := newStore()
 	q.NoError(err)
-	return persistence.NewTaskManager(store, serialization.NewSerializer())
+	manager := persistence.NewTaskManager(store, serialization.NewSerializer())
+	if os.Getenv("SQLITE_PROBE") == "true" {
+		return &leaseProbe{manager}
+	}
+	return manager
+}
+
+type leaseProbe struct {
+	persistence.TaskManager
+}
+
+func (p *leaseProbe) GetTaskQueue(ctx context.Context, req *persistence.GetTaskQueueRequest) (*persistence.GetTaskQueueResponse, error) {
+	start := time.Now()
+	resp, err := p.TaskManager.GetTaskQueue(ctx, req)
+	fmt.Printf("lease %p read %s err=%v\n", p, time.Since(start), err)
+	return resp, err
+}
+
+func (p *leaseProbe) UpdateTaskQueue(ctx context.Context, req *persistence.UpdateTaskQueueRequest) (*persistence.UpdateTaskQueueResponse, error) {
+	start := time.Now()
+	resp, err := p.TaskManager.UpdateTaskQueue(ctx, req)
+	if err != nil || time.Since(start) > 100*time.Millisecond || req.RangeID != req.PrevRangeID {
+		fmt.Printf("lease %p update %d to %d %s err=%v\n", p, req.PrevRangeID, req.RangeID, time.Since(start), err)
+	}
+	return resp, err
 }
 
 func (q *interopQueue) partition() tqid.Partition {
@@ -438,6 +463,7 @@ func testContention(q *interopQueue) {
 	for start := time.Now(); time.Since(start) < 20*time.Second; owners++ {
 		kind := randomOwner()
 		owner := &node{q.newOwner(kind, false), kind}
+		q.t.Logf("owner %d kind=%s start=%s", owners, kind, time.Now())
 		if err := owner.start(); err != nil {
 			// Nobody else takes the lease at this moment.
 			q.NoError(err, "%s owner", kind)
@@ -630,6 +656,16 @@ func (o *goInteropOwner) start() error {
 	o.manager.Start()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if os.Getenv("SQLITE_PROBE") != "true" {
+		return o.manager.WaitUntilInitialized(ctx)
+	}
+	timer := time.AfterFunc(5*time.Second, func() {
+		fmt.Printf("slow Go owner pid=%d\n", os.Getpid())
+		locks, _ := os.ReadFile("/proc/locks")
+		fmt.Printf("locks %s\n", locks)
+		_ = pprof.Lookup("goroutine").WriteTo(os.Stdout, 2)
+	})
+	defer timer.Stop()
 	return o.manager.WaitUntilInitialized(ctx)
 }
 

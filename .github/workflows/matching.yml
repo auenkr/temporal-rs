@@ -7,6 +7,10 @@ on:
     branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      sqlite_probe:
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       selected:
@@ -26,14 +30,14 @@ env:
 
 jobs:
   affected:
-    if: ${{ !inputs.selected }}
+    if: ${{ !inputs.selected && !inputs.sqlite_probe }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-matching temporal-streambatcher temporal-worker-versioning
 
   test:
     needs: affected
-    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: ${{ !inputs.sqlite_probe && !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -57,7 +61,7 @@ jobs:
   # Values that nodes store, exchange or route by, over random inputs.
   reference:
     needs: affected
-    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: ${{ !inputs.sqlite_probe && !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -85,13 +89,14 @@ jobs:
 
   # Go and Rust backlogs that own the same queue in turn.
   backlog:
-    name: backlog on ${{ matrix.database }}
+    name: backlog on ${{ matrix.database }}${{ inputs.sqlite_probe && format(' trial {0}', matrix.trial) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        database: [postgresql, mysql, sqlite]
+        database: ${{ fromJSON(inputs.sqlite_probe && '["sqlite"]' || '["postgresql","mysql","sqlite"]') }}
+        trial: ${{ fromJSON(inputs.sqlite_probe && '[1,2,3]' || '[1]') }}
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
@@ -118,6 +123,8 @@ jobs:
             and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
           echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Test
+        env:
+          SQLITE_PROBE: ${{ inputs.sqlite_probe }}
         run: |
           set -o pipefail
           rust/crates/temporal-matching/reference/backlog_interop.sh ${{ matrix.database }} \
@@ -125,3 +132,8 @@ jobs:
       - name: Summarize
         if: always()
         run: grep -E 'INTEROP|--- (PASS|FAIL|SKIP)' test.log | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && inputs.sqlite_probe
+        with:
+          name: sqlite-contention-${{ matrix.trial }}
+          path: test.log
