@@ -762,3 +762,50 @@ that graceful shutdown issue. Other handoff scenarios retain their shutdown
 and ring removal checks. Separate SDK regression 51878651064 passed all
 144 samples across 16 service combinations without injected crashes.
 Full CI 51876696872 passed including all eight isolated Worker controls.
+
+### Graceful Go History exit after heartbeat acknowledgement
+
+`383a3e5c` combines `bf97edaa` and `438391f4`. The original failure in
+51874547108 occurred with Rust Frontend and Matching. The replacement Go
+History process logged receipt of SIGTERM and `history stopped` two ms
+apart. That message ends History service shutdown, before the remaining
+Fx stop hooks and process exit. The old harness reported `ignored SIGTERM`
+when the child had actually received the signal.
+
+`heartbeat_graceful` keeps History and Worker on Go. Each iteration runs
+two independent heartbeat workflows and uses SIGTERM, ring removal and
+verified replacement for both. The baseline and the Rust Frontend,
+Matching and combined cases use separate databases. Each requires a clean
+exit, a higher shard range, the original checkpoint, stale rejection and
+one completion. `heartbeat_handoff` remains a separate abrupt-loss probe.
+The diagnostic listener runs only on localhost in the focused Go History
+process. A shutdown lasting three seconds writes a goroutine sample beside
+the process log. SIGQUIT after the deadline is diagnostic only and fails
+the run even if the process exits before the final cleanup kill.
+
+On `0de10fea`, 51883973953 passed 40 graceful restarts and four final
+shutdowns in 18–36 ms each. Stress run 51886173393 reproduced the delay
+with Rust Frontend and Go Matching after the all-Go control passed. See
+`rust_frontend-logs/10-history-go.log.stacks` and the 60-second dump in
+`10-history-go.log`. Goroutine 5322 waited at service_resolver.go:154
+while holding listenerLock acquired at line 144. Goroutine 62 on the same
+resolver needed the read lock at line 502 in emitEvent before it could
+return from refreshRingWorker and run shutdownWG.Done. The pinned Go
+resolver waits one minute before warning and releasing the lock. The
+harness killed the process at exactly that deadline. This identifies a Go
+membership shutdown race and a harness deadline collision. It does not
+establish which event triggered the original run, which had no stacks.
+
+`ea67d165` allows 75 seconds only for Go History to exit after SIGTERM.
+The pinned Go runtime and Rust services are unchanged. Forced termination
+always fails the graceful check. The change allows the upstream resolver's
+own timeout to elapse and does not eliminate its lock contention.
+
+On `ea67d165`, Actions 51889124765 passed 20 iterations per combination
+(160 restarts and four final exits, maximum 29.82 ms). Actions 51893443309
+passed 30 more per combination (240 restarts and four final exits, maximum
+43.45 ms). All 408 SIGTERM records show exit status zero. Neither run
+encountered the rare lock wait, so natural exit after the resolver's
+one-minute warning remains unobserved. Crash control 51889127820 passed
+16 recoveries across eight combinations independently. Full CI 51889130890
+passed including the eight isolated Worker comparisons.
