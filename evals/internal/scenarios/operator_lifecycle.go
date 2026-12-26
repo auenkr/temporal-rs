@@ -170,6 +170,17 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if controlID == "" || control.GetNamespaceInfo().GetState() != enums.NAMESPACE_STATE_REGISTERED {
 		return fmt.Errorf("invalid control namespace %v", control)
 	}
+	controlRuns, err := startOperatorRuns(ctx, e)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	firstRuns, err := seedOperatorRuns(ctx, name)
+	if err != nil {
+		return fmt.Errorf("first target: %w", err)
+	}
+	if err := verifyOperatorStorage(ctx, id, 2); err != nil {
+		return err
+	}
 	deleted, err := api.DeleteNamespace(ctx, &op.DeleteNamespaceRequest{Namespace: name, NamespaceDeleteDelay: durationpb.New(2 * time.Second)})
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)
@@ -200,6 +211,14 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if len(otherID) < 5 {
 		return fmt.Errorf("missing second namespace ID")
 	}
+	secondRuns, err := seedOperatorRuns(ctx, other)
+	if err != nil {
+		return fmt.Errorf("second target: %w", err)
+	}
+	if err := verifyOperatorStorage(ctx, otherID, 2); err != nil {
+		return err
+	}
+	prior := map[string]operatorRuns{id: firstRuns, otherID: secondRuns}
 	byID, err := api.DeleteNamespace(ctx, &op.DeleteNamespaceRequest{NamespaceId: otherID})
 	if err != nil || byID.GetDeletedNamespace() != other+"-deleted-"+otherID[:5] {
 		return fmt.Errorf("delete by ID returned %v %v", byID, err)
@@ -221,6 +240,9 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 		if err := verifyNamespaceRows(ctx, target.oldID, target.renamed, target.original, ""); err != nil {
 			return err
 		}
+		if err := verifyOperatorStorage(ctx, target.oldID, 0); err != nil {
+			return err
+		}
 		if err := e.registerNamespace(ctx, target.original); err != nil {
 			return fmt.Errorf("reuse %s: %w", target.original, err)
 		}
@@ -238,11 +260,27 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 		if err := verifyNamespaceRows(ctx, target.oldID, target.renamed, target.original, newID); err != nil {
 			return err
 		}
+		if err := verifyOperatorReuse(ctx, target.original, prior[target.oldID]); err != nil {
+			return fmt.Errorf("reuse %s: %w", target.original, err)
+		}
 		fmt.Printf("operator_lifecycle removed %s reused %s old=%s new=%s\n", target.renamed, target.original, target.oldID, newID)
 	}
 	untouched, err := describe(e.Namespace)
 	if err != nil || untouched.GetNamespaceInfo().GetId() != controlID || untouched.GetNamespaceInfo().GetState() != enums.NAMESPACE_STATE_REGISTERED {
 		return fmt.Errorf("unrelated namespace changed: %v %v", untouched, err)
+	}
+	if err := verifyOperatorVisibility(ctx, svc, e.Namespace, controlRuns); err != nil {
+		return err
+	}
+	if err := verifyOperatorStorage(ctx, controlID, 2); err != nil {
+		return err
+	}
+	if err := e.Client.SignalWorkflow(ctx, operatorOpen, controlRuns[operatorOpen], finishSignal, "intact"); err != nil {
+		return err
+	}
+	var result string
+	if err := e.Client.GetWorkflow(ctx, operatorOpen, controlRuns[operatorOpen]).Get(ctx, &result); err != nil || result != "intact" {
+		return fmt.Errorf("control result %q %v", result, err)
 	}
 	fmt.Printf("operator_lifecycle control intact %s %s\n", e.Namespace, controlID)
 	return nil
@@ -271,10 +309,11 @@ func verifyReclamation(ctx context.Context, svc wf.WorkflowServiceClient, rename
 			return fmt.Errorf("unexpected reclaim close %v", closeEvent)
 		}
 		var stats struct {
-			NamespaceDeleted bool
-			DeleteErrorCount int
+			NamespaceDeleted   bool
+			DeleteSuccessCount int
+			DeleteErrorCount   int
 		}
-		if err := json.Unmarshal(result[0].Data, &stats); err != nil || !stats.NamespaceDeleted || stats.DeleteErrorCount != 0 {
+		if err := json.Unmarshal(result[0].Data, &stats); err != nil || !stats.NamespaceDeleted || stats.DeleteSuccessCount != 2 || stats.DeleteErrorCount != 0 {
 			return fmt.Errorf("unexpected reclaim result %s %v", result[0].Data, err)
 		}
 		fmt.Printf("operator_lifecycle reclaim %s %s\n", renamed, result[0].Data)
