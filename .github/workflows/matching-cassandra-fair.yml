@@ -43,7 +43,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: fair_cassandra
-      DYNAMIC_CONFIG: matching/testdata/fair/config.yaml
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/matching/testdata/fair/config.yaml
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
