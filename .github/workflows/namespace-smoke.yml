@@ -182,6 +182,19 @@ jobs:
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
+      - name: Compare OpenAPI host quota on disposable Frontends
+        if: matrix.peers == 'go' && !inputs.nexus_history
+        working-directory: evals
+        env:
+          DBNAME: temporal_openapi
+          VISIBILITY_DBNAME: temporal_visibility_openapi
+          NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
+          OPENAPI_QUOTA: "true"
+        run: |
+          scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/openapi-quota.yaml"
+          printf "frontend.rps:\n  - value: 1\n" > "$DYNAMIC_CONFIG"
+          ../bin/evals namespace-smoke
       - name: Compare HTTP completions after swapping Frontend and History
         if: matrix.peers == 'go' && inputs.nexus_history
         working-directory: evals

@@ -42,14 +42,21 @@ func namespaceSmoke() (err error) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	logDir := filepath.Join(os.Getenv("RESULTS"), "namespace-logs")
+	if os.Getenv("OPENAPI_QUOTA") == "true" {
+		logDir = filepath.Join(logDir, "openapi-quota")
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("NAMESPACE_FRONTEND")},
-		Impl:     impl, Env: env, LogDir: filepath.Join(os.Getenv("RESULTS"), "namespace-logs"),
+		Impl:     impl, Env: env, LogDir: logDir,
 	})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("OPENAPI_QUOTA") == "true" {
+		return openAPIQuota(ctx,c)
+	}
 	if os.Getenv("NEXUS_HISTORY_SWAP") == "true" {
 		return nexusHistorySwap(ctx, c)
 	}
