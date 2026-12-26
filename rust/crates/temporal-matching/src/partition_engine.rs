@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use temporal_common::tqid::{Partition, PartitionKey};
 use temporal_namespace::{Lookup, Namespace, Registry};
-use temporal_persistence::manager::metadata::MISSING_INDEXED_NAMESPACE;
+use temporal_persistence::manager::metadata::{MISSING_INDEXED_NAMESPACE, NAMESPACE_ID_QUERY};
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -14,12 +14,16 @@ use crate::lock;
 use crate::unload::UnloadCause;
 use crate::user_data::task_queue_closed;
 
-// Go reports a missing namespace on a cold ID read during a two-write rename.
+// Go's getNamespaceByIDPersistence hides failed cold ID queries as well as
+// split renames. Only translate those errors here, before queue initialization.
 // Keep this translation outside the registry so History sees the storage error
 // and a subsequent read can recover immediately without a negative cache entry.
 fn admission_error(id: &str, error: Error) -> Error {
     match (error.kind(), error.message()) {
         (ErrorKind::Unavailable, MISSING_INDEXED_NAMESPACE) => Error::namespace_not_found(id),
+        (ErrorKind::Unavailable, message) if message.starts_with(NAMESPACE_ID_QUERY) => {
+            Error::namespace_not_found(id)
+        }
         _ => error,
     }
 }
@@ -211,12 +215,19 @@ mod tests {
     use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 
     #[test]
-    fn only_split_index_changes_admission_status() {
+    fn only_index_failures_change_admission_status() {
         assert_eq!(
             admission_error("id", Error::unavailable(MISSING_INDEXED_NAMESPACE)),
             Error::namespace_not_found("id")
         );
+        let failure = format!("{NAMESPACE_ID_QUERY}unavailable replicas");
+        assert_eq!(
+            admission_error("id", Error::unavailable(failure.clone())),
+            Error::namespace_not_found("id")
+        );
         for error in [
+            Error::invalid_argument(failure),
+            Error::unavailable("GetTaskQueueData: unavailable replicas"),
             Error::unavailable("namespace index mismatch"),
             Error::unavailable("storage offline"),
             Error::invalid_argument(MISSING_INDEXED_NAMESPACE),

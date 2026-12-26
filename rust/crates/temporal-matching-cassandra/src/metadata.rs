@@ -8,7 +8,7 @@ use scylla::response::{PagingState, PagingStateResponse};
 use scylla::statement::batch::Batch;
 use scylla::statement::unprepared::Statement;
 use scylla::value::{CqlValue, Row};
-use temporal_persistence::manager::metadata::MISSING_INDEXED_NAMESPACE;
+use temporal_persistence::manager::metadata::{MISSING_INDEXED_NAMESPACE, NAMESPACE_ID_QUERY};
 use temporal_persistence::store::MetadataStore;
 use temporal_persistence::types::*;
 use temporal_persistence::{DataBlob, PersistenceError, Result};
@@ -74,7 +74,7 @@ impl CassandraMetadata {
             .session
             .query_unpaged("SELECT name FROM namespaces_by_id WHERE id=?", (id,))
             .await
-            .map_err(unavailable)?;
+            .map_err(|error| unavailable(format!("{NAMESPACE_ID_QUERY}{error}")))?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         Ok(rows
             .maybe_first_row::<(String,)>()

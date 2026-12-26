@@ -78,7 +78,7 @@ func QuorumRPC(impl string) Scenario {
 				if p.cache == "loaded" {
 					return err
 				}
-				if code == codes.Unavailable && !missing {
+				if p.cache == "warm" && code == codes.Unavailable && !missing {
 					return nil
 				}
 				if p.cache == "cold" && code == codes.NotFound && missing {
