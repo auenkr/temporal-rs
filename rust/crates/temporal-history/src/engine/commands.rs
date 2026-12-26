@@ -576,7 +576,11 @@ impl Commands<'_> {
         let target = self
             .limits
             .external
-            .target(self.state, &self.shard.services().namespaces, &command.namespace)
+            .target(
+                self.state,
+                &self.shard.services().namespaces,
+                &command.namespace,
+            )
             .await;
         let namespace_id = check(cause, target)?;
         attributes::child(self.state, &mut command, self.limits)?;
