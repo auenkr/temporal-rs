@@ -156,3 +156,10 @@ jobs 160338560261 and 160338560389 all passed. At 23:10:43.360 UTC job
 published fork. At 23:10:47.109 Go PID 6609 had replayed on stream 5 with
 seven events, two signals, no duplicates and both cursors 1048615 past marker
 1048613. No schema migration or change to the pinned Go server was needed.
+
+Full CI 51860905946 passed on 5cba9a7f. Job 160339155676 logged 330 passing
+comparison rows across 15 swaps plus the 22 baseline scenarios (352/352).
+Persistence 51861023408 passed the pinned Go suites against PostgreSQL, MySQL
+and SQLite. Those suites cover the ordinary store interfaces. The explicit
+new transaction proofs are the SQLite fence test and the two live crash
+matrices above.
