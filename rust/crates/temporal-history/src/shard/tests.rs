@@ -101,6 +101,7 @@ enum Plan {
 
 #[derive(Default)]
 struct Rows {
+    bump_record_on_history_read: bool,
     history: Vec<types::AppendHistoryNodesRequest>,
     /// The current run.
     snapshot: Option<types::WorkflowSnapshot>,
@@ -681,6 +682,12 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
+        {
+            let mut rows = self.rows();
+            if std::mem::take(&mut rows.bump_record_on_history_read) {
+                rows.snapshot.as_mut().unwrap().db_record_version += 1;
+            }
+        }
         let mut nodes: Vec<_> = self
             .rows()
             .history
@@ -777,6 +784,7 @@ impl Random {
 #[derive(Default)]
 struct Namespaces {
     bad_binary: Mutex<Option<String>>,
+    archival: Mutex<Option<pb::NamespaceConfig>>,
 }
 
 #[async_trait]
@@ -819,7 +827,7 @@ impl NamespacePersistence for Namespaces {
                             binaries: [(checksum, info)].into(),
                         }
                     }),
-                    ..Default::default()
+                    ..lock(&self.archival).clone().unwrap_or_default()
                 }),
                 replication_config: Some(pb::NamespaceReplicationConfig {
                     active_cluster_name: active_cluster.into(),

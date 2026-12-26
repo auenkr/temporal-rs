@@ -54,14 +54,21 @@ fn command_type(attributes: &Attributes) -> CommandType {
 
 impl Run {
     async fn start(change: impl FnOnce(&mut frontend::StartWorkflowExecutionRequest)) -> Self {
-        let host = Host::new().await;
+        Self::start_with(Host::new().await, Default::default(), change).await
+    }
+
+    async fn start_with(
+        host: Host,
+        settings: crate::workflow::mutable_state::Settings,
+        change: impl FnOnce(&mut frontend::StartWorkflowExecutionRequest),
+    ) -> Self {
         let shard: Arc<dyn ShardContext> = host.shard().await;
         let client = temporal_dynamicconfig::StaticClient::default();
         let api = WorkflowApi::new(
             &shard,
             Cache::new(SHARD, 8, Duration::HOUR),
             Collection::new(Arc::new(client)),
-            |_| Default::default(),
+            move |_| settings.clone(),
         );
         let mut start = frontend::StartWorkflowExecutionRequest {
             workflow_id: "wf".into(),
@@ -397,6 +404,81 @@ async fn deletion_waits_for_the_close_task() {
             }
         )
     });
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires disposable archival directory"]
+async fn archive_task_guards_on_shard() {
+    use temporal_config::{ARCHIVAL_ENABLED, ArchivalTarget, ArchiverProvider, FilestoreArchiver};
+    use temporal_persistence::archival::HistoryProvider;
+    use temporal_proto::temporal::api::enums::v1::ArchivalState;
+
+    let root = std::path::PathBuf::from(std::env::var_os("ARCHIVE_DIR").unwrap());
+    for visibility in [false, true] {
+        let host = Host::with(FakeStore::new(), |services| {
+            services.categories.add(Category::ARCHIVAL);
+        })
+        .await;
+        let output = root.join(format!("shard-{visibility}"));
+        *lock(&host.namespace_store.archival) = Some(pb::NamespaceConfig {
+            history_archival_state: ArchivalState::Enabled.into(),
+            history_archival_uri: format!("file://{}", output.display()),
+            visibility_archival_state: ArchivalState::Enabled.into(),
+            ..Default::default()
+        });
+        let settings = crate::workflow::mutable_state::Settings {
+            history_archival_configured: true,
+            visibility_archival_configured: visibility,
+            ..Default::default()
+        };
+        let mut run = Run::start_with(host, settings, |_| {}).await;
+        let target = ArchivalTarget {
+            state: ARCHIVAL_ENABLED.into(),
+            provider: Some(ArchiverProvider {
+                filestore: Some(FilestoreArchiver {
+                    file_mode: "0600".into(),
+                    dir_mode: "0700".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let provider = HistoryProvider::register(&target).unwrap();
+        run.api = run.api.with_history_provider(provider);
+        let complete = CompleteWorkflowExecutionCommandAttributes::default();
+        run.complete_task(Attributes::CompleteWorkflowExecutionCommandAttributes(
+            complete,
+        ))
+        .await;
+        let task = run.task(Category::ARCHIVAL, |kind| {
+            matches!(kind, TaskKind::ArchiveExecution { .. })
+        });
+        let retention = || {
+            run.host
+                .store
+                .tasks(Category::TIMER)
+                .iter()
+                .filter(|task| matches!(task.kind, TaskKind::DeleteHistoryEvent { .. }))
+                .count()
+        };
+        assert_eq!(retention(), 0);
+        std::fs::write(&output, b"blocked").unwrap();
+        assert!(run.api.archive_execution(&task).await.is_err());
+        assert_eq!(retention(), 0);
+        std::fs::remove_file(&output).unwrap();
+        run.host.store.rows().bump_record_on_history_read = !visibility;
+        let error = run.api.archive_execution(&task).await.unwrap_err();
+        assert_eq!(retention(), 0);
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
+        if visibility {
+            assert!(error.to_string().contains("visibility archival"));
+        } else {
+            assert!(error.to_string().contains("closed run changed"));
+            run.api.archive_execution(&task).await.unwrap();
+            assert_eq!(retention(), 1);
+        }
+        assert_eq!(run.host.store.count("delete_mutable_state"), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
