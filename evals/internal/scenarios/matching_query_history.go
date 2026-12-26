@@ -66,13 +66,20 @@ func MatchingQueryHistory() Scenario {
 		key := fmt.Sprintf("%d-buffered", iteration)
 		done := make(chan error, 1)
 		go func() { done <- query(controlled, key, "starting") }()
-		if err := eventually(ctx, 15*time.Second, func() error {
-			data, err := os.ReadFile(dir + "/queries.tsv")
-			if err != nil || !strings.Contains(string(data), key+"\tbuffered\n") {
-				return fmt.Errorf("waiting for History query buffer")
-			}
-			return nil
-		}); err != nil {
+		waitBuffered := func(key string) error {
+			return eventually(ctx, 15*time.Second, func() error {
+				data, err := os.ReadFile(dir + "/queries.tsv")
+				if err != nil || !strings.Contains(string(data), key+"\tbuffered\n") {
+					return fmt.Errorf("waiting for History query buffer")
+				}
+				return nil
+			})
+		}
+		if err := waitBuffered(key); err != nil {
+			return err
+		}
+		gated := fmt.Sprintf("%d-gated", iteration)
+		if err := os.WriteFile(dir+"/hold-next", []byte(gated), 0600); err != nil {
 			return err
 		}
 		w := worker.New(e.Client, queue, worker.Options{})
@@ -81,6 +88,26 @@ func MatchingQueryHistory() Scenario {
 			return err
 		}
 		defer w.Stop()
+		if err := <-done; err != nil {
+			return err
+		}
+		// Keep the next task pending until it can carry the waiting query.
+		if err := eventually(ctx, 10*time.Second, func() error {
+			_, err := os.Stat(dir + "/held-" + gated)
+			return err
+		}); err != nil {
+			return err
+		}
+		go func() { done <- query(controlled, gated, waiting) }()
+		if err := waitBuffered(gated); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dir+"/release-"+gated, []byte("release"), 0600); err != nil {
+			return err
+		}
+		if err := os.Remove(dir + "/hold-next"); err != nil {
+			return err
+		}
 		if err := <-done; err != nil {
 			return err
 		}

@@ -95,6 +95,36 @@ def query_overlay(tmp, replacements, wrapper):
         copy = tmp / source.name
         copy.write_text(text)
         replacements[str(source)] = str(copy)
+    # Gate the second workflow task before acquiring a workflow lease. The
+    # dedicated queue runs alone while the gate exists. Never gate task 2
+    # (the first scheduled event), and bound the delay even on harness failure.
+    source = ROOT / 'go/service/history/api/recordworkflowtaskstarted/api.go'
+    anchor = 'scheduledEventID := req.GetScheduledEventId()'
+    text = source.read_text()
+    assert text.count(anchor) == 1
+    text = text.replace('import (', 'import (\n\t"os"\n\t"time"', 1).replace(anchor, anchor + r'''
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && scheduledEventID > 2 {
+		if key, err := os.ReadFile(dir+"/hold-next"); err == nil {
+			if err := os.WriteFile(dir+"/held-"+string(key), []byte("held"), 0600); err != nil {
+				return nil, err
+			}
+			deadline := time.Now().Add(3*time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(dir+"/release-"+string(key)); err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(5*time.Millisecond):
+				}
+			}
+		}
+	}
+''')
+    copy = tmp / 'record-start.go'
+    copy.write_text(text)
+    replacements[str(source)] = str(copy)
     invoke = 'err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)'
     return wrapper.replace(invoke, '''key := ""
 	if method == MatchingService_QueryWorkflow_FullMethodName || method == MatchingService_RespondQueryTaskCompleted_FullMethodName {
@@ -121,6 +151,7 @@ def check_queries(output, traces):
             natural = [key for key in states if key.startswith(f'{i}-natural-')]
             assert natural and states[f'{i}-natural-{len(natural)}'] == 'waiting'
             assert states[f'{i}-buffered'] == 'starting' and events[f'{i}-buffered']['answered'] == 1
+            assert states[f'{i}-gated'] == 'waiting' and events[f'{i}-gated']['answered'] == 1
             assert states[f'{i}-direct'] == 'waiting' and events[f'{i}-direct']['direct'] == 1
         for key, c in events.items():
             assert states[key] in ('starting', 'waiting') and c['frontend'] == c['history'] == 1, key
