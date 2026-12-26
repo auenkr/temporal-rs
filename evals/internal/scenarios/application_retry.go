@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -68,6 +69,10 @@ func applicationHeartbeatRetry(ctx context.Context, e *Env) error {
 	}); err != nil {
 		return err
 	}
+	return verifyHeartbeatRetry(ctx, e, run, checkpoint)
+}
+
+func verifyHeartbeatRetry(ctx context.Context, e *Env, run client.WorkflowRun, checkpoint string) error {
 	var restored string
 	if err := run.Get(ctx, &restored); err != nil {
 		return err

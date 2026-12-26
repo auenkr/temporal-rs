@@ -33,6 +33,7 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(heartbeatCancelWorkflow)
 	w.RegisterActivity(heartbeatWork)
 	w.RegisterWorkflow(heartbeatRetryWorkflow)
+	w.RegisterWorkflow(heartbeatHandoffWorkflow)
 	w.RegisterActivity(checkpointActivity)
 	w.RegisterWorkflow(phasedWorkflow)
 	w.RegisterWorkflow(timeoutsWorkflow)
