@@ -24,6 +24,11 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 	if err != nil {
 		panic(err)
 	}
+	probe := false
+	if req, ok := args.(*AddWorkflowTaskRequest); ok && string(window) == "matching_post_exit" && c.caller == "history" {
+		id := req.GetExecution().GetWorkflowId()
+		probe = len(id) >= 10 && id[:10] == "post-exit-"
+	}
 	// Temporal's Go errorInterceptor converts gRPC errors to service errors.
 	// Capture the final unary transport status before that conversion.
 	finished := make(chan string, 1)
@@ -46,6 +51,14 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 		phase = "stopping"
 	} else if !os.IsNotExist(statErr) {
 		panic(statErr)
+	}
+	if probe {
+		phase = "recovery"
+		if _, statErr := os.Stat(c.dir + "/offline"); statErr == nil {
+			phase = "offline"
+		} else if !os.IsNotExist(statErr) {
+			panic(statErr)
+		}
 	}
 	out, openErr := os.OpenFile(c.dir+"/calls.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if openErr != nil {
@@ -82,6 +95,7 @@ def report(results):
     assert len(methods) == 44
     output = results / 'trace'
     traces = []
+    focused = os.environ['EVALS_SCENARIO'] == 'matching_post_exit'
     windows = []
     finishes = []
     for label in ['baseline', 'rust_matching']:
@@ -89,10 +103,12 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == len(run['scenarios']) == 22
+        assert len(names) == len(run['scenarios']) == (1 if focused else 22)
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
         ends = collections.Counter()
+        retries = []
+        offline = 0
         for line in (output / label / 'calls.tsv').read_text().splitlines():
             scenario, caller, path, code, end, phase = line.split('\t')
             method = path.removeprefix(PREFIX)
@@ -100,6 +116,20 @@ def report(results):
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
             ends[method, end, phase, code] += 1
+            if phase in ('offline', 'recovery'):
+                assert method == 'AddWorkflowTask' and caller == 'history'
+                if phase == 'offline':
+                    assert code == 'Unavailable', code
+                    offline += 1
+                elif code == 'OK':
+                    assert offline > 0, 'expected an unavailable dispatch before recovery'
+                    retries.append(offline)
+                    offline = 0
+                else:
+                    assert code == 'Unavailable', code
+        if focused:
+            print(label, 'offline failures before each successful add', retries)
+            assert len(retries) == int(os.environ['ITERATIONS']) and not offline
         finishes.append(ends)
         traces.append(calls)
     with (output / 'completion.tsv').open('w') as f:
@@ -132,6 +162,8 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if focused:
+        return
     for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
         for method, role in [(f'Add{task}Task', 'history'), (f'Poll{task}TaskQueue', 'frontend')]:
             assert (window, role, 'OK') in go[method].keys() & rust[method].keys(), method

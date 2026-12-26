@@ -188,6 +188,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "matching_post_exit" {
+		selected = []scenarios.Scenario{{Name: "matching_post_exit", Run: scenarios.MatchingPostExit}}
+	}
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
