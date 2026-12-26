@@ -98,7 +98,10 @@ async fn exercise(client: Client, id: &str) -> Result<()> {
                 matches!(&duplicate, Some(WorkflowStartError::AlreadyStarted { run_id, .. }) if run_id.as_deref() == Some(run)),
                 "{phase} duplicate start for {run}: {duplicate:?}"
             );
-            println!("{phase} recovered pid={} run={run} state={state}", std::process::id());
+            println!(
+                "{phase} recovered pid={} run={run} state={state}",
+                std::process::id()
+            );
         }
     }
     handle
