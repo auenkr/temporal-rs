@@ -64,7 +64,17 @@ func requestCancellation(ctx context.Context, env *Env, req *historyservice.Comp
 	}
 	for _, runID := range []string{"", run} {
 		request.RunId = runID
-		if _, err := wf.RequestCancelNexusOperationExecution(ctx, request); err != nil {
+		deadline := time.Now().Add(8 * time.Second)
+		_, err := wf.RequestCancelNexusOperationExecution(ctx, request)
+		for err != nil && strings.Contains(err.Error(), "connect: connection refused") && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+			_, err = wf.RequestCancelNexusOperationExecution(ctx, request)
+		}
+		if err != nil {
 			return fmt.Errorf("cancel request run=%q closed=%v: %w", runID, closed, err)
 		}
 	}
