@@ -151,8 +151,8 @@ func (probe *shutdownProbe) poll(kind enums.TaskQueueType, mode codes.Code) erro
 		})
 	}
 	fmt.Printf("shutdown control %s %s mode=%s start=%s duration=%s size=%d err=%v\n", probe.window, kind, mode, start.Sub(time.Unix(0, probe.signal)), time.Since(start), proto.Size(response), err)
-	// Shutdown can finish before the caller deadline or cancellation wins.
-	if mode != codes.OK && status.Code(err) == mode && ctx.Err() != nil && proto.Size(response) == 0 {
+	// The deadline buffer must yield an empty reply. Explicit cancellation can win.
+	if mode == codes.Canceled && status.Code(err) == mode && ctx.Err() == context.Canceled && proto.Size(response) == 0 {
 		return nil
 	}
 	if err != nil || proto.Size(response) != 0 {

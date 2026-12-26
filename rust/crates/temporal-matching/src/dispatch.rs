@@ -174,13 +174,20 @@ impl Engine {
             let (m, _) = match self.load_for(&p, exclusive_worker).await {
                 Ok(loaded) => loaded,
                 Err(error) if self.partitions.poll_ended_by_shutdown(&error) => {
+                    // Leave the same reply budget as a loaded poll. Otherwise a short
+                    // caller deadline can win the race with the empty shutdown reply.
+                    let mut wait = call;
+                    if let Some(deadline) = wait.deadline {
+                        let now = Instant::now();
+                        let latest = deadline.checked_sub(RETURN_BUDGET).unwrap_or(now);
+                        if latest <= now {
+                            return Ok(None);
+                        }
+                        wait.deadline = Some(latest);
+                    }
                     tokio::select! {
                         () = self.stopping.wait() => {},
-                        error = call.ended() => {
-                            if !call.canceled.is_cancelled() {
-                                return Err(error);
-                            }
-                        }
+                        _ = wait.ended() => {},
                     }
                     return Ok(None);
                 }
