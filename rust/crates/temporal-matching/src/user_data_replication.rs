@@ -31,6 +31,22 @@ use crate::version_sets::{
     build_id_deltas, clear_tombstones, find_build_id, merge_versioning_data,
 };
 
+fn clock_details(
+    current: Option<&TaskQueueUserData>,
+    incoming: &TaskQueueUserData,
+) -> serde_json::Value {
+    let mut fields = serde_json::json!({});
+    for (key, clock) in [
+        ("incoming_hlc", incoming.clock.as_ref()),
+        ("current_hlc", current.and_then(|c| c.clock.as_ref())),
+    ] {
+        if let Some(c) = clock {
+            fields[key] = serde_json::json!({"wall_clock":c.wall_clock,"version":c.version,"cluster_id":c.cluster_id});
+        }
+    }
+    fields
+}
+
 impl Engine {
     /// Sends user data to the other clusters.
     pub(crate) async fn replicate_user_data(
@@ -68,6 +84,10 @@ impl Engine {
             &self.services.queues.current_cluster,
             &self.services.local_host,
         );
+        let mut write = crate::replication_events::WriteObservation::default();
+        let mut fields = serde_json::Value::Null;
+        let mut snapshots = None;
+        let incoming = request.user_data.unwrap_or_default();
         let mut stage = "namespace_lookup";
         let result: Result<_> = async {
             let namespaces = &self.services.queues.namespaces;
@@ -79,7 +99,6 @@ impl Engine {
             let manager = self
                 .load_owner(&request.namespace_id, &request.task_queue)
                 .await?;
-            let incoming = request.user_data.unwrap_or_default();
             let merge_enabled = keys::MATCHING_ENABLE_TASK_QUEUE_USER_DATA_REVISION_MERGE
                 .get(&self.config)
                 .value(namespace.name());
@@ -87,9 +106,12 @@ impl Engine {
             // lock of the user data. Here the update starts over if the data has changed meanwhile.
             let mut in_use = BTreeMap::new();
             loop {
-                stage = "build_id_revival_visibility_check";
+                write.stage="";
+                stage = "initialization_wait";
                 let current = manager.user_data.latest_user_data().await?;
                 let current = current.as_ref().and_then(|d| d.data.clone());
+                stage="build_id_revival_visibility_check";
+                if observation.is_some(){ fields=clock_details(current.as_ref(),&incoming); }
                 for build_id in removed_build_ids(&current.unwrap_or_default(), &incoming) {
                     if in_use.contains_key(&build_id) {
                         continue;
@@ -113,7 +135,9 @@ impl Engine {
                     }
                     let mut revive = removed;
                     revive.retain(|id| in_use[id]);
+                    let revived_count=std::cell::Cell::new(0usize);
                     let merged = merge(current, &incoming, &revive, merge_enabled, |build_id| {
+                        revived_count.set(revived_count.get()+1);
                         tracing::info!(
                             namespace = namespace.name(),
                             task_queue = request.task_queue,
@@ -123,6 +147,15 @@ impl Engine {
                         let time = &*self.services.queues.time;
                         revived(build_id, self.services.cluster_id, time)
                     });
+                    if observation.is_some(){
+                        fields=clock_details(Some(current),&incoming);
+                        fields["base_selection_reason"]=serde_json::json!(merged.reason.as_str());
+                        fields["revision_merge_enabled"]=serde_json::json!(merge_enabled);
+                        fields["merge_deployment_data"]=serde_json::json!(merge_enabled && !matches!((&current.clock,&incoming.clock),(Some(a),Some(b)) if hlc::compare(a,b).is_le()));
+                        fields["merge_conflict_count"]=serde_json::json!(merged.conflicts.len());
+                        fields["revived_build_id_count"]=serde_json::json!(revived_count.get());
+                        snapshots=Some((current.clone(),merged.data.clone()));
+                    }
                     for conflict in &merged.conflicts {
                         self.record_conflict(
                             &namespace,
@@ -145,10 +178,10 @@ impl Engine {
                         .or_else(|| request.replication_info.clone()),
                     ..Default::default()
                 };
-                stage = "update_user_data";
+
                 manager
                     .user_data
-                    .update(options, call.deadline, update)
+                    .update_observed(options, call.deadline, update,observation.as_ref().map(|_| &mut write))
                     .await?;
                 if !is_outdated {
                     return Ok(ApplyTaskQueueUserDataReplicationEventResponse {});
@@ -157,11 +190,22 @@ impl Engine {
         }
         .await;
         if let Some(info) = observation {
+            if let Some((cached, result)) = snapshots
+                && let Some(summary) =
+                    crate::replication_events::summary::summarize([&incoming, &cached, &result])
+            {
+                fields["deployment_merge"] = summary;
+            }
+            if !write.stage.is_empty() {
+                stage = write.stage;
+            }
             crate::replication_events::root_apply(
                 &info,
                 &request.namespace_id,
                 &request.task_queue,
                 stage,
+                write,
+                fields,
                 result.as_ref().err(),
             );
         }

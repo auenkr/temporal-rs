@@ -1,0 +1,31 @@
+package matching
+
+import (
+ "encoding/json"
+ "fmt"
+ "os"
+ "testing"
+ "github.com/stretchr/testify/require"
+ deployment "go.temporal.io/api/deployment/v1"
+ version "go.temporal.io/server/api/deployment/v1"
+ pb "go.temporal.io/server/api/persistence/v1"
+ "google.golang.org/protobuf/proto"
+)
+
+func TestMatchingTelemetryMerge(t *testing.T) {
+ var cases []any
+ capture:=func(a,b,c *pb.TaskQueueUserData){
+  var wire [][]byte
+  for _,s:=range []*pb.TaskQueueUserData{a,b,c}{ v,err:=proto.Marshal(s);require.NoError(t,err);wire=append(wire,v) }
+  cases=append(cases,[]any{wire,summarizeDeploymentMerge(a,b,c)})
+ }
+ empty:=&pb.TaskQueueUserData{}
+ capture(empty,empty,empty)
+ a:=&pb.WorkerDeploymentData{RoutingConfig:&deployment.RoutingConfig{RevisionNumber:2},Versions:map[string]*version.WorkerDeploymentVersionData{"new":{RevisionNumber:4},"old":{RevisionNumber:1},"equal":{RevisionNumber:1,Status:1},"unchanged":{},"added":{}}}
+ b:=&pb.WorkerDeploymentData{RoutingConfig:&deployment.RoutingConfig{RevisionNumber:1},Versions:map[string]*version.WorkerDeploymentVersionData{"new":{RevisionNumber:1},"old":{RevisionNumber:4},"equal":{RevisionNumber:1},"unchanged":{},"removed":{}}}
+ x,y:=deploymentMergeTestSnapshot(2,a),deploymentMergeTestSnapshot(1,b)
+ capture(x,y,x);capture(x,y,y);capture(x,y,empty)
+ for i:=range 14 { a.Versions[fmt.Sprintf("build-%02d",i)]=&version.WorkerDeploymentVersionData{RevisionNumber:int64(i)} }
+ capture(x,y,x)
+ data,err:=json.Marshal(cases);require.NoError(t,err);require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE")+".merge",data,0600))
+}

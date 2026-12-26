@@ -1,5 +1,24 @@
 //! Matching phases of the namespace lifecycle event. No user data payloads are logged.
+pub(crate) mod summary;
 use crate::error::Error;
+
+#[derive(Default)]
+pub(crate) struct WriteObservation {
+    pub stage: &'static str,
+    pub fields: Value,
+}
+impl WriteObservation {
+    pub fn owner(&mut self, error: Option<&Error>) {
+        let code = error.map_or("OK", |e| code_name(e.code()));
+        self.fields["owner_rpc_status"] = json!(code);
+        self.fields["owner_rpc_outcome"] = json!(match code {
+            "OK" => "acknowledged",
+            "Canceled" | "DeadlineExceeded" | "Unavailable" | "Unknown" | "Internal" => "unknown",
+            _ => "failed",
+        });
+    }
+}
+
 use serde_json::{Value, json};
 use temporal_common::error::code_name;
 use temporal_persistence::manager::task::UserDataUpdateOutcome;
@@ -42,9 +61,16 @@ pub(crate) fn root_apply(
     namespace_id: &str,
     queue: &str,
     stage: &str,
+    write: WriteObservation,
+    merge: Value,
     error: Option<&Error>,
 ) {
     let mut details = details(info, queue);
+    for fields in [write.fields, merge] {
+        if let Value::Object(map) = fields {
+            details.as_object_mut().unwrap().extend(map);
+        }
+    }
     if let Some(err) = error {
         details["outcome"] = json!("failed");
         details["failure_stage"] = json!(stage);
