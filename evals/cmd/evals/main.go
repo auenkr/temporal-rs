@@ -194,6 +194,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_stream" {
 		selected = []scenarios.Scenario{scenarios.MatchingStream}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_recovery" {
+		selected = []scenarios.Scenario{scenarios.MatchingRecovery}
+	}
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
@@ -409,7 +412,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
 	}
-	if os.Getenv("EVALS_SCENARIO") == "matching_stream" {
+	if os.Getenv("EVALS_SCENARIO") == "matching_stream" || os.Getenv("EVALS_SCENARIO") == "matching_recovery" {
 		dynamicConfig, err = filepath.Abs("config/matching-stream.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {

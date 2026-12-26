@@ -56,7 +56,7 @@ def overlay(tmp):
 
 def report(results):
     focus = os.environ.get('EVALS_SCENARIO')
-    dispatch = focus in {'matching_dispatch', 'matching_stream'}
+    dispatch = focus in {'matching_dispatch', 'matching_stream', 'matching_recovery'}
     proto = (ROOT / 'go/proto/internal' / API).read_text()
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
     assert len(methods) == 44
