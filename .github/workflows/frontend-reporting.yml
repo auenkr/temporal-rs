@@ -64,18 +64,25 @@ jobs:
           WORKER_IMPL: go
         run: |
           mkdir -p "$RESULTS"
-          go build -o ../bin/evals ./cmd/evals
+          go mod download google.golang.org/grpc
+          python3 scripts/frontend-overlay.py "$RUNNER_TEMP/client"
+          go build -modfile="$RUNNER_TEMP/client/trace.mod" -overlay="$RUNNER_TEMP/client/overlay.json" -o ../bin/evals ./cmd/evals
           for label in baseline rust_frontend; do
             export FRONTEND_IMPL=go
             if [[ $label == rust_frontend ]]; then export FRONTEND_IMPL=rust; fi
+            export FRONTEND_TRACE_DIR="$RESULTS/$FRONTEND_IMPL"
+            mkdir -p "$FRONTEND_TRACE_DIR"
             export DBNAME="temporal_$label" VISIBILITY_DBNAME="visibility_$label"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/evals run -label "$label" -iterations 1 -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs" | tee "$RESULTS/$label.log"
             jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_reporting"]' "$RESULTS/$label.json"
             grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
+            sort -u "$FRONTEND_TRACE_DIR/calls.tsv" > "$FRONTEND_TRACE_DIR/statuses.tsv"
+            test "$(wc -l < "$FRONTEND_TRACE_DIR/proof.tsv")" -eq 2
           done
           ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/rust_frontend.json"
           diff -u "$RESULTS/"{baseline,rust_frontend}.txt
+          diff -u "$RESULTS/"{go,rust}/statuses.tsv
           gofmt -d cmd/evals/frontend_reporting.go
           test -z "$(gofmt -l cmd/evals/frontend_reporting.go)"
       - working-directory: rust

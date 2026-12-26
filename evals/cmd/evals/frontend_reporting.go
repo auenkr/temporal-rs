@@ -93,7 +93,7 @@ func frontendReporting(ctx context.Context, env *scenarios.Env) error {
 		return err
 	}
 	rules, err := client.GetWorkerVersioningRules(ctx, get)
-	if err != nil || len(rules.GetAssignmentRules()) != 1 || !proto.Equal(rules.AssignmentRules[0].Rule, rule) || !bytes.Equal(updated.ConflictToken, rules.ConflictToken) || bytes.Equal(initial.ConflictToken, rules.ConflictToken) {
+	if err != nil || len(rules.GetAssignmentRules()) != 1 || len(updated.GetAssignmentRules()) != 1 || !proto.Equal(rules.AssignmentRules[0], updated.AssignmentRules[0]) || rules.AssignmentRules[0].GetRule().GetTargetBuildId() != rule.TargetBuildId || rules.AssignmentRules[0].GetRule().GetPercentageRamp().GetRampPercentage() != 100 || !bytes.Equal(updated.ConflictToken, rules.ConflictToken) || bytes.Equal(initial.ConflictToken, rules.ConflictToken) {
 		return fmt.Errorf("rule readback: %v %v", rules, err)
 	}
 	if err := record("assignment", rules.AssignmentRules[0].Rule); err != nil {
