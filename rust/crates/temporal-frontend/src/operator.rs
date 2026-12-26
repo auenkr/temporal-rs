@@ -170,12 +170,15 @@ impl OperatorService for Operator {
         request: Request<AddOrUpdateRemoteClusterRequest>,
     ) -> Result<Response<AddOrUpdateRemoteClusterResponse>, Status> {
         let request = request.into_inner();
-        self.database.remote_clusters().upsert(
-            crate::admin_handler::remote::Api::Operator,
-            request.frontend_address,
-            request.enable_remote_cluster_connection,
-            request.enable_replication,
-        ).await?;
+        self.database
+            .remote_clusters()
+            .upsert(
+                crate::admin_handler::remote::Api::Operator,
+                request.frontend_address,
+                request.enable_remote_cluster_connection,
+                request.enable_replication,
+            )
+            .await?;
         Ok(Response::new(AddOrUpdateRemoteClusterResponse {}))
     }
 

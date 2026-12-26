@@ -10,10 +10,7 @@ use temporal_frontend::{
 use temporal_membership::{Monitor, ServiceName};
 use temporal_persistence::{
     PersistenceError,
-    manager::{
-        MetadataManager, TaskManager, metadata::Namespace,
-        task::GetTasksResponse,
-    },
+    manager::{MetadataManager, TaskManager, metadata::Namespace, task::GetTasksResponse},
     types::{
         GetClusterMembersRequest, GetClusterMembersResponse, GetNamespaceRequest, GetTasksRequest,
         PageRequest,
@@ -165,8 +162,13 @@ pub(super) fn handler(shared: &Shared, stores: Stores) -> Result<AdminHandler, S
             client: {
                 let rpc = shared.rpc.clone();
                 Box::new(move |address| {
-                    let connection = rpc.remote_frontend(address).map_err(ServiceError::unavailable)?;
-                    Ok(Arc::new(temporal_client::DirectClient::new(connection, temporal_client::Timeouts::ADMIN)))
+                    let connection = rpc
+                        .remote_frontend(address)
+                        .map_err(ServiceError::unavailable)?;
+                    Ok(Arc::new(temporal_client::DirectClient::new(
+                        connection,
+                        temporal_client::Timeouts::ADMIN,
+                    )))
                 })
             },
         },
