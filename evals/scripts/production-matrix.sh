@@ -96,6 +96,14 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == matching_hosts ]]; then
+  export MATCHING_PEER=rust
+  run_candidate rust_pair matching
+  run_candidate go_rust
+  export MATCHING_PEER=go
+  run_candidate rust_go matching
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
 if [[ ${EVALS_SCENARIO:-} == build_handoff ]]; then
   run_candidate rust_matching matching
