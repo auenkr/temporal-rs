@@ -52,3 +52,24 @@ configured request rate. It does not implement dynamic per-business-ID
 routing, dynamic concurrency, registry caching or the Go worker metrics.
 A stale config version returns a retryable activity error. Real namespace
 mutations and multi-host routing remain outside this disposable comparison.
+
+## Durable retry evidence
+
+Main 6fab8aeb passed all eight post-landing workflows, including CI
+51898021249 and 35 scanner jobs in 51898021162. The activity changes are
+separate. At ab90def69447b1b181abf7643b2eb6ffb5513e33 Worker 51904106340
+SDK job 160475178077 passed eight restore activity cases with dual replay
+in 26.77 seconds. CI 51904106330 passed including the service swaps and
+eight isolated Worker controls. The earlier 73bade7b CI 51900268801 also
+passed.
+
+For recovery the fixture waits for a server-visible heartbeat containing
+page token 00 ff 03, two processed entries, estimate four, a nonzero start
+time and ListingDone false. It fails the second listing once and loses the
+completion reply after recording Completed. Both refresh and completion
+finished on attempt two. The trace had one count, one first page, two
+second-page listings, no repeated first-page refreshes and one close.
+The Go activity trial took 12.11 seconds and Rust took 12.18 seconds.
+This proves same-implementation retry across activity attempts. The
+workflow owner uses the other implementation. A worker process swap in
+the middle of the heartbeat retry remains untested.
