@@ -1,4 +1,4 @@
-//! Paused manual BUFFER_ONE batches carried across migration.
+//! Paused manual SKIP and BUFFER_ONE batches carried across migration.
 use super::{invoker::Invoker, outbound::Execute, *};
 use temporal_proto::temporal::{
     api::enums::v1::ScheduleOverlapPolicy,
@@ -12,7 +12,7 @@ use temporal_proto::temporal::{
 
 pub(super) fn manual(b: &BufferedStart) -> bool {
     b.manual
-        && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+        && (b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32 || b.overlap_policy == ScheduleOverlapPolicy::Skip as i32)
         && b.request_id.starts_with("sched-buffer-")
         && b.nominal_time.is_some()
         && b.actual_time == b.nominal_time
@@ -104,7 +104,8 @@ impl PureTaskHandler for Process {
                 b.attempt = 1;
                 busy = true;
                 dispatch = true;
-            } else if !deferred {
+            } else if !deferred && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32 {
+                // Go applies the incoming trigger's policy. SKIP never consumes the slot.
                 b.attempt = -1;
                 deferred = true;
             } else {
