@@ -10,6 +10,7 @@ import (
 	taskqueue "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -79,7 +80,7 @@ func FrontendHandoff(target string) Scenario {
 		for range 2 {
 			r := <-done
 			fmt.Printf("frontend shutdown %v code=%v bytes=%d err=%v\n", r.kind, status.Code(r.err), r.size, r.err)
-			if r.err != nil || r.size != 0 {
+			if status.Code(r.err) != codes.Unavailable || r.size != 0 {
 				return fmt.Errorf("unexpected shutdown response: %+v", r)
 			}
 		}
