@@ -697,3 +697,33 @@ unchanged. The probe workflow belongs only on wip/m4-sketch-repro.
 Both tests passed independently in CI job 160339728216 and Matching job
 160341646303 on 5469104f. Matching 51862250786 passed all six jobs,
 including the Go reference and PostgreSQL, MySQL and SQLite backlogs.
+
+## Integrated routing recovery and sketch checks (2026-12-26)
+
+983a0c4e combines 5cba9a7f, 83a1003f and 98f68135. The randomized stress
+workflow add7373f is absent. Matching 51871730470 passed all six jobs.
+Actions 51871733326 verified 30 pre-commit rollbacks at version 2, and
+51873532085 verified 30 graceful takeovers. Each scenario ran five
+iterations per side, totaling 15 Go controls and five each of Rust→Rust,
+Rust→Go and Go→Rust. Both left and right won graceful assignment races.
+Full CI 51871727582 passed on 983a0c4e including all eight Worker controls.
+
+## Lost assignment acknowledgment after commit (2026-12-26)
+
+Select `build_ack` with auto services. An in-memory gRPC relay forwards
+one replacement to the real Go Frontend. The fixture records its success
+and token privately, observes a one-version advance through an independent
+PostgreSQL connection and closes the relay before returning the response.
+The caller must receive Unavailable and no response. Matching is then
+killed and replaced, with a different PID and the expected executable.
+The replacement must expose the exact committed rule and token. Retrying
+the original request must fail with the precise stale-token error and
+leave the SQL row and reverse index unchanged. The queued workflow still
+reaches the original winner and the fresh one reaches the new target.
+
+On 86485088, Actions 51871942884 job 160370990322 verified all 30 losses
+at version 3 with the same ownership breakdown as above, 14 left and 16
+right winners. Full CI 51871917770 passed. This covers caller-side reply
+loss after Frontend success on PostgreSQL. It does not inject a database
+COMMIT transport failure or a Matching-to-Frontend disconnect. No server
+changes were required.
