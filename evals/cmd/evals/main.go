@@ -217,6 +217,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
+		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_reporting" {
 		selected = []scenarios.Scenario{{Name: "frontend_reporting", Once: true, Run: frontendReporting}}
 	}

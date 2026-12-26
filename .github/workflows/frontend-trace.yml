@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time, frontend_execution, frontend_history]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time, frontend_execution, frontend_history, frontend_info]
         default: suite
       strict:
         type: boolean
@@ -103,11 +103,12 @@ jobs:
           set -eo pipefail
           source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time frontend_execution frontend_history); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time frontend_execution frontend_history frontend_info); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_pause_time ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-pause-time.yaml"; fi
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
+            if [[ $scenario == frontend_info ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-info.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
             unset CONFIG_PROVIDER
             if [[ $scenario == frontend_config ]]; then
@@ -173,7 +174,7 @@ jobs:
           if [[ $SELECTOR == suite ]]; then
             pairs="$RESULTS/pairs"
             python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs/all" --report-only > "$RESULTS/default.txt"
-            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{frontend_activity,frontend_reporting,frontend_rollout,frontend_config,frontend_pause_time,operator_lifecycle} --report-only > "$RESULTS/configured.txt"
+            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{frontend_activity,frontend_reporting,frontend_rollout,frontend_config,frontend_pause_time,operator_lifecycle,frontend_info} --report-only > "$RESULTS/configured.txt"
             python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{all,frontend_start,frontend_updates,frontend_nexus,frontend_archive,frontend_roles,frontend_batch,frontend_lifecycle,frontend_execution,frontend_history} --report-only > "$RESULTS/matrix.txt"
           fi
           python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/* --report-only | tee "$RESULTS/coverage.txt"

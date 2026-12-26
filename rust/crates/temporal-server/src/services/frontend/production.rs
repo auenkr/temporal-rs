@@ -76,7 +76,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         &shared.config.archival,
         &shared.config.namespace_defaults.archival,
     )?;
-    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false)
+    let http_enabled = shared.rpc_settings().http_port != 0;
+    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, http_enabled)
         .await?
         .with_archive_reads(archival.history, provider)
         .with_visibility_reads(visibility);
