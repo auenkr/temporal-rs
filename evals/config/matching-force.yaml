@@ -1,0 +1,6 @@
+# Suppress background ForceLoadAllChildPartitions during isolated load/unload
+# assertions. The probe explicitly addresses child 1 through the internal RPC.
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1

@@ -76,7 +76,7 @@ jobs:
       ITERATIONS: ${{ inputs.iterations || '10' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
-      DYNAMIC_CONFIG: ${{ inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ inputs.scenario == 'matching_force' && 'config/matching-force.yaml' || inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
       EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
       RESULTS: ${{ github.workspace }}/results
     steps:
