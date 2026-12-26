@@ -146,9 +146,12 @@ impl MatchingService for Handler {
         use temporal_worker_versioning::version;
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            let selection = r
-                .versions
-                .ok_or_else(|| Status::invalid_argument("versions must not be nil"))?;
+            let selection = r.versions.ok_or_else(|| {
+                Status::invalid_argument(
+                    "versions must not be nil, to describe the default queue, pass the default \
+                     build ID as a member of the BuildIds list",
+                )
+            })?;
             let p = Partition::from_partition_proto(
                 &r.task_queue_partition.unwrap_or_default(),
                 &r.namespace_id,
