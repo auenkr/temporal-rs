@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout]
         default: suite
       strict:
         type: boolean
@@ -77,10 +77,10 @@ jobs:
           export HISTORY_IMPL=go MATCHING_IMPL=go WORKER_IMPL=go
           set -eo pipefail
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
-            if [[ $scenario == frontend_reporting ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
+            if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
             dir="$RESULTS/pairs/$scenario"
             for side in go rust; do
               export FRONTEND_IMPL="$side" FRONTEND_TRACE_DIR="$dir/$side"
@@ -92,10 +92,10 @@ jobs:
               if [[ $scenario != all ]]; then
                 jq -e --arg name "$scenario" '[.scenarios[].name]==[$name]' "$FRONTEND_TRACE_DIR/result.json"
               fi
-              if [[ $scenario == frontend_reporting ]]; then grep '^REPORT ' "$log.txt" > "$log.report"; fi
+              if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then grep '^REPORT ' "$log.txt" > "$log.report"; fi
             done
             ../bin/evals compare "$dir/go/result.json" "$dir/rust/result.json"
-            if [[ $scenario == frontend_reporting ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
+            if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then diff -u "$RUNNER_TEMP/$scenario-"{go,rust}.report; fi
           done
       - name: Compare exact method sets and run negative controls
         shell: bash
