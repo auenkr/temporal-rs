@@ -584,7 +584,7 @@ func (q *interopQueue) retryOutcomes(labels, transitions map[interopOwner]string
 		r := &interopQueue{Assertions: q.Assertions, t: q.t, db: q.db, namespaceID: q.namespaceID, name: q.name,
 			tasks: make(map[int64]*interopTask), delivered: make(map[ownerKind]int)}
 		owner := r.start(kind)
-		for _, batch := range slices.Chunk(retry, 10) {
+		for batch := range slices.Chunk(retry, 10) {
 			errs := owner.spool(batch)
 			r.Len(errs, len(batch))
 			for i, err := range errs {
