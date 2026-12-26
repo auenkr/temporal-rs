@@ -1,0 +1,248 @@
+package scenarios
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	deploymentpb "go.temporal.io/api/deployment/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	matching "go.temporal.io/server/api/matchingservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func MatchingNexusHosts(impl string, verify func(int, string) (string, error)) Scenario {
+	return Scenario{Name: "matching_nexus_hosts", Once: true, Run: func(ctx context.Context, env *Env) error {
+		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+		if err != nil {
+			return err
+		}
+		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		probe := nexusMatchingProbe{matching.NewMatchingServiceClient(conn), ns.NamespaceInfo.Id, &taskqueuepb.TaskQueue{Name: "nx-" + uuid.NewString(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}}
+		observed := make(chan string, 2)
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			body, err := io.ReadAll(io.LimitReader(request.Body, 1024))
+			if err != nil || request.Header.Get("Nexus-Request-Id") == "" {
+				http.Error(writer, "invalid request", http.StatusBadRequest)
+				return
+			}
+			select {
+			case observed <- request.Method + " " + request.URL.Path + " " + string(body):
+			default:
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			io.WriteString(writer, `"result"`)
+		}))
+		defer server.Close()
+		spec := &persistence.NexusEndpointSpec{Name: probe.queue.Name, Target: &persistence.NexusEndpointTarget{Variant: &persistence.NexusEndpointTarget_External_{External: &persistence.NexusEndpointTarget_External{Url: server.URL}}}}
+		created, err := probe.CreateNexusEndpoint(ctx, &matching.CreateNexusEndpointRequest{Spec: spec})
+		if err != nil || created.GetEntry().GetVersion() != 1 || !proto.Equal(created.GetEntry().GetEndpoint().GetSpec(), spec) {
+			return fmt.Errorf("external create: %v %v", created, err)
+		}
+		list := &matching.ListNexusEndpointsRequest{PageSize: 10}
+		before, err := probe.ListNexusEndpoints(ctx, list)
+		if err != nil || len(before.Entries) != 1 || !proto.Equal(before.Entries[0], created.Entry) {
+			return fmt.Errorf("external list: %v %v", before, err)
+		}
+		version := &deploymentpb.WorkerDeploymentVersion{DeploymentName: "nx-deploy", BuildId: "current"}
+		now := timestamppb.Now()
+		routing := &deploymentpb.RoutingConfig{RevisionNumber: 1, CurrentDeploymentVersion: version, CurrentVersionChangedTime: now}
+		data := &deploymentspb.WorkerDeploymentVersionData{RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now}
+		sync, err := probe.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: probe.ns, TaskQueue: probe.queue.Name, DeploymentName: version.DeploymentName, TaskQueueTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_NEXUS},
+			UpdateRoutingConfig: routing, UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{version.BuildId: data},
+		})
+		if err != nil || sync.GetVersion() <= 0 {
+			return fmt.Errorf("deployment write: %v %v", sync, err)
+		}
+		check := func() error {
+			got, err := probe.ListNexusEndpoints(ctx, list)
+			if err != nil || !proto.Equal(got, before) {
+				return fmt.Errorf("external reload: %v %v", got, err)
+			}
+			read, err := probe.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: probe.ns, TaskQueue: probe.queue.Name, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW})
+			deployment := read.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_NEXUS)].GetDeploymentData().GetDeploymentsData()[version.DeploymentName]
+			if err != nil || read.GetUserData().GetVersion() != sync.Version || !proto.Equal(deployment.GetRoutingConfig(), routing) || !proto.Equal(deployment.GetVersions()[version.BuildId], data) {
+				return fmt.Errorf("deployment reload: %v %v", read, err)
+			}
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if err := env.Cluster.SwapMatching(ctx, impl); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 30*time.Second, check); err != nil {
+			return err
+		}
+		fmt.Println("Nexus endpoint and deployment reloaded", before.TableVersion, sync.Version)
+		options := &deploymentpb.WorkerDeploymentOptions{DeploymentName: version.DeploymentName, BuildId: version.BuildId, WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED}
+		local := errors.Join(externalNexus(ctx, env, spec.Name, observed), probe.route(ctx, "complete", "5s", probe, probe, options), probe.route(ctx, "fail", "bad", probe, probe, options), nexusMetrics(ctx, env.Namespace))
+		peer, err := env.Cluster.StartMatchingPeer("go")
+		if err != nil {
+			return errors.Join(local, err)
+		}
+		defer peer.Kill()
+		if _, err := verify(peer.PIDs()["matching"], "go"); err != nil {
+			return errors.Join(local, err)
+		}
+		return errors.Join(local, probe.split(ctx, env, before))
+	}}
+}
+
+func externalNexus(ctx context.Context, env *Env, name string, observed chan string) error {
+	service := env.Client.WorkflowService()
+	input, err := converter.GetDefaultDataConverter().ToPayload("input")
+	if err != nil {
+		return err
+	}
+	start := &workflowservice.StartNexusOperationExecutionRequest{Namespace: env.Namespace, Endpoint: name, Service: "completion", Operation: "capture", OperationId: uuid.NewString(), RequestId: uuid.NewString(), Input: input, ScheduleToCloseTimeout: durationpb.New(30 * time.Second)}
+	started, err := service.StartNexusOperationExecution(ctx, start)
+	if err != nil {
+		return fmt.Errorf("external start: %w", err)
+	}
+	return eventually(ctx, 35*time.Second, func() error {
+		desc, err := service.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: start.OperationId, RunId: started.RunId, IncludeOutcome: true})
+		var result string
+		if err != nil || desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED || converter.GetDefaultDataConverter().FromPayload(desc.GetResult(), &result) != nil || result != "result" {
+			return fmt.Errorf("external outcome: %v %v", desc, err)
+		}
+		if len(observed) != 1 || <-observed != `POST /completion/capture "input"` {
+			return errors.New("external request mismatch")
+		}
+		fmt.Println("Nexus external POST and durable result matched")
+		return nil
+	})
+}
+
+func (probe nexusMatchingProbe) split(ctx context.Context, env *Env, before *matching.ListNexusEndpointsResponse) error {
+	const primary, peer = "127.0.0.1:7235", "127.0.0.1:7335"
+	conn, err := grpc.NewClient(peer, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	hosts := map[string]matching.MatchingServiceClient{primary: probe.MatchingServiceClient, peer: matching.NewMatchingServiceClient(conn)}
+	if err := env.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+		return err
+	}
+	var owner matching.MatchingServiceClient
+	if err := eventually(ctx, 30*time.Second, func() error {
+		owner = nil
+		for addr, host := range hosts {
+			got, err := host.ListNexusEndpoints(ctx, &matching.ListNexusEndpointsRequest{PageSize: 10})
+			if status.Code(err) == codes.Aborted {
+				continue
+			}
+			if owner != nil || err != nil || !proto.Equal(got, before) {
+				return fmt.Errorf("endpoint ownership %s: %v %v", addr, got, err)
+			}
+			owner = host
+		}
+		if owner == nil {
+			return errors.New("no endpoint owner")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var failures error
+	for rootAddr, childAddr := range map[string]string{primary: peer, peer: primary} {
+		var root, child nexusMatchingProbe
+		if err := eventually(ctx, 20*time.Second, func() error {
+			name := "split-" + uuid.NewString()
+			root = nexusMatchingProbe{hosts[rootAddr], probe.ns, &taskqueuepb.TaskQueue{Name: name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}}
+			child = nexusMatchingProbe{hosts[childAddr], probe.ns, &taskqueuepb.TaskQueue{Name: "/_sys/" + name + "/1", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}}
+			for queue, want := range map[string]string{name: rootAddr, child.queue.Name: childAddr} {
+				key := fmt.Sprintf("%s:%s:%d", probe.ns, queue, enumspb.TASK_QUEUE_TYPE_NEXUS)
+				for addr, host := range hosts {
+					parts, err := host.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: env.Namespace, NamespaceId: probe.ns, TaskQueue: &taskqueuepb.TaskQueue{Name: key}})
+					if err != nil || len(parts.WorkflowTaskQueuePartitions) == 0 || parts.WorkflowTaskQueuePartitions[0].Key != key || parts.WorkflowTaskQueuePartitions[0].OwnerHostName != want {
+						return fmt.Errorf("resolver %s want %s for %s: %v %v", addr, want, key, parts, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return errors.Join(failures, err)
+		}
+		fmt.Println("Nexus forwarding root", rootAddr, "child", childAddr, root.queue.Name)
+		for _, sendChild := range []bool{true, false} {
+			sender, poller := child, root
+			if !sendChild {
+				sender, poller = root, child
+			}
+			if err := root.route(ctx, "complete", "5s", sender, poller, nil); err != nil {
+				failures = errors.Join(failures, fmt.Errorf("root %s dispatch child=%t: %w", rootAddr, sendChild, err))
+			}
+		}
+	}
+	_, err = owner.DeleteNexusEndpoint(ctx, &matching.DeleteNexusEndpointRequest{Id: before.Entries[0].Id})
+	if err != nil {
+		return errors.Join(failures, err)
+	}
+	after, err := owner.ListNexusEndpoints(ctx, &matching.ListNexusEndpointsRequest{PageSize: 10})
+	if err != nil || after.TableVersion != before.TableVersion+1 || len(after.Entries) != 0 {
+		return errors.Join(failures, fmt.Errorf("owner delete: %v %v", after, err))
+	}
+	return failures
+}
+
+func nexusMetrics(ctx context.Context, namespace string) error {
+	return eventually(ctx, 15*time.Second, func() error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		var samples []string
+		for _, line := range strings.Split(string(body), "\n") {
+			if !strings.HasPrefix(line, "#") && strings.Contains(line, "nexus_task_requests") {
+				samples = append(samples, line)
+			}
+		}
+		for _, op := range []string{"PollNexusTaskQueue", "RespondNexusTaskCompleted", "RespondNexusTaskFailed"} {
+			found := false
+			for _, line := range samples {
+				if strings.Contains(line, `operation="`+op+`"`) && strings.Contains(line, `namespace="`+namespace+`"`) && strings.Contains(line, `is_internal="false"`) && strings.Contains(line, `client_name="_unknown_"`) && strings.HasSuffix(line, " 2") {
+					found = true
+				}
+			}
+			if !found {
+				return fmt.Errorf("Nexus metrics %s: %v", op, samples)
+			}
+		}
+		fmt.Println("Nexus samples", samples)
+		return nil
+	})
+}

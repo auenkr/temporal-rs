@@ -1,5 +1,7 @@
 //! Matching RPCs. Methods without a port return the generated UNIMPLEMENTED status.
 
+mod telemetry;
+
 use std::sync::Arc;
 
 use temporal_common::headers::{get_principal, scope};
@@ -228,6 +230,23 @@ impl MatchingService for Handler {
         &self,
         request: Request<PollNexusTaskQueueRequest>,
     ) -> Result<Response<PollNexusTaskQueueResponse>, Status> {
+        let r = request.get_ref();
+        if !r.forwarded_source.is_empty() {
+            self.forwarded(
+                &r.namespace_id,
+                r.request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                TaskQueueType::Nexus,
+                "PollWorkflowTaskQueue",
+            );
+        } else {
+            self.nexus_request(
+                &r.namespace_id,
+                r.request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                "PollNexusTaskQueue",
+                request.metadata(),
+            );
+        }
+        self.check_poll_log(request.metadata(), "PollNexusTaskQueue");
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
             let poll = r
@@ -267,6 +286,13 @@ impl MatchingService for Handler {
         &self,
         request: Request<RespondNexusTaskCompletedRequest>,
     ) -> Result<Response<RespondNexusTaskCompletedResponse>, Status> {
+        let r = request.get_ref();
+        self.nexus_request(
+            &r.namespace_id,
+            r.task_queue.as_ref(),
+            "RespondNexusTaskCompleted",
+            request.metadata(),
+        );
         let r = request.into_inner();
         let response = r
             .request
@@ -284,6 +310,13 @@ impl MatchingService for Handler {
         &self,
         request: Request<RespondNexusTaskFailedRequest>,
     ) -> Result<Response<RespondNexusTaskFailedResponse>, Status> {
+        let r = request.get_ref();
+        self.nexus_request(
+            &r.namespace_id,
+            r.task_queue.as_ref(),
+            "RespondNexusTaskFailed",
+            request.metadata(),
+        );
         use dispatch_nexus_task_response::Outcome;
         let r = request.into_inner();
         let failure = r

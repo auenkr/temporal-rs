@@ -146,6 +146,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" && filepath.Base(c.cfg.LogDir) != "peer" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "PROMETHEUS_ENDPOINT=127.0.0.1:9097")
+	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}

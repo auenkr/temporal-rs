@@ -47,6 +47,7 @@ use crate::workers::{Workers, task_queue_tag};
 const NO_POLLER_THRESHOLD: i64 = 120_000_000_000;
 
 pub struct Engine {
+    pub(crate) poll_log_limit: temporal_common::quotas::DynamicRateLimiter,
     pub services: NodeServices,
     pub partitions: PartitionEngine<Manager>,
     pub(crate) config: Arc<Collection>,
@@ -113,7 +114,11 @@ impl Engine {
         );
         let workflows_exist =
             WorkflowsExist::new(&config, services.visibility.clone(), &services.queues.time);
+        let log_rps = keys::MATCHING_THROTTLED_LOG_RPS.get(&config);
         Arc::new(Self {
+            poll_log_limit: temporal_common::quotas::DynamicRateLimiter::outgoing(move || {
+                log_rps.get().max(0) as f64
+            }),
             workflows_exist,
             workers,
             worker_polls: WorkerPolls::default(),
