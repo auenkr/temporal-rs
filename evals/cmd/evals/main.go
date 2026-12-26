@@ -191,6 +191,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_replication" {
+		selected = []scenarios.Scenario{scenarios.MatchingReplication(impl["matching"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
 	}
@@ -384,7 +387,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
-	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
+	if os.Getenv("EVALS_SCENARIO") == "build_handoff" || os.Getenv("EVALS_SCENARIO") == "matching_replication" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
