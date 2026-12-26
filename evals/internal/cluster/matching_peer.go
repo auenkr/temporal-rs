@@ -51,3 +51,12 @@ func (c *Cluster) WaitHistoryMatching(ctx context.Context, count int) error {
 		return nil
 	})
 }
+
+// RejoinMatchingPeer retains the peer ports and allocates a new process log.
+// The normal StartService probe expects a single member on the primary port.
+func (c *Cluster) RejoinMatchingPeer() error {
+	if len(c.processes) != 0 || len(c.cfg.Impl) != 1 || c.cfg.Impl["matching"] == "" {
+		return fmt.Errorf("expected a stopped Matching peer")
+	}
+	return c.launch("matching")
+}

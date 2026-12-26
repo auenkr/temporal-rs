@@ -27,7 +27,13 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster) Scenario {
 	return Scenario{Name: "matching_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
-		return e.matchingHosts(ctx, peer)
+		for cycle := 1; cycle <= 2; cycle++ {
+			fmt.Println("Matching membership cycle", cycle, "peer", peer.PIDs())
+			if err := e.matchingHosts(ctx, peer); err != nil {
+				return fmt.Errorf("cycle %d: %w", cycle, err)
+			}
+		}
+		return nil
 	}}
 }
 
@@ -60,6 +66,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				return err
 			}
 			for _, ring := range r.GetMembershipInfo().GetRings() {
+				if ring.Role == "matching" {
+					fmt.Println("Frontend view", time.Now().UTC(), ring.Members, "want", count)
+				}
 				if ring.Role == "matching" && ring.MemberCount == count {
 					fmt.Println("Matching members", ring.Members)
 					return nil
@@ -88,6 +97,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 				return "", fmt.Errorf("%s: %w", addr, err)
 			}
 			parts := r.WorkflowTaskQueuePartitions
+			if len(parts) > 0 {
+				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
+			}
 			if len(parts) != 4 || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
 				return "", fmt.Errorf("%s resolver for %s disagrees with %q: %v", addr, key, owner, parts)
 			}
@@ -158,8 +170,17 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	peer.Kill()
+	split := owners
+	peerClient := hosts[second]
+	if err := peer.CrashService("matching"); err != nil {
+		return err
+	}
 	delete(hosts, second)
+	observe := func(phase string) {
+		owner, err := route(name, 1)
+		fmt.Println(phase, time.Now().UTC(), "child resolver", owner, err)
+	}
+	observe("immediately after loss")
 	if err := membership(1); err != nil {
 		return err
 	}
@@ -185,6 +206,64 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if before != after {
 		return fmt.Errorf("persisted backlog changed across takeover")
 	}
+	if err := e.deliverMatchingRuns(ctx, name, runs); err != nil {
+		return err
+	}
+	if err := peer.RejoinMatchingPeer(); err != nil {
+		return err
+	}
+	fmt.Println("peer restarting", time.Now().UTC(), peer.PIDs())
+	observe("immediately after launch")
+	var transition []client.WorkflowRun
+	start := func(phase string) error {
+		for range 12 {
+			wid := uuid.NewString()
+			run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: 5 * time.Minute}, completeWorkflow, wid)
+			if err != nil {
+				return err
+			}
+			transition = append(transition, run)
+			fmt.Println(phase, time.Now().UTC(), name, wid, run.GetRunID())
+		}
+		return nil
+	}
+	if err := start("during rejoin"); err != nil {
+		return err
+	}
+	observe("after transition starts")
+	hosts[second] = peerClient
+	if err := membership(2); err != nil {
+		return err
+	}
+	if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+		return err
+	}
+	owners = split
+	if err := eventually(ctx, 30*time.Second, func() error {
+		for i, want := range split {
+			got, err := route(name, i)
+			if err != nil || got != want {
+				return fmt.Errorf("rejoin partition %d expected %s got %s: %v", i, want, got, err)
+			}
+		}
+		err := inspect(-1)
+		if err != nil {
+			fmt.Println("rejoin local view", err)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := start("after rejoin"); err != nil {
+		return err
+	}
+	if err := inspect(-1); err != nil {
+		return err
+	}
+	return e.deliverMatchingRuns(ctx, name, transition)
+}
+
+func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []client.WorkflowRun) error {
 	w := worker.New(e.Client, name, worker.Options{})
 	w.RegisterWorkflow(completeWorkflow)
 	if err := w.Start(); err != nil {
@@ -199,7 +278,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 			return err
 		}
 	}
-	fmt.Println("delivered after owner loss", len(runs))
+	fmt.Println("delivered", name, len(runs))
 	return nil
 }
 
