@@ -23,8 +23,10 @@ type gatewayObservation struct {
 }
 
 func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string) error {
-	if err := services.StopService("worker"); err != nil {
-		return err
+	if services.PIDs()["worker"] != 0 {
+		if err := services.StopService("worker"); err != nil {
+			return err
+		}
 	}
 	start := func(file string, auth bool) error {
 		config, err := filepath.Abs("config/" + file + ".yaml")

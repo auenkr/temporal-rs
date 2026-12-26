@@ -185,11 +185,14 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}
-	env, err := scenarios.SetupNamespace(ctx, c, namespace)
-	if err != nil {
-		return fmt.Errorf("set up scenarios: %w", err)
+	env := &scenarios.Env{Cluster: c}
+	if os.Getenv("EVALS_SCENARIO") != "frontend_gateway" {
+		env, err = scenarios.SetupNamespace(ctx, c, namespace)
+		if err != nil {
+			return fmt.Errorf("set up scenarios: %w", err)
+		}
+		defer env.Close()
 	}
-	defer env.Close()
 	var batchOwner string
 	if isolated {
 		env.BatchOwner = &batchOwner

@@ -219,7 +219,7 @@ fn parameter(
     body: &mut Json,
     descriptor: MessageDescriptor,
     path: &str,
-    raw: &str,
+    values: &[&str],
 ) -> Result<(), Status> {
     let (key, rest) = path
         .split_once('.')
@@ -244,28 +244,39 @@ fn parameter(
         if entry.is_null() {
             *entry = json!({});
         }
-        return parameter(entry, nested, rest, raw);
+        return parameter(entry, nested, rest, values);
     }
-    let value = match field.kind() {
-        Kind::Bool => Json::Bool(
-            raw.parse()
-                .map_err(|_| Status::invalid_argument("invalid boolean"))?,
-        ),
-        Kind::Enum(_) => raw
-            .parse::<i32>()
-            .map_or_else(|_| Json::String(raw.into()), Json::from),
-        _ => Json::String(raw.into()),
+    if !field.is_list() && values.len() > 1 {
+        return Err(Status::invalid_argument(format!(
+            "too many values for field {:?}: {}",
+            field.name(),
+            values.join(", ")
+        )));
+    }
+    let parse = |raw: &str| -> Result<Json, Status> {
+        Ok(match field.kind() {
+            Kind::Bool => Json::Bool(
+                raw.parse()
+                    .map_err(|_| Status::invalid_argument("invalid boolean"))?,
+            ),
+            Kind::Enum(_) => raw
+                .parse::<i32>()
+                .map_or_else(|_| Json::String(raw.into()), Json::from),
+            _ => Json::String(raw.into()),
+        })
     };
     if field.is_list() {
         if entry.is_null() {
             *entry = json!([]);
         }
-        entry
+        let array = entry
             .as_array_mut()
-            .ok_or_else(|| Status::invalid_argument("expected array"))?
-            .push(value);
-    } else {
-        *entry = value;
+            .ok_or_else(|| Status::invalid_argument("expected array"))?;
+        for raw in values {
+            array.push(parse(raw)?);
+        }
+    } else if let Some(raw) = values.first() {
+        *entry = parse(raw)?;
     }
     Ok(())
 }
@@ -279,17 +290,25 @@ async fn invoke(
     bytes: &[u8],
 ) -> Result<Json, Status> {
     let path: Vec<_> = uri.path().split('/').collect();
+    let mut known_path = false;
     let binding = gateway
         .bindings
         .iter()
         .find(|b| {
-            b.verb == method
-                && b.parts.len() == path.len()
+            let matches = b.parts.len() == path.len()
                 && b.parts.iter().zip(&path).all(|(part, actual)| {
                     part == actual || (part.starts_with('{') && !actual.is_empty())
-                })
+                });
+            known_path |= matches;
+            matches && b.verb == method
         })
-        .ok_or_else(|| Status::not_found("Not Found"))?;
+        .ok_or_else(|| {
+            if known_path {
+                Status::unimplemented("Method Not Allowed")
+            } else {
+                Status::not_found("Not Found")
+            }
+        })?;
     let descriptor = binding.method.input();
     let mut body = if bytes.is_empty() || method == Method::GET {
         json!({})
@@ -297,7 +316,12 @@ async fn invoke(
         serde_json::from_slice(bytes).map_err(|e| Status::invalid_argument(e.to_string()))?
     };
     if method == Method::GET || method == Method::DELETE {
+        let mut query = std::collections::BTreeMap::new();
         for (key, raw) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+            query.entry(key).or_insert_with(Vec::new).push(raw);
+        }
+        for (key, values) in query {
+            let raw: Vec<&str> = values.iter().map(|value| value.as_ref()).collect();
             parameter(&mut body, descriptor.clone(), &key, &raw)?;
         }
     }
@@ -306,7 +330,7 @@ async fn invoke(
             let value = percent_encoding::percent_decode_str(actual)
                 .decode_utf8()
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            parameter(&mut body, descriptor.clone(), key, &value)?;
+            parameter(&mut body, descriptor.clone(), key, &[&value])?;
         }
     }
     if !Format::from_header(headers_in, "content-type").full {
@@ -389,7 +413,11 @@ async fn handle(
         .get()
         .is_match(host)
     {
-        Err(Status::permission_denied("Host not allowed"))
+        return (
+            StatusCode::FORBIDDEN,
+            r#"{"code": 7, "message": "Host not allowed"}"#,
+        )
+            .into_response();
     } else if let Some(response) = openapi::serve(&gateway, &method, uri.path(), &headers) {
         return response;
     } else if let Some(response) = nexus::handle(
@@ -428,16 +456,6 @@ async fn handle(
         }
     };
     let format = Format::response(&uri, &headers);
-    // Unsupported OpenAPI methods fall through to Go's wildcard marshaler.
-    let content_type = if status == StatusCode::NOT_FOUND
-        && (uri.path().starts_with("/swagger.json") || uri.path().starts_with("/openapi.yaml"))
-        && !format.pretty
-        && !format.full
-    {
-        "*"
-    } else {
-        format.content_type()
-    };
     let body = if format.pretty {
         serde_json::to_vec_pretty(&json)
     } else {
@@ -445,7 +463,7 @@ async fn handle(
     };
     (
         status,
-        [("content-type", content_type)],
+        [("content-type", format.content_type())],
         body.unwrap_or_default(),
     )
         .into_response()
