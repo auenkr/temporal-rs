@@ -126,7 +126,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if err != nil {
 		return err
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "matching_cassandra" || (focus == "build_handoff" && os.Getenv("MATCHING_CASSANDRA_CONFIG") != "") {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "matching_cassandra" || focus == "rename_rpc" || (focus == "build_handoff" && os.Getenv("MATCHING_CASSANDRA_CONFIG") != "") {
 		config := os.Getenv("MATCHING_CASSANDRA_CONFIG")
 		if !filepath.IsAbs(config) {
 			return errors.New("matching_cassandra requires an absolute MATCHING_CASSANDRA_CONFIG")
@@ -222,6 +222,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_recovery" {
 		selected = []scenarios.Scenario{scenarios.MatchingRecovery}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
+		selected = []scenarios.Scenario{scenarios.RenameRPC(impl["matching"])}
 	}
 	if application {
 		selected = scenarios.ApplicationSubset()

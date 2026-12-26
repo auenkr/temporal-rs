@@ -36,7 +36,7 @@ awk '
 report="$RESULTS/$label.json"
 ../bin/evals run -label "$label" -iterations 1 -out "$report" -logs "$RESULTS/$label-logs"
 count=4
-if [[ "$EVALS_SCENARIO" == build_handoff ]]; then count=1; fi
+if [[ "$EVALS_SCENARIO" == build_handoff || "$EVALS_SCENARIO" == rename_rpc ]]; then count=1; fi
 jq -e --arg impl "$MATCHING_IMPL" --argjson count "$count" '.services.matching.impl == $impl and .services.matching.pid > 0 and (.scenarios | length == $count)' "$report"
 docker exec "$CASSANDRA" cqlsh -k "$DBNAME" -e 'SELECT COUNT(*) FROM tasks WHERE type=1 ALLOW FILTERING;' | tee "$RESULTS/$label-leases.txt"
 grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' "$RESULTS/$label-leases.txt"

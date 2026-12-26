@@ -149,6 +149,10 @@ func (c *Cluster) launch(service string) error {
 	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service != "matching" && impl == "go" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "MATCHING_TRACE_DIR="+dir, "MATCHING_TRACE_CALLER="+service)
 	}
+	// Keep the new namespace cold until Matching reloads the list on restart.
+	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "DYNAMIC_CONFIG_FILE_PATH="+os.Getenv("RENAME_CONFIG"))
+	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}

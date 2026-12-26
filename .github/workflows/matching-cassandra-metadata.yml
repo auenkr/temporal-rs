@@ -3,7 +3,7 @@ name: Matching Cassandra metadata
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-matching-metadata]
+    branches: [wip/m3-matching-metadata, wip/m3-matching-rename, wip/m4-matching-rename]
 
 permissions:
   contents: read
@@ -41,16 +41,21 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-matching-cassandra --check
-          test -z "$(gofmt -l ../evals/matching/testdata/metadata/metadata_test.go)"
+          test -z "$(gofmt -l ../evals/matching/testdata/metadata)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo build --locked -p temporal-matching-cassandra --example metadata_handoff
+        run: cargo build --locked -p temporal-matching-cassandra --example metadata_handoff --example rename_handoff
       - name: Cross-read system namespaces, versions and registry pages
         working-directory: go
         env:
           RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/metadata_handoff
         run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/matching/testdata/metadata/metadata_test.go
+      - name: Interrupt rename and restart both registries
+        working-directory: go
+        env:
+          RUST_RENAME: ${{ github.workspace }}/rust/target/debug/examples/rename_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v -timeout 4m ../evals/matching/testdata/metadata/rename_test.go
       - working-directory: rust
         run: cargo clippy --locked -p temporal-matching-cassandra --all-targets -- -D warnings

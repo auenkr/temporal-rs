@@ -18,6 +18,10 @@ temporal-proto.workspace = true
 uuid = "1"
 
 [dev-dependencies]
+temporal-common = { path = "../temporal-common" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-namespace = { path = "../temporal-namespace" }
+temporal-namespace-store = { path = "../temporal-namespace-store" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
