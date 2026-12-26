@@ -31,6 +31,8 @@ for scenario, phases in windows.items():
         if before != after or pid <= 0 or inode <= 0 or pid in processes or not calls[name]:
             raise ValueError((name, proofs[name]))
         processes.add(pid)
+        if scenario == 'admin_remote' and calls[name][prefix + 'StreamWorkflowReplicationMessages', 'OK'] != 2:
+            raise ValueError('missing clean stream reconnect in ' + name)
         folder = root / scenario / phase
         folder.mkdir(parents=True, exist_ok=True)
         metadata = dict(commit=os.environ['GITHUB_SHA'], phase=phase, scenario=scenario, pid=pid,

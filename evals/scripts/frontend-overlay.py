@@ -25,18 +25,23 @@ def inject(anchor, replacement):
     text = text.replace(anchor, replacement)
 
 inject('type clientStream struct {', 'type clientStream struct {\n evalWindow string\n evalPeer frontendPeer')
-inject('cs := &clientStream{', 'cs := &clientStream{\n evalWindow: frontendWindow(),')
+inject('cs := &clientStream{', 'cs := &clientStream{\n evalWindow: frontendWindow(ctx),')
 inject('cs.finished = true', 'cs.finished = true\n if cs.evalWindow != "" { cs.opts = combine(cs.opts, []CallOption{Peer(&cs.evalPeer)}); defer traceFrontend(cs, err) }')
 stream.write_text(text)
 (grpc / 'frontend_eval.go').write_text(r'''package grpc
 import (
+    "context"
+    "google.golang.org/grpc/metadata"
     "os"
     "strings"
     "google.golang.org/grpc/peer"
     "google.golang.org/grpc/status"
 )
 type frontendPeer = peer.Peer
-func frontendWindow() string {
+func frontendWindow(ctx context.Context) string {
+    // Exclude incidental relay traffic. Controlled Admin streams start from
+    // the fixture context with the real standby metadata copied explicitly.
+    if _, relay := metadata.FromIncomingContext(ctx); relay { return "" }
     b, err := os.ReadFile(os.Getenv("FRONTEND_TRACE_DIR") + "/window")
     if os.IsNotExist(err) { return "" }
     if err != nil { panic(err) }

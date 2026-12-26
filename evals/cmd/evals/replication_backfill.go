@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64
 	early             atomic.Pointer[replicationspb.ReplicationTask]
@@ -130,6 +131,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			return err
 		}
 		return down.SendMsg(resp)
+	}
+	if r.adminRounds != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+		select {
+		case round := <-r.adminRounds:
+			err := round.bridge(down, md, r.source)
+			round.done <- err
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	up, err := adminservice.NewAdminServiceClient(r.source).StreamWorkflowReplicationMessages(ctx)
 	if err != nil {
