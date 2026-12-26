@@ -56,3 +56,33 @@ eight observed RPCs had identical caller/window/status sets.
 - This covers a bounded stream, a rate increase, and two logical partitions
   on one Matching host. It does not test rebalancing, a rate decrease, or
   indefinite starvation freedom. SQL checks only establish seed readiness.
+
+## Live decrease, clearing and recovery
+
+Actions Evals 51940691442 passed `matching_recovery` on
+`1c58cc946f8cc2127b6e5620c43ef25c162388b0` (`wip/m11-matching-recovery`),
+same trace inputs, three iterations per side. The two-partition stream now
+also supports a decrease from 24 to 8 RPS at delivery 48. At delivery 88
+the API removes the queue and key caps and the H weight override. The clear
+uses present updates with absent limits, not absent updates or zero rates.
+The workers advertise 16 RPS throughout. H tasks retain their own weight 3;
+this verifies override removal in config, not reprioritization of stored tasks.
+
+- Go/Rust first 48 spans were 0.916–0.918 s with the initial burst. The next
+  40 took 4.562–4.563 s Go and 4.561–4.562 s Rust. The next 80 after clearing
+  took 5.022–5.148 s Go and 5.144–5.148 s Rust, consistent with worker fallback.
+- Poll permits stop at 168 responses, with all waves submitted and 48 IDs
+  pending. SIGTERM and restart changed only the Matching PID each time.
+  Before resuming polls, DescribeTaskQueue returned the complete cleared config
+  including metadata, protobuf-equal to the pre-restart update response.
+  The last 48 drained in 2.260–3.100 s Go and 2.139–2.638 s Rust after resuming.
+  All 648 unique expected activities per side passed workflow/run/attempt
+  checks and completion, including 144 per side delivered after restart.
+- Trace artifact 17909053047: 648 AddActivityTask and 9 UpdateTaskQueueConfig
+  calls each. Nine of ten observed methods had equal caller/status sets, not
+  equal counts (activity polls 1161 Go vs 793 Rust). Background PollNexusTaskQueue
+  had only partial status overlap (135 vs 14); this is not a Nexus parity test.
+  No dispatch discrepancy requiring a production change was demonstrated.
+
+This isolates graceful backlog recovery, not crashes or lost poll responses.
+The run exercised the recovery variant, not a rerun of the rate-increase control.

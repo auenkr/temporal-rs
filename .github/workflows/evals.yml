@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       matching_trace:
-        description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_force, matching_stream, matching_replication or matching_hosts with only Matching swapped
+        description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_force, matching_stream, matching_recovery, matching_replication or matching_hosts with only Matching swapped
         type: boolean
         default: false
       frontend:
@@ -28,7 +28,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_stream, matching_force, matching_nexus, matching_dispatch, matching_hosts, matching_polls, matching_combined, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_dispatch, matching_hosts, matching_polls, matching_combined, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -58,7 +58,7 @@ jobs:
       fail-fast: false
       matrix:
         store: ${{ fromJSON(inputs.scenario == 'build_sql' && '["postgres12","mysql8"]' || inputs.scenario == 'build_mysql' && '["mysql8"]' || '["postgres12"]') }}
-        fixture: ${{ fromJSON(inputs.scenario == 'matching_combined' && '["matching_query","matching_replication","matching_polls","matching_hosts","matching_dispatch","matching_nexus","matching_force","matching_stream"]' || (inputs.scenario == 'build_mysql' || inputs.scenario == 'build_sql') && '["build_child","build_fair"]' || '["default"]') }}
+        fixture: ${{ fromJSON(inputs.scenario == 'matching_combined' && '["matching_query","matching_replication","matching_polls","matching_hosts","matching_dispatch","matching_nexus","matching_force","matching_stream","matching_recovery"]' || (inputs.scenario == 'build_mysql' || inputs.scenario == 'build_sql') && '["build_child","build_fair"]' || '["default"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -108,7 +108,7 @@ jobs:
       - name: Prepare Matching trace
         if: inputs.matching_trace
         run: |
-          [[ "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == matching_dispatch || "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_force || "$EVALS_SCENARIO" == matching_hosts || "$EVALS_SCENARIO" == matching_stream || "$EVALS_SCENARIO" == matching_replication ]]
+          [[ "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == matching_dispatch || "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_force || "$EVALS_SCENARIO" == matching_hosts || "$EVALS_SCENARIO" == matching_recovery || "$EVALS_SCENARIO" == matching_stream || "$EVALS_SCENARIO" == matching_replication ]]
           mkdir -p "$RESULTS/trace"/{baseline,rust_matching,go_rust,rust_go}
           python3 evals/scripts/matching-trace.py overlay "$RUNNER_TEMP"
           echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"
