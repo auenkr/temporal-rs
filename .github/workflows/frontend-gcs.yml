@@ -87,6 +87,10 @@ jobs:
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          grep -q 'POST /token HTTP/1.1" 200' "$RUNNER_TEMP/token.log"
+          curl -fsS 'http://127.0.0.1:4443/storage/v1/b/archive-fixture/o' | jq -e '
+            ([.items[].name | select(endswith(".history"))] | length) == 4 and
+            ([.items[].name | select(endswith(".visibility"))] | length) == 8'
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '

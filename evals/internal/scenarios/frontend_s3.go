@@ -45,7 +45,7 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 	if gcs {
 		register.HistoryArchivalUri = "gs://archive-fixture/root_with_under/history"
 		register.VisibilityArchivalUri = "gs://archive-fixture/root_with_under/visibility"
-		invalidURIs = map[string]string{"gs:///missing": "", "gs://archive-fixture": "", "gs://absent-bucket/prefix": ""}
+		invalidURIs = map[string]string{"gs:///missing": "57a76856", "gs://archive-fixture": "57a76856", "gs://absent-bucket/prefix": ""}
 		payloadSize = 64000
 	}
 	for uri, hash := range invalidURIs {
@@ -61,7 +61,7 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 			if uri == "gs://absent-bucket/prefix" && status.Code(err) == codes.NotFound && status.Convert(err).Message() == "storage: bucket doesn't exist: googleapi: Error 404: Not Found, Not Found" {
 				continue
 			}
-			if status.Code(err) != codes.Unknown || hash != "" && status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
+			if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
 				return fmt.Errorf("invalid archive URI: %v", err)
 			}
 		}
@@ -210,11 +210,17 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 			}
 		}
 		if len(seen) != 2 || len(request.NextPageToken) != 0 {
-			return fmt.Errorf("incomplete S3 pagination for %q", query)
+			return fmt.Errorf("incomplete archive pagination for %q", query)
 		}
 	}
 	if gcs {
-		for _, request := range []*wf.ListArchivedWorkflowExecutionsRequest{{Namespace: ns, Query: "WorkflowId = 'absent'"}, {Namespace: ns, NextPageToken: []byte("bad")}} {
+		stamp := time.Now().UTC().Format(time.RFC3339)
+		prefix := fmt.Sprintf("CloseTime = '%s'", stamp)
+		page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: prefix + " AND SearchPrecision = 'Day' AND WorkflowId = 'absent'"})
+		if err != nil || len(page.GetExecutions()) != 0 || len(page.NextPageToken) != 0 {
+			return fmt.Errorf("absent GCS workflow: %v", err)
+		}
+		for _, request := range []*wf.ListArchivedWorkflowExecutionsRequest{{Namespace: ns, Query: "WorkflowId = 'absent'"}, {Namespace: ns, Query: prefix}, {Namespace: ns, NextPageToken: []byte("bad")}} {
 			_, err := service.ListArchivedWorkflowExecutions(ctx, request)
 			if status.Code(err) != codes.InvalidArgument {
 				return fmt.Errorf("GCS invalid request %v: %v", request, err)
