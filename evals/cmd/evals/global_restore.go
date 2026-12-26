@@ -398,6 +398,9 @@ func globalRestore() (err error) {
 				return fmt.Errorf("%s: %w", kind, err)
 			}
 		}
+		if resetReplay != nil && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" && (resetReplay.attempt.Load() < 4 || resetReplay.unsafeAck.Load()) {
+			return fmt.Errorf("reset replay attempts=%d unsafeAck=%v", resetReplay.attempt.Load(), resetReplay.unsafeAck.Load())
+		}
 		if resetReplay != nil && !resetReplay.replayed.Load() {
 			return fmt.Errorf("missing reset termination replay")
 		}

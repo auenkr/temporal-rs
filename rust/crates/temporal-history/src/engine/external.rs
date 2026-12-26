@@ -42,7 +42,7 @@ impl Limits {
     }
 
     /// The ID of the target namespace, which is the own one if the command names none.
-    async fn target(
+    pub(super) async fn target(
         &self,
         state: &MutableState,
         namespaces: &Registry,

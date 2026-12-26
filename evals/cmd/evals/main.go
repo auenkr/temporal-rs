@@ -191,6 +191,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "child_versioned" {
+		selected = []scenarios.Scenario{scenarios.VersionedChild(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
 	}
@@ -315,6 +318,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "auto_reset" {
 		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "child_cross" || focus == "child_cross_disabled" {
+		selected = []scenarios.Scenario{scenarios.CrossChild(impl["history"], focus)}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "child_cron_handoff" {
 		selected = []scenarios.Scenario{scenarios.ChildCronHandoff(impl["history"])}
 	}
@@ -387,7 +393,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
-	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "child_versioned" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {

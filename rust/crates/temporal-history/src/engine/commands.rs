@@ -334,7 +334,7 @@ impl Commands<'_> {
             (
                 Type::StartChildWorkflowExecution,
                 Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)),
-            ) => self.start_child(command).map(Some),
+            ) => self.start_child(command).await.map(Some),
             (
                 Type::RequestCancelExternalWorkflowExecution,
                 Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(command)),
@@ -568,11 +568,21 @@ impl Commands<'_> {
         Ok(event.event_id)
     }
 
-    fn start_child(
+    async fn start_child(
         &mut self,
         mut command: StartChildWorkflowExecutionCommandAttributes,
     ) -> Step<i64> {
         let cause = Cause::BadStartChildExecutionAttributes;
+        let target = self
+            .limits
+            .external
+            .target(
+                self.state,
+                &self.shard.services().namespaces,
+                &command.namespace,
+            )
+            .await;
+        let namespace_id = check(cause, target)?;
         attributes::child(self.state, &mut command, self.limits)?;
         self.limits.payload(
             cause,
@@ -591,7 +601,6 @@ impl Commands<'_> {
             self.limits.children,
         )?;
         attributes::child_policies(&mut command, self.limits.parent_close_policy);
-        let namespace_id = self.state.namespace().id().to_owned();
         let workflow_id = command.workflow_id.clone();
         let event =
             self.state
