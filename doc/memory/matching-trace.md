@@ -48,3 +48,25 @@ Actions 51943731203 passed at `6eb680961` on `wip/m5-matching-post-exit` with `m
 For the real workflow, History recorded zero completed adds during the five-second offline interval on both sides. During recovery both showed two Unavailable and three OK. Before restart one task was scheduled and none started. After recovery the original execution had one scheduled, started and completed task, one execution completion, no workflow task failure or timeout and the expected typed result. The overlay identifies test traffic by a fixed prefix in memory and records no workflow ID. The first report 51941518860 expected an offline History RPC on every iteration. Neither membership routing nor scheduling guarantees that, so the explicit direct probes now enforce the outage while History delivery is checked independently. This result does not require equal retry counts under uncontrolled timing.
 
 The M10 focused control 51940002755 on `d65fb4ea` checked six empty OK responses on graceful shutdown and three Unavailable on SIGKILL per implementation per poll method. With the production change alone applied over `f6d0e6a9`, broad run 51941325965 at `64c954707` passed 22 windows. Go returned 631 OK during the two Matching stops. Rust returned 409 OK and 67 Unavailable, all errors in the first stop (18 activity, 19 Nexus, 30 workflow). The completion marker cannot distinguish new calls during shutdown from pending calls. Concurrent arrivals require a separate control.
+
+## Combined candidate `16d877fc3efe2211df5d528a7e5c49ceca2276fe`
+
+All 44 distinct Matching methods were observed and paired on this one revision. Zero lacked a common window, role and status. Each row below identifies its own evidence. To reproduce the union, take the default 13 and the additional methods named in the six assignment rows above. A method appearing in several jobs counts once. Exact means identical sets within that job, regardless of retry multiplicity. A successful job can include partial background sets.
+
+| Actions run | Selector | Paired / exact sets | Additional distinct methods |
+|---|---|---:|---:|
+| 51943821058 | all | 13 / 8 | 13 |
+| 51942871413 | matching_describe | Six assigned methods matched, including counts | 6 |
+| 51942898538 job 160597400414 | matching_nexus | 9 / 9, artifact 17910663002 | 6 |
+| 51943827950 | matching_polls | 11 / 11 | 3 |
+| 51943830434 | matching_dispatch | 9 / 8 | 2 |
+| 51943825457 | matching_force | 7 / 7 | 2 |
+| 51943837728 | matching_replication | 18 / 18 | 12 |
+| 51943823178 | matching_poll_restart | 6 / 5 | 0 |
+| 51943832955 | matching_stream | 8 / 8 | 0 |
+| 51943835509 | matching_recovery | 10 / 10 | 0 |
+| 51943840299 | matching_hosts | 9 / 8 | 0 |
+
+The focused restart job required six empty OK returns on SIGTERM including forced grace and three Unavailable on SIGKILL per queue type per side. Direct controls passed for workflow, activity and Nexus. The default run had partial sets for those three polls and QueryWorkflow and RespondQueryTaskCompleted. Both query methods had ten OK in the dedicated query window per side and one additional successful pair on Rust in restart_history. The other partial rows were PollNexusTaskQueue in restart and hosts and PollWorkflowTaskQueue in dispatch. The combined four-field traces retain the service-error conversion limitation above. Do not infer transport failure categories from Unknown. The earlier six-field diagnostics are separate.
+
+Behavioral checks cover the operations described in the assignment table, including real worker and owner transitions. They do not exhaust the input space. This evidence does not clear the separate initial failures in CI 51942895654 (startup reports_what_is_missing) and Cassandra 51942871426 (all-Go control attempted psql). No main promotion follows from this report.
