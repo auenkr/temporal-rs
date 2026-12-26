@@ -60,7 +60,7 @@ func TestBatchRestartOwner(t *testing.T) {
 	}
 }
 
-func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns, id, owners string, concurrency int64) {
+func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns, id, owners string, concurrency int64, crossPage bool) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	queue := "eval-batch-restart-" + owners
@@ -68,6 +68,11 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	if concurrency == 2 {
 		queue += "-concurrent"
 		crashTarget = 4
+	}
+	checkpointErrors, finalErrors, finalPage := 0, 0, 2
+	if crossPage {
+		queue += "-cross-page"
+		checkpointErrors, finalErrors, finalPage = 1, 2, 4
 	}
 	var targets []*workflowpb.WorkflowExecutionInfo
 	for index := range 5 {
@@ -83,6 +88,11 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 		t.Fatal(err)
 	}
 	token := []byte{0xff, 0, 1}
+	third, fourth := []byte{0xff, 0, 2}, []byte{0xff, 0, 3}
+	wantPages := []string{"", string(token), string(token)}
+	if crossPage {
+		wantPages = []string{"", string(token), string(third), string(fourth), string(token), string(third), string(fourth)}
+	}
 	blocked := make(chan struct{})
 	held := make(chan struct{})
 	var lock sync.Mutex
@@ -105,7 +115,16 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 			if len(req.NextPageToken) == 0 {
 				return &api.ListWorkflowExecutionsResponse{Executions: targets[:2], NextPageToken: token}, nil
 			}
-			if bytes.Equal(req.NextPageToken, token) {
+			if crossPage {
+				switch {
+				case bytes.Equal(req.NextPageToken, token):
+					return &api.ListWorkflowExecutionsResponse{Executions: targets[2:3], NextPageToken: third}, nil
+				case bytes.Equal(req.NextPageToken, third):
+					return &api.ListWorkflowExecutionsResponse{Executions: targets[3:4], NextPageToken: fourth}, nil
+				case bytes.Equal(req.NextPageToken, fourth):
+					return &api.ListWorkflowExecutionsResponse{Executions: targets[4:]}, nil
+				}
+			} else if bytes.Equal(req.NextPageToken, token) {
 				return &api.ListWorkflowExecutionsResponse{Executions: targets[2:]}, nil
 			}
 		case *api.SignalWorkflowExecutionRequest:
@@ -119,6 +138,16 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 				case <-held:
 				case <-callCtx.Done():
 					return nil, callCtx.Err()
+				}
+			}
+			if crossPage {
+				switch workflowID {
+				case targets[0].Execution.WorkflowId:
+					if initial {
+						return nil, status.Error(codes.FailedPrecondition, "retry this signal once")
+					}
+				case targets[1].Execution.WorkflowId, targets[3].Execution.WorkflowId:
+					return nil, status.Error(codes.InvalidArgument, "permanent signal failure")
 				}
 			}
 			response, err := cli.WorkflowService().SignalWorkflowExecution(callCtx, req)
@@ -187,7 +216,7 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 			if err := sdk.PreferProtoDataConverter.FromPayloads(pending.HeartbeatDetails, &progress); err != nil {
 				t.Fatal(err)
 			}
-			if pending.Attempt != 1 || progress.CurrentPage != 1 || !bytes.Equal(progress.PageToken, token) || progress.SuccessCount != 2 || progress.ErrorCount != 0 || progress.TotalEstimate != 5 {
+			if pending.Attempt != 1 || progress.CurrentPage != 1 || !bytes.Equal(progress.PageToken, token) || progress.SuccessCount != 2-checkpointErrors || progress.ErrorCount != checkpointErrors || progress.TotalEstimate != 5 {
 				t.Fatalf("unexpected persisted checkpoint: attempt %d %+v", pending.Attempt, progress)
 			}
 			t.Logf("%s checkpoint %+v", queue, progress)
@@ -207,25 +236,25 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	if err := run.Get(ctx, &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.CurrentPage != 2 || result.PageToken != nil || result.TotalEstimate != 5 || result.SuccessCount != 5 || result.ErrorCount != 0 {
+	if result.CurrentPage != finalPage || result.PageToken != nil || result.TotalEstimate != 5 || result.SuccessCount != 5-finalErrors || result.ErrorCount != finalErrors {
 		t.Fatalf("final checkpoint: %+v", result)
 	}
 	lock.Lock()
 	defer lock.Unlock()
-	if counts != 1 || !reflect.DeepEqual(pages, []string{"", string(token), string(token)}) || len(calls) != len(targets) {
+	if counts != 1 || !reflect.DeepEqual(pages, wantPages) || len(calls) != len(targets) {
 		t.Fatalf("counts=%d pages=%q distinct targets=%d", counts, pages, len(calls))
 	}
 	for index, target := range targets {
 		requests := calls[target.Execution.WorkflowId]
 		want := 1
-		if index >= 2 && index <= crashTarget {
+		if index >= 2 && index <= crashTarget || crossPage && index == 0 {
 			want = 2
 		}
 		if len(requests) != want || !proto.Equal(requests[0].WorkflowExecution, target.Execution) || requests[0].RequestId == "" || want == 2 && !proto.Equal(requests[0], requests[1]) {
 			t.Fatalf("target %d: want %d stable requests, got %v", index, want, requests)
 		}
 	}
-	for _, target := range targets {
+	for index, target := range targets {
 		events := cli.GetWorkflowHistory(ctx, target.Execution.WorkflowId, target.Execution.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		signals := 0
 		for events.HasNext() {
@@ -240,11 +269,15 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 				signals++
 			}
 		}
-		if signals != 1 {
-			t.Fatalf("%s received %d signals", target.Execution.WorkflowId, signals)
+		want := 1
+		if crossPage && (index == 1 || index == 3) {
+			want = 0
+		}
+		if signals != want {
+			t.Fatalf("%s received %d signals, want %d", target.Execution.WorkflowId, signals, want)
 		}
 	}
-	t.Logf("%s: %d targets before crash, five unique effects, final %+v", queue, beforeCrash, result)
+	t.Logf("%s: %d targets before crash, %d unique effects, final %+v", queue, beforeCrash, 5-finalErrors, result)
 	full := &historypb.History{}
 	events := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for events.HasNext() {

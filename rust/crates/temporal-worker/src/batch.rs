@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use prost::{Message, Name};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::server::api::batch::v1::BatchOperationInput;
 use temporalio_common::protos::{
@@ -27,15 +27,8 @@ pub const NAMES: [&str; 2] = [
     "temporal-sys-batch-workflow-protobuf",
 ];
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct Progress {
-    pub page_token: Option<String>,
-    pub current_page: i64,
-    pub total_estimate: i64,
-    pub success_count: i64,
-    pub error_count: i64,
-}
+pub(crate) use crate::batcher::Progress;
+use crate::batcher::pages::{Page, Pages};
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -143,8 +136,7 @@ pub fn resolve(activity: ResolveActivity) -> anyhow::Result<Vec<Command>> {
     }
 }
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::{StreamExt, stream};
+use futures::{StreamExt, stream::FuturesUnordered};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
 use temporalio_common::error::ApplicationFailure;
 use temporalio_common::protos::temporal::api::{
@@ -441,7 +433,7 @@ async fn apply(
 }
 
 #[allow(deprecated)]
-pub async fn execute(
+pub(crate) async fn execute(
     ctx: ActivityContext,
     input: BatchOperationInput,
     namespace: &str,
@@ -547,7 +539,6 @@ pub async fn execute(
         .ok()
         .filter(|v| *v > 0)
         .unwrap_or(default_concurrency.max(1));
-    let mut explicit = Some(explicit);
     let interval = ctx
         .info()
         .heartbeat_timeout
@@ -555,39 +546,26 @@ pub async fn execute(
         / 4;
     let mut heartbeat = tokio::time::interval(interval.max(Duration::from_millis(1)));
     heartbeat.tick().await;
+    let list = |token| target_kind.list(frontend.clone(), namespace, &query, page_size, token);
+    let mut listing = (!query.is_empty()).then(|| Box::pin(list(progress.page_token.to_vec())));
+    let mut pages = query
+        .is_empty()
+        .then(|| Pages::new(Page::new(progress.current_page, explicit, Default::default())));
+    let mut pending = FuturesUnordered::new();
     loop {
-        let (targets, next_token) = if query.is_empty() {
-            (explicit.take().unwrap_or_default(), None)
-        } else {
-            let page = target_kind.list(
-                frontend.clone(),
-                namespace,
-                &query,
-                page_size,
-                STANDARD.decode(progress.page_token.as_deref().unwrap_or_default())?,
-            );
-            tokio::pin!(page);
-            let response = loop {
-                tokio::select! {
-                    () = ctx.cancelled() => return Err(ActivityError::cancelled()),
-                    _ = heartbeat.tick() => ctx.record_heartbeat(progress.clone()).await?,
-                    response = &mut page => break response.map_err(visibility_error)?,
-                }
-            };
-            let token = (!response.1.is_empty()).then(|| STANDARD.encode(response.1));
-            (response.0, token)
-        };
-        if targets.is_empty() && next_token.is_none() {
-            return Ok(progress);
-        }
-        let mut pending = stream::iter(targets)
-            .map(|execution| {
+        if let Some(pages) = &mut pages {
+            let id = pages.last_id();
+            let page = pages.last();
+            while pending.len() < concurrency {
+                let Some(execution) = page.targets.next() else {
+                    break;
+                };
                 let client = frontend.clone();
                 let limiter = &limiter;
                 let terminal = &input.non_retryable_errors;
                 let attempts = input.attempts_on_retryable_error;
                 let request = &request;
-                async move {
+                let process = async move {
                     for _ in 0..=attempts.max(0) {
                         let send = async {
                             limiter.wait_n(1, None).await.map_err(|_| {
@@ -623,28 +601,33 @@ pub async fn execute(
                         }
                     }
                     false
-                }
-            })
-            .buffer_unordered(concurrency);
-        // A heartbeat advances only once the entire page is complete. Retrying an
-        // interrupted page is safe because termination treats NotFound as success.
-        let checkpoint = progress.clone();
-        loop {
-            tokio::select! {
-                biased;
-                () = ctx.cancelled() => return Err(ActivityError::cancelled()),
-                _ = heartbeat.tick() => ctx.record_heartbeat(checkpoint.clone()).await?,
-                result = pending.next() => match result {
-                    Some(true) => progress.success_count += 1,
-                    Some(false) => progress.error_count += 1,
-                    None => break,
-                },
+                };
+                pending.push(async move { (id, process.await) });
+            }
+            if page.targets.len() == 0 && page.has_next() && listing.is_none() {
+                listing = Some(Box::pin(list(page.next_token.to_vec())));
             }
         }
-        progress.current_page += 1;
-        progress.page_token = next_token;
-        if progress.page_token.is_none() {
+        if pending.is_empty() && listing.is_none() {
             return Ok(progress);
+        }
+        tokio::select! {
+            biased;
+            () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+            _ = heartbeat.tick() => ctx.record_heartbeat(progress.clone()).await?,
+            Some((id, success)) = pending.next(), if !pending.is_empty() => {
+                pages.as_mut().expect("submitted page").record(id, success, &mut progress);
+            }
+            response = async { listing.as_mut().expect("active list").await }, if listing.is_some() => {
+                listing = None;
+                let (targets, token) = response.map_err(visibility_error)?;
+                if let Some(pages) = &mut pages {
+                    let number = pages.last().number + 1;
+                    pages.push(Page::new(number, targets, token.into()));
+                } else {
+                    pages = Some(Pages::new(Page::new(progress.current_page, targets, token.into())));
+                }
+            }
         }
     }
 }

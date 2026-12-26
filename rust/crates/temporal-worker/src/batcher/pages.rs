@@ -5,20 +5,20 @@ use std::{collections::VecDeque, vec};
 
 use bytes::Bytes;
 
-use super::{Progress, targets::Target};
+use super::Progress;
 
-pub(super) struct Page {
+pub(crate) struct Page<Execution> {
     pub number: i64,
     pub next_token: Bytes,
     /// Those that no processor has got yet.
-    pub targets: vec::IntoIter<Target>,
+    pub targets: vec::IntoIter<Execution>,
     length: usize,
     successes: usize,
     errors: usize,
 }
 
-impl Page {
-    pub fn new(number: i64, targets: Vec<Target>, next_token: Bytes) -> Self {
+impl<Execution> Page<Execution> {
+    pub fn new(number: i64, targets: Vec<Execution>, next_token: Bytes) -> Self {
         Self {
             number,
             next_token,
@@ -39,25 +39,25 @@ impl Page {
 }
 
 /// Never empty. The last page is the only one with targets that no processor has got.
-pub(super) struct Pages {
+pub(crate) struct Pages<Execution> {
     /// How many pages were dropped from the front.
     dropped: usize,
-    pages: VecDeque<Page>,
+    pages: VecDeque<Page<Execution>>,
 }
 
-impl Pages {
-    pub fn new(first: Page) -> Self {
+impl<Execution> Pages<Execution> {
+    pub fn new(first: Page<Execution>) -> Self {
         Self {
             dropped: 0,
             pages: [first].into(),
         }
     }
 
-    pub fn push(&mut self, page: Page) {
+    pub fn push(&mut self, page: Page<Execution>) {
         self.pages.push_back(page);
     }
 
-    pub fn last(&mut self) -> &mut Page {
+    pub fn last(&mut self) -> &mut Page<Execution> {
         self.pages.back_mut().expect("there is always a page")
     }
 

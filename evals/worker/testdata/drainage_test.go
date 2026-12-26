@@ -366,12 +366,15 @@ func TestDeploymentDrainage(t *testing.T) {
 	t.Run("standalone", func(t *testing.T) { verifyStandalone(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id) })
 	for _, owners := range []string{"go-go", "go-rust", "rust-go"} {
 		t.Run("batch-restart-"+owners, func(t *testing.T) {
-			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners, 1)
+			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners, 1, false)
 		})
 	}
 	for _, owners := range []string{"go-go", "go-rust", "rust-go", "rust-rust"} {
 		t.Run("batch-concurrent-"+owners, func(t *testing.T) {
-			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners, 2)
+			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners, 2, false)
+		})
+		t.Run("batch-cross-page-"+owners, func(t *testing.T) {
+			verifyBatchRestart(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, owners, 2, true)
 		})
 	}
 	startGo := func(t *testing.T) func() {

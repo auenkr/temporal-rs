@@ -4,7 +4,7 @@
 mod activity;
 mod admin;
 mod operations;
-mod pages;
+pub(crate) mod pages;
 mod reset;
 mod targets;
 

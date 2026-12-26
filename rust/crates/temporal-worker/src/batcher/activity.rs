@@ -264,7 +264,7 @@ impl Batcher {
         selection: &Selection,
         number: i64,
         token: Bytes,
-    ) -> Result<Page, Error> {
+    ) -> Result<Page<Target>, Error> {
         let query = selection.query.clone();
         let list = async {
             if selection.all_namespaces {
