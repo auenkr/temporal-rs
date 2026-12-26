@@ -287,7 +287,7 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err := changeQueueRing(ctx, "recovery"); err != nil {
 		return err
 	}
-	return verifyReturnedReplica(ctx, a, b, name)
+	return verifyReturnedReplica(ctx, a, b, name, green)
 }
 
 func (b queueReplica) dispatchGreen(ctx context.Context, name string) error {

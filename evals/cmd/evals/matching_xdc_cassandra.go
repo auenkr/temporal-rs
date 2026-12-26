@@ -147,7 +147,7 @@ func changeQueueRing(ctx context.Context, action string) error {
 
 // Do not retry a write after a transport error. Recheck the original ack and
 // DLQs first, then publish a fresh revision from the promoted cluster.
-func verifyReturnedReplica(ctx context.Context, a, b queueReplica, name string) error {
+func verifyReturnedReplica(ctx context.Context, a, b queueReplica, name string, green *p.TaskQueueUserData) error {
 	for _, c := range []queueReplica{a, b} {
 		c.cassandra.consistency = gocql.All
 	}
@@ -164,6 +164,15 @@ func verifyReturnedReplica(ctx context.Context, a, b queueReplica, name string) 
 				return fmt.Errorf("%d dead letters", count)
 			}
 			return nil
+		}); err != nil {
+			return err
+		}
+	}
+t// Go can unload idle Activity partitions during failover and ring startup.
+	// Establish the old snapshot again before measuring live reverse propagation.
+	for _, c := range []queueReplica{a, b} {
+		if err := awaitRestore(ctx, c.name+" green before reverse publication at ALL", func(ctx context.Context) error {
+			return c.verify(ctx, green, false)
 		}); err != nil {
 			return err
 		}
