@@ -220,9 +220,15 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return fmt.Errorf("wrong divergent source %v: %v", committed, err)
 			}
 		} else {
-			poll, cancel := context.WithTimeout(local, 45*time.Second)
+			poll, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
-			task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+			var task *wf.PollWorkflowTaskQueueResponse
+			for {
+				task, err = b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+				if err != nil || len(task.GetTaskToken()) != 0 || poll.Err() != nil {
+					break
+				}
+			}
 			if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
 				return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
 			}

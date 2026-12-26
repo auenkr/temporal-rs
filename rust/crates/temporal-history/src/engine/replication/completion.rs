@@ -10,7 +10,7 @@ use temporal_proto::temporal::api::history::v1::{
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
 pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
-    if !closing_task(events) || batches.len() != 1 {
+    if events.len() != 3 || !closing_task(&events[0], &events[1], &events[2]) || batches.len() != 1 {
         return false;
     }
     let [failed, scheduled] = batches[0].as_slice() else {
@@ -27,19 +27,18 @@ pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryE
         })
 }
 
-fn closing_task(events: &[HistoryEvent]) -> bool {
-    let [done, marker, close] = events else {
-        return false;
-    };
+pub(crate) fn closing_task(done: &HistoryEvent, marker: &HistoryEvent, close: &HistoryEvent) -> bool {
     done.event_type() == EventType::WorkflowTaskCompleted
         && marker.event_type() == EventType::MarkerRecorded
         && close.event_type() == EventType::WorkflowExecutionCompleted
-        && marker.event_id == done.event_id + 1
-        && close.event_id == marker.event_id + 1
-        && events.iter().all(|e| e.version == done.version && e.task_id > 0)
-        && WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
-            a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0
-        })
+        && done.event_id > 1
+        && done.event_id.checked_add(1) == Some(marker.event_id)
+        && marker.event_id.checked_add(1) == Some(close.event_id)
+        && [done, marker, close]
+            .iter()
+            .all(|e| e.version == done.version && e.task_id > 0)
+        && WorkflowTaskCompletedEventAttributes::get(done)
+            .is_some_and(|a| a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0)
         && MarkerRecordedEventAttributes::get(marker).is_some_and(|a| {
             a.workflow_task_completed_event_id == done.event_id && !a.marker_name.is_empty()
         })
@@ -67,7 +66,7 @@ pub(super) async fn retain(
     let last = batches[0].last().unwrap();
     if batches.len() != 1
         || batches[0].len() != 3
-        || !closing_task(&batches[0].iter().map(|e| (**e).clone()).collect::<Vec<_>>())
+        || !closing_task(done, &batches[0][1], last)
         || !state.is_running()
         || info.base_execution_info.is_some()
         || !info.reset_run_id.is_empty()
@@ -83,21 +82,27 @@ pub(super) async fn retain(
     {
         return Err(Error::NotPorted("former-owner branch conflict"));
     }
-    if let Some(existing) = histories.histories.iter().find(|h| h.branch_token != local.branch_token) {
+    if let Some(existing) = histories
+        .histories
+        .iter()
+        .find(|h| h.branch_token != local.branch_token)
+    {
         if existing.items != remote.items {
             return Err(Error::NotPorted("unrelated former completion branch"));
         }
         return backfill::verify_stored_batches(shard.as_ref(), existing, &batches).await;
     }
     let manager = &shard.services().execution_manager;
-    let page = manager.read_history_branch_by_batch(&ReadHistoryBranchRequest {
-        shard_id: shard.shard_id(),
-        branch_token: local.branch_token.to_vec(),
-        min_event_id: done.event_id - 1,
-        max_event_id: state.next_event_id(),
-        page_size: 10,
-        next_page_token: Vec::new(),
-    }).await?;
+    let page = manager
+        .read_history_branch_by_batch(&ReadHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            branch_token: local.branch_token.to_vec(),
+            min_event_id: done.event_id - 1,
+            max_event_id: state.next_event_id(),
+            page_size: 10,
+            next_page_token: Vec::new(),
+        })
+        .await?;
     let [start, fail] = page.history.as_slice() else {
         return Err(Error::NotPorted("unexpected failover task batches"));
     };
@@ -112,7 +117,8 @@ pub(super) async fn retain(
     if !page.next_page_token.is_empty()
         || started.event_id != task.started_event_id
         || started.version != done.version
-        || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id != task.scheduled_event_id
+        || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id
+            != task.scheduled_event_id
         || failed.event_id != done.event_id
         || failed.version != local.items[1].version
         || failure.cause() != WorkflowTaskFailedCause::FailoverCloseCommand
@@ -122,41 +128,58 @@ pub(super) async fn retain(
         || scheduled.version != failed.version
         || WorkflowTaskScheduledEventAttributes::get(scheduled).is_none()
     {
-        return Err(Error::invalid_argument("unrelated failover task completion"));
+        return Err(Error::invalid_argument(
+            "unrelated failover task completion",
+        ));
     }
-    let previous = *page.transaction_ids.first().ok_or_else(|| Error::internal("missing start transaction"))?;
-    let token = manager.fork_history_branch(&ForkHistoryBranchRequest {
-        shard_id: shard.shard_id(),
-        fork_branch_token: local.branch_token.to_vec(),
-        fork_node_id: done.event_id,
-        info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
-    }).await?;
-    let (mut snapshot, events) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+    let previous = *page
+        .transaction_ids
+        .first()
+        .ok_or_else(|| Error::internal("missing start transaction"))?;
+    let token = manager
+        .fork_history_branch(&ForkHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            fork_branch_token: local.branch_token.to_vec(),
+            fork_node_id: done.event_id,
+            info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
+        })
+        .await?;
+    let (mut snapshot, events) =
+        state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
     if !events.is_empty() {
         return Err(Error::internal("unexpected current history write"));
     }
-    version_history::add(snapshot.execution_info.version_histories.as_mut().unwrap(), version_history::new_history(token.clone(), remote.items))?;
-    let transaction_id = shard.generate_task_ids(1)?.into_iter().next().ok_or_else(|| Error::internal("missing transaction ID"))?;
-    shard.conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
-        shard_id: shard.shard_id(),
-        range_id: 0,
-        archetype_id: workflow_archetype_id(),
-        mode: ConflictResolveWorkflowMode::UpdateCurrent,
-        reset_workflow_snapshot: snapshot,
-        reset_workflow_events: vec![WorkflowEvents {
-            namespace_id: key.namespace_id,
-            workflow_id: key.workflow_id,
-            run_id: key.run_id,
-            branch_token: token,
-            prev_transaction_id: previous,
-            transaction_id,
-            events: batches.into_iter().next().unwrap(),
-        }],
-        new_workflow_snapshot: None,
-        new_workflow_events: Vec::new(),
-        current_workflow_mutation: None,
-        current_workflow_events: Vec::new(),
-    }).await?;
+    version_history::add(
+        snapshot.execution_info.version_histories.as_mut().unwrap(),
+        version_history::new_history(token.clone(), remote.items),
+    )?;
+    let transaction_id = shard
+        .generate_task_ids(1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::internal("missing transaction ID"))?;
+    shard
+        .conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
+            shard_id: shard.shard_id(),
+            range_id: 0,
+            archetype_id: workflow_archetype_id(),
+            mode: ConflictResolveWorkflowMode::UpdateCurrent,
+            reset_workflow_snapshot: snapshot,
+            reset_workflow_events: vec![WorkflowEvents {
+                namespace_id: key.namespace_id,
+                workflow_id: key.workflow_id,
+                run_id: key.run_id,
+                branch_token: token,
+                prev_transaction_id: previous,
+                transaction_id,
+                events: batches.into_iter().next().unwrap(),
+            }],
+            new_workflow_snapshot: None,
+            new_workflow_events: Vec::new(),
+            current_workflow_mutation: None,
+            current_workflow_events: Vec::new(),
+        })
+        .await?;
     lease.notify();
     Ok(())
 }
