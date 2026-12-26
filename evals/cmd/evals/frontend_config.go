@@ -157,7 +157,18 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 		return fmt.Errorf("manager readback: %v %v", info, err)
 	}
 	version := &deployment.WorkerDeploymentVersion{DeploymentName: fleet, BuildId: "v1"}
-	_, err = service.CreateWorkerDeploymentVersion(ctx, &wf.CreateWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, RequestId: "create-version"})
+	data, err := os.ReadFile(os.Getenv("CONFIG_PROVIDER"))
+	if err != nil {
+		return err
+	}
+	provider := &compute.ComputeProvider{}
+	if err := proto.Unmarshal(data, provider); err != nil {
+		return err
+	}
+	initial := &compute.ComputeConfig{ScalingGroups: map[string]*compute.ComputeConfigScalingGroup{"proof": {
+		Provider: provider, Scaler: &compute.ComputeScaler{Type: "no-sync"}, TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW},
+	}}}
+	_, err = service.CreateWorkerDeploymentVersion(ctx, &wf.CreateWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, RequestId: "create-version", ComputeConfig: initial})
 	if err != nil {
 		return fmt.Errorf("version: %w", err)
 	}
@@ -169,14 +180,6 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 	if err != nil || string(desc.GetWorkerDeploymentVersionInfo().GetMetadata().GetEntries()["proof"].GetData()) != "value" {
 		return fmt.Errorf("metadata readback: %v %v", desc, err)
 	}
-	data, err := os.ReadFile(os.Getenv("CONFIG_PROVIDER"))
-	if err != nil {
-		return err
-	}
-	provider := &compute.ComputeProvider{}
-	if err := proto.Unmarshal(data, provider); err != nil {
-		return err
-	}
 	group := &compute.ComputeConfigScalingGroup{Provider: provider, Scaler: &compute.ComputeScaler{Type: "no-sync"}, TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_ACTIVITY}}
 	groups := map[string]*compute.ComputeConfigScalingGroupUpdate{"proof": {ScalingGroup: group}}
 	_, err = service.ValidateWorkerDeploymentVersionComputeConfig(ctx, &wf.ValidateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, ComputeConfigScalingGroups: groups})
@@ -185,7 +188,7 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 	}
 	getVersion := &wf.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version}
 	desc, err = service.DescribeWorkerDeploymentVersion(ctx, getVersion)
-	if err != nil || desc.GetWorkerDeploymentVersionInfo().GetComputeConfig() != nil {
+	if err != nil || !proto.Equal(desc.GetWorkerDeploymentVersionInfo().GetComputeConfig(), initial) {
 		return fmt.Errorf("validation side effect: %v %v", desc, err)
 	}
 	_, err = service.UpdateWorkerDeploymentVersionComputeConfig(ctx, &wf.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, RequestId: "compute-proof", ComputeConfigScalingGroups: groups})
