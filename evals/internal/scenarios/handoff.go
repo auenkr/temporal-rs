@@ -131,6 +131,10 @@ func HistoryHandoff(original string) Scenario {
 			return after, nil
 		}
 		for _, impl := range []string{cluster.Go, original, cluster.Go} {
+			pending, err := acceptBeforeHandoff(ctx, env)
+			if err != nil {
+				return err
+			}
 			updated, err := env.start(ctx, updateWorkflow)
 			if err != nil {
 				return err
@@ -160,6 +164,9 @@ func HistoryHandoff(original string) Scenario {
 			}
 			if err := reread(ctx, env.Namespace, id, run, impl, row, result); err != nil {
 				return err
+			}
+			if err := pending.complete(ctx, env); err != nil {
+				return fmt.Errorf("%s accepted update takeover: %w", impl, err)
 			}
 			if err := retryCompletedUpdate(ctx, env, updated, updateID); err != nil {
 				return fmt.Errorf("%s History takeover: %w", impl, err)

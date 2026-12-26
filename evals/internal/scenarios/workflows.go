@@ -24,6 +24,7 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(activityWorkflow)
 	w.RegisterWorkflow(waitWorkflow)
 	w.RegisterWorkflow(updateWorkflow)
+	w.RegisterWorkflow(blockedUpdateWorkflow)
 	w.RegisterWorkflow(timerWorkflow)
 	w.RegisterWorkflow(parentWorkflow)
 	w.RegisterWorkflow(policyParent)
@@ -82,6 +83,20 @@ func updateWorkflow(ctx workflow.Context) (int, error) {
 			return nil
 		}},
 	)
+	if err != nil {
+		return 0, err
+	}
+	workflow.GetSignalChannel(ctx, finishSignal).Receive(ctx, nil)
+	return total, nil
+}
+
+func blockedUpdateWorkflow(ctx workflow.Context) (int, error) {
+	total := 0
+	err := workflow.SetUpdateHandler(ctx, addUpdate, func(handler workflow.Context, amount int) (int, error) {
+		workflow.GetSignalChannel(handler, "release").Receive(handler, nil)
+		total += amount
+		return total, nil
+	})
 	if err != nil {
 		return 0, err
 	}
