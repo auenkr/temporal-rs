@@ -33,9 +33,19 @@ already persisted post-fork termination. It cannot recover missing history.
 
 ## Global restore 51910127572
 
-Attempt one failed in `history` job 160493255742 after version 2 routing
-converged. Artifact 17899991003, `standby-peers.log`, records the Go Matching
-SQL UpdateTaskQueue rollback at 07:36:12.314 UTC. Two milliseconds later
-`standby-rust.log` shows Rust Frontend propagating `UpdateTaskQueue:
-lockTaskQueue: context canceled` with 64.521 seconds remaining on the poll.
-The logs establish the failed call, but do not identify who canceled it.
+Attempt one passed 27/28, including both original failures. The `history`
+job 160493255742 failed during version 2 routing. Artifact 17899991003
+shows Go Matching stopping queues for NamespaceStateChange at 07:36:12.309
+through .311 UTC, reloading at .313, then recording a SQL rollback during
+RenewLease at .314 and InitError at .315. At .316 Rust Frontend propagated
+`UpdateTaskQueue: lockTaskQueue: context canceled`. Its 64.521 seconds was
+the initial poll budget. No correlation ID proves which stop canceled the
+transaction. In separate run 51918674759 on `0fca6603`, job 160520519257,
+pinned Go and Rust each propagated Matching cancellation in 3/3 trials
+with a live caller.
+
+Only the failed job reran. Attempt two job 160519275932 completed five events
+at versions 2 and 11, and both clusters returned the completed restore job.
+The SHA and assertions were unchanged. CI 51910113530 passed first attempt
+with 352 scenario passes and eight Worker replacements in job 160496389922.
+All 14 workflows finished green.
