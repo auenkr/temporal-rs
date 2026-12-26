@@ -36,12 +36,12 @@ var FrontendThrottle = Scenario{Name: "frontend_throttle", Once: true, Run: func
 		}
 	}
 	for round := range 2 {
-		if round == 1 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(2200 * time.Millisecond):
-			}
+		// Setup probes CountWorkflowExecutions in the primary namespace.
+		// Allow two tokens to refill before both the initial and recovery bursts.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2200 * time.Millisecond):
 		}
 		if err := visibilityBurst(ctx, api, names, round); err != nil {
 			return err
