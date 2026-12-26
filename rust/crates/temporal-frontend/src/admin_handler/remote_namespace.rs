@@ -36,31 +36,71 @@ impl AdminHandler {
             }
             Some(Selector::RemoteNamespaceName(n)) => Attributes::Namespace(n),
             Some(Selector::RemoteNamespaceId(id)) => Attributes::Id(id),
-            None => return Err(ServiceError::invalid_argument("exactly one of namespace name or ID is required").into()),
+            None => {
+                return Err(ServiceError::invalid_argument(
+                    "exactly one of namespace name or ID is required",
+                )
+                .into());
+            }
         };
         let quoted = quote(&name);
         if name == self.parts.current_cluster {
-            return Err(ServiceError::invalid_argument(format!("cluster {quoted} is the current cluster; call it directly")).into());
+            return Err(ServiceError::invalid_argument(format!(
+                "cluster {quoted} is the current cluster; call it directly"
+            ))
+            .into());
         }
-        let peers = self.remote.as_ref().ok_or_else(|| Status::unavailable("remote cluster clients unavailable"))?;
+        let peers = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("remote cluster clients unavailable"))?;
         let clusters = peers.clusters.all_cluster_info();
-        let peer = clusters.get(&name).ok_or_else(|| ServiceError::failed_precondition(format!("unknown remote cluster {quoted}")))?;
+        let peer = clusters.get(&name).ok_or_else(|| {
+            ServiceError::failed_precondition(format!("unknown remote cluster {quoted}"))
+        })?;
         if !peer.enabled {
-            return Err(ServiceError::failed_precondition(format!("connection to remote cluster {quoted} is disabled")).into());
+            return Err(ServiceError::failed_precondition(format!(
+                "connection to remote cluster {quoted} is disabled"
+            ))
+            .into());
         }
         if peer.rpc_address.is_empty() {
-            return Err(ServiceError::failed_precondition(format!("remote cluster {quoted} has no frontend address")).into());
+            return Err(ServiceError::failed_precondition(format!(
+                "remote cluster {quoted} has no frontend address"
+            ))
+            .into());
         }
         let client = peers.clients.admin(&name)?;
-        let described = client.describe_cluster(context.call(DescribeClusterRequest::default())).await.map_err(|err| {
-            if err.code() == tonic::Code::NotFound {
-                Status::unavailable(format!("describe remote cluster {quoted}: {}", err.message()))
-            } else { err }
-        })?.into_inner();
+        let described = client
+            .describe_cluster(context.call(DescribeClusterRequest::default()))
+            .await
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    Status::unavailable(format!(
+                        "describe remote cluster {quoted}: {}",
+                        err.message()
+                    ))
+                } else {
+                    err
+                }
+            })?
+            .into_inner();
         if described.cluster_name != name {
-            return Err(ServiceError::failed_precondition(format!("remote cluster identity mismatch: expected {quoted}, got {}", quote(&described.cluster_name))).into());
+            return Err(ServiceError::failed_precondition(format!(
+                "remote cluster identity mismatch: expected {quoted}, got {}",
+                quote(&described.cluster_name)
+            ))
+            .into());
         }
-        let namespace = client.get_namespace(context.call(GetNamespaceRequest { attributes: Some(attributes) })).await?.into_inner();
-        Ok(GetRemoteClusterNamespaceResponse { cluster_name: name, namespace: Some(namespace) })
+        let namespace = client
+            .get_namespace(context.call(GetNamespaceRequest {
+                attributes: Some(attributes),
+            }))
+            .await?
+            .into_inner();
+        Ok(GetRemoteClusterNamespaceResponse {
+            cluster_name: name,
+            namespace: Some(namespace),
+        })
     }
 }
