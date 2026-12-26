@@ -194,7 +194,10 @@ impl AdminHandler {
             if req.shadow_legacy_task_payload.is_empty() {
                 return Err(invalid("shadow_legacy_task_payload is required"));
             }
-            Some(shadow_task(&req.shadow_legacy_task_payload, "shadow_legacy_task_payload")?)
+            Some(shadow_task(
+                &req.shadow_legacy_task_payload,
+                "shadow_legacy_task_payload",
+            )?)
         } else {
             None
         };
@@ -258,8 +261,17 @@ fn shadow_task(bytes: &[u8], field: &str) -> Result<prost_reflect::DynamicMessag
     use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
     use std::sync::LazyLock;
     static TASK: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
-        DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET).ok()?.get_message_by_name("temporal.server.api.replication.v1.NamespaceTaskAttributes")
+        DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET)
+            .ok()?
+            .get_message_by_name("temporal.server.api.replication.v1.NamespaceTaskAttributes")
     });
-    let descriptor = TASK.as_ref().ok_or_else(|| Status::internal("namespace task descriptor unavailable"))?;
-    DynamicMessage::decode(descriptor.clone(), bytes).map_err(|_| ServiceError::invalid_argument(format!("decode {field}: proto: cannot parse invalid wire-format data")).into())
+    let descriptor = TASK
+        .as_ref()
+        .ok_or_else(|| Status::internal("namespace task descriptor unavailable"))?;
+    DynamicMessage::decode(descriptor.clone(), bytes).map_err(|_| {
+        ServiceError::invalid_argument(format!(
+            "decode {field}: proto: cannot parse invalid wire-format data"
+        ))
+        .into()
+    })
 }

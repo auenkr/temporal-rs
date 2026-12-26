@@ -285,8 +285,12 @@ impl TaskExecutor {
         let outcome = self.apply_inner(task, repair, removed).await?;
         // A concurrent create may have persisted an older snapshot. Force the
         // Admin retry loop to read it and apply the higher version.
-        if outcome == ApplyOutcome::Duplicate && task.namespace_operation() == NamespaceOperation::Update {
-            return Err(ServiceError::unavailable("namespace created concurrently; retry namespace update"));
+        if outcome == ApplyOutcome::Duplicate
+            && task.namespace_operation() == NamespaceOperation::Update
+        {
+            return Err(ServiceError::unavailable(
+                "namespace created concurrently; retry namespace update",
+            ));
         }
         Ok(outcome)
     }
