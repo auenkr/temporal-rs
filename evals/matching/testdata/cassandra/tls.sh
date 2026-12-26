@@ -9,7 +9,7 @@ for peer in server client; do
   openssl x509 -req -in "$peer.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -out "$peer.pem" \
     -extfile <(printf 'subjectAltName=DNS:cassandra.test,IP:127.0.0.1\nextendedKeyUsage=%sAuth\n' "$peer")
 done
-python3 - <<'PY'
+exec python3 - <<'PY'
 import asyncio, ssl
 
 async def relay(reader, writer):

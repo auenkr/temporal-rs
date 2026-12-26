@@ -2887,6 +2887,7 @@ dependencies = [
  "itertools 0.15.0",
  "rand 0.9.5",
  "rand_pcg 0.9.0",
+ "rustls",
  "scylla-cql",
  "scylla-cql-core",
  "serde",
@@ -2895,6 +2896,7 @@ dependencies = [
  "socket2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]
@@ -3738,6 +3740,9 @@ name = "temporal-matching-cassandra"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "rustls",
+ "rustls-native-certs",
  "scylla",
  "temporal-config",
  "temporal-persistence",
