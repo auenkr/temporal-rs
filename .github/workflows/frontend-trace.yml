@@ -1,0 +1,95 @@
+name: Frontend paired RPC inventory
+on:
+  push:
+    branches: [wip/m5-frontend-trace, wip/m5-frontend-candidate]
+    paths: ['evals/**', '.github/workflows/frontend-trace.yml', 'rust/**', 'go']
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: string
+        default: all
+      strict:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
+      EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      DYNAMIC_CONFIG: config/matrix.yaml
+      RESULTS: ${{ github.workspace }}/results/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Inventory pinned descriptors and build traced client
+        working-directory: evals
+        run: |
+          mkdir -p "$RESULTS"/{go,rust}
+          go mod download google.golang.org/grpc
+          python3 scripts/frontend-overlay.py "$RUNNER_TEMP/client"
+          go run ./cmd/frontend-descriptors > "$RESULTS/inventory.tsv"
+          cut -d/ -f2 "$RESULTS/inventory.tsv" | sort | uniq -c
+          go build -modfile="$RUNNER_TEMP/client/trace.mod" -overlay="$RUNNER_TEMP/client/overlay.json" -o ../bin/evals ./cmd/evals
+      - name: Build unmodified Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: cargo build --release -p temporal-server --locked
+      - name: Swap only Frontend on separate databases
+        working-directory: evals
+        run: |
+          export HISTORY_IMPL=go MATCHING_IMPL=go WORKER_IMPL=go
+          for side in go rust; do
+            export FRONTEND_IMPL="$side" FRONTEND_TRACE_DIR="$RESULTS/$side"
+            export DBNAME="temporal_$side" VISIBILITY_DBNAME="temporal_visibility_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$FRONTEND_TRACE_DIR/result.json" -logs "$RUNNER_TEMP/logs-$side"
+          done
+          ../bin/evals compare "$RESULTS/go/result.json" "$RESULTS/rust/result.json"
+      - name: Compare exact method sets and run negative controls
+        env:
+          STRICT: ${{ inputs.strict || github.ref_name == 'wip/m5-frontend-candidate' }}
+        run: |
+          args=()
+          if [[ "$STRICT" != true ]]; then args+=(--report-only); fi
+          python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS" "${args[@]}" | tee "$RESULTS/coverage.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: frontend-trace
+          path: results/frontend
