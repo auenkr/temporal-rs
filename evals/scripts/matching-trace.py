@@ -101,7 +101,7 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
-    for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'workflow_activity')]:
+    for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
         for method, role in [(f'Add{task}Task', 'history'), (f'Poll{task}TaskQueue', 'frontend')]:
             assert (window, role, 'OK') in go[method].keys() & rust[method].keys(), method
 
