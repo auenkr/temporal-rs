@@ -412,3 +412,29 @@ full CI 352/352 (51870773350), including 16 child_workflow results across
 both Worker implementations. The dedicated official SDK grid was skipped.
 The underlying SQL fences at f47e6e1a passed supplemental CI 51869442364
 with 352/352 results. These runs do not test a second cron occurrence.
+
+### Cron occurrence handoff
+
+The integration of 04cbaf5f and db01a88e adds the focused child_cron_handoff
+selector. Run evals.yml with iterations=1. The pinned Go baseline in
+51879912568 showed termination at event 5, after task completion at event 4.
+The original fixture incorrectly expected a sixth event. On f5089590 run
+51881544330 passed all eight service combinations. Each comparison ran two
+chains, moving History to Go and then back to the selected implementation
+on a fresh chain. Go History rows restart Go in both directions.
+
+The first child completes its workflow and publishes the next run before the
+swap. The second run can already be scheduled at takeover. The replacement
+owner polls, starts and completes its first workflow task with no commands,
+then receives an explicit termination. This exercises task execution beyond
+startup, without completing the second workflow or creating a third run.
+Both five-event histories must retain positive backoff up to two seconds,
+cron initiator, first-run and predecessor links, and parent initiation ID.
+The parent records one child start and one termination referencing the second
+run, with no intermediate child completion. Describe by workflow ID must
+return that terminated successor. These checks inspect current state and the
+two linked histories, not an exhaustive SQL scan of unrelated branches.
+
+Full CI 51883591183 on corrected f5089590 passed 352/352 including 16
+child_workflow rows. The handoff selector runs separately in 51881544330
+on the same SHA. CI 51879870430 also passed on the earlier 96e141cf.
