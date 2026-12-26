@@ -1,4 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod completion;
+pub(crate) use completion::closing_task;
 mod divergent;
 mod reapply;
 mod reset;
@@ -344,6 +346,13 @@ impl WorkflowApi {
                             && task.base_execution_info.is_none()
                         {
                             return Box::pin(self.delayed_reset_signal(lease, history, batches))
+                                .await;
+                        }
+                        if !direct
+                            && task.base_execution_info.is_none()
+                            && first.event_type() == EventType::WorkflowTaskCompleted
+                        {
+                            return Box::pin(completion::retain(self, lease, history, batches))
                                 .await;
                         }
                         return Err(Error::NotPorted("former-owner branch conflict"));
@@ -784,19 +793,23 @@ impl WorkflowApi {
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
+            let closing = expected == first.event_id
+                && page.next_page_token.is_empty()
+                && completion::superseded(&page.history_events, &batches);
             for event in page.history_events {
                 if event.event_id != expected
-                    || !matches!(
-                        event.event_type(),
-                        EventType::WorkflowTaskCompleted
-                            | EventType::WorkflowTaskFailed
-                            | EventType::WorkflowTaskTimedOut
-                            | EventType::WorkflowTaskScheduled
-                            | EventType::WorkflowTaskStarted
-                            | EventType::WorkflowExecutionCompleted
-                            | EventType::WorkflowExecutionFailed
-                            | EventType::WorkflowExecutionTimedOut
-                    )
+                    || (!closing
+                        && !matches!(
+                            event.event_type(),
+                            EventType::WorkflowTaskCompleted
+                                | EventType::WorkflowTaskFailed
+                                | EventType::WorkflowTaskTimedOut
+                                | EventType::WorkflowTaskScheduled
+                                | EventType::WorkflowTaskStarted
+                                | EventType::WorkflowExecutionCompleted
+                                | EventType::WorkflowExecutionFailed
+                                | EventType::WorkflowExecutionTimedOut
+                        ))
                 {
                     return Err(Error::NotPorted(
                         "replication fork has non-discardable events",
