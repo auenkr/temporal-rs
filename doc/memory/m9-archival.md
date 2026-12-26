@@ -16,7 +16,19 @@ the first page. Rust reads both files, compares token bytes and resumes Go's
 token despite a conflicting version. Go resumes Rust's token. Both formatting
 checks passed. No permanent archive or external provider credentials needed.
 
-This verifies JSONPB batch retrieval and bidirectional tokens, not a Rust archive
-writer. Batches remain JSON values: no full protobuf validation or legacy enum
-conversion. URI resolution, provider registration, async service integration,
-cloud storage and the archive task execution path remain open.
+## Typed round trips
+
+`write_history` accepts complete `History` batches, checks the final event's
+version and successor ID, then persists a same-directory temporary file by
+rename. The reader now returns typed batches. Both directions use the pinned
+descriptor set with prost-reflect; discard unknown JSON fields as Go does.
+The eval uses separate Go and Rust directories and compares every batch via
+Go `proto.Equal`, including marker oneofs, timestamps, maps and binary payloads.
+Run 51902068297 on 23337458 passed both Go invocations and the Rust test,
+including rejection of an incorrect next event ID without replacing the file.
+The subsequent rustfmt assertion layout check failed; 3a6268ae applies its diff.
+
+This is a blocking file API, not a persistence iterator. Per-blob mutation
+checks, configurable file modes, legacy JSON enum aliases, URI resolution,
+provider registration, async service integration, cloud storage and the archive
+task execution path remain open.
