@@ -62,3 +62,15 @@ store replaced by Cassandra. It checks process identity, workflow and
 activity completion, Matching restart and restart with persisted backlog.
 An isolated manager comparison is not evidence of a service swap. The
 single-node fixture does not prove multi-DC consistency or failover.
+
+Actions 51938923538 (`c12ea348`) passed the four scenarios plus a separate
+`build_handoff` comparison with legacy compatibility enabled. The candidate
+starts Rust Matching and replaces it with Rust, Go, then Rust, checking the
+new PID and executable each time. Each takeover begins with two workflow
+tasks confirmed in the backlog. The successor must preserve compatible sets,
+reject stale build a1, deliver to successor a2 and route fresh work to b1.
+Actions 51939388705 (`c44845cd`) passed all three integrated Go store
+controls, format checks and Clippy. These checks cover an isolated replication
+queue, not replication across running global namespaces. The service runs
+use ordinary classic queues; fair-store interoperability is exercised
+directly through both languages' persistence managers.

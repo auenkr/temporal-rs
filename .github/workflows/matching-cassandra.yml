@@ -42,7 +42,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-matching-cassandra -p temporal-server --check
-          test -z "$(gofmt -l ../evals/matching/testdata/cassandra ../evals/cmd/evals/main.go)"
+          test -z "$(gofmt -l ../evals/matching/testdata ../evals/cmd/evals/main.go)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
