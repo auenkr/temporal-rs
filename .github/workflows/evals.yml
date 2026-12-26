@@ -87,7 +87,7 @@ jobs:
       - name: Prepare Matching trace
         if: inputs.matching_trace
         run: |
-          test "$EVALS_SCENARIO" = all
+          [[ "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == matching_dispatch ]]
           mkdir -p "$RESULTS/trace"/{baseline,rust_matching}
           python3 evals/scripts/matching-trace.py overlay "$RUNNER_TEMP"
           echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"

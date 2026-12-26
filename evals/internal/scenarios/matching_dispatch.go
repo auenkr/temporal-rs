@@ -14,6 +14,11 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	serverenumspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -48,9 +53,38 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 			RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 3}, Reason: "independent key budgets",
 		}
 	}
-	_, err := service.UpdateTaskQueueConfig(ctx, config)
+	updated, err := service.UpdateTaskQueueConfig(ctx, config)
 	if err != nil {
 		return fmt.Errorf("set activity rate: %w", err)
+	}
+	limit := updated.GetConfig().GetQueueRateLimit()
+	keyLimit := updated.GetConfig().GetFairnessKeysRateLimitDefault()
+	if !proto.Equal(limit.GetRateLimit(), config.UpdateQueueRateLimit.RateLimit) ||
+		limit.GetMetadata().GetReason() != config.UpdateQueueRateLimit.Reason || limit.GetMetadata().GetUpdateIdentity() != config.Identity ||
+		!proto.Equal(keyLimit.GetRateLimit(), config.GetUpdateFairnessKeyRateLimitDefault().GetRateLimit()) {
+		return fmt.Errorf("unexpected UpdateTaskQueueConfig result: %v", updated)
+	}
+	namespace, err := service.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	response, err := matchingservice.NewMatchingServiceClient(conn).UpdateFairnessState(ctx, &matchingservice.UpdateFairnessStateRequest{
+		NamespaceId: namespace.GetNamespaceInfo().GetId(), TaskQueue: queue.Name,
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, FairnessState: serverenumspb.FAIRNESS_STATE_V0,
+	})
+	if err != nil || !proto.Equal(response, &matchingservice.UpdateFairnessStateResponse{}) {
+		return fmt.Errorf("legacy fairness update: response=%v error=%v", response, err)
+	}
+	described, err := service.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+		Namespace: env.Namespace, TaskQueue: queue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, ReportConfig: true,
+	})
+	if err != nil || !proto.Equal(updated.GetConfig(), described.GetConfig()) {
+		return fmt.Errorf("queue config after legacy update: got %v, want %v, error=%v", described.GetConfig(), updated.GetConfig(), err)
 	}
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id}, "dispatch")
 	if err != nil {
