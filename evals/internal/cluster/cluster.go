@@ -68,6 +68,7 @@ type process struct {
 	cmd     *exec.Cmd
 	logPath string
 	done    chan struct{}
+	exited  time.Time
 }
 
 type Cluster struct {
@@ -180,6 +181,7 @@ func (c *Cluster) launch(service string) error {
 	p := &process{cmd: cmd, logPath: logPath, done: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()
+		p.exited = time.Now()
 		close(p.done)
 	}()
 	c.processes[service] = p
@@ -305,8 +307,26 @@ func (c *Cluster) StopService(service string) error {
 		}
 		offset = info.Size()
 	}
+	var probe *shutdownProbe
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service == "matching" && os.Getenv("EVALS_SCENARIO") == "all" {
+		window, err := os.ReadFile(filepath.Join(dir, "window"))
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if string(window) == "restart_matching" || string(window) == "restart_matching_with_backlog" {
+			probe, err = newShutdownProbe(dir, string(window))
+			if err != nil {
+				return err
+			}
+			defer probe.conn.Close()
+			probe.signal = time.Now().UnixNano()
+		}
+	}
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
+	}
+	if probe != nil {
+		probe.observe()
 	}
 	delete(c.processes, service)
 	select {
@@ -315,6 +335,11 @@ func (c *Cluster) StopService(service string) error {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 		return fmt.Errorf("%s ignored SIGTERM for %s", service, stopTimeout)
+	}
+	if probe != nil {
+		if err := probe.write(p.exited); err != nil {
+			return err
+		}
 	}
 	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
 		output, _ := os.ReadFile(p.logPath)

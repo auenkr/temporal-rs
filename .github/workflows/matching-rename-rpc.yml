@@ -3,7 +3,7 @@ name: Matching Cassandra rename RPC
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-rename-rpc, wip/m4-matching-rename, wip/m4-matching-paired, wip/m4-matching-quorum, wip/m4-matching-driver]
+    branches: [wip/m3-rename-rpc, wip/m4-matching-rename, wip/m4-matching-paired, wip/m4-matching-quorum, wip/m4-matching-driver, wip/m4-matching-shutdown]
 
 permissions:
   contents: read

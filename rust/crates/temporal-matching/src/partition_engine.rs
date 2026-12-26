@@ -85,6 +85,10 @@ impl<P: ManagedPartition> PartitionEngine<P> {
         lock(&self.state).partitions.get(&partition.key()).cloned()
     }
 
+    pub(crate) fn poll_ended_by_shutdown(&self, error: &Error) -> bool {
+        lock(&self.state).closed && *error == task_queue_closed()
+    }
+
     /// Factory must not block or call back into the engine. A cache miss is resolved before
     /// taking the lock, then checked again under it to see failovers observed by callbacks.
     pub async fn load(
@@ -299,7 +303,10 @@ mod tests {
         assert!(!engine.unload(&p, Some(&owner), UnloadCause::Conflict));
         engine.shutdown();
         assert_eq!(*lock(&replacement.stops), [UnloadCause::ShuttingDown]);
-        assert!(load().await.is_err());
+        let error = load().await.unwrap_err();
+        assert_eq!(error, task_queue_closed());
+        assert!(engine.poll_ended_by_shutdown(&error));
+        assert!(!engine.poll_ended_by_shutdown(&Error::unavailable("storage offline")));
     }
 
     #[tokio::test]
@@ -309,7 +316,8 @@ mod tests {
             TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
         let p = queue.sticky_partition("worker");
         let fail = Manager::new(&p, true);
-        assert!(engine.load(&p, true, |_| Ok(fail.clone())).await.is_err());
+        let error = engine.load(&p, true, |_| Ok(fail.clone())).await.unwrap_err();
+        assert!(!engine.poll_ended_by_shutdown(&error));
         assert_eq!(*lock(&fail.stops), [UnloadCause::InitError]);
         assert!(engine.lookup(&p).is_none());
         let other = queue.sticky_partition("other");

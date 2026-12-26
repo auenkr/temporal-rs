@@ -8,6 +8,10 @@ on:
       matching_runs:
         description: Comma-separated same-SHA run IDs for matching_coverage
         type: string
+      matching_shutdown_control:
+        description: Add direct polls during each Matching stop in the broad Matching trace
+        type: boolean
+        default: false
       matching_trace:
         description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_poll_restart, matching_force, matching_stream, matching_recovery, matching_replication, matching_eviction or matching_hosts with only Matching swapped
         type: boolean
@@ -147,6 +151,7 @@ jobs:
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
       ITERATIONS: ${{ inputs.iterations || '10' }}
+      MATCHING_SHUTDOWN_CONTROL: ${{ inputs.matching_shutdown_control || 'false' }}
       EVALS_SCENARIO: ${{ matrix.fixture != 'default' && matrix.fixture || inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
       DYNAMIC_CONFIG: ${{ (inputs.scenario == 'matching_force' || matrix.fixture == 'matching_force') && 'config/matching-force.yaml' || inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
