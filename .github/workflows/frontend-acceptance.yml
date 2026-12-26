@@ -1,7 +1,7 @@
 name: Frontend acceptance
 on:
   push:
-    branches: [wip/m4-frontend-acceptance]
+    branches: [wip/m4-frontend-acceptance, wip/m4-frontend-persistent]
   workflow_dispatch:
   workflow_call:
 
@@ -59,6 +59,12 @@ jobs:
       - name: Install pinned toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
+      - name: Check SDK and acceptance fixture formatting
+        working-directory: rust
+        run: |
+          rustfmt --edition 2024 --check crates/temporal-worker/examples/official_sdk.rs
+          gofmt -d ../evals/cmd/evals/frontend_persistent_test.go ../evals/cmd/evals/frontend_acceptance_test.go | tee "$RESULTS/gofmt.diff"
+          test ! -s "$RESULTS/gofmt.diff"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust

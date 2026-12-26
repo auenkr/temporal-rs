@@ -70,8 +70,42 @@ async fn exercise(client: Client, id: &str) -> Result<()> {
         .await
         .context("query")?;
     ensure!(received == 3, "received {received} after first signal");
+    let mut remaining = 4;
+    if let Some(dir) = std::env::var_os("SDK_OUTAGE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("run"), run)?;
+        for phase in ["term", "kill"] {
+            std::fs::write(dir.join(format!("{phase}.ready")), [])?;
+            while !dir.join(format!("{phase}.down")).try_exists()? {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Start a single SDK request before the harness restores the listener.
+            let signal = handle.signal(Order::deliver, 1, WorkflowSignalOptions::default());
+            tokio::pin!(signal);
+            tokio::select! {
+                result = &mut signal => anyhow::bail!("{phase} signal ended during outage: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            std::fs::write(dir.join(format!("{phase}.pending")), [])?;
+            signal.await.context("outage signal")?;
+            remaining -= 1;
+            let state = handle
+                .query(Order::received_units, (), WorkflowQueryOptions::default())
+                .await?;
+            ensure!(state == 7 - remaining, "{phase} unexpected state {state}");
+            let duplicate = client.start_workflow(Order::run, 7, options()).await.err();
+            ensure!(
+                matches!(&duplicate, Some(WorkflowStartError::AlreadyStarted { run_id, .. }) if run_id.as_deref() == Some(run)),
+                "{phase} duplicate start for {run}: {duplicate:?}"
+            );
+            println!(
+                "{phase} recovered pid={} run={run} state={state}",
+                std::process::id()
+            );
+        }
+    }
     handle
-        .signal(Order::deliver, 4, WorkflowSignalOptions::default())
+        .signal(Order::deliver, remaining, WorkflowSignalOptions::default())
         .await
         .context("second signal")?;
     let result = handle
