@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -72,7 +73,12 @@ func adminParity(ctx context.Context, local, peer *restoreCluster, original *adm
 				if err != nil || result.Outcome != expected {
 					return fmt.Errorf("shadow %v %v", result, err)
 				}
-				shadow.ShadowLegacyTaskPayload = []byte{0x30, 1}
+				// Legacy field 100 is unknown to both receivers. Dropping it is a mismatch.
+				shadow.ShadowLegacyTaskPayload = append(append([]byte(nil), req.NamespaceTaskPayload...), 0xa0, 0x06, 42)
+			}
+			shadow.ShadowLegacyTaskPayload = []byte{0x30, 1}
+			if result, err := svc.ApplyNamespaceMutation(ctx, shadow); err != nil || result.GetOutcome() != admin.ApplyNamespaceMutationResponse_OUTCOME_SHADOW_MISMATCH {
+				return fmt.Errorf("shadow changed version %v %v", result, err)
 			}
 			req.TargetCluster = "wrong-peer"
 			if _, err := apply(); status.Code(err) != codes.FailedPrecondition {

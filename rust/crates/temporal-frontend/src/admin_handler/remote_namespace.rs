@@ -194,7 +194,7 @@ impl AdminHandler {
             if req.shadow_legacy_task_payload.is_empty() {
                 return Err(invalid("shadow_legacy_task_payload is required"));
             }
-            Some(NamespaceTaskAttributes::decode(&req.shadow_legacy_task_payload[..]).map_err(|_| invalid("decode shadow_legacy_task_payload: proto: cannot parse invalid wire-format data"))?)
+            Some(shadow_task(&req.shadow_legacy_task_payload, "shadow_legacy_task_payload")?)
         } else {
             None
         };
@@ -213,7 +213,7 @@ impl AdminHandler {
             .into());
         }
         let outcome = if let Some(reference) = legacy {
-            if reference == task {
+            if reference == shadow_task(&req.namespace_task_payload, "namespace_task_payload")? {
                 Outcome::ShadowMatch
             } else {
                 Outcome::ShadowMismatch
@@ -250,4 +250,16 @@ impl AdminHandler {
             outcome: outcome as i32,
         })
     }
+}
+
+// Generated prost messages discard unknown fields. Shadow comparison must
+// detect fields lost by a converter even when this receiver predates them.
+fn shadow_task(bytes: &[u8], field: &str) -> Result<prost_reflect::DynamicMessage, Status> {
+    use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
+    use std::sync::LazyLock;
+    static TASK: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
+        DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET).ok()?.get_message_by_name("temporal.server.api.replication.v1.NamespaceTaskAttributes")
+    });
+    let descriptor = TASK.as_ref().ok_or_else(|| Status::internal("namespace task descriptor unavailable"))?;
+    DynamicMessage::decode(descriptor.clone(), bytes).map_err(|_| ServiceError::invalid_argument(format!("decode {field}: proto: cannot parse invalid wire-format data")).into())
 }

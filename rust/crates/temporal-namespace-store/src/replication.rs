@@ -236,8 +236,7 @@ impl TaskExecutor {
         task: &NamespaceTaskAttributes,
         delivery: Option<&Delivery>,
     ) -> Result<ApplyOutcome, ServiceError> {
-        validate(task)?;
-        let outcome = self.apply(task).await?;
+        let outcome = self.apply_inner(task, false, false).await?;
         let tag = match outcome {
             ApplyOutcome::Created | ApplyOutcome::Applied => "applied",
             ApplyOutcome::NoOpStale | ApplyOutcome::Duplicate => "no_change",
@@ -275,13 +274,24 @@ impl TaskExecutor {
         );
     }
 
-    async fn apply(&self, task: &NamespaceTaskAttributes) -> Result<ApplyOutcome, ServiceError> {
-        self.apply_mutation(task, false, false).await
-    }
-
     /// Apply an authoritative delivery. A removed peer must persist the new version
     /// even if the earlier addition has not arrived yet.
     pub async fn apply_mutation(
+        &self,
+        task: &NamespaceTaskAttributes,
+        repair: bool,
+        removed: bool,
+    ) -> Result<ApplyOutcome, ServiceError> {
+        let outcome = self.apply_inner(task, repair, removed).await?;
+        // A concurrent create may have persisted an older snapshot. Force the
+        // Admin retry loop to read it and apply the higher version.
+        if outcome == ApplyOutcome::Duplicate && task.namespace_operation() == NamespaceOperation::Update {
+            return Err(ServiceError::unavailable("namespace created concurrently; retry namespace update"));
+        }
+        Ok(outcome)
+    }
+
+    async fn apply_inner(
         &self,
         task: &NamespaceTaskAttributes,
         repair: bool,
