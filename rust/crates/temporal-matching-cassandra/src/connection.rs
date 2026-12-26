@@ -180,12 +180,11 @@ pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
     } else {
         connect_timeout
     };
-    if !cfg!(test) && config.write_timeout.0 > 0 && config.write_timeout.to_std() != timeout {
-        return Err(PersistenceError::Unimplemented(
-            "separate Cassandra write timeout".into(),
-        ));
-    }
-    let write = if config.write_timeout.0 > 0 { config.write_timeout.to_std() } else { timeout };
+    let write = if config.write_timeout.0 > 0 {
+        config.write_timeout.to_std()
+    } else {
+        timeout
+    };
     let profile = ExecutionProfile::builder()
         .consistency(consistency)
         .serial_consistency(Some(serial))

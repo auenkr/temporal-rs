@@ -63,8 +63,8 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-mod stream_slots;
 mod bounded;
+mod stream_slots;
 use bounded::Outbound;
 
 pub(crate) use stream_slots::MAX_IN_FLIGHT_REQUESTS;
@@ -160,7 +160,8 @@ impl RouterHandle {
 
         if let Some((limit, signal)) = flushed {
             if let Ok(sent) = signal.await {
-                return Ok(tokio::time::timeout_at(sent + limit, response).await
+                return Ok(tokio::time::timeout_at(sent + limit, response)
+                    .await
                     .map_err(|_| InternalRequestError::ResponseTimeout(limit))??);
             }
         }
@@ -635,7 +636,9 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
-                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
+                InternalRequestError::ResponseTimeout(limit) => {
+                    return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit)));
+                }
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -680,7 +683,9 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
-                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
+                InternalRequestError::ResponseTimeout(limit) => {
+                    return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit)));
+                }
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -890,7 +895,9 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
-                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
+                InternalRequestError::ResponseTimeout(limit) => {
+                    return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit)));
+                }
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -1479,7 +1486,9 @@ impl Connection {
                     ))),
                 },
                 InternalRequestError::BrokenConnection(e) => Err(err(e.into())),
-                InternalRequestError::ResponseTimeout(limit) => Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
+                InternalRequestError::ResponseTimeout(limit) => {
+                    Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit)))
+                }
                 InternalRequestError::UnableToAllocStreamId => {
                     Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId))
                 }
@@ -1759,7 +1768,14 @@ impl Connection {
         streams: &StreamSlots,
     ) -> Result<(), BrokenConnectionError> {
         if let Some(limit) = write_budget {
-            return bounded::write_batches(write_half, request_receiver, write_coalescing_delay, limit, streams).await;
+            return bounded::write_batches(
+                write_half,
+                request_receiver,
+                write_coalescing_delay,
+                limit,
+                streams,
+            )
+            .await;
         }
         // When the Connection object is dropped, the sender half
         // of the channel will be dropped, this task will return an error

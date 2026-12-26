@@ -22,6 +22,7 @@ awk '
     print "            cassandra:"
     print "                hosts: 127.0.0.1"
     print "                maxConns: 3"
+    print "                writeTimeout: 3s"
     print "                datacenter: datacenter1"
     print "                consistency:"
     print "                    default:"

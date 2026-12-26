@@ -1,8 +1,6 @@
 //! Cassandra persistence for Matching.
 
 mod connection;
-#[cfg(test)]
-mod transport;
 mod factory;
 mod nexus;
 mod replication;

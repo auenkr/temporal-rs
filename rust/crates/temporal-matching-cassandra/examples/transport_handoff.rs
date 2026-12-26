@@ -1,9 +1,8 @@
 use std::time::{Duration, Instant};
 use temporal_config::{Cassandra, Tls};
 
-#[tokio::test]
-#[ignore]
-async fn paired() {
+#[tokio::main]
+async fn main() {
     let transport = std::env::var("TRANSPORT").unwrap();
     let mode = std::env::var("MODE").unwrap();
     let tls = transport == "tls";
@@ -25,8 +24,10 @@ async fn paired() {
         }),
         ..Default::default()
     };
-    if matches!(mode.as_str(), "split" | "inherited") { config.write_timeout = Default::default(); }
-    let session = crate::connect(&config).await.unwrap();
+    if matches!(mode.as_str(), "split" | "inherited") {
+        config.write_timeout = Default::default();
+    }
+    let session = temporal_matching_cassandra::connect(&config).await.unwrap();
     let prefix = format!("rust-{transport}-{mode}");
     let blocked = matches!(mode.as_str(), "blocked" | "inherited");
     let count = if blocked { 2 } else { 1 };
@@ -55,23 +56,32 @@ async fn paired() {
         println!("{prefix}-{index} elapsed={elapsed:?} {outcome:?}");
         if blocked {
             let error = outcome.unwrap_err();
-            assert!(error.to_string().contains("CQL socket write deadline"), "{error}");
+            assert!(
+                error.to_string().contains("CQL socket write deadline"),
+                "{error}"
+            );
             let expected = if mode == "inherited" { 1200 } else { 300 };
-            assert!((expected-50..expected+600).contains(&elapsed.as_millis()));
+            assert!((expected - 50..expected + 600).contains(&elapsed.as_millis()));
         } else if mode == "slow" || mode == "split" {
             outcome.unwrap();
-            assert!(elapsed >= Duration::from_millis(if mode == "slow" {600} else {1450}));
+            assert!(elapsed >= Duration::from_millis(if mode == "slow" { 600 } else { 1450 }));
         } else {
             assert!(matches!(
                 outcome,
-                Err(scylla::errors::ExecutionError::LastAttemptError(scylla::errors::RequestAttemptError::ResponseTimeout(_)))
+                Err(scylla::errors::ExecutionError::LastAttemptError(
+                    scylla::errors::RequestAttemptError::ResponseTimeout(_)
+                ))
             ));
             assert!((1100..1800).contains(&elapsed.as_millis()));
         }
     }
     std::fs::write(format!("{prefix}-returned"), []).unwrap();
     for _ in 0..100 {
-        if session.query_unpaged("SELECT key FROM system.local", ()).await.is_ok() {
+        if session
+            .query_unpaged("SELECT key FROM system.local", ())
+            .await
+            .is_ok()
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

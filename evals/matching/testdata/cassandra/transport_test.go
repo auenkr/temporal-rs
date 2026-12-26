@@ -89,7 +89,7 @@ func TestTransport(t *testing.T) {
 					require.Less(t, first, 2*cluster.WriteTimeout+400*time.Millisecond)
 				}
 				require.Eventually(t, func() bool { return session.Query("SELECT key FROM system.local").Exec() == nil }, 12*time.Second, 100*time.Millisecond)
-				probe := exec.Command(os.Getenv("RUST_PROBE"), "--ignored", "--exact", "transport::paired", "--nocapture")
+				probe := exec.Command(os.Getenv("RUST_PROBE"))
 				probe.Env = append(os.Environ(), "TRANSPORT="+transport, "MODE="+mode)
 				probe.Dir = dir
 				output, err := probe.CombinedOutput()
@@ -100,7 +100,9 @@ func TestTransport(t *testing.T) {
 						require.Eventually(t, func() bool {
 							for index := range count {
 								raw, _ := os.ReadFile(path(fmt.Sprintf("%s-%s-%s-%d", language, transport, mode, index)))
-								if strings.Contains(string(raw), "partial") {return true}
+								if strings.Contains(string(raw), "partial") {
+									return true
+								}
 							}
 							return false
 						}, 5*time.Second, 100*time.Millisecond)

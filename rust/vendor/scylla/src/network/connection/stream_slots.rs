@@ -4,9 +4,9 @@
 //! Slot states are private to this module, so the rules that tie them to the
 //! stream id bitmap are kept here.
 
+use super::Outbound;
 use super::{OLD_AGE_ORPHAN_THRESHOLD, TaskResponse};
 use crate::errors::BrokenConnectionError;
-use super::Outbound;
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
@@ -378,7 +378,10 @@ mod tests {
         fn submit<'a>(&mut self, streams: &'a StreamSlots, id: i16) -> ResponseFuture<'a> {
             let request = SerializedRequest::make(&Options, None, false).unwrap();
             let response = streams
-                .submit(self.sender.try_reserve().unwrap(), Outbound::new(request, None).0)
+                .submit(
+                    self.sender.try_reserve().unwrap(),
+                    Outbound::new(request, None).0,
+                )
                 .unwrap();
             let frame = self.receiver.try_recv().unwrap();
             assert_eq!(frame.frame.get_data()[2..4], id.to_be_bytes());

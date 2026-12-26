@@ -1050,7 +1050,9 @@ impl From<response::error::Error> for RequestAttemptError {
 impl From<InternalRequestError> for RequestAttemptError {
     fn from(value: InternalRequestError) -> Self {
         match value {
-            InternalRequestError::ResponseTimeout(limit) => RequestAttemptError::ResponseTimeout(limit),
+            InternalRequestError::ResponseTimeout(limit) => {
+                RequestAttemptError::ResponseTimeout(limit)
+            }
             InternalRequestError::CqlRequestSerialization(e) => e.into(),
             InternalRequestError::BodyExtensionsParseError(e) => e.into(),
             InternalRequestError::CqlResponseParseError(e) => match e {
