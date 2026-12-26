@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"time"
+ "strings"
+ "google.golang.org/grpc/status"
+ "google.golang.org/grpc/codes"
+ "go.temporal.io/api/workflowservice/v1"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -18,7 +22,7 @@ import (
 func ChildCronHandoff(original string) Scenario {
 	return Scenario{Name: "child_cron_handoff", Once: true, Run: func(ctx context.Context, e *Env) error {
 		for _, next := range []string{cluster.Go, original} {
-			if err := cronAcrossOwners(ctx, e, next); err != nil {
+			if err := cronAcrossOwners(ctx, e, e, next, false); err != nil {
 				return fmt.Errorf("handoff to %s: %w", next, err)
 			}
 		}
@@ -26,19 +30,44 @@ func ChildCronHandoff(original string) Scenario {
 	}}
 }
 
-func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
+func CrossChild(original, focus string) Scenario {
+ return Scenario{Name:focus,Once:true,Run:func(ctx context.Context,e *Env) error {
+ target,err:=setupNamespace(ctx,e.Cluster,"child-"+uuid.NewString(),false)
+ if err!=nil{return err}; defer target.Close()
+ if focus=="child_cross_disabled" {return cronAcrossOwners(ctx,e,target,original,true)}
+ for _,next:=range []string{cluster.Go,original} {
+ if err:=cronAcrossOwners(ctx,e,target,next,false);err!=nil{return fmt.Errorf("cross namespace to %s: %w",next,err)}
+ }
+ return nil
+ }}
+}
+
+func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled bool) error {
+ var name, targetID string
+ if target!=e {
+ name=target.Namespace
+ ns,err:=e.Client.WorkflowService().DescribeNamespace(ctx,&workflowservice.DescribeNamespaceRequest{Namespace:name}); if err!=nil{return err}
+ targetID=ns.GetNamespaceInfo().GetId();if targetID==""{return fmt.Errorf("missing target ID")}
+ }
 	const schedule = "@every 2s"
 	p := resetWorkflow{env: e, id: uuid.NewString(), queue: uuid.NewString()}
-	c := resetWorkflow{env: e, id: p.id + "-child", queue: uuid.NewString()}
+	c := resetWorkflow{env: target, id: p.id + "-child", queue: uuid.NewString()}
 	parent, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: p.id, TaskQueue: p.queue}, "cronParentRaw")
 	if err != nil {
 		return err
 	}
 	pr := parent.GetRunID()
 	err = p.sendCommands(ctx, pr, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
-		WorkflowId: c.id, WorkflowType: &commonpb.WorkflowType{Name: "cronChildRaw"}, TaskQueue: &taskqueuepb.TaskQueue{Name: c.queue}, CronSchedule: schedule, ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
+		Namespace:name, WorkflowId: c.id, WorkflowType: &commonpb.WorkflowType{Name: "cronChildRaw"}, TaskQueue: &taskqueuepb.TaskQueue{Name: c.queue}, CronSchedule: schedule, ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
 	}}})
-	if err != nil {
+ if disabled {
+ if status.Code(err)!=codes.InvalidArgument || !strings.Contains(err.Error(),"cross namespace commands are not allowed"){return fmt.Errorf("disabled command: %v",err)}
+ h,err:=p.history(ctx,pr);if err!=nil{return err}
+ if len(h)!=5 || h[3].GetWorkflowTaskFailedEventAttributes().GetCause()!=enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES || h[4].GetWorkflowTaskScheduledEventAttributes()==nil{return fmt.Errorf("disabled history %v",h)}
+ if _,err:=target.Client.DescribeWorkflowExecution(ctx,c.id,"");status.Code(err)!=codes.NotFound{return fmt.Errorf("disabled child lookup: %v",err)}
+ return e.Client.TerminateWorkflow(ctx,p.id,pr,"disabled control")
+ }
+ if err != nil {
 		return err
 	}
 	if err := p.completeTask(ctx, pr, false); err != nil {
@@ -52,7 +81,9 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 		return fmt.Errorf("unexpected parent start %v", events)
 	}
 	started := events[5].GetChildWorkflowExecutionStartedEventAttributes()
-	first := started.GetWorkflowExecution().GetRunId()
+	init := events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes()
+ if target!=e && (init.GetNamespace()!=name || init.GetNamespaceId()!=targetID || started.GetNamespace()!=name || started.GetNamespaceId()!=targetID){return fmt.Errorf("target mismatch %v %v",init,started)}
+ first := started.GetWorkflowExecution().GetRunId()
 	if first == "" || started.GetInitiatedEventId() != 5 || started.GetWorkflowExecution().GetWorkflowId() != c.id {
 		return fmt.Errorf("unexpected child link %v", started)
 	}
@@ -76,7 +107,7 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 	if err := c.completeTask(ctx, second, false); err != nil {
 		return fmt.Errorf("second occurrence: %w", err)
 	}
-	if err := e.Client.TerminateWorkflow(ctx, c.id, second, "stop cron"); err != nil {
+	if err := target.Client.TerminateWorkflow(ctx, c.id, second, "stop cron"); err != nil {
 		return err
 	}
 	if err := p.completeTask(ctx, pr, true); err != nil {
@@ -90,7 +121,8 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 		return fmt.Errorf("unexpected parent closure %v", events)
 	}
 	end := events[9].GetChildWorkflowExecutionTerminatedEventAttributes()
-	if end.GetInitiatedEventId() != 5 || end.GetStartedEventId() != 6 || end.GetWorkflowExecution().GetRunId() != second || end.GetWorkflowExecution().GetWorkflowId() != c.id {
+	if target!=e && (end.GetNamespace()!=name || end.GetNamespaceId()!=targetID){return fmt.Errorf("wrong terminal namespace %v",end)}
+ if end.GetInitiatedEventId() != 5 || end.GetStartedEventId() != 6 || end.GetWorkflowExecution().GetRunId() != second || end.GetWorkflowExecution().GetWorkflowId() != c.id {
 		return fmt.Errorf("terminal notification %v", events[9])
 	}
 	for run, prev := range map[string]string{first: "", second: first} {
@@ -103,7 +135,7 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 		}
 		a := h[0].GetWorkflowExecutionStartedEventAttributes()
 		delay := a.GetFirstWorkflowTaskBackoff().AsDuration()
-		if a.GetCronSchedule() != schedule || delay <= 0 || delay > 2*time.Second || a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetFirstExecutionRunId() != first || a.GetContinuedExecutionRunId() != prev || a.GetParentWorkflowExecution().GetRunId() != pr || a.GetParentInitiatedEventId() != 5 {
+		if a.GetParentWorkflowNamespace()!=e.Namespace || a.GetCronSchedule() != schedule || delay <= 0 || delay > 2*time.Second || a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetFirstExecutionRunId() != first || a.GetContinuedExecutionRunId() != prev || a.GetParentWorkflowExecution().GetRunId() != pr || a.GetParentInitiatedEventId() != 5 {
 			return fmt.Errorf("unexpected child %s start %v", run, a)
 		}
 		if run == first && h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId() != second {
@@ -113,7 +145,7 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 			return fmt.Errorf("unexpected final history %v", h)
 		}
 	}
-	current, err := e.Client.DescribeWorkflowExecution(ctx, c.id, "")
+	current, err := target.Client.DescribeWorkflowExecution(ctx, c.id, "")
 	if err != nil {
 		return err
 	}
