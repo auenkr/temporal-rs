@@ -57,7 +57,7 @@ func adminDLQReplication(ctx context.Context, local *restoreCluster, ns string, 
 }
 
 func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.GetNamespaceResponse, phase string) error {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || local.name != "active" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || local.name != "active" || os.Getenv("SQL_PLUGIN") != "postgres12" {
 		return fmt.Errorf("DLQ fixture requires disposable Actions PostgreSQL")
 	}
 	serializer := serialization.NewSerializer()
@@ -81,15 +81,15 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 	if err != nil || saved == "" {
 		return fmt.Errorf("save namespace DLQ metadata: %v", err)
 	}
-	check := func(want string) error {
+	check := func(want string, expectedAck int64) error {
 		ids, ack, err := db.stored(ctx)
-		if err != nil || ids != want {
-			return fmt.Errorf("namespace DLQ rows %q want %q: %v", ids, want, err)
+		if err != nil || ids != want || ack != expectedAck {
+			return fmt.Errorf("namespace DLQ rows %q ack %d want %q ack %d: %v", ids, ack, want, expectedAck, err)
 		}
 		fmt.Printf("%s Admin namespace DLQ rows=%q ack=%d\n", phase, ids, ack)
 		return nil
 	}
-	if err := check(""); err != nil {
+	if err := check("", noAck); err != nil {
 		return err
 	}
 	attrs := &replication.NamespaceTaskAttributes{
@@ -103,7 +103,7 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 			return err
 		}
 	}
-	if err := check("0,1,2"); err != nil {
+	if err := check("0,1,2", noAck); err != nil {
 		return err
 	}
 	const kind = server.DEAD_LETTER_QUEUE_TYPE_NAMESPACE
@@ -111,13 +111,17 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 	if err != nil || len(merged.GetNextPageToken()) != 0 {
 		return fmt.Errorf("namespace merge: %v, %v", merged, err)
 	}
-	if err := check("2"); err != nil {
+	mergeAck, purgeAck := int64(1), int64(1)
+	if phase == "rust" {
+		mergeAck, purgeAck = noAck, 2
+	}
+	if err := check("2", mergeAck); err != nil {
 		return err
 	}
 	if _, err := client.PurgeDLQMessages(ctx, &admin.PurgeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2}); err != nil {
 		return err
 	}
-	if err := check(""); err != nil {
+	if err := check("", purgeAck); err != nil {
 		return err
 	}
 	if err := db.restoreAcks(ctx, deadQueue, saved); err != nil {
@@ -245,6 +249,17 @@ func adminDLQJob(ctx context.Context, local *restoreCluster, manager persistence
 	for index, task := range page.DlqTasks {
 		if task.Metadata == nil || task.Metadata.MessageId != removed+int64(index) || len(task.GetPayload().GetBlob().GetData()) == 0 {
 			return fmt.Errorf("invalid remaining task %d: %v", index, task)
+		}
+	}
+	if operation != "cancel" {
+		want := "0"
+		if operation == "merge" {
+			want = "4"
+		}
+		db := &workerCluster{restoreCluster: local}
+		timers, err := db.sql(ctx, "SELECT count(*) FROM timer_tasks WHERE position(convert_to('"+target+"-', 'UTF8') IN data) > 0")
+		if err != nil || timers != want {
+			return fmt.Errorf("found %s re-enqueued timers, want %s: %v", timers, want, err)
 		}
 	}
 	fmt.Printf("Admin DLQ %s state=%v processed=%d remaining=%d lateCancel=false\n", operation, state, result.MessagesProcessed, len(page.DlqTasks))
