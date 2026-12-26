@@ -1,6 +1,5 @@
 //! Workflow task delivery for unversioned workers and legacy compatible build sets.
 use super::*;
-use temporal_worker_versioning::capabilities::{WorkflowTaskVersioning, workflow_task_directive};
 use crate::time::to_proto_timestamp;
 use crate::workflow::mutable_state::{WorkflowTask, WorkflowTaskStart};
 use crate::workflow::update::Registry;
@@ -12,6 +11,7 @@ use temporal_proto::temporal::api::history::v1::{History, HistoryEvent};
 use temporal_proto::temporal::api::session::v1::SessionInfo;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
+use temporal_worker_versioning::capabilities::{WorkflowTaskVersioning, workflow_task_directive};
 
 /// `CreateRecordWorkflowTaskStartedResponse`, without the history. Marks the updates as sent.
 pub(super) fn started_response(
@@ -140,7 +140,10 @@ impl WorkflowApi {
             if poll
                 .worker_version_capabilities
                 .as_ref()
-                .is_some_and(|caps| caps.use_versioning && (!caps.build_id.is_empty() || !caps.deployment_series_name.is_empty()))
+                .is_some_and(|caps| {
+                    caps.use_versioning
+                        && (!caps.build_id.is_empty() || !caps.deployment_series_name.is_empty())
+                })
                 || poll
                     .deployment_options
                     .as_ref()
@@ -285,16 +288,16 @@ impl WorkflowApi {
                 clock: task.task_id,
                 ..shard.current_vector_clock()
             }),
-        version_directive: workflow_task_directive(WorkflowTaskVersioning {
-            inherited_build_id: &info.inherited_build_id,
-            assigned_build_id: &info.assigned_build_id,
-            stamp: info.most_recent_worker_version_stamp.as_ref(),
-            has_completed_workflow_task: state.has_completed_any_workflow_task(),
-            behavior: state.effective_versioning_behavior(),
-            deployment: state.effective_deployment().as_ref(),
-            revision_number: state.versioning_revision_number(),
-            use_ramping_version: state.should_use_ramping_version(),
-        }),
+            version_directive: workflow_task_directive(WorkflowTaskVersioning {
+                inherited_build_id: &info.inherited_build_id,
+                assigned_build_id: &info.assigned_build_id,
+                stamp: info.most_recent_worker_version_stamp.as_ref(),
+                has_completed_workflow_task: state.has_completed_any_workflow_task(),
+                behavior: state.effective_versioning_behavior(),
+                deployment: state.effective_deployment().as_ref(),
+                revision_number: state.versioning_revision_number(),
+                use_ramping_version: state.should_use_ramping_version(),
+            }),
             priority: info.priority.clone(),
             stamp: *stamp,
             ..Default::default()
