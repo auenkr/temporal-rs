@@ -101,3 +101,34 @@ jobs:
           name: server-logs
           path: ${{ runner.temp }}/interop/*.log
           if-no-files-found: ignore
+
+  poll-cancel:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Pinned Go Frontend with a live poll caller
+        working-directory: go
+        run: |
+          printf '{"Replace":{"%s/service/frontend/poll_cancel_test.go":"%s/evals/testdata/frontend/poll_cancel_test.go"}}' "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay="$RUNNER_TEMP/overlay.json" -v -count=3 -run '^TestWorkflowHandlerSuite$/^TestMatchingCanceledWithLiveCaller$' ./service/frontend | tee "$RUNNER_TEMP/poll.log"
+          test "$(grep -c -- '--- PASS: TestWorkflowHandlerSuite/TestMatchingCanceledWithLiveCaller' "$RUNNER_TEMP/poll.log")" = 3
+        shell: bash
+      - name: Rust Frontend with a live poll caller
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          for trial in 1 2 3; do
+            cargo test --locked -p temporal-frontend --lib matching_canceled_with_live_caller | tee "$RUNNER_TEMP/rust-poll.log"
+            grep 'matching_canceled_with_live_caller ... ok' "$RUNNER_TEMP/rust-poll.log"
+          done
+        shell: bash

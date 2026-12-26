@@ -429,3 +429,22 @@ async fn polls_with_sessions() {
         assert!(requests.metadata.is_empty());
     }
 }
+
+#[tokio::test]
+async fn matching_canceled_with_live_caller() {
+    let message = "UpdateTaskQueue: lockTaskQueue: context canceled";
+    let setup = Setup::simple(Matching::default());
+    lock(&setup.matching.errors).push(("poll_workflow_task_queue", Status::cancelled(message)));
+    let service = setup.service();
+    let poll = service.poll_workflow_task_queue(within(Duration::from_secs(65), workflow_poll()));
+    let status = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+    assert_eq!(status.message(), message);
+    tokio::task::yield_now().await;
+    let requests = lock(&setup.matching.requests);
+    assert_eq!(requests.poll_workflow.len(), 1);
+    assert!(requests.cancel_poll.is_empty());
+}
