@@ -39,6 +39,10 @@ for scenario, phases in windows.items():
                            "DescribeTaskQueuePartition", "AddTasks", "RemoveTask"):
                 if not calls[name][prefix + method, "OK"]:
                     raise ValueError((name, method, "missing positive"))
+        if scenario == 'admin_remote':
+            for method in ('AddSearchAttributes', 'CloseNamespaceRestore', 'MigrateSchedule', 'StartAdminBatchOperation'):
+                if not calls[name][prefix + method, 'OK']:
+                    raise ValueError(f'missing {method} success in {name}')
         folder = root / scenario / phase
         folder.mkdir(parents=True, exist_ok=True)
         metadata = dict(commit=os.environ['GITHUB_SHA'], phase=phase, scenario=scenario, pid=pid,

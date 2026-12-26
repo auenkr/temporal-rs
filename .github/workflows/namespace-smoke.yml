@@ -477,6 +477,14 @@ jobs:
               printf "  - value: true\n    constraints:\n      namespace: admin-transition\n" >> "$DYNAMIC_CONFIG"
             fi
           fi
+          if [[ "$REMOTE_NAMESPACE" == true ]]; then
+            for phase in go rust go-return; do
+              printf '  - value: true\n    constraints:\n      namespace: admin-lifecycle-%s\n' "$phase" >> "$DYNAMIC_CONFIG"
+            done
+            printf '\nhistory.enableCHASMSchedulerCreation:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+            gofmt -d cmd/evals/admin_lifecycle.go
+            test -z "$(gofmt -l cmd/evals/admin_lifecycle.go)"
+          fi
           ../bin/evals global-restore
       - name: Verify paired Admin methods and listener ownership
         shell: bash
