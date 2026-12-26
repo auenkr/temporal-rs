@@ -56,6 +56,7 @@ def overlay(tmp):
 
 def report(results):
     polls = os.environ['EVALS_SCENARIO'] == 'matching_polls'
+    restart = os.environ['EVALS_SCENARIO'] == 'matching_poll_restart'
     proto = (ROOT / 'go/proto/internal' / API).read_text()
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
     assert len(methods) == 44
@@ -67,8 +68,8 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        if polls:
-            assert names == {'matching_polls'} and len(run['scenarios']) == 1
+        if polls or restart:
+            assert names == {os.environ['EVALS_SCENARIO']} and len(run['scenarios']) == 1
         else:
             assert len(names) == len(run['scenarios']) == 22
         windows.append(names)
@@ -105,6 +106,14 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if restart:
+        iterations = int(os.environ['ITERATIONS'])
+        for method in ['PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue']:
+            for calls in traces:
+                direct = {code: count for (window, role, code), count in calls[method].items()
+                          if window == 'matching_poll_restart' and role == 'evals'}
+                assert direct == {'OK': 2 * iterations, 'Unavailable': iterations}, (method, direct)
+        return
     if polls:
         iterations = int(os.environ['ITERATIONS'])
         for method, counts in {

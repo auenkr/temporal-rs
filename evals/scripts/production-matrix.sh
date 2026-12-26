@@ -101,7 +101,7 @@ if [[ -n ${MATCHING_TRACE_DIR:-} ]]; then
   exit 0
 fi
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
-if [[ ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == matching_polls ]]; then
+if [[ ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == matching_polls || ${EVALS_SCENARIO:-} == matching_poll_restart ]]; then
   run_candidate rust_matching matching
   exit 0
 fi

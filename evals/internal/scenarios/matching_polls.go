@@ -65,6 +65,11 @@ func (probe pollProbe) poll(ctx context.Context, id, worker string) error {
 			NamespaceId: probe.ns, PollerId: id,
 			PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: probe.namespace, TaskQueue: probe.queue, Identity: worker, WorkerInstanceKey: worker},
 		})
+	} else if probe.kind == enums.TASK_QUEUE_TYPE_NEXUS {
+		response, err = probe.service.PollNexusTaskQueue(ctx, &matching.PollNexusTaskQueueRequest{
+			NamespaceId: probe.ns, PollerId: id,
+			Request: &wf.PollNexusTaskQueueRequest{Namespace: probe.namespace, TaskQueue: probe.queue, Identity: worker, WorkerInstanceKey: worker},
+		})
 	} else {
 		response, err = probe.service.PollActivityTaskQueue(ctx, &matching.PollActivityTaskQueueRequest{
 			NamespaceId: probe.ns, PollerId: id,
