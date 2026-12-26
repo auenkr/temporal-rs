@@ -19,7 +19,8 @@ use temporal_common::{
     quotas::RateLimiter,
     timestamp::{from_proto_duration, to_proto_duration},
 };
-use temporal_dynamicconfig::Collection;
+use temporal_dynamicconfig::{Collection, keys};
+use temporal_namespace::Namespace;
 use temporal_proto::temporal::{
     api::{
         common::v1::{Memo, Payloads, RetryPolicy},
@@ -79,6 +80,43 @@ fn read_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Er
 struct Stats {
     num_success: i64,
     num_failure: i64,
+}
+
+pub struct Component {
+    pub frontend: Arc<dyn WorkflowService>,
+    pub admin: Arc<dyn AdminService>,
+    pub admin_limiter: Arc<dyn RateLimiter>,
+    pub page_size: i32,
+}
+
+impl Component {
+    pub fn enabled(config: &Arc<Collection>, namespace: &Namespace) -> bool {
+        keys::ENABLE_BATCHER_NAMESPACE
+            .get(config)
+            .value(namespace.name())
+    }
+
+    pub fn register(
+        &self,
+        registry: &mut Registry,
+        namespace: &Namespace,
+        config: Arc<Collection>,
+        metrics: Handler,
+        history: Arc<dyn HistoryService>,
+    ) {
+        let batcher = Batcher {
+            namespace: namespace.name().to_owned(),
+            namespace_id: namespace.id().to_owned(),
+            config,
+            metrics,
+            frontend: self.frontend.clone(),
+            admin: self.admin.clone(),
+            history,
+            admin_limiter: self.admin_limiter.clone(),
+            page_size: self.page_size,
+        };
+        register(registry, Arc::new(batcher));
+    }
 }
 
 /// What the batches of a namespace need.

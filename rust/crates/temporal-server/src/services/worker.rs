@@ -23,7 +23,7 @@ use temporal_worker::replicator;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
 #[cfg(feature = "worker-batch")]
 use temporal_worker::{
-    batcher::PAGE_SIZE,
+    batcher::{self, PAGE_SIZE},
     components::{Components, Dependencies},
 };
 #[cfg(feature = "worker-batch")]
@@ -202,14 +202,16 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
         config: shared.dynamic_config.clone(),
         metrics: shared.metrics.clone(),
         local_frontend: Frontend::new(shared.rpc.local_frontend()),
-        frontend: shared.clients.frontend(),
-        admin,
+        batcher: batcher::Component {
+            frontend: shared.clients.frontend(),
+            admin,
+            admin_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
+            page_size,
+        },
         history: shared.clients.history(),
         migration: Arc::new(temporal_worker::scheduler::HistoryMigrationTarget(
             shared.clients.history(),
         )),
-        admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
-        batch_page_size: page_size,
     });
     let hostname = format!("rust-worker-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(runtime))

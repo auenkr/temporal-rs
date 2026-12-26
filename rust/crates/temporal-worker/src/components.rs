@@ -8,17 +8,11 @@ use temporal_common::{
     error::{ErrorKind, ServiceError},
     headers::{CallerInfo, SERVER_VERSION, caller_type, client_name},
     metrics::Handler,
-    quotas::{RateLimiter, SimpleRateLimiter},
+    quotas::SimpleRateLimiter,
 };
 use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_namespace::Namespace;
-use temporal_proto::temporal::{
-    api::workflowservice::v1::workflow_service_server::WorkflowService,
-    server::api::{
-        adminservice::v1::admin_service_server::AdminService,
-        historyservice::v1::history_service_server::HistoryService,
-    },
-};
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_schedule::SpecBuilder;
 use temporal_workflow::{
     Registry,
@@ -27,8 +21,7 @@ use temporal_workflow::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    batcher::{self, Batcher},
-    dummy,
+    batcher, dummy,
     per_namespace::{Allocation, WorkerPlan},
     runtime::{NamespaceRuntime, RuntimeError},
     scheduler,
@@ -53,13 +46,9 @@ pub struct Dependencies {
     pub metrics: Handler,
     /// For polls and for the scheduler.
     pub local_frontend: Frontend,
-    pub frontend: Arc<dyn WorkflowService>,
-    pub admin: Arc<dyn AdminService>,
+    pub batcher: batcher::Component,
     pub history: Arc<dyn HistoryService>,
     pub migration: Arc<dyn scheduler::MigrationTarget>,
-    pub admin_batch_limiter: Arc<dyn RateLimiter>,
-    /// [`batcher::PAGE_SIZE`], except in tests.
-    pub batch_page_size: i32,
 }
 
 pub struct Components {
@@ -125,22 +114,6 @@ impl Components {
         subscription
     }
 
-    fn register_batcher(&self, registry: &mut Registry, namespace: &Namespace) {
-        let dependencies = &self.dependencies;
-        let batcher = Batcher {
-            namespace: namespace.name().to_owned(),
-            namespace_id: namespace.id().to_owned(),
-            config: dependencies.config.clone(),
-            metrics: dependencies.metrics.clone(),
-            frontend: dependencies.frontend.clone(),
-            admin: dependencies.admin.clone(),
-            history: dependencies.history.clone(),
-            admin_limiter: dependencies.admin_batch_limiter.clone(),
-            page_size: dependencies.batch_page_size,
-        };
-        batcher::register(registry, Arc::new(batcher));
-    }
-
     fn worker_config(&self, plan: &WorkerPlan) -> WorkerConfig {
         let options = &plan.options;
         let or_unlimited = |rate: f64| if rate == 0.0 { UNLIMITED } else { rate };
@@ -201,7 +174,7 @@ impl NamespaceRuntime for Components {
         if keys::WORKER_ENABLE_SCHEDULER.get(config).value(name) {
             components.push(SCHEDULER);
         }
-        if keys::ENABLE_BATCHER_NAMESPACE.get(config).value(name) {
+        if batcher::Component::enabled(config, namespace) {
             components.push(BATCHER);
         }
         components.push(DUMMY);
@@ -226,7 +199,13 @@ impl NamespaceRuntime for Components {
                     &namespace,
                     plan.allocation,
                 )),
-                BATCHER => self.register_batcher(&mut registry, &namespace),
+                BATCHER => self.dependencies.batcher.register(
+                    &mut registry,
+                    &namespace,
+                    self.dependencies.config.clone(),
+                    self.dependencies.metrics.clone(),
+                    self.dependencies.history.clone(),
+                ),
                 DUMMY => dummy::register(&mut registry),
                 other => {
                     let message = format!("unknown component of a namespace worker: {other}");

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -32,20 +33,25 @@ import (
 
 func TestWorkerCLI(t *testing.T) {
 	// Each pair has the same Frontend, History and Matching implementations.
-	// No SDK worker polls these queues. Only the Rust candidate is crashed.
+	// No SDK worker polls these queues.
 	for _, frontend := range []string{cluster.Go, cluster.Rust} {
 		for _, history := range []string{cluster.Go, cluster.Rust} {
 			for _, matching := range []string{cluster.Go, cluster.Rust} {
 				name := fmt.Sprintf("frontend-%s_history-%s_matching-%s", frontend, history, matching)
 				t.Run(name, func(t *testing.T) {
-					want := runBatchCLI(t, cluster.Go, frontend, history, matching)
-					got := runBatchCLI(t, cluster.Rust, frontend, history, matching)
+					want := runBatchCLI(t, cluster.Go, "", frontend, history, matching)
+					got := runBatchCLI(t, cluster.Rust, cluster.Rust, frontend, history, matching)
 					if !slices.Equal(got, want) {
 						t.Fatalf("per-target signal counts: Go %v Rust %v", want, got)
 					}
 				})
 			}
 		}
+	}
+	for _, pair := range [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}} {
+		t.Run("visibility-"+pair[0]+"-to-"+pair[1], func(t *testing.T) {
+			runBatchCLI(t, pair[0], pair[1], cluster.Go, cluster.Go, cluster.Go)
+		})
 	}
 }
 
@@ -79,7 +85,7 @@ func serviceProcess(t *testing.T, c *cluster.Cluster, service, binary string) in
 	return pid
 }
 
-func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
+func runBatchCLI(t *testing.T, impl, replacement, frontend, history, matching string) []int {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -88,7 +94,21 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		t.Fatal(err)
 	}
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace,
-		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
+		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress)
+	handoff := replacement != "" && replacement != impl
+	if handoff {
+		settings := filepath.Join(t.TempDir(), "dynamicconfig.yaml")
+		if err := os.WriteFile(settings, []byte("frontend.visibilityMaxPageSize:\n  - value: 2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for index, entry := range serverEnv {
+			if strings.HasPrefix(entry, "DYNAMIC_CONFIG_FILE_PATH=") {
+				serverEnv[index] = "DYNAMIC_CONFIG_FILE_PATH=" + settings
+			}
+		}
+	} else {
+		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	services := map[string]string{"frontend": frontend, "history": history, "matching": matching, "worker": impl}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: t.TempDir()})
@@ -166,16 +186,33 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, namespace)
-	if impl == cluster.Go {
+	consumer := func(language string, workerPID int) string {
+		if language == cluster.Rust {
+			return fmt.Sprintf("temporal-system@rust-worker-%d@%s", workerPID, namespace)
+		}
 		host, err := os.Hostname()
 		if err != nil {
 			t.Fatal(err)
 		}
-		first = "temporal-system@" + host + "@" + namespace
+		return "temporal-system@" + host + "@" + namespace
 	}
+	first := consumer(impl, pid)
 	last := first
-	if impl == cluster.Rust {
+	checkExcluded := func() {
+		t.Helper()
+		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+				Namespace: other, TaskQueue: &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue}, TaskQueueType: kind,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(response.Pollers) != 0 {
+				t.Fatalf("excluded namespace has %s pollers: %v", kind, response.Pollers)
+			}
+		}
+	}
+	if replacement != "" {
 		wait("durable partial batch page", func() bool {
 			resp, err := svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: job},
@@ -197,22 +234,35 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 				if a.LastWorkerIdentity != first || a.Attempt != 1 || progress.SuccessCount != 2*progress.CurrentPage || progress.SuccessCount >= count || progress.ErrorCount != 0 || progress.TotalEstimate != count {
 					t.Fatalf("invalid checkpoint from %s: %+v", a.LastWorkerIdentity, progress)
 				}
+				if handoff {
+					page, err := svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+						Namespace: namespace, Query: "(" + query + ") AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",
+						PageSize: 1000, NextPageToken: progress.PageToken,
+					})
+					if err != nil || len(page.GetExecutions()) != min(2, count-progress.SuccessCount) {
+						t.Fatalf("visibility rejected checkpoint from %s: page=%v error=%v", first, page, err)
+					}
+				}
 				t.Logf("crashing %s after page %d with %d completed targets", first, progress.CurrentPage, progress.SuccessCount)
 				return true
 			}
 			return false
 		})
+		if impl == cluster.Rust && handoff {
+			checkExcluded()
+		}
 		if err := c.CrashService("worker"); err != nil {
 			t.Fatal(err)
 		}
+		services["worker"] = replacement
 		if err := c.StartService(ctx, "worker"); err != nil {
 			t.Fatal(err)
 		}
-		second := workerProcess(t, c, binaries[impl])
+		second := workerProcess(t, c, binaries[replacement])
 		if second == pid {
 			t.Fatal("expected replacement worker PID")
 		}
-		last = fmt.Sprintf("temporal-system@rust-worker-%d@%s", second, namespace)
+		last = consumer(replacement, second)
 	}
 	run := cli.GetWorkflow(ctx, job, "")
 	var details batcher.HeartBeatDetails
@@ -222,7 +272,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	if details.SuccessCount != count || details.TotalEstimate != count || details.ErrorCount != 0 || len(details.PageToken) != 0 {
 		t.Fatalf("batch progress: %+v", details)
 	}
-	if impl == cluster.Rust && details.CurrentPage != (count+1)/2 {
+	if replacement != "" && details.CurrentPage != (count+1)/2 {
 		t.Fatalf("wrong page count: %+v", details)
 	}
 	desc, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: namespace, JobId: job})
@@ -244,7 +294,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 			activityIdentity = a.Identity
-			if impl == cluster.Rust && a.Attempt < 2 {
+			if replacement != "" && a.Attempt < 2 {
 				t.Fatalf("missing activity retry: %v", a)
 			}
 		}
@@ -261,20 +311,11 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 			t.Fatalf("unexpected workflow consumer %q", identity)
 		}
 	}
-	if impl == cluster.Rust {
-		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
-			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
-				Namespace: other, TaskQueue: &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue}, TaskQueueType: kind,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(response.Pollers) != 0 {
-				t.Fatalf("excluded namespace has %s pollers: %v", kind, response.Pollers)
-			}
-		}
+	if impl == cluster.Rust && replacement == cluster.Rust {
+		checkExcluded()
 	}
-	replayHistory(t, ctx, full, impl)
+	t.Logf("%s to %s final batch progress %+v", first, last, details)
+	replayHistory(t, ctx, full, first+" to "+last)
 	out := make([]int, count)
 	for i, target := range targets {
 		events := cli.GetWorkflowHistory(ctx, target.GetID(), target.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
