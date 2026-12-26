@@ -301,12 +301,10 @@ impl MatchingService for Handler {
             .request
             .and_then(|r| r.response)
             .ok_or_else(|| Status::invalid_argument("missing Nexus response"))?;
-        self.engine.nexus.deliver(
+        self.engine.respond_nexus(
             &r.namespace_id,
             &r.task_id,
-            Ok(DispatchNexusTaskResponse {
-                outcome: Some(dispatch_nexus_task_response::Outcome::Response(response)),
-            }),
+            dispatch_nexus_task_response::Outcome::Response(response),
         )?;
         Ok(Response::new(Default::default()))
     }
@@ -332,13 +330,8 @@ impl MatchingService for Handler {
             .map(Outcome::HandlerError)
             .or_else(|| failure.failure.map(Outcome::Failure))
             .ok_or_else(|| Status::invalid_argument("missing Nexus error or failure"))?;
-        self.engine.nexus.deliver(
-            &r.namespace_id,
-            &r.task_id,
-            Ok(DispatchNexusTaskResponse {
-                outcome: Some(outcome),
-            }),
-        )?;
+        self.engine
+            .respond_nexus(&r.namespace_id, &r.task_id, outcome)?;
         Ok(Response::new(Default::default()))
     }
     async fn query_workflow(

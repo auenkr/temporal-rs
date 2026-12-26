@@ -222,6 +222,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_nexus" {
+		selected = []scenarios.Scenario{scenarios.MatchingNexus()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
