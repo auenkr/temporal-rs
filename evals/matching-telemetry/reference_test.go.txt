@@ -1,0 +1,42 @@
+package matching
+
+import (
+ "encoding/json"
+ "os"
+ "testing"
+ "github.com/stretchr/testify/require"
+ enumspb "go.temporal.io/api/enums/v1"
+ taskqueuepb "go.temporal.io/api/taskqueue/v1"
+ "go.temporal.io/api/workflowservice/v1"
+ "go.temporal.io/server/api/matchingservice/v1"
+ "go.temporal.io/server/common/metrics/metricstest"
+)
+
+func TestMatchingTelemetryReference(t *testing.T) {
+ m := metricstest.NewCaptureHandler()
+ h, _ := newTestHandler(t, m)
+ c := m.StartCapture()
+ defer m.StopCapture(c)
+ for _, test := range []struct{kind enumspb.TaskQueueKind; client, source string}{
+  {enumspb.TASK_QUEUE_KIND_NORMAL, "temporal-go", ""},
+  {enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS, "", ""},
+  {enumspb.TASK_QUEUE_KIND_NORMAL, "temporal-go", "child"},
+ } {
+  _, err := h.PollNexusTaskQueue(ctxWithClientName(t,test.client), &matchingservice.PollNexusTaskQueueRequest{
+   NamespaceId:"test-ns-id", ForwardedSource:test.source, Request:&workflowservice.PollNexusTaskQueueRequest{TaskQueue:&taskqueuepb.TaskQueue{Name:"orders",Kind:test.kind}},
+  })
+  require.NoError(t,err)
+ }
+ for _, op := range []string{"RespondNexusTaskCompleted", "RespondNexusTaskFailed"} {
+  h.recordNexusTaskRequest(ctxWithClientName(t,"temporal-go"),"test-ns-id",enumspb.TASK_QUEUE_KIND_NORMAL,op)
+ }
+ rows := map[string][]any{}
+ for name, records := range c.Snapshot() {
+  for _, r := range records { rows[name] = append(rows[name], []any{r.Value,r.Tags}) }
+ }
+ cfg := h.config
+ data,err := json.Marshal([]any{rows, cfg.ThrottledLogRPS(), cfg.TaskQueueUserDataReplicationEvents(), cfg.EnableWorkerConfigEvents("ns"), cfg.EnableWorkerMetricsEvents("ns"), cfg.WorkerMetricsEventInterval("ns").Nanoseconds()})
+ require.NoError(t,err)
+ t.Log(string(data))
+ require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE"),data,0600))
+}

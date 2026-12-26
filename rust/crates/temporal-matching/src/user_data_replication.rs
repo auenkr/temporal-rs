@@ -60,8 +60,20 @@ impl Engine {
         request: ApplyTaskQueueUserDataReplicationEventRequest,
         call: CallContext,
     ) -> Result<ApplyTaskQueueUserDataReplicationEventResponse> {
+        let mut observation = keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&self.config).get().then(|| {
+            let mut info = request.replication_info.clone().unwrap_or_else(|| temporal_proto::temporal::server::api::matchingservice::v1::TaskQueueUserDataReplicationInfo {
+                target_cluster: self.services.queues.current_cluster.to_string(), ..Default::default()
+            });
+            info.call_id = uuid::Uuid::new_v4().to_string();
+            info.root_host.clone_from(&self.services.local_host);
+            info
+        });
+        let mut stage = "namespace_lookup";
+        let result: Result<_> = async {
         let namespaces = &self.services.queues.namespaces;
         let namespace = namespaces.by_id(&request.namespace_id).await?;
+        if let Some(info) = &mut observation { namespace.name().clone_into(&mut info.namespace); }
+        stage = "partition_load";
         let manager = self
             .load_owner(&request.namespace_id, &request.task_queue)
             .await?;
@@ -73,6 +85,7 @@ impl Engine {
         // lock of the user data. Here the update starts over if the data has changed meanwhile.
         let mut in_use = BTreeMap::new();
         loop {
+            stage = "build_id_revival_visibility_check";
             let current = manager.user_data.latest_user_data().await?;
             let current = current.as_ref().and_then(|d| d.data.clone());
             for build_id in removed_build_ids(&current.unwrap_or_default(), &incoming) {
@@ -120,9 +133,10 @@ impl Engine {
             // Without the limit of task queues per build ID, so that the change always applies.
             let options = UpdateOptions {
                 source: "ApplyTaskQueueUserDataReplicationEvent",
-                replication_info: request.replication_info.clone(),
+                replication_info: observation.clone().or_else(|| request.replication_info.clone()),
                 ..Default::default()
             };
+            stage = "update_user_data";
             manager
                 .user_data
                 .update(options, call.deadline, update)
@@ -131,6 +145,16 @@ impl Engine {
                 return Ok(ApplyTaskQueueUserDataReplicationEventResponse {});
             }
         }
+        }.await;
+        if let Some(info) = observation {
+            tracing::info!(namespace_id = request.namespace_id, task_queue = request.task_queue,
+                call_id = info.call_id, root_host = info.root_host, namespace = info.namespace,
+                source_cluster = info.source_cluster, target_cluster = info.target_cluster,
+                source_task_id = info.source_task_id, delivery_id = info.delivery_id, worker_attempt = info.worker_attempt,
+                outcome = if result.is_ok() { "acknowledged" } else { "failed" }, failure_stage = result.as_ref().err().map(|_| stage),
+                error = ?result.as_ref().err(), "task_queue_user_data_root_apply");
+        }
+        result
     }
 
     fn record_conflict(
