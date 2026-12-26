@@ -68,7 +68,15 @@ async fn write_batch(
     namespace_id: String,
     batch: Vec<UserDataWrite>,
 ) -> Vec<Result<()>> {
-    let observations: Vec<_> = batch.iter().enumerate().filter_map(|(i,w)| w.observation.as_ref().map(|info| (i, info.clone(), w.update.user_data.version))).collect();
+    let observations: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            w.observation
+                .as_ref()
+                .map(|info| (i, info.clone(), w.update.user_data.version))
+        })
+        .collect();
     let task_queues: Vec<_> = batch.iter().map(|w| w.task_queue.clone()).collect();
     // Of several updates of a task queue only the last one is written.
     let updates: BTreeMap<_, _> = batch
@@ -84,20 +92,41 @@ async fn write_batch(
     for (index, info, expected_storage_version) in observations {
         let task_queue = &task_queues[index];
         let status = outcomes.get(task_queue).cloned().unwrap_or_default();
-        let outcome = write_outcome(task_queues[index+1..].contains(task_queue), &status);
-        tracing::info!(namespace_id, task_queue, call_id = info.call_id, namespace = info.namespace,
-            source_cluster = info.source_cluster, target_cluster = info.target_cluster, root_host = info.root_host,
-            source_task_id = info.source_task_id, delivery_id = info.delivery_id, worker_attempt = info.worker_attempt,
-            expected_storage_version, outcome,
-            committed_storage_version = (outcome == "committed").then(|| expected_storage_version.wrapping_add(1)),
-            observed_storage_version = status.conflict_version.filter(|v| *v >= 0 && outcome == "conditional_write_conflict"),
-            "task_queue_user_data_target_write");
+        let outcome = write_outcome(task_queues[index + 1..].contains(task_queue), &status);
+        tracing::info!(
+            namespace_id,
+            task_queue,
+            call_id = info.call_id,
+            namespace = info.namespace,
+            source_cluster = info.source_cluster,
+            target_cluster = info.target_cluster,
+            root_host = info.root_host,
+            source_task_id = info.source_task_id,
+            delivery_id = info.delivery_id,
+            worker_attempt = info.worker_attempt,
+            expected_storage_version,
+            outcome,
+            committed_storage_version =
+                (outcome == "committed").then(|| expected_storage_version.wrapping_add(1)),
+            observed_storage_version = status
+                .conflict_version
+                .filter(|v| *v >= 0 && outcome == "conditional_write_conflict"),
+            "task_queue_user_data_target_write"
+        );
     }
     batch_results(&task_queues, &result, &outcomes)
 }
 
 fn write_outcome(overwritten: bool, status: &UserDataUpdateOutcome) -> &'static str {
-    if overwritten { "overwritten_in_batch" } else if status.applied { "committed" } else if status.conflicting { "conditional_write_conflict" } else { "unknown" }
+    if overwritten {
+        "overwritten_in_batch"
+    } else if status.applied {
+        "committed"
+    } else if status.conflicting {
+        "conditional_write_conflict"
+    } else {
+        "unknown"
+    }
 }
 
 enum WriteError {
@@ -532,7 +561,11 @@ impl Engine {
             .user_data
             .ok_or_else(|| Error::invalid_argument("missing user data"))?;
         let write = UserDataWrite {
-            observation: request.replication_info.filter(|_| keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&self.config).get()),
+            observation: request.replication_info.filter(|_| {
+                keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS
+                    .get(&self.config)
+                    .get()
+            }),
             task_queue: request.task_queue,
             update: UserDataUpdate {
                 user_data: VersionedUserData {

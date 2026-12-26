@@ -232,9 +232,19 @@ impl MatchingService for Handler {
     ) -> Result<Response<PollNexusTaskQueueResponse>, Status> {
         let r = request.get_ref();
         if !r.forwarded_source.is_empty() {
-            self.forwarded(&r.namespace_id, r.request.as_ref().and_then(|p| p.task_queue.as_ref()), TaskQueueType::Nexus, "PollWorkflowTaskQueue");
+            self.forwarded(
+                &r.namespace_id,
+                r.request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                TaskQueueType::Nexus,
+                "PollWorkflowTaskQueue",
+            );
         } else {
-            self.nexus_request(&r.namespace_id, r.request.as_ref().and_then(|p| p.task_queue.as_ref()), "PollNexusTaskQueue", request.metadata());
+            self.nexus_request(
+                &r.namespace_id,
+                r.request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                "PollNexusTaskQueue",
+                request.metadata(),
+            );
         }
         self.check_poll_log(request.metadata(), "PollNexusTaskQueue");
         let (headers, _, r) = request.into_parts();
@@ -277,7 +287,12 @@ impl MatchingService for Handler {
         request: Request<RespondNexusTaskCompletedRequest>,
     ) -> Result<Response<RespondNexusTaskCompletedResponse>, Status> {
         let r = request.get_ref();
-        self.nexus_request(&r.namespace_id, r.task_queue.as_ref(), "RespondNexusTaskCompleted", request.metadata());
+        self.nexus_request(
+            &r.namespace_id,
+            r.task_queue.as_ref(),
+            "RespondNexusTaskCompleted",
+            request.metadata(),
+        );
         let r = request.into_inner();
         let response = r
             .request
@@ -298,7 +313,12 @@ impl MatchingService for Handler {
         request: Request<RespondNexusTaskFailedRequest>,
     ) -> Result<Response<RespondNexusTaskFailedResponse>, Status> {
         let r = request.get_ref();
-        self.nexus_request(&r.namespace_id, r.task_queue.as_ref(), "RespondNexusTaskFailed", request.metadata());
+        self.nexus_request(
+            &r.namespace_id,
+            r.task_queue.as_ref(),
+            "RespondNexusTaskFailed",
+            request.metadata(),
+        );
         use dispatch_nexus_task_response::Outcome;
         let r = request.into_inner();
         let failure = r
@@ -324,7 +344,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<QueryWorkflowResponse>, Status> {
         let r = request.get_ref();
         if r.forward_info.is_some() {
-            self.forwarded(&r.namespace_id, r.task_queue.as_ref(), TaskQueueType::Workflow, "QueryWorkflow");
+            self.forwarded(
+                &r.namespace_id,
+                r.task_queue.as_ref(),
+                TaskQueueType::Workflow,
+                "QueryWorkflow",
+            );
         }
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
@@ -366,7 +391,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<AddWorkflowTaskResponse>, Status> {
         let r = request.get_ref();
         if r.forward_info.is_some() {
-            self.forwarded(&r.namespace_id, r.task_queue.as_ref(), TaskQueueType::Workflow, "AddWorkflowTask");
+            self.forwarded(
+                &r.namespace_id,
+                r.task_queue.as_ref(),
+                TaskQueueType::Workflow,
+                "AddWorkflowTask",
+            );
         }
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
@@ -412,7 +442,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<PollWorkflowTaskQueueResponse>, Status> {
         let r = request.get_ref();
         if !r.forwarded_source.is_empty() {
-            self.forwarded(&r.namespace_id, r.poll_request.as_ref().and_then(|p| p.task_queue.as_ref()), TaskQueueType::Workflow, "PollWorkflowTaskQueue");
+            self.forwarded(
+                &r.namespace_id,
+                r.poll_request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                TaskQueueType::Workflow,
+                "PollWorkflowTaskQueue",
+            );
         }
         self.check_poll_log(request.metadata(), "PollWorkflowTaskQueue");
         let (headers, _, r) = request.into_parts();
@@ -459,7 +494,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<AddActivityTaskResponse>, Status> {
         let r = request.get_ref();
         if r.forward_info.is_some() {
-            self.forwarded(&r.namespace_id, r.task_queue.as_ref(), TaskQueueType::Activity, "AddActivityTask");
+            self.forwarded(
+                &r.namespace_id,
+                r.task_queue.as_ref(),
+                TaskQueueType::Activity,
+                "AddActivityTask",
+            );
         }
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
@@ -505,7 +545,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<PollActivityTaskQueueResponse>, Status> {
         let r = request.get_ref();
         if !r.forwarded_source.is_empty() {
-            self.forwarded(&r.namespace_id, r.poll_request.as_ref().and_then(|p| p.task_queue.as_ref()), TaskQueueType::Activity, "PollActivityTaskQueue");
+            self.forwarded(
+                &r.namespace_id,
+                r.poll_request.as_ref().and_then(|p| p.task_queue.as_ref()),
+                TaskQueueType::Activity,
+                "PollActivityTaskQueue",
+            );
         }
         self.check_poll_log(request.metadata(), "PollActivityTaskQueue");
         let (headers, _, r) = request.into_parts();

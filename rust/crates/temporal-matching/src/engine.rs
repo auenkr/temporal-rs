@@ -116,7 +116,9 @@ impl Engine {
             WorkflowsExist::new(&config, services.visibility.clone(), &services.queues.time);
         let log_rps = keys::MATCHING_THROTTLED_LOG_RPS.get(&config);
         Arc::new(Self {
-            poll_log_limit: temporal_common::quotas::DynamicRateLimiter::outgoing(move || log_rps.get().max(0) as f64),
+            poll_log_limit: temporal_common::quotas::DynamicRateLimiter::outgoing(move || {
+                log_rps.get().max(0) as f64
+            }),
             workflows_exist,
             workers,
             worker_polls: WorkerPolls::default(),
