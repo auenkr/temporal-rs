@@ -49,7 +49,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		limited, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		if child != nil && queue == child.race.queue {
-			return child.poll(limited,e.Namespace,id)
+			return child.poll(limited, e.Namespace, id)
 		}
 		return service.PollWorkflowTaskQueue(limited, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}, Identity: "compat-" + id, WorkerVersionCapabilities: &common.WorkerVersionCapabilities{BuildId: id, UseVersioning: true}})
 	}
@@ -116,17 +116,27 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	}
 	var version int64
 	if focus == "build_forward" {
-		child,err = openRedirectChild(ctx,e,race)
-		if err!=nil{return err}
+		child, err = openRedirectChild(ctx, e, race)
+		if err != nil {
+			return err
+		}
 		defer child.conn.Close()
-		if err:=child.propagated(ctx,2,false);err!=nil{return err}
-		if err:=child.rootTask(ctx,queued.GetID());err!=nil{return err}
+		if err := child.propagated(ctx, 2, false); err != nil {
+			return err
+		}
+		if err := child.rootTask(ctx, queued.GetID()); err != nil {
+			return err
+		}
 	}
-	if focus == "build_redirect" || child!=nil {
+	if focus == "build_redirect" || child != nil {
 		if err := race.installChain(ctx, e); err != nil {
 			return err
 		}
-		if child!=nil {if err:=child.propagated(ctx,4,true);err!=nil{return err}}
+		if child != nil {
+			if err := child.propagated(ctx, 4, true); err != nil {
+				return err
+			}
+		}
 	}
 	if focus == "build_ack" {
 		if err := race.loseAcknowledgment(ctx, e, next); err != nil {
@@ -159,10 +169,14 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
 	}
-	if focus == "build_redirect" || child!=nil {
-		if child!=nil {
-			if err:=child.propagated(ctx,4,false);err!=nil{return err}
-			if err:=child.rootTask(ctx,queued.GetID());err!=nil{return err}
+	if focus == "build_redirect" || child != nil {
+		if child != nil {
+			if err := child.propagated(ctx, 4, false); err != nil {
+				return err
+			}
+			if err := child.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
 		}
 		if err := race.verifyChain(ctx, e); err != nil {
 			return err
@@ -180,12 +194,20 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		if err := race.removeBridge(ctx, e); err != nil {
 			return err
 		}
-		if child!=nil {if err:=child.propagated(ctx,5,true);err!=nil{return err}}
+		if child != nil {
+			if err := child.propagated(ctx, 5, true); err != nil {
+				return err
+			}
+		}
 		updated, err := start(race.queue)
 		if err != nil {
 			return err
 		}
-		if child!=nil {if err:=child.rootTask(ctx,updated.GetID());err!=nil{return err}}
+		if child != nil {
+			if err := child.rootTask(ctx, updated.GetID()); err != nil {
+				return err
+			}
+		}
 		if err := deliver(race.queue, "bridge", updated, true); err != nil {
 			return fmt.Errorf("after redirect deletion: %w", err)
 		}
