@@ -428,6 +428,16 @@ async fn handle(
         }
     };
     let format = Format::response(&uri, &headers);
+    // Unsupported OpenAPI methods fall through to Go's wildcard marshaler.
+    let content_type = if status == StatusCode::NOT_FOUND
+        && (uri.path().starts_with("/swagger.json") || uri.path().starts_with("/openapi.yaml"))
+        && !format.pretty
+        && !format.full
+    {
+        "*"
+    } else {
+        format.content_type()
+    };
     let body = if format.pretty {
         serde_json::to_vec_pretty(&json)
     } else {
@@ -435,7 +445,7 @@ async fn handle(
     };
     (
         status,
-        [("content-type", format.content_type())],
+        [("content-type", content_type)],
         body.unwrap_or_default(),
     )
         .into_response()

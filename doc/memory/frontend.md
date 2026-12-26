@@ -1210,3 +1210,18 @@ trust roots, forced session revocation, or recovery from partial writes.
 Full CI 51716451356 passed at c89f0c8a, including the Go comparison
 matrix in job 159878039011. This follow-up stays separate from the
 Worker recovery integration.
+
+### Standalone OpenAPI HTTP routes
+
+The GET prefixes `/swagger.json` and `/openapi.yaml` serve the v2 JSON and
+v3 YAML from the API module pinned in evals/go.mod. Run lock.yml after a pin
+change to refresh the compressed files and MIT license. Rust embeds them,
+inflates each once and shares immutable bytes. It keeps the allowed-host
+check and charges the existing OpenAPI host quota categories. Go lets
+net/http sniff both documents as `text/plain; charset=utf-8`.
+
+In Actions 51908342760 the pinned Go gateway returned 404 with a literal
+`*` content type and no body for HEAD on `/swagger.json`. The ordinary
+namespace smoke compares both documents through Go → Rust → Go and checks
+unsupported methods. Its separate disposable quota fixture sets frontend.rps
+to one, alternates the two documents and checks refill after exhaustion.

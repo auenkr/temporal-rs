@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"io"
 	"net/http"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"go.temporal.io/api/temporalproto/openapi"
 )
 
@@ -86,7 +86,7 @@ func openAPIMethods(ctx context.Context, impl, path string) error {
 		if method != http.MethodHead {
 			good = json.Unmarshal(body, &s) == nil && s.Code == 5 && s.Message == "Not Found"
 		}
-		if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Content-Type") != "application/json" || !good {
+		if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Content-Type") != "*" || !good {
 			return fmt.Errorf("%s %s %s: %s type=%q body=%.200q", impl, method, path, resp.Status, resp.Header.Get("Content-Type"), body)
 		}
 	}
