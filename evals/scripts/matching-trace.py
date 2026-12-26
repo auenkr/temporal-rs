@@ -64,7 +64,7 @@ def report(results):
     assert len(methods) == 44
     output = results / 'trace'
     force = os.environ.get('EVALS_SCENARIO') == 'matching_force'
-    hosts = os.environ.get('EVALS_SCENARIO') == 'matching_hosts'
+    hosts = focus in ('matching_hosts', 'matching_eviction')
     traces = []
     windows = []
     for label in ['baseline', 'rust_matching'] + (['go_rust', 'rust_go'] if hosts else []):
@@ -158,7 +158,11 @@ def report(results):
                                        ('DescribeTaskQueuePartition', 'frontend', 'OK'),
                                        ('AddWorkflowTask', 'history', 'OK'),
                                        ('PollWorkflowTaskQueue', 'frontend', 'OK')]:
-                assert calls[method]['matching_hosts', role, code] > 0, method
+                assert calls[method][focus, role, code] > 0, method
+            if focus == 'matching_eviction':
+                for method in ('PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue'):
+                    assert calls[method][focus, 'evals', 'OK'] == 2, method
+                assert calls['CancelOutstandingPoll'][focus, 'evals', 'OK'] == 3
         return
     if force:
         for calls in traces:
