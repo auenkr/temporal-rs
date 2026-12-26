@@ -90,6 +90,7 @@ mod replication;
 mod schedulers;
 mod transfer;
 mod worker_commands;
+mod nexus_cancel;
 use async_trait::async_trait;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};

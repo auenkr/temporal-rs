@@ -95,6 +95,7 @@ struct Background {
     visibility: Arc<dyn VisibilityManager>,
     config: Arc<Collection>,
     callbacks: Arc<super::callback::Delivery>,
+    endpoints: temporal_persistence::manager::NexusEndpointManager,
 }
 
 impl Background {
@@ -171,6 +172,17 @@ impl Background {
             {
                 api.process_scheduler_outbound(task).await?
             }
+            TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND
+                && temporal_history::engine::nexus_cancel::is_cancellation(chasm) => {
+                if let Some(cancel) = api.prepare_operation_cancel(task).await? {
+                    let namespace = shard.services().namespaces.by_id(&task.workflow_key.namespace_id).await?;
+                    let outcome = super::nexus_cancel::dispatch(
+                        self.matching.as_ref(), &self.endpoints, &self.config,
+                        namespace.name(), &task.workflow_key.namespace_id, cancel,
+                    ).await?;
+                    api.save_operation_cancel(task, outcome).await?;
+                }
+            }
             TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {
                 self.deliver_callback(shard.as_ref(), api, task).await?;
             }
@@ -219,6 +231,7 @@ pub(super) fn queues(
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
     callbacks: Arc<super::callback::Delivery>,
+    endpoints: temporal_persistence::manager::NexusEndpointManager,
 ) -> BTreeMap<Category, QueueOptions> {
     let background: Arc<dyn Executor> = Arc::new(Background {
         shard: Arc::downgrade(shard),
@@ -226,6 +239,7 @@ pub(super) fn queues(
         visibility,
         config: host.config.clone(),
         callbacks,
+        endpoints,
     });
     let timer = host.by_active_cluster(shard, background.clone());
     let mut executors = vec![

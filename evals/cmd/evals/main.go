@@ -390,6 +390,9 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
 		dynamicConfig, err = filepath.Abs("config/nexus-delivery.yaml")
 	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
+		dynamicConfig, err = filepath.Abs("config/nexus-standalone.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_chasm" {
 		dynamicConfig, err = filepath.Abs("config/nexus-chasm.yaml")
 	}

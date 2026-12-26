@@ -11,6 +11,7 @@ use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion
 
 use super::*;
 use crate::tasks::Chasm;
+use crate::engine::nexus_cancel::{Cancellation, Outcome};
 
 impl MutableState {
     pub(crate) fn complete_chasm_operation(
@@ -245,6 +246,71 @@ impl MutableState {
         Ok(true)
     }
 
+    pub(crate) fn operation_cancel(
+        &mut self,
+        task: &Chasm,
+        metrics: &Handler,
+    ) -> Result<Option<Cancellation>> {
+        use crate::time::{Duration, from_proto_duration, sub, time_value};
+        if !self.is_running() {
+            return Ok(None);
+        }
+        let (tree, backend) = self.operation_tree(metrics)?;
+        if tree.check_side_effect_task(&backend, &task.info, &Default::default())?
+            != temporal_chasm::live::SideEffectTaskState::Valid
+        {
+            return Ok(None);
+        }
+        let request = tree.read::<nexus_operation::Operation, _>(
+            &backend,
+            &ComponentRef::default(),
+            |ctx, root| {
+                let operation = ctx.data(root)?;
+                let data = ctx.data_field(root, nexus_operation::REQUEST_DATA)?
+                    .ok_or_else(|| temporal_common::error::ServiceError::internal("missing operation request"))?;
+                let left = |timeout: Option<&prost_types::Duration>, since| {
+                    let timeout = from_proto_duration(timeout);
+                    (timeout > Duration::ZERO).then(|| timeout - sub(ctx.now(), time_value(since)))
+                };
+                Ok(Cancellation {
+                    endpoint_id: operation.endpoint_id.clone(),
+                    endpoint: operation.endpoint.clone(),
+                    service: operation.service.clone(),
+                    operation: operation.operation.clone(),
+                    token: operation.operation_token.clone(),
+                    header: data.nexus_header.clone(),
+                    start_to_close: left(operation.start_to_close_timeout.as_ref(), operation.started_time.as_ref()),
+                    schedule_to_close: left(operation.schedule_to_close_timeout.as_ref(), operation.scheduled_time.as_ref()),
+                })
+            },
+        )?;
+        Ok(Some(request))
+    }
+
+    pub(crate) fn save_operation_cancel(
+        &mut self,
+        task: &Chasm,
+        metrics: &Handler,
+        outcome: Outcome,
+        policy: &dyn temporal_common::backoff::RetryPolicy<()>,
+    ) -> Result<bool> {
+        if !self.is_running() {
+            return Ok(false);
+        }
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        if tree.check_side_effect_task(&backend, &task.info, &Default::default())?
+            != temporal_chasm::live::SideEffectTaskState::Valid
+        {
+            return Ok(false);
+        }
+        let reference = ComponentRef { path: task.info.path.clone(), ..Default::default() };
+        tree.update(&mut backend, &reference, Intent::Progress, |ctx, cancellation| {
+            nexus_operation::cancellation::save_result(ctx, cancellation, outcome, policy)
+        })?;
+        Self::commit_tree(tree, &mut backend)?;
+        Ok(true)
+    }
+
     pub(crate) fn resume_operation_timers(
         &mut self,
         visibility: Time,
@@ -257,6 +323,7 @@ impl MutableState {
             "nexusoperation.scheduleToStartTimeout",
             "nexusoperation.startToCloseTimeout",
             "nexusoperation.scheduleToCloseTimeout",
+            "nexusoperation.cancellationBackoff",
         ]
         .map(generate_type_id);
         let mut first = None;

@@ -50,6 +50,7 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 		startToClose = durationpb.New(40 * time.Second)
 	}
 	request := &workflowservice.StartNexusOperationExecutionRequest{
+		NexusHeader: map[string]string{"x-cancel-control": id},
 		StartToCloseTimeout: startToClose,
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
 		CompletionCallbacks: callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
@@ -161,6 +162,8 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			cases[state] = req
 		}
 		const timedOut = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TIMED_OUT
+		const canceled = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED
+		var retryAt time.Time
 		var earliestDeadline time.Time
 		if name == "nexus_standalone" {
 			earliestDeadline = time.Now().Add(40 * time.Second)
@@ -169,6 +172,10 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				return fmt.Errorf("timeout setup: %w", err)
 			}
 			cases[timedOut] = req
+			retryAt, err = seedCancellation(ctx, env, cases[canceled])
+			if err != nil {
+				return fmt.Errorf("Go cancellation setup: %w", err)
+			}
 		}
 		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
 			return err
@@ -176,13 +183,35 @@ func standaloneScenario(name, frontend, history string) Scenario {
 		if !earliestDeadline.IsZero() && !time.Now().Before(earliestDeadline) {
 			return fmt.Errorf("handoff missed the operation deadline")
 		}
+		if !retryAt.IsZero() {
+			if !time.Now().Before(retryAt) {
+				return fmt.Errorf("handoff missed Go cancellation backoff: %v", retryAt)
+			}
+			_, id, _, err := commonnexus.CompletionTarget(cases[canceled].Completion)
+			if err != nil {
+				return err
+			}
+			for _, attempt := range []int{2, 3} {
+				if err := cancelAttempt(ctx, env, id, attempt); err != nil {
+					return err
+				}
+				if time.Now().Before(retryAt.Add(-time.Second)) {
+					return fmt.Errorf("attempt %d bypassed cancellation backoff", attempt)
+				}
+				retryAt = time.Now().Add(8 * time.Second)
+			}
+		}
 		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
 		h := historyservice.NewHistoryServiceClient(conn)
-		for state, req := range cases {
+		for _, state := range []enumspb.NexusOperationExecutionStatus{timedOut, enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED, enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED, canceled} {
+			req := cases[state]
+			if req == nil {
+				continue
+			}
 			if state == timedOut {
 				_, id, run, err := commonnexus.CompletionTarget(req.Completion)
 				if err != nil {
@@ -276,6 +305,12 @@ func standaloneScenario(name, frontend, history string) Scenario {
 					cbs := desc.GetCompletionCallbacks()
 					if len(cbs) != 1 || cbs[0].GetInfo().GetState() != enumspb.CALLBACK_STATE_SUCCEEDED || cbs[0].GetInfo().GetAttempt() != deliveryAttempts(state) {
 						return fmt.Errorf("callback state after handoff for %v: %v", state, cbs)
+					}
+				}
+				if name == "nexus_standalone" && state == canceled {
+					info := desc.GetInfo().GetCancellationInfo()
+					if info.GetState() != enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED || info.GetAttempt() != 3 || info.GetReason() != cancelReason || info.GetRequestedTime() == nil || info.GetLastAttemptCompleteTime() == nil || info.GetLastAttemptFailure() != nil || info.GetNextAttemptScheduleTime() != nil {
+						return fmt.Errorf("cancellation after handoff: %v", info)
 					}
 				}
 				if state == timedOut {

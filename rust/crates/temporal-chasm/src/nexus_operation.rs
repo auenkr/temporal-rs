@@ -55,7 +55,7 @@ use cancellation::Cancellation;
 /// Invocations and cancellations share limits on the outbound queue.
 pub const TASK_GROUP: &str = "nexus";
 
-const REQUEST_DATA: DataField<OperationRequestData> = DataField::new("RequestData");
+pub const REQUEST_DATA: DataField<OperationRequestData> = DataField::new("RequestData");
 pub(crate) const CANCELLATION: ComponentField<Cancellation> = ComponentField::new("Cancellation");
 const OUTCOME: DataField<OperationOutcome> = DataField::new("Outcome");
 const VISIBILITY: ComponentField<Visibility> = ComponentField::new("Visibility");

@@ -1,0 +1,4 @@
+nexusoperation.retryPolicy:
+  - value:
+      InitialInterval: 16s
+      MaxInterval: 16s
