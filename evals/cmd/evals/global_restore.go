@@ -146,6 +146,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 			config = strings.ReplaceAll(config, "127.0.0.1:7233", c.relayAddress)
 		}
 	}
+	if dir := os.Getenv("BOOTSTRAP_CERT_DIR"); dir != "" && offset == 0 {
+		config = strings.Replace(config, "    tls:\n        refreshInterval:", "    tls:\n"+bootstrapTLSSettings(dir)+"        refreshInterval:", 1)
+	}
 	c.httpPort = 7243 + offset
 	if dir := os.Getenv("NEXUS_TLS_DIR"); dir != "" {
 		c.gateway, err = startNexusTLS(dir, c.httpPort)

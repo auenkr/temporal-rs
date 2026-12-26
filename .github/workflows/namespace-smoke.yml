@@ -303,6 +303,28 @@ jobs:
             evals/scripts/setup-postgres.sh global_active visibility_active
             evals/scripts/setup-postgres.sh global_standby visibility_standby
           fi
+      - name: Issue ephemeral certificates for remote cluster discovery
+        if: inputs.global_restore && inputs.frontend_bootstrap
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/bootstrap.XXXXXXXX")
+          cd "$dir"
+          for ca in trusted foreign; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$ca" -keyout "$ca.key" -out "$ca.pem"
+          done
+          for role in server client wrong untrusted; do
+            issuer=trusted
+            host=cluster.test
+            usage=serverAuth
+            if [[ $role == untrusted ]]; then issuer=foreign; fi
+            if [[ $role == wrong ]]; then host=wrong.test; fi
+            if [[ $role == client ]]; then host=caller.test; usage=clientAuth; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$role.key" -out "$role.csr"
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=%s\n' "$host" "$usage" > extensions
+            openssl x509 -req -days 1 -in "$role.csr" -CA "$issuer.pem" -CAkey "$issuer.key" -CAcreateserial -extfile extensions -out "$role.pem"
+          done
+          echo "BOOTSTRAP_CERT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Issue temporary certificates for the two Nexus gateways
         if: inputs.nexus_tls
         run: |
