@@ -9,8 +9,9 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
-openssl = "0.10"
-scylla = { version = "1.3", features = ["openssl-010"] }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+scylla = { version = "1.3", features = ["rustls-023"] }
 temporal-config = { path = "../temporal-config" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto.workspace = true

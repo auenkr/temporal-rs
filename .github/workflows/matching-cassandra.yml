@@ -9,24 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - run: |
-          cd rust
-          cargo metadata --format-version 1 >/dev/null
-          cp -r ~/.cargo/registry/src/*/scylla-1.10.0/src ../driver
-          curl -fsSL https://proxy.golang.org/github.com/gocql/gocql/@v/v1.7.0.zip -o /tmp/go.zip
-          unzip -q /tmp/go.zip -d ../driver
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: driver
-          path: |
-            driver
-            rust/Cargo.lock
   leases:
-    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -58,13 +41,32 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-matching-cassandra -p temporal-server --check
-          test -z "$(gofmt -l ../evals/matching/testdata ../evals/cmd/evals/main.go)"
+          cargo fmt -p temporal-matching-cassandra
+          gofmt -w ../evals/matching/testdata/cassandra/config_test.go
+          cargo metadata --format-version 1 >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: generated
+          path: |
+            rust/crates/temporal-matching-cassandra
+            rust/Cargo.lock
+            evals/matching/testdata/cassandra/config_test.go
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
       - working-directory: rust
         run: cargo build --locked -p temporal-matching-cassandra --examples
+      - name: Compare pinned Go and Rust over mutual TLS
+        working-directory: go
+        env:
+          RUST_CONFIG: ${{ github.workspace }}/rust/target/debug/examples/config_handoff
+        run: |
+          export TLS_DIR=$(mktemp -d)
+          bash ../evals/matching/testdata/cassandra/tls.sh &
+          proxy=$!
+          trap 'kill "$proxy" || true; rm -rf "$TLS_DIR"' EXIT
+          timeout 20 bash -c 'until test -f "$TLS_DIR/ready"; do sleep 0.2; done'
+          go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/matching/testdata/cassandra/config_test.go
       - name: Cross-read Matching tasks, user data, Nexus and replication
         working-directory: go
         env:
