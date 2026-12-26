@@ -64,6 +64,8 @@ use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
 mod stream_slots;
+mod bounded;
+use bounded::Outbound;
 
 pub(crate) use stream_slots::MAX_IN_FLIGHT_REQUESTS;
 use stream_slots::{ResponseFuture, StreamSlots};
@@ -108,7 +110,8 @@ pub(crate) struct Connection {
 }
 
 struct RouterHandle {
-    submit_channel: mpsc::Sender<SerializedRequest>,
+    submit_channel: mpsc::Sender<Outbound>,
+    response_budget: Option<Duration>,
 
     // Requests allocate their stream ids here and receive their responses
     // through it.
@@ -136,6 +139,7 @@ impl RouterHandle {
         //
         // The channel is rarely full, so waiting for it is boxed, together with
         // the request, to keep both out of every request's future.
+        let (request, flushed) = Outbound::new(request, self.response_budget);
         let response = match self.submit_channel.try_reserve() {
             Ok(permit) => self.submit(permit, request)?,
             Err(mpsc::error::TrySendError::Full(())) => {
@@ -154,14 +158,20 @@ impl RouterHandle {
             }
         };
 
+        if let Some((limit, signal)) = flushed {
+            if let Ok(sent) = signal.await {
+                return Ok(tokio::time::timeout_at(sent + limit, response).await
+                    .map_err(|_| InternalRequestError::ResponseTimeout(limit))??);
+            }
+        }
         Ok(response.await?)
     }
 
     /// Allocates a stream id for `request` and submits it for writing.
     fn submit<'a>(
         &'a self,
-        permit: mpsc::Permit<'_, SerializedRequest>,
-        request: SerializedRequest,
+        permit: mpsc::Permit<'_, Outbound>,
+        request: Outbound,
     ) -> Result<ResponseFuture<'a>, InternalRequestError> {
         self.streams.submit(permit, request).ok_or_else(|| {
             error!("Could not allocate stream id");
@@ -280,6 +290,7 @@ pub(crate) struct ConnectionConfig {
     pub(crate) timestamp_generator: Option<Arc<dyn TimestampGenerator>>,
     pub(crate) tls_provider: Option<TlsProvider>,
     pub(crate) connect_timeout: std::time::Duration,
+    pub(crate) socket_budgets: Option<(Duration, Duration)>,
     // should be Some only in control connections,
     pub(crate) event_sender: Option<(mpsc::Sender<Event>, Vec<EventType>)>,
     pub(crate) default_consistency: Consistency,
@@ -332,6 +343,7 @@ impl ConnectionConfig {
             timestamp_generator: self.timestamp_generator.clone(),
             tls_config,
             connect_timeout: self.connect_timeout,
+            socket_budgets: self.socket_budgets,
             event_sender: self.event_sender.clone(),
             default_consistency: self.default_consistency,
             authenticator: self.authenticator.clone(),
@@ -361,6 +373,7 @@ pub(crate) struct HostConnectionConfig {
     pub(crate) timestamp_generator: Option<Arc<dyn TimestampGenerator>>,
     pub(crate) tls_config: Option<TlsConfig>,
     pub(crate) connect_timeout: std::time::Duration,
+    pub(crate) socket_budgets: Option<(Duration, Duration)>,
     // should be Some only in control connections,
     pub(crate) event_sender: Option<(mpsc::Sender<Event>, Vec<EventType>)>,
     pub(crate) default_consistency: Consistency,
@@ -393,6 +406,7 @@ impl Default for HostConnectionConfig {
             event_sender: None,
             tls_config: None,
             connect_timeout: std::time::Duration::from_secs(5),
+            socket_budgets: None,
             default_consistency: Default::default(),
             authenticator: None,
             address_translator: None,
@@ -430,6 +444,7 @@ impl Default for ConnectionConfig {
             event_sender: None,
             tls_provider: None,
             connect_timeout: std::time::Duration::from_secs(5),
+            socket_budgets: None,
             default_consistency: Default::default(),
             authenticator: None,
             address_translator: None,
@@ -549,6 +564,7 @@ impl Connection {
 
         let router_handle = Arc::new(RouterHandle {
             submit_channel: sender,
+            response_budget: config.socket_budgets.map(|(_, response)| response),
             streams: StreamSlots::new(),
             keepalive_hint: Notify::new(),
         });
@@ -619,6 +635,7 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
+                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -663,6 +680,7 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
+                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -872,6 +890,7 @@ impl Connection {
                     }
                 },
                 InternalRequestError::BrokenConnection(e) => return Err(err(e.into())),
+                InternalRequestError::ResponseTimeout(limit) => return Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
                 InternalRequestError::UnableToAllocStreamId => {
                     return Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId));
                 }
@@ -1460,6 +1479,7 @@ impl Connection {
                     ))),
                 },
                 InternalRequestError::BrokenConnection(e) => Err(err(e.into())),
+                InternalRequestError::ResponseTimeout(limit) => Err(err(ConnectionSetupRequestErrorKind::ResponseTimeout(limit))),
                 InternalRequestError::UnableToAllocStreamId => {
                     Err(err(ConnectionSetupRequestErrorKind::UnableToAllocStreamId))
                 }
@@ -1546,7 +1566,7 @@ impl Connection {
     async fn run_router(
         config: HostConnectionConfig,
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        receiver: mpsc::Receiver<SerializedRequest>,
+        receiver: mpsc::Receiver<Outbound>,
         error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
         router_handle: Arc<RouterHandle>,
         node_address: SocketAddr,
@@ -1554,7 +1574,7 @@ impl Connection {
         async fn spawn_router_and_get_handle(
             config: HostConnectionConfig,
             stream: impl AsyncRead + AsyncWrite + Send + 'static,
-            receiver: mpsc::Receiver<SerializedRequest>,
+            receiver: mpsc::Receiver<Outbound>,
             error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
             router_handle: Arc<RouterHandle>,
             node_address: SocketAddr,
@@ -1626,7 +1646,7 @@ impl Connection {
     async fn router(
         config: HostConnectionConfig,
         stream: impl AsyncRead + AsyncWrite + Send,
-        mut receiver: mpsc::Receiver<SerializedRequest>,
+        mut receiver: mpsc::Receiver<Outbound>,
         error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
         router_handle: Arc<RouterHandle>,
         node_address: SocketAddr,
@@ -1653,6 +1673,8 @@ impl Connection {
             BufWriter::with_capacity(8192, write_half),
             &mut receiver,
             write_coalescing_delay,
+            config.socket_budgets.map(|(write, _)| write),
+            streams,
         );
         let o = Self::orphaner(streams);
 
@@ -1731,9 +1753,14 @@ impl Connection {
 
     async fn writer(
         mut write_half: impl AsyncWrite + Unpin,
-        request_receiver: &mut mpsc::Receiver<SerializedRequest>,
+        request_receiver: &mut mpsc::Receiver<Outbound>,
         write_coalescing_delay: Option<WriteCoalescingDelay>,
+        write_budget: Option<Duration>,
+        streams: &StreamSlots,
     ) -> Result<(), BrokenConnectionError> {
+        if let Some(limit) = write_budget {
+            return bounded::write_batches(write_half, request_receiver, write_coalescing_delay, limit, streams).await;
+        }
         // When the Connection object is dropped, the sender half
         // of the channel will be dropped, this task will return an error
         // and the whole worker will be stopped
@@ -1741,7 +1768,7 @@ impl Connection {
             let mut num_requests = 0;
             let mut total_sent = 0;
             loop {
-                let req_data: &[u8] = req.get_data();
+                let req_data: &[u8] = req.frame.get_data();
                 total_sent += req_data.len();
                 num_requests += 1;
                 write_half

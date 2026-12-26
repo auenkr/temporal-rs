@@ -292,6 +292,7 @@ pub struct SessionConfig {
     /// If it's higher than underlying os's default connection timeout, it won't have
     /// any effect.
     pub connect_timeout: Duration,
+    pub(crate) socket_budgets: Option<(Duration, Duration)>,
 
     /// Size of the per-node connection pool, i.e. how many connections the driver should keep to each node.
     /// The default is `PerShard(1)`, which is the recommended setting for ScyllaDB clusters.
@@ -492,6 +493,7 @@ impl SessionConfig {
             tls_context: None,
             authenticator: None,
             connect_timeout: Duration::from_secs(5),
+            socket_budgets: None,
             hostname_resolution_timeout: Some(Duration::from_secs(5)),
             connection_pool_size: Default::default(),
             disallow_shard_aware_port: false,
@@ -1502,6 +1504,7 @@ impl Session {
             tls_provider,
             authenticator: config.authenticator,
             connect_timeout: config.connect_timeout,
+            socket_budgets: config.socket_budgets,
             event_sender: None,
             default_consistency: Default::default(),
             address_translator: config.address_translator,
@@ -2586,6 +2589,7 @@ impl Session {
             match request_attempt_error {
                 // It may be possible to recover from those errors.
                 RequestAttemptError::UnableToAllocStreamId
+                | RequestAttemptError::ResponseTimeout(_)
                 | RequestAttemptError::BrokenConnectionError(_)
                 | RequestAttemptError::BodyExtensionsParseError(_)
                 | RequestAttemptError::CqlResultParseError(_)

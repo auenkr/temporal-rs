@@ -876,6 +876,12 @@ impl<K: SessionBuilderKind> GenericSessionBuilder<K> {
         self
     }
 
+    #[doc = "Set independent write-batch and post-flush response limits for this session."]
+    pub fn socket_budgets(mut self, write: Duration, response: Duration) -> Self {
+        self.config.socket_budgets = Some((write, response));
+        self
+    }
+
     /// Sets the per-node connection pool size.
     /// The default is one connection per shard, which is the recommended setting for Scylla.
     ///

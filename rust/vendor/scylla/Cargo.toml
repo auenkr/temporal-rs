@@ -13,6 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "scylla"
+publish = false
 version = "1.10.0"
 build = false
 autolib = false

@@ -3685,6 +3685,7 @@ mod latency_awareness {
                 | RequestAttemptError::RepreparedIdMissingInBatch
                 | RequestAttemptError::UnexpectedResponse(_)
                 | RequestAttemptError::NonfinishedPagingState => true,
+                RequestAttemptError::ResponseTimeout(_) => false,
 
                 // handle db errors
                 RequestAttemptError::DbError(db_error, _) => {

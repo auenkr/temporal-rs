@@ -6,7 +6,7 @@
 
 use super::{OLD_AGE_ORPHAN_THRESHOLD, TaskResponse};
 use crate::errors::BrokenConnectionError;
-use crate::frame::SerializedRequest;
+use super::Outbound;
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
@@ -87,15 +87,28 @@ impl StreamSlots {
     #[inline]
     pub(super) fn submit<'a>(
         &'a self,
-        permit: mpsc::Permit<'_, SerializedRequest>,
-        mut request: SerializedRequest,
+        permit: mpsc::Permit<'_, Outbound>,
+        mut request: Outbound,
     ) -> Option<ResponseFuture<'a>> {
         let stream = self.allocate()?;
-        request.set_stream(stream.id);
+        request.frame.set_stream(stream.id);
+        request.stream = stream.id;
         permit.send(request);
         Some(ResponseFuture {
             stream: Some(stream),
         })
+    }
+
+    pub(super) fn discard_unsent(&self, id: i16) -> bool {
+        let mut state = self.slot(id).lock().unwrap();
+        if !matches!(*state, SlotState::Orphaned) {
+            return false;
+        }
+        *state = SlotState::Free;
+        self.orphans.lock().unwrap().remove(id);
+        drop(state);
+        self.release(id);
+        true
     }
 
     /// Allocates a stream id, or returns `None` if all are in use.
@@ -332,7 +345,7 @@ impl OrphanageTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResponseFuture, StreamSlots, TaskResponse};
+    use super::{Outbound, ResponseFuture, StreamSlots, TaskResponse};
     use crate::errors::BrokenConnectionErrorKind;
     use crate::frame::request::options::Options;
     use crate::frame::response::ResponseOpcode;
@@ -351,8 +364,8 @@ mod tests {
 
     /// Takes the place of the router's submit channel.
     struct SubmitChannel {
-        sender: mpsc::Sender<SerializedRequest>,
-        receiver: mpsc::Receiver<SerializedRequest>,
+        sender: mpsc::Sender<Outbound>,
+        receiver: mpsc::Receiver<Outbound>,
     }
 
     impl SubmitChannel {
@@ -365,10 +378,10 @@ mod tests {
         fn submit<'a>(&mut self, streams: &'a StreamSlots, id: i16) -> ResponseFuture<'a> {
             let request = SerializedRequest::make(&Options, None, false).unwrap();
             let response = streams
-                .submit(self.sender.try_reserve().unwrap(), request)
+                .submit(self.sender.try_reserve().unwrap(), Outbound::new(request, None).0)
                 .unwrap();
             let frame = self.receiver.try_recv().unwrap();
-            assert_eq!(frame.get_data()[2..4], id.to_be_bytes());
+            assert_eq!(frame.frame.get_data()[2..4], id.to_be_bytes());
             response
         }
     }

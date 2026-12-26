@@ -727,6 +727,9 @@ pub struct ConnectionSetupRequestError {
 #[derive(Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum ConnectionSetupRequestErrorKind {
+    #[error("CQL setup response deadline exceeded after {0:?}")]
+    #[doc = "The flushed setup request received no response in time."]
+    ResponseTimeout(std::time::Duration),
     /// Failed to serialize CQL request.
     #[error("Failed to serialize CQL request: {0}")]
     CqlRequestSerialization(#[from] CqlRequestSerializationError),
@@ -966,6 +969,9 @@ impl RequestError {
 #[derive(Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum RequestAttemptError {
+    #[error("CQL response deadline exceeded after {0:?}")]
+    #[doc = "The flushed request received no response in time."]
+    ResponseTimeout(std::time::Duration),
     /// Failed to serialize query parameters. This error occurs, when user executes
     /// a CQL `QUERY` request with non-empty parameter's value list and the serialization
     /// of provided values fails during statement preparation.
@@ -1044,6 +1050,7 @@ impl From<response::error::Error> for RequestAttemptError {
 impl From<InternalRequestError> for RequestAttemptError {
     fn from(value: InternalRequestError) -> Self {
         match value {
+            InternalRequestError::ResponseTimeout(limit) => RequestAttemptError::ResponseTimeout(limit),
             InternalRequestError::CqlRequestSerialization(e) => e.into(),
             InternalRequestError::BodyExtensionsParseError(e) => e.into(),
             InternalRequestError::CqlResponseParseError(e) => match e {
@@ -1074,6 +1081,8 @@ impl From<InternalRequestError> for RequestAttemptError {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub(crate) enum InternalRequestError {
+    #[error("CQL response deadline exceeded after {0:?}")]
+    ResponseTimeout(std::time::Duration),
     /// Failed to serialize CQL request.
     #[error("Failed to serialize CQL request: {0}")]
     CqlRequestSerialization(#[from] CqlRequestSerializationError),

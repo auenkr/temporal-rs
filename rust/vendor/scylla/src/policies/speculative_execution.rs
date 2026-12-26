@@ -170,6 +170,7 @@ fn can_be_ignored<ResT>(result: &Result<ResT, RequestError>) -> bool {
                     | RequestAttemptError::RepreparedIdChanged { .. }
                     | RequestAttemptError::RepreparedIdMissingInBatch
                     | RequestAttemptError::NonfinishedPagingState => false,
+                    RequestAttemptError::ResponseTimeout(_) => false,
 
                     // Errors that can be ignored
                     RequestAttemptError::BrokenConnectionError(_)

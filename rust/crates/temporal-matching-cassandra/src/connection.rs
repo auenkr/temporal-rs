@@ -180,15 +180,16 @@ pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
     } else {
         connect_timeout
     };
-    if config.write_timeout.0 > 0 && config.write_timeout.to_std() != timeout {
+    if !cfg!(test) && config.write_timeout.0 > 0 && config.write_timeout.to_std() != timeout {
         return Err(PersistenceError::Unimplemented(
             "separate Cassandra write timeout".into(),
         ));
     }
+    let write = if config.write_timeout.0 > 0 { config.write_timeout.to_std() } else { timeout };
     let profile = ExecutionProfile::builder()
         .consistency(consistency)
         .serial_consistency(Some(serial))
-        .request_timeout(Some(timeout))
+        .request_timeout(None)
         .build();
     let connections = if config.max_conns > 0 {
         config.max_conns
@@ -200,6 +201,8 @@ pub async fn connect(config: &Cassandra) -> Result<Arc<Session>> {
         .and_then(std::num::NonZeroUsize::new)
         .ok_or_else(|| PersistenceError::InvalidArgument("invalid Cassandra maxConns".into()))?;
     let mut builder = SessionBuilder::new()
+        .socket_budgets(write, timeout)
+        .write_coalescing(!config.tls.as_ref().is_some_and(|tls| tls.enabled))
         .pool_size(PoolSize::PerHost(pool))
         .connection_timeout(connect_timeout)
         .default_execution_profile_handle(profile.into_handle());

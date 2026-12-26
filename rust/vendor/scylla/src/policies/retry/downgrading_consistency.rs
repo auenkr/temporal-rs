@@ -215,6 +215,7 @@ impl RetrySession for DowngradingConsistencyRetrySession {
             }
             // Connection to the contacted node is overloaded, try another one
             RequestAttemptError::UnableToAllocStreamId => RetryDecision::RetryNextTarget(None),
+            RequestAttemptError::ResponseTimeout(_) => RetryDecision::DontRetry,
             // In all other cases propagate the error to the user
             RequestAttemptError::BodyExtensionsParseError(_)
             | RequestAttemptError::CqlErrorParseError(_)
