@@ -31,3 +31,24 @@ to report three each time. This compatibility behavior is confined to
 enhanced reporting, not durable backlog counts or default-mode statistics.
 With multiple build IDs, the Go map iteration order is unspecified; this
 fixture fixes one build ID and varies the ordered task types.
+
+Actions 51934311398 passed after the fix at `492ffff2`. Matching suite
+51934311206 at that commit passed Clippy, unit tests, Go reference cases
+and PostgreSQL, MySQL and SQLite backlogs. Expanded swap 51936350767 at
+`cb74acc5` and traced swap 51936952477 at `94880773` passed, including
+gofmt and Rust formatting checks.
+
+The latter uses the generated Go client overlay from `b9448575`. The
+`matching-describe` artifact contains `trace/{go,rust}/calls.tsv` for
+window `matching_describe`, caller `evals`. Both sides must return OK for
+CountWorkers, DescribeTaskQueuePartition, DescribeVersionedTaskQueues,
+DescribeWorker, ListTaskQueuePartitions and ListWorkers. Also require
+NotFound for a missing worker, InvalidArgument for missing versions and
+FailedPrecondition for a cold partition. Compare unique status sets, not
+retry counts. This only traces direct eval calls, not calls inside peers.
+
+Independently compare responses and error status protos. Heartbeat two
+workers, filter by queue to one, compare count, list (both projections)
+and full worker details. Compare both workflow and activity reports for a
+deployment with no versioned tasks. This does not cover worker pagination,
+multi-host ownership or a nonempty deployment backlog.

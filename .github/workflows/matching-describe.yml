@@ -8,6 +8,9 @@ on:
       - rust/crates/temporal-matching/src/describe.rs
       - rust/crates/temporal-matching/src/handler.rs
       - rust/crates/temporal-matching/src/stats.rs
+      - rust/crates/temporal-matching/src/workers.rs
+      - rust/crates/temporal-matching/Cargo.toml
+      - evals/internal/cluster/matching_peer.go
       - go
   workflow_dispatch:
 permissions:
@@ -81,6 +84,7 @@ jobs:
               grep -Fx "${prefix}${rpc}"$'\tOK' "$calls"
             done
             grep -Fx "${prefix}DescribeWorker"$'\tNotFound' "$calls"
+            grep -Fx "${prefix}ListWorkers"$'\tInvalidArgument' "$calls"
             grep -Fx "${prefix}DescribeTaskQueuePartition"$'\tInvalidArgument' "$calls"
             grep -Fx "${prefix}DescribeTaskQueuePartition"$'\tFailedPrecondition' "$calls"
             sort -u "$calls" > "$RESULTS/trace/$owner/statuses.tsv"
