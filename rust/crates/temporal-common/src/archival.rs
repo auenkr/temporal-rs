@@ -1,7 +1,10 @@
-use std::{io::ErrorKind, path::Path};
+use std::{io::ErrorKind, path::Path, sync::LazyLock};
 
+use prost::{Message, Name};
+use prost_reflect::{DescriptorPool, DeserializeOptions, DynamicMessage, MessageDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use temporal_proto::temporal::api::history::v1::History;
 
 use crate::{error::ServiceError, farm::fingerprint64};
 
@@ -19,7 +22,7 @@ pub struct HistoryRequest<'a> {
 
 #[derive(Debug)]
 pub struct HistoryPage {
-    pub jsonpb_batches: Vec<Value>,
+    pub batches: Vec<History>,
     pub next_page_token: Option<Vec<u8>>,
 }
 
@@ -32,6 +35,62 @@ struct Token {
 
 fn internal(error: impl ToString) -> ServiceError {
     ServiceError::internal(error.to_string())
+}
+
+static HISTORY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
+    DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET)
+        .expect("valid embedded descriptors")
+        .get_message_by_name(&History::full_name())
+        .expect("history descriptor")
+});
+
+fn prefix(ids: [&str; 3]) -> String {
+    ids.map(|id| fingerprint64(id.as_bytes()).to_string())
+        .concat()
+}
+
+fn decode_history(value: Value) -> Result<History, ServiceError> {
+    let options = DeserializeOptions::new().deny_unknown_fields(false);
+    let message = DynamicMessage::deserialize_with_options(HISTORY.clone(), value, &options)
+        .map_err(internal)?;
+    History::decode(message.encode_to_vec().as_slice()).map_err(internal)
+}
+
+pub struct ArchiveRequest<'a> {
+    pub namespace_id: &'a str,
+    pub workflow_id: &'a str,
+    pub run_id: &'a str,
+    pub close_failover_version: i64,
+    pub next_event_id: i64,
+}
+
+pub fn write_history(
+    directory: &Path,
+    request: &ArchiveRequest<'_>,
+    batches: &[History],
+) -> Result<(), ServiceError> {
+    let ids = [request.namespace_id, request.workflow_id, request.run_id];
+    if directory.as_os_str().is_empty() || ids.contains(&"") || request.next_event_id == 0 {
+        return Err(ServiceError::invalid_argument("invalid archive request"));
+    }
+    let version = request.close_failover_version;
+    let last = batches.last().and_then(|batch| batch.events.last());
+    if !last.is_some_and(|event| {
+        event.version == version && event.event_id.checked_add(1) == Some(request.next_event_id)
+    }) {
+        return Err(ServiceError::invalid_argument("history was mutated"));
+    }
+    let messages = batches
+        .iter()
+        .map(|batch| DynamicMessage::decode(HISTORY.clone(), batch.encode_to_vec().as_slice()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    std::fs::create_dir_all(directory).map_err(internal)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
+    serde_json::to_writer(&mut file, &messages).map_err(internal)?;
+    file.persist(directory.join(format!("{}_{version}.history", prefix(ids))))
+        .map_err(internal)?;
+    Ok(())
 }
 
 fn highest_version(directory: &Path, prefix: &str) -> Result<i64, ServiceError> {
@@ -69,9 +128,7 @@ pub fn read_history_page(
     if !directory.try_exists().map_err(internal)? {
         return Err(ServiceError::not_found(MISSING));
     }
-    let prefix: String = ids
-        .map(|id| fingerprint64(id.as_bytes()).to_string())
-        .concat();
+    let prefix = prefix(ids);
     let mut token = match request.next_page_token {
         Some(bytes) => serde_json::from_slice::<Token>(bytes)
             .map_err(|_| ServiceError::invalid_argument(CORRUPT))?,
@@ -88,30 +145,27 @@ pub fn read_history_page(
         ErrorKind::NotFound => ServiceError::not_found(MISSING),
         _ => internal(error),
     })?;
-    let batches: Vec<Value> = serde_json::from_slice(&bytes).map_err(internal)?;
+    let batches = serde_json::from_slice::<Vec<Value>>(&bytes)
+        .map_err(internal)?
+        .into_iter()
+        .map(decode_history)
+        .collect::<Result<Vec<_>, _>>()?;
     let total = batches.len();
     if token.next_batch_idx > total {
         return Err(ServiceError::invalid_argument(CORRUPT));
     }
-    let mut jsonpb_batches = Vec::new();
+    let mut page = Vec::new();
     let mut remaining = request.page_size;
     for batch in batches.into_iter().skip(token.next_batch_idx) {
-        let Some(fields) = batch.as_object() else {
-            return Err(internal("invalid history batch"));
-        };
-        match fields.get("events") {
-            Some(Value::Array(events)) => remaining = remaining.saturating_sub(events.len() as i64),
-            None | Some(Value::Null) => (),
-            _ => return Err(internal("invalid history events")),
-        }
-        jsonpb_batches.push(batch);
+        remaining = remaining.saturating_sub(batch.events.len() as i64);
+        page.push(batch);
         token.next_batch_idx += 1;
         if remaining <= 0 {
             break;
         }
     }
     Ok(HistoryPage {
-        jsonpb_batches,
+        batches: page,
         next_page_token: (token.next_batch_idx < total)
             .then(|| serde_json::to_vec(&token))
             .transpose()

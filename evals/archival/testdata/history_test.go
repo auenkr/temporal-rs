@@ -6,8 +6,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/common/archiver"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestRustHistoryPage(t *testing.T) {
@@ -18,9 +22,24 @@ func TestRustHistoryPage(t *testing.T) {
 	request := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "run", PageSize: 2}
 	store := &historyArchiver{}
 	if os.Getenv("READ_RUST") == "yes" {
+		rustURI, err := archiver.NewURI("file://" + filepath.Join(dir, "rust"))
+		require.NoError(t, err)
+		for pageIndex := 0; pageIndex < 2; pageIndex++ {
+			want, err := store.Get(t.Context(), uri, request)
+			require.NoError(t, err)
+			got, err := store.Get(t.Context(), rustURI, request)
+			require.NoError(t, err)
+			require.Equal(t, want.NextPageToken, got.NextPageToken)
+			require.Len(t, got.HistoryBatches, len(want.HistoryBatches))
+			for index, batch := range want.HistoryBatches {
+				require.True(t, proto.Equal(batch, got.HistoryBatches[index]))
+			}
+			request.NextPageToken = got.NextPageToken
+		}
+		require.Empty(t, request.NextPageToken)
 		request.NextPageToken, err = os.ReadFile(filepath.Join(dir, "rust.token"))
 		require.NoError(t, err)
-		page, err := store.Get(t.Context(), uri, request)
+		page, err := store.Get(t.Context(), rustURI, request)
 		require.NoError(t, err)
 		require.Len(t, page.HistoryBatches, 1)
 		require.EqualValues(t, 4, page.HistoryBatches[0].Events[0].EventId)
@@ -30,7 +49,20 @@ func TestRustHistoryPage(t *testing.T) {
 	batch := func(ids ...int64) *historypb.History {
 		history := &historypb.History{}
 		for _, id := range ids {
-			history.Events = append(history.Events, &historypb.HistoryEvent{EventId: id})
+			history.Events = append(history.Events, &historypb.HistoryEvent{
+				EventId:   id,
+				Version:   10,
+				EventTime: &timestamppb.Timestamp{Seconds: 1700000000, Nanos: 123456789},
+				EventType: enumspb.EVENT_TYPE_MARKER_RECORDED,
+				Attributes: &historypb.HistoryEvent_MarkerRecordedEventAttributes{
+					MarkerRecordedEventAttributes: &historypb.MarkerRecordedEventAttributes{
+						MarkerName: "fixture",
+						Details: map[string]*commonpb.Payloads{
+							"bytes": {Payloads: []*commonpb.Payload{{Data: []byte{0, 255, byte(id)}}}},
+						},
+					},
+				},
+			})
 		}
 		return history
 	}

@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 libyaml-safer = "0.3"
 prost = { workspace = true }
+prost-reflect = { version = "0.16", features = ["serde"] }
 prost-types = { workspace = true }
 rand = "0.9"
 regex = "1"
@@ -22,6 +23,7 @@ ryu = "1"
 serde = { workspace = true }
 # Go rounds correctly when it parses numbers.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
 temporal-proto = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
