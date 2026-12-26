@@ -1,0 +1,49 @@
+//! Paused manual BUFFER_ONE batches carried across migration.
+use super::{invoker::Invoker, outbound::Execute, *};
+use temporal_proto::temporal::{api::enums::v1::ScheduleOverlapPolicy,server::{api::schedule::v1::BufferedStart,chasm::lib::scheduler::proto::v1::{InvokerProcessBufferTask,InvokerExecuteTask,InvokerState}}};
+
+pub(super) fn manual(b:&BufferedStart)->bool {
+    b.manual && b.overlap_policy==ScheduleOverlapPolicy::BufferOne as i32 && b.request_id.starts_with("sched-buffer-") && b.nominal_time.is_some() && b.actual_time==b.nominal_time && b.backoff_time.is_none()
+}
+pub(super) fn supported(s:&SchedulerState,i:&InvokerState)->bool {
+    s.schedule_id.starts_with("chain-buffer-") && super::outbound::supported(s,3600) && s.schedule.as_ref().is_some_and(|v|v.state.as_ref().is_some_and(|p|p.paused) && v.policies.as_ref().is_some_and(|p|p.overlap_policy==ScheduleOverlapPolicy::BufferOne as i32)) && i.cancel_workflows.is_empty() && i.terminate_workflows.is_empty() && !i.buffered_starts.is_empty() && i.buffered_starts.iter().all(|b|manual(b) && b.workflow_id.starts_with(&format!("{}-target-",s.schedule_id)))
+}
+pub(super) fn fresh(i:&InvokerState)->bool {
+    let mut requests=std::collections::HashSet::new();
+    let mut workflows=std::collections::HashSet::new();
+    i.buffered_starts.iter().all(|b| b.attempt==0 && b.run_id.is_empty() && b.start_time.is_none() && !b.has_callback && b.completed.is_none() && requests.insert(&b.request_id) && workflows.insert(&b.workflow_id))
+}
+pub(super) fn schedule(ctx:&mut MutableContext<'_>,inv:Handle<Invoker>)->Result<(),ServiceError>{
+    ctx.add_task::<Process>(inv,TaskAttributes::immediate(),InvokerProcessBufferTask::default())
+}
+pub(super) struct Process;
+impl TaskHandler for Process {type Component=Invoker;type Task=InvokerProcessBufferTask;}
+impl PureTaskHandler for Process {
+ fn validate(&self,ctx:&Context<'_>,h:Handle<Invoker>,_:&TaskInvocation,_:&InvokerProcessBufferTask)->Result<bool,ServiceError>{
+   Ok(ctx.data(h)?.buffered_starts.iter().any(|b| b.attempt==0))
+ }
+ fn execute(&self,ctx:&mut MutableContext<'_>,h:Handle<Invoker>,_:&TaskAttributes,_:&InvokerProcessBufferTask)->Result<(),ServiceError>{
+    let invalid=||ServiceError::failed_precondition("unsupported scheduler buffer");
+    let root=ctx.parent::<Scheduler,_>(h)?.ok_or_else(invalid)?;
+    if !supported(ctx.data(root)?,ctx.data(h)?){return Err(invalid());}
+    let now=to_proto_timestamp(ctx.now());
+    let i=ctx.data_mut(h)?;
+    // Selection blocks overlap before the start RPC records a run ID.
+    let mut busy=i.buffered_starts.iter().any(|b|b.completed.is_none() && (b.attempt>0 || !b.run_id.is_empty()));
+    let mut deferred=false;
+    let mut dispatch=false;
+    let mut skipped=0;
+    i.buffered_starts.retain_mut(|b|{
+        if b.completed.is_some() || b.attempt>0 || !b.run_id.is_empty(){return true;}
+        if !busy { b.attempt=1;busy=true;dispatch=true; }
+        else if !deferred {b.attempt=-1;deferred=true;}
+        else {skipped+=1;return false;}
+        true
+    });
+    i.last_processed_time=Some(now);
+    let info=ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
+    info.overlap_skipped=info.overlap_skipped.checked_add(skipped).ok_or_else(invalid)?;
+    if dispatch {ctx.add_task::<Execute>(h,TaskAttributes::immediate(),InvokerExecuteTask::default())?;}
+    Ok(())
+ }
+}

@@ -79,7 +79,7 @@ func SchedulerConcurrent(original string) Scenario {
 	return schedulerScenario(original, "scheduler_concurrent")
 }
 
-func replaceSchedulerOwner(ctx context.Context, env *Env, ns, id string, pending *schedulespb.BufferedStart, rid, owner, recovery string) error {
+func replaceSchedulerOwner(ctx context.Context, env *Env, ns, id string, pending *schedulespb.BufferedStart, rid, owner, recovery string, deferred ...*schedulespb.BufferedStart) error {
 	epoch := func() (int64, error) {
 		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
@@ -112,7 +112,7 @@ func replaceSchedulerOwner(ctx context.Context, env *Env, ns, id string, pending
 		if err != nil {
 			return err
 		}
-		if len(inv.BufferedStarts) != 1 || !samePendingAction(pending, inv.BufferedStarts[0], recovery) {
+		if len(inv.BufferedStarts) != 1+len(deferred) || len(deferred)==1 && !proto.Equal(deferred[0],inv.BufferedStarts[1]) || !samePendingAction(pending, inv.BufferedStarts[0], recovery) {
 			return fmt.Errorf("unexpected stale mutation %v", inv)
 		}
 		if err := singleSchedulerTarget(ctx, ns, id); err != nil {

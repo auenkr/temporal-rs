@@ -74,6 +74,9 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
+ if name=="scheduler_buffer_one" {
+ pairs:=[][2]string{{cluster.Go,cluster.Go}}; if original==cluster.Rust {pairs=[][2]string{{cluster.Go,cluster.Rust},{cluster.Rust,cluster.Go},{cluster.Rust,cluster.Rust}}};for _,pair:=range pairs{id:="chain-buffer-"+uuid.NewString();if err:=checkBufferOne(ctx,env,run,migrate(id),describe(id),pair[0],pair[1]);err!=nil{return fmt.Errorf("buffer %s to %s: %w",pair[0],pair[1],err)}};return nil
+ }
 		if name == "scheduler_concurrent" {
 			interval = 5 * time.Second
 			id := "chain-reverse-concurrent-" + real

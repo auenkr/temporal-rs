@@ -21,6 +21,8 @@ pub use start::start_request;
 mod completion;
 #[cfg(feature = "eval-scheduler-chain")]
 pub mod outbound;
+#[cfg(feature = "eval-scheduler-chain")]
+mod buffer;
 pub use completion::handle_completion;
 mod generator;
 mod listing;
@@ -35,7 +37,7 @@ pub fn archetype() -> u32 {
 pub fn library() -> Library {
     let library = Library::new("scheduler");
     #[cfg(feature = "eval-scheduler-chain")]
-    let library = library.task(crate::task::TaskType::side_effect(
+    let library = library.task(crate::task::TaskType::pure("processBuffer",buffer::Process)).task(crate::task::TaskType::side_effect(
         "execute",
         outbound::Execute,
     ));
