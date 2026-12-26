@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
@@ -19,7 +20,6 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func frontendRollout(ctx context.Context, env *scenarios.Env) error {
@@ -49,6 +49,13 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 			},
 		})
 		poller.RegisterWorkflowWithOptions(func(workflow.Context) (string, error) { return identity, nil }, workflow.RegisterOptions{Name: workflowType})
+		hold := func(ctx workflow.Context) (string, error) {
+			var release bool
+			workflow.GetSignalChannel(ctx, "release").Receive(ctx, &release)
+			return identity, nil
+		}
+		poller.RegisterWorkflowWithOptions(hold, workflow.RegisterOptions{Name: "HoldPinned", VersioningBehavior: workflow.VersioningBehaviorPinned})
+		poller.RegisterWorkflowWithOptions(hold, workflow.RegisterOptions{Name: "HoldAuto", VersioningBehavior: workflow.VersioningBehaviorAutoUpgrade})
 		if err := poller.Start(); err != nil {
 			return err
 		}
@@ -71,13 +78,12 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 	describe := func() (*wf.DescribeWorkerDeploymentResponse, error) {
 		return service.DescribeWorkerDeployment(ctx, &wf.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: fleet})
 	}
-	route := func(current, ramp string) error {
+	route := func(current, ramp string, percentage float32) error {
 		before, err := describe()
 		if err != nil {
 			return err
 		}
 		var token []byte
-		var percentage float32
 		if ramp == "" {
 			updated, err := service.SetWorkerDeploymentCurrentVersion(ctx, &wf.SetWorkerDeploymentCurrentVersionRequest{
 				Namespace: ns, DeploymentName: fleet, BuildId: current, ConflictToken: before.ConflictToken, Identity: "report-control",
@@ -87,7 +93,6 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 			}
 			token = updated.ConflictToken
 		} else {
-			percentage = 100
 			updated, err := service.SetWorkerDeploymentRampingVersion(ctx, &wf.SetWorkerDeploymentRampingVersionRequest{
 				Namespace: ns, DeploymentName: fleet, BuildId: ramp, Percentage: percentage, ConflictToken: before.ConflictToken, Identity: "report-control",
 			})
@@ -108,18 +113,18 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 			if config.GetCurrentDeploymentVersion().GetBuildId() != current || config.GetRampingDeploymentVersion().GetBuildId() != ramp || config.GetRampingVersionPercentage() != percentage || !bytes.Equal(token, after.ConflictToken) {
 				return fmt.Errorf("unexpected routing %v", config)
 			}
-			fmt.Printf("REPORT current=%s ramp=%q percentage=%.0f\n", current, ramp, percentage)
+			fmt.Printf("REPORT current=%s ramp=%q percentage=%g\n", current, ramp, percentage)
 			return nil
 		})
 	}
-	if err := route("blue", ""); err != nil {
+	if err := route("blue", "", 0); err != nil {
 		return err
 	}
 	_, err := service.CreateSchedule(ctx, &wf.CreateScheduleRequest{
 		Namespace: ns, ScheduleId: sid, RequestId: uuid.NewString(),
 		Schedule: &schedule.Schedule{
-			Spec:  &schedule.ScheduleSpec{Interval: []*schedule.IntervalSpec{{Interval: durationpb.New(time.Hour)}}, StartTime: timestamppb.New(time.Now().Add(24 * time.Hour))},
-			State: &schedule.ScheduleState{Paused: true, Notes: "ready"},
+			Spec:  &schedule.ScheduleSpec{Interval: []*schedule.IntervalSpec{{Interval: durationpb.New(3 * time.Second)}}},
+			State: &schedule.ScheduleState{Paused: true, Notes: "ready", LimitedActions: true, RemainingActions: 1},
 			Action: &schedule.ScheduleAction{Action: &schedule.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
 				WorkflowId: "report-run", WorkflowType: &common.WorkflowType{Name: workflowType}, TaskQueue: &queue.TaskQueue{Name: taskQueue},
 			}}},
@@ -182,10 +187,7 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 		return nil
 	}
 	seen := map[string]bool{}
-	trigger := func(build string) error {
-		if err := patch(&schedule.SchedulePatch{TriggerImmediately: &schedule.TriggerImmediatelyRequest{}}); err != nil {
-			return err
-		}
+	checkAction := func(build string) error {
 		var execution *common.WorkflowExecution
 		if err := wait("trigger "+build, func() error {
 			response, err := read()
@@ -209,13 +211,73 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 	if err := pause(false, "blue-live"); err != nil {
 		return err
 	}
-	if err := trigger("blue"); err != nil {
+	if err := checkAction("blue"); err != nil {
 		return err
 	}
+	automatic, err := read()
+	if err != nil || automatic.GetSchedule().GetState().GetRemainingActions() != 0 || automatic.GetInfo().GetActionCount() != 1 {
+		return fmt.Errorf("automatic schedule budget: %v %v", automatic, err)
+	}
+	fmt.Println("REPORT automatic=blue remaining=0")
 	if err := pause(true, "hold"); err != nil {
 		return err
 	}
-	if err := route("blue", "green"); err != nil {
+	type heldRun struct {
+		name     string
+		behavior enums.VersioningBehavior
+		final    string
+		run      client.WorkflowRun
+	}
+	held := []heldRun{
+		{name: "HoldPinned", behavior: enums.VERSIONING_BEHAVIOR_PINNED, final: "blue"},
+		{name: "HoldAuto", behavior: enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE, final: "green"},
+	}
+	for index := range held {
+		item := &held[index]
+		item.run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "report-" + item.name, TaskQueue: taskQueue}, item.name)
+		if err != nil {
+			return err
+		}
+		if err := wait(item.name, func() error {
+			desc, err := service.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: &common.WorkflowExecution{WorkflowId: item.run.GetID(), RunId: item.run.GetRunID()}})
+			if err != nil {
+				return err
+			}
+			info := desc.GetWorkflowExecutionInfo()
+			version := info.GetVersioningInfo()
+			if info.GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || version.GetBehavior() != item.behavior || version.GetDeploymentVersion().GetBuildId() != "blue" {
+				return fmt.Errorf("waiting for blue: %v", version)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	const fraction = 37.5
+	if err := route("blue", "green", fraction); err != nil {
+		return err
+	}
+	buckets := map[string]int{}
+	for index := range 8 {
+		id := fmt.Sprintf("report-fraction-%d", index)
+		build := "blue"
+		if 100*float64(farm.Fingerprint32([]byte(id)))/(1<<32) <= fraction {
+			build = "green"
+		}
+		probe, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: taskQueue}, workflowType)
+		if err != nil {
+			return err
+		}
+		if err := verify(&common.WorkflowExecution{WorkflowId: id, RunId: probe.GetRunID()}, build); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
+		buckets[build]++
+	}
+	if len(buckets) != 2 {
+		return fmt.Errorf("fractional fixtures missed a route: %v", buckets)
+	}
+	fmt.Printf("REPORT fraction=37.5 blue=%d green=%d\n", buckets["blue"], buckets["green"])
+	if err := route("blue", "green", 100); err != nil {
 		return err
 	}
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "report-ramp", TaskQueue: taskQueue}, workflowType)
@@ -225,13 +287,40 @@ func frontendRollout(ctx context.Context, env *scenarios.Env) error {
 	if err := verify(&common.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}, "green"); err != nil {
 		return err
 	}
-	if err := route("green", ""); err != nil {
+	if err := route("green", "", 0); err != nil {
 		return err
+	}
+	for _, item := range held {
+		if err := env.Client.SignalWorkflow(ctx, item.run.GetID(), item.run.GetRunID(), "release", true); err != nil {
+			return err
+		}
+		var result string
+		if err := item.run.Get(ctx, &result); err != nil {
+			return err
+		}
+		execution := &common.WorkflowExecution{WorkflowId: item.run.GetID(), RunId: item.run.GetRunID()}
+		history, err := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
+		if err != nil {
+			return err
+		}
+		var identities []string
+		for _, event := range history.GetHistory().GetEvents() {
+			if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
+				identities = append(identities, task.GetIdentity())
+			}
+		}
+		if len(identities) < 2 || identities[0] != "report-sdk-blue" || identities[len(identities)-1] != result || result != "report-sdk-"+item.final {
+			return fmt.Errorf("%s: identities=%v result=%s", item.name, identities, result)
+		}
+		fmt.Printf("REPORT %s initial=%s final=%s\n", item.name, identities[0], result)
 	}
 	if err := pause(false, "green-live"); err != nil {
 		return err
 	}
-	if err := trigger("green"); err != nil {
+	if err := patch(&schedule.SchedulePatch{TriggerImmediately: &schedule.TriggerImmediatelyRequest{}}); err != nil {
+		return err
+	}
+	if err := checkAction("green"); err != nil {
 		return err
 	}
 	if err := pause(true, "done"); err != nil {
