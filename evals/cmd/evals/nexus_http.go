@@ -262,16 +262,16 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			cancel()
-			return nil, fmt.Errorf("dispatch validation %v: %w", tc, err)
+			return nil, fmt.Errorf("dispatch validation %d: HTTP request failed", len(results))
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		cancel()
 		if err != nil || resp.StatusCode < 400 {
-			return nil, fmt.Errorf("dispatch validation %v: %d %v", tc, resp.StatusCode, err)
+			return nil, fmt.Errorf("dispatch validation %d: %d %v", len(results), resp.StatusCode, err)
 		}
 		result := recordNexusHTTP(resp, body)
-		fmt.Printf("dispatch validation %v: %+v\n", tc, result)
+		fmt.Printf("dispatch validation %d HTTP %d\n", len(results), result.Status)
 		results = append(results, result)
 	}
 	for _, tc := range []struct{ key, value string }{
@@ -344,7 +344,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		if err != nil {
 			return err
 		}
-		dispatch, err = dispatchTrials(ctx, wf, sdk.OperatorService(), ns, 7243, false, true)
+		dispatch, err = dispatchTrials(ctx, wf, sdk.OperatorService(), ns, 7243, false, "Go")
 		if err != nil {
 			return err
 		}
@@ -403,9 +403,9 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		if differences != nil {
 			return differences
 		}
-		got, err := dispatchTrials(ctx, reconnected.WorkflowService(), reconnected.OperatorService(), ns, 7243, false, true)
+		got, err := dispatchTrials(ctx, reconnected.WorkflowService(), reconnected.OperatorService(), ns, 7243, false, "Rust")
 		if err != nil || !slices.Equal(dispatch, got) {
-			return fmt.Errorf("worker dispatch differs from Go: %v %v", got, err)
+			return fmt.Errorf("worker dispatch differs from Go: %v", err)
 		}
 		fmt.Printf("Frontend Nexus HTTP matched %d validation and %d worker cases\n", len(actual), len(got))
 	}

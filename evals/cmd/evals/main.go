@@ -235,7 +235,22 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{{Name: "frontend_rollout", Once: true, Run: frontendRollout}}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_nexus" {
-		selected = []scenarios.Scenario{scenarios.FrontendNexus()}
+		nexus := scenarios.FrontendNexus()
+		lifecycle := nexus.Run
+		nexus.Run = func(ctx context.Context, env *scenarios.Env) error {
+			if err := lifecycle(ctx, env); err != nil {
+				return err
+			}
+			responses, err := dispatchHTTP(ctx, env.Client.WorkflowService(), env.Client.OperatorService(), env.Namespace)
+			if err != nil {
+				return err
+			}
+			if len(responses) != 10 || responses[4].Status != 400 || responses[5].Status != 503 {
+				return errors.New("unexpected Nexus worker failure responses")
+			}
+			return nil
+		}
+		selected = []scenarios.Scenario{nexus}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}

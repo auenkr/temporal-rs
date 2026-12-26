@@ -2,6 +2,10 @@ name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
     inputs:
+      nexus_header_filter:
+        description: Compare configured Nexus worker header filtering during Frontend takeover
+        type: boolean
+        default: false
       nexus_tls:
         description: Compare native HTTPS and, during global restore, mutual TLS between gateways
         type: boolean
@@ -262,9 +266,18 @@ jobs:
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
           NEXUS_HISTORY_SWAP: "true"
           KEEP_GO_HISTORY: ${{ inputs.keep_go_history }}
+          NEXUS_HEADER_FILTER: ${{ inputs.nexus_header_filter }}
           KEEP_GO_FRONTEND: ${{ inputs.keep_go_frontend }}
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
-        run: ../bin/evals namespace-smoke
+        run: |
+          if [[ "$NEXUS_HEADER_FILTER" == true ]]; then
+            export DYNAMIC_CONFIG="$RUNNER_TEMP/nexus-headers.yaml"
+            cat > "$DYNAMIC_CONFIG" <<'YAML'
+          frontend.nexusRequestHeadersBlacklist:
+            - value: [accept-encoding, x-forwarded-for, xdc-redirection, xdc-redirection-api, temporal-nexus-failure-support, 'temporal-internal-nexus-cloud-caller-*', authorization, cookie, proxy-authorization, 'x-probe-block-*', X-Probe-Upper, x-probe-exact]
+          YAML
+          fi
+          ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust

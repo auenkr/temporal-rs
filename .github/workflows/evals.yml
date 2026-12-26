@@ -327,10 +327,18 @@ jobs:
             dir="$RESULTS/frontend/$side"
             test "$(wc -l < "$dir/proof.tsv")" -eq 2
             cat "$dir/proof.tsv"
-            awk -F '\t' '$1=="frontend_nexus" && $2~/Nexus(Endpoint|OperationExecution)s?$/ {print $2, $3}' "$dir/calls.tsv" | sort -u | tee "$dir/statuses.txt"
-            test "$(grep -c ' OK$' "$dir/statuses.txt")" -eq 13
+            awk -F '\t' '$1=="frontend_nexus" && ($2~/Nexus(Endpoint|OperationExecution)s?$/ || $2~/\/RespondNexusTask(Completed|Failed)$/ || ($2~/\/PollNexusTaskQueue$/ && $3=="OK")) {print $2, $3}' "$dir/calls.tsv" | sort -u | tee "$dir/statuses.txt"
+            test "$(grep -c ' OK$' "$dir/statuses.txt")" -eq 16
+            awk -F '\t' '$1=="frontend_nexus" && $2~/\/RespondNexusTask(Completed|Failed)$/ {
+              if ($3!="OK") exit 1
+              if ($2~/Completed$/) completed++; else failed++
+            } END {
+              print "RespondNexusTaskCompleted OK", completed, "RespondNexusTaskFailed OK", failed
+              if (failed < 2 || completed != 4 * failed) exit 1
+            }' "$dir/calls.tsv" | tee "$dir/replies.txt"
           done
           diff -u "$RESULTS/frontend/"{go,rust}/statuses.txt
+          diff -u "$RESULTS/frontend/"{go,rust}/replies.txt
       - name: Verify paired Matching Nexus client statuses
         if: env.EVALS_SCENARIO == 'matching_nexus'
         run: python3 evals/scripts/matching-nexus-trace.py
