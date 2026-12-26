@@ -1,4 +1,5 @@
 //! Matching queue leases in the Cassandra `tasks` and `tasks_v2` partitions.
+pub mod cluster;
 
 use std::sync::Arc;
 
