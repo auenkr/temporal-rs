@@ -94,6 +94,25 @@ impl RequestValidator {
         retry_policy::validate(Some(policy))
     }
 
+    /// Imports accept histories that already use storage field names.
+    pub async fn import_attributes(
+        &self,
+        attributes: SearchAttributes,
+        namespace: &str,
+    ) -> Result<Option<SearchAttributes>, ServiceError> {
+        let fields = match unalias_fields(&*self.mappers, Some(attributes.clone()), namespace).await
+        {
+            Err(e) if matches!(e.kind(), temporal_common::error::ErrorKind::InvalidArgument) => {
+                Some(attributes)
+            }
+            other => other?,
+        };
+        self.search_attributes
+            .validate(fields.as_ref(), namespace)
+            .await?;
+        Ok(fields)
+    }
+
     /// Replaces aliases with the names of fields, and checks the result. Must be done only once.
     pub async fn unaliased_search_attributes(
         &self,

@@ -36,6 +36,18 @@ fn unavailable(error: impl ToString) -> ServiceError {
 }
 
 impl Hosts for Members {
+    fn available_history(&self) -> Result<Vec<String>, ServiceError> {
+        let resolver = self
+            .monitor
+            .resolver(ServiceName::History)
+            .map_err(unavailable)?;
+        Ok(resolver
+            .available_members()
+            .into_iter()
+            .map(|h| h.address().to_owned())
+            .collect())
+    }
+
     fn membership(&self) -> Result<MembershipInfo, ServiceError> {
         let reachable_members = self.monitor.reachable_members().map_err(unavailable)?;
         let mut rings = Vec::new();

@@ -156,7 +156,7 @@ pub struct WorkflowHandler {
     callbacks: callbacks::Validator,
     links: links::Validator,
     time_skipping: time_skipping::Limits,
-    requests: RequestValidator,
+    pub(crate) requests: RequestValidator,
     search_attributes: Translator,
 }
 
