@@ -134,7 +134,9 @@ func frontendBootstrap(ctx context.Context, active, standby *restoreCluster) err
 		}
 	}
 	if dir := os.Getenv("BOOTSTRAP_CERT_DIR"); dir != "" {
-		if err := bootstrapTrust(ctx, active, standby, ids[1], dir); err != nil { return err }
+		if err := bootstrapTrust(ctx, active, standby, ids[1], dir); err != nil {
+			return err
+		}
 	}
 	if err := bootstrapConflicts(ctx, active, standby, ids[1]); err != nil {
 		return err
