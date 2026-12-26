@@ -50,6 +50,10 @@ type restoreFixture struct {
 	scenario string
 	calls    []string
 	attempts int
+	client   client.Client
+	id       string
+	cut      bool
+	closed   bool
 }
 
 const restoreID = "fixture-job"
@@ -62,6 +66,12 @@ func (f *restoreFixture) record(s string) {
 }
 
 func (f *restoreFixture) detail() *persistencespb.NamespaceDetail {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state := enumspb.NAMESPACE_RESTORE_STATE_RUNNING
+	if f.closed {
+		state = enumspb.NAMESPACE_RESTORE_STATE_COMPLETED
+	}
 	id, active := restoreID, "active"
 	if f.scenario == "superseded" {
 		id = "new-job"
@@ -70,7 +80,7 @@ func (f *restoreFixture) detail() *persistencespb.NamespaceDetail {
 		active = "standby"
 	}
 	return &persistencespb.NamespaceDetail{
-		Info:   &persistencespb.NamespaceInfo{Id: restoreNS, Name: "fixture", State: enumspb.NAMESPACE_STATE_REGISTERED, RestoreInfo: &persistencespb.NamespaceRestoreInfo{RestoreId: id, HostCluster: "active", State: enumspb.NAMESPACE_RESTORE_STATE_RUNNING}},
+		Info:   &persistencespb.NamespaceInfo{Id: restoreNS, Name: "fixture", State: enumspb.NAMESPACE_STATE_REGISTERED, RestoreInfo: &persistencespb.NamespaceRestoreInfo{RestoreId: id, HostCluster: "active", State: state}},
 		Config: &persistencespb.NamespaceConfig{}, ConfigVersion: 47, FailoverVersion: 1,
 		ReplicationConfig: &persistencespb.NamespaceReplicationConfig{ActiveClusterName: active, Clusters: []string{"standby", "active"}},
 	}
@@ -83,7 +93,7 @@ func (f *restoreFixture) CountWorkflowExecutions(_ context.Context, r *workflows
 	f.record("count")
 	return &workflowservice.CountWorkflowExecutionsResponse{Count: 4}, nil
 }
-func (f *restoreFixture) ListWorkflowExecutions(_ context.Context, r *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+func (f *restoreFixture) ListWorkflowExecutions(ctx context.Context, r *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
 	if r.Namespace != "fixture" || r.Query != sadefs.QueryWithAnyNamespaceDivision("") || r.PageSize != 1000 {
 		return nil, fmt.Errorf("unexpected list %v", r)
 	}
@@ -95,6 +105,27 @@ func (f *restoreFixture) ListWorkflowExecutions(_ context.Context, r *workflowse
 		page.NextPageToken = []byte{0, 255, 3}
 	case bytes.Equal(r.NextPageToken, []byte{0, 255, 3}):
 		f.record("second")
+		f.mu.Lock()
+		cut := f.scenario == "recovery" && !f.cut
+		f.cut = true
+		f.mu.Unlock()
+		if cut {
+			// Fault only after the server has accepted the opaque next-page token.
+			for {
+				d, err := f.client.DescribeWorkflowExecution(ctx, f.id, "")
+				if err != nil {
+					return nil, err
+				}
+				for _, pending := range d.PendingActivities {
+					var hb restore.RefreshHeartbeat
+					if pending.HeartbeatDetails != nil && sdk.PreferProtoDataConverter.FromPayloads(pending.HeartbeatDetails, &hb) == nil && bytes.Equal(hb.PageToken, r.NextPageToken) && !hb.ListingDone && hb.ProcessedCount == 2 && hb.TotalEstimate == 4 && !hb.RefreshStartTime.IsZero() {
+						f.record("checkpoint")
+						return nil, serviceerror.NewUnavailable("interrupt listing")
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 		names = []string{"corrupt", "division"}
 	default:
 		return nil, fmt.Errorf("bad token %x", r.NextPageToken)
@@ -169,6 +200,12 @@ func (p *restorePeer) CloseNamespaceRestore(_ context.Context, r *adminservice.C
 		return nil, fmt.Errorf("bad close %v", r)
 	}
 	p.f.record(p.cluster + "/" + r.State.String())
+	if p.f.scenario == "recovery" {
+		p.f.mu.Lock()
+		p.f.closed = true
+		p.f.mu.Unlock()
+		return nil, serviceerror.NewUnavailable("lost reply after close")
+	}
 	return &adminservice.CloseNamespaceRestoreResponse{}, nil
 }
 
@@ -230,13 +267,13 @@ func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Clien
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Fatal("requires disposable Actions server")
 	}
-	for _, scenario := range []string{"success", "superseded", "failover"} {
+	for _, scenario := range []string{"success", "recovery", "superseded", "failover"} {
 		for _, rust := range []bool{false, true} {
 			queue := fmt.Sprintf("restore-fixture-%s-rust-activities-%t", scenario, rust)
 			t.Run(queue, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 				defer cancel()
-				f := &restoreFixture{scenario: scenario}
+				f := &restoreFixture{scenario: scenario, client: cli, id: queue}
 				mode := "--restore-only"
 				if rust {
 					mode = "--restore-activities"
@@ -279,7 +316,10 @@ func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Clien
 				var stats restore.RefreshStats
 				err = run.Get(ctx, &stats)
 				want := "count first active/transient active/transient standby/transient active/gone standby/gone second active/corrupt standby/corrupt active/division standby/division active/" + enumspb.NAMESPACE_RESTORE_STATE_COMPLETED.String()
-				if scenario == "success" {
+				if scenario == "recovery" {
+					want = strings.Replace(want, " second ", " second checkpoint second ", 1)
+				}
+				if scenario == "success" || scenario == "recovery" {
 					if err != nil || stats.TotalEstimate != 4 || stats.ProcessedCount != 4 || stats.SkippedCount != 1 || stats.RefreshStartTime.IsZero() {
 						t.Fatalf("stats %+v err %v", stats, err)
 					}
@@ -305,6 +345,9 @@ func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Clien
 					e, err := it.Next()
 					if err != nil {
 						t.Fatal(err)
+					}
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil && scenario == "recovery" && a.Attempt != 2 {
+						t.Fatalf("expected checkpoint and lost-close retries on attempt 2: %v", a)
 					}
 					if e.GetWorkflowTaskFailedEventAttributes() != nil {
 						t.Fatal(e)

@@ -28,3 +28,27 @@ baseline and service swaps plus all eight isolated Worker controls. The
 separate optional 16-way application SDK comparison was skipped. These
 checks establish workflow history and command compatibility. They do not
 exercise real namespace mutations or port the activity implementations.
+
+## Activity workers on disposable service fixtures
+
+The follow-up uses the server's real activity task queues with the pinned
+Go workflow and Rust activities, then reverses the roles. The Go activities
+consume in-process visibility and registry adapters. Rust uses generated
+WorkflowService and AdminService clients on loopback. The fixture has no
+production credentials and serves only two artificial clusters. The Rust
+example requires GitHub Actions, a dedicated evals- namespace and a
+restore-fixture- queue. No default worker registration changed.
+
+At 73bade7b Worker 51900397566 SDK job 160463674034 passed six cases in
+2.39 seconds. Both implementations counted four entries over two pages,
+retried transient Unavailable on active before standby, treated NotFound
+as gone, counted two terminal errors on one execution as one skip and sent
+archetype 123 for a numeric division. Each refresh required config version
+47. Supersession produced no writes. Failover closed Failed on the new
+active once. Both replay engines accepted all six histories.
+
+The adapter uses fixed cluster addresses and serialized refreshes with a
+configured request rate. It does not implement dynamic per-business-ID
+routing, dynamic concurrency, registry caching or the Go worker metrics.
+A stale config version returns a retryable activity error. Real namespace
+mutations and multi-host routing remain outside this disposable comparison.
