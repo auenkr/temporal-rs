@@ -1457,11 +1457,11 @@ func evalController(ctx workflow.Context, args *wci.WorkerControllerInstanceWork
 // owner can consume the previous owner's commands without touching a namespace.
 func verifyRestore(t *testing.T, ctx context.Context, cli client.Client, namespace, namespaceID string, rustCommand func(...string) *exec.Cmd) {
 	for _, first := range []string{goScheduler, rustScheduler} {
-		for _, fail := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s-failure-%t", first, fail), func(t *testing.T) {
+		for _, outcome := range []string{"success", "refresh-stopped", "complete-stopped"} {
+			t.Run(first+"-"+outcome, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(ctx, time.Minute)
 				defer cancel()
-				queue := fmt.Sprintf("restore-%s-%t", first, fail)
+				queue := "restore-" + first + "-" + outcome
 				start := func(owner string) func() {
 					t.Helper()
 					if owner == goScheduler {
@@ -1515,16 +1515,7 @@ func verifyRestore(t *testing.T, ctx context.Context, cli client.Client, namespa
 				stop = start(second)
 				stats := restorenamespace.RefreshStats{TotalEstimate: 23, ProcessedCount: 21, SkippedCount: 3, RefreshStartTime: time.Unix(1700000000, 123456789).UTC()}
 				var got restorenamespace.RefreshStats
-				if fail {
-					cause := temporal.NewNonRetryableApplicationError("superseded", "RestoreSuperseded", nil)
-					if err := cli.CompleteActivity(ctx, token, nil, cause); err != nil {
-						t.Fatal(err)
-					}
-					var app *temporal.ApplicationError
-					if err := run.Get(ctx, &got); !errors.As(err, &app) || app.Type() != "RestoreSuperseded" || !app.NonRetryable() {
-						t.Fatalf("refresh failure: %v", err)
-					}
-				} else {
+				if outcome != "refresh-stopped" {
 					if err := cli.CompleteActivity(ctx, token, stats, nil); err != nil {
 						t.Fatal(err)
 					}
@@ -1532,12 +1523,22 @@ func verifyRestore(t *testing.T, ctx context.Context, cli client.Client, namespa
 					stop()
 					stop = func() {}
 					stop = start(first)
-					if err := cli.CompleteActivity(ctx, token, nil, nil); err != nil {
-						t.Fatal(err)
+				}
+				var cause error
+				if outcome != "success" {
+					cause = temporal.NewNonRetryableApplicationError("superseded", "NamespaceRestoreStopped", nil)
+				}
+				if err := cli.CompleteActivity(ctx, token, nil, cause); err != nil {
+					t.Fatal(err)
+				}
+				err = run.Get(ctx, &got)
+				if cause != nil {
+					var app *temporal.ApplicationError
+					if !errors.As(err, &app) || app.Type() != "NamespaceRestoreStopped" || !app.NonRetryable() || app.Message() != "superseded" {
+						t.Fatalf("restore failure: %v", err)
 					}
-					if err := run.Get(ctx, &got); err != nil || got != stats {
-						t.Fatalf("restore result: %+v %v", got, err)
-					}
+				} else if err != nil || got != stats {
+					t.Fatalf("restore result: %+v %v", got, err)
 				}
 				history := &historypb.History{}
 				events := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -1578,7 +1579,7 @@ func verifyRestore(t *testing.T, ctx context.Context, cli client.Client, namespa
 					}
 				}
 				want := []string{first, second}
-				if !fail {
+				if outcome != "refresh-stopped" {
 					want = append(want, first)
 				}
 				if strings.Join(owners, ",") != strings.Join(want, ",") || activities != len(want)-1 || memos != len(want)-2 {
