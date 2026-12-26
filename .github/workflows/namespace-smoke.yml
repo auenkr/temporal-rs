@@ -325,6 +325,11 @@ jobs:
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
+          if [[ "$RESET_REPLAY" == true && "$RESTORE_RUST_PEERS" == sender-rust ]]; then
+            log="$RESULTS/namespace-logs/active-history-rust.log"
+            test "$(grep -c 'earlier epoch does not match persisted branch' "$log")" -ge 2
+            grep 'earlier epoch event mismatch' "$log"
+          fi
       - if: failure() && inputs.global_restore
         run: grep -rhE "replication sender stopped|replication stream stopped|replication requires equal" results/namespace-logs | tail -20
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
