@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 func frontendConfig(ctx context.Context, env *scenarios.Env) error {
@@ -181,7 +182,10 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 		return fmt.Errorf("metadata readback: %v %v", desc, err)
 	}
 	group := &compute.ComputeConfigScalingGroup{Provider: provider, Scaler: &compute.ComputeScaler{Type: "no-sync"}, TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_ACTIVITY}}
-	groups := map[string]*compute.ComputeConfigScalingGroupUpdate{"proof": {ScalingGroup: group}}
+	groups := map[string]*compute.ComputeConfigScalingGroupUpdate{"proof": {
+		ScalingGroup: &compute.ComputeConfigScalingGroup{TaskQueueTypes: group.TaskQueueTypes},
+		UpdateMask:   &fieldmaskpb.FieldMask{Paths: []string{"task_queue_types"}},
+	}}
 	_, err = service.ValidateWorkerDeploymentVersionComputeConfig(ctx, &wf.ValidateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, Identity: identity, ComputeConfigScalingGroups: groups})
 	if err != nil {
 		return fmt.Errorf("validate compute: %w", err)
