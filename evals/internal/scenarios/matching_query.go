@@ -111,7 +111,7 @@ func matchingQuery(ctx context.Context, e *Env) error {
 			}
 			_, err := svc.RespondQueryTaskCompleted(ctx, completion)
 			var missing *serviceerror.NotFound
-			if !errors.As(err, &missing) {
+			if !errors.As(err, &missing) || missing.Message != "query task not found, or already expired" {
 				return fmt.Errorf("duplicate %T %v", err, err)
 			}
 			fmt.Printf("query stage=%s queue=%s events=%d duplicate=%q\n", stage, q.Kind, len(events), missing.Message)
