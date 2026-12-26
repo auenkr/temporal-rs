@@ -62,7 +62,9 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 			}
 			fmt.Printf("%s remote namespace case %d verified %s\n", impl, j, tc.code)
 		}
-        if err := adminParity(ctx,local,peer,want,impl); err!=nil{return fmt.Errorf("%s Admin parity: %w",impl,err)}
+		if err := adminParity(ctx, local, peer, want, impl); err != nil {
+			return fmt.Errorf("%s Admin parity: %w", impl, err)
+		}
 	}
 	return nil
 }
