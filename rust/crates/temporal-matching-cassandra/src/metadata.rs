@@ -262,14 +262,7 @@ impl MetadataStore for CassandraMetadata {
         );
         let result = self
             .session
-            .batch(
-                &batch,
-                (
-                    values,
-                    (&r.previous_name, id),
-                    version,
-                ),
-            )
+            .batch(&batch, (values, (&r.previous_name, id), version))
             .await
             .map_err(unavailable)?;
         if !committed(result)? {
