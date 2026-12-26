@@ -120,6 +120,19 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	config := strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)
+	if os.Getenv("MATCHING_XDC_CASSANDRA") == "true" {
+		before, sql, ok := strings.Cut(config, `{{- else if eq $db "postgres12" "postgres12_pgx" }}`)
+		_, visibility, found := strings.Cut(sql, "        visibility:")
+		if !ok || !found || os.Getenv("MATCHING_XDC") != "true" {
+			return fmt.Errorf("missing Matching Cassandra template or selector")
+		}
+		config = before + `{{- else if eq $db "postgres12" "postgres12_pgx" }}
+        default:
+            cassandra:
+                hosts: 127.0.0.1
+                keyspace: global_` + c.name + `
+        visibility:` + visibility
+	}
 	config = strings.Replace(config, `policy: "noop"`, `policy: "selected-apis-forwarding"`, 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)
@@ -177,6 +190,21 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if os.Getenv("MATCHING_XDC") == "true" {
+		if mode == "go-rust" || mode == "rust-go" {
+			if (mode == "go-rust") == (offset != 0) {
+				mode = "matching"
+			} else {
+				mode = "go"
+			}
+		}
+		gate := os.Getenv("MATCHING_CHILD_GATE")
+		if offset == 0 {
+			gate = ""
+		}
+		c.env = append(c.env, "MATCHING_CHILD_GATE="+gate)
+		fmt.Printf("%s Matching mode=%s child gate=%t\n", c.name, mode, gate != "")
+	}
 	if mode == "sender-rust" {
 		mode = "history"
 	}
@@ -193,6 +221,14 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
 	goServices := []string{"worker"}
+	if offset != 0 && os.Getenv("MATCHING_XDC") == "true" {
+		worker, err := c.launch(ctx, os.Getenv("GO_SERVER"), "worker-before-lag", "worker")
+		if err != nil {
+			return err
+		}
+		c.peers = append(c.peers, worker)
+		goServices = nil
+	}
 	for _, service := range []string{"matching", "history"} {
 		if isolateHistory && service == "history" && mode == "go" {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
@@ -343,6 +379,9 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if os.Getenv("MATCHING_XDC") == "true" {
+		return matchingXDC(ctx, active, standby, name)
 	}
 	if os.Getenv("MIXED_REAPPLY") == "true" {
 		standby.conflict = &signalConflict{relay: relay}
