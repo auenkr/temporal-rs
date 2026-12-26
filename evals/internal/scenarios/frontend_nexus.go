@@ -26,7 +26,7 @@ func FrontendNexus() Scenario {
 		}}}
 		create := &operatorservice.CreateNexusEndpointRequest{Spec: spec}
 		created, err := operator.CreateNexusEndpoint(ctx, create)
-		if err != nil || created.GetEndpoint().GetVersion() != 1 || !proto.Equal(created.Endpoint.Spec, spec) || created.Endpoint.UrlPrefix != "/nexus/endpoints/"+created.Endpoint.Id+"/services/" {
+		if err != nil || created.GetEndpoint().GetVersion() != 1 || !proto.Equal(created.Endpoint.Spec, spec) || created.Endpoint.UrlPrefix != "/nexus/endpoints/"+created.Endpoint.Id+"/services" {
 			return fmt.Errorf("create endpoint: %v %v", created, err)
 		}
 		if _, err := operator.CreateNexusEndpoint(ctx, create); status.Code(err) != codes.AlreadyExists {
@@ -107,7 +107,7 @@ func frontendOperation(ctx context.Context, env *Env, endpoint string) error {
 		return fmt.Errorf("closed poll: %v %v", closed, err)
 	}
 	terminal, err := service.DescribeNexusOperationExecution(ctx, describe)
-	if err != nil || terminal.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED || !proto.Equal(terminal.Failure, closed.Failure) {
+	if err != nil || terminal.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED || !proto.Equal(terminal.GetFailure(), closed.GetFailure()) {
 		return fmt.Errorf("terminal operation: %v %v", terminal, err)
 	}
 	query := "OperationId = '" + id + "'"
