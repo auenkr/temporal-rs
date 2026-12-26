@@ -21,17 +21,34 @@ import (
 var MatchingDispatch = Scenario{Name: "matching_dispatch", Run: matchingDispatch}
 
 func matchingDispatch(ctx context.Context, env *Env) error {
+	if err := dispatchBacklog(ctx, env, false); err != nil {
+		return fmt.Errorf("weighted queue: %w", err)
+	}
+	if err := dispatchBacklog(ctx, env, true); err != nil {
+		return fmt.Errorf("per-key limits: %w", err)
+	}
+	return nil
+}
+
+func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 	const total = 72
 	const pollers = 4
 	service := env.Client.WorkflowService()
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: "dispatch-" + id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	_, err := service.UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
+	config := &workflowservice.UpdateTaskQueueConfigRequest{
 		Namespace: env.Namespace, TaskQueue: queue.Name, TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 		Identity: "dispatch-eval", UpdateQueueRateLimit: &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{
 			RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 8}, Reason: "dispatch eval",
 		},
-	})
+	}
+	if perKey {
+		config.UpdateQueueRateLimit.RateLimit.RequestsPerSecond = 100
+		config.UpdateFairnessKeyRateLimitDefault = &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{
+			RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 3}, Reason: "independent key budgets",
+		}
+	}
+	_, err := service.UpdateTaskQueueConfig(ctx, config)
 	if err != nil {
 		return fmt.Errorf("set activity rate: %w", err)
 	}
@@ -50,6 +67,9 @@ func matchingDispatch(ctx context.Context, env *Env) error {
 		key, weight := "L", float32(1)
 		if index%2 == 1 {
 			key, weight = "H", 3
+		}
+		if perKey {
+			weight = 1
 		}
 		activity := fmt.Sprintf("%s-%d", key, index)
 		pending[activity] = key
@@ -119,17 +139,27 @@ func matchingDispatch(ctx context.Context, env *Env) error {
 	}
 	sort.Slice(deliveries, func(left, right int) bool { return deliveries[left].at.Before(deliveries[right].at) })
 	var order strings.Builder
+	times := make(map[string][]time.Time)
 	for _, result := range deliveries {
-		order.WriteByte(result.task.GetActivityId()[0])
+		key := result.task.GetActivityId()[:1]
+		order.WriteString(key)
+		times[key] = append(times[key], result.at)
 	}
 	elapsed := deliveries[total-1].at.Sub(deliveries[0].at)
 	prefix := order.String()[:total/2]
 	heavy := strings.Count(prefix, "H")
-	fmt.Printf("dispatch order=%s heavy=%d/36 span=%s\n", order.String(), heavy, elapsed)
-	if elapsed < 7*time.Second || elapsed > 20*time.Second {
+	fmt.Printf("dispatch perKey=%t order=%s H=%d/36 span=%s\n", perKey, order.String(), heavy, elapsed)
+	if perKey {
+		for key, stamps := range times {
+			span := stamps[len(stamps)-1].Sub(stamps[0])
+			if span < 9*time.Second || span > 16*time.Second {
+				return fmt.Errorf("36 deliveries for key %s at 3 RPS took %s", key, span)
+			}
+		}
+	} else if elapsed < 7*time.Second || elapsed > 20*time.Second {
 		return fmt.Errorf("72 deliveries at queue 8 RPS overriding worker 1 RPS took %s", elapsed)
 	}
-	if heavy < 22 || heavy > 32 || strings.Contains(prefix, strings.Repeat("H", 14)) || strings.Contains(prefix, strings.Repeat("L", 14)) {
+	if !perKey && (heavy < 22 || heavy > 32) || strings.Contains(prefix, strings.Repeat("H", 14)) || strings.Contains(prefix, strings.Repeat("L", 14)) {
 		return fmt.Errorf("weighted dispatch or starvation in competitive prefix %s", prefix)
 	}
 	for _, result := range deliveries {
