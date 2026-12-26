@@ -114,6 +114,8 @@ pub struct Location {
     transitions: Vec<(i64, usize)>,
     /// The rule after the last transition, in the syntax of the `TZ` variable.
     extend: Vec<u8>,
+    /// Go primes this interval once, when loading the location.
+    cached: Option<Period>,
 }
 
 impl Location {
@@ -178,10 +180,11 @@ impl Location {
 
     /// `time.LoadLocationFromTZData`
     pub fn from_tz_data(data: &[u8]) -> Result<Self, SpecError> {
-        Self::parse(data).ok_or_else(|| "malformed time zone information".into())
+        Self::parse(data, chrono::Utc::now().timestamp())
+            .ok_or_else(|| "malformed time zone information".into())
     }
 
-    fn parse(data: &[u8]) -> Option<Self> {
+    fn parse(data: &[u8], now: i64) -> Option<Self> {
         let mut data = Reader(data);
         let (version, mut counts) = data.header()?;
         let wide = match version {
@@ -239,14 +242,41 @@ impl Location {
         if transitions.is_empty() {
             transitions.push((i64::MIN, 0));
         }
+        // Follow LoadLocationFromTZData's linear scan even for unordered transitions.
+        // A footer transition can spill into January. Recomputing the rule for
+        // the lookup year would discard the previous year's still-active offset.
+        let mut cached = None;
+        for (i, &(start, zone)) in transitions.iter().enumerate() {
+            let next = transitions.get(i + 1);
+            if start <= now && next.is_none_or(|&(end, _)| now < end) {
+                let mut period = Period {
+                    offset: zones[zone].offset,
+                    start,
+                    end: next.map_or(i64::MAX, |&(end, _)| end),
+                };
+                if next.is_none()
+                    && let Some(rule) = extended(&extend, start, now)
+                {
+                    period = rule;
+                }
+                cached = Some(period);
+                break;
+            }
+        }
         Some(Self {
             zones,
             transitions,
             extend,
+            cached,
         })
     }
 
     fn lookup(&self, seconds: i64) -> Period {
+        if let Some(period) = self.cached
+            && (period.start..period.end).contains(&seconds)
+        {
+            return period;
+        }
         let Some(&(first, _)) = self.transitions.first() else {
             return Period {
                 offset: 0,
@@ -631,6 +661,29 @@ mod tests {
         ] {
             assert_eq!(offset(bad, 0), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn footer_transition_spills_into_january() {
+        use crate::calendar::{Calendar, Cron, parse_cron};
+
+        // Schedule compatibility seed 52021176583. Freeze the load date so
+        // this also exercises the cached rule outside December 2026.
+        let mut data = vec![0; 88];
+        data[..5].copy_from_slice(b"TZif2");
+        data[44..49].copy_from_slice(b"TZif2");
+        data[83] = 1;
+        data[87] = 4;
+        data.extend_from_slice(b"\0\0\x04l\0\0XYZ\0\n<+03>-4ABC,351/-1,M12.5.3/100\n");
+        let Cron::Calendar(spec, _) = parse_cron("*/20 * * * *").unwrap() else {
+            panic!("expected calendar");
+        };
+        let next = |loaded| {
+            let location = Location::parse(&data, loaded).unwrap();
+            Calendar::new(&spec, Arc::new(location)).next(1_798_912_800)
+        };
+        assert_eq!(next(unix(2026, 12, 26, 22)), Some(1_798_930_800));
+        assert_eq!(next(unix(2027, 1, 2, 18)), Some(1_798_914_000));
     }
 
     #[test]
