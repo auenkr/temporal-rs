@@ -104,6 +104,11 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
 	completion := os.Getenv("DELAYED_COMPLETION") == "true"
+	markers := []string{"delayed-marker"}
+	if os.Getenv("DELAYED_MARKERS") == "true" {
+		markers = append(markers, "second-marker", "third-marker")
+	}
+	closeID := 7 + len(markers)
 	var winner *commonpb.WorkflowExecution
 	var prefix, committed, beforeDisconnect, partial *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
@@ -160,10 +165,10 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 					}
 					winning := branches.Histories[branches.CurrentVersionHistoryIndex].Items
 					losing := branches.Histories[1-branches.CurrentVersionHistoryIndex].Items
-					if len(winning) != 2 || winning[0].EventId != 5 || winning[0].Version != 2 || winning[1].EventId != 7 || winning[1].Version != 11 || len(losing) != 1 || losing[0].EventId != 8 || losing[0].Version != 2 {
+					if len(winning) != 2 || winning[0].EventId != 5 || winning[0].Version != 2 || winning[1].EventId != 7 || winning[1].Version != 11 || len(losing) != 1 || losing[0].EventId != int64(closeID) || losing[0].Version != 2 {
 						return fmt.Errorf("%s wrong completion branches %v", peer.name, branches)
 					}
-					fmt.Printf("%s winner=5@2,7@11 retained=8@2\n", peer.name)
+					fmt.Printf("%s winner=5@2,7@11 retained=%d@2\n", peer.name, closeID)
 				}
 			}
 			if r.disconnect != nil && beforeDisconnect == nil {
@@ -237,23 +242,29 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
 			}
 			if completion {
-				commands := []*commandpb.Command{
-					{CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER, Attributes: &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "delayed-marker"}}},
-					{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}},
+				commands := make([]*commandpb.Command, 0, len(markers)+1)
+				for _, label := range markers {
+					commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER, Attributes: &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: label}}})
 				}
+				commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}})
 				if _, err := b.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: delayed.Identity, Commands: commands}); err != nil {
 					return fmt.Errorf("complete delayed task: %w", err)
 				}
 				closed, err := fullLocalHistory(local, b.workflow, name, first)
-				if err != nil || len(closed.GetEvents()) != 8 || !proto.Equal(committed, &historypb.History{Events: closed.Events[:5]}) {
+				if err != nil || len(closed.GetEvents()) != closeID || !proto.Equal(committed, &historypb.History{Events: closed.Events[:5]}) {
 					return fmt.Errorf("unexpected delayed completion %v: %v", closed, err)
 				}
 				done := closed.Events[5].GetWorkflowTaskCompletedEventAttributes()
-				mark := closed.Events[6].GetMarkerRecordedEventAttributes()
-				if done.GetScheduledEventId() != 2 || done.GetStartedEventId() != 5 || mark.GetMarkerName() != "delayed-marker" || mark.GetWorkflowTaskCompletedEventId() != 6 || closed.Events[7].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 6 {
+				for index, label := range markers {
+					mark := closed.Events[6+index].GetMarkerRecordedEventAttributes()
+					if mark.GetMarkerName() != label || mark.GetWorkflowTaskCompletedEventId() != 6 {
+						return fmt.Errorf("wrong delayed marker %d: %v", index, mark)
+					}
+				}
+				if done.GetScheduledEventId() != 2 || done.GetStartedEventId() != 5 || closed.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 6 {
 					return fmt.Errorf("wrong delayed task links %v", closed)
 				}
-				fmt.Printf("delayed v2 completion run=%s events=8 scheduled=2 started=5 completed=6 marker=7 close=8\n", first.RunId)
+				fmt.Printf("delayed v2 completion run=%s events=%d scheduled=2 started=5 completed=6 markers=%v close=%d\n", first.RunId, closeID, markers, closeID)
 				committed = closed
 			}
 			for i, event := range committed.Events {

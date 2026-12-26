@@ -300,7 +300,10 @@ impl Sender {
             && prefix.version == history.version
             && winner.version > history.version
             && prefix.event_id.checked_add(1) == Some(history.first_event_id)
-            && history.first_event_id.checked_add(3) == Some(history.next_event_id)
+            && history
+                .next_event_id
+                .checked_sub(history.first_event_id)
+                .is_some_and(|len| len >= 3)
             && history.new_run_id.is_empty()
             && info.base_execution_info.is_none()
             && info.transition_history.is_empty()
@@ -349,8 +352,8 @@ impl Sender {
             for blob in page.history_event_blobs {
                 let events = temporal_persistence::serialization::deserialize_stored_events(&blob)?;
                 if branch.branch_token != current.branch_token
-                    && (events.len() != 3
-                        || !crate::engine::closing_task(&events[0], &events[1], &events[2]))
+                    && (!batches.is_empty()
+                        || !crate::engine::closing_task(events.iter().map(|event| &**event)))
                 {
                     return Err(Error::NotPorted("unsupported former completion batch"));
                 }
