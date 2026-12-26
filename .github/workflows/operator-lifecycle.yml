@@ -1,7 +1,7 @@
 name: Operator lifecycle
 on:
   push:
-    branches: [wip/m3-operator-cleanup]
+    branches: [wip/m3-operator-populated]
   workflow_dispatch:
   workflow_call:
 
@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           cat evals/config/matrix.yaml evals/config/operator-lifecycle.yaml > "$DYNAMIC_CONFIG"
-          gofmt -d evals/internal/scenarios/operator_lifecycle.go evals/cmd/evals/main.go | tee "$RUNNER_TEMP/go.diff"
+          gofmt -d evals/internal/scenarios/operator_*.go evals/cmd/evals/main.go | tee "$RUNNER_TEMP/go.diff"
           test ! -s "$RUNNER_TEMP/go.diff"
           (cd rust && cargo fmt -p temporal-frontend -p temporal-server --check)
       - name: Build pinned Go and create independent databases

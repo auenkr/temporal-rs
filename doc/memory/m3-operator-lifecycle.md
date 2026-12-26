@@ -11,3 +11,9 @@ Actions 51996325250 at 14e5c3b93 passed both name-based comparisons and Clippy. 
 ## Reclamation and reuse follow-up
 
 The original 5b39b3170 comparison passed in 51997154414. The cleanup branch changes only the disposable fixture. Use two seconds for the explicit delay and four seconds for the configured delay. Pinned Go first waits for namespace cache propagation, then reclaims resources and observes the configured delay. Wait for `temporal-sys-reclaim-namespace-resources-workflow/<renamed>` to complete with NamespaceDeleted true and zero errors. The two targets are empty namespaces. Check strong reads by both names and old ID, and independently query PostgreSQL before and after re-registering each original name. Only the fresh ID may survive. Verify the unrelated SDK namespace stays registered with the same ID. The standard selector and Go Worker are unchanged.
+
+## Populated namespace comparison
+
+The empty-namespace baseline passed in 51997948980 on bc26d1ea3. This extension seeds the same two workflow IDs in each target and in the unrelated namespace. One execution waits on a signal and one completes normally. Require both run IDs and states in advanced visibility before deleting, since the pinned Go reclamation workflow skips its deletion child if visibility counts zero. The two target application workers stop before deletion. The pinned server Worker continues unchanged.
+
+Require two successful deletions and zero errors per target, no remaining execution, current execution or visibility rows for the old ID, empty visibility after name reuse, and a fresh completion under the previous workflow ID. The control must retain its exact run IDs and statuses and process a signal through completion. This covers execution and visibility records, not archival or individual history tree garbage collection.
