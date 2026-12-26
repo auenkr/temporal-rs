@@ -90,3 +90,18 @@ DeadlineExceeded after 9.259 ms with an 8 ms deadline, while OK and cancel
 modes also returned the requested codes. The fixture additionally requires
 ctx.Err() to be non-nil at the instant of checking. The artifact does not
 record that value. No broad retry or override by M5.
+
+## Deadline budget revision `e4a77e11cc2a5c6c4a5e7ab72f94ce727bc61577`
+
+Actions 51976648789 job 160703457914 passed the legacy unload regression
+and exact descriptor comparison with 44/44 Go, 44/44 Rust and 44/44 paired.
+The successful broad input restored both query names missing above. The
+11 same-revision inputs were describe 51973768829, combined 51973807640,
+broad 51973788879, poll restart 51973950751, force 51973953144, polls
+51973957695, dispatch 51973962051, stream 51973966472, recovery 51973970741,
+replication 51973975307 and hosts 51973979562. SDK 51973801845 separately
+passed. All four host pairings had 146 successful schedules with receipts
+and no duplicate success. Go/Go had 27 additional Unavailable attempts
+without receipts and Rust/Rust had 14. Neither mixed pairing retried.
+Coverage requires a shared window, caller and status per name and does
+not establish identical behavior for every request.
