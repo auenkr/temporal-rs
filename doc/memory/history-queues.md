@@ -438,3 +438,39 @@ two linked histories, not an exhaustive SQL scan of unrelated branches.
 Full CI 51883591183 on corrected f5089590 passed 352/352 including 16
 child_workflow rows. The handoff selector runs separately in 51881544330
 on the same SHA. CI 51879870430 also passed on the earlier 96e141cf.
+
+### Scheduler, single-marker replication and child integration
+
+b8f24148 merges 7e8625ba (bf97edaa plus f3c65f79 with M6 notes) and
+13105abc. Retain the scheduler selectors and child_cron_handoff together.
+All nine Actions workflows passed on that exact SHA. CI 51891593100 had
+352 passes, child_cron_handoff 51891595814 had eight, and global restore
+51891615516 passed 28 cases. Separate global_restore selectors passed for
+delayed_completion 51891598620, stream_commit 51891601401, former_prefix
+51891604415, divergent_reset 51891607405, reset_atomic 51891610271 and
+reset_atomic with reset_mysql 51891612739. M6 owns the downstream merge
+with the additional notes at ad5fbcb9. Multi-marker work is separate.
+
+### Cross-namespace child commands
+
+Pinned Go resolves the target before validating the child command. The
+system.enableCrossNamespaceCommands default is false. With that switch on,
+local namespaces are permitted and the existing external-command policy
+also handles matching single-cluster namespaces. Record the resolved ID
+on the initiation so subsequent transfers and parent notifications retain
+the right namespace. Versioned child starts remain gated.
+
+On 7f85cb8e the enabled child_cross control 51893678007 passed Go and
+failed Rust History with the unported child error. On 57ce79f7 the same
+scenario 51894057144 passed eight combinations, as did same-namespace
+51894063031 and CI 51893867866 (352 results). Only child_cross uses the
+opt-in config. Two fresh local namespaces exercise the two cron occurrences
+and both handoff directions, checking target name and ID on initiation,
+start and termination, and parent namespace on both child runs.
+
+Disabled control runs 51893681071 and 51894060084 misclassified Go SDK
+service errors using raw gRPC status. Fixture-only 562758d3 uses errors.As.
+child_cross_disabled 51895885702 passed eight combinations with the same
+Rust code. It requires InvalidArgument, the bad-child workflow task failure,
+a replacement task and no child in the target namespace. The live cases
+do not exercise global namespace routing or versioned worker dispatch.
