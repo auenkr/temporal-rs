@@ -62,3 +62,31 @@ Integration a713ab0b includes reset repair 6df7d39d and passed Worker
 all eight divergent reset cases in 51850300093, both namespace stores in
 51850258413 and scanner 51850258377. Only the deployment detail encoder
 and takeover test changed after that checkpoint. Shared polling stays guarded.
+
+## Atomic History integration and deployment rejection audit
+
+Merge f4250055 joins 268dfab8 and 5cba9a7f. At b43ddda8 the version
+validator now shares the family limit failure encoder. Pinned Go
+`version_workflow.go` builds `SyncVersionStateResponse` with the full
+version state and no summary when the routing timestamp matches. The
+application failure converter writes `json/protobuf` with the message type.
+The ordinary success converter still uses binary protobuf. The mixed-owner
+probe repeats a 25 percent ramp on Rust and Go, checks the raw failure type,
+message, retryability and metadata, decodes the entire state with the default
+Go converter, and checks the state again after rejection. Map order and JSON
+whitespace can vary, so compare decoded protobufs for this response.
+
+Pinned Go `workflow.go` passes a byte slice for manager, ramp and current
+no-ops. Retain `binary/plain` and compare the complete payload against the
+SDK on each owner. Ramping has its own message and validates a no-op before
+checking the stale token. The rejection probes run alongside successful
+updates and both replay engines. Rejected validators leave no accepted
+update to replay, so the live raw response is essential. Shared polling and
+production registration are unchanged.
+
+All eight push workflows passed on b43ddda8198af5cb4f0c4b46eee65a6b3bac8f63.
+Worker 51862510000 SDK job 160345830090 passed the manager, version, parent
+and controller takeover tests. Namespace 51862509949 passed PostgreSQL and
+MySQL. CI 51862509944 completed the matrix including the eight isolated
+Worker controls. Scanner 51862509946, Shard 51862509954, Frontend 51862509948,
+Client 51862509956 and formatting 51862509975 also passed.
