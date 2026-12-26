@@ -3,7 +3,7 @@ name: Matching Cassandra cluster metadata
 on:
   workflow_dispatch:
   push:
-    branches: [worker/m1-cassandra-cluster]
+    branches: [t3/m1-cassandra-cluster]
 
 permissions:
   contents: read
@@ -40,13 +40,8 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-matching-cassandra
-          gofmt -w ../evals/matching/testdata/cassandra/cluster_test.go
-          git -C .. diff > "$RUNNER_TEMP/format.patch"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cluster-format
-          path: ${{ runner.temp }}/format.patch
+          cargo fmt -p temporal-matching-cassandra --check
+          test -z "$(gofmt -l ../evals/matching/testdata/cassandra/cluster_test.go)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust

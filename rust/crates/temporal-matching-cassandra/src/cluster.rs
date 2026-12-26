@@ -34,7 +34,7 @@ impl CassandraCluster {
         let state = if token.is_empty() {
             PagingState::start()
         } else {
-            PagingState::new_from_raw_bytes(token.to_vec())
+            PagingState::new_from_raw_bytes(token)
         };
         let (rows, state) = self
             .session
