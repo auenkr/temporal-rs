@@ -2,10 +2,8 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"go.temporal.io/api/workflowservice/v1"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"strings"
 	"time"
 
@@ -14,7 +12,9 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 )
 
@@ -74,7 +74,8 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 		Namespace: name, WorkflowId: c.id, WorkflowType: &commonpb.WorkflowType{Name: "cronChildRaw"}, TaskQueue: &taskqueuepb.TaskQueue{Name: c.queue}, CronSchedule: schedule, ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
 	}}})
 	if disabled {
-		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "cross namespace commands are not allowed") {
+		var invalid *serviceerror.InvalidArgument
+		if !errors.As(err, &invalid) || !strings.Contains(err.Error(), "cross namespace commands are not allowed") {
 			return fmt.Errorf("disabled command: %v", err)
 		}
 		h, err := p.history(ctx, pr)
@@ -84,7 +85,8 @@ func cronAcrossOwners(ctx context.Context, e, target *Env, next string, disabled
 		if len(h) != 5 || h[3].GetWorkflowTaskFailedEventAttributes().GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES || h[4].GetWorkflowTaskScheduledEventAttributes() == nil {
 			return fmt.Errorf("disabled history %v", h)
 		}
-		if _, err := target.Client.DescribeWorkflowExecution(ctx, c.id, ""); status.Code(err) != codes.NotFound {
+		var missing *serviceerror.NotFound
+		if _, err := target.Client.DescribeWorkflowExecution(ctx, c.id, ""); !errors.As(err, &missing) {
 			return fmt.Errorf("disabled child lookup: %v", err)
 		}
 		return e.Client.TerminateWorkflow(ctx, p.id, pr, "disabled control")
