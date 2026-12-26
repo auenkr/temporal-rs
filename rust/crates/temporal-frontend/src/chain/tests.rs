@@ -128,7 +128,11 @@ async fn start_ids_survive_handler_retries() {
                 Request::new(signal),
                 |request| {
                     let result = attempt(request.into_inner().request_id);
-                    async move { result.map(|()| Response::new(wf::SignalWithStartWorkflowExecutionResponse::default())) }
+                    async move {
+                        result.map(|()| {
+                            Response::new(wf::SignalWithStartWorkflowExecutionResponse::default())
+                        })
+                    }
                 },
             )
             .await

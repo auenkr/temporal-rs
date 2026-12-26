@@ -603,7 +603,9 @@ fn default_start_id(request: &mut dyn ApiRequest) {
     let message = request as &mut dyn Any;
     let id = if let Some(start) = message.downcast_mut::<wf::StartWorkflowExecutionRequest>() {
         &mut start.request_id
-    } else if let Some(signal) = message.downcast_mut::<wf::SignalWithStartWorkflowExecutionRequest>() {
+    } else if let Some(signal) =
+        message.downcast_mut::<wf::SignalWithStartWorkflowExecutionRequest>()
+    {
         &mut signal.request_id
     } else {
         return;

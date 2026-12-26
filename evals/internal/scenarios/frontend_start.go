@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -46,12 +47,17 @@ func FrontendStart() Scenario {
 			return err
 		}
 		start.OnConflictOptions = nil
+		large := callback("http://127.0.0.1:18988/header")
+		large.GetNexus().Header["X-Probe"] = strings.Repeat("x", 8192)
 		for _, tc := range []struct {
 			cb   *commonpb.Callback
 			code codes.Code
 			text string
 		}{
 			{&commonpb.Callback{}, codes.Unimplemented, "unknown callback variant: <nil>"},
+			{callback("temporal://internal"), codes.InvalidArgument, "missing internal callback token"},
+			{callback(strings.Repeat("x", 1001)), codes.InvalidArgument, "invalid url: url length longer than max length allowed of 1000"},
+			{large, codes.InvalidArgument, "invalid header: header size longer than max allowed size of 8192"},
 			{callback("http:///no-host"), codes.InvalidArgument, "invalid url: missing host"},
 			{callback("ftp://example.com"), codes.InvalidArgument, "invalid url: unknown scheme: ftp://example.com"},
 		} {
