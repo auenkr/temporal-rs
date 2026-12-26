@@ -51,6 +51,7 @@ jobs:
           mkdir -p bin results
           sed '/^      filestore:$/i\      s3store:\n        endpoint: "http://127.0.0.1:9000"\n        region: "us-east-1"\n        s3ForcePathStyle: true' go/common/config/config_template_embedded.yaml > "$ARCHIVE_S3_CONFIG"
           test "$(grep -c 's3store:' "$ARCHIVE_S3_CONFIG")" = 2
+          printf '\nfrontend.namespaceRPS.visibility:\n  - value: 100\n' >> evals/config/frontend-archive.yaml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
