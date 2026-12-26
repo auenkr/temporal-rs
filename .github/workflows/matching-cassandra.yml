@@ -40,14 +40,8 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-matching-cassandra
-          cargo metadata --format-version 1 >/dev/null
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: generated
-          path: |
-            rust/Cargo.lock
-            rust/crates/temporal-matching-cassandra
+          cargo fmt -p temporal-matching-cassandra --check
+          test -z "$(gofmt -l ../evals/matching/testdata/cassandra)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust

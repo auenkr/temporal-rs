@@ -93,7 +93,11 @@ impl TaskStore for CassandraQueues {
             &info.data,
             info.encoding_type.as_str(),
         );
-        let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, args)
+            .await
+            .map_err(unavailable)?;
         applied(result, "CreateTaskQueue", &request.task_queue)
     }
 
@@ -103,13 +107,23 @@ impl TaskStore for CassandraQueues {
         let query = format!(
             "SELECT range_id, task_queue, task_queue_encoding FROM {table} WHERE {PARTITION} AND {key}"
         );
-        let args = (namespace(&request.namespace_id)?, &request.task_queue, request.task_type);
-        let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+        let args = (
+            namespace(&request.namespace_id)?,
+            &request.task_queue,
+            request.task_type,
+        );
+        let result = self
+            .session
+            .query_unpaged(query, args)
+            .await
+            .map_err(unavailable)?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         let (range_id, data, encoding) = rows
             .maybe_first_row::<(i64, Vec<u8>, String)>()
             .map_err(unavailable)?
-            .ok_or_else(|| PersistenceError::NotFound("operation GetTaskQueue encountered not found".into()))?;
+            .ok_or_else(|| {
+                PersistenceError::NotFound("operation GetTaskQueue encountered not found".into())
+            })?;
         Ok(GetTaskQueueResponse {
             range_id,
             task_queue_info: DataBlob::from_row(data, &encoding),
@@ -140,7 +154,9 @@ impl TaskStore for CassandraQueues {
                 "BEGIN BATCH INSERT INTO tasks (namespace_id, task_queue_name, task_queue_type, type, task_id) \
                  VALUES (?, ?, ?, 1, -12345) USING TTL ?; UPDATE tasks USING TTL ? {update}; APPLY BATCH"
             );
-            let args = (id, name, kind, ttl, ttl, range, data, encoding, id, name, kind, prev);
+            let args = (
+                id, name, kind, ttl, ttl, range, data, encoding, id, name, kind, prev,
+            );
             self.session.query_unpaged(query, args).await
         } else {
             let query = format!("UPDATE {table} {update}");
@@ -154,8 +170,17 @@ impl TaskStore for CassandraQueues {
         let table = self.table();
         let key = self.key();
         let query = format!("DELETE FROM {table} WHERE {PARTITION} AND {key} IF range_id = ?");
-        let args = (namespace(&request.namespace_id)?, &request.task_queue, request.task_type, request.range_id);
-        let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+        let args = (
+            namespace(&request.namespace_id)?,
+            &request.task_queue,
+            request.task_type,
+            request.range_id,
+        );
+        let result = self
+            .session
+            .query_unpaged(query, args)
+            .await
+            .map_err(unavailable)?;
         applied(result, "DeleteTaskQueue", &request.task_queue)
     }
 
@@ -179,11 +204,17 @@ impl TaskStore for CassandraQueues {
         Err(unsupported())
     }
 
-    async fn update_task_queue_user_data(&self, _: &mut UpdateTaskQueueUserDataRequest) -> Result<()> {
+    async fn update_task_queue_user_data(
+        &self,
+        _: &mut UpdateTaskQueueUserDataRequest,
+    ) -> Result<()> {
         Err(unsupported())
     }
 
-    async fn list_task_queue_user_data_entries(&self, _: &ListTaskQueueUserDataEntriesRequest) -> Result<ListTaskQueueUserDataEntriesResponse> {
+    async fn list_task_queue_user_data_entries(
+        &self,
+        _: &ListTaskQueueUserDataEntriesRequest,
+    ) -> Result<ListTaskQueueUserDataEntriesResponse> {
         Err(unsupported())
     }
 
