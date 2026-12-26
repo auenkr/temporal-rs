@@ -1,7 +1,7 @@
 //! Build matching from the host's stores, membership and routed clients.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use temporal_client::Retryable;
 use temporal_common::{backoff::policies, error::ServiceError, tqid::Partition};
@@ -311,22 +311,42 @@ impl Service for Matching {
         Ok(())
     }
     async fn drain(&self) {
+        let monitor = &self.shared.monitor;
+        let config = &self.shared.dynamic_config;
+        let align = keys::MATCHING_ALIGN_MEMBERSHIP_CHANGE
+            .get(config)
+            .get()
+            .to_std();
+        let eviction = if align.is_zero() {
+            monitor.evict_self().await.map(|()| Duration::ZERO)
+        } else {
+            let earliest = SystemTime::now() + monitor.approximate_max_propagation_time();
+            let as_of = temporal_membership::next_aligned(earliest, align);
+            let window = keys::MATCHING_GRADUAL_MEMBERSHIP_CHANGE
+                .get(config)
+                .get()
+                .to_std();
+            monitor.evict_self_at(as_of, window).await
+        };
+        let wait = eviction.unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to evict matching membership");
+            Duration::ZERO
+        });
         self.status(ServingStatus::NotServing).await;
-        if let Err(error) = self.shared.monitor.set_draining(true) {
-            tracing::warn!(%error,"failed to drain matching membership");
+        let drain = keys::MATCHING_SHUTDOWN_DRAIN_DURATION
+            .get(config)
+            .get()
+            .to_std();
+        let wait = wait.max(drain);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
-    }
-    async fn stop(&self) {
         self.stop.cancel();
         self.jobs.close();
         self.jobs.wait().await;
         self.engine.stop().await;
-        self.visibility.close().await;
     }
-    fn grace(&self) -> std::time::Duration {
-        keys::MATCHING_SHUTDOWN_DRAIN_DURATION
-            .get(&self.shared.dynamic_config)
-            .get()
-            .to_std()
+    async fn stop(&self) {
+        self.visibility.close().await;
     }
 }

@@ -57,6 +57,7 @@ def overlay(tmp):
 def report(results):
     focus = os.environ.get('EVALS_SCENARIO')
     dispatch = focus in {'matching_dispatch', 'matching_stream', 'matching_recovery'}
+    restart = focus == 'matching_poll_restart'
     polls = focus == 'matching_polls'
     proto = (ROOT / 'go/proto/internal' / API).read_text()
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
@@ -71,7 +72,7 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        if polls or dispatch or force or hosts or focus == 'matching_replication':
+        if polls or restart or dispatch or force or hosts or focus == 'matching_replication':
             assert names == {os.environ['EVALS_SCENARIO']} and len(run['scenarios']) == 1
         else:
             assert len(names) == len(run['scenarios']) == 22
@@ -117,6 +118,14 @@ def report(results):
             assert ('matching_replication', 'evals', 'OK') in go[method].keys() & rust[method].keys(), method
         for method, code in [('UpdateTaskQueueUserData', 'InvalidArgument'), ('UpdateWorkerVersioningRules', 'FailedPrecondition')]:
             assert ('matching_replication', 'evals', code) in go[method].keys() & rust[method].keys(), method
+        return
+    if restart:
+        iterations = int(os.environ['ITERATIONS'])
+        for method in ['PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue']:
+            for calls in traces:
+                direct = {code: count for (window, role, code), count in calls[method].items()
+                          if window == 'matching_poll_restart' and role == 'evals'}
+                assert direct == {'OK': 2 * iterations, 'Unavailable': iterations}, (method, direct)
         return
     if polls:
         iterations = int(os.environ['ITERATIONS'])

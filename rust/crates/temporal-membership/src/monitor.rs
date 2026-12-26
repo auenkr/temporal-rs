@@ -557,7 +557,7 @@ pub(crate) fn with_port(address: &str, port: i64) -> Option<String> {
 }
 
 /// The first multiple of `align` since the epoch that is after `time`.
-pub(crate) fn next_aligned(time: SystemTime, align: Duration) -> SystemTime {
+pub fn next_aligned(time: SystemTime, align: Duration) -> SystemTime {
     let align = align.as_nanos();
     let elapsed = unix_nanos(time).max(0) as u128;
     let next = (elapsed / align + 1) * align;

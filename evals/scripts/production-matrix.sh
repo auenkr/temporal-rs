@@ -111,7 +111,7 @@ if [[ -n ${MATCHING_TRACE_DIR:-} || ${EVALS_SCENARIO:-} == matching_force ]]; th
   exit 0
 fi
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
-if [[ ${EVALS_SCENARIO:-} == matching_recovery || ${EVALS_SCENARIO:-} == matching_stream || ${EVALS_SCENARIO:-} == matching_nexus || ${EVALS_SCENARIO:-} == matching_dispatch || ${EVALS_SCENARIO:-} == matching_polls || ${EVALS_SCENARIO:-} == matching_replication || ${EVALS_SCENARIO:-} == matching_query || ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == build_crash || ${EVALS_SCENARIO:-} == build_ack || ${EVALS_SCENARIO:-} == build_redirect || ${EVALS_SCENARIO:-} == build_forward || ${EVALS_SCENARIO:-} == build_child || ${EVALS_SCENARIO:-} == build_fair ]]; then
+if [[ ${EVALS_SCENARIO:-} == matching_recovery || ${EVALS_SCENARIO:-} == matching_stream || ${EVALS_SCENARIO:-} == matching_nexus || ${EVALS_SCENARIO:-} == matching_dispatch || ${EVALS_SCENARIO:-} == matching_poll_restart || ${EVALS_SCENARIO:-} == matching_polls || ${EVALS_SCENARIO:-} == matching_replication || ${EVALS_SCENARIO:-} == matching_query || ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == build_crash || ${EVALS_SCENARIO:-} == build_ack || ${EVALS_SCENARIO:-} == build_redirect || ${EVALS_SCENARIO:-} == build_forward || ${EVALS_SCENARIO:-} == build_child || ${EVALS_SCENARIO:-} == build_fair ]]; then
   run_candidate rust_matching matching
   exit 0
 fi
