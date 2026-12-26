@@ -200,14 +200,22 @@ func versionedChildTransfer(ctx context.Context, e *Env, next string) error {
 	if err := p.completeTask(ctx, pr, true); err != nil {
 		return err
 	}
-	if err := verifyChildHistory(ctx, e, parent); err != nil {
+	h, err = p.history(ctx, pr)
+	if err != nil {
 		return err
+	}
+	if len(h) != 14 || h[13].GetWorkflowExecutionCompletedEventAttributes() == nil {
+		return fmt.Errorf("unexpected parent closure %v", h)
+	}
+	end := h[9].GetChildWorkflowExecutionCompletedEventAttributes()
+	if end.GetInitiatedEventId() != 5 || end.GetStartedEventId() != 6 || !proto.Equal(end.GetWorkflowExecution(), child) {
+		return fmt.Errorf("unexpected child completion %v", end)
 	}
 	events, err := c.history(ctx, child.RunId)
 	if err != nil {
 		return err
 	}
-	if len(events) != 9 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "resume" || events[8].GetWorkflowExecutionCompletedEventAttributes() == nil {
+	if len(events) != 9 || events[0].GetWorkflowExecutionStartedEventAttributes().GetParentWorkflowExecution().GetRunId() != pr || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "resume" || events[8].GetWorkflowExecutionCompletedEventAttributes() == nil {
 		return fmt.Errorf("unexpected child history %v", events)
 	}
 	for i, id := range []string{"a1", "a2"} {
