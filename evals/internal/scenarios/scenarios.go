@@ -21,6 +21,9 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -487,6 +490,9 @@ func update(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
+	if err := retryCompletedUpdate(ctx, e, run, first); err != nil {
+		return err
+	}
 	var rejected *temporal.ApplicationError
 	if _, err := add(uuid.NewString(), -1); !errors.As(err, &rejected) || rejected.Message() != "negative" {
 		return fmt.Errorf("invalid update returned %v, want the validator's error", err)
@@ -516,7 +522,50 @@ func update(ctx context.Context, e *Env) error {
 	if err := converter.GetDefaultDataConverter().FromPayloads(poll.GetOutcome().GetSuccess(), &value); err != nil {
 		return err
 	}
-	return equal("stored first update outcome", value, 2)
+	if err := equal("stored first update outcome", value, 2); err != nil {
+		return err
+	}
+	return retryCompletedUpdate(ctx, e, run, first)
+}
+
+func retryCompletedUpdate(ctx context.Context, env *Env, run client.WorkflowRun, id string) error {
+	ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	response, err := historyservice.NewHistoryServiceClient(conn).UpdateWorkflowExecution(ctx, &historyservice.UpdateWorkflowExecutionRequest{
+		NamespaceId: ns.GetNamespaceInfo().GetId(),
+		Request: &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         env.Namespace,
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+			Request: &updatepb.Request{
+				Meta:      &updatepb.Meta{UpdateId: id},
+				Input:     &updatepb.Input{Name: addUpdate},
+				RequestId: uuid.NewString(),
+				CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{
+					Nexus: &commonpb.Callback_Nexus{Url: "http://127.0.0.1:18988/unused"},
+				}}},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("retry completed update with callback: %w", err)
+	}
+	result := response.GetResponse()
+	if result.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || result.GetUpdateRef().GetUpdateId() != id || result.GetUpdateRef().GetWorkflowExecution().GetRunId() != run.GetRunID() {
+		return fmt.Errorf("unexpected duplicate update response: %v", result)
+	}
+	var value int
+	if err := converter.GetDefaultDataConverter().FromPayloads(result.GetOutcome().GetSuccess(), &value); err != nil {
+		return err
+	}
+	return equal("duplicate update outcome", value, 2)
 }
 
 func timer(ctx context.Context, e *Env) error {

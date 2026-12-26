@@ -109,6 +109,13 @@ async fn admit(
         )
         .into());
     }
+    if !request.completion_callbacks.is_empty() {
+        let update = registry.find(&StoredUpdates { state, events }, id).await;
+        return match update {
+            Some(update) if update.is_completed() => Ok((update, None)),
+            _ => Err(Error::NotPorted("update completion callbacks")),
+        };
+    }
     let (update, existed) = registry
         .find_or_create(&StoredUpdates { state, events }, id)
         .await?;
@@ -238,9 +245,6 @@ impl WorkflowApi {
             .map(|m| m.update_id.as_str())
             .filter(|id| !id.is_empty())
             .ok_or_else(|| Error::invalid_argument("missing update ID"))?;
-        if !request.completion_callbacks.is_empty() {
-            return Err(Error::NotPorted("update completion callbacks"));
-        }
         let stage = input
             .wait_policy
             .map_or(Stage::Completed, |p| p.lifecycle_stage());
