@@ -122,7 +122,8 @@ func adminTimer(ctx context.Context, client admin.AdminServiceClient, ns string,
 		return fmt.Errorf("list inserted timer: %v %v", got, err)
 	}
 	t := got.Tasks[0]
-	if t.NamespaceId != ns || t.WorkflowId != run.WorkflowId || t.RunId != run.RunId || t.TaskId <= 0 || t.TaskType != timer.TaskType || t.Version != timer.Version || !t.FireTime.AsTime().Equal(fire) {
+	// Go shard key allocation advances even a millisecond-aligned timer by one tick.
+	if t.NamespaceId != ns || t.WorkflowId != run.WorkflowId || t.RunId != run.RunId || t.TaskId <= 0 || t.TaskType != timer.TaskType || t.Version != timer.Version || !t.FireTime.AsTime().Equal(fire.Add(time.Millisecond)) {
 		return fmt.Errorf("unexpected timer: %v", t)
 	}
 	if _, err := client.RemoveTask(ctx, &admin.RemoveTaskRequest{ShardId: 1, Category: 2, TaskId: t.TaskId, VisibilityTime: t.FireTime}); err != nil {
