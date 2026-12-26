@@ -5,6 +5,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      matching_trace:
+        description: Trace Matching clients in all scenarios with only Matching swapped
+        type: boolean
+        default: false
       frontend:
         description: Frontend implementation in the candidate run
         type: choice
@@ -80,7 +84,15 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Prepare Matching trace
+        if: inputs.matching_trace
+        run: |
+          test "$EVALS_SCENARIO" = all
+          mkdir -p "$RESULTS/trace"/{baseline,rust_matching}
+          python3 evals/scripts/matching-trace.py overlay "$RUNNER_TEMP"
+          echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"
       - name: Inventory public frontend dispatch
+        if: ${{ !inputs.matching_trace }}
         run: |
           mkdir -p "$RESULTS"
           python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
@@ -97,6 +109,9 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           overlay=()
+          if [[ "${{ inputs.matching_trace }}" == true ]]; then
+            overlay=(-overlay="$RUNNER_TEMP/matching.json")
+          fi
           if [[ "$EVALS_SCENARIO" == scheduler_reverse || "$EVALS_SCENARIO" == scheduler_predispatch || "$EVALS_SCENARIO" == scheduler_early || "$EVALS_SCENARIO" == scheduler_ownership || "$EVALS_SCENARIO" == scheduler_concurrent ]]; then
             python3 ../evals/scripts/scheduler-reverse-overlay.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/scheduler-overlay.json")
@@ -105,7 +120,12 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the harness
         working-directory: evals
-        run: go build -o ../bin/evals ./cmd/evals
+        run: |
+          overlay=()
+          if [[ "${{ inputs.matching_trace }}" == true ]]; then
+            overlay=(-overlay="$RUNNER_TEMP/matching.json")
+          fi
+          go build "${overlay[@]}" -o ../bin/evals ./cmd/evals
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
@@ -147,6 +167,7 @@ jobs:
       - name: Baseline (all services in Go)
         working-directory: evals
         env:
+          MATCHING_TRACE_DIR: ${{ inputs.matching_trace && format('{0}/results/trace/baseline', github.workspace) || '' }}
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
         run: >-
@@ -159,13 +180,14 @@ jobs:
         id: selection
         working-directory: evals
         env:
+          MATCHING_TRACE_DIR: ${{ inputs.matching_trace && format('{0}/results/trace/rust_matching', github.workspace) || '' }}
           frontend: ${{ inputs.frontend || 'auto' }}
           history: ${{ inputs.history || 'auto' }}
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
       - name: Unported Rust services must fail the run
-        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
+        if: ${{ !inputs.matching_trace && !cancelled() && steps.selection.outputs.unported != '' }}
         working-directory: evals
         env:
           DBNAME: temporal_negative
@@ -179,11 +201,11 @@ jobs:
           (cd ../rust && cargo build --release --locked -p temporal-server --features worker-batch)
           bash scripts/production-matrix.sh application-worker
       - name: Build the isolated namespace Worker after checking production guards
-        if: ${{ success() && (inputs.scenario == 'all' || !inputs.scenario) }}
+        if: ${{ success() && !inputs.matching_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: rust
         run: cargo build --release --locked -p temporal-server --features worker-batch
       - name: Compare isolated Rust Worker against all eight Go Worker controls
-        if: ${{ success() && (inputs.scenario == 'all' || !inputs.scenario) }}
+        if: ${{ success() && !inputs.matching_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: evals
         shell: bash
         run: |
@@ -201,8 +223,17 @@ jobs:
             fi
           done
           exit "$failed"
+      - name: Compare Matching client status sets
+        if: inputs.matching_trace
+        run: python3 evals/scripts/matching-trace.py report "$RESULTS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && inputs.matching_trace
+        with:
+          name: matching-trace
+          path: results/trace
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && !inputs.matching_trace
         with:
           name: evals
           path: results

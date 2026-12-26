@@ -146,6 +146,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service != "matching" && impl == "go" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "MATCHING_TRACE_DIR="+dir, "MATCHING_TRACE_CALLER="+service)
+	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
