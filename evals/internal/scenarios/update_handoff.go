@@ -55,12 +55,12 @@ func (pending *pendingUpdate) checkAccepted(ctx context.Context, env *Env) error
 	return env.wantEvents(ctx, pending.run, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED, 0)
 }
 
-func (pending *pendingUpdate) complete(ctx context.Context, env *Env) error {
+func (pending *pendingUpdate) acceptedAfterTakeover(ctx context.Context, env *Env) error {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		err := pending.checkAccepted(ctx, env)
 		if err == nil {
-			break
+			return nil
 		}
 		if !strings.Contains(err.Error(), "dial tcp 127.0.0.1:7234: connect: connection refused") || time.Now().After(deadline) {
 			return fmt.Errorf("poll after takeover: %w", err)
@@ -70,6 +70,12 @@ func (pending *pendingUpdate) complete(ctx context.Context, env *Env) error {
 			return ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
+	}
+}
+
+func (pending *pendingUpdate) complete(ctx context.Context, env *Env) error {
+	if err := pending.acceptedAfterTakeover(ctx, env); err != nil {
+		return err
 	}
 	options := pending.options
 	options.Args = []any{99}

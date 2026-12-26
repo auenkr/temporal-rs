@@ -84,6 +84,12 @@ func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string) error
 			if err := env.Cluster.SwapHistory(ctx, next); err != nil {
 				return err
 			}
+			pending := pendingUpdate{run: run, options: client.UpdateWorkflowOptions{
+				WorkflowID: run.GetID(), RunID: run.GetRunID(), UpdateID: id,
+			}}
+			if err := pending.acceptedAfterTakeover(ctx, env); err != nil {
+				return err
+			}
 		}
 	}
 	if err := env.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", nil); err != nil {
