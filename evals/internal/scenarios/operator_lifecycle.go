@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -160,7 +162,15 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if err := check("protected delete", err, codes.FailedPrecondition, "unable to delete system namespace"); err != nil {
 		return err
 	}
-	deleted, err := api.DeleteNamespace(ctx, &op.DeleteNamespaceRequest{Namespace: name, NamespaceDeleteDelay: durationpb.New(time.Hour)})
+	control, err := describe(e.Namespace)
+	if err != nil {
+		return err
+	}
+	controlID := control.GetNamespaceInfo().GetId()
+	if controlID == "" || control.GetNamespaceInfo().GetState() != enums.NAMESPACE_STATE_REGISTERED {
+		return fmt.Errorf("invalid control namespace %v", control)
+	}
+	deleted, err := api.DeleteNamespace(ctx, &op.DeleteNamespaceRequest{Namespace: name, NamespaceDeleteDelay: durationpb.New(2 * time.Second)})
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)
 	}
@@ -175,7 +185,7 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if serviceerror.ToStatus(err).Code() != codes.NotFound {
 		return fmt.Errorf("original name after deletion: %v", err)
 	}
-	if err := verifyDeleteInput(ctx, svc, name, "", time.Hour); err != nil {
+	if err := verifyDeleteInput(ctx, svc, name, "", 2*time.Second); err != nil {
 		return err
 	}
 	other := name + "-by-id"
@@ -194,7 +204,100 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if err != nil || byID.GetDeletedNamespace() != other+"-deleted-"+otherID[:5] {
 		return fmt.Errorf("delete by ID returned %v %v", byID, err)
 	}
-	return verifyDeleteInput(ctx, svc, "", otherID, 2*time.Hour)
+	if err := verifyDeleteInput(ctx, svc, "", otherID, 4*time.Second); err != nil {
+		return err
+	}
+	for _, target := range []struct{ original, renamed, oldID string }{
+		{name, want, id}, {other, byID.GetDeletedNamespace(), otherID},
+	} {
+		if err := verifyReclamation(ctx, svc, target.renamed); err != nil {
+			return err
+		}
+		for _, req := range []*wf.DescribeNamespaceRequest{{Namespace: target.original}, {Namespace: target.renamed}, {Id: target.oldID}} {
+			if _, err := svc.DescribeNamespace(ctx, req); serviceerror.ToStatus(err).Code() != codes.NotFound {
+				return fmt.Errorf("expected removed namespace %v, got %v", req, err)
+			}
+		}
+		if err := verifyNamespaceRows(ctx, target.oldID, target.renamed, target.original, ""); err != nil {
+			return err
+		}
+		if err := e.registerNamespace(ctx, target.original); err != nil {
+			return fmt.Errorf("reuse %s: %w", target.original, err)
+		}
+		replacement, err := describe(target.original)
+		if err != nil {
+			return err
+		}
+		newID := replacement.GetNamespaceInfo().GetId()
+		if newID == "" || newID == target.oldID || replacement.GetNamespaceInfo().GetState() != enums.NAMESPACE_STATE_REGISTERED {
+			return fmt.Errorf("invalid replacement %v", replacement)
+		}
+		if _, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Id: target.oldID}); serviceerror.ToStatus(err).Code() != codes.NotFound {
+			return fmt.Errorf("old ID after reuse: %v", err)
+		}
+		if err := verifyNamespaceRows(ctx, target.oldID, target.renamed, target.original, newID); err != nil {
+			return err
+		}
+		fmt.Printf("operator_lifecycle removed %s reused %s old=%s new=%s\n", target.renamed, target.original, target.oldID, newID)
+	}
+	untouched, err := describe(e.Namespace)
+	if err != nil || untouched.GetNamespaceInfo().GetId() != controlID || untouched.GetNamespaceInfo().GetState() != enums.NAMESPACE_STATE_REGISTERED {
+		return fmt.Errorf("unrelated namespace changed: %v %v", untouched, err)
+	}
+	fmt.Printf("operator_lifecycle control intact %s %s\n", e.Namespace, controlID)
+	return nil
+}
+
+func verifyReclamation(ctx context.Context, svc wf.WorkflowServiceClient, renamed string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	req := &wf.GetWorkflowExecutionHistoryRequest{
+		Namespace: "temporal-system", Execution: &common.WorkflowExecution{WorkflowId: "temporal-sys-reclaim-namespace-resources-workflow/" + renamed},
+		WaitNewEvent: true, HistoryEventFilterType: enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT,
+	}
+	for {
+		r, err := svc.GetWorkflowExecutionHistory(ctx, req)
+		if err != nil {
+			return fmt.Errorf("reclaim %s: %w", renamed, err)
+		}
+		events := r.GetHistory().GetEvents()
+		if len(events) == 0 {
+			req.NextPageToken = r.NextPageToken
+			continue
+		}
+		closeEvent := events[len(events)-1]
+		result := closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetResult().GetPayloads()
+		if len(result) != 1 {
+			return fmt.Errorf("unexpected reclaim close %v", closeEvent)
+		}
+		var stats struct {
+			NamespaceDeleted bool
+			DeleteErrorCount int
+		}
+		if err := json.Unmarshal(result[0].Data, &stats); err != nil || !stats.NamespaceDeleted || stats.DeleteErrorCount != 0 {
+			return fmt.Errorf("unexpected reclaim result %s %v", result[0].Data, err)
+		}
+		fmt.Printf("operator_lifecycle reclaim %s %s\n", renamed, result[0].Data)
+		return nil
+	}
+}
+
+// Check the physical rows independently of either Frontend's namespace cache.
+func verifyNamespaceRows(ctx context.Context, oldID, renamed, original, newID string) error {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "-d", os.Getenv("DBNAME"),
+		"-v", "old="+oldID, "-v", "renamed="+renamed, "-v", "original="+original)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT name, encode(id, 'hex') FROM namespaces
+WHERE id = decode(replace(:'old', '-', ''), 'hex') OR name IN (:'renamed', :'original');`)
+	out, err := cmd.CombinedOutput()
+	want := ""
+	if newID != "" {
+		want = original + "|" + strings.ReplaceAll(newID, "-", "")
+	}
+	if err != nil || strings.TrimSpace(string(out)) != want {
+		return fmt.Errorf("physical rows %q want %q: %v", out, want, err)
+	}
+	return nil
 }
 
 func verifyDeleteInput(ctx context.Context, svc wf.WorkflowServiceClient, name, id string, delay time.Duration) error {
