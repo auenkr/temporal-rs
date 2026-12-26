@@ -21,8 +21,8 @@ func TestRustHistoryPage(t *testing.T) {
 	require.NoError(t, err)
 	request := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "run", PageSize: 2}
 	store := &historyArchiver{}
-	if os.Getenv("READ_RUST") == "yes" {
-		rustURI, err := archiver.NewURI("file://" + filepath.Join(dir, "rust"))
+	if source := os.Getenv("READ_RUST"); source != "" {
+		rustURI, err := archiver.NewURI("file://" + filepath.Join(dir, source))
 		require.NoError(t, err)
 		for pageIndex := 0; pageIndex < 2; pageIndex++ {
 			want, err := store.Get(t.Context(), uri, request)

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use temporal_common::error::ServiceError;
 use temporal_frontend::{chain::RemoteFrontends, namespace_handler::ArchivalUris};
+use temporal_persistence::archival::HistoryProvider;
 use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
 use temporal_proto::temporal::server::chasm::lib::{
     namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
@@ -25,9 +26,11 @@ impl RemoteFrontends for Remote {
     }
 }
 
-impl ArchivalUris for Unsupported {
-    fn validate_history(&self, _: &str) -> Result<(), ServiceError> {
-        Err(ServiceError::unimplemented("history archival"))
+struct Destinations(HistoryProvider);
+
+impl ArchivalUris for Destinations {
+    fn validate_history(&self, uri: &str) -> Result<(), ServiceError> {
+        self.0.resolve(uri).map(|_| ())
     }
 
     fn validate_visibility(&self, _: &str) -> Result<(), ServiceError> {
@@ -61,7 +64,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     );
     let unsupported = Arc::new(Unsupported);
     let chain = interceptor_chain(shared, Arc::new(Remote(shared.clients.clone())))?;
-    let handler = namespace_handler(shared, unsupported.clone(), unsupported.clone()).await?;
+    let provider = HistoryProvider::register(&shared.config.archival.history)
+        .map_err(|error| error.to_string())?;
+    let destinations = Arc::new(Destinations(provider));
+    let handler = namespace_handler(shared, destinations, unsupported.clone()).await?;
     let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false).await?;
     workflow_service(shared, chain, workflow, handler).await
 }

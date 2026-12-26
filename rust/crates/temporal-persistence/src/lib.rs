@@ -3,6 +3,7 @@
 //! The Go equivalents live in `go/common/persistence`. A Go and a Rust node may work on the same
 //! rows at the same time, so lock order, transaction boundaries and conditional writes follow Go.
 
+pub mod archival;
 pub mod blob;
 pub mod error;
 pub mod manager;

@@ -1,0 +1,104 @@
+use std::{env, path::PathBuf};
+
+use temporal_common::archival::{ArchiveRequest, HistoryRequest, read_history_page};
+use temporal_common::error::ErrorKind;
+use temporal_config::{ARCHIVAL_ENABLED, ArchivalTarget, ArchiverProvider, FilestoreArchiver, Sql};
+use temporal_persistence::Stored;
+use temporal_persistence::archival::HistoryProvider;
+use temporal_persistence::manager::history::AppendHistoryNodesRequest;
+use temporal_persistence::manager::history_branch::new_history_branch;
+use temporal_persistence::manager::{Calls, ExecutionManager, RetryPolicy};
+use temporal_persistence::sql::SqlFactory;
+use temporal_persistence::store::DataStoreFactory;
+use uuid::Uuid;
+
+#[test]
+fn disabled_provider_is_unimplemented() {
+    let mut target = ArchivalTarget::default();
+    for configured in [false, true] {
+        if configured {
+            target.provider = Some(ArchiverProvider {
+                filestore: Some(FilestoreArchiver::default()),
+                ..Default::default()
+            });
+        }
+        let provider = HistoryProvider::register(&target).unwrap();
+        let error = provider.resolve("file:///archive").unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::Unimplemented));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Go filestore fixtures"]
+async fn archive_sqlite_pages() {
+    let directory = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let provider = HistoryProvider::register(&ArchivalTarget {
+        state: ARCHIVAL_ENABLED.into(),
+        provider: Some(ArchiverProvider {
+            filestore: Some(FilestoreArchiver {
+                file_mode: "0600".into(),
+                dir_mode: "0700".into(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(provider.resolve("s3://bucket/path").is_err());
+    assert!(provider.resolve("file://remote/path").is_err());
+    let cfg = Sql {
+        plugin_name: "sqlite".into(),
+        database_name: Uuid::new_v4().to_string(),
+        connect_attributes: [("mode".into(), "memory".into())].into(),
+        ..Default::default()
+    };
+    let factory = SqlFactory::new(&cfg, "test").await.unwrap();
+    let manager = ExecutionManager::new(
+        factory.new_execution_store().unwrap(),
+        Calls::new(RetryPolicy::NEVER, None),
+        Default::default(),
+    );
+    let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
+    let request = ArchiveRequest {
+        namespace_id: "ns",
+        workflow_id: "workflow/雪",
+        run_id: "run",
+        close_failover_version: 10,
+        next_event_id: 5,
+    };
+    let read = HistoryRequest {
+        namespace_id: request.namespace_id,
+        workflow_id: request.workflow_id,
+        run_id: request.run_id,
+        close_failover_version: None,
+        next_page_token: None,
+        page_size: 10,
+    };
+    let batches = read_history_page(&directory, &read).unwrap().batches;
+    assert_eq!(batches.len(), 3);
+    let output = directory.join("sqlite");
+    let uri = format!("file://{}", output.display());
+    for (index, batch) in batches.iter().enumerate() {
+        let append = AppendHistoryNodesRequest {
+            shard_id: 1,
+            is_new_branch: index == 0,
+            info: String::new(),
+            branch_token: branch.clone(),
+            events: batch.events.iter().cloned().map(Stored::new).collect(),
+            prev_transaction_id: index as i64,
+            transaction_id: index as i64 + 1,
+        };
+        manager.append_history_nodes(&append).await.unwrap();
+        let result = provider
+            .archive(&uri, &manager, &request, 1, branch.clone(), 1)
+            .await;
+        if index < 2 {
+            let error = result.unwrap_err();
+            assert!(matches!(error.kind(), ErrorKind::InvalidArgument));
+            assert!(!output.exists());
+        } else {
+            result.unwrap();
+        }
+    }
+    assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
+}

@@ -1,4 +1,5 @@
-use std::{io::ErrorKind, path::Path, sync::LazyLock};
+use std::path::{Path, PathBuf};
+use std::{io::ErrorKind, sync::LazyLock};
 
 use prost::{Message, Name};
 use prost_reflect::{DescriptorPool, DeserializeOptions, DynamicMessage, MessageDescriptor};
@@ -69,6 +70,30 @@ pub fn write_history(
     request: &ArchiveRequest<'_>,
     batches: &[History],
 ) -> Result<(), ServiceError> {
+    write_with_modes(directory, request, batches, 0o600, 0o777)
+}
+
+pub fn file_directory(uri: &str) -> Result<PathBuf, ServiceError> {
+    let invalid = || ServiceError::invalid_argument("URI is invalid");
+    let url = url::Url::parse(uri).map_err(|_| invalid())?;
+    if !uri.starts_with("file:///") || url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid());
+    }
+    let path = url.to_file_path().map_err(|_| invalid())?;
+    match path.metadata() {
+        Ok(info) if info.is_dir() => Ok(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(path),
+        _ => Err(invalid()),
+    }
+}
+
+pub fn write_with_modes(
+    directory: &Path,
+    request: &ArchiveRequest<'_>,
+    batches: &[History],
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
     let ids = [request.namespace_id, request.workflow_id, request.run_id];
     if directory.as_os_str().is_empty() || ids.contains(&"") || request.next_event_id == 0 {
         return Err(ServiceError::invalid_argument("invalid archive request"));
@@ -85,8 +110,19 @@ pub fn write_history(
         .map(|batch| DynamicMessage::decode(HISTORY.clone(), batch.encode_to_vec().as_slice()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?;
-    std::fs::create_dir_all(directory).map_err(internal)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
+    let mut directories = std::fs::DirBuilder::new();
+    let mut files = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        directories.mode(dir_mode);
+        files.permissions(std::fs::Permissions::from_mode(file_mode));
+    }
+    directories
+        .recursive(true)
+        .create(directory)
+        .map_err(internal)?;
+    let mut file = files.tempfile_in(directory).map_err(internal)?;
     serde_json::to_writer(&mut file, &messages).map_err(internal)?;
     file.persist(directory.join(format!("{}_{version}.history", prefix(ids))))
         .map_err(internal)?;

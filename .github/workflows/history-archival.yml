@@ -6,6 +6,9 @@ on:
       - evals/archival/**
       - rust/crates/temporal-common/src/archival.rs
       - rust/crates/temporal-common/tests/archival.rs
+      - rust/crates/temporal-persistence/src/archival.rs
+      - rust/crates/temporal-persistence/tests/archival.rs
+      - rust/crates/temporal-server/src/services/frontend/production.rs
       - .github/workflows/history-archival.yml
   workflow_dispatch:
 permissions:
@@ -39,6 +42,10 @@ jobs:
           test -s "$ARCHIVE_DIR/go.token"
           (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-common --test archival -- --ignored)
           test -s "$ARCHIVE_DIR/rust.token"
-          READ_RUST=yes compare
-          (cd rust && cargo fmt -p temporal-common --check)
+          READ_RUST=rust compare
+          (cd rust && cargo test --locked -p temporal-persistence --test archival -- --include-ignored)
+          test -d "$ARCHIVE_DIR/sqlite"
+          READ_RUST=sqlite compare
+          (cd rust && cargo fmt -p temporal-common -p temporal-persistence -p temporal-server --check)
           test -z "$(gofmt -l "$source")"
+          (cd rust && cargo check --locked -p temporal-server)
