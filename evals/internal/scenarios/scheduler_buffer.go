@@ -133,7 +133,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 							}
 							starts[k] = b
 						}
-						if b.RequestId != starts[k].RequestId || b.Attempt != []int32{1, -1}[k] {
+						if b.RequestId != starts[k].RequestId || b.Attempt != []int64{1, -1}[k] {
 							return fmt.Errorf("trigger %d ordering %v", n, i)
 						}
 					}
