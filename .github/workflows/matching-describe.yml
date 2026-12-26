@@ -9,6 +9,7 @@ on:
       - rust/crates/temporal-matching/src/handler.rs
       - rust/crates/temporal-matching/src/stats.rs
       - rust/crates/temporal-matching/src/workers.rs
+      - rust/crates/temporal-matching/Cargo.toml
       - evals/internal/cluster/matching_peer.go
       - go
   workflow_dispatch:
