@@ -156,6 +156,15 @@ func bootstrapTrust(ctx context.Context, local, remote *restoreCluster, id *admi
 	if err := bootstrapUpsert(ctx, local, remote, false, true, true); err != nil {
 		return err
 	}
+	// Observe both committed transitions even when Frontend transparently
+	// retries the writer whose compare-and-swap lost the first round.
+	if out, err := bootstrapSQL(ctx, `CREATE TABLE bootstrap_commits(version bigint primary key, data bytea);
+CREATE FUNCTION record_bootstrap() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO bootstrap_commits VALUES (NEW.version, NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER record_bootstrap AFTER UPDATE ON cluster_metadata_info FOR EACH ROW
+WHEN (NEW.cluster_name='standby') EXECUTE FUNCTION record_bootstrap();`).CombinedOutput(); err != nil {
+		return fmt.Errorf("commit observer: %s %w", out, err)
+	}
 	for _, operator := range []bool{false, true} {
 		if err := raceClusterPolicy(ctx, local, remote, id, operator); err != nil {
 			return err
@@ -233,22 +242,26 @@ func raceClusterPolicy(ctx context.Context, local, remote *restoreCluster, id *a
 	if err := lock.Wait(); err != nil {
 		return err
 	}
-	winner, loser := <-results, <-results
-	if winner.err != nil {
-		winner, loser = loser, winner
-	}
-	want := codes.Unavailable
-	if operator {
-		want = codes.Internal
-	}
-	fmt.Printf("two locked writers operator=%t winner enabled=%t result=%v loser=%v\n", operator, winner.enabled, winner.err, loser.err)
-	if winner.err != nil || status.Code(loser.err) != want {
-		return fmt.Errorf("unexpected race status %v %v", winner.err, loser.err)
+	first, second := <-results, <-results
+	fmt.Printf("two locked writers operator=%t results=%v,%v\n", operator, first.err, second.err)
+	if first.err != nil || second.err != nil || first.enabled == second.enabled {
+		return fmt.Errorf("unexpected race results: %v %v", first.err, second.err)
 	}
 	row, next, err := bootstrapDisk(ctx)
-	if err != nil || next != v+1 || row.ClusterId != id.ClusterId || row.ClusterAddress != remote.address || row.IsConnectionEnabled != winner.enabled || row.IsReplicationEnabled == winner.enabled {
-		return fmt.Errorf("race version %d→%d row %v: %v", v, next, row, err)
+	if err != nil || next != v+2 {
+		return fmt.Errorf("race version %d→%d: %v", v, next, err)
 	}
-	fmt.Printf("committed %s version %d→%d immutable ID %s\n", remote.name, v, next, row.ClusterId)
-	return bootstrapRows(ctx, local, remote, id, true, winner.enabled, !winner.enabled)
+	out, err := bootstrapSQL(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM bootstrap_commits WHERE version > %d ORDER BY version`, v)).CombinedOutput()
+	if err != nil || len(strings.Fields(string(out))) != 2 {
+		return fmt.Errorf("missing committed transitions: %v", err)
+	}
+	for i, payload := range strings.Fields(string(out)) {
+		raw, err := hex.DecodeString(payload)
+		var saved p.ClusterMetadata
+		if err != nil || proto.Unmarshal(raw, &saved) != nil || saved.ClusterId != id.ClusterId || saved.ClusterName != remote.name || saved.ClusterAddress != remote.address || saved.IsConnectionEnabled == saved.IsReplicationEnabled || (i == 0 && saved.IsConnectionEnabled == row.IsConnectionEnabled) || (i == 1 && !proto.Equal(&saved, row)) {
+			return fmt.Errorf("invalid committed transition %d: %v", i, &saved)
+		}
+		fmt.Printf("committed %s version %d immutable ID %s connection=%t replication=%t\n", remote.name, v+int64(i)+1, saved.ClusterId, saved.IsConnectionEnabled, saved.IsReplicationEnabled)
+	}
+	return bootstrapRows(ctx, local, remote, id, true, row.IsConnectionEnabled, row.IsReplicationEnabled)
 }
