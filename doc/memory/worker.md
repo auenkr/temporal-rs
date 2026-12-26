@@ -731,3 +731,34 @@ three controls each passed ten additional heartbeat retries. Full CI
 controls. Atomic reset 51862997689 passed 6/6 and divergent reset
 51863000824 passed 8/8 on separate refs at the same commit. Standalone
 CI 51861676808 also passed on `f3063cd0`.
+
+### History loss during heartbeat retry
+
+`94edf29b` includes `04cbaf5f` and `231759cc`. Dispatch `evals.yml` with
+`scenario=heartbeat_handoff` and `iterations=1`. Actions 51876693550 passed
+all eight Frontend, History and Matching combinations with Go Worker. Both
+baseline workflows stay on Go History. Each other combination runs one
+same-language restart and one language swap. The 16 workflows cover five
+Go → Go, four Rust → Rust, three Go → Rust and four Rust → Go recoveries.
+Restoring the original binary after each pair adds eight process changes
+that are excluded from the recovery counts.
+
+The Go SDK schedules a workflow on the normal queue. An isolated activity
+queue and direct WorkflowService calls let the probe retain both task tokens.
+After a fresh UUID heartbeat is acknowledged and visible on attempt one,
+the harness kills and reaps History without a shutdown flush. It checks the
+replacement executable, changed PID, increased range on the same PostgreSQL
+shard and unchanged next event ID. Attempt two must return the original
+heartbeat payload and a distinct token. A conflicting result on token one
+must return the pinned Go NotFound text while attempt two remains started
+with unchanged details. Only token two completes. The shared retry assertions
+check the typed result, HEARTBEAT failure, references and 11 contiguous events.
+
+The Go SDK maps the stale response to `*serviceerror.NotFound`. Inspect it
+with `errors.As` (51872853959). A graceful shutdown stalled in Go History
+on the Rust Frontend and Matching combination in 51874547108. The focused
+crash fixture exercises abrupt loss explicitly. It does not resolve or test
+that graceful shutdown issue. Other handoff scenarios retain their shutdown
+and ring removal checks. Separate SDK regression 51878651064 passed all
+144 samples across 16 service combinations without injected crashes.
+Full CI 51876696872 passed including all eight isolated Worker controls.
