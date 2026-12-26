@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -73,8 +74,8 @@ func requestCancellation(ctx context.Context, env *Env, req *historyservice.Comp
 	if closed {
 		want = "operation already completed"
 	}
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
-		return fmt.Errorf("conflicting cancellation expected %q: %v", want, err)
+	if serviceerror.ToStatus(err).Code() != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
+		return fmt.Errorf("conflicting cancellation expected %q: %T %v", want, err, err)
 	}
 	return nil
 }
