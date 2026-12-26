@@ -191,6 +191,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_query" {
+		selected = []scenarios.Scenario{scenarios.MatchingQuery}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
 	}
