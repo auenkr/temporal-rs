@@ -13,6 +13,7 @@ pub mod per_namespace;
 pub mod replicator;
 #[cfg(feature = "sdk")]
 pub mod reservation;
+pub mod restore_namespace;
 pub mod runtime;
 pub mod scanner;
 pub mod scheduler;

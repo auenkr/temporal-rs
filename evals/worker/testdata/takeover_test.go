@@ -41,6 +41,7 @@ import (
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/service/worker/restorenamespace"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
@@ -175,6 +176,8 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("namespace-restore", func(t *testing.T) { verifyRestore(t, ctx, cli, env.Namespace, namespaceID, rustCommand) })
 
 	schedule := func(interval time.Duration, notes string) *schedulepb.Schedule {
 		return &schedulepb.Schedule{
@@ -1448,4 +1451,154 @@ func evalController(ctx workflow.Context, args *wci.WorkerControllerInstanceWork
 	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
 		return controller.CheckWorkerControllerEnabledVersion
 	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return time.Hour }, args, &controller.Activities{})
+}
+
+// Hold each activity token outside the workflow workers. This proves a new
+// owner can consume the previous owner's commands without touching a namespace.
+func verifyRestore(t *testing.T, ctx context.Context, cli client.Client, namespace, namespaceID string, rustCommand func(...string) *exec.Cmd) {
+	for _, first := range []string{goScheduler, rustScheduler} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-failure-%t", first, fail), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				queue := fmt.Sprintf("restore-%s-%t", first, fail)
+				start := func(owner string) func() {
+					t.Helper()
+					if owner == goScheduler {
+						w := worker.New(cli, queue, worker.Options{Identity: owner, LocalActivityWorkerOnly: true})
+						w.RegisterWorkflowWithOptions(restorenamespace.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restorenamespace.WorkflowName})
+						if err := w.Start(); err != nil {
+							t.Fatal(err)
+						}
+						return w.Stop
+					}
+					cmd := rustCommand("--restore-only")
+					cmd.Env = append(cmd.Env, "TASK_QUEUE="+queue)
+					cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+					if err := cmd.Start(); err != nil {
+						t.Fatal(err)
+					}
+					return func() {
+						_ = cmd.Process.Kill()
+						_ = cmd.Wait()
+					}
+				}
+				second := rustScheduler
+				if first == rustScheduler {
+					second = goScheduler
+				}
+				stop := start(first)
+				defer func() { stop() }()
+				job := restorenamespace.RestoreJobInput{NamespaceID: namespaceID, RestoreID: queue, RestoreVersion: 9007199254740993}
+				id := restorenamespace.WorkflowID(namespaceID, queue)
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, restorenamespace.WorkflowName, job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input, err := sdk.PreferProtoDataConverter.ToPayloads(job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				poll := func(name string) []byte {
+					t.Helper()
+					task, err := cli.WorkflowService().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+						Namespace: namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Identity: "restore-probe",
+					})
+					if err != nil || task.GetActivityType().GetName() != name || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || !proto.Equal(task.GetInput(), input) || task.GetAttempt() != 1 {
+						t.Fatalf("expected %s: %v %v", name, task, err)
+					}
+					return task.TaskToken
+				}
+				token := poll(restorenamespace.RefreshExecutionsActivityName)
+				stop()
+				stop = func() {}
+				stop = start(second)
+				stats := restorenamespace.RefreshStats{TotalEstimate: 23, ProcessedCount: 21, SkippedCount: 3, RefreshStartTime: time.Unix(1700000000, 123456789).UTC()}
+				var got restorenamespace.RefreshStats
+				if fail {
+					cause := temporal.NewNonRetryableApplicationError("superseded", "RestoreSuperseded", nil)
+					if err := cli.CompleteActivity(ctx, token, nil, cause); err != nil {
+						t.Fatal(err)
+					}
+					var app *temporal.ApplicationError
+					if err := run.Get(ctx, &got); !errors.As(err, &app) || app.Type() != "RestoreSuperseded" || !app.NonRetryable() {
+						t.Fatalf("refresh failure: %v", err)
+					}
+				} else {
+					if err := cli.CompleteActivity(ctx, token, stats, nil); err != nil {
+						t.Fatal(err)
+					}
+					token = poll(restorenamespace.CompleteRestoreActivityName)
+					stop()
+					stop = func() {}
+					stop = start(first)
+					if err := cli.CompleteActivity(ctx, token, nil, nil); err != nil {
+						t.Fatal(err)
+					}
+					if err := run.Get(ctx, &got); err != nil || got != stats {
+						t.Fatalf("restore result: %+v %v", got, err)
+					}
+				}
+				history := &historypb.History{}
+				events := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var owners []string
+				activities, memos := 0, 0
+				wantStats, err := sdk.PreferProtoDataConverter.ToPayload(stats)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for events.HasNext() {
+					e, err := events.Next()
+					if err != nil {
+						t.Fatal(err)
+					}
+					history.Events = append(history.Events, e)
+					if e.GetWorkflowTaskFailedEventAttributes() != nil {
+						t.Fatal(e)
+					}
+					if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+						owners = append(owners, a.Identity)
+					}
+					if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+						activities++
+						r := a.RetryPolicy
+						if activities == 1 {
+							if a.StartToCloseTimeout.AsDuration() != 20*365*24*time.Hour || a.HeartbeatTimeout.AsDuration() != time.Minute || r.InitialInterval.AsDuration() != 10*time.Second || r.BackoffCoefficient != 1.7 || r.MaximumInterval.AsDuration() != 5*time.Minute {
+								t.Fatal(a)
+							}
+						} else if memos != 1 || a.StartToCloseTimeout.AsDuration() != time.Minute || a.HeartbeatTimeout.AsDuration() != 0 || r.InitialInterval.AsDuration() != time.Second || r.BackoffCoefficient != 2 || r.MaximumInterval.AsDuration() != time.Minute {
+							t.Fatal(a)
+						}
+					}
+					if a := e.GetWorkflowPropertiesModifiedEventAttributes(); a != nil {
+						memos++
+						if !proto.Equal(a.UpsertedMemo.Fields[restorenamespace.StatsMemoKey], wantStats) {
+							t.Fatal(a)
+						}
+					}
+				}
+				want := []string{first, second}
+				if !fail {
+					want = append(want, first)
+				}
+				if strings.Join(owners, ",") != strings.Join(want, ",") || activities != len(want)-1 || memos != len(want)-2 {
+					t.Fatalf("owners %v, activities %d, memos %d", owners, activities, memos)
+				}
+				replayer := worker.NewWorkflowReplayer()
+				replayer.RegisterWorkflowWithOptions(restorenamespace.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restorenamespace.WorkflowName})
+				if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
+					t.Fatal(err)
+				}
+				encoded, err := proto.Marshal(history)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := rustCommand("--replay")
+				cmd.Stdin = bytes.NewReader(encoded)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Rust restore replay: %v %s", err, out)
+				}
+			})
+		}
+	}
 }

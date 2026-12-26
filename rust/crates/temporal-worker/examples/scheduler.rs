@@ -147,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
     register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
 
     if env::args().nth(1).as_deref() == Some("--replay") {
+        temporal_worker::restore_namespace::register_workflow(&mut registry);
         let mut history = Vec::new();
         std::io::stdin().read_to_end(&mut history)?;
         let history = History::decode(&history[..])?;
@@ -194,6 +195,12 @@ async fn main() -> anyhow::Result<()> {
     let address = address.trim_start_matches("http://").to_owned();
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
+    if env::args().nth(1).as_deref() == Some("--restore-only") {
+        // The eval driver owns activity tasks so it can swap workflow owners at each boundary.
+        let mut restore = Registry::new();
+        temporal_worker::restore_namespace::register_workflow(&mut restore);
+        return serve(frontend, &namespace, restore).await;
+    }
     let history = HistoryServiceClient::connect(env::var("HISTORY_ADDRESS")?).await?;
     let activities = Activities {
         namespace_id: env::var("TEMPORAL_NAMESPACE_ID")?,
@@ -230,8 +237,16 @@ async fn main() -> anyhow::Result<()> {
         1000,
     );
     register_activities(&mut registry, Arc::new(activities));
+    serve(frontend, &namespace, registry).await
+}
+
+async fn serve(
+    frontend: worker::Frontend,
+    namespace: &str,
+    registry: Registry,
+) -> anyhow::Result<()> {
     let config = worker::WorkerConfig::new(
-        &namespace,
+        namespace,
         &env::var("TASK_QUEUE")?,
         &env::var("TEMPORAL_IDENTITY")?,
     );
