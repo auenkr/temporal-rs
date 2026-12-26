@@ -146,7 +146,8 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 		if err != nil {
 			return false
 		}
-		batches, err := codec.NewJSONPBEncoder().DecodeHistories(data)
+		encoder := codec.NewJSONPBEncoder()
+		batches, err := encoder.DecodeHistories(data)
 		if err != nil {
 			return false
 		}
@@ -162,6 +163,13 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 		wait("rejected retention transaction", attempted)
 	}
 	check(servers.CrashService("history"))
+	files, err := filepath.Glob(filepath.Join(dir, "*.history"))
+	check(err)
+	if len(files) != 1 || !verifyFile() {
+		t.Fatal("archive missing at crash boundary")
+	}
+	marker := time.Unix(1000, 0)
+	check(os.Chtimes(files[0], marker, marker))
 	if sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) != "1" {
 		t.Fatal("run deleted before handoff")
 	}
@@ -184,6 +192,11 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	})
 	if !verifyFile() {
 		t.Fatal("retry changed archived history")
+	}
+	info, err := os.Stat(files[0])
+	check(err)
+	if !info.ModTime().After(marker) {
+		t.Fatal("replacement History did not rewrite the archive")
 	}
 	for _, frontend := range []string{cluster.Go, cluster.Rust} {
 		if frontend == cluster.Rust {
