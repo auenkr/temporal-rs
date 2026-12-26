@@ -1073,7 +1073,7 @@ func verifyEmptyBatchHandoff(t *testing.T, ctx context.Context, cli client.Clien
 		}
 		if queue == rustQueue {
 			func() {
-				owner := worker.New(cli, queue, worker.Options{Identity: "go-batch-owner", DisableActivityWorker: true})
+				owner := worker.New(cli, queue, worker.Options{Identity: "go-batch-owner", DisableEagerActivities: true})
 				owner.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
 				if err := owner.Start(); err != nil {
 					t.Fatal(err)
