@@ -1,0 +1,6 @@
+matching.enableFairness:
+  - value: true
+matching.numTaskqueueWritePartitions:
+  - value: 2
+matching.numTaskqueueReadPartitions:
+  - value: 2

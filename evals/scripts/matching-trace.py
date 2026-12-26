@@ -55,8 +55,9 @@ def overlay(tmp):
 
 
 def report(results):
-    polls = os.environ['EVALS_SCENARIO'] == 'matching_polls'
-    dispatch = os.environ.get('EVALS_SCENARIO') == 'matching_dispatch'
+    focus = os.environ.get('EVALS_SCENARIO')
+    dispatch = focus in {'matching_dispatch', 'matching_stream'}
+    polls = focus == 'matching_polls'
     proto = (ROOT / 'go/proto/internal' / API).read_text()
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
     assert len(methods) == 44
@@ -124,9 +125,12 @@ def report(results):
                 assert direct == {code: n * iterations for code, n in counts.items()}, (method, direct)
         return
     if dispatch:
-        for method, caller in [('UpdateFairnessState', 'evals'), ('UpdateTaskQueueConfig', 'frontend'),
-                               ('AddActivityTask', 'history'), ('PollActivityTaskQueue', 'frontend')]:
-            assert ('matching_dispatch', caller, 'OK') in go[method].keys() & rust[method].keys(), method
+        required = [('UpdateTaskQueueConfig', 'frontend'), ('AddActivityTask', 'history'),
+                    ('PollActivityTaskQueue', 'frontend')]
+        if focus == 'matching_dispatch':
+            required.append(('UpdateFairnessState', 'evals'))
+        for method, caller in required:
+            assert (focus, caller, 'OK') in go[method].keys() & rust[method].keys(), method
         return
     if hosts:
         for calls in traces:
