@@ -240,7 +240,8 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
 					Namespace: env.Namespace, OperationId: id, RunId: run,
 				})
-				if err != nil || desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_STARTED || desc.GetInfo().GetOperationToken() != "async-token" {
+				info := desc.GetInfo()
+				if err != nil || info.GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING || info.GetState() != enumspb.PENDING_NEXUS_OPERATION_STATE_STARTED || info.GetOperationToken() != "async-token" || info.GetAttempt() != 1 {
 					return fmt.Errorf("Go readback of started operation: %v %v", desc, err)
 				}
 			}

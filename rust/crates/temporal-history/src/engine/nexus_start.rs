@@ -85,7 +85,9 @@ impl WorkflowApi {
                 let version = state.last_write_version()?;
                 lease.release()?;
                 let run_id = current.run_id;
-                if start_request_id == start.request_id || running && conflict == Conflict::UseExisting {
+                if start_request_id == start.request_id
+                    || running && conflict == Conflict::UseExisting
+                {
                     pointer.release()?;
                     return Ok(Response {
                         run_id,
