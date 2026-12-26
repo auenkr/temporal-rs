@@ -53,3 +53,38 @@ This tests quorum availability after ring convergence. It does not establish
 individual replica convergence, uninterrupted in-flight RPCs, behavior after
 loss of quorum or recovery across data centers. Run recovery_test.go only
 via matching-cassandra-recovery.yml on its own disposable runner.
+
+## Quorum loss and interrupted writes
+
+Actions 51943200270 and 51944738318 passed the recovery workflow. The latter
+verified 7515347dc, including formatting, Clippy, the original TTL and
+single-node cases, and TestQuorum. Use the pinned Go submodule and the
+isolated three-node runner. Go and Rust each maintain one session, write an
+independent version-1 metadata row and Matching member, and read both pairs.
+The fixture pauses all nodes, polls both Rust write futures to Pending and
+checks that both Go calls remain outstanding for 300 ms. It kills the two
+non-seeds, resumes the seed, and waits for one up and two down. This checks
+pending client calls without claiming every coordinator received a request.
+
+Once down, both stores returned Unavailable for metadata and membership reads,
+conditional saves and membership upserts. Go reported unsatisfied LOCAL_SERIAL
+or LOCAL_QUORUM. Rust reported a broken connection pool. The shared error
+category does not demonstrate identical driver behavior. Interrupted Rust
+writes reported connection resets (Unavailable) in both runs. Go's conditional
+save returned TimeoutError twice. Its membership write returned Unavailable
+on reset in the first run and TimeoutError in the second. Different coordinator
+selection and transport failures prevent inferring a one-to-one error mapping.
+
+After all three nodes rejoined, both clients compared both metadata blobs,
+versions and member ports before any application retry. In 51943200270 all
+four values remained original. In 51944738318 both versions remained 1,
+but the timed-out Go upsert was visible at 4102. Rust's member remained at
+4201. The fixture skipped the visible Go upsert and retried only both CAS
+operations and the Rust member update. Both clients then read version 2
+for both rows and ports 4102 and 4202. No outage-only port was observed.
+
+A failed write can be visible after recovery. Read before retrying and
+reconcile each key independently. These are quorum snapshots after ring
+convergence, not a guarantee against delayed hints or unresolved Paxos
+proposals. No same-coordinator comparison, replica-by-replica inspection,
+production retry policy or multi-DC failover was tested.
