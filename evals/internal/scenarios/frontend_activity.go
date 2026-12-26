@@ -47,7 +47,7 @@ var FrontendActivity = Scenario{Name: "frontend_activity", Once: true, Run: func
 			return fmt.Errorf("%s: %w", outcome, err)
 		}
 	}
-	return nil
+	return standaloneActivityChecks(ctx, api, e.Namespace)
 }}
 
 func activityValidation(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
