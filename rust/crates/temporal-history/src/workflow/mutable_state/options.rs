@@ -57,6 +57,7 @@ impl MutableState {
         for options in &attributes.workflow_update_options {
             self.attach_request_to_update(
                 event,
+                &options.update_id,
                 &options.attached_request_id,
                 &options.attached_completion_callbacks,
             )?;

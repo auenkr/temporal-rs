@@ -1,6 +1,7 @@
 //! Persisted callback components and guarded lifecycle transactions.
 
 mod mutation;
+mod update;
 pub use mutation::CallbackEvent;
 pub(super) use mutation::destination;
 
@@ -41,7 +42,11 @@ impl MutableState {
     /// The original blob, including all unknown fields, stays in the mutable state.
     pub fn workflow_callback(&self, key: &str) -> Result<Option<Stored<CallbackState>>> {
         let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
-        let Some(node) = self.chasm_nodes.get(&path) else {
+        self.callback_at(&path)
+    }
+
+    fn callback_at(&self, path: &str) -> Result<Option<Stored<CallbackState>>> {
+        let Some(node) = self.chasm_nodes.get(path) else {
             return Ok(None);
         };
         let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
@@ -62,11 +67,10 @@ impl MutableState {
         if info.type_id != generate_type_id("callback.invoke") {
             return Err(Error::NotPorted("unknown callback task"));
         }
-        let [collection, key] = info.path.as_slice() else {
-            return Err(Error::NotPorted("nested callback path"));
-        };
-        if collection != "Callbacks" {
-            return Err(Error::NotPorted("unknown callback collection"));
+        match info.path.as_slice() {
+            [collection, _] if collection == "Callbacks" => {}
+            [updates, _, collection, _] if updates == "Updates" && collection == "Callbacks" => {}
+            _ => return Err(Error::NotPorted("unknown callback collection")),
         }
         let path = temporal_chasm::path::encode(&info.path, true)?;
         let Some(node) = self.chasm_nodes.get(&path) else {
@@ -100,7 +104,7 @@ impl MutableState {
         };
         let task: InvocationTask = decode(&task_blob(data)?).map_err(invalid)?;
         let state = self
-            .workflow_callback(key)?
+            .callback_at(&path)?
             .ok_or_else(|| invalid("missing callback"))?;
         Ok(
             if state.status == CallbackStatus::Scheduled as i32 && state.attempt == task.attempt {

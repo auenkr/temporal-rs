@@ -90,7 +90,7 @@ fn logical(state: &CallbackState, vt: VersionedTransition) -> Result<Logical> {
     Ok(task)
 }
 
-fn validate_tasks(attrs: &ChasmComponentAttributes, state: &CallbackState) -> Result<()> {
+pub(super) fn validate_tasks(attrs: &ChasmComponentAttributes, state: &CallbackState) -> Result<()> {
     if (state.status() == CallbackStatus::BackingOff) != state.next_attempt_schedule_time.is_some()
     {
         return Err(unsupported());
@@ -143,8 +143,13 @@ impl MutableState {
         {
             return Err(invalid("callback transaction must start clean"));
         }
-        let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
-        let state = self.checked_callback(key)?;
+        let path = match &event {
+            CallbackEvent::Succeeded { task, .. } | CallbackEvent::Failed { task, .. } => {
+                temporal_chasm::path::encode(&task.path, true)?
+            }
+            _ => temporal_chasm::path::encode(&["Callbacks", key], true)?,
+        };
+        let state = self.checked_callback_path(&path)?;
         let node = self.chasm_nodes[&path].clone();
         let changed = self.apply_callback_event(key, path, event, workflow_task, state, node)?;
         if changed {
@@ -153,13 +158,14 @@ impl MutableState {
         Ok(changed)
     }
 
-    pub(crate) fn checked_callback(&self, key: &str) -> Result<Stored<CallbackState>> {
-        self.checked_callbacks()?
-            .remove(key)
-            .ok_or_else(unsupported)
+    pub(crate) fn checked_callback_path(&self, path: &str) -> Result<Stored<CallbackState>> {
+        self.checked_callbacks()?.remove(path).ok_or_else(unsupported)
     }
 
     fn checked_callbacks(&self) -> Result<BTreeMap<String, Stored<CallbackState>>> {
+        if self.chasm_nodes.contains_key("Updates") {
+            return self.checked_update_callbacks();
+        }
         let mut callbacks = BTreeMap::new();
         let root = self.chasm_nodes.get("").ok_or_else(unsupported)?;
         let map = self.chasm_nodes.get("Callbacks").ok_or_else(unsupported)?;
@@ -218,12 +224,12 @@ impl MutableState {
                 return Err(unsupported());
             };
             validate_tasks(attrs, &state)?;
-            callbacks.insert(key.clone(), state);
+            callbacks.insert(path.clone(), state);
         }
         Ok(callbacks)
     }
 
-    fn apply_callback_event(
+    pub(super) fn apply_callback_event(
         &mut self,
         key: &str,
         path: String,
@@ -265,7 +271,8 @@ impl MutableState {
                 state.next_attempt_schedule_time = None;
             }
             CallbackEvent::Failed { task, at, .. } | CallbackEvent::Succeeded { task, at } => {
-                if task.path.get(1).map(String::as_str) != Some(key)
+                if task.path.last().map(String::as_str) != Some(key)
+                    || temporal_chasm::path::encode(&task.path, true)? != path
                     || self.validate_callback_invocation(task)? != Validation::Current
                 {
                     return Ok(false);
@@ -343,7 +350,7 @@ impl MutableState {
             let info = ChasmTaskInfo {
                 component_initial_versioned_transition: initial,
                 component_last_update_versioned_transition: last,
-                path: vec!["Callbacks".into(), key.into()],
+                path: temporal_chasm::path::decode(&path)?,
                 type_id: t.type_id,
                 data: t.data.clone(),
                 archetype_id,
@@ -421,8 +428,8 @@ impl MutableState {
         {
             return Err(unsupported());
         }
-        for (key, cb) in callbacks {
-            let path = temporal_chasm::path::encode(&["Callbacks", &key], true)?;
+        for (path, cb) in callbacks {
+            let key = temporal_chasm::path::decode(&path)?.pop().ok_or_else(unsupported)?;
             let node = self.chasm_nodes[&path].clone();
             self.apply_callback_event(&key, path, CallbackEvent::Schedule, true, cb, node)?;
         }
@@ -455,11 +462,11 @@ impl MutableState {
         if first > now {
             return Err(Error::unavailable("callback timer not due"));
         }
-        for (key, cb) in callbacks {
+        for (path, cb) in callbacks {
             if due(&cb).is_none_or(|at| at > now) {
                 continue;
             }
-            let path = temporal_chasm::path::encode(&["Callbacks", &key], true)?;
+            let key = temporal_chasm::path::decode(&path)?.pop().ok_or_else(unsupported)?;
             let node = self.chasm_nodes[&path].clone();
             let event = CallbackEvent::Resume {
                 attempt: cb.attempt,

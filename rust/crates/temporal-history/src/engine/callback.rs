@@ -46,7 +46,7 @@ fn invocation(task: &Task) -> Result<(&Chasm, &str)> {
     let key = callback
         .info
         .path
-        .get(1)
+        .last()
         .ok_or_else(|| Error::invalid_argument("missing callback key"))?;
     Ok((callback, key))
 }
@@ -89,7 +89,7 @@ impl WorkflowApi {
         &self,
         task: &Task,
     ) -> Result<Option<CallbackInvocation>> {
-        let (outbound, key) = invocation(task)?;
+        let (outbound, _) = invocation(task)?;
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
@@ -102,7 +102,8 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(None);
         }
-        let cb = state.checked_callback(key)?;
+        let path = temporal_chasm::path::encode(&outbound.info.path, true)?;
+        let cb = state.checked_callback_path(&path)?;
         let Some(Variant::Nexus(nexus)) = cb.callback.as_ref().and_then(|c| c.variant.as_ref())
         else {
             return Err(Error::NotPorted("callback variant"));
@@ -112,21 +113,47 @@ impl WorkflowApi {
             shard_id: shard.shard_id(),
             shard_uuid: shard.owner().to_owned(),
         };
-        let event = loader.completion_event(state).await?;
-        let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) =
-            &event.attributes
-        else {
-            return Err(Error::NotPorted("non-successful callback completion"));
+        let update = outbound.info.path.len() == 4;
+        let event = if update {
+            use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+            let id = &outbound.info.path[1];
+            let info = state.execution_info().update_infos.get(id);
+            let Some(Value::Completion(pointer)) = info.and_then(|info| info.value.as_ref()) else {
+                return Err(Error::NotPorted("callback without update completion"));
+            };
+            loader.event(state, pointer.event_id, pointer.event_batch_id).await?
+        } else {
+            loader.completion_event(state).await?
         };
-        let payloads = completed
-            .result
-            .as_ref()
+        let (result, failure) = match &event.attributes {
+            Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) if !update => {
+                (completed.result.as_ref(), None)
+            }
+            Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed)) if update => {
+                use temporal_proto::temporal::api::update::v1::outcome::Value;
+                if completed.meta.as_ref().map(|meta| &meta.update_id) != outbound.info.path.get(1) {
+                    return Err(Error::internal("update callback completion ID mismatch"));
+                }
+                match completed.outcome.as_ref().and_then(|outcome| outcome.value.as_ref()) {
+                    Some(Value::Success(result)) => (Some(result), None),
+                    Some(Value::Failure(failure)) => (None, Some((false, failure.clone()))),
+                    None => return Err(Error::internal("missing update callback outcome")),
+                }
+            }
+            _ => return Err(Error::NotPorted("non-successful callback completion")),
+        };
+        let payloads = result
             .map(|p| p.payloads.as_slice())
             .unwrap_or_default();
         // Nexus has a single return value even when a workflow returns several.
         let execution = state.execution_state();
         let updated = EventType::WorkflowExecutionOptionsUpdated as i32;
-        let reference = if execution
+        let reference = if update {
+            Reference::RequestIdRef(RequestIdReference {
+                request_id: cb.request_id.clone(),
+                event_type: EventType::WorkflowExecutionUpdateAccepted as i32,
+            })
+        } else if execution
             .request_ids
             .get(&cb.request_id)
             .is_some_and(|info| info.event_type == updated)
@@ -180,7 +207,7 @@ impl WorkflowApi {
                     temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link),
                 ),
             },
-            failure: None,
+            failure,
             start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
             close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
             url: nexus.url.clone(),
@@ -242,7 +269,8 @@ impl WorkflowApi {
                 let policy = Exponential::new(settings.callback_retry_initial)
                     .maximum(settings.callback_retry_max)
                     .expiration(Duration::ZERO);
-                let cb = state.checked_callback(key)?;
+                let path = temporal_chasm::path::encode(&task.path, true)?;
+                let cb = state.checked_callback_path(&path)?;
                 let attempts = u32::try_from(cb.attempt)
                     .map_err(|_| Error::internal("negative callback attempt"))?
                     + 1;

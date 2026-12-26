@@ -111,10 +111,20 @@ async fn admit(
     }
     if !request.completion_callbacks.is_empty() && state.stores_update_callbacks() {
         let update = registry.find(&StoredUpdates { state, events }, id).await;
-        return match update {
-            Some(update) if update.is_completed() => Ok((update, None)),
-            _ => Err(Error::NotPorted("update completion callbacks")),
-        };
+        let pending = registry.in_flight_callbacks()?;
+        if let Some(update) = update {
+            if update.is_completed()
+                || state.has_update_attachment(id, &request.request_id)?
+                || pending.iter().any(|item| item.update_id == id && item.request_id == request.request_id)
+            {
+                return Ok((update, None));
+            }
+            return Err(Error::NotPorted("additional update callback registration"));
+        }
+        if !pending.is_empty() {
+            return Err(Error::NotPorted("concurrent update callback registration"));
+        }
+        state.validate_update_registration(request)?;
     }
     let (update, existed) = registry
         .find_or_create(&StoredUpdates { state, events }, id)

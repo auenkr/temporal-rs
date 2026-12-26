@@ -75,7 +75,7 @@ impl MutableState {
         self.set_update(update_id, value, request);
         self.cache_event(event);
         match request {
-            Some(request) => self.attach_update_request(event, request),
+            Some(request) => self.attach_update_request(event, update_id, request),
             None => Ok(()),
         }
     }
@@ -108,7 +108,7 @@ impl MutableState {
         self.set_update(&attributes.protocol_instance_id, value, request);
         self.cache_event(event);
         match request {
-            Some(request) => self.attach_update_request(event, request),
+            Some(request) => self.attach_update_request(event, &attributes.protocol_instance_id, request),
             None => Ok(()),
         }
     }
@@ -149,7 +149,7 @@ impl MutableState {
         });
         self.set_update(update_id, value, None);
         self.cache_event(event);
-        Ok(())
+        self.schedule_update_callbacks(update_id)
     }
 
     pub(in crate::workflow) fn updates_by_event(&self) -> Vec<(&str, &UpdateInfo)> {
@@ -184,18 +184,22 @@ impl MutableState {
         self.updated_updates.insert(update_id.to_owned());
     }
 
-    fn attach_update_request(&mut self, event: &HistoryEvent, request: &Request) -> Result<()> {
-        self.attach_request_to_update(event, &request.request_id, &request.completion_callbacks)
+    fn attach_update_request(&mut self, event: &HistoryEvent, id: &str, request: &Request) -> Result<()> {
+        self.attach_request_to_update(event, id, &request.request_id, &request.completion_callbacks)
     }
 
     pub(super) fn attach_request_to_update(
         &mut self,
         event: &HistoryEvent,
+        id: &str,
         request_id: &str,
         callbacks: &[Callback],
     ) -> Result<()> {
         if !callbacks.is_empty() && self.stores_update_callbacks() {
-            return Err(Error::NotPorted("completion callbacks of workflow updates"));
+            self.register_update_callbacks(event, id, request_id, callbacks)?;
+            if !self.settings.mirror_update_callback_ids || self.has_request_id(request_id) {
+                return Ok(());
+            }
         }
         if !request_id.is_empty() {
             self.attach_request_id(request_id, event.event_type(), event.event_id);
