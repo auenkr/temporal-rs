@@ -391,6 +391,7 @@ impl MatchingService for Handler {
     ) -> Result<Response<PollWorkflowTaskQueueResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
+            let incoming = incoming_poll()?;
             let poll = r
                 .poll_request
                 .ok_or_else(|| Status::invalid_argument("missing poll request"))?;
@@ -416,7 +417,7 @@ impl MatchingService for Handler {
             };
             match self
                 .engine
-                .poll(p, meta, Poll::Workflow(poll), incoming().call())
+                .poll(p, meta, Poll::Workflow(poll), incoming.call())
                 .await?
             {
                 Some(StartedTask::Workflow(r)) => Ok(Response::new(*r)),
@@ -475,6 +476,7 @@ impl MatchingService for Handler {
     ) -> Result<Response<PollActivityTaskQueueResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
+            let incoming = incoming_poll()?;
             let poll = r
                 .poll_request
                 .ok_or_else(|| Status::invalid_argument("missing poll request"))?;
@@ -500,7 +502,7 @@ impl MatchingService for Handler {
             };
             match self
                 .engine
-                .poll(p, meta, Poll::Activity(poll), incoming().call())
+                .poll(p, meta, Poll::Activity(poll), incoming.call())
                 .await?
             {
                 Some(StartedTask::Activity(r)) => Ok(Response::new(*r)),
@@ -965,6 +967,14 @@ impl Incoming {
     fn call(&self) -> CallContext {
         self.call.clone()
     }
+}
+
+fn incoming_poll() -> Result<Incoming, Status> {
+    let request = incoming();
+    if request.call.deadline.is_none() {
+        return Err(Status::invalid_argument("Context timeout is not set."));
+    }
+    Ok(request)
 }
 
 fn incoming() -> Incoming {

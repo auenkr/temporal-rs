@@ -28,10 +28,30 @@ pub struct OutstandingPoll<'a> {
 
 impl OutstandingPolls {
     pub fn register<'a>(&'a self, key: &'a str, cancel: &CancellationToken) -> OutstandingPoll<'a> {
+        self.track(key, cancel, false)
+    }
+
+    pub fn register_latest<'a>(
+        &'a self,
+        key: &'a str,
+        cancel: &CancellationToken,
+    ) -> OutstandingPoll<'a> {
+        self.track(key, cancel, true)
+    }
+
+    fn track<'a>(
+        &'a self,
+        key: &'a str,
+        cancel: &CancellationToken,
+        replace: bool,
+    ) -> OutstandingPoll<'a> {
         let mut state = lock(&self.0);
         let id = state.next;
         state.next += 1;
         let polls = state.polls.entry(key.to_owned()).or_default();
+        if replace {
+            polls.clear();
+        }
         polls.insert(id, cancel.clone());
         OutstandingPoll {
             polls: self,
@@ -70,6 +90,23 @@ impl Drop for OutstandingPoll<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_poller_id_only_cancels_the_latest_poll() {
+        let polls = OutstandingPolls::default();
+        let workers = OutstandingPolls::default();
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let _first = polls.register_latest("poll", &first);
+        let _worker = workers.register("worker", &first);
+        let _second = polls.register_latest("poll", &second);
+        assert_eq!(polls.cancel("poll"), 1);
+        assert_eq!(polls.cancel("poll"), 0);
+        assert!(second.is_cancelled());
+        assert!(!first.is_cancelled());
+        assert_eq!(workers.cancel("worker"), 1);
+        assert!(first.is_cancelled());
+    }
 
     #[test]
     fn polls_can_share_a_key() {
