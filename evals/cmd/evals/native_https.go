@@ -47,7 +47,7 @@ func nativeHTTPS(ctx context.Context, env []string) error {
 		return err
 	}
 	cfg := &tls.Config{RootCAs: roots, ServerName: "server.nexus.test", Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-	var id string
+	var id, clusterID string
 	for _, impl := range []string{"GO_SERVER", "NAMESPACE_FRONTEND"} {
 		cmd, err := c.launch(ctx, os.Getenv(impl), impl, "frontend")
 		if err != nil {
@@ -55,7 +55,7 @@ func nativeHTTPS(ctx context.Context, env []string) error {
 		}
 		err = probeNativeHTTPS(ctx, impl, cfg, bad, &id)
 		if err == nil {
-			err = rotateListener(ctx, impl, cfg, dir)
+			err = rotateListener(ctx, impl, cfg, dir, &clusterID)
 		}
 		if err = errors.Join(err, stopRestoreServer(cmd)); err != nil {
 			return err

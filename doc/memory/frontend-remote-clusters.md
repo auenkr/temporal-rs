@@ -36,3 +36,53 @@ Go job `160785879565` uploaded `bootstrap-trace-bootstrap-go` (17933750893). Rus
 | Operator RemoveRemoteCluster | 1 | 1 FailedPrecondition, 2 NotFound | 1 | 1 FailedPrecondition, 2 NotFound |
 | Admin AddOrUpdateRemoteCluster | 7 | 9 InvalidArgument, 3 Unavailable | 3 | 1 InvalidArgument |
 | Admin RemoveRemoteCluster | 2 | 1 FailedPrecondition | 2 | 1 FailedPrecondition |
+
+## Direct public gRPC listener rotation
+
+Actions 52003865728, job 160790199050, passed on first attempt at
+`9926b5ffdf96f64d812d70a32645dc61d9c792cb`. Dispatch `namespace-smoke.yml`
+with `nexus_tls=true` and `global_restore=false`. The native HTTPS step
+runs the production Go and Rust Frontends in turn on the same PostgreSQL
+namespace database. It now covers direct public gRPC at 127.0.0.1:7233
+alongside HTTP/1.1 and HTTP/2 at 7243. No gateway or remote peer is in
+this path. The listener phase starts only Frontend. This is a transport
+comparison, separate from the outbound discovery and multi-cluster tests.
+
+The runner issues two one-day CA, server and client generations under
+RUNNER_TEMP. A symlink rename publishes the complete replacement with a
+500ms refresh interval. Each WorkflowService/GetClusterInfo call checked
+h2, a verified chain, exact expected leaf DER, destination and the same
+nonempty cluster ID across both processes. Initial and post-refresh calls
+used the same socket (Go 53016, Rust 53078) and original leaf with redials
+disallowed. Fresh and subsequent reconnects used the replacement leaf
+(Go 53034 and 53074, Rust 53112 and 53144). Both rejected the wrong DNS
+name and stale server trust with typed x509 errors. Omitting the client
+certificate produced the certificate-required alert. Forcing the old client
+while trusting the new server produced the unknown-CA alert. Read the TLS
+alert before sending application data to avoid masking a TLS 1.3 rejection.
+No production change was required. This covers complete valid replacements,
+not partial key writes or long-lived streaming RPCs.
+
+## Staged public listener replacement and in-flight RPC
+
+Actions 52004765270 job 160793057093 passed first attempt on
+`cdff075caef8ad88aa82478ff140291b5724c0ed` with the same `namespace-smoke.yml`
+selector (`nexus_tls=true`, `global_restore=false`) against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and production Rust Frontend.
+The disposable replacement leaf and CA were published with the previous
+key, then the key was truncated halfway. Each stage required two new
+server log entries reporting failed certificate loads before fresh gRPC
+clients on 7233 verified the original leaf and cluster ID. Both listeners
+rejected the replacement client with unknown CA throughout these failures.
+Completing the generation restored fresh mTLS with the replacement leaf
+and rejected the previous client. Established sockets retained the old
+leaf (Go 56548, Rust 56658) with reconnect disabled. HTTPS checks on 7243
+also passed after recovery. No runtime change was needed.
+
+A single grpc.health.v1.Health/Watch for WorkflowService received SERVING
+before staging, stayed open through both failed stages and recovery, then
+ended with Canceled only after explicit client cancellation (Go 3.044s,
+Rust 3.126s). This checks an outstanding server stream and concurrent
+GetClusterInfo calls on the same connection. It does not measure extended
+idle expiry or replication stream behavior. Keep the invalid generations
+under RUNNER_TEMP and out of the uploaded logs directory.
