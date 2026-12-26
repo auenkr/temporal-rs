@@ -7,10 +7,9 @@ use temporal_common::metrics::{Handler, tags};
 use temporal_common::primitives::service;
 use temporal_common::quotas::calculator::{QuotaLogger, cluster_aware_quota};
 use temporal_config::{Cassandra, Config, DataStore, Persistence, Sql};
-use temporal_matching_cassandra::CassandraFactory;
-use temporal_persistence::store::DataStoreFactory;
 use temporal_dynamicconfig::keys::{self, DynamicRateLimitingParams};
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, Setting};
+use temporal_matching_cassandra::CassandraFactory;
 use temporal_membership::{ServiceName, ServiceResolver};
 use temporal_persistence::manager::xdc_cache::EventsBlobCache;
 use temporal_persistence::manager::{
@@ -19,6 +18,7 @@ use temporal_persistence::manager::{
 };
 use temporal_persistence::sql::db::{Db, Dialect};
 use temporal_persistence::sql::{DbKind, SqlFactory, connect};
+use temporal_persistence::store::DataStoreFactory;
 
 const XDC_CACHE_TTL: Duration = Duration::from_secs(20);
 
@@ -37,7 +37,10 @@ pub(super) fn cluster_name(config: &Config) -> &str {
         .map_or("", |c| c.current_cluster_name.as_str())
 }
 
-enum MainStore<'a>{Sql(&'a Sql),Cassandra(&'a Cassandra)}
+enum MainStore<'a> {
+    Sql(&'a Sql),
+    Cassandra(&'a Cassandra),
+}
 
 fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
     let unsupported = |what| Err(format!("not implemented in the Rust server: {what}"));
@@ -48,7 +51,8 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
         }) => unsupported("faultInjection of a data store"),
         Some(DataStore { sql: Some(sql), .. }) => Ok(MainStore::Sql(sql)),
         Some(DataStore {
-            cassandra: Some(settings), ..
+            cassandra: Some(settings),
+            ..
         }) => Ok(MainStore::Cassandra(settings)),
         _ => unsupported("custom data stores"),
     }
@@ -56,12 +60,19 @@ fn main_store(config: &Persistence) -> Result<MainStore<'_>, String> {
 
 /// Fails if a database has an older schema than this server needs. Returns the main database, which is
 /// closed already unless it is SQLite.
-pub(super) async fn verify_versions(config: &Persistence,names:&[ServiceName]) -> Result<Option<Arc<Db>>, String> {
-    let main=match main_store(config)? {
-        MainStore::Sql(sql)=>Some(verify_version(DbKind::Main,sql).await?),
-        MainStore::Cassandra(settings)=>{
-            if names!=[ServiceName::Matching] {return Err("Cassandra is supported only in a Matching-only process".into());}
-            temporal_matching_cassandra::connect(settings).await.map_err(|error|error.to_string())?;
+pub(super) async fn verify_versions(
+    config: &Persistence,
+    names: &[ServiceName],
+) -> Result<Option<Arc<Db>>, String> {
+    let main = match main_store(config)? {
+        MainStore::Sql(sql) => Some(verify_version(DbKind::Main, sql).await?),
+        MainStore::Cassandra(settings) => {
+            if names != [ServiceName::Matching] {
+                return Err("Cassandra is supported only in a Matching-only process".into());
+            }
+            temporal_matching_cassandra::connect(settings)
+                .await
+                .map_err(|error| error.to_string())?;
             None
         }
     };
@@ -139,18 +150,22 @@ async fn factory(
     options: ExecutionOptions,
 ) -> Result<ManagerFactory, String> {
     let cluster = cluster_name(config);
-    let stores:Arc<dyn DataStoreFactory>=match main_store(&config.persistence)? {
-        MainStore::Sql(sql)=>Arc::new(SqlFactory::new(sql,cluster).await.map_err(|error|error.to_string())?),
-        MainStore::Cassandra(settings)=>Arc::new(CassandraFactory::new(temporal_matching_cassandra::connect(settings).await.map_err(|error|error.to_string())?)),
+    let stores: Arc<dyn DataStoreFactory> = match main_store(&config.persistence)? {
+        MainStore::Sql(sql) => Arc::new(
+            SqlFactory::new(sql, cluster)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        MainStore::Cassandra(settings) => Arc::new(CassandraFactory::new(
+            temporal_matching_cassandra::connect(settings)
+                .await
+                .map_err(|error| error.to_string())?,
+        )),
     };
     let metrics = interceptor.metrics.clone();
     let calls = Calls::new(RetryPolicy::default(), Some(Arc::new(interceptor)));
     Ok(ManagerFactory::new(
-        stores,
-        cluster,
-        calls,
-        options,
-        metrics,
+        stores, cluster, calls, options, metrics,
     ))
 }
 

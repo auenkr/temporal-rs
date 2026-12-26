@@ -1,4 +1,4 @@
-# Matching Cassandra leases
+# Matching Cassandra persistence
 
 Base `150e81c03fb8327e3cb69c3ed53b8516bca6bffa`, pinned Go
 `6f1263af4e13f70502187053004d4680d582e043`. Go's client factory includes
@@ -6,12 +6,17 @@ Cassandra by default, or with `temporal_with_cassandra` in a `temporal_minimal`
 build. `NewTaskStore` and `NewFairTaskStore` select different tables on the
 same session. They are not fallback replicas of one another.
 
-Rust `temporal-server/src/startup/persistence.rs` rejects Cassandra as a main
-store before starting Matching. The SQL connector supports `postgres12`,
-`postgres12_pgx`, `mysql8` and `sqlite`. Parsing a Cassandra config or finding
-its keyspace in cluster config does not imply support. Do not enable the
-server backend until task and user-data rows, shared namespace/cluster stores,
-schema checks and connection settings are available.
+`temporal-server/src/startup/persistence.rs` restricts a Cassandra main
+store to a Matching-only service selection. Other services must be Go in
+this fixture. Visibility is independent (PostgreSQL in the comparison).
+The Matching factory supplies task stores, namespace metadata, cluster
+metadata and membership, Nexus endpoints and the namespace replication
+queue. It does not provide execution, shard or history queue-v2 storage.
+The connector checks `schema_version.curr_version` against Go's 1.13,
+uses local quorum and local serial, and rejects non-default discovery,
+datacenter, pool limits, other consistency levels, a separate write timeout,
+TLS, address translation and allowed-authenticator filters. It is not a
+drop-in replacement for arbitrary production Cassandra configurations.
 
 `temporal-matching-cassandra` implements the lease part of `TaskStore` against
 a supplied session with a selected keyspace. Matching takeover reads the
@@ -20,15 +25,40 @@ the previous range as fence. Metadata lives at type 1, ID -12345, pass 0 on
 `tasks_v2` only. `tasks` sticky renewal also refreshes the primary-key row
 marker and metadata together with a TTL in a conditional batch. No TTL is
 applied on creation or to fairness renewals. Listing queues returns Unavailable
-as in Go. Task rows and user-data APIs explicitly return Unimplemented. LWT
+as in Go. LWT
 conflicts match the error class but not all driver-dependent previous columns.
 
-`matching-cassandra.yml` uses a disposable single-node Cassandra and the two
-tables from the pinned Go schema. The Go control and Rust example use their
+`matching-cassandra.yml` uses a disposable single-node Cassandra and tables
+from the pinned Go schema. The Go control and Rust example use their
 respective task managers and serializers. Same keys, distinct initial ranges
 exercise isolation, normal/sticky handoff, duplicate create, stale renewal and
 delete, Rust-created queues and deletion. Check TTL on range, payload and
 encoding after creation and each implementation's renewal. An exclusive worker
 assignment must survive with no TTL, even with an expiry in the protobuf.
-No Rust service other than Matching
-is involved; these are backend comparisons, not a running cluster swap.
+
+Task row type is the subqueue shifted left two bits. Task writes and the
+range guard are one conditional batch, including metadata only when
+requested. Classic expiry rounds up to whole seconds (minimum 1, omit above
+315360000); fair rows have no TTL. Classic completion rejects a range
+condition, matching the Go API: it is **not** fenced. Fair completion can
+atomically fence a `(type,pass,task_id)` range tombstone. Both return -1
+instead of a delete count. Page tokens are opaque Cassandra paging states,
+not IDs. The control reads one page each in Go, Rust, then Go, and starts
+a second Rust process after Go has taken ownership back.
+
+Queue user data is partitioned by namespace, using an empty build ID for
+the versioned row. Build mappings and versions commit together. Conflict
+versions come from the failed conditional batch, not a later read. Nexus
+uses partition 0 and a nil UUID status row to fence endpoint writes.
+Replication uses queue 1 and DLQ -1, with both the legacy ack map and JSON
+metadata. Message IDs can be reused after the queue empties, so deletion
+of previously read DLQ entries compares payload and encoding as well as ID.
+
+The separate cluster job runs on manual dispatch or a branch push tagged
+`[cluster]`. `evals/matching/cassandra.sh` installs independent keyspaces
+and visibility databases for all-Go and Rust-Matching runs. The harness
+uses a copy of the pinned embedded template with only its main PostgreSQL
+store replaced by Cassandra. It checks process identity, workflow and
+activity completion, Matching restart and restart with persisted backlog.
+An isolated manager comparison is not evidence of a service swap. The
+single-node fixture does not prove multi-DC consistency or failover.
