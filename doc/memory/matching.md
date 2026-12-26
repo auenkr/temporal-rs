@@ -413,7 +413,8 @@ Differences from Go that no unit test, reference case or eval had shown:
 - Poller IDs are not unique. The sticky poll of a single-session worker is forwarded to the normal queue
   with its poller ID, so one host can have two polls with the same ID. Go's map then keeps the later one.
   Rust refused the second as a duplicate, so no single-session worker could be acquired.
-  `OutstandingPolls` now holds all of them, and a cancellation ends all.
+  [Direct poll comparisons](matching-polls.md) distinguish the two indexes: poller ID cancellation
+  targets the latest registration, while a worker shutdown cancels every outstanding poll of that worker.
 - A Nexus task is routed with the directive `UseAssignmentRules`. Without a directive it only reached
   unversioned workers.
 - A task in the backlog of a build ID (assignment rules) is assigned to that build ID, whatever its stored
