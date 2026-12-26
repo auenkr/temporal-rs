@@ -227,8 +227,12 @@ func adminDLQJob(ctx context.Context, local *restoreCluster, manager persistence
 		return fmt.Errorf("cancel closed job: %v, %v", late, err)
 	}
 	page, err := client.GetDLQTasks(ctx, &admin.GetDLQTasksRequest{DlqKey: key, PageSize: 1000})
-	if err != nil || len(page.GetDlqTasks()) == 0 || len(page.NextPageToken) != 0 {
+	if err != nil || len(page.GetDlqTasks()) == 0 || len(page.NextPageToken) == 0 {
 		return fmt.Errorf("expected remaining tasks: %d, %v", len(page.GetDlqTasks()), err)
+	}
+	tail, err := client.GetDLQTasks(ctx, &admin.GetDLQTasksRequest{DlqKey: key, PageSize: 1000, NextPageToken: page.NextPageToken})
+	if err != nil || len(tail.GetDlqTasks()) != 0 || len(tail.NextPageToken) != 0 {
+		return fmt.Errorf("expected empty final page: %v, %v", tail, err)
 	}
 	removed := int64(count - len(page.DlqTasks))
 	if operation == "cancel" {
