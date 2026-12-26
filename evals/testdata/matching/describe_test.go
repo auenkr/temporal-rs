@@ -225,9 +225,24 @@ func TestMatchingDescribeParity(t *testing.T) {
 		}
 		stopPoll()
 		<-pollDone
+		deployment := &deploymentspb.WorkerDeploymentVersion{DeploymentName: "reports", BuildId: "v1"}
+		for index, priority := range []int32{1, 5} {
+			target := proto.Clone(queue).(*queuepb.TaskQueue)
+			if index != 0 {
+				target.Name = "/_sys/" + queue.Name + "/1"
+			}
+			_, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+				NamespaceId: id, TaskQueue: target, ScheduledEventId: 2,
+				Execution:        &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+				Priority:         &commonpb.Priority{PriorityKey: priority},
+				VersionDirective: &internalpb.TaskVersionDirective{Behavior: enumspb.VERSIONING_BEHAVIOR_PINNED, DeploymentVersion: deployment},
+			})
+			check(err)
+		}
+		time.Sleep(2 * time.Second)
 		versioned, err := client.DescribeVersionedTaskQueues(ctx, &matching.DescribeVersionedTaskQueuesRequest{
 			NamespaceId: id, TaskQueue: queue, TaskQueueType: workflow,
-			Version: &deploymentspb.WorkerDeploymentVersion{DeploymentName: "reports", BuildId: "v1"},
+			Version: deployment,
 			VersionTaskQueues: []*matching.DescribeVersionedTaskQueuesRequest_VersionTaskQueue{
 				{Name: queue.Name, Type: workflow}, {Name: queue.Name, Type: activity},
 			},
@@ -237,8 +252,14 @@ func TestMatchingDescribeParity(t *testing.T) {
 			t.Fatalf("missing versioned queues: %v", versioned)
 		}
 		for _, entry := range versioned.VersionTaskQueues {
+			if entry.Type == workflow && (entry.Stats.GetApproximateBacklogCount() != 2 || entry.StatsByPriorityKey[1].GetApproximateBacklogCount() != 1 || entry.StatsByPriorityKey[5].GetApproximateBacklogCount() != 1) {
+				t.Errorf("unexpected deployment backlog: %v", entry)
+			}
 			entry.Name = strings.ReplaceAll(entry.Name, queue.Name, "queue")
 			normalizeDescribeStats(entry.Stats)
+			for _, stats := range entry.StatsByPriorityKey {
+				normalizeDescribeStats(stats)
+			}
 		}
 		compare("DescribeVersionedTaskQueues", versioned)
 		_, err = client.RecordWorkerHeartbeat(ctx, &matching.RecordWorkerHeartbeatRequest{
@@ -271,6 +292,45 @@ func TestMatchingDescribeParity(t *testing.T) {
 		lookup.Request.WorkerInstanceKey = "missing"
 		_, err = client.DescribeWorker(ctx, lookup)
 		compare("DescribeWorker-missing", status.Convert(err).Proto())
+		keys := []string{"a", "b", "c", "one", "two"}
+		_, err = client.RecordWorkerHeartbeat(ctx, &matching.RecordWorkerHeartbeatRequest{
+			NamespaceId: id, HeartbeartRequest: &wf.RecordWorkerHeartbeatRequest{
+				Namespace: namespace, WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+					{WorkerInstanceKey: "c", TaskQueue: "reports"}, {WorkerInstanceKey: "b", TaskQueue: "reports"},
+					{WorkerInstanceKey: "a", TaskQueue: "reports"}, {WorkerInstanceKey: "b", TaskQueue: "reports"},
+				},
+			},
+		})
+		check(err)
+		for _, size := range []int32{1, 2, 5, 6} {
+			list := &wf.ListWorkersRequest{Namespace: namespace, PageSize: size}
+			for offset := 0; offset < len(keys); offset += int(size) {
+				page, err := client.ListWorkers(ctx, &matching.ListWorkersRequest{NamespaceId: id, ListRequest: list})
+				check(err)
+				end := min(offset+int(size), len(keys))
+				if len(page.Workers) != end-offset || len(page.WorkersInfo) != end-offset || (len(page.NextPageToken) > 0) != (end < len(keys)) {
+					t.Fatalf("size %d offset %d: %v", size, offset, page)
+				}
+				for index, key := range keys[offset:end] {
+					if page.Workers[index].WorkerInstanceKey != key || page.WorkersInfo[index].GetWorkerHeartbeat().GetWorkerInstanceKey() != key {
+						t.Fatalf("expected %s at %d: %v", key, offset+index, page)
+					}
+				}
+				label := fmt.Sprintf("page-%d-%d", size, offset)
+				compare(label, page)
+				list.NextPageToken = want[label].(*matching.ListWorkersResponse).NextPageToken
+			}
+		}
+		for _, token := range []string{`{"l":"bb"}`, `{"l":"z"}`, `null`, `{"L":"a","l":"b"}`, `{"l":42}`, `bad`} {
+			page, err := client.ListWorkers(ctx, &matching.ListWorkersRequest{
+				NamespaceId: id, ListRequest: &wf.ListWorkersRequest{Namespace: namespace, PageSize: 2, NextPageToken: []byte(token)},
+			})
+			if err != nil {
+				compare("token-"+token, status.Convert(err).Proto())
+			} else {
+				compare("token-"+token, page)
+			}
+		}
 		check(direct.Close())
 	}
 }
