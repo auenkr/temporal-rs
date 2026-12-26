@@ -34,10 +34,14 @@ impl MutableState {
             },
         )?;
         Self::commit_tree(tree, &mut backend)?;
-        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id()
-            && self.execution_state.state() == State::Completed
-            && self.execution_state_updated
-        {
+        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id() {
+            self.finish_operation_close()?;
+        }
+        Ok(())
+    }
+
+    fn finish_operation_close(&mut self) -> Result<()> {
+        if self.execution_state.state() == State::Completed && self.execution_state_updated {
             let now = self.now();
             self.execution_info.close_time = Some(to_proto_timestamp(now));
             self.add_task(self.delete_history_event_task(now, self.retention()?)?);
@@ -241,23 +245,28 @@ impl MutableState {
         Ok(true)
     }
 
-    pub(crate) fn resume_operation_callbacks(
+    pub(crate) fn resume_operation_timers(
         &mut self,
         visibility: Time,
         metrics: &Handler,
     ) -> Result<bool> {
         use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
-        if self.execution_state.state() != State::Completed {
-            return Err(Error::NotPorted("running standalone operation timer"));
-        }
+        use temporal_chasm::type_id::generate_type_id;
+        let supported = [
+            "callback.backoff",
+            "nexusoperation.scheduleToStartTimeout",
+            "nexusoperation.startToCloseTimeout",
+            "nexusoperation.scheduleToCloseTimeout",
+        ]
+        .map(generate_type_id);
         let mut first = None;
         for node in self.chasm_nodes.values() {
             let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
                 continue;
             };
             for task in &attrs.pure_tasks {
-                if task.type_id != temporal_chasm::type_id::generate_type_id("callback.backoff") {
-                    return Err(Error::NotPorted("standalone non-callback timer"));
+                if !supported.contains(&task.type_id) {
+                    return Err(Error::NotPorted("unsupported standalone operation timer"));
                 }
                 let at = crate::time::time_value(task.scheduled_time.as_ref());
                 first = Some(first.map_or(at, |t: Time| t.min(at)));
@@ -268,13 +277,14 @@ impl MutableState {
         };
         let now = self.now();
         if at > now {
-            return Err(Error::unavailable("callback timer not due"));
+            return Err(Error::unavailable("standalone operation timer not due"));
         }
         let (mut tree, mut backend) = self.operation_tree(metrics)?;
         if tree.run_due_pure_tasks(&mut backend, now)? == 0 {
             return Ok(false);
         }
         Self::commit_tree(tree, &mut backend)?;
+        self.finish_operation_close()?;
         Ok(true)
     }
 }

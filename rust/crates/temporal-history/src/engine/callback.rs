@@ -271,14 +271,27 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        let resumed = if matches!(task.kind,TaskKind::ChasmPure{archetype_id} if archetype_id==standalone())
-        {
-            state.resume_operation_callbacks(task.visibility_time, &shard.services().metrics)?
+        let operation = matches!(task.kind, TaskKind::ChasmPure { archetype_id } if archetype_id == standalone());
+        let update_current = operation && state.is_running();
+        let resumed = if operation {
+            state.resume_operation_timers(task.visibility_time, &shard.services().metrics)?
         } else {
             state.resume_callback_timers(task.visibility_time, state.now())?
         };
         if !resumed {
             return lease.release();
+        }
+        if update_current {
+            return lease
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?
+                .release();
         }
         persist(lease, shard.as_ref()).await
     }
