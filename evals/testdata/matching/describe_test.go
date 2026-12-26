@@ -13,7 +13,9 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	queuepb "go.temporal.io/api/taskqueue/v1"
+	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	internalpb "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
@@ -95,6 +97,14 @@ func TestMatchingDescribeParity(t *testing.T) {
 				}
 			}
 			compare("list", list)
+			directList, err := client.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: namespace, NamespaceId: id, TaskQueue: queue})
+			check(err)
+			for _, entries := range [][]*queuepb.TaskQueuePartitionMetadata{directList.WorkflowTaskQueuePartitions, directList.ActivityTaskQueuePartitions} {
+				for _, entry := range entries {
+					entry.Key = strings.ReplaceAll(entry.Key, queue.Name, "queue")
+				}
+			}
+			compare("ListTaskQueuePartitions", directList)
 			break
 		}
 		partition := &matching.DescribeTaskQueuePartitionRequest{
@@ -105,7 +115,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 		compare("nil-versions", status.Convert(err).Proto())
 		partition.Versions = &queuepb.TaskQueueVersionSelection{Unversioned: true}
 		_, err = client.DescribeTaskQueuePartition(ctx, partition)
-		compare("cold", status.Convert(err).Proto())
+		compare("DescribeTaskQueuePartition-cold", status.Convert(err).Proto())
 		partition.OnlyIfLoaded = false
 		for index, priority := range []int32{1, 3, 5} {
 			target := proto.Clone(queue).(*queuepb.TaskQueue)
@@ -212,6 +222,52 @@ func TestMatchingDescribeParity(t *testing.T) {
 		}
 		stopPoll()
 		<-pollDone
+		versioned, err := client.DescribeVersionedTaskQueues(ctx, &matching.DescribeVersionedTaskQueuesRequest{
+			NamespaceId: id, TaskQueue: queue, TaskQueueType: workflow,
+			Version: &deploymentspb.WorkerDeploymentVersion{DeploymentName: "reports", BuildId: "v1"},
+			VersionTaskQueues: []*matching.DescribeVersionedTaskQueuesRequest_VersionTaskQueue{
+				{Name: queue.Name, Type: workflow}, {Name: queue.Name, Type: activity},
+			},
+		})
+		check(err)
+		if len(versioned.VersionTaskQueues) != 2 {
+			t.Fatalf("missing versioned queues: %v", versioned)
+		}
+		for _, entry := range versioned.VersionTaskQueues {
+			entry.Name = strings.ReplaceAll(entry.Name, queue.Name, "queue")
+			normalizeDescribeStats(entry.Stats)
+		}
+		compare("DescribeVersionedTaskQueues", versioned)
+		_, err = client.RecordWorkerHeartbeat(ctx, &matching.RecordWorkerHeartbeatRequest{
+			NamespaceId: id, HeartbeartRequest: &wf.RecordWorkerHeartbeatRequest{
+				Namespace: namespace, WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+					{WorkerInstanceKey: "one", WorkerIdentity: "reporter", TaskQueue: "reports", TotalStickyCacheHit: 7},
+					{WorkerInstanceKey: "two", TaskQueue: "other"},
+				},
+			},
+		})
+		check(err)
+		query := "TaskQueue = 'reports'"
+		count, err := client.CountWorkers(ctx, &matching.CountWorkersRequest{
+			NamespaceId: id, CountRequest: &wf.CountWorkersRequest{Namespace: namespace, Query: query},
+		})
+		check(err)
+		compare("CountWorkers", count)
+		workers, err := client.ListWorkers(ctx, &matching.ListWorkersRequest{
+			NamespaceId: id, ListRequest: &wf.ListWorkersRequest{Namespace: namespace, Query: query, PageSize: 10},
+		})
+		check(err)
+		if count.Count != 1 || len(workers.Workers) != 1 || workers.Workers[0].WorkerInstanceKey != "one" {
+			t.Fatalf("worker filter: count=%v list=%v", count, workers)
+		}
+		compare("ListWorkers", workers)
+		lookup := &matching.DescribeWorkerRequest{NamespaceId: id, Request: &wf.DescribeWorkerRequest{Namespace: namespace, WorkerInstanceKey: "one"}}
+		worker, err := client.DescribeWorker(ctx, lookup)
+		check(err)
+		compare("DescribeWorker", worker)
+		lookup.Request.WorkerInstanceKey = "missing"
+		_, err = client.DescribeWorker(ctx, lookup)
+		compare("DescribeWorker-missing", status.Convert(err).Proto())
 		check(direct.Close())
 	}
 }
