@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       matching_trace:
-        description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_force, matching_stream or matching_hosts with only Matching swapped
+        description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_force, matching_stream, matching_replication or matching_hosts with only Matching swapped
         type: boolean
         default: false
       frontend:
@@ -107,7 +107,7 @@ jobs:
       - name: Prepare Matching trace
         if: inputs.matching_trace
         run: |
-          [[ "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == matching_dispatch || "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_force || "$EVALS_SCENARIO" == matching_hosts || "$EVALS_SCENARIO" == matching_stream ]]
+          [[ "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == matching_dispatch || "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_force || "$EVALS_SCENARIO" == matching_hosts || "$EVALS_SCENARIO" == matching_stream || "$EVALS_SCENARIO" == matching_replication ]]
           mkdir -p "$RESULTS/trace"/{baseline,rust_matching,go_rust,rust_go}
           python3 evals/scripts/matching-trace.py overlay "$RUNNER_TEMP"
           echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"

@@ -71,7 +71,7 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        if polls or dispatch or force or hosts:
+        if polls or dispatch or force or hosts or focus == 'matching_replication':
             assert names == {os.environ['EVALS_SCENARIO']} and len(run['scenarios']) == 1
         else:
             assert len(names) == len(run['scenarios']) == 22
@@ -109,6 +109,15 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if windows[0] == {'matching_replication'}:
+        for method in ('UpdateWorkerBuildIdCompatibility GetWorkerBuildIdCompatibility GetTaskQueueUserData '
+                       'UpdateWorkerVersioningRules GetWorkerVersioningRules SyncDeploymentUserData '
+                       'ApplyTaskQueueUserDataReplicationEvent GetBuildIdTaskQueueMapping UpdateTaskQueueUserData '
+                       'ReplicateTaskQueueUserData CheckTaskQueueUserDataPropagation CheckTaskQueueVersionMembership').split():
+            assert ('matching_replication', 'evals', 'OK') in go[method].keys() & rust[method].keys(), method
+        for method, code in [('UpdateTaskQueueUserData', 'InvalidArgument'), ('UpdateWorkerVersioningRules', 'FailedPrecondition')]:
+            assert ('matching_replication', 'evals', code) in go[method].keys() & rust[method].keys(), method
+        return
     if polls:
         iterations = int(os.environ['ITERATIONS'])
         for method, counts in {
