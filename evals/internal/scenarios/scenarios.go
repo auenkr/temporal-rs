@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -84,7 +85,11 @@ func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (
 }
 
 func setupNamespace(ctx context.Context, c *cluster.Cluster, namespace string, startGoWorker bool) (*Env, error) {
-	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
+	options := client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace}
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && os.Getenv("EVALS_SCENARIO") == "all" {
+		options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithChainUnaryInterceptor(heartbeatSDKTrace(dir))}
+	}
+	sdk, err := client.DialContext(ctx, options)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}

@@ -187,3 +187,30 @@ func heartbeatDrain(ctx context.Context, e *Env, conn *grpc.ClientConn, probe fu
 	}
 	return err
 }
+
+// Observe the application worker's public RPC independently of Frontend's
+// internal retry loop. Do not log request contents or change the result.
+func heartbeatSDKTrace(dir string) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method != "/temporal.api.workflowservice.v1.WorkflowService/RecordWorkerHeartbeat" {
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		window, err := os.ReadFile(dir + "/window")
+		if err != nil {
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		phase, _ := os.ReadFile(dir + "/heartbeat-phase")
+		err = invoke(ctx, method, req, reply, cc, opts...)
+		f, openErr := os.OpenFile(dir+"/heartbeat-sdk.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if openErr != nil {
+			panic(openErr)
+		}
+		if _, writeErr := fmt.Fprintf(f, "%s\t%s\t%s\n", window, phase, status.Code(err)); writeErr != nil {
+			panic(writeErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			panic(closeErr)
+		}
+		return err
+	}
+}

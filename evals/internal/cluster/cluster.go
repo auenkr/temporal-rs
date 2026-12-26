@@ -286,6 +286,18 @@ func withConn(address string, f func(*grpc.ClientConn) error) error {
 	return f(conn)
 }
 
+func markHeartbeatPhase(service, phase string) error {
+	dir := os.Getenv("MATCHING_TRACE_DIR")
+	if dir == "" || service != "matching" || os.Getenv("EVALS_SCENARIO") != "all" {
+		return nil
+	}
+	path := filepath.Join(dir, "heartbeat-phase")
+	if err := os.WriteFile(path+".tmp", []byte(phase), 0600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
 // StopService stops one service gracefully.
 func (c *Cluster) StopService(service string) error {
 	if err := c.checkRunning(); err != nil {
@@ -305,6 +317,9 @@ func (c *Cluster) StopService(service string) error {
 		}
 		offset = info.Size()
 	}
+	if err := markHeartbeatPhase(service, "stopping"); err != nil {
+		return err
+	}
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
@@ -315,6 +330,9 @@ func (c *Cluster) StopService(service string) error {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 		return fmt.Errorf("%s ignored SIGTERM for %s", service, stopTimeout)
+	}
+	if err := markHeartbeatPhase(service, "offline"); err != nil {
+		return err
 	}
 	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
 		output, _ := os.ReadFile(p.logPath)
@@ -357,10 +375,16 @@ func (c *Cluster) StartService(ctx context.Context, service string) error {
 	if c.processes[service] != nil {
 		return fmt.Errorf("%s is already running", service)
 	}
+	if err := markHeartbeatPhase(service, "starting"); err != nil {
+		return err
+	}
 	if err := c.launch(service); err != nil {
 		return err
 	}
-	return c.waitFor(ctx, c.probe)
+	if err := c.waitFor(ctx, c.probe); err != nil {
+		return err
+	}
+	return markHeartbeatPhase(service, "ready")
 }
 
 // Stop stops all services gracefully, in reverse start order.

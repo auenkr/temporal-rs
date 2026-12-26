@@ -51,13 +51,14 @@ def overlay(tmp):
 	''' + constructor)
     copy = tmp / source.name
     text += WRAPPER
-    if os.environ.get('EVALS_SCENARIO') == 'matching_heartbeat':
+    if os.environ.get('EVALS_SCENARIO') in {'matching_heartbeat', 'all'}:
         invoke = 'err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)'
         assert text.count(invoke) == 1
         text = text.replace(invoke, r'''
-    phase := "background"
+    phase := string(window)+"-initial"
     var finished chan string
     if heartbeat, ok := args.(*RecordWorkerHeartbeatRequest); ok {
+        if marker, e := os.ReadFile(c.dir+"/heartbeat-phase"); e == nil { phase = string(window)+"-"+string(marker) }
         items := heartbeat.GetHeartbeartRequest().GetWorkerHeartbeat()
         if len(items) == 1 && items[0].GetWorkerIdentity() == "heartbeat-control" {
             phase = items[0].GetTaskQueue()
@@ -152,6 +153,10 @@ def report(results):
         for method, code in [('UpdateTaskQueueUserData', 'InvalidArgument'), ('UpdateWorkerVersioningRules', 'FailedPrecondition')]:
             assert ('matching_replication', 'evals', code) in go[method].keys() & rust[method].keys(), method
         return
+    if focus == 'all':
+        for label in ('baseline', 'rust_matching'):
+            for suffix in ('wire', 'sdk'):
+                print(label, suffix, collections.Counter((output / label / f'heartbeat-{suffix}.tsv').read_text().splitlines()))
     if focus == 'matching_heartbeat':
         n = int(os.environ['ITERATIONS'])
         for label in ('baseline', 'rust_matching'):
