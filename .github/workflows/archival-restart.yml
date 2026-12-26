@@ -1,0 +1,89 @@
+name: Archival restart
+on:
+  push:
+    paths:
+      - .github/workflows/archival-restart.yml
+      - evals/archival/restart.yaml
+      - evals/archival/testdata/restart_test.go
+      - rust/crates/temporal-history/src/engine/delete/archival.rs
+      - rust/crates/temporal-persistence/src/archival.rs
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  restart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {first: go, second: rust}
+          - {first: rust, second: go}
+          - {first: rust, second: rust}
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      FIRST: ${{ matrix.first }}
+      SECOND: ${{ matrix.second }}
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: archive_restart
+      VISIBILITY_DBNAME: archive_restart_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/archival/restart.yaml
+      RESULTS: ${{ github.workspace }}/logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - run: evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        shell: bash
+        run: |
+          source="$PWD/archival/testdata/restart_test.go"
+          target="$PWD/cmd/evals/restart_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestArchiveRestart$' ./cmd/evals | tee "$RUNNER_TEMP/restart.log"
+          grep -F -- '--- PASS: TestArchiveRestart' "$RUNNER_TEMP/restart.log"
+          test -z "$(gofmt -l "$source")"
+      - if: failure()
+        run: tail -n 40 logs/*.log || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: archival-${{ matrix.first }}-${{ matrix.second }}
+          path: logs
+          retention-days: 3
