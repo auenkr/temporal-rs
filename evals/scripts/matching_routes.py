@@ -70,6 +70,7 @@ func writeRoute(path, line string) {
 def report(directory):
     from collections import Counter
     receipts = Counter(row.split('\t')[0] for row in (directory / 'receipts.tsv').read_text().splitlines())
+    control = set()
     attempts, replies, statuses, peers = Counter(), Counter(), Counter(), Counter()
     with (directory / 'attempts.tsv').open('w') as out:
         for line in (directory / 'routes.tsv').read_text().splitlines():
@@ -77,6 +78,8 @@ def report(directory):
             if 'hosts-' not in queue:
                 continue
             key = wid, run, event
+            if 'hosts-timeout-' in queue:
+                control.add(key)
             attempts[key] += 1
             statuses[code, error, wire, receipts[seq]] += 1
             print(attempts[key], receipts[seq], line, sep='\t', file=out)
@@ -88,4 +91,7 @@ def report(directory):
           'retries', sum(attempts.values()) - len(attempts), 'distinct schedules', len(attempts),
           'duplicate OK for same schedule', sum(replies.values()) - len(replies))
     assert set(peers) == {'127.0.0.1:7235', '127.0.0.1:7335'}
-    assert len({(wid, run) for wid, run, _ in replies}) == 144
+    assert len({(wid, run) for wid, run, _ in replies}) == 145
+    assert len(control) == 2 and len({k[:2] for k in control}) == 1
+    assert all(replies[k] == 1 for k in control)
+    print(directory.name, 'timeout control scheduled IDs', sorted(k[2] for k in control))

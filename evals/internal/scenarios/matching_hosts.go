@@ -34,8 +34,38 @@ func MatchingHosts(peer *cluster.Cluster) Scenario {
 				return fmt.Errorf("cycle %d: %w", cycle, err)
 			}
 		}
-		return nil
+		return e.matchingScheduleControl(ctx)
 	}}
+}
+
+// Lose one poll response deliberately to separate a new schedule from an RPC retry.
+func (e *Env) matchingScheduleControl(ctx context.Context) error {
+	name := "hosts-timeout-" + uuid.NewString()
+	wid := uuid.NewString()
+	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: wid, TaskQueue: name, WorkflowTaskTimeout: 2 * time.Second, WorkflowExecutionTimeout: time.Minute,
+	}, completeWorkflow, wid)
+	if err != nil {
+		return err
+	}
+	task, err := e.Client.WorkflowService().PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+		Namespace: e.Namespace, TaskQueue: &tq.TaskQueue{Name: name}, Identity: "lost-poll-control",
+	})
+	if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || task.GetAttempt() != 1 {
+		return fmt.Errorf("control poll attempt %d: %v", task.GetAttempt(), err)
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, 1)
+	}); err != nil {
+		return err
+	}
+	if err := e.deliverMatchingRuns(ctx, name, []client.WorkflowRun{run}); err != nil {
+		return err
+	}
+	if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 2); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, 2)
 }
 
 func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
