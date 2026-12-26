@@ -115,7 +115,9 @@ async fn admit(
         if let Some(update) = update {
             if update.is_completed()
                 || state.has_update_attachment(id, &request.request_id)?
-                || pending.iter().any(|item| item.update_id == id && item.request_id == request.request_id)
+                || pending
+                    .iter()
+                    .any(|item| item.update_id == id && item.request_id == request.request_id)
             {
                 return Ok((update, None));
             }

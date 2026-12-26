@@ -108,7 +108,9 @@ impl MutableState {
         self.set_update(&attributes.protocol_instance_id, value, request);
         self.cache_event(event);
         match request {
-            Some(request) => self.attach_update_request(event, &attributes.protocol_instance_id, request),
+            Some(request) => {
+                self.attach_update_request(event, &attributes.protocol_instance_id, request)
+            }
             None => Ok(()),
         }
     }
@@ -184,8 +186,18 @@ impl MutableState {
         self.updated_updates.insert(update_id.to_owned());
     }
 
-    fn attach_update_request(&mut self, event: &HistoryEvent, id: &str, request: &Request) -> Result<()> {
-        self.attach_request_to_update(event, id, &request.request_id, &request.completion_callbacks)
+    fn attach_update_request(
+        &mut self,
+        event: &HistoryEvent,
+        id: &str,
+        request: &Request,
+    ) -> Result<()> {
+        self.attach_request_to_update(
+            event,
+            id,
+            &request.request_id,
+            &request.completion_callbacks,
+        )
     }
 
     pub(super) fn attach_request_to_update(

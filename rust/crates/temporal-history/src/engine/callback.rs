@@ -121,7 +121,9 @@ impl WorkflowApi {
             let Some(Value::Completion(pointer)) = info.and_then(|info| info.value.as_ref()) else {
                 return Err(Error::NotPorted("callback without update completion"));
             };
-            loader.event(state, pointer.event_id, pointer.event_batch_id).await?
+            loader
+                .event(state, pointer.event_id, pointer.event_batch_id)
+                .await?
         } else {
             loader.completion_event(state).await?
         };
@@ -129,12 +131,19 @@ impl WorkflowApi {
             Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) if !update => {
                 (completed.result.as_ref(), None)
             }
-            Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed)) if update => {
+            Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed))
+                if update =>
+            {
                 use temporal_proto::temporal::api::update::v1::outcome::Value;
-                if completed.meta.as_ref().map(|meta| &meta.update_id) != outbound.info.path.get(1) {
+                if completed.meta.as_ref().map(|meta| &meta.update_id) != outbound.info.path.get(1)
+                {
                     return Err(Error::internal("update callback completion ID mismatch"));
                 }
-                match completed.outcome.as_ref().and_then(|outcome| outcome.value.as_ref()) {
+                match completed
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.value.as_ref())
+                {
                     Some(Value::Success(result)) => (Some(result), None),
                     Some(Value::Failure(failure)) => (None, Some((false, failure.clone()))),
                     None => return Err(Error::internal("missing update callback outcome")),
@@ -142,9 +151,7 @@ impl WorkflowApi {
             }
             _ => return Err(Error::NotPorted("non-successful callback completion")),
         };
-        let payloads = result
-            .map(|p| p.payloads.as_slice())
-            .unwrap_or_default();
+        let payloads = result.map(|p| p.payloads.as_slice()).unwrap_or_default();
         // Nexus has a single return value even when a workflow returns several.
         let execution = state.execution_state();
         let updated = EventType::WorkflowExecutionOptionsUpdated as i32;

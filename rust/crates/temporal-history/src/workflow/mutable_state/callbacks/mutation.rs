@@ -90,7 +90,10 @@ fn logical(state: &CallbackState, vt: VersionedTransition) -> Result<Logical> {
     Ok(task)
 }
 
-pub(super) fn validate_tasks(attrs: &ChasmComponentAttributes, state: &CallbackState) -> Result<()> {
+pub(super) fn validate_tasks(
+    attrs: &ChasmComponentAttributes,
+    state: &CallbackState,
+) -> Result<()> {
     if (state.status() == CallbackStatus::BackingOff) != state.next_attempt_schedule_time.is_some()
     {
         return Err(unsupported());
@@ -159,7 +162,9 @@ impl MutableState {
     }
 
     pub(crate) fn checked_callback_path(&self, path: &str) -> Result<Stored<CallbackState>> {
-        self.checked_callbacks()?.remove(path).ok_or_else(unsupported)
+        self.checked_callbacks()?
+            .remove(path)
+            .ok_or_else(unsupported)
     }
 
     fn checked_callbacks(&self) -> Result<BTreeMap<String, Stored<CallbackState>>> {
@@ -429,7 +434,9 @@ impl MutableState {
             return Err(unsupported());
         }
         for (path, cb) in callbacks {
-            let key = temporal_chasm::path::decode(&path)?.pop().ok_or_else(unsupported)?;
+            let key = temporal_chasm::path::decode(&path)?
+                .pop()
+                .ok_or_else(unsupported)?;
             let node = self.chasm_nodes[&path].clone();
             self.apply_callback_event(&key, path, CallbackEvent::Schedule, true, cb, node)?;
         }
@@ -466,7 +473,9 @@ impl MutableState {
             if due(&cb).is_none_or(|at| at > now) {
                 continue;
             }
-            let key = temporal_chasm::path::decode(&path)?.pop().ok_or_else(unsupported)?;
+            let key = temporal_chasm::path::decode(&path)?
+                .pop()
+                .ok_or_else(unsupported)?;
             let node = self.chasm_nodes[&path].clone();
             let event = CallbackEvent::Resume {
                 attempt: cb.attempt,

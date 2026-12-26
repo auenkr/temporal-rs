@@ -36,14 +36,18 @@ impl MutableState {
                 "cannot attach more than {count} callbacks to an execution (0 callbacks already attached)"
             )).into());
         }
-        let size = callbacks.iter().map(prost::Message::encoded_len).sum::<usize>();
+        let size = callbacks
+            .iter()
+            .map(prost::Message::encoded_len)
+            .sum::<usize>();
         let limit = self.settings.callback_max_size;
         if size as i64 > limit {
             return Err(ServiceError::failed_precondition(format!(
                 "cannot attach more than {limit} bytes of callbacks to an execution (0 bytes already attached, {size} more requested)"
             )).into());
         }
-        let registration = StartCallbacks::new(self.namespace().id(), &request.request_id, None, callbacks)?;
+        let registration =
+            StartCallbacks::new(self.namespace().id(), &request.request_id, None, callbacks)?;
         for (_, state) in registration.children {
             if destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
                 return Err(unsupported());
@@ -64,10 +68,9 @@ impl MutableState {
             let attrs = node.metadata.attributes.as_ref().ok_or_else(unsupported)?;
             match parts.as_slice() {
                 [] if attrs == &component(workflow_archetype_id()) => {
-                    let root: Stored<WorkflowState> = Stored::from_blob(
-                        node.data.as_ref().ok_or_else(unsupported)?,
-                    )
-                    .map_err(invalid)?;
+                    let root: Stored<WorkflowState> =
+                        Stored::from_blob(node.data.as_ref().ok_or_else(unsupported)?)
+                            .map_err(invalid)?;
                     if root.has_unknown_fields() {
                         return Err(unsupported());
                     }
@@ -82,10 +85,9 @@ impl MutableState {
                     }
                 }
                 [updates, id] if updates == "Updates" => {
-                    let update: Stored<UpdateState> = Stored::from_blob(
-                        node.data.as_ref().ok_or_else(unsupported)?,
-                    )
-                    .map_err(invalid)?;
+                    let update: Stored<UpdateState> =
+                        Stored::from_blob(node.data.as_ref().ok_or_else(unsupported)?)
+                            .map_err(invalid)?;
                     if attrs != &component(generate_type_id("workflow.update"))
                         || update.has_unknown_fields()
                         || update.update_id != *id
@@ -95,7 +97,9 @@ impl MutableState {
                         return Err(unsupported());
                     }
                 }
-                [updates, id, collection, _] if updates == "Updates" && collection == "Callbacks" => {
+                [updates, id, collection, _]
+                    if updates == "Updates" && collection == "Callbacks" =>
+                {
                     let Attributes::ComponentAttributes(attrs) = attrs else {
                         return Err(unsupported());
                     };
@@ -103,9 +107,12 @@ impl MutableState {
                     if state.has_unknown_fields()
                         || state.attempt < 0
                         || path(&parts, true)? != *key
-                        || !self.chasm_nodes.contains_key(&path(&["Updates", id], true)?)
+                        || !self
+                            .chasm_nodes
+                            .contains_key(&path(&["Updates", id], true)?)
                         || !self.chasm_nodes.contains_key(&path(&parts[..3], false)?)
-                        || destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+                        || destination(&state)?
+                            == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
                     {
                         return Err(unsupported());
                     }
@@ -127,7 +134,9 @@ impl MutableState {
         };
         let update: Stored<UpdateState> =
             Stored::from_blob(node.data.as_ref().ok_or_else(unsupported)?).map_err(invalid)?;
-        Ok(update.callback_attachment_event_references.contains_key(request))
+        Ok(update
+            .callback_attachment_event_references
+            .contains_key(request))
     }
 
     pub(crate) fn check_update_registration(&self) -> Result<()> {
@@ -149,12 +158,8 @@ impl MutableState {
             return Ok(());
         }
         self.check_update_registration()?;
-        let registration = StartCallbacks::new(
-            self.namespace().id(),
-            request,
-            event.event_time,
-            callbacks,
-        )?;
+        let registration =
+            StartCallbacks::new(self.namespace().id(), request, event.event_time, callbacks)?;
         let transition = Some(VersionedTransition {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
@@ -191,7 +196,11 @@ impl MutableState {
             component(generate_type_id("workflow.update")),
             Some(encode(&update)),
         );
-        add(path(&["Updates", id, "Callbacks"], false)?, collection, None);
+        add(
+            path(&["Updates", id, "Callbacks"], false)?,
+            collection,
+            None,
+        );
         for (key, state) in registration.children {
             let child = names(&key)?.pop().ok_or_else(unsupported)?;
             add(
@@ -216,7 +225,14 @@ impl MutableState {
                 continue;
             }
             let node = self.chasm_nodes[&path].clone();
-            self.apply_callback_event(&parts[3], path, CallbackEvent::Schedule, false, state, node)?;
+            self.apply_callback_event(
+                &parts[3],
+                path,
+                CallbackEvent::Schedule,
+                false,
+                state,
+                node,
+            )?;
         }
         Ok(())
     }
