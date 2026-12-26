@@ -40,6 +40,8 @@ async def requests(client, database, connection, delays):
                 record(name, connection, 'partial')
             raise
         if match:
+            if Path(name.rsplit('-', 1)[0] + '-returned').exists():
+                record(name, connection, 'after-return')
             record(name, connection, 'complete')
             delays[stream] = (name, {'slow': 0.65, 'late': 1.8, 'split': 0.75, 'blocked': 0}[mode])
             length = int.from_bytes(body[:4], 'big')

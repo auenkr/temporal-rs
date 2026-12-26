@@ -41,7 +41,9 @@ async fn main() {
         } else {
             String::new()
         };
-        let query = format!("/*probe:rust:{transport}:{mode}:{index}*/ SELECT key FROM system.local /*{padding}*/");
+        let query = format!(
+            "/*probe:rust:{transport}:{mode}:{index}*/ SELECT key FROM system.local /*{padding}*/"
+        );
         let client = session.clone();
         let barrier = gate.clone();
         calls.spawn(async move {
@@ -58,10 +60,17 @@ async fn main() {
             outcome.unwrap();
             assert!(elapsed >= Duration::from_millis(600));
         } else {
-            assert!(matches!(outcome, Err(scylla::errors::ExecutionError::RequestTimeout(_))));
+            assert!(matches!(
+                outcome,
+                Err(scylla::errors::ExecutionError::RequestTimeout(_))
+            ));
             assert!((1100..1800).contains(&elapsed.as_millis()));
         }
     }
+    std::fs::write(format!("{prefix}-returned"), []).unwrap();
     tokio::time::sleep(Duration::from_millis(1600)).await;
-    session.query_unpaged("SELECT key FROM system.local", ()).await.unwrap();
+    session
+        .query_unpaged("SELECT key FROM system.local", ())
+        .await
+        .unwrap();
 }

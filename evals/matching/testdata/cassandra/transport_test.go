@@ -60,13 +60,17 @@ func TestTransport(t *testing.T) {
 					}()
 				}
 				close(gate)
+				first := time.Hour
+				writeFailure := false
 				for range count {
 					result := <-results
+					first = min(first, result.elapsed)
 					t.Logf("Go elapsed=%v error=%v", result.elapsed, result.err)
 					switch mode {
 					case "blocked":
 						require.Error(t, result.err)
-						require.Less(t, result.elapsed, time.Second)
+						writeFailure = writeFailure || (strings.Contains(result.err.Error(), "write") && strings.Contains(result.err.Error(), "timeout"))
+						require.Less(t, result.elapsed, 4*time.Second)
 					case "split":
 						require.NoError(t, result.err)
 						require.Greater(t, result.elapsed, cfg.Timeout)
@@ -77,6 +81,10 @@ func TestTransport(t *testing.T) {
 						require.Error(t, result.err)
 						require.InDelta(t, 1200, result.elapsed.Milliseconds(), 300)
 					}
+				}
+				if mode == "blocked" {
+					require.True(t, writeFailure)
+					require.Less(t, first, time.Second)
 				}
 				require.Eventually(t, func() bool { return session.Query("SELECT key FROM system.local").Exec() == nil }, 12*time.Second, 100*time.Millisecond)
 				probe := exec.Command(os.Getenv("RUST_PROBE"), transport, mode)
@@ -102,6 +110,9 @@ func TestTransport(t *testing.T) {
 					} else {
 						require.Equal(t, count, strings.Count(events, "complete"))
 						require.Equal(t, count, strings.Count(events, "response"))
+						if mode == "blocked" {
+							require.Equal(t, count, strings.Count(events, "after-return"))
+						}
 					}
 				}
 			})
