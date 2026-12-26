@@ -172,14 +172,25 @@ impl Background {
             {
                 api.process_scheduler_outbound(task).await?
             }
-            TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND
-                && temporal_history::engine::nexus_cancel::is_cancellation(chasm) => {
+            TaskKind::Chasm(chasm)
+                if chasm.category == Category::OUTBOUND
+                    && temporal_history::engine::nexus_cancel::is_cancellation(chasm) =>
+            {
                 if let Some(cancel) = api.prepare_operation_cancel(task).await? {
-                    let namespace = shard.services().namespaces.by_id(&task.workflow_key.namespace_id).await?;
+                    let namespace = shard
+                        .services()
+                        .namespaces
+                        .by_id(&task.workflow_key.namespace_id)
+                        .await?;
                     let outcome = super::nexus_cancel::dispatch(
-                        self.matching.as_ref(), &self.endpoints, &self.config,
-                        namespace.name(), &task.workflow_key.namespace_id, cancel,
-                    ).await?;
+                        self.matching.as_ref(),
+                        &self.endpoints,
+                        &self.config,
+                        namespace.name(),
+                        &task.workflow_key.namespace_id,
+                        cancel,
+                    )
+                    .await?;
                     api.save_operation_cancel(task, outcome).await?;
                 }
             }

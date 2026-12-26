@@ -32,7 +32,9 @@ pub fn is_cancellation(task: &Chasm) -> bool {
 fn outbound(task: &Task) -> Result<&Chasm> {
     match &task.kind {
         TaskKind::Chasm(task) if is_cancellation(task) => Ok(task),
-        _ => Err(Error::invalid_argument("expected standalone Nexus cancellation")),
+        _ => Err(Error::invalid_argument(
+            "expected standalone Nexus cancellation",
+        )),
     }
 }
 
@@ -49,13 +51,19 @@ impl WorkflowApi {
         let mut lease = self.any_run(&shard, &key, archetype).await?;
         let state = lease.state().expect("loaded");
         super::child::require_active(state, shard.as_ref())?;
-        let Some(endpoint_id) = state.request_operation_cancel(cancel, &shard.services().metrics)?
+        let Some(endpoint_id) =
+            state.request_operation_cancel(cancel, &shard.services().metrics)?
         else {
             return lease.release();
         };
         let entry = endpoints.get_nexus_endpoint(&endpoint_id).await?;
-        let target = entry.endpoint.spec.as_ref().and_then(|spec| spec.target.as_ref());
-        let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref()) else {
+        let target = entry
+            .endpoint
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.target.as_ref());
+        let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref())
+        else {
             return Err(Error::NotPorted("external Nexus cancellation"));
         };
         if worker.namespace_id != namespace_id {
@@ -81,7 +89,12 @@ impl WorkflowApi {
         let policy = Exponential::new(config.initial_interval)
             .maximum(config.max_interval)
             .expiration(Duration::ZERO);
-        if !state.save_operation_cancel(outbound(task)?, &shard.services().metrics, outcome, &policy)? {
+        if !state.save_operation_cancel(
+            outbound(task)?,
+            &shard.services().metrics,
+            outcome,
+            &policy,
+        )? {
             return lease.release();
         }
         persist_cancel(lease, shard.as_ref()).await

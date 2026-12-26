@@ -223,7 +223,10 @@ pub fn build(
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
-    let endpoints = shared.persistence.nexus_endpoint_manager().map_err(|err| err.to_string())?;
+    let endpoints = shared
+        .persistence
+        .nexus_endpoint_manager()
+        .map_err(|err| err.to_string())?;
     let history = shared.clients.history();
     let frontend = shared.clients.frontend();
     let config = shared.dynamic_config.clone();

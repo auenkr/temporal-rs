@@ -10,8 +10,8 @@ use temporal_proto::temporal::api::common::v1::{Memo, Payload, SearchAttributes}
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 
 use super::*;
-use crate::tasks::Chasm;
 use crate::engine::nexus_cancel::{Cancellation, Outcome};
+use crate::tasks::Chasm;
 
 impl MutableState {
     pub(crate) fn complete_chasm_operation(
@@ -297,8 +297,11 @@ impl MutableState {
             &ComponentRef::default(),
             |ctx, root| {
                 let operation = ctx.data(root)?;
-                let data = ctx.data_field(root, nexus_operation::REQUEST_DATA)?
-                    .ok_or_else(|| temporal_common::error::ServiceError::internal("missing operation request"))?;
+                let data = ctx
+                    .data_field(root, nexus_operation::REQUEST_DATA)?
+                    .ok_or_else(|| {
+                        temporal_common::error::ServiceError::internal("missing operation request")
+                    })?;
                 let left = |timeout: Option<&prost_types::Duration>, since| {
                     let timeout = from_proto_duration(timeout);
                     (timeout > Duration::ZERO).then(|| timeout - sub(ctx.now(), time_value(since)))
@@ -310,8 +313,14 @@ impl MutableState {
                     operation: operation.operation.clone(),
                     token: operation.operation_token.clone(),
                     header: data.nexus_header.clone(),
-                    start_to_close: left(operation.start_to_close_timeout.as_ref(), operation.started_time.as_ref()),
-                    schedule_to_close: left(operation.schedule_to_close_timeout.as_ref(), operation.scheduled_time.as_ref()),
+                    start_to_close: left(
+                        operation.start_to_close_timeout.as_ref(),
+                        operation.started_time.as_ref(),
+                    ),
+                    schedule_to_close: left(
+                        operation.schedule_to_close_timeout.as_ref(),
+                        operation.scheduled_time.as_ref(),
+                    ),
                 })
             },
         )?;
@@ -334,10 +343,18 @@ impl MutableState {
         {
             return Ok(false);
         }
-        let reference = ComponentRef { path: task.info.path.clone(), ..Default::default() };
-        tree.update(&mut backend, &reference, Intent::Progress, |ctx, cancellation| {
-            nexus_operation::cancellation::save_result(ctx, cancellation, outcome, policy)
-        })?;
+        let reference = ComponentRef {
+            path: task.info.path.clone(),
+            ..Default::default()
+        };
+        tree.update(
+            &mut backend,
+            &reference,
+            Intent::Progress,
+            |ctx, cancellation| {
+                nexus_operation::cancellation::save_result(ctx, cancellation, outcome, policy)
+            },
+        )?;
         Self::commit_tree(tree, &mut backend)?;
         Ok(true)
     }
@@ -347,8 +364,8 @@ impl MutableState {
         visibility: Time,
         metrics: &Handler,
     ) -> Result<bool> {
-        use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
         use temporal_chasm::type_id::generate_type_id;
+        use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
         let supported = [
             "callback.backoff",
             "nexusoperation.scheduleToStartTimeout",

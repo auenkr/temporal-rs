@@ -56,7 +56,11 @@ fn standalone() -> u32 {
 }
 
 impl WorkflowApi {
-    pub(super) async fn callback_lease(&self, shard: &Arc<dyn ShardContext>, task: &Task) -> Result<Lease> {
+    pub(super) async fn callback_lease(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        task: &Task,
+    ) -> Result<Lease> {
         let key = &task.workflow_key;
         if key.run_id.is_empty() {
             return Err(Error::invalid_argument("callback requires an exact run ID"));

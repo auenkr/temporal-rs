@@ -50,7 +50,7 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 		startToClose = durationpb.New(40 * time.Second)
 	}
 	request := &workflowservice.StartNexusOperationExecutionRequest{
-		NexusHeader: map[string]string{"x-cancel-control": id},
+		NexusHeader:         map[string]string{"x-cancel-control": id},
 		StartToCloseTimeout: startToClose,
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
 		CompletionCallbacks: callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
