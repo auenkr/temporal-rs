@@ -50,10 +50,11 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 }
 
 func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded bool) ([]nexusHTTPResult, error) {
-	return dispatchTrials(ctx, wf, op, ns, port, forwarded, false)
+	return dispatchTrials(ctx, wf, op, ns, port, forwarded, "")
 }
 
-func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded, extended bool) ([]nexusHTTPResult, error) {
+func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded bool, side string) ([]nexusHTTPResult, error) {
+	extended := side != ""
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	queue := "echo/" + uuid.NewString()
 	name := "echo-" + uuid.NewString()
@@ -174,6 +175,16 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			req.Header.Set("Authorization", nexusGatewayCredential)
 		}
 		req.Header.Set("Nexus-Request-Id", "request-id")
+		probe := extended && (trial.kind == "echo" || trial.kind == "cancel")
+		if probe {
+			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization", "X-Probe-Block-One", "X-Probe-Exact", "X-Probe-Upper", "Nexus-Probe", "Nexus-Callback-X-Probe-Exact", "Content-Probe", "X-Forwarded-For"} {
+				req.Header.Set(key, "synthetic")
+			}
+			req.Header.Add("X-PrObE-Multi", "first")
+			req.Header.Add("x-probe-multi", "second")
+			req.Header.Add("Nexus-Callback-Multi", "first")
+			req.Header.Add("Nexus-Callback-Multi", "second")
+		}
 		expectedToken := "async-token"
 		if trial.kind == "cancel" {
 			if trial.suffix == "/cancel?token=async%2Ftoken" {
@@ -190,6 +201,7 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			}
 		}
 		done := make(chan error, 1)
+		var policyErr error
 		go func() {
 			task, err := wf.PollNexusTaskQueue(call, &workflowservice.PollNexusTaskQueueRequest{
 				Namespace: ns, Identity: "http-echo", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
@@ -199,7 +211,9 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 				return
 			}
 			input := task.GetRequest()
-			if _, present := input.GetHeader()["authorization"]; present {
+			if probe {
+				policyErr = checkNexusHeaders(input, side, trial.kind)
+			} else if _, present := input.GetHeader()["authorization"]; present {
 				done <- fmt.Errorf("worker received authorization header")
 				return
 			}
@@ -208,13 +222,13 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 				expectedEndpoint = name
 			}
 			if input.GetEndpoint() != expectedEndpoint || input.GetHeader()["x-echo"] != "present" {
-				done <- fmt.Errorf("unexpected endpoint or headers: %v", input)
+				done <- fmt.Errorf("unexpected endpoint or headers")
 				return
 			}
 			reply := &nexuspb.Response{}
 			if trial.kind == "cancel" {
 				if input.GetCancelOperation().GetOperationToken() != expectedToken {
-					done <- fmt.Errorf("unexpected cancel: %v", input)
+					done <- fmt.Errorf("unexpected cancel")
 					return
 				}
 				reply.Variant = &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}
@@ -229,7 +243,7 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 				}
 				if start.GetService() != "svc" || start.GetOperation() != "echo" || start.GetRequestId() != "request-id" ||
 					start.GetCallbackHeader()["test"] != "callback-value" || string(start.GetPayload().GetMetadata()["encoding"]) != trial.encoding || string(start.GetPayload().GetData()) != trial.body {
-					done <- fmt.Errorf("unexpected start: %v", input)
+					done <- fmt.Errorf("unexpected start")
 					return
 				}
 				if trial.kind == "handler" {
@@ -275,9 +289,12 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		fmt.Printf("Nexus dispatch %s %d %v %q\n", trial.kind, resp.StatusCode, resp.Header, body)
+		fmt.Printf("Nexus dispatch %s %d\n", trial.kind, resp.StatusCode)
 		pollErr := <-done
 		cancel()
+		if policyErr != nil {
+			return nil, policyErr
+		}
 		if err != nil || pollErr != nil {
 			return nil, fmt.Errorf("dispatch %s: %v, poll %v", trial.kind, err, pollErr)
 		}
@@ -291,4 +308,57 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 		err = observe("delete", 404, "nexus endpoint not found")
 	}
 	return results, err
+}
+
+func checkNexusHeaders(input *nexuspb.Request, side, kind string) error {
+	filtered := os.Getenv("NEXUS_HEADER_FILTER") == "true"
+	cancel := kind == "cancel"
+	headers := input.GetHeader()
+	var mismatches []string
+	for _, key := range []string{"authorization", "cookie", "proxy-authorization", "x-probe-block-one", "x-probe-exact", "x-probe-upper", "nexus-probe", "nexus-callback-x-probe-exact", "content-probe", "x-forwarded-for", "nexus-request-id", "nexus-operation-token", "x-probe-multi", "nexus-callback-multi"} {
+		want := "synthetic"
+		switch key {
+		case "authorization", "cookie", "proxy-authorization":
+			if side == "Rust" || filtered {
+				want = ""
+			}
+		case "x-probe-block-one", "x-probe-exact":
+			if filtered {
+				want = ""
+			}
+		case "nexus-callback-x-probe-exact":
+			if !cancel || filtered {
+				want = ""
+			}
+		case "content-probe":
+			if !cancel {
+				want = ""
+			}
+		case "x-forwarded-for", "nexus-operation-token":
+			want = ""
+		case "nexus-request-id":
+			want = "request-id"
+		case "x-probe-multi":
+			want = "first"
+		case "nexus-callback-multi":
+			want = ""
+			if cancel {
+				want = "first"
+			}
+		}
+		if value, ok := headers[key]; ok != (want != "") || value != want {
+			mismatches = append(mismatches, key)
+		}
+	}
+	if !cancel {
+		callback := input.GetStartOperation().GetCallbackHeader()
+		if callback["multi"] != "first" || callback["x-probe-exact"] != "synthetic" {
+			mismatches = append(mismatches, "callback-map")
+		}
+	}
+	fmt.Printf("Nexus header policy side=%s kind=%s configured=%t mismatched keys=%v\n", side, kind, filtered, mismatches)
+	if len(mismatches) != 0 {
+		return fmt.Errorf("unexpected worker header policy: %v", mismatches)
+	}
+	return nil
 }
