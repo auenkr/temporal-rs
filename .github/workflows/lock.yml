@@ -70,4 +70,3 @@ jobs:
           git commit -m "Update lock files and formatting"
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
-          gh workflow run ci.yml --ref "$BRANCH"
