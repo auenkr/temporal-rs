@@ -85,8 +85,12 @@ func batchValidation(ctx context.Context, conn *grpc.ClientConn, namespace, impl
 	check("mixed", "StartBatchOperation", request)
 	request.VisibilityQuery = ""
 	check("wrong-type", "StartBatchOperation", request)
+	request.TargetExecutions[0].Type = enums.EXECUTION_TYPE_UNSPECIFIED
+	check("unspecified-type", "StartBatchOperation", request)
 	request.TargetExecutions[0].Type = enums.ExecutionType(999)
 	check("unknown-type", "StartBatchOperation", request)
+	request.TargetExecutions[0].Type = enums.ExecutionType(-1)
+	check("negative-type", "StartBatchOperation", request)
 	return errors.Join(failures...)
 }
 

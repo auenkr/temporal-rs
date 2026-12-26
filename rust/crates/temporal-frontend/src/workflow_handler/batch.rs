@@ -320,9 +320,10 @@ fn batch_start(
     let identity = identity.to_owned();
     for (i, target) in request.target_executions.iter().enumerate() {
         if target.r#type != i32::from(ty) {
+            let actual = ExecutionType::try_from(target.r#type)
+                .map_or_else(|_| target.r#type.to_string(), |known| format!("{known:?}"));
             return Err(ServiceError::invalid_argument(format!(
-                "target_executions[{i}] has type {:?}, but operation *workflowservice.StartBatchOperationRequest_{name} requires {ty:?}",
-                target.r#type()
+                "target_executions[{i}] has type {actual}, but operation *workflowservice.StartBatchOperationRequest_{name} requires {ty:?}"
             )));
         }
     }
