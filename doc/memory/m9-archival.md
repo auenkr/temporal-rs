@@ -49,7 +49,42 @@ round-tripped through both Rust and pinned Go, including two retrieval pages.
 Disabled-provider tests, Go/Rust formatting and `cargo check --locked -p
 temporal-server` passed. M5 confirmed no overlap with OpenAPI work.
 
-Remaining: History task execution and Frontend archived reads are not wired.
-No persistence deletion is authorized by this work. The provider buffers the
-full history, propagates missing-branch errors, and does not implement legacy
+The provider buffers the full history, propagates missing-branch errors,
+and does not implement legacy
 JSON enum aliases, cloud stores or a Go-style byte-targeted blob iterator.
+
+## Frontend read routing
+
+The production WorkflowHandler uses cluster history read settings and the
+registered provider. Only explicit run IDs with `skip_archival=false` and
+mutable-state NotFound select the namespace's history URI. A namespace may
+have disabled new writes while retaining its historical URI. Empty URIs return
+Go's InvalidArgument. A missing run ID or any other probe result uses live
+History. Disabled reads skip the probe to preserve Rust defaults; pinned Go
+still probes when reads are disabled but ignores the result. Archived pages
+flatten complete batches, return the provider token, and propagate the start
+event's Nexus serialization context only on the first page.
+
+Actions 51908270639 passed at a6102bb8. `evals/archival/testdata/frontend_test.go`
+overlays the pinned Go WorkflowHandlerSuite, using the real filestore with
+mock History and namespace services. Rust compares decoded response protobufs
+for first and continuation pages, skip, disabled reads, live state, unavailable
+probe and current run without an ID. The first page includes Nexus context.
+The same run passed SQLite cross-reads, server check and Go/Rust formatting.
+This is handler-level coverage, not a running multi-service cluster.
+
+## History task assessment (not implemented)
+
+`services/history/background.rs` already registers Category::ARCHIVAL and
+dispatches ArchiveExecution. `engine/delete.rs::archive_execution` rejects
+enabled targets before creating the retention timer. Keep that guard until
+the executor can distinguish history from visibility: `is_archival_enabled`
+combines both. Do not authorize deletion for an unsupported target.
+
+Follow `go/service/history/archival_queue_task_executor.go`: snapshot the
+current branch token, next event ID, close version/time, namespace URI and
+workflow key while holding the closed-run lease; release before persistence
+and file I/O. After every required target succeeds, reacquire and recheck the
+closed state and version before adding the retention task. Test stale versions,
+reopened runs, partial writes, unsupported targets and retries before enabling.
+No changes to History task execution, replication or deletion in this slice.
