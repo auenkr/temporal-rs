@@ -292,7 +292,36 @@ impl Sender {
             .version_histories
             .as_ref()
             .ok_or_else(|| Error::internal("replication missing version histories"))?;
-        let branch = version_history::current(histories)?;
+        let current = version_history::current(histories)?;
+        // Failover may replace a completed task before its original queue item
+        // is acknowledged. Only select the unique retained closing batch.
+        let branch = if let [prefix, winner] = current.items.as_slice()
+            && histories.histories.len() == 2
+            && prefix.version == history.version
+            && winner.version > history.version
+            && prefix.event_id.checked_add(1) == Some(history.first_event_id)
+            && history
+                .next_event_id
+                .checked_sub(history.first_event_id)
+                .is_some_and(|len| len >= 2)
+            && history.new_run_id.is_empty()
+            && info.base_execution_info.is_none()
+            && info.transition_history.is_empty()
+            && info.reset_run_id.is_empty()
+        {
+            histories
+                .histories
+                .iter()
+                .find(|h| {
+                    h.branch_token != current.branch_token
+                        && h.items.len() == 1
+                        && h.items[0].version == history.version
+                        && h.items[0].event_id == history.next_event_id - 1
+                })
+                .ok_or(Error::NotPorted("missing former completion branch"))?
+        } else {
+            current
+        };
         if history.first_event_id >= history.next_event_id
             || version_history::event_version(branch, history.first_event_id)? != history.version
             || version_history::event_version(branch, history.next_event_id - 1)? != history.version
@@ -322,6 +351,12 @@ impl Sender {
                 .await?;
             for blob in page.history_event_blobs {
                 let events = temporal_persistence::serialization::deserialize_stored_events(&blob)?;
+                if branch.branch_token != current.branch_token
+                    && (!batches.is_empty()
+                        || !crate::engine::closing_task(events.iter().map(|event| &**event)))
+                {
+                    return Err(Error::NotPorted("unsupported former completion batch"));
+                }
                 if events.is_empty() {
                     return Err(Error::unavailable("empty replication batch"));
                 }

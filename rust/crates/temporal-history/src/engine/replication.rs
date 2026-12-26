@@ -1,4 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod completion;
+pub(crate) use completion::closing_task;
 mod divergent;
 mod reapply;
 mod reset;
@@ -245,9 +247,25 @@ impl WorkflowApi {
                 && batches[0].len() == 1
                 && first.event_type() == EventType::WorkflowTaskStarted
                 && successor.history.is_empty();
-        if former && !redrive && ns.active_cluster_name() == source && !reset_start {
-            // After A -> B -> A, restarting A may replay A's first epoch
-            // from its persisted cursor. This path must never write history.
+        // After A -> B -> A, B can replay a reset termination already stored
+        // on A before failback. Only a single post-fork close is eligible for
+        // this read-only proof. Missing or different history must stop the ack.
+        let reset_close = former
+            && !direct
+            && ns.active_cluster_name() == local
+            && successor.history.is_empty()
+            && first.event_id == last.event_id
+            && first.event_type() == EventType::WorkflowExecutionTerminated
+            && task.base_execution_info.as_ref().is_some_and(|base| {
+                first.event_id > base.lowest_common_ancestor_event_id.saturating_add(1)
+            });
+        if reset_close {
+            let base = task.base_execution_info.as_ref().unwrap();
+            reset::validate(base, &key, &history, first, None)?;
+        }
+        if reset_close || (former && !redrive && ns.active_cluster_name() == source && !reset_start)
+        {
+            // This also covers A replaying its own first epoch to B.
             return backfill::verify_replay(
                 shard.as_ref(),
                 &key,
@@ -344,6 +362,13 @@ impl WorkflowApi {
                             && task.base_execution_info.is_none()
                         {
                             return Box::pin(self.delayed_reset_signal(lease, history, batches))
+                                .await;
+                        }
+                        if !direct
+                            && task.base_execution_info.is_none()
+                            && first.event_type() == EventType::WorkflowTaskCompleted
+                        {
+                            return Box::pin(completion::retain(self, lease, history, batches))
                                 .await;
                         }
                         return Err(Error::NotPorted("former-owner branch conflict"));
@@ -784,19 +809,23 @@ impl WorkflowApi {
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
+            let closing = expected == first.event_id
+                && page.next_page_token.is_empty()
+                && completion::superseded(&page.history_events, &batches);
             for event in page.history_events {
                 if event.event_id != expected
-                    || !matches!(
-                        event.event_type(),
-                        EventType::WorkflowTaskCompleted
-                            | EventType::WorkflowTaskFailed
-                            | EventType::WorkflowTaskTimedOut
-                            | EventType::WorkflowTaskScheduled
-                            | EventType::WorkflowTaskStarted
-                            | EventType::WorkflowExecutionCompleted
-                            | EventType::WorkflowExecutionFailed
-                            | EventType::WorkflowExecutionTimedOut
-                    )
+                    || (!closing
+                        && !matches!(
+                            event.event_type(),
+                            EventType::WorkflowTaskCompleted
+                                | EventType::WorkflowTaskFailed
+                                | EventType::WorkflowTaskTimedOut
+                                | EventType::WorkflowTaskScheduled
+                                | EventType::WorkflowTaskStarted
+                                | EventType::WorkflowExecutionCompleted
+                                | EventType::WorkflowExecutionFailed
+                                | EventType::WorkflowExecutionTimedOut
+                        ))
                 {
                     return Err(Error::NotPorted(
                         "replication fork has non-discardable events",
