@@ -231,7 +231,9 @@ impl WorkflowHandler {
         context: Context,
         request: GetWorkerTaskReachabilityRequest,
     ) -> Result<GetWorkerTaskReachabilityResponse, Status> {
-        self.build_ids.check_sets(&request.namespace)?;
+        self.build_ids
+            .check_sets(&request.namespace)
+            .map_err(|_| errors::worker_versioning_rules_not_allowed())?;
         let invalid = |message: &str| Err(ServiceError::invalid_argument(message).into());
         let ids = &request.build_ids;
         if ids.is_empty() {

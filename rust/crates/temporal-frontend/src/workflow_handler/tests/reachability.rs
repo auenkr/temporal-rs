@@ -195,6 +195,10 @@ async fn rejects_invalid_questions() {
     let result = disabled.get_worker_task_reachability(Request::new(request("a", Unspecified)));
     let error = ServiceError::from(result.await.unwrap_err());
     assert!(matches!(error.kind(), ErrorKind::PermissionDenied(_)));
+    assert_eq!(
+        error.message(),
+        "Worker versioning v0.2 (Rules-based, deprecated) is disabled on this namespace."
+    );
 
     let settings = [
         enabled(),

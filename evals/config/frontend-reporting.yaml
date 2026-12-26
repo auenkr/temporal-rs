@@ -1,0 +1,12 @@
+frontend.workerVersioningDataAPIs:
+  - value: true
+    constraints:
+      namespace: reporting-enabled
+frontend.workerVersioningRuleAPIs:
+  - value: true
+    constraints:
+      namespace: reporting-enabled
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1
