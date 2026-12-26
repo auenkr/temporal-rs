@@ -2,6 +2,8 @@ package cassandra_test
 
 import (
 	"context"
+	"math"
+	"path/filepath"
 	"os"
 	"os/exec"
 	"testing"
@@ -45,6 +47,15 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 		20: persistence.NewTaskManager(fair, serializer),
 	}
 	id := uuid.NewString()
+	dir:=t.TempDir()
+	users:=&persistence.UpdateTaskQueueUserDataRequest{NamespaceID:id,Updates:map[string]*persistence.SingleTaskQueueUserDataUpdate{}}
+	for _,name:=range []string{"alpha","beta"}{
+		users.Updates[name]=&persistence.SingleTaskQueueUserDataUpdate{UserData:&persistencespb.VersionedTaskQueueUserData{Data:&persistencespb.TaskQueueUserData{}},BuildIdsAdded:[]string{"old"}}
+	}
+	require.NoError(t,managers[10].UpdateTaskQueueUserData(ctx,users))
+	read:=func(initial int64)*persistence.GetTasksRequest{
+		return &persistence.GetTasksRequest{NamespaceID:id,TaskQueue:"go-normal",TaskType:1,InclusiveMinPass:initial/10-1,ExclusiveMaxTaskID:math.MaxInt64,PageSize:1,Subqueue:2}
+	}
 	names := []string{"go-normal", "go-sticky", "go-exclusive"}
 	checkTTL := func(initial int64, name string, updated bool) {
 		t.Helper()
@@ -83,11 +94,31 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 			})
 			require.NoError(t, err)
 			checkTTL(initial, name, true)
+			if name=="go-normal" {
+				pass:=initial/10-1
+				create:=&persistence.CreateTasksRequest{TaskQueueInfo:&persistence.PersistedTaskQueueInfo{Data:info,RangeID:initial}}
+				for _,taskID:=range []int64{1,2,3,4}{
+					create.Tasks=append(create.Tasks,&persistencespb.AllocatedTaskInfo{TaskId:taskID,TaskPass:pass,Data:&persistencespb.TaskInfo{WorkflowId:"from-go"}})
+					create.Subqueues=append(create.Subqueues,2)
+				}
+				_,err=manager.CreateTasks(ctx,create);require.NoError(t,err)
+				first,err:=manager.GetTasks(ctx,read(initial));require.NoError(t,err);require.Len(t,first.Tasks,1);require.EqualValues(t,1,first.Tasks[0].TaskId);require.NotEmpty(t,first.NextPageToken)
+				require.NoError(t,os.WriteFile(filepath.Join(dir,tableName(initial)),first.NextPageToken,0600))
+			}
 		}
 	}
-	output, err := exec.CommandContext(ctx, os.Getenv("RUST_HANDOFF"), id).CombinedOutput()
+	output, err := exec.CommandContext(ctx, os.Getenv("RUST_HANDOFF"), id,dir).CombinedOutput()
 	require.NoError(t, err, "%s", output)
+	user,err:=managers[20].GetTaskQueueUserData(ctx,&persistence.GetTaskQueueUserDataRequest{NamespaceID:id,TaskQueue:"alpha"});require.NoError(t,err);require.EqualValues(t,2,user.UserData.Version)
+	for build,name:=range map[string]string{"old":"beta","new":"alpha"}{
+		queues,err:=managers[10].GetTaskQueuesByBuildId(ctx,&persistence.GetTaskQueuesByBuildIdRequest{NamespaceID:id,BuildID:build});require.NoError(t,err);require.Equal(t,[]string{name},queues)
+	}
 	for initial, manager := range managers {
+		request:=read(initial);request.NextPageToken,err=os.ReadFile(filepath.Join(dir,tableName(initial)));require.NoError(t,err)
+		page,err:=manager.GetTasks(ctx,request);require.NoError(t,err);require.Len(t,page.Tasks,1);require.EqualValues(t,3,page.Tasks[0].TaskId)
+		request.NextPageToken=nil;request.PageSize=100
+		page,err=manager.GetTasks(ctx,request);require.NoError(t,err);require.Len(t,page.Tasks,3)
+		require.EqualValues(t,3,page.Tasks[0].TaskId);require.EqualValues(t,4,page.Tasks[1].TaskId);require.EqualValues(t,5,page.Tasks[2].TaskId);require.Equal(t,"from-rust",page.Tasks[2].Data.WorkflowId)
 		for _, name := range names {
 			checkTTL(initial, name, true)
 			queue, err := manager.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{
@@ -103,6 +134,9 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 				TaskQueueInfo: queue.TaskQueueInfo, PrevRangeID: initial, RangeID: initial + 2,
 			})
 			require.ErrorAs(t, err, new(*persistence.ConditionFailedError))
+			if name=="go-normal" {
+				_,err=manager.UpdateTaskQueue(ctx,&persistence.UpdateTaskQueueRequest{TaskQueueInfo:queue.TaskQueueInfo,PrevRangeID:initial+1,RangeID:initial+2});require.NoError(t,err)
+			}
 		}
 		get := &persistence.GetTaskQueueRequest{NamespaceID: id, TaskQueue: "rust-created", TaskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY}
 		created, err := manager.GetTaskQueue(ctx, get)
@@ -114,4 +148,7 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 		require.ErrorAs(t, err, new(*serviceerror.NotFound))
 		t.Logf("lease %d: Go -> Rust -> Go and Rust -> Go passed", initial)
 	}
+	output,err=exec.CommandContext(ctx,os.Getenv("RUST_HANDOFF"),id,dir,"restart").CombinedOutput();require.NoError(t,err,"%s",output)
 }
+
+func tableName(initial int64)string {if initial==10{return "tasks"};return "tasks_v2"}
