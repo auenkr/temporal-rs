@@ -231,10 +231,30 @@ func testRoleTLS(t *testing.T, ctx context.Context, cfg cluster.Config, impl str
 					if peer == "" {
 						alert = "tls: certificate required"
 					}
-					if code == codes.Unavailable && httpErr != nil && httpCode == 0 &&
-						strings.Contains(err.Error(), alert) && strings.Contains(httpErr.Error(), alert) {
-						return nil
+					if code != codes.Unavailable || httpErr == nil || httpCode != 0 {
+						return fmt.Errorf("expected client certificate rejection, got %v %d", code, httpCode)
 					}
+					// TLS 1.3 can deliver the alert after the client handshake.
+					// Read before writing so a broken pipe cannot obscure it.
+					for _, target := range []int{port, httpPort} {
+						settings := config.Clone()
+						if target == port {
+							settings.NextProtos = []string{"h2"}
+						}
+						dialer := tls.Dialer{Config: settings}
+						socket, rejection := dialer.DialContext(attempt, "tcp", fmt.Sprintf("127.0.0.1:%d", target))
+						if rejection == nil {
+							deadline, _ := attempt.Deadline()
+							socket.SetReadDeadline(deadline)
+							_, rejection = socket.Read(make([]byte, 1))
+							socket.Close()
+						}
+						if rejection == nil || !strings.Contains(rejection.Error(), alert) {
+							return fmt.Errorf("port %d expected %s, got %v", target, alert, rejection)
+						}
+						t.Log(target, rejection)
+					}
+					return nil
 				} else if code == want && ((role == "node" && httpCode == 200) || (role == "public" && httpCode == 403)) {
 					return nil
 				}
