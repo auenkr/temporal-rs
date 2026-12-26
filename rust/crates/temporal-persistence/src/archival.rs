@@ -4,6 +4,7 @@ use temporal_common::archival::file_directory;
 use temporal_common::error::ServiceError;
 use temporal_config::{ARCHIVAL_ENABLED, ArchivalTarget};
 
+mod gcs;
 mod s3;
 use s3::Bucket;
 
@@ -11,6 +12,7 @@ use s3::Bucket;
 pub struct HistoryProvider {
     modes: Option<(u32, u32)>,
     client: Option<aws_sdk_s3::Client>,
+    google: Option<std::sync::Arc<gcs::Client>>,
 }
 
 #[derive(Clone)]
@@ -18,6 +20,9 @@ pub struct VisibilityProvider(HistoryProvider);
 
 impl VisibilityProvider {
     pub async fn validate(&self, uri: &str) -> Result<(), ServiceError> {
+        if let Some(bucket) = self.0.google_bucket(uri)? {
+            return bucket.validate().await;
+        }
         if let Some(bucket) = self.0.bucket(uri)? {
             return bucket.validate().await;
         }
@@ -32,6 +37,9 @@ impl VisibilityProvider {
         token: Vec<u8>,
         query: String,
     ) -> Result<temporal_common::archival::VisibilityPage, ServiceError> {
+        if let Some(bucket) = self.0.google_bucket(&uri)? {
+            return bucket.query(&namespace, size, &token, &query).await;
+        }
         if let Some(bucket) = self.0.bucket(&uri)? {
             return bucket.query(&namespace, size, &token, &query).await;
         }
@@ -93,7 +101,29 @@ impl HistoryProvider {
             .filter(|_| target.state == ARCHIVAL_ENABLED)
             .map(s3::client)
             .transpose()?;
-        Ok(Self { modes, client })
+        let google = target
+            .provider
+            .as_ref()
+            .and_then(|cfg| cfg.gstorage.as_ref())
+            .filter(|_| target.state == ARCHIVAL_ENABLED)
+            .map(gcs::Client::new)
+            .transpose()?
+            .map(std::sync::Arc::new);
+        Ok(Self {
+            modes,
+            client,
+            google,
+        })
+    }
+
+    fn google_bucket(&self, uri: &str) -> Result<Option<gcs::Bucket<'_>>, ServiceError> {
+        if !uri.starts_with("gs:") {
+            return Ok(None);
+        }
+        let client = self.google.as_ref().ok_or_else(|| {
+            ServiceError::unknown("unable to find archiver config for the given scheme")
+        })?;
+        client.bucket(uri).map(Some)
     }
 
     fn bucket(&self, uri: &str) -> Result<Option<Bucket<'_>>, ServiceError> {
@@ -107,6 +137,9 @@ impl HistoryProvider {
     }
 
     pub async fn validate(&self, uri: &str) -> Result<(), ServiceError> {
+        if let Some(bucket) = self.google_bucket(uri)? {
+            return bucket.validate().await;
+        }
         if let Some(bucket) = self.bucket(uri)? {
             return bucket.validate().await;
         }
@@ -118,6 +151,9 @@ impl HistoryProvider {
         uri: String,
         request: temporal_common::archival::HistoryRequest<'_>,
     ) -> Result<temporal_common::archival::HistoryPage, ServiceError> {
+        if let Some(bucket) = self.google_bucket(&uri)? {
+            return bucket.history(&request).await;
+        }
         if let Some(bucket) = self.bucket(&uri)? {
             return bucket.history(&request).await;
         }
