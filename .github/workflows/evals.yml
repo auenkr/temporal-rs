@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -49,10 +49,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: ${{ fromJSON(inputs.scenario == 'build_mysql' && '["build_child","build_fair"]' || '["default"]') }}
+        store: ${{ fromJSON(inputs.scenario == 'build_sql' && '["postgres12","mysql8"]' || inputs.scenario == 'build_mysql' && '["mysql8"]' || '["postgres12"]') }}
+        fixture: ${{ fromJSON((inputs.scenario == 'build_mysql' || inputs.scenario == 'build_sql') && '["build_child","build_fair"]' || '["default"]') }}
     services:
       postgres:
-        image: ${{ matrix.fixture == 'default' && 'postgres:17.5' || '' }}
+        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -63,7 +64,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       mysql:
-        image: ${{ matrix.fixture != 'default' && 'mysql:8.4' || '' }}
+        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: temporal
           MYSQL_ROOT_HOST: "%"
@@ -74,10 +75,10 @@ jobs:
           --health-timeout 5s
           --health-retries 40
     env:
-      CHILD_MYSQL: ${{ matrix.fixture != 'default' && '1' || '0' }}
+      CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: ${{ matrix.fixture != 'default' && '33306' || '5432' }}
-      SQL_USER: ${{ matrix.fixture != 'default' && 'root' || 'temporal' }}
+      SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -97,6 +98,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Inventory public frontend dispatch
+        if: matrix.fixture == 'default'
         run: |
           mkdir -p "$RESULTS"
           python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
@@ -153,6 +155,7 @@ jobs:
         working-directory: rust
         run: cargo build --release --locked -p temporal-worker --features sdk --example application_worker
       - name: Compare rendered configurations
+        if: matrix.fixture == 'default'
         run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
       - name: Install the schema
         run: |
@@ -181,7 +184,7 @@ jobs:
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
       - name: Unported Rust services must fail the run
-        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
+        if: ${{ matrix.fixture == 'default' && !cancelled() && steps.selection.outputs.unported != '' }}
         working-directory: evals
         env:
           DBNAME: temporal_negative
@@ -220,6 +223,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ matrix.fixture == 'default' && 'evals' || format('mysql-{0}', matrix.fixture) }}
+          name: ${{ matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
           path: results
           if-no-files-found: error
