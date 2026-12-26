@@ -21,6 +21,12 @@ awk '
     print "        default:"
     print "            cassandra:"
     print "                hosts: 127.0.0.1"
+    print "                maxConns: 3"
+    print "                datacenter: datacenter1"
+    print "                consistency:"
+    print "                    default:"
+    print "                        consistency: LOCAL_ONE"
+    print "                        serialConsistency: SERIAL"
     print "                keyspace: " ENVIRON["DBNAME"]
     skip=1
   }

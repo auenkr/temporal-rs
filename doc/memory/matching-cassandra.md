@@ -13,10 +13,9 @@ The Matching factory supplies task stores, namespace metadata, cluster
 metadata and membership, Nexus endpoints and the namespace replication
 queue. It does not provide execution, shard or history queue-v2 storage.
 The connector checks `schema_version.curr_version` against Go's 1.13,
-uses local quorum and local serial, and rejects non-default discovery,
-datacenter, pool limits, other consistency levels, a separate write timeout,
-TLS, address translation and allowed-authenticator filters. It is not a
-drop-in replacement for arbitrary production Cassandra configurations.
+defaults to local quorum and local serial, and supports verified TLS,
+per-host pools and discovery filters. See [connection settings](matching-cassandra-config.md)
+for driver differences and unsupported combinations.
 
 `temporal-matching-cassandra` implements the lease part of `TaskStore` against
 a supplied session with a selected keyspace. Matching takeover reads the

@@ -3,7 +3,7 @@ name: Matching Cassandra stores
 on:
   workflow_dispatch:
   push:
-    branches: [t3/matching-cassandra-queues, wip/m4-matching-final]
+    branches: [t3/matching-cassandra-queues, t3/matching-cassandra-config, wip/m4-matching-final, wip/m4-matching-checks]
 
 permissions:
   contents: read
@@ -17,6 +17,7 @@ jobs:
         image: cassandra:4.1
         ports: ["9042:9042"]
         env:
+          CASSANDRA_BROADCAST_RPC_ADDRESS: 127.0.0.1
           MAX_HEAP_SIZE: 1G
           HEAP_NEWSIZE: 256M
         options: >-
@@ -48,6 +49,17 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: cargo build --locked -p temporal-matching-cassandra --examples
+      - name: Compare pinned Go and Rust over mutual TLS
+        working-directory: go
+        env:
+          RUST_CONFIG: ${{ github.workspace }}/rust/target/debug/examples/config_handoff
+        run: |
+          export TLS_DIR=$(mktemp -d)
+          bash ../evals/matching/testdata/cassandra/tls.sh &
+          proxy=$!
+          trap 'kill "$proxy" || true; rm -rf "$TLS_DIR"' EXIT
+          timeout 20 bash -c 'until test -f "$TLS_DIR/ready"; do sleep 0.2; done'
+          go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/matching/testdata/cassandra/config_test.go
       - name: Cross-read Matching tasks, user data, Nexus and replication
         working-directory: go
         env:
