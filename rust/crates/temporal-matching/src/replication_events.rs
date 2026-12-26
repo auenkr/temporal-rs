@@ -117,7 +117,9 @@ mod tests {
             "cluster"
         );
         let mut status = UserDataUpdateOutcome::default();
-        let observe = |overwritten, s| write_details(&first, "q", 392, overwritten, s);
+        let observe = |overwritten, s: &UserDataUpdateOutcome| {
+            write_details(&first, "q", 392, overwritten, s)
+        };
         assert_eq!(observe(false, &status)["outcome"], "unknown");
         status.applied = true;
         assert_eq!(observe(true, &status)["outcome"], "overwritten_in_batch");
