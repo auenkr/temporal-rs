@@ -244,6 +244,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_heartbeat" {
+		selected = []scenarios.Scenario{{Name: "matching_heartbeat", Run: scenarios.MatchingHeartbeat}}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_poll_restart" {
 		selected = []scenarios.Scenario{scenarios.MatchingPollRestart()}
 	}
@@ -464,6 +467,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "matching_heartbeat" {
+		dynamicConfig, err = filepath.Abs("config/matching-heartbeat.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
 	}

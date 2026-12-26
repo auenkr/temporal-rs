@@ -51,6 +51,32 @@ def overlay(tmp):
 	''' + constructor)
     copy = tmp / source.name
     text += WRAPPER
+    if os.environ.get('EVALS_SCENARIO') == 'matching_heartbeat':
+        invoke = 'err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)'
+        assert text.count(invoke) == 1
+        text = text.replace(invoke, r'''
+    phase := "background"
+    var finished chan string
+    if heartbeat, ok := args.(*RecordWorkerHeartbeatRequest); ok {
+        items := heartbeat.GetHeartbeartRequest().GetWorkerHeartbeat()
+        if len(items) == 1 && items[0].GetWorkerIdentity() == "heartbeat-control" {
+            phase = items[0].GetTaskQueue()
+        }
+        finished = make(chan string, 1)
+        opts = append(opts, grpc.OnFinish(func(e error) { finished <- status.Code(e).String() }))
+    }
+    err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+    if finished != nil {
+        wire := "NoFinish"
+        select {
+        case wire = <-finished:
+        default:
+        }
+        f, openErr := os.OpenFile(c.dir+"/heartbeat-wire.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+        if openErr != nil { panic(openErr) }
+        if _, writeErr := f.WriteString(phase+"\t"+c.caller+"\t"+status.Code(err).String()+"\t"+wire+"\n"); writeErr != nil { panic(writeErr) }
+        if closeErr := f.Close(); closeErr != nil { panic(closeErr) }
+    }''')
     if os.environ.get('EVALS_SCENARIO') == 'matching_hosts':
         from matching_routes import instrument
         text = instrument(text)
@@ -76,7 +102,7 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        if polls or restart or dispatch or force or hosts or focus == 'matching_replication':
+        if polls or restart or dispatch or force or hosts or focus in {'matching_replication', 'matching_heartbeat'}:
             assert names == {os.environ['EVALS_SCENARIO']} and len(run['scenarios']) == 1
         else:
             assert len(names) == len(run['scenarios']) == 22
@@ -125,6 +151,20 @@ def report(results):
             assert ('matching_replication', 'evals', 'OK') in go[method].keys() & rust[method].keys(), method
         for method, code in [('UpdateTaskQueueUserData', 'InvalidArgument'), ('UpdateWorkerVersioningRules', 'FailedPrecondition')]:
             assert ('matching_replication', 'evals', code) in go[method].keys() & rust[method].keys(), method
+        return
+    if focus == 'matching_heartbeat':
+        n = int(os.environ['ITERATIONS'])
+        for label in ('baseline', 'rust_matching'):
+            wire = collections.Counter(tuple(line.split('\t')) for line in (output / label / 'heartbeat-wire.tsv').read_text().splitlines())
+            public = collections.Counter((output / label / 'heartbeat-public.tsv').read_text().splitlines())
+            print(label, wire, public)
+            for phase, caller, code, count in [('steady-direct', 'evals', 'OK', 2), ('steady-public', 'frontend', 'OK', 2),
+                                               ('pre-cancel', 'evals', 'Canceled', 2), ('queued-cancel', 'evals', 'Canceled', 2),
+                                               ('drain', 'evals', 'OK', 1), ('term-offline', 'evals', 'Unavailable', 1),
+                                               ('kill-offline', 'evals', 'Unavailable', 1), ('term-recovered', 'frontend', 'OK', 1),
+                                               ('kill-recovered', 'frontend', 'OK', 1)]:
+                assert wire[phase, caller, code, code] == n * count, (label, phase, wire)
+            assert not any(key[0] == 'pre-cancel' and key[1] == 'frontend' for key in wire)
         return
     if restart:
         iterations = int(os.environ['ITERATIONS'])

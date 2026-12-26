@@ -1,0 +1,4 @@
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+matching.shutdownDrainDuration:
+  - value: 3s
