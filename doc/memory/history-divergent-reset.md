@@ -163,3 +163,35 @@ Persistence 51861023408 passed the pinned Go suites against PostgreSQL, MySQL
 and SQLite. Those suites cover the ordinary store interfaces. The explicit
 new transaction proofs are the SQLite fence test and the two live crash
 matrices above.
+
+## Live SQL ownership and execution version checks
+
+Actions 51869494144 on f47e6e1a5895dcdbd40b7b140410ea832c7f4831 passed
+all 12 cases on December 26, 2026. The branch starts at b79d101e. Runtime
+code remains identical to 5cba9a7f. Dispatch `persistence.yml` with
+`reset_fences=true` to run just the disposable store checks.
+
+| Store | Job | Four successful checks (UTC) |
+| --- | --- | --- |
+| PostgreSQL 17.5 | 160362991993 | 00:17:26.559–00:17:26.622 |
+| MySQL 8.4 | 160362992035 | 00:17:32.825–00:17:32.891 |
+| SQLite in memory | 160362991766 | 00:17:13.856–00:17:13.877 |
+
+Each case seeds its own shard with two executions, a current pointer, a
+history node and replication task 41. The test changes the durable shard
+range from 10 to 11 or advances one execution's DB version from 1 to 2
+before submitting a stale publication. Range mismatch returns ownership
+lost. Each stale execution returns workflow condition failed with observed
+version 2. The base mismatch occurs after the winner update, task insert
+and both history node writes, exercising rollback of all three. A fourth
+case names a different winner and requires current workflow condition failed.
+
+After each rejection the store must return both complete execution records
+and the current pointer unchanged. The test compares ordered history node
+identities, transaction IDs and payloads and replication task IDs and payloads
+against the original rows. A corrected retry must preserve the pointer and
+prefix, advance both record versions once, leave winner/base next IDs 7/6,
+produce nodes 1, 5 and 6, and leave exactly tasks 41 and 42. These are direct
+store calls using synthetic payloads on live databases with the pinned Go
+schemas. The separate process interruption matrices above verify signal
+contents and receiver checkpoint ordering.
