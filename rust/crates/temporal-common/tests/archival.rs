@@ -46,5 +46,8 @@ fn cross_read_history() {
     request.next_page_token = None;
     request.close_failover_version = None;
     request.page_size = 10;
-    assert_eq!(read_history_page(&output, &request).unwrap().batches, batches);
+    assert_eq!(
+        read_history_page(&output, &request).unwrap().batches,
+        batches
+    );
 }
