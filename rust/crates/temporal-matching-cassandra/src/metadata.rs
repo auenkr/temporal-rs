@@ -191,7 +191,12 @@ impl MetadataStore for CassandraMetadata {
             }
         };
         match self.by_name(&name).await? {
-            Some(row) if name != META => decode(row),
+            Some(row) if name != META => {
+                if !r.id.is_empty() && row.0 != Some(namespace(&r.id)?) {
+                    return Err(unavailable("namespace index mismatch"));
+                }
+                decode(row)
+            }
             _ if !r.id.is_empty() => Err(unavailable("namespace info temporarily unavailable")),
             _ => Err(PersistenceError::NamespaceNotFound(name)),
         }
@@ -228,6 +233,21 @@ impl MetadataStore for CassandraMetadata {
                 "reserved namespace".into(),
             ));
         }
+        // Like Go, leave the previous name readable for a manager retry if the
+        // conditional batch fails after the separate ID index write.
+        let version = advance(u.notification_version)?;
+        if self.by_name(&u.name).await?.is_some()
+            || self.by_name(&r.previous_name).await?.and_then(|row| row.0) != Some(id)
+        {
+            return Err(unavailable("RenameNamespace conditional failure"));
+        }
+        self.session
+            .query_unpaged(
+                "UPDATE namespaces_by_id SET name=? WHERE id=?",
+                (&u.name, id),
+            )
+            .await
+            .map_err(unavailable)?;
         let mut batch = Batch::default();
         batch.append_statement(ADD);
         batch.append_statement(Statement::new(format!("{REMOVE} IF id=?")));
@@ -247,7 +267,7 @@ impl MetadataStore for CassandraMetadata {
                 (
                     values,
                     (&r.previous_name, id),
-                    advance(u.notification_version)?,
+                    version,
                 ),
             )
             .await
@@ -255,13 +275,6 @@ impl MetadataStore for CassandraMetadata {
         if !committed(result)? {
             return Err(unavailable("RenameNamespace conditional failure"));
         }
-        self.session
-            .query_unpaged(
-                "UPDATE namespaces_by_id SET name=? WHERE id=?",
-                (&u.name, id),
-            )
-            .await
-            .map_err(unavailable)?;
         Ok(())
     }
 
