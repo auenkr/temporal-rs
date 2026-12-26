@@ -35,9 +35,9 @@ impl WorkflowApi {
             let current = acquire(winner.clone()).await?;
             (acquire(key.clone()).await?, current)
         };
-        // Poll the two persistence transactions outside the nested stream and
+        // Poll the atomic publication outside the nested stream and
         // gap recovery stack. Dropping the stream aborts the scoped task, and
-        // the caller cannot advance its watermark until both writes succeed.
+        // the caller cannot advance its watermark until publication succeeds.
         let mut commit = tokio::task::JoinSet::new();
         commit.spawn(Box::pin(async move {
             let lookup = WorkflowKeyRequest {
@@ -194,12 +194,15 @@ impl WorkflowApi {
                     break;
                 }
             }
-            if found {
-                current.release()?;
+            let (mutation, winner_events) = if found {
+                // A prior Go owner may have committed the winner alone.
+                (None, Vec::new())
             } else {
                 run.reapply_event(first, &Default::default())?;
-                Box::pin(Self::persist_request(shard.as_ref(), current, false)).await?;
-            }
+                let (mutation, events) =
+                    run.close_transaction_as_mutation(TransactionPolicy::Active, None)?;
+                (Some(mutation), events)
+            };
             if initial {
                 branch.branch_token = manager
                     .fork_history_branch(&ForkHistoryBranchRequest {
@@ -244,28 +247,33 @@ impl WorkflowApi {
                 .into_iter()
                 .next()
                 .ok_or_else(|| Error::internal("missing transaction ID"))?;
-            shard
-                .conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
-                    shard_id: shard.shard_id(),
-                    range_id: 0,
-                    archetype_id: workflow_archetype_id(),
-                    mode: ConflictResolveWorkflowMode::BypassCurrent,
-                    reset_workflow_snapshot: snapshot,
-                    reset_workflow_events: vec![WorkflowEvents {
-                        namespace_id: key.namespace_id,
-                        workflow_id: key.workflow_id,
-                        run_id: key.run_id,
-                        branch_token: branch.branch_token.to_vec(),
-                        prev_transaction_id: previous,
-                        transaction_id,
-                        events: batches.into_iter().next().unwrap(),
-                    }],
-                    new_workflow_snapshot: None,
-                    new_workflow_events: Vec::new(),
-                    current_workflow_mutation: None,
-                    current_workflow_events: Vec::new(),
-                })
-                .await?;
+            let request = ConflictResolveWorkflowExecutionRequest {
+                shard_id: shard.shard_id(),
+                range_id: 0,
+                archetype_id: workflow_archetype_id(),
+                mode: ConflictResolveWorkflowMode::BypassCurrent,
+                reset_workflow_snapshot: snapshot,
+                reset_workflow_events: vec![WorkflowEvents {
+                    namespace_id: key.namespace_id,
+                    workflow_id: key.workflow_id,
+                    run_id: key.run_id,
+                    branch_token: branch.branch_token.to_vec(),
+                    prev_transaction_id: previous,
+                    transaction_id,
+                    events: batches.into_iter().next().unwrap(),
+                }],
+                new_workflow_snapshot: None,
+                new_workflow_events: Vec::new(),
+                current_workflow_mutation: mutation,
+                current_workflow_events: winner_events,
+            };
+            if found {
+                shard.conflict_resolve_workflow_execution(request).await?;
+            } else {
+                shard.publish_reset_signal(request).await?;
+                current.notify();
+            }
+            // Discard both leases so a retry reads committed record versions.
             // Drop the old lease so the next delivery reloads the persisted branch.
             Ok(())
         }));

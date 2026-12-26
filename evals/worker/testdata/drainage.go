@@ -6,6 +6,7 @@ import (
 
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -45,4 +46,9 @@ func ParentForEval(name, id string, history historyservice.HistoryServiceClient)
 	return &Activities{namespace: ns, activityDeps: activityDeps{WorkerDeploymentClient: &ClientImpl{
 		historyClient: history, logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler,
 	}}}
+}
+
+// Use the pinned server implementation as the wire-format oracle.
+func FamilySummaryForEval(state *deploymentspb.VersionLocalState) *deploymentspb.TaskQueueFamilySummary {
+	return buildTaskQueueFamilySummary(state.TaskQueueFamilies)
 }

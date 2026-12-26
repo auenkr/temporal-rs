@@ -13,6 +13,8 @@ mod namespace;
 mod nexus;
 mod queue;
 mod queue_v2;
+#[cfg(test)]
+mod reset_signal_tests;
 mod shard;
 mod task;
 mod task_queue_id;
