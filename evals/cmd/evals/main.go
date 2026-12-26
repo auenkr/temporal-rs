@@ -361,6 +361,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "official_sdk" {
 		selected = []scenarios.Scenario{scenarios.OfficialSDK()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_updates" {
+		selected = []scenarios.Scenario{scenarios.FrontendUpdates(impl["frontend"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "reset_legacy" {
 		selected = []scenarios.Scenario{scenarios.ResetLegacy(impl["history"])}
 	}
