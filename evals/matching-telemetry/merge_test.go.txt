@@ -5,6 +5,9 @@ import (
  "fmt"
  "os"
  "testing"
+ "go.temporal.io/server/common/wideevents"
+ "google.golang.org/grpc/codes"
+ "google.golang.org/grpc/status"
  "github.com/stretchr/testify/require"
  deployment "go.temporal.io/api/deployment/v1"
  version "go.temporal.io/server/api/deployment/v1"
@@ -28,4 +31,15 @@ func TestMatchingTelemetryMerge(t *testing.T) {
  for i:=range 14 { a.Versions[fmt.Sprintf("build-%02d",i)]=&version.WorkerDeploymentVersionData{RevisionNumber:int64(i)} }
  capture(x,y,x)
  data,err:=json.Marshal(cases);require.NoError(t,err);require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE")+".merge",data,0600))
+}
+
+func TestMatchingTelemetryOwner(t *testing.T) {
+ var cases []any
+ for c:=codes.OK; c<=codes.Unauthenticated; c++ {
+  err:=status.Error(c,"owner")
+  outcome:="failed"
+  if err==nil { outcome="acknowledged" } else if wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err) { outcome="unknown" }
+  cases=append(cases,map[string]string{"owner_rpc_status":wideevents.TaskQueueUserDataReplicationErrorCode(err).String(),"owner_rpc_outcome":outcome})
+ }
+ data,err:=json.Marshal(cases);require.NoError(t,err);require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE")+".owner",data,0600))
 }

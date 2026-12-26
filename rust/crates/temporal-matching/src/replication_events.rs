@@ -9,7 +9,11 @@ pub(crate) struct WriteObservation {
 }
 impl WriteObservation {
     pub fn owner(&mut self, error: Option<&Error>) {
-        let code = error.map_or("OK", |e| code_name(e.code()));
+        self.owner_status(error.map_or(tonic::Code::Ok, Error::code));
+    }
+
+    fn owner_status(&mut self, status: tonic::Code) {
+        let code = code_name(status);
         self.fields["owner_rpc_status"] = json!(code);
         self.fields["owner_rpc_outcome"] = json!(match code {
             "OK" => "acknowledged",
@@ -123,6 +127,23 @@ pub(crate) fn target_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_telemetry_owner_status() {
+        let mut trace = WriteObservation::default();
+        trace.owner(None);
+        assert_eq!(trace.fields["owner_rpc_outcome"], "acknowledged");
+        if let Ok(path) = std::env::var("MATCHING_REFERENCE") {
+            let cases: Vec<Value> =
+                serde_json::from_slice(&std::fs::read(format!("{path}.owner")).unwrap()).unwrap();
+            assert_eq!(cases.len(), 17);
+            for (code, expected) in (0..=16).zip(cases) {
+                trace.owner_status(tonic::Code::from_i32(code));
+                assert_eq!(trace.fields, expected);
+            }
+        }
+    }
+
     #[test]
     fn matching_telemetry_replication_correlation_and_batch() {
         let source = Info {
