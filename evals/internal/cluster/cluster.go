@@ -146,6 +146,13 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" {
+		address := "127.0.0.1:9097"
+		if filepath.Base(c.cfg.LogDir) == "peer" {
+			address = "127.0.0.1:9098"
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "PROMETHEUS_ENDPOINT="+address)
+	}
 	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service != "matching" && impl == "go" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "MATCHING_TRACE_DIR="+dir, "MATCHING_TRACE_CALLER="+service)
 	}

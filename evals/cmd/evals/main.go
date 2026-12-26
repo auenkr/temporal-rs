@@ -244,6 +244,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_nexus" {
 		selected = []scenarios.Scenario{scenarios.MatchingNexus()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" {
+		selected = []scenarios.Scenario{scenarios.MatchingNexusHosts(impl["matching"], getenv("MATCHING_PEER", cluster.Go), verifiedExecutable)}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
@@ -470,6 +473,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "matching_replication" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" {
+		dynamicConfig, err = filepath.Abs("config/matching-nexus-hosts.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
 		dynamicConfig, err = filepath.Abs("config/nexus-delivery.yaml")

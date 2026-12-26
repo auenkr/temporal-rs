@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
@@ -149,6 +150,10 @@ func (probe nexusMatchingProbe) cancelPoll(ctx context.Context) error {
 }
 
 func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind, timeout string) error {
+	return probe.route(ctx, kind, timeout, probe, probe, nil)
+}
+
+func (probe nexusMatchingProbe) route(ctx context.Context, kind, timeout string, sender, poller nexusMatchingProbe, options *deploymentpb.WorkerDeploymentOptions) error {
 	limit := 10 * time.Second
 	if kind == "expire" {
 		limit = 3 * time.Second
@@ -170,10 +175,13 @@ func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind, timeout stri
 	}
 	answer := make(chan result, 1)
 	go func() {
-		response, err := probe.DispatchNexusTask(call, &matching.DispatchNexusTaskRequest{NamespaceId: probe.ns, TaskQueue: probe.queue, Request: request})
+		response, err := sender.DispatchNexusTask(call, &matching.DispatchNexusTaskRequest{NamespaceId: probe.ns, TaskQueue: sender.queue, Request: request})
 		answer <- result{response, err}
 	}()
-	polled, err := probe.poll(call, uuid.NewString())
+	resultPoll, err := poller.PollNexusTaskQueue(call, &matching.PollNexusTaskQueueRequest{
+		NamespaceId: probe.ns, PollerId: uuid.NewString(), Request: &workflowservice.PollNexusTaskQueueRequest{Identity: "matching-nexus", TaskQueue: poller.queue, DeploymentOptions: options},
+	})
+	polled := resultPoll.GetResponse()
 	if err != nil || polled.GetRequest().GetHeader()["test"] != kind || !proto.Equal(polled.GetRequest().GetStartOperation(), request.GetStartOperation()) || !proto.Equal(polled.GetRequest().GetCancelOperation(), request.GetCancelOperation()) {
 		return fmt.Errorf("%s poll: %v %v", kind, polled, err)
 	}
