@@ -19,3 +19,88 @@ the memo. The frontend reads the same key when the refresh is no longer
 pending. The live probes hold the token across owner switches, inspect
 workflow-task identities and activity inputs, then replay each closed
 history with the pinned Go implementation and the Rust registry.
+
+On 6fab8aeb261955b580bdd7de50e00f1c29437a43 (base bf97edaa), Worker
+51889706889 passed. SDK job 160429006558 recorded all six restore cases
+in 25.39s. Go-first and Rust-first each covered success, refresh stopped
+and completion stopped. CI 51889706874 job 160434084080 passed the Go
+baseline and service swaps plus all eight isolated Worker controls. The
+separate optional 16-way application SDK comparison was skipped. These
+checks establish workflow history and command compatibility. They do not
+exercise real namespace mutations or port the activity implementations.
+
+## Activity workers on disposable service fixtures
+
+The follow-up uses the server's real activity task queues with the pinned
+Go workflow and Rust activities, then reverses the roles. The Go activities
+consume in-process visibility and registry adapters. Rust uses generated
+WorkflowService and AdminService clients on loopback. The fixture has no
+production credentials and serves only two artificial clusters. The Rust
+example requires GitHub Actions, a dedicated evals- namespace and a
+restore-fixture- queue. No default worker registration changed.
+
+At 73bade7b Worker 51900397566 SDK job 160463674034 passed six cases in
+2.39 seconds. Both implementations counted four entries over two pages,
+retried transient Unavailable on active before standby, treated NotFound
+as gone, counted two terminal errors on one execution as one skip and sent
+archetype 123 for a numeric division. Each refresh required config version
+47. Supersession produced no writes. Failover closed Failed on the new
+active once. Both replay engines accepted all six histories.
+
+The adapter uses fixed cluster addresses and serialized refreshes with a
+configured request rate. It does not implement dynamic per-business-ID
+routing, dynamic concurrency, registry caching or the Go worker metrics.
+A stale config version returns a retryable activity error. Real namespace
+mutations and multi-host routing remain outside this disposable comparison.
+
+## Durable retry evidence
+
+Main 6fab8aeb passed all eight post-landing workflows, including CI
+51898021249 and 35 scanner jobs in 51898021162. The activity changes are
+separate. At ab90def69447b1b181abf7643b2eb6ffb5513e33 Worker 51904106340
+SDK job 160475178077 passed eight restore activity cases with dual replay
+in 26.77 seconds. CI 51904106330 passed including the service swaps and
+eight isolated Worker controls. The earlier 73bade7b CI 51900268801 also
+passed.
+
+For recovery the fixture waits for a server-visible heartbeat containing
+page token 00 ff 03, two processed entries, estimate four, a nonzero start
+time and ListingDone false. It fails the second listing once and loses the
+completion reply after recording Completed. Both refresh and completion
+finished on attempt two. The trace had one count, one first page, two
+second-page listings, no repeated first-page refreshes and one close.
+The Go activity trial took 12.11 seconds and Rust took 12.18 seconds.
+This proves same-implementation retry across activity attempts. The
+workflow owner uses the other implementation. A worker process swap in
+the middle of the heartbeat retry remains untested.
+
+### Cross-language activity retry handoff
+
+The two `restore-fixture-swap` cases keep the workflow poller running and replace
+only the activity poller, Go to Rust and Rust to Go. Wait for the scheduled
+second refresh attempt with the first owner's identity and failure in History.
+A heartbeat alone does not prove that the failed attempt has finished. Before
+stopping that owner, decode the persisted binary token `00 ff 03`, two of four
+processed, zero skipped and the original start time. The replacement must keep
+that timestamp, resume page two without recounting or repeating page one, and
+produce the same ordered two-cluster refresh calls and one skipped execution.
+The fixture commits completion but loses its reply. The replacement retries
+completion against completed state with exactly one close in the trace. Both
+retried activities must show the replacement identity on attempt two. Replay
+each history in both languages. These are loopback Actions fixtures only. The
+production Worker still does not poll for restore activities.
+
+### Integration with SQL visibility, OpenAPI and repaired History
+
+`worker/m3-restore-history-sql` combines `d8e46635` with `5c2b546c` from common
+base `6fab8aeb`. The two sides change disjoint paths. The merge preserves the
+History, SQL and OpenAPI trees from the first parent. The only activity poller
+added by the restore side is the scheduler example's `--restore-activities`
+mode. It requires GitHub Actions, an `evals-` namespace, a `restore-fixture-`
+queue and a loopback frontend. Both Admin clients and visibility use fixed
+IPv4 loopback with nonzero fixture ports. No server startup or global Worker
+registration changes are required. The standalone Worker run 51913638310 and
+CI 51913638240 passed on `5c2b546c`. For the merge, verify the SDK job lists
+all ten restore cases (five scenarios with both initial owners) independently
+of the service swap matrix. These fixture comparisons do not exercise live
+cross-cluster namespace mutation.

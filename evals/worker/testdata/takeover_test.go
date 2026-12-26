@@ -178,6 +178,7 @@ func TestScheduleTakeover(t *testing.T) {
 	}
 
 	t.Run("namespace-restore", func(t *testing.T) { verifyRestore(t, ctx, cli, env.Namespace, namespaceID, rustCommand) })
+	t.Run("restore-activities", func(t *testing.T) { verifyRestoreActivities(t, ctx, cli, rustCommand) })
 
 	schedule := func(interval time.Duration, notes string) *schedulepb.Schedule {
 		return &schedulepb.Schedule{
