@@ -47,3 +47,18 @@ Both matrices passed first attempt on 994444e0ade55891e26b1a60b7e67143dc8fb760 w
 All eight trials kept the consumer outage, ordered green, duplicate green and stale blue publications, source acknowledgment through 4, empty DLQ and versioned dispatch checks. The child trials additionally used an Actions-only Go build overlay or a temporary Rust include in the disposable runner checkout. Each pauses cache installation after the parent response on the named standby workflow child `/2`. The active server receives an empty gate path. The hook does not change the propagation RPC, storage, acknowledgment or dispatch logic.
 
 After acknowledgment, PostgreSQL and five resident caches were green at local row version 4. Only workflow child 2 remained blue at version 1. The short propagation RPC for version 4 returned DeadlineExceeded after two seconds. The harness reread all six caches and disk, required the earlier wait for version 2 to still be outstanding, then released the child. The earlier wait succeeded, propagation to the final version succeeded and all six loaded caches matched the stored green protobuf. After failover the green poll returned the exact new run and task token. These tests use one Matching host per cluster. They simulate a delayed cache installation and do not cover host loss, partition reassignment or workflow completion.
+
+## Cassandra primary with PostgreSQL visibility
+
+The two global Matching matrices passed on the first attempt at c187e62521bb6786a0caa39dfdc24c79c61ddbbf (M4 16d877fc3 plus bfb4ae29c and the Cassandra fixture). Go remains pinned at 6f1263af4e13f70502187053004d4680d582e043. Frontend, History and Worker run Go on both sides. Dispatch namespace-smoke.yml with `global_restore=true matching_cassandra=true` for unmodified servers (51945023434). Add `matching_child_lag=true` for the isolated standby workflow child delay (51946305388). Use distinct refs if running concurrently.
+
+| Matching sender → receiver | Unmodified job | Held child job |
+| --- | --- | --- |
+| Go → Go | 160603934692 | 160607952293 |
+| Go → Rust | 160603934599 | 160607952443 |
+| Rust → Go | 160603934650 | 160607952541 |
+| Rust → Rust | 160603934271 | 160607952573 |
+
+The runner installs only the two visibility databases in PostgreSQL. The primary stores use independent `global_active` and `global_standby` keyspaces in Cassandra 4.1. Direct CQL reads check the full `task_queue_user_data` protobuf and local row version at empty build ID, and decode queue type 1 in message ID order during the consumer outage. The source retained green, duplicate green and stale blue in order. On recovery both the legacy acknowledgment map and JSON metadata agreed through message 4 after initial acknowledgment through 1. The standby Go Worker consumed the real queue with an empty namespace DLQ. The delayed cases kept just workflow child 2 at version 1 while the other five caches and Cassandra reached version 4. Propagation hit its short deadline and the pending wait completed after release.
+
+Every job checked the exact promoted workflow and run ID on a versioned green poll, then checked a terminated row with a close timestamp in the standby PostgreSQL `executions_visibility` table. The Go → Rust delayed run was `01a2b250-84f2-7b55-8a85-5e0978d7a29d` and Rust → Go was `01a2b250-24ee-728e-b638-e07c3f01a8b2`. These are two Temporal clusters using one Cassandra node with replication factor one. The outage stops the standby namespace consumer. Cassandra node loss, multi-DC replication and Rust History or Worker on Cassandra are outside this evidence.
