@@ -12,7 +12,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time, frontend_execution, frontend_history, frontend_info]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time, frontend_execution, frontend_history, frontend_info, frontend_throttle]
         default: suite
       strict:
         type: boolean
@@ -77,7 +77,7 @@ jobs:
       - name: Inventory pinned descriptors and build traced client
         working-directory: evals
         run: |
-          gofmt -d internal/scenarios/frontend_history.go internal/scenarios/frontend_pause_time.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
+          gofmt -d internal/scenarios/frontend_throttle.go internal/scenarios/frontend_history.go internal/scenarios/frontend_pause_time.go internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
           test ! -s "$RUNNER_TEMP/activity.diff"
           mkdir -p "$RESULTS"
           go mod download google.golang.org/grpc
@@ -108,10 +108,11 @@ jobs:
           set -eo pipefail
           source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time frontend_execution frontend_history frontend_info); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time frontend_execution frontend_history frontend_info frontend_throttle); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_pause_time ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-pause-time.yaml"; fi
+            if [[ $scenario == frontend_throttle ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-throttle.yaml"; fi
             if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_info ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-info.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
@@ -148,6 +149,16 @@ jobs:
               diff -u "$dir/"{go,rust}/terminal.txt
               diff -u "$dir/"{go,rust}/pause.tsv
             fi
+            if [[ $scenario == frontend_throttle ]]; then
+              for side in go rust; do
+                grep '^THROTTLE ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/burst.txt"
+                grep -E '/(ListOpenWorkflowExecutions|ListClosedWorkflowExecutions|ScanWorkflowExecutions)[[:space:]]' "$dir/$side/calls.tsv" > "$dir/$side/burst.tsv"
+                test "$(grep -c 'ResourceExhausted$' "$dir/$side/burst.tsv")" = 6
+                test "$(grep -c 'OK$' "$dir/$side/burst.tsv")" = 8
+              done
+              diff -u "$dir/"{go,rust}/burst.tsv
+              diff -u "$dir/"{go,rust}/burst.txt
+            fi
             if [[ $scenario == frontend_history ]]; then
               for side in go rust; do
                 grep '^HISTORY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/history.txt"
@@ -179,7 +190,7 @@ jobs:
           if [[ $SELECTOR == suite ]]; then
             pairs="$RESULTS/pairs"
             python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs/all" --report-only > "$RESULTS/default.txt"
-            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{frontend_activity,frontend_reporting,frontend_rollout,frontend_config,frontend_pause_time,operator_lifecycle,frontend_info} --report-only > "$RESULTS/configured.txt"
+            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{frontend_activity,frontend_reporting,frontend_rollout,frontend_config,frontend_pause_time,operator_lifecycle,frontend_info,frontend_throttle} --report-only > "$RESULTS/configured.txt"
             python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{all,frontend_start,frontend_updates,frontend_nexus,frontend_archive,frontend_roles,frontend_batch,frontend_lifecycle,frontend_execution,frontend_history} --report-only > "$RESULTS/matrix.txt"
           fi
           python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/* --report-only | tee "$RESULTS/coverage.txt"

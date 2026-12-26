@@ -4522,6 +4522,7 @@ dependencies = [
  "axum",
  "flate2",
  "form_urlencoded",
+ "http-body-util",
  "httpdate",
  "hyper",
  "hyper-rustls",

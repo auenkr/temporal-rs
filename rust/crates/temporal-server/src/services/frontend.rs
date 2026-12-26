@@ -140,7 +140,11 @@ impl Frontend {
 #[async_trait]
 impl Service for Frontend {
     fn routes(&self) -> Routes {
-        self.routes.clone()
+        self.routes
+            .clone()
+            .into_axum_router()
+            .layer(axum::middleware::map_response(rate_headers::split_status))
+            .into()
     }
 
     fn listener(&self) -> Listener {
@@ -279,6 +283,7 @@ mod admin;
 mod endpoints;
 mod http_api;
 mod production;
+mod rate_headers;
 pub use production::build;
 mod workflows;
 pub use workflows::workflow_handler;
