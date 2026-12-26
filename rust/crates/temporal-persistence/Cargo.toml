@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "rustls"] }
+url = "2"
+percent-encoding = "2"
 base64 = "0.22"
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
