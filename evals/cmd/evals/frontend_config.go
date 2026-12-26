@@ -236,7 +236,7 @@ func limitedFrontend(ctx context.Context, conn *grpc.ClientConn, ns string) erro
 	var mismatch error
 	check := func(label string, got error, want error) {
 		actual, expected := status.Convert(got).Proto(), serviceerror.ToStatus(want).Proto()
-		fmt.Printf("REPORT limited %s %s %q details=%x\n", label, status.Code(got), actual.GetMessage(), actual.GetDetails())
+		fmt.Printf("REPORT limited %s %s %q details=%d\n", label, status.Code(got), actual.GetMessage(), len(actual.GetDetails()))
 		if !proto.Equal(actual, expected) && mismatch == nil {
 			mismatch = fmt.Errorf("%s expected %v, got %v", label, expected, actual)
 		}
@@ -246,7 +246,7 @@ func limitedFrontend(ctx context.Context, conn *grpc.ClientConn, ns string) erro
 		reject := func(method string, got, want error) {
 			switch name {
 			case "":
-				want = serviceerror.NewInvalidArgument("Namespace not set on request.")
+				want = serviceerror.NewInvalidArgument("Namespace is empty.")
 			case unknown:
 				want = serviceerror.NewNamespaceNotFound(name)
 			}
