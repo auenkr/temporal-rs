@@ -4,7 +4,7 @@ use temporal_common::archival::{ArchiveRequest, HistoryRequest, read_history_pag
 use temporal_common::error::ErrorKind;
 use temporal_config::{ARCHIVAL_ENABLED, ArchivalTarget, ArchiverProvider, FilestoreArchiver, Sql};
 use temporal_persistence::Stored;
-use temporal_persistence::archival::HistoryProvider;
+use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence::manager::history::AppendHistoryNodesRequest;
 use temporal_persistence::manager::history_branch::new_history_branch;
 use temporal_persistence::manager::{Calls, ExecutionManager, RetryPolicy};
@@ -23,6 +23,9 @@ fn disabled_provider_is_unimplemented() {
             });
         }
         let provider = HistoryProvider::register(&target).unwrap();
+        let error = provider.resolve("file:///archive").unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::Unimplemented));
+        let provider = VisibilityProvider::register(&target).unwrap();
         let error = provider.resolve("file:///archive").unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::Unimplemented));
     }

@@ -4,6 +4,28 @@ use temporal_common::archival::{ArchiveRequest, HistoryRequest, read_history_pag
 
 #[test]
 #[ignore = "requires pinned Go filestore fixtures"]
+fn cross_read_visibility() {
+    use temporal_common::archival::{read_visibility, write_visibility};
+
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let path = fs::read_dir(root.join("ns")).unwrap().next().unwrap().unwrap();
+    let mut record = read_visibility(&path.path()).unwrap();
+    assert_eq!(record.workflow_id, "workflow/雪");
+    assert_eq!(record.search_attributes["CustomKeywordField"], "雪");
+    assert_eq!(record.history_length, 4);
+    assert_eq!(record.close_time.unwrap().nanos, 123456789);
+    let output = root.join("rust");
+    for _ in 0..2 {
+        write_visibility(&output, &record, 0o600, 0o700).unwrap();
+    }
+    let destination = output.join("ns").join(path.file_name());
+    assert_eq!(read_visibility(&destination).unwrap(), record);
+    record.namespace_id = "../outside".into();
+    assert!(write_visibility(&output, &record, 0o600, 0o700).is_err());
+}
+
+#[test]
+#[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_history() {
     let directory = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
     let mut request = HistoryRequest {

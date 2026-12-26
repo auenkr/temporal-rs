@@ -420,10 +420,12 @@ async fn archive_task_guards_on_shard() {
         })
         .await;
         let output = root.join(format!("shard-{visibility}"));
+        let records = root.join("shard-visibility");
         *lock(&host.namespace_store.archival) = Some(pb::NamespaceConfig {
             history_archival_state: ArchivalState::Enabled.into(),
             history_archival_uri: format!("file://{}", output.display()),
             visibility_archival_state: ArchivalState::Enabled.into(),
+            visibility_archival_uri: format!("file://{}", records.display()),
             ..Default::default()
         });
         let settings = crate::workflow::mutable_state::Settings {
@@ -472,6 +474,21 @@ async fn archive_task_guards_on_shard() {
         assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
         if visibility {
             assert!(error.to_string().contains("visibility archival"));
+            let provider = temporal_persistence::archival::VisibilityProvider::register(&target)
+                .unwrap();
+            run.api = run.api.with_visibility_provider(provider);
+            std::fs::write(&records, b"blocked").unwrap();
+            assert!(run.api.archive_execution(&task).await.is_err());
+            assert_eq!(retention(), 0);
+            std::fs::remove_file(&records).unwrap();
+            run.host.store.rows().bump_record_on_history_read = true;
+            let error = run.api.archive_execution(&task).await.unwrap_err();
+            assert!(error.to_string().contains("closed run changed"));
+            assert_eq!(retention(), 0);
+            run.api.archive_execution(&task).await.unwrap();
+            assert_eq!(retention(), 1);
+            let directory = records.join(&task.workflow_key.namespace_id);
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
         } else {
             assert!(error.to_string().contains("closed run changed"));
             run.api.archive_execution(&task).await.unwrap();

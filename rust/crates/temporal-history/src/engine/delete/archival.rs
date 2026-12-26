@@ -1,6 +1,11 @@
 use temporal_common::archival::ArchiveRequest;
-use temporal_persistence::{archival::HistoryProvider, manager::ExecutionManager};
+use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
+use temporal_persistence::manager::ExecutionManager;
+use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes};
 use temporal_proto::temporal::api::enums::v1::ArchivalState;
+use temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord;
+
+use crate::time::{Duration, Time, sub, time_value, to_proto_duration, to_proto_timestamp};
 
 use super::{
     Error, MutableState, Result, Settings, WorkflowApi, WorkflowExecutionState, WorkflowKey,
@@ -10,6 +15,11 @@ use super::{
 mod tests;
 
 impl WorkflowApi {
+    pub fn with_visibility_provider(mut self, provider: VisibilityProvider) -> Self {
+        self.visibility_provider = Some(provider);
+        self
+    }
+
     pub fn with_history_provider(mut self, provider: HistoryProvider) -> Self {
         self.history_provider = Some(provider);
         self
@@ -19,7 +29,7 @@ impl WorkflowApi {
 #[derive(Clone, PartialEq)]
 pub(super) struct ArchivePlan {
     history_uri: Option<String>,
-    visibility: bool,
+    visibility: Option<(String, VisibilityRecord)>,
     branch: Vec<u8>,
     version: i64,
     next_event_id: i64,
@@ -27,7 +37,7 @@ pub(super) struct ArchivePlan {
 }
 
 impl ArchivePlan {
-    pub(super) fn capture(state: &MutableState, settings: &Settings) -> Result<Self> {
+    pub(super) fn capture(state: &MutableState, settings: &Settings, close: Time) -> Result<Self> {
         if state.execution_state().state() != WorkflowExecutionState::Completed {
             return Err(Error::unavailable("run no longer closed during archival"));
         }
@@ -36,9 +46,48 @@ impl ArchivePlan {
         let history_uri = (settings.history_archival_configured
             && history.state == ArchivalState::Enabled)
             .then_some(history.uri);
-        let visibility = settings.visibility_archival_configured
-            && namespace.visibility_archival().state == ArchivalState::Enabled;
-        if history_uri.is_none() && !visibility {
+        let target = namespace.visibility_archival();
+        let visibility = if settings.visibility_archival_configured
+            && target.state == ArchivalState::Enabled
+        {
+            let info = state.execution_info();
+            if info.relocatable_attributes_removed {
+                return Err(Error::unavailable("visibility archival attributes relocated"));
+            }
+            let attributes = SearchAttributes {
+                indexed_fields: info.search_attributes.clone(),
+            };
+            let (values, error) = temporal_searchattribute::stringify(&attributes, None);
+            if let Some(error) = error {
+                return Err(Error::unavailable(format!("visibility archival: {error}")));
+            }
+            let key = state.workflow_key();
+            let duration = info.execution_time.as_ref().map_or(Duration::ZERO, |time| {
+                sub(close, time_value(Some(time)))
+            });
+            let record = VisibilityRecord {
+                namespace_id: key.namespace_id,
+                namespace: namespace.name().into(),
+                workflow_id: key.workflow_id,
+                run_id: key.run_id,
+                workflow_type_name: info.workflow_type_name.clone(),
+                start_time: state.execution_state().start_time,
+                execution_time: info.execution_time,
+                close_time: Some(to_proto_timestamp(close)),
+                execution_duration: Some(to_proto_duration(duration)),
+                status: state.execution_state().status,
+                history_length: state.next_event_id() - 1,
+                memo: Some(Memo {
+                    fields: info.memo.clone(),
+                }),
+                search_attributes: values.into_iter().collect(),
+                history_archival_uri: history_uri.clone().unwrap_or_default(),
+            };
+            Some((target.uri, record))
+        } else {
+            None
+        };
+        if history_uri.is_none() && visibility.is_none() {
             return Err(Error::unavailable("archive targets changed"));
         }
         Ok(Self {
@@ -54,6 +103,7 @@ impl ArchivePlan {
     pub(super) async fn write(
         &self,
         provider: Option<HistoryProvider>,
+        visibility_provider: Option<VisibilityProvider>,
         manager: &ExecutionManager,
         shard_id: i32,
         key: &WorkflowKey,
@@ -72,8 +122,12 @@ impl ArchivePlan {
                 .await
                 .map_err(|error| Error::unavailable(format!("history archival: {error}")))?;
         }
-        if self.visibility {
-            return Err(Error::NotPorted("visibility archival"));
+        if let Some((uri, record)) = &self.visibility {
+            visibility_provider
+                .ok_or(Error::NotPorted("visibility archival"))?
+                .archive(uri, record.clone())
+                .await
+                .map_err(|error| Error::unavailable(format!("visibility archival: {error}")))?;
         }
         Ok(())
     }

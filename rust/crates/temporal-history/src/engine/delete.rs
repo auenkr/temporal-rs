@@ -325,11 +325,18 @@ impl WorkflowApi {
         if state.is_archival_enabled() {
             let key = &task.workflow_key;
             let settings = (self.settings)(&key.namespace_id);
-            let plan = ArchivePlan::capture(state, &settings)?;
+            let close = loader(shard.as_ref()).close_time(state).await?;
+            let plan = ArchivePlan::capture(state, &settings, close)?;
             lease.release()?;
             let manager = &shard.services().execution_manager;
-            plan.write(self.history_provider, manager, shard.shard_id(), key)
-                .await?;
+            plan.write(
+                self.history_provider,
+                self.visibility_provider,
+                manager,
+                shard.shard_id(),
+                key,
+            )
+            .await?;
             lease = self
                 .cache
                 .acquire_run(
@@ -343,7 +350,8 @@ impl WorkflowApi {
             let settings = (self.settings)(&key.namespace_id);
             lease = lease.load_ready(shard.clone(), settings.clone()).await?;
             let current = lease.state().expect("loaded");
-            plan.revalidate(ArchivePlan::capture(current, &settings)?)?;
+            let close = loader(shard.as_ref()).close_time(current).await?;
+            plan.revalidate(ArchivePlan::capture(current, &settings, close)?)?;
         }
         let state = lease.state().expect("loaded");
         let close_time = loader(shard.as_ref()).close_time(state).await?;

@@ -70,26 +70,26 @@ async fn archive_task_guards() {
     let output = directory.join("task");
     let plan = ArchivePlan {
         history_uri: Some(format!("file://{}", output.display())),
-        visibility: false,
+        visibility: None,
         branch,
         version: 10,
         next_event_id: 5,
         record_version: 7,
     };
-    assert!(plan.write(None, &manager, 1, &key).await.is_err());
+    assert!(plan.write(None, None, &manager, 1, &key).await.is_err());
     fs::write(&output, b"blocked").unwrap();
-    assert!(plan.write(provider, &manager, 1, &key).await.is_err());
+    assert!(plan.write(provider, None, &manager, 1, &key).await.is_err());
     fs::remove_file(&output).unwrap();
     let mut partial = plan.clone();
-    partial.visibility = true;
-    let result = partial.write(provider, &manager, 1, &key).await;
+    partial.visibility = Some(Default::default());
+    let result = partial.write(provider, None, &manager, 1, &key).await;
     assert!(matches!(
         result,
         Err(Error::NotPorted("visibility archival"))
     ));
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
     for _ in 0..2 {
-        plan.write(provider, &manager, 1, &key).await.unwrap();
+        plan.write(provider, None, &manager, 1, &key).await.unwrap();
         assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
         assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
     }
@@ -101,7 +101,7 @@ async fn archive_task_guards() {
             1 => current.version += 1,
             2 => current.next_event_id += 1,
             3 => current.branch.push(1),
-            _ => current.visibility = true,
+            _ => current.visibility = Some(Default::default()),
         }
         assert!(plan.revalidate(current).is_err());
     }

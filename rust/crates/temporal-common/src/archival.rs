@@ -6,6 +6,7 @@ use prost_reflect::{DescriptorPool, DeserializeOptions, DynamicMessage, MessageD
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use temporal_proto::temporal::api::history::v1::History;
+use temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord;
 
 use crate::{error::ServiceError, farm::fingerprint64};
 
@@ -38,9 +39,12 @@ fn internal(error: impl ToString) -> ServiceError {
     ServiceError::internal(error.to_string())
 }
 
+static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
+    DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET).expect("valid embedded descriptors")
+});
+
 static HISTORY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
-    DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET)
-        .expect("valid embedded descriptors")
+    POOL
         .get_message_by_name(&History::full_name())
         .expect("history descriptor")
 });
@@ -110,6 +114,66 @@ pub fn write_with_modes(
         .map(|batch| DynamicMessage::decode(HISTORY.clone(), batch.encode_to_vec().as_slice()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?;
+    let name = format!("{}_{version}.history", prefix(ids));
+    publish(directory, name, &messages, file_mode, dir_mode)
+}
+
+static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
+    POOL.get_message_by_name(&VisibilityRecord::full_name())
+        .expect("visibility descriptor")
+});
+
+pub fn read_visibility(path: &Path) -> Result<VisibilityRecord, ServiceError> {
+    let data = std::fs::read(path).map_err(internal)?;
+    let value: Value = serde_json::from_slice(&data).map_err(internal)?;
+    let options = DeserializeOptions::new().deny_unknown_fields(false);
+    let message = DynamicMessage::deserialize_with_options(VISIBILITY.clone(), value, &options)
+        .map_err(internal)?;
+    VisibilityRecord::decode(message.encode_to_vec().as_slice()).map_err(internal)
+}
+
+pub fn write_visibility(
+    directory: &Path,
+    record: &VisibilityRecord,
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
+    let invalid = || ServiceError::invalid_argument("invalid visibility archive request");
+    let namespace = &record.namespace_id;
+    let start = record.start_time.ok_or_else(invalid)?;
+    let close = record.close_time.ok_or_else(invalid)?;
+    if directory.as_os_str().is_empty()
+        || namespace.is_empty()
+        || namespace.contains(['/', '\\'])
+        || matches!(namespace.as_str(), "." | "..")
+        || record.namespace.is_empty()
+        || record.workflow_id.is_empty()
+        || record.workflow_type_name.is_empty()
+        || record.run_id.is_empty()
+        || [start, close]
+            .iter()
+            .any(|time| time.seconds == -62_135_596_800 && time.nanos == 0)
+    {
+        return Err(invalid());
+    }
+    let nanos = close
+        .seconds
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(i64::from(close.nanos));
+    let hash = fingerprint64(record.run_id.as_bytes());
+    let name = format!("{nanos}_{hash}.visibility");
+    let message = DynamicMessage::decode(VISIBILITY.clone(), record.encode_to_vec().as_slice())
+        .map_err(internal)?;
+    publish(&directory.join(namespace), name, &message, file_mode, dir_mode)
+}
+
+fn publish(
+    directory: &Path,
+    name: String,
+    messages: &impl Serialize,
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
     let mut directories = std::fs::DirBuilder::new();
     let mut files = tempfile::Builder::new();
     #[cfg(unix)]
@@ -125,8 +189,7 @@ pub fn write_with_modes(
     let mut file = files.tempfile_in(directory).map_err(internal)?;
     serde_json::to_writer(&mut file, &messages).map_err(internal)?;
     file.as_file().sync_all().map_err(internal)?;
-    file.persist(directory.join(format!("{}_{version}.history", prefix(ids))))
-        .map_err(internal)?;
+    file.persist(directory.join(name)).map_err(internal)?;
     #[cfg(unix)]
     std::fs::File::open(directory)
         .and_then(|dir| dir.sync_all())

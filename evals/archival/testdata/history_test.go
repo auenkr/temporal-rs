@@ -4,16 +4,56 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	archiverpb "go.temporal.io/server/api/archiver/v1"
 	"go.temporal.io/server/common/archiver"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/searchattribute"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestRustVisibility(t *testing.T) {
+	dir := os.Getenv("ARCHIVE_DIR")
+	require.NotEmpty(t, dir)
+	source := os.Getenv("READ_RUST")
+	if source == "sqlite" {
+		return
+	}
+	uri, err := archiver.NewURI("file://" + filepath.Join(dir, source))
+	require.NoError(t, err)
+	store := &visibilityArchiver{logger: log.NewNoopLogger(), fileMode: 0600, dirMode: 0700, queryParser: NewQueryParser()}
+	start := time.Unix(1700000000, 123456789)
+	record := &archiverpb.VisibilityRecord{
+		NamespaceId: "ns", Namespace: "archive", WorkflowId: "workflow/雪", RunId: "run", WorkflowTypeName: "sample",
+		StartTime: timestamppb.New(start), ExecutionTime: timestamppb.New(start), CloseTime: timestamppb.New(start.Add(time.Second)),
+		ExecutionDuration: durationpb.New(time.Second), Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, HistoryLength: 4,
+		Memo:               &commonpb.Memo{Fields: map[string]*commonpb.Payload{"key": {Data: []byte{0, 255}}}},
+		SearchAttributes:   map[string]string{"CustomKeywordField": "雪"},
+		HistoryArchivalUri: "file:///history",
+	}
+	if source == "" {
+		require.NoError(t, store.Archive(t.Context(), uri, record))
+		return
+	}
+	name := constructVisibilityFilename(record.CloseTime.AsTime(), record.RunId)
+	data, err := os.ReadFile(filepath.Join(dir, source, record.NamespaceId, name))
+	require.NoError(t, err)
+	got, err := decodeVisibilityRecord(data)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(record, got))
+	page, err := store.Query(t.Context(), uri, &archiver.QueryVisibilityRequest{NamespaceID: "ns", PageSize: 2}, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Len(t, page.Executions, 1)
+	require.Equal(t, record.RunId, page.Executions[0].Execution.RunId)
+}
 
 func TestRustHistoryPage(t *testing.T) {
 	dir := os.Getenv("ARCHIVE_DIR")

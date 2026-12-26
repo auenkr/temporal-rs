@@ -17,11 +17,13 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	archiverpb "go.temporal.io/server/api/archiver/v1"
 	"go.temporal.io/server/common/codec"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -72,6 +74,7 @@ func TestArchiveRestart(t *testing.T) {
 	defer conn.Close()
 	service := wf.NewWorkflowServiceClient(conn)
 	dir := t.TempDir()
+	visibility := filepath.Join(t.TempDir(), "visibility")
 	ns := "archive-" + uuid.NewString()
 	register := &wf.RegisterNamespaceRequest{
 		Namespace:                        ns,
@@ -81,10 +84,13 @@ func TestArchiveRestart(t *testing.T) {
 	}
 	if blocked {
 		register.VisibilityArchivalState = enumspb.ARCHIVAL_STATE_ENABLED
-		register.VisibilityArchivalUri = "file://" + t.TempDir()
+		register.VisibilityArchivalUri = "file://" + visibility
 	}
 	_, err = service.RegisterNamespace(ctx, register)
 	check(err)
+	if blocked {
+		check(os.WriteFile(visibility, []byte("blocked"), 0600))
+	}
 	id := uuid.NewString()
 	execution := &commonpb.WorkflowExecution{WorkflowId: id}
 	wait("start", func() bool {
@@ -184,7 +190,21 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 		if attempted() || archived || !proto.Equal(live, after) || !verifyFile() {
 			t.Fatal("required visibility target did not guard retention")
 		}
-		return
+		check(os.Remove(visibility))
+		wait("visibility retry", func() bool {
+			paths, err := filepath.Glob(filepath.Join(visibility, "*", "*.visibility"))
+			check(err)
+			if len(paths) != 1 {
+				return false
+			}
+			data, err := os.ReadFile(paths[0])
+			check(err)
+			record := &archiverpb.VisibilityRecord{}
+			check(protojson.Unmarshal(data, record))
+			return record.RunId == run && record.WorkflowId == id && record.Namespace == ns &&
+				record.HistoryArchivalUri == register.HistoryArchivalUri && record.HistoryLength == int64(len(live.Events)) &&
+				record.Status == enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		})
 	}
 	wait("live retention", func() bool {
 		_, _, err := read(true)

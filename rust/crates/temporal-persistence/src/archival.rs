@@ -3,12 +3,39 @@ use std::path::PathBuf;
 use temporal_common::archival::{ArchiveRequest, file_directory, write_with_modes};
 use temporal_common::error::ServiceError;
 use temporal_config::{ARCHIVAL_ENABLED, ArchivalTarget};
+use temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord;
 
 use crate::manager::{ExecutionManager, history::ReadHistoryBranchRequest};
 
 #[derive(Clone, Copy)]
 pub struct HistoryProvider {
     modes: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct VisibilityProvider(HistoryProvider);
+
+impl VisibilityProvider {
+    pub fn register(target: &ArchivalTarget) -> Result<Self, ServiceError> {
+        HistoryProvider::register(target).map(Self)
+    }
+
+    pub fn resolve(&self, uri: &str) -> Result<PathBuf, ServiceError> {
+        if self.0.modes.is_none() || !uri.starts_with("file:") {
+            return Err(ServiceError::unimplemented("visibility archival"));
+        }
+        file_directory(uri)
+    }
+
+    pub async fn archive(&self, uri: &str, record: VisibilityRecord) -> Result<(), ServiceError> {
+        let directory = self.resolve(uri)?;
+        let (file_mode, dir_mode) = self.0.modes.expect("resolved filestore");
+        tokio::task::spawn_blocking(move || {
+            temporal_common::archival::write_visibility(&directory, &record, file_mode, dir_mode)
+        })
+        .await
+        .map_err(|error| ServiceError::internal(error.to_string()))?
+    }
 }
 
 fn mode(value: &str) -> Result<u32, ServiceError> {
