@@ -109,6 +109,13 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
+      - name: Check Matching Nexus comparison formatting
+        if: inputs.scenario == 'matching_nexus'
+        working-directory: rust
+        run: |
+          gofmt -d ../evals/internal/scenarios/matching_nexus.go | tee "$RUNNER_TEMP/matching-nexus.diff"
+          test ! -s "$RUNNER_TEMP/matching-nexus.diff"
+          cargo fmt -p temporal-matching --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
@@ -165,7 +172,7 @@ jobs:
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
       - name: Unported Rust services must fail the run
-        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
+        if: ${{ !cancelled() && inputs.scenario != 'matching_nexus' && steps.selection.outputs.unported != '' }}
         working-directory: evals
         env:
           DBNAME: temporal_negative

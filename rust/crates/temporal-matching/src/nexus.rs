@@ -21,6 +21,20 @@ use temporal_proto::temporal::server::api::{
 use tokio::time::Instant;
 
 impl Engine {
+    pub(crate) fn respond_nexus(
+        &self,
+        namespace: &str,
+        task_id: &str,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let response = DispatchNexusTaskResponse {
+            outcome: Some(outcome),
+        };
+        self.nexus
+            .deliver(namespace, task_id, Ok(response))
+            .map_err(|_| Error::not_found("Nexus task not found or already expired"))
+    }
+
     pub(crate) async fn dispatch_nexus(
         self: &Arc<Self>,
         request: DispatchNexusTaskRequest,
@@ -66,7 +80,7 @@ impl Engine {
             .header
             .get("operation-timeout")
             .and_then(|v| Duration::parse(v).ok())
-            .and_then(|d| now.checked_add(d.to_std()));
+            .map(|timeout| (Instant::now(), timeout));
         let wait = self.nexus.register(&request.namespace_id);
         let created = self.timestamp();
         // Nexus tasks belong to no workflow, so they always go to the newest version.
@@ -115,13 +129,12 @@ pub fn poll_response(task: &NexusTask, p: &Partition) -> PollNexusTaskQueueRespo
         .header
         .insert("request-timeout".into(), remaining.clone());
     request.header.insert("Request-Timeout".into(), remaining);
-    if let Some(end) = task.operation_deadline {
+    if let Some((start, timeout)) = task.operation_timeout {
+        let elapsed = Duration::from(start.elapsed());
+        let remaining = Duration::from_nanos(timeout.as_nanos().saturating_sub(elapsed.as_nanos()));
         request.header.insert(
             "operation-timeout".into(),
-            format!(
-                "{}ms",
-                end.saturating_duration_since(Instant::now()).as_millis()
-            ),
+            format!("{}ms", remaining.as_millis()),
         );
     }
     PollNexusTaskQueueResponse {

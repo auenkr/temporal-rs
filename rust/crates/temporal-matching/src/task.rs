@@ -137,7 +137,7 @@ pub struct NexusTask {
     pub id: String,
     pub create_time: Timestamp,
     pub deadline: tokio::time::Instant,
-    pub operation_deadline: Option<tokio::time::Instant>,
+    pub operation_timeout: Option<(tokio::time::Instant, temporal_common::go::Duration)>,
     pub request: DispatchNexusTaskRequest,
 }
 
@@ -293,7 +293,7 @@ impl Task {
         id: String,
         request: DispatchNexusTaskRequest,
         deadline: tokio::time::Instant,
-        operation_deadline: Option<tokio::time::Instant>,
+        operation_timeout: Option<(tokio::time::Instant, temporal_common::go::Duration)>,
         now: Timestamp,
     ) -> (Self, oneshot::Receiver<TaskResponse>) {
         let create_time = original_create_time(request.forward_info.as_ref()).unwrap_or(now);
@@ -301,7 +301,7 @@ impl Task {
             id,
             create_time,
             deadline,
-            operation_deadline,
+            operation_timeout,
             request,
         };
         Self::with_reply(Payload::Nexus(Box::new(nexus)), TaskSource::History)

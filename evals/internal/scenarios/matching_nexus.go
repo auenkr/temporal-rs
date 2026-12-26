@@ -33,8 +33,13 @@ func MatchingNexus() Scenario {
 			return err
 		}
 		defer conn.Close()
-		probe := nexusMatchingProbe{matching.NewMatchingServiceClient(conn), ns.NamespaceInfo.Id, &taskqueuepb.TaskQueue{Name: "nx-" + uuid.NewString(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}}
-		return errors.Join(probe.endpoints(ctx), probe.cancelPoll(ctx), probe.dispatch(ctx, "complete"), probe.dispatch(ctx, "fail"), probe.dispatch(ctx, "cancel"), probe.dispatch(ctx, "expire"))
+		queue := &taskqueuepb.TaskQueue{Name: "nx-" + uuid.NewString(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+		probe := nexusMatchingProbe{matching.NewMatchingServiceClient(conn), ns.NamespaceInfo.Id, queue}
+		return errors.Join(
+			probe.endpoints(ctx), probe.cancelPoll(ctx),
+			probe.dispatch(ctx, "complete", "5s"), probe.dispatch(ctx, "fail", "bad"),
+			probe.dispatch(ctx, "cancel", "-1s"), probe.dispatch(ctx, "expire", "-1s"),
+		)
 	}}
 }
 
@@ -139,14 +144,19 @@ func (probe nexusMatchingProbe) cancelPoll(ctx context.Context) error {
 	}
 }
 
-func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind string) error {
+func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind, timeout string) error {
 	limit := 10 * time.Second
 	if kind == "expire" {
 		limit = 3 * time.Second
 	}
 	call, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	request := &nexuspb.Request{Header: map[string]string{"operation-timeout": "-1s", "test": kind}, Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{Service: "service", Operation: "operation", RequestId: uuid.NewString()}}}
+	request := &nexuspb.Request{
+		Header:  map[string]string{"operation-timeout": timeout, "test": kind},
+		Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{
+			Service: "service", Operation: "operation", RequestId: uuid.NewString(),
+		}},
+	}
 	if kind == "cancel" {
 		request.Variant = &nexuspb.Request_CancelOperation{CancelOperation: &nexuspb.CancelOperationRequest{Service: "service", Operation: "operation", OperationToken: "token"}}
 	}
@@ -168,14 +178,20 @@ func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind string) error
 		return fmt.Errorf("%s token: %v %v", kind, &token, err)
 	}
 	var mismatch error
-	for _, key := range []string{"request-timeout", "Request-Timeout", "operation-timeout"} {
+	for _, key := range []string{"request-timeout", "Request-Timeout"} {
 		value := polled.Request.Header[key]
 		duration, err := time.ParseDuration(value)
-		if err != nil || (key == "operation-timeout" && duration > -time.Second) || (key != "operation-timeout" && (duration <= 0 || duration >= limit)) {
+		if err != nil || duration <= 0 || duration >= limit {
 			mismatch = errors.Join(mismatch, fmt.Errorf("%s %s=%q", kind, key, value))
 		}
 	}
-	response := &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "token"}}}}}
+	value := polled.Request.Header["operation-timeout"]
+	budget, parseErr := time.ParseDuration(value)
+	if (timeout == "bad" && value != timeout) || (timeout == "-1s" && (parseErr != nil || budget > -time.Second)) || (timeout == "5s" && (parseErr != nil || budget <= 0 || budget >= 5*time.Second)) {
+		mismatch = errors.Join(mismatch, fmt.Errorf("%s operation-timeout=%q", kind, value))
+	}
+	started := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "token"}}}
+	response := &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: started}}
 	if kind == "cancel" {
 		response.Variant = &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}
 	}
