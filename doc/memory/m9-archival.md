@@ -73,18 +73,32 @@ probe and current run without an ID. The first page includes Nexus context.
 The same run passed SQLite cross-reads, server check and Go/Rust formatting.
 This is handler-level coverage, not a running multi-service cluster.
 
-## History task assessment (not implemented)
+## History filestore task execution
 
-`services/history/background.rs` already registers Category::ARCHIVAL and
-dispatches ArchiveExecution. `engine/delete.rs::archive_execution` rejects
-enabled targets before creating the retention timer. Keep that guard until
-the executor can distinguish history from visibility: `is_archival_enabled`
-combines both. Do not authorize deletion for an unsupported target.
+`services/history/background.rs` registers Category::ARCHIVAL and dispatches
+ArchiveExecution. History startup now passes the registered provider into
+WorkflowApi. There is no new default target. `engine/delete/archival.rs`
+separates the two namespace targets: a successful history file does not
+authorize retention if visibility is also required. Visibility is unsupported
+and fails explicitly. A failed history write returns Unavailable for retry.
 
-Follow `go/service/history/archival_queue_task_executor.go`: snapshot the
-current branch token, next event ID, close version/time, namespace URI and
-workflow key while holding the closed-run lease; release before persistence
-and file I/O. After every required target succeeds, reacquire and recheck the
-closed state and version before adding the retention task. Test stale versions,
-reopened runs, partial writes, unsupported targets and retries before enabling.
-No changes to History task execution, replication or deletion in this slice.
+Following `go/service/history/archival_queue_task_executor.go`, snapshot the
+branch, next ID, close version, DB record version and targets under the lease.
+Release before reading history and writing the file. The writer syncs the
+temporary file, renames it and syncs its directory on Unix. Reacquire, clear
+the cached run and reload persistence. Only a matching completed run proceeds
+to timer creation, using its reloaded close time. Hold the lease through task
+insertion. Retries can replace the same versioned file. A changed run can leave
+a file behind, but that attempt cannot queue deletion. This is not a distributed
+transaction between SQL and the filesystem. No replication changes.
+
+Actions 51910878455 passed at 7c48e5bd. A real shard with the in-memory test
+store closed a workflow and executed its generated archive task. A blocked
+destination, changed DB record during history read, and unsupported second
+target each left zero retention timers. The unchanged history-only retry
+queued one timer. No mutable state was deleted. A second fixture exercised
+the same archive plan against SQLite with the pinned Go batches, repeated
+writes and changed snapshot fields; both Frontend handlers read this task's
+output and compared all seven responses. Server check and formatting passed.
+These fixtures do not cover queue restart, multi-host filesystem durability,
+or an end-to-end mixed cluster. Both services must see the same file URI.
