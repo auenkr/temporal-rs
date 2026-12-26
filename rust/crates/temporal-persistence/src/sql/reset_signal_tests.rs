@@ -16,11 +16,26 @@ async fn reset_signal_fences_both_records_and_rolls_back_tasks_and_nodes() {
     let cfg = match std::env::var("RESET_FENCE_STORE").as_deref() {
         Ok(plugin @ ("postgres12" | "mysql8")) => {
             assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-            let (port, user) = if plugin == "mysql8" { (33306, "root") } else { (5432, "temporal") };
-            Sql { plugin_name: plugin.into(), database_name: "reset_fences".into(), connect_protocol: "tcp".into(), connect_addr: format!("127.0.0.1:{port}"), user: user.into(), password: "temporal".into(), ..Sql::default() }
+            let (port, user) = if plugin == "mysql8" {
+                (33306, "root")
+            } else {
+                (5432, "temporal")
+            };
+            Sql {
+                plugin_name: plugin.into(),
+                database_name: "reset_fences".into(),
+                connect_protocol: "tcp".into(),
+                connect_addr: format!("127.0.0.1:{port}"),
+                user: user.into(),
+                password: "temporal".into(),
+                ..Sql::default()
+            }
         }
         Err(std::env::VarError::NotPresent) | Ok("sqlite") => Sql {
-            plugin_name: "sqlite".into(), database_name: id(), connect_attributes: [("mode".into(), "memory".into())].into(), ..Sql::default()
+            plugin_name: "sqlite".into(),
+            database_name: id(),
+            connect_attributes: [("mode".into(), "memory".into())].into(),
+            ..Sql::default()
         },
         _ => panic!("unexpected reset fence store"),
     };
@@ -29,7 +44,10 @@ async fn reset_signal_fences_both_records_and_rolls_back_tasks_and_nodes() {
     for (shard_id, fence) in [(1, "range"), (2, "winner"), (3, "base"), (4, "pointer")] {
         db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
         check_fence(&store, shard_id, fence).await;
-        println!("{} {fence}: stale rejected, both executions, pointer, history and tasks unchanged, retry committed once", cfg.plugin_name);
+        println!(
+            "{} {fence}: stale rejected, both executions, pointer, history and tasks unchanged, retry committed once",
+            cfg.plugin_name
+        );
     }
 }
 
@@ -58,7 +76,13 @@ async fn check_fence(store: &SqlExecutionStore, shard_id: i32, fence: &str) {
         }
     };
     let mut winner = snapshot(workflow_state::RUNNING);
-    winner.tasks.insert(Category::REPLICATION, vec![HistoryTask {key: Key::immediate(41), blob: DataBlob::proto3([9])}]);
+    winner.tasks.insert(
+        Category::REPLICATION,
+        vec![HistoryTask {
+            key: Key::immediate(41),
+            blob: DataBlob::proto3([9]),
+        }],
+    );
     let mut base = snapshot(workflow_state::COMPLETED);
     for (mode, run) in [
         (CreateWorkflowMode::BrandNew, &winner),
@@ -129,25 +153,51 @@ async fn check_fence(store: &SqlExecutionStore, shard_id: i32, fence: &str) {
         current_workflow_new_events: vec![node(6)],
     };
     let target = request.current_workflow_mutation.as_ref().unwrap();
-    let key = WorkflowKeyRequest {shard_id, namespace_id: target.namespace_id.clone(), workflow_id: target.workflow_id.clone(), run_id: target.run_id.clone(), archetype_id: workflow_archetype_id()};
-    let base_key = WorkflowKeyRequest {run_id: request.reset_workflow_snapshot.run_id.clone(), ..key.clone()};
+    let key = WorkflowKeyRequest {
+        shard_id,
+        namespace_id: target.namespace_id.clone(),
+        workflow_id: target.workflow_id.clone(),
+        run_id: target.run_id.clone(),
+        archetype_id: workflow_archetype_id(),
+    };
+    let base_key = WorkflowKeyRequest {
+        run_id: request.reset_workflow_snapshot.run_id.clone(),
+        ..key.clone()
+    };
     let mut retry = request.clone();
     let mut stale = request;
     match fence {
         "range" => {
-            db.exec("UPDATE shards SET range_id=11 WHERE shard_id=?", vec![shard_id.into()]).await.unwrap();
+            db.exec(
+                "UPDATE shards SET range_id=11 WHERE shard_id=?",
+                vec![shard_id.into()],
+            )
+            .await
+            .unwrap();
             retry.range_id = 11;
         }
         "winner" | "base" => {
             let run = if fence == "winner" {
-                retry.current_workflow_mutation.as_mut().unwrap().db_record_version = 3;
+                retry
+                    .current_workflow_mutation
+                    .as_mut()
+                    .unwrap()
+                    .db_record_version = 3;
                 &key.run_id
             } else {
                 retry.reset_workflow_snapshot.db_record_version = 3;
                 &base_key.run_id
             };
             let id = Uuid::parse_str(run).unwrap();
-            assert_eq!(db.exec("UPDATE executions SET db_record_version=2 WHERE shard_id=? AND run_id=?", vec![shard_id.into(), id.as_bytes().to_vec().into()]).await.unwrap(), 1);
+            assert_eq!(
+                db.exec(
+                    "UPDATE executions SET db_record_version=2 WHERE shard_id=? AND run_id=?",
+                    vec![shard_id.into(), id.as_bytes().to_vec().into()]
+                )
+                .await
+                .unwrap(),
+                1
+            );
         }
         "pointer" => {
             let other = snapshot(workflow_state::RUNNING);
@@ -163,30 +213,68 @@ async fn check_fence(store: &SqlExecutionStore, shard_id: i32, fence: &str) {
     let base_before = store.get_workflow_execution(&base_key).await.unwrap();
     let rows = || async {
         let nodes = db.query("SELECT node_id, txn_id, prev_txn_id, tree_id, branch_id, data FROM history_node WHERE shard_id=? ORDER BY node_id", vec![shard_id.into()]).await.unwrap().into_iter().map(|r| (r.i64(0).unwrap(),r.i64(1).unwrap(),r.i64(2).unwrap(),r.bytes(3).unwrap(),r.bytes(4).unwrap(),r.bytes(5).unwrap())).collect::<Vec<_>>();
-        let tasks = db.query("SELECT task_id, data FROM replication_tasks WHERE shard_id=? ORDER BY task_id", vec![shard_id.into()]).await.unwrap().into_iter().map(|r| (r.i64(0).unwrap(),r.bytes(1).unwrap())).collect::<Vec<_>>();
-        (nodes,tasks)
+        let tasks = db
+            .query(
+                "SELECT task_id, data FROM replication_tasks WHERE shard_id=? ORDER BY task_id",
+                vec![shard_id.into()],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.i64(0).unwrap(), r.bytes(1).unwrap()))
+            .collect::<Vec<_>>();
+        (nodes, tasks)
     };
     let original = rows().await;
     assert_eq!(original.0.len(), 1);
     assert_eq!(original.1, [(41, vec![9])]);
     let error = store.publish_reset_signal(&stale).await.unwrap_err();
-    assert!(matches!((fence, &error), ("range", PersistenceError::ShardOwnershipLost {..}) | ("winner" | "base", PersistenceError::WorkflowConditionFailed {db_record_version: 2, ..}) | ("pointer", PersistenceError::CurrentWorkflowConditionFailed(_))), "{fence}: {error:?}");
+    assert!(
+        matches!(
+            (fence, &error),
+            ("range", PersistenceError::ShardOwnershipLost { .. })
+                | (
+                    "winner" | "base",
+                    PersistenceError::WorkflowConditionFailed {
+                        db_record_version: 2,
+                        ..
+                    }
+                )
+                | (
+                    "pointer",
+                    PersistenceError::CurrentWorkflowConditionFailed(_)
+                )
+        ),
+        "{fence}: {error:?}"
+    );
     assert_eq!(store.get_current_execution(&key).await.unwrap(), before);
-    assert_eq!(store.get_workflow_execution(&key).await.unwrap(), winner_before);
-    assert_eq!(store.get_workflow_execution(&base_key).await.unwrap(), base_before);
+    assert_eq!(
+        store.get_workflow_execution(&key).await.unwrap(),
+        winner_before
+    );
+    assert_eq!(
+        store.get_workflow_execution(&base_key).await.unwrap(),
+        base_before
+    );
     assert_eq!(rows().await, original);
     store.publish_reset_signal(&retry).await.unwrap();
     assert_eq!(store.get_current_execution(&key).await.unwrap(), before);
     let winner_after = store.get_workflow_execution(&key).await.unwrap();
     let base_after = store.get_workflow_execution(&base_key).await.unwrap();
-    assert_eq!(winner_after.db_record_version, winner_before.db_record_version+1);
-    assert_eq!(base_after.db_record_version, base_before.db_record_version+1);
+    assert_eq!(
+        winner_after.db_record_version,
+        winner_before.db_record_version + 1
+    );
+    assert_eq!(
+        base_after.db_record_version,
+        base_before.db_record_version + 1
+    );
     assert_eq!(winner_after.state.next_event_id, 7);
     assert_eq!(base_after.state.next_event_id, 6);
     assert_eq!(winner_after.state.execution_info, DataBlob::proto3([2]));
     assert_eq!(base_after.state.execution_info, DataBlob::proto3([3]));
     let (nodes, tasks) = rows().await;
     assert_eq!(nodes[0], original.0[0]);
-    assert_eq!(nodes.iter().map(|n| n.0).collect::<Vec<_>>(), [1,5,6]);
+    assert_eq!(nodes.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 5, 6]);
     assert_eq!(tasks, [(41, vec![9]), (42, vec![1])]);
 }
