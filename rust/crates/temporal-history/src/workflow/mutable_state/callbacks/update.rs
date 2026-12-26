@@ -32,7 +32,7 @@ impl MutableState {
     ) -> Result<()> {
         self.check_update_registration()?;
         let root = self.callback_root()?;
-        let mut usage = root.callback_metadata.clone().unwrap_or_default();
+        let mut usage = root.callback_metadata.unwrap_or_default();
         let mut seen = BTreeSet::new();
         for held in pending {
             if !seen.insert((&held.update_id, &held.request_id))
@@ -94,7 +94,8 @@ impl MutableState {
                     }
                 }
                 [collection] if collection == "Callbacks" => {
-                    if !matches!(attrs, Attributes::CollectionAttributes(_)) || node.data.is_some() {
+                    if !matches!(attrs, Attributes::CollectionAttributes(_)) || node.data.is_some()
+                    {
                         return Err(unsupported());
                     }
                 }
