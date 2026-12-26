@@ -560,3 +560,174 @@ system queue ownership tests, which remain separate CI gates.
 
 Full CI 51794744229 also passed on fe38e3d0, including the production
 rejection gate and isolated Rust Worker against all eight Go Worker controls.
+
+### Visibility throttling with History integration e3085c9e
+
+Actions 51803595828 on ebb8d259 (e3085c9e plus SDK grid and notes
+39fff289, with probe instrumentation) passed 16 combinations × five
+scenarios × ten iterations and the original controls. In the earlier
+51794847441 artifacts, grouping `app_rust_driver*.json` by
+`services.frontend.impl` gives 346 throttled out of 1,227 calls on Go
+and 352 out of 1,229 on Rust. Those artifacts lacked per-method counters.
+
+The new run used the same official SDK driver for both Frontends.
+These totals cover 80 visibility iterations per Frontend, excluding
+registration, readiness and the separate controlled probes.
+
+| Frontend | Poll attempts | List throttled / calls | Count throttled / calls | Sleep seconds | SDK read seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Go | 510 | 48 / 978 | 379 / 462 | 86.467 | 1.626 |
+| Rust | 450 | 48 / 857 | 321 / 402 | 74.390 | 1.379 |
+
+The number of reads varies with timing. Both implementations assign
+priority 1 to ListWorkflowExecutions and CountWorkflowExecutions in the
+same visibility category. Go `common/dynamicconfig/constants.go` and
+Rust `temporal-dynamicconfig/src/keys.rs` default to 10 per namespace
+per second, burst ratio 1 and global override 0. The eval uses one
+Frontend per cluster and leaves these values unchanged.
+
+For equal offered load, inspect `application_driver.visibility.probes`.
+After the timed scenarios each arm waits 1.5 seconds before each of three
+sequences using an empty-result workflow ID. Uppercase L/C denotes a
+successful empty List/Count and lowercase denotes ResourceExhausted.
+All 16 arms returned `LCLCLCLCLClclclclclc` and `CLCLCLCLCLclclclclcl`
+for reversed 20-call bursts (10.7–28.3 ms). Exactly ten calls succeeded
+in each order, consistent with one shared burst of ten. All 320 calls
+spaced by 125 ms plus request time succeeded. The probe records timing
+and outcomes without asserting a scheduling-sensitive exact cutoff.
+
+For three completed workflows the usual timed poll requires two pages
+and a Count. A throttled read restarts the Rust driver's entire poll
+after 200 ms, enough for about two new tokens at 10 RPS. The two pages
+can consume both before Count. This explains why Count took 700 of 796
+throttles despite equal priority. The Go SDK control's outer loop waits
+50 ms on failure and checks list cardinality before Count. SDK-internal
+retries are outside the outer counters. Compare Frontends with the same
+driver and fixed probes. Neither absolute elapsed time nor the different
+number of poll attempts demonstrates a server latency difference.
+No mutation, quota, service endpoint or scenario assertion changed.
+
+Full CI 51803539896 passed on ebb8d259, including the independent service
+swaps, production rejection check and all eight isolated Worker controls.
+
+### SDK workflow execution timeout across mixed services
+
+After ebb8d259 passed all ten main workflows including CI 51820426292,
+86c7997b added `execution_timeout` to the dedicated `application_worker`
+comparison. Start the existing signal waiter with a three-second workflow
+execution timeout and send no signal. The Go driver requires a typed
+`temporal.TimeoutError` and the Rust SDK 1.4.0 driver requires
+`WorkflowGetResultError::TimedOut`. Both reread the same run and require
+contiguous event IDs and exactly execution started, workflow task scheduled,
+started and completed, then execution timed out. This excludes a client
+deadline, an unpolled queue and workflow task timeout. The original five
+cases and worker identity checks remain. Expected starts per iteration
+increase from seven to eight while signals stay at two and activities at four.
+
+Actions 51829527188 passed 960 samples across 16 official Rust SDK client
+and poller combinations at ten iterations each. All 80 timeout samples on
+Go History took 3009.77–3015.49 ms and all 80 on Rust History took
+3009.11–3017.06 ms including history validation. The Go baseline and both
+Go-driver controls passed ten timeouts each. Timing is observational.
+This checks idle execution expiry without retries or cancellation. It does
+not cover a worker restart during expiry. Production settings are unchanged.
+
+Full CI 51829453163 passed on 86c7997b, including all eight isolated
+Worker comparisons and the unconfigured production Worker rejection.
+
+### Official SDK workflow cancellation with cleanup
+
+Commit 71e4704d combines b823593b and bb33a306 and adds `cancellation`
+to `application_worker`. The Go control reuses the pinned cancelWorkflow
+and its existing assertions. Wait for the hour-long timer to start before
+canceling the specific run. Both workers cancel the timer and run the
+`echo` cleanup activity outside the canceled scope. Rust uses a fresh
+workflow cancellation token for cleanup, checks the returned payload,
+then returns `WorkflowTermination::cancelled()`. Go requires a typed
+`temporal.CanceledError` and Rust requires `WorkflowGetResultError::Cancelled`.
+
+Both drivers verify 17 contiguous event IDs and the exact event order.
+The initial workflow task starts the timer. The cancel request causes a
+second workflow task, timer cancellation and a single completed activity.
+The third workflow task closes the execution as canceled. A fired timer,
+missing cleanup, additional workflow task or normal completion fails this
+check. The five-event execution timeout remains a separate case.
+
+Actions 51837492536 passed 1,120 samples on 16 combinations at ten
+iterations of seven scenarios. The 160 cancellations took 90.49–118.56 ms
+including the timer readiness check. All 160 timeouts passed. Artifacts
+also recorded 1,440 workflow starts and 800 activity starts. The all-Go
+baseline, Go application on Rust services and Go driver with Rust poller
+each passed another ten cancellations and ten timeouts. These checks cover
+cancellation after timer creation. They exclude pre-start cancellation,
+concurrent retries and worker replacement during cleanup.
+
+Full CI 51837427074 passed on 71e4704d including production rejection
+and isolated Rust Worker comparisons against all eight Go Worker controls.
+
+### Canceling a workflow during a heartbeating activity
+
+`heartbeat_cancel` is the eighth scenario in `application_worker`. Both
+Go and Rust activities report the JSON string `ready` every 100 ms with
+a two-second heartbeat timeout. The SDK may coalesce heartbeats. The
+clients poll DescribeWorkflowExecution on the exact run for up to 30 s
+until one started `heartbeatWork` on attempt one has a heartbeat timestamp
+and that payload. The Rust driver additionally checks the live worker
+identity. A fixed sleep cannot establish this condition. Retryable
+activity start events can be recorded only when the activity resolves.
+
+Both SDK workflows wait for cancellation acknowledgment, require a typed
+activity cancellation, and execute `echo` in a disconnected scope. Only
+an exact `cleanup` result allows workflow cancellation. Both clients
+require typed workflow cancellation and 22 contiguous history events.
+The activity cancel request precedes the recorded start and cancellation.
+The next workflow task schedules cleanup, which completes before the
+final workflow task closes the run. Expect ten workflow starts, seven
+activity starts and two signals per iteration across all eight scenarios.
+This checks cancellation during observed heartbeating. The delivery path
+may include a worker control command. The separate `activity_cancel`
+example deliberately sends no heartbeats to isolate that path.
+
+Actions 51847183622 passed one iteration across 16 service combinations
+and three Go-driver controls on a37ea4d1. The combined revision e52a9ae5
+has parents 6df7d39d (divergent reset repair) and a37ea4d1.
+Standalone CI 51847115884 passed. On e52a9ae5, Actions 51850336231 passed
+1,280 samples across all 16 combinations. The 160 heartbeat cancellations
+took 98.40–205.54 ms including readiness and history verification. Each
+Go-driver control passed ten additional heartbeat cancellations. The SDK
+artifacts recorded 1,600 workflow starts and 1,120 activity starts. The
+same combined commit passed all eight divergent reset cases in 51850339516
+and full CI 51850332974 including isolated Worker comparisons.
+
+### Official SDK heartbeat timeout and retry
+
+`f3063cd0` adds `heartbeat_retry` as the ninth application scenario. Both
+SDK activities generate a UUID on attempt one with no checkpoint input,
+record one heartbeat and leave completion pending. Describe must observe
+that run's started first attempt with a timestamp and one UUID before the
+two-second heartbeat timeout. The sixty-second start-to-close timeout and
+maximum of two attempts distinguish this case from ordinary expiry.
+Attempt two reads the heartbeat details and returns the recovered string.
+The driver compares the observed UUID with the activity payload and typed
+workflow result. The exact eleven-event history records a single durable
+activity start at event 6 for attempt two with a preceding HEARTBEAT timeout
+failure. Completion points to events 5 and 6. The first transient start does
+not add another durable activity start. Each iteration therefore counts
+11 workflow starts and 8 durable activity starts across all nine scenarios.
+
+Actions 51861732642 passed the single-iteration grid on `f3063cd0`.
+The 16 Rust SDK driver artifacts contain 144 samples, 176 workflow starts
+and 128 durable activity starts. All 16 retries passed, as did the baseline,
+app_go and app_rust controls. This covers server timeout and redelivery
+within a running cluster. It does not exercise a process restart between
+heartbeats or a late completion by the original pending activity.
+
+The combined revision `fd70f565` has parents `5cba9a7f` and `f3063cd0`.
+Actions 51862994579 passed all 1,440 samples (16 combinations × nine
+scenarios × ten iterations). The artifacts report 1,760 workflow starts,
+1,280 durable activity starts and 160 successful heartbeat retries. The
+three controls each passed ten additional heartbeat retries. Full CI
+51862991567 passed including the isolated Worker against all eight Go
+controls. Atomic reset 51862997689 passed 6/6 and divergent reset
+51863000824 passed 8/8 on separate refs at the same commit. Standalone
+CI 51861676808 also passed on `f3063cd0`.
