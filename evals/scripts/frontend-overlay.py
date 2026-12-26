@@ -46,7 +46,7 @@ func traceFrontend(cs *clientStream, err error) {
     if cs.evalPeer.Addr == nil { return }
     file := "/calls.tsv"
     if cs.evalPeer.Addr.String() != "127.0.0.1:7233" {
-        if (cs.evalWindow != "frontend_quota" && cs.evalWindow != "frontend_rejoin") || cs.evalPeer.Addr.String() != "127.0.0.1:7333" { return }
+        if (cs.evalWindow != "frontend_quota" && cs.evalWindow != "frontend_rejoin" && cs.evalWindow != "frontend_crash") || cs.evalPeer.Addr.String() != "127.0.0.1:7333" { return }
         file = "/peer-calls.tsv"
     }
     method := cs.callHdr.Method

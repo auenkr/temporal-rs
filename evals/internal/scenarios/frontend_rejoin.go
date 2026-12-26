@@ -13,43 +13,48 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-var FrontendRejoin = Scenario{Name: "frontend_rejoin", Once: true, Run: func(ctx context.Context, e *Env) error {
-	peer, err := e.Cluster.StartFrontendPeer(ctx)
-	if err != nil {
-		return err
-	}
-	defer peer.Kill()
-	env, err := setupNamespace(ctx, e.Cluster, "rejoin-"+uuid.NewString(), false)
-	if err != nil {
-		return err
-	}
-	defer env.Close()
-	old := peer.PIDs()["frontend"]
-	for _, phase := range []string{"pair", "solo", "rejoined"} {
-		switch phase {
-		case "solo":
-			if err := e.Cluster.ExitFrontendPeer(ctx, peer); err != nil {
-				return fmt.Errorf("exit: %w", err)
+var FrontendRejoin = Scenario{Name: "frontend_rejoin", Once: true, Run: frontendTransition((*cluster.Cluster).ExitFrontendPeer)}
+var FrontendCrash = Scenario{Name: "frontend_crash", Once: true, Run: frontendTransition((*cluster.Cluster).CrashFrontendPeer)}
+
+func frontendTransition(exit func(*cluster.Cluster, context.Context, *cluster.Cluster) error) func(context.Context, *Env) error {
+	return func(ctx context.Context, e *Env) error {
+		peer, err := e.Cluster.StartFrontendPeer(ctx)
+		if err != nil {
+			return err
+		}
+		defer peer.Kill()
+		env, err := setupNamespace(ctx, e.Cluster, "rejoin-"+uuid.NewString(), false)
+		if err != nil {
+			return err
+		}
+		defer env.Close()
+		old := peer.PIDs()["frontend"]
+		for _, phase := range []string{"pair", "solo", "rejoined"} {
+			switch phase {
+			case "solo":
+				if err := exit(e.Cluster, ctx, peer); err != nil {
+					return fmt.Errorf("exit: %w", err)
+				}
+			case "rejoined":
+				if err := peer.RejoinFrontendPeer(ctx); err != nil {
+					return fmt.Errorf("rejoin: %w", err)
+				}
+				if peer.PIDs()["frontend"] == old {
+					return fmt.Errorf("peer PID did not change")
+				}
 			}
-		case "rejoined":
-			if err := peer.RejoinFrontendPeer(ctx); err != nil {
-				return fmt.Errorf("rejoin: %w", err)
+			if err := rejoinPhase(ctx, phase, env); err != nil {
+				return fmt.Errorf("%s: %w", phase, err)
 			}
-			if peer.PIDs()["frontend"] == old {
-				return fmt.Errorf("peer PID did not change")
+			if phase != "solo" {
+				if err := peer.CheckFrontendPair(ctx); err != nil {
+					return err
+				}
 			}
 		}
-		if err := rejoinPhase(ctx, phase, env); err != nil {
-			return fmt.Errorf("%s: %w", phase, err)
-		}
-		if phase != "solo" {
-			if err := peer.CheckFrontendPair(ctx); err != nil {
-				return err
-			}
-		}
+		return nil
 	}
-	return nil
-}}
+}
 
 func rejoinPhase(ctx context.Context, phase string, env *Env) error {
 	addresses := []string{cluster.FrontendAddress, cluster.FrontendPeer}

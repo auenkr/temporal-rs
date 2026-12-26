@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
@@ -15,12 +17,12 @@ const FrontendPeer = "127.0.0.1:7333"
 
 func (c *Cluster) StartFrontendPeer(ctx context.Context) (*Cluster, error) {
 	scenario := os.Getenv("EVALS_SCENARIO")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "frontend_quota" && scenario != "frontend_rejoin") || os.Getenv("FRONTEND_TRACE_DIR") == "" {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "frontend_quota" && scenario != "frontend_rejoin" && scenario != "frontend_crash") || os.Getenv("FRONTEND_TRACE_DIR") == "" {
 		return nil, fmt.Errorf("frontend quota requires disposable Actions trace")
 	}
 	cfg := c.cfg
 	impl := c.cfg.Impl["frontend"]
-	if scenario == "frontend_rejoin" {
+	if scenario == "frontend_rejoin" || scenario == "frontend_crash" {
 		impl = os.Getenv("FRONTEND_PEER_IMPL")
 		if impl != Go && impl != Rust {
 			return nil, fmt.Errorf("unknown Frontend peer %q", impl)
@@ -81,4 +83,26 @@ func (c *Cluster) RejoinFrontendPeer(ctx context.Context) error {
 		return err
 	}
 	return c.waitFor(ctx, c.CheckFrontendPair)
+}
+
+// CrashFrontendPeer kills only the separately launched peer. Verify the OS
+// exit status before waiting for the survivor to evict it without a leave.
+func (c *Cluster) CrashFrontendPeer(ctx context.Context, peer *Cluster) error {
+	p := peer.processes["frontend"]
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "frontend_crash" || len(peer.processes) != 1 || p == nil || c == peer {
+		return fmt.Errorf("expected disposable Frontend peer")
+	}
+	start := time.Now()
+	if err := peer.CrashService("frontend"); err != nil {
+		return err
+	}
+	status, ok := p.cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		return fmt.Errorf("peer did not exit by SIGKILL: %v", p.cmd.ProcessState)
+	}
+	if err := c.waitFor(ctx, c.probe); err != nil {
+		return err
+	}
+	fmt.Printf("CRASH pid=%d signal=SIGKILL members=1 elapsed_ms=%d\n", p.cmd.Process.Pid, time.Since(start).Milliseconds())
+	return nil
 }
