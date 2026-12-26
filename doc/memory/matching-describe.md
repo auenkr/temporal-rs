@@ -49,6 +49,34 @@ retry counts. This only traces direct eval calls, not calls inside peers.
 
 Independently compare responses and error status protos. Heartbeat two
 workers, filter by queue to one, compare count, list (both projections)
-and full worker details. Compare both workflow and activity reports for a
-deployment with no versioned tasks. This does not cover worker pagination,
-multi-host ownership or a nonempty deployment backlog.
+and full worker details. The initial deployment comparison used empty queues.
+
+## Pagination, deployment tasks and root takeover
+
+Actions 51938087606 exposed a cursor mismatch: `{"L":"a","l":"b"}`
+resumed after `a` in Rust but after `b` in Go. A JSON map loses field
+order and duplicates. Decode fields in wire order, matching `l` without
+regard to case. Null leaves the previous string unchanged, and an invalid
+type fails even if followed by a valid string. The expanded comparison
+uses five distinct workers including a repeated heartbeat, sizes 1, 2, 5
+and 6, both projections at every offset, exact tokens and Go tokens for
+Rust continuation. Check missing, past-end and malformed cursors as well
+as paired ListWorkers InvalidArgument. This is a stable registry, not a
+snapshot guarantee during concurrent worker changes.
+
+Pinned workflow tasks on root and child 1 give deployment `reports:v1`
+two tasks, one each at priorities 1 and 5. Compare the whole normalized
+response including the empty activity queue and per-priority map.
+
+Use the unchanged peer launcher from `608360ae` outside the trace window.
+With Go Frontend seeing two members, both resolvers must locate a fresh
+workflow root on the Go peer (7335). Frontend loads it; the survivor
+(7235, Go then Rust) rejects OnlyIfLoaded with FailedPrecondition. Kill
+the peer with one queued task, wait for one member and new routing, then
+reload via Frontend and compare direct inspection. Both survivors reported
+zero after takeover but preserved the single PostgreSQL task ID and bytes.
+This tests acquisition, not subsequent delivery, rejoin or network splits.
+
+At `5c758c96`, Actions 51939659973 passed the expanded swap, trace and
+format checks. Matching 51939659417 passed Clippy, tests, reference cases
+and all three SQL backlogs.
