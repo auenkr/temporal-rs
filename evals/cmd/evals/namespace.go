@@ -55,7 +55,7 @@ func namespaceSmoke() (err error) {
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
 	if os.Getenv("OPENAPI_QUOTA") == "true" {
-		return openAPIQuota(ctx,c)
+		return openAPIQuota(ctx, c)
 	}
 	if os.Getenv("NEXUS_HISTORY_SWAP") == "true" {
 		return nexusHistorySwap(ctx, c)
