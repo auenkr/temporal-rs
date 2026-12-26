@@ -77,19 +77,20 @@ func adminLifecyclePositives(ctx context.Context, local *restoreCluster, client 
 	if err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	page, err := local.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: &common.WorkflowExecution{WorkflowId: "temporal-sys-scheduler:" + sid}})
-	if err != nil {
-		return fmt.Errorf("scheduler history: %w", err)
-	}
-	signaled := false
-	for _, event := range page.GetHistory().GetEvents() {
-		signal := event.GetWorkflowExecutionSignaledEventAttributes()
-		if signal.GetSignalName() == "migrate-to-chasm" && signal.GetIdentity() == identity {
-			signaled = true
+	if err := awaitRestore(ctx, "scheduler migration signal persisted", func(ctx context.Context) error {
+		page, err := local.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: &common.WorkflowExecution{WorkflowId: "temporal-sys-scheduler:" + sid}})
+		if err != nil {
+			return err
 		}
-	}
-	if !signaled {
-		return fmt.Errorf("migration signal missing: %v", page)
+		for _, event := range page.GetHistory().GetEvents() {
+			signal := event.GetWorkflowExecutionSignaledEventAttributes()
+			if signal.GetSignalName() == "migrate-to-chasm" && signal.GetIdentity() == identity {
+				return nil
+			}
+		}
+		return fmt.Errorf("migration signal missing")
+	}); err != nil {
+		return err
 	}
 	start, err := local.workflow.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: "refresh", WorkflowType: kind, TaskQueue: taskQueue, RequestId: uuid.NewString()})
 	if err != nil {
