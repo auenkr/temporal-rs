@@ -115,4 +115,8 @@ jobs:
   evals:
     needs: check
     if: needs.check.outputs.evals == 'true'
+    # The reusable workflow declares a dispatch-only trace artifact reader.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/evals.yml

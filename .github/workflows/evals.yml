@@ -5,6 +5,9 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      matching_runs:
+        description: Comma-separated same-SHA run IDs for matching_coverage
+        type: string
       matching_trace:
         description: Trace Matching clients in all, matching_dispatch, matching_polls, matching_poll_restart, matching_force, matching_stream, matching_recovery, matching_replication, matching_eviction or matching_hosts with only Matching swapped
         type: boolean
@@ -28,7 +31,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_polls, matching_poll_restart, matching_combined, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_polls, matching_poll_restart, matching_combined, matching_coverage, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -51,7 +54,56 @@ jobs:
   matching-acceptance:
     if: inputs.scenario == 'matching_combined'
     uses: ./.github/workflows/matching-acceptance.yml
+  matching-coverage:
+    if: inputs.scenario == 'matching_coverage'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.0.1
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - working-directory: evals
+        run: go test -v ./cmd/matching-coverage
+      - name: Collect successful same-revision traces and compare exact descriptor names
+        working-directory: evals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: ${{ inputs.matching_runs }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNS" =~ ^[0-9]+(,[0-9]+)*$ ]]
+          IFS=, read -ra ids <<< "$RUNS"
+          root="$RUNNER_TEMP/paired"
+          for id in "${ids[@]}"; do
+            info=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id")
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" \
+              '.head_sha == $sha and .head_repository.full_name == $repo and .conclusion == "success" and
+               (.path == ".github/workflows/evals.yml" or .path == ".github/workflows/matching-describe.yml")' <<< "$info"
+            dir="$root/$id"
+            mkdir -p "$dir"
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[].name')
+            if grep -Fxq matching-describe <<< "$names"; then
+              artifact=matching-describe; base=trace/go; candidate=trace/rust
+            elif grep -Fxq postgres12-matching_nexus <<< "$names"; then
+              artifact=postgres12-matching_nexus; base=trace/baseline; candidate=trace/rust_matching
+            else
+              artifact=matching-trace; base=baseline; candidate=rust_matching
+            fi
+            echo "$id $artifact"
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -n "$artifact" -D "$dir/data"
+            cp "$dir/data/$base/calls.tsv" "$dir/go.tsv"
+            cp "$dir/data/$candidate/calls.tsv" "$dir/rust.tsv"
+          done
+          go run ./cmd/matching-coverage "$root"/* | tee -a "$GITHUB_STEP_SUMMARY"
   evals:
+    if: inputs.scenario != 'matching_coverage'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -139,6 +191,12 @@ jobs:
           fi
           go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Check exact Matching descriptor comparison
+        if: inputs.matching_trace && inputs.scenario == 'matching_force'
+        working-directory: evals
+        run: |
+          test -z "$(gofmt -l cmd/matching-coverage internal/scenarios/matching_force.go)"
+          go test -v ./cmd/matching-coverage
       - name: Build the harness
         working-directory: evals
         run: |
