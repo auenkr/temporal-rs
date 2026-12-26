@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def instrument(text):
     text = text.replace('import (', '''import (
     "fmt"
+    "hash/fnv"
     "time"
     "sync/atomic"
     "google.golang.org/grpc/metadata"
@@ -26,16 +27,23 @@ def instrument(text):
     add, record := args.(*AddWorkflowTaskRequest)
     record = record && c.caller == "history" && string(window) == "matching_hosts"
     var remote peer.Peer
+    finished := make(chan string, 1)
     var id, target string
     if record {
         id = fmt.Sprintf("%d-%d", os.Getpid(), evalAddSeq.Add(1))
         ctx = metadata.AppendToOutgoingContext(ctx, "x-eval-add", id)
-        opts = append(opts, grpc.Peer(&remote))
+        opts = append(opts, grpc.Peer(&remote), grpc.OnFinish(func(e error) { finished <- status.Code(e).String() }))
         if cc, ok := c.ClientConnInterface.(interface{ Target() string }); ok { target = cc.Target() }
     }
     err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
     if record {
-        writeRoute(c.dir+"/routes.tsv", fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%v\t%s\t%q\n", id, time.Now().UTC().Format(time.RFC3339Nano), add.GetExecution().GetWorkflowId(), add.GetExecution().GetRunId(), add.GetScheduledEventId(), add.GetTaskQueue().GetName(), target, remote.Addr, status.Code(err), fmt.Sprint(err)))
+        wire := "NoFinish"
+        select {
+        case wire = <-finished:
+        default:
+        }
+        opaque := func(value string) uint64 { h := fnv.New64a(); h.Write([]byte(value)); return h.Sum64() }
+        writeRoute(c.dir+"/routes.tsv", fmt.Sprintf("%s\t%s\t%x\t%x\t%d\t%s\t%s\t%v\t%s\t%T\t%s\n", id, time.Now().UTC().Format(time.RFC3339Nano), opaque(add.GetExecution().GetWorkflowId()), opaque(add.GetExecution().GetRunId()), add.GetScheduledEventId(), add.GetTaskQueue().GetName(), target, remote.Addr, status.Code(err), err, wire))
     }''')
     handler = ROOT / 'rust/crates/temporal-matching/src/handler.rs'
     rust = handler.read_text()
@@ -65,12 +73,12 @@ def report(directory):
     attempts, replies, statuses, peers = Counter(), Counter(), Counter(), Counter()
     with (directory / 'attempts.tsv').open('w') as out:
         for line in (directory / 'routes.tsv').read_text().splitlines():
-            seq, _, wid, run, event, queue, target, peer, code, error = line.split('\t')
+            seq, _, wid, run, event, queue, target, peer, code, error, wire = line.split('\t')
             if 'hosts-' not in queue:
                 continue
             key = wid, run, event
             attempts[key] += 1
-            statuses[code, receipts[seq]] += 1
+            statuses[code, error, wire, receipts[seq]] += 1
             print(attempts[key], receipts[seq], line, sep='\t', file=out)
             if code == 'OK':
                 assert receipts[seq] == 1, line

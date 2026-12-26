@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"time"
 
@@ -286,7 +287,7 @@ func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []clien
 			}
 			switch ev.EventType {
 			case enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
-				fmt.Println("dispatch history", run.GetID(), run.GetRunID(), ev.EventId, ev.EventType, ev.GetWorkflowTaskScheduledEventAttributes().GetAttempt(), ev.GetWorkflowTaskStartedEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskTimedOutEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId())
+				fmt.Println("dispatch history", dispatchKey(run.GetID()), dispatchKey(run.GetRunID()), ev.EventId, ev.EventType, ev.GetWorkflowTaskScheduledEventAttributes().GetAttempt(), ev.GetWorkflowTaskStartedEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskTimedOutEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId())
 			}
 		}
 		if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 1); err != nil {
@@ -342,4 +343,10 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 	}
 	fmt.Println("exact stored task identities by partition", counts)
 	return rows, nil
+}
+
+func dispatchKey(value string) string {
+	h := fnv.New64a()
+	h.Write([]byte(value))
+	return fmt.Sprintf("%x", h.Sum64())
 }
