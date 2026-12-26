@@ -49,3 +49,34 @@ the physical task before and after I/O. External and cross-namespace delivery
 are explicitly unsupported. Go still handles the public cancel request and
 initial dispatch. The run does not cover standalone start retries, principal
 propagation, endpoint replacement or non-retryable cancellation failures.
+
+## Initial standalone cancellation on Rust History
+
+Register the generated NexusOperationService on the History listener, not
+the workflow HistoryService. Only RequestCancelNexusOperation is implemented.
+Use the operation archetype for both current-run lookup and exact-run access.
+The CHASM transition checks request ID before terminal state. A matching ID
+returns without committing a touched tree, scheduling a second delivery or
+requiring the endpoint to still exist. For a new request, check the stored
+endpoint ID and same-namespace worker target before persisting; dispatch
+checks the target again. An unsupported target aborts the transaction.
+
+The reverse control creates a second asynchronous operation in Go. After
+takeover the selected History handles the public cancellation through Go
+Frontend, including current and exact run retries, a conflicting ID and a
+retryable attempt 1. Go must observe BACKING_OFF on handback before the
+persisted retry deadline, then deliver attempts 2 and 3. Acknowledgment
+leaves the operation RUNNING until a separate cancellation completion.
+Both owners check duplicate and conflicting requests before and after close.
+Use serviceerror.ToStatus for public SDK errors, status.Code for direct gRPC.
+The Go Frontend can briefly retain a refused connection after swapping the
+History process; retry that transport failure with the same request ID only.
+
+Full CI 51914659924 passed at `6208abfce22f5f3d8eec4ba4fa7de4346de821cb`,
+including Rust checks, Go harness, production swaps and isolated Worker runs.
+Focused `nexus_standalone` 51915686467 passed the pinned Go baseline and
+eight candidate runs at `da5e4862e7c6e231066afc0290785005b4a1661e`.
+The only change between these revisions is the eval's bounded retry for
+refused connections observed in 51912825989. Production Rust is identical.
+Go still creates the asynchronous operation and serves public Frontend RPCs;
+this is not coverage of Rust start, describe, poll or unsupported destinations.
