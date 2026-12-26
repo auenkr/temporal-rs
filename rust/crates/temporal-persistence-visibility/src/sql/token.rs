@@ -94,12 +94,54 @@ impl PageToken {
         if data.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice(data).map_err(|e| PersistenceError::Other(e.to_string()))
+        serde_json::from_slice(data)
+            .map_err(|error| PersistenceError::Other(token_error(data, error)))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a page token has no values that JSON cannot represent")
     }
+}
+
+fn token_error(data: &[u8], error: serde_json::Error) -> String {
+    let error = serde_json::from_slice::<IgnoredAny>(data)
+        .err()
+        .unwrap_or(error);
+    if error.is_eof() {
+        return "unexpected end of JSON input".into();
+    }
+    if error.is_syntax() {
+        let line = data
+            .split(|byte| *byte == b'\n')
+            .nth(error.line().saturating_sub(1));
+        let byte = line.and_then(|line| line.get(error.column().checked_sub(1)?));
+        if let Some(byte @ b' '..=b'~') = byte.copied() {
+            let message = error.to_string();
+            let context = if message.starts_with("trailing characters") {
+                "after top-level value"
+            } else if message.starts_with("key must be a string") {
+                "looking for beginning of object key string"
+            } else if message.starts_with("expected value") {
+                "looking for beginning of value"
+            } else {
+                return message;
+            };
+            return format!("invalid character {:?} {context}", char::from(byte));
+        }
+    }
+    if error.is_data() {
+        let kind = match data.trim_ascii_start().first().copied() {
+            Some(b'[') => "array",
+            Some(b'"') => "string",
+            Some(b't' | b'f') => "bool",
+            Some(b'-' | b'0'..=b'9') => "number",
+            _ => return error.to_string(),
+        };
+        return format!(
+            "json: cannot unmarshal {kind} into Go value of type sqlplugin.VisibilityPageToken"
+        );
+    }
+    error.to_string()
 }
 
 fn serialize<S: serde::Serializer>(time: &Time, serializer: S) -> Result<S::Ok, S::Error> {

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/visibility/manager"
+	"google.golang.org/grpc/status"
 )
 
 func TestRustVisibilityCamelCursor(t *testing.T) {
@@ -21,6 +22,21 @@ func TestRustVisibilityCamelCursor(t *testing.T) {
 	defer s.cancel()
 
 	namespaceID := namespace.ID(uuid.NewString())
+	for _, token := range []string{
+		`{`, `{"RunID":`, `[`, ` `, `!`, `{bad}`, `{"RunID":!}`, `{}x`, `[]`, `"cursor"`, `123`, `true`,
+	} {
+		t.Run("malformed/"+token, func(t *testing.T) {
+			request := &manager.ListWorkflowExecutionsRequestV2{
+				NamespaceID: namespaceID, PageSize: 1, NextPageToken: []byte(token),
+			}
+			_, want := s.goManager.ListWorkflowExecutions(s.ctx, request)
+			_, got := s.VisibilityMgr.ListWorkflowExecutions(s.ctx, request)
+			require.Error(t, want)
+			require.Error(t, got)
+			require.Equal(t, status.Code(want), status.Code(got))
+			require.EqualError(t, got, "Other: "+want.Error())
+		})
+	}
 	start := time.Date(2025, 3, 1, 12, 0, 0, 123456000, time.UTC)
 	s.writeRecords(t, s.goManager, namespaceID, "first", start)
 	s.writeRecords(t, s.VisibilityMgr.(manager.AdminVisibilityManager), namespaceID, "second", start)
