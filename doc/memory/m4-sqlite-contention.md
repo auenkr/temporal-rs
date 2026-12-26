@@ -15,3 +15,19 @@ Actions 51932015509 mixed job 160562952844 passed 10/10. Trial five had 27,930 a
 The Go priority writer selects between a response and queue shutdown after enqueue. The Rust writer also allows cancellation while waiting for completion. Rust process death may lose the socket response to an entire ten-task batch. A cancellation, shutdown or transport failure alone does not establish rollback. A full append channel rejects before enqueue. The follow-up checks stale range and full-channel failures for unexpected delivery and retries identical task payloads after drain using a separate count for each writer. This is a backlog-level retry, not a History deduplication test.
 
 The Go-only control in 51932015509 job 160562953075 also passed 10/10 with zero missing successes or same-owner repeats. Trial eight independently reproduced failed-call delivery with no Rust process. 26,550 attempts minus 74 errors gave 26,476 acknowledged. The readers delivered 29,150 minus 2,649 repeats, equaling 26,501 unique, of which 25 were failed-call IDs. The other nine trials delivered no failed-call IDs. Both groups saw this in one of ten runs. These counts do not establish equal rates or identical failure modes. Follow-up 51934821588 on 13330e17 collects per-call details.
+
+## Per-ID results
+
+The first diagnostic overlay used two variables for the single-valued Go `slices.Chunk` iterator. Run 51934821588 failed to compile and the superseding run cancelled the remaining job. Corrected 89eca84a passed 20/20 in Actions 51936350066. No missing successful IDs, same-owner duplicates, or failed empty reads.
+
+| Job | Writer | Successor | Stale range | Shutdown | Socket errors | Delivered despite error |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 160576772561 Go-only | Go | Go | 15 | 63 | 0 | 0 |
+| 160576772898 mixed | Go | Go | 80 | 28 | 0 | 0 |
+| mixed | Go | Rust | 90 | 20 | 0 | 0 |
+| mixed | Rust | Go | 153 | 0 | 120 | 0 |
+| mixed | Rust | Rust | 170 | 0 | 90 | 8 |
+
+Mixed trial eight had 27,880 attempts, 27,770 acknowledgements, 110 errors and 27,778 distinct deliveries. After owner 5 took the lease, the harness killed owner 4. Both were Rust. The harness received EOF for the whole ten-task socket request. Owner 5 delivered IDs 3691–3698 once each. IDs 3699–3700 remained absent. The harness maps one transport error onto every ID in that request. The successful deliveries prove at least eight persisted before the response was lost. All socket errors occurred with kill, including 170 EOF, 30 connection reset and 10 broken pipe. None of the 493 stale range errors in the mixed trial group or 15 in Go-only resulted in delivery. The Go shutdown sentinel and stale range mismatch both use `*persistence.ConditionFailedError`, so type alone cannot distinguish them.
+
+After drain, both fresh readers found nothing. Replaying identical protobufs on the same queue produced 78/78 once in the Go-only control, then 751/751 once for each of Go and Rust in the mixed group, including the eight previously delivered IDs. Each replay epoch drained and passed both empty checks. This shows a new explicit append may re-deliver a logical ID after its prior acknowledgement. It does not establish end-to-end retry deduplication. The earlier ten mixed and 25 Go-only IDs lack per-call logs. They cannot be attributed to this specific failure mode. No production change or timeout extension is justified by these traces.
