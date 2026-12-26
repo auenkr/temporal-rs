@@ -1,0 +1,5 @@
+# Matching queue replication and routing
+
+Run evals.yml with `scenario=matching_replication`, one iteration, Frontend, History and Worker set to Go, Matching set to Rust. The harness compares the all-Go baseline with a single Matching swap. It calls the receiving side of ApplyTaskQueueUserDataReplicationEvent directly on PostgreSQL. This does not cover publication or transport between real clusters.
+
+On 030c03c8 with Go pinned at 6f1263af4e13f70502187053004d4680d582e043, run 51931844627 job 160562416333 passed Go and failed Rust. Only the old build had a visible workflow. Both the old build and its compatible default were deleted by replication. Restoring the default indirectly changed the queue clock in Rust to logical tick 1 on cluster 1 instead of tick 0 on cluster 2 at the same millisecond. Go uses the original default tombstone in the queue clock maximum, even though the revived build gets its own newer timestamp. The fixture puts both tombstones ahead of wall time on a disposable queue to make the logical increments deterministic.

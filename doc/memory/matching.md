@@ -513,8 +513,7 @@ Different from Go:
   response. Rust does not fill those.
 - `user_data_replication.rs`: Go asks visibility about removed build IDs while it holds the lock of
   the user data. Rust asks first, and starts over if the removed build IDs have changed meanwhile.
-- `user_data_replication.rs`: a build ID that comes back also raises the clock of the user data if it
-  is only the default of its set.
+- The derived default clock difference was corrected in the [Matching replication comparison](matching-replication.md).
 
 ## Workers
 
