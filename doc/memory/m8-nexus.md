@@ -21,3 +21,6 @@ this does not establish standalone invocation retries or cancellation delivery.
 Run 51901764386 passed the Go baseline but the mixed setup raced Go endpoint
 registration. Retry only the new queue's missing-name error for up to 10s,
 keeping the original request ID. Do not retry completion assertions.
+
+Actions run 51903101436 passed the all-Go baseline and Rust History handoff
+at `8d84873dbd56bf2b0c38736b6ed3907c30b3909e` with the settings above.
