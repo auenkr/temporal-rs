@@ -12,7 +12,7 @@ use crate::{error::ServiceError, farm::fingerprint64};
 
 mod query;
 mod s3_query;
-pub use s3_query::visibility_prefix;
+pub use s3_query::{visibility_prefix,gcs_filter};
 
 const MISSING: &str = "requested workflow history does not exist";
 const CORRUPT: &str = "next page token is corrupted";
@@ -52,12 +52,12 @@ static HISTORY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
         .expect("history descriptor")
 });
 
-fn prefix(ids: [&str; 3]) -> String {
+pub fn prefix(ids: [&str; 3]) -> String {
     ids.map(|id| fingerprint64(id.as_bytes()).to_string())
         .concat()
 }
 
-fn decode_history(value: Value) -> Result<History, ServiceError> {
+pub fn decode_history(value: Value) -> Result<History, ServiceError> {
     let options = DeserializeOptions::new().deny_unknown_fields(false);
     let message = DynamicMessage::deserialize_with_options(HISTORY.clone(), value, &options)
         .map_err(internal)?;
