@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -124,6 +125,21 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			return nil, fmt.Errorf("disabled forwarding: %d %q, %v", resp.StatusCode, body, err)
 		}
 		results = append(results, recordNexusHTTP(resp, body))
+		if os.Getenv("NEXUS_TLS_DIR") != "" {
+			req.Header.Del("xdc-redirection")
+			req.Header.Set("Authorization", "Bearer rejected")
+			denied, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, err := io.ReadAll(denied.Body)
+			denied.Body.Close()
+			if err != nil || denied.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "gateway denied") {
+				return nil, fmt.Errorf("unauthorized forwarding: %d %q, %v", denied.StatusCode, body, err)
+			}
+			results = append(results, recordNexusHTTP(denied, body))
+			fmt.Println("unauthorized Nexus forwarding rejected at mTLS gateway")
+		}
 	}
 	type dispatchTrial struct{ prefix, suffix, kind, content, body, encoding string }
 	trials := []dispatchTrial{
@@ -154,6 +170,9 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 			return nil, err
 		}
 		req.Header.Set("X-Echo", "present")
+		if forwarded && os.Getenv("NEXUS_TLS_DIR") != "" {
+			req.Header.Set("Authorization", nexusGatewayCredential)
+		}
 		req.Header.Set("Nexus-Request-Id", "request-id")
 		expectedToken := "async-token"
 		if trial.kind == "cancel" {
@@ -180,6 +199,10 @@ func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClien
 				return
 			}
 			input := task.GetRequest()
+			if _, present := input.GetHeader()["authorization"]; present {
+				done <- fmt.Errorf("worker received authorization header")
+				return
+			}
 			expectedEndpoint := ""
 			if trial.prefix == byID && !forwarded {
 				expectedEndpoint = name
