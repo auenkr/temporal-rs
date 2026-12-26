@@ -218,7 +218,7 @@ func (probe nexusMatchingProbe) split(ctx context.Context, env *Env, second *clu
 		}
 		fmt.Println("Nexus forwarding root", rootAddr, "child", childAddr, root.queue.Name)
 		metrics := map[string]string{primary: "127.0.0.1:9097", peer: "127.0.0.1:9098"}
-		if err := child.cancelForwarded(ctx, metrics[rootAddr], env.Namespace); err != nil {
+		if err := child.cancelForwarded(ctx, metrics[rootAddr], env.Namespace, root.queue.Name); err != nil {
 			failures = errors.Join(failures, fmt.Errorf("root %s cancellation: %w", rootAddr, err))
 		}
 		for _, sendChild := range []bool{true, false} {
@@ -226,7 +226,7 @@ func (probe nexusMatchingProbe) split(ctx context.Context, env *Env, second *clu
 			if !sendChild {
 				sender, poller = root, child
 			}
-			for _, kind := range []string{"complete", "cancel"} {
+			for _, kind := range []string{"complete", "interrupt"} {
 				if err := root.route(ctx, kind, "5s", sender, poller, nil); err != nil {
 					failures = errors.Join(failures, fmt.Errorf("root %s dispatch child=%t: %w", rootAddr, sendChild, err))
 				}
@@ -277,7 +277,7 @@ func (probe nexusMatchingProbe) split(ctx context.Context, env *Env, second *clu
 	return failures
 }
 
-func (probe nexusMatchingProbe) cancelForwarded(ctx context.Context, address, namespace string) error {
+func (probe nexusMatchingProbe) cancelForwarded(ctx context.Context, address, namespace, root string) error {
 	call, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	id := uuid.NewString()
@@ -308,10 +308,10 @@ func (probe nexusMatchingProbe) cancelForwarded(ctx context.Context, address, na
 			if !strings.Contains(line, `namespace="`+strings.ReplaceAll(namespace, "-", "_")+`"`) || strings.HasSuffix(line, " 0") {
 				continue
 			}
-			if strings.HasPrefix(line, "forwarded_per_tl{") && strings.Contains(line, `operation="PollWorkflowTaskQueue"`) && strings.Contains(line, `task_type="Nexus"`) {
+			if strings.HasPrefix(line, "forwarded_per_tl{") && strings.Contains(line, `operation="PollWorkflowTaskQueue"`) && strings.Contains(line, `task_type="Nexus"`) && strings.Contains(line, `partition="0"`) && strings.Contains(line, `taskqueue="`+strings.ReplaceAll(root, "-", "_")+`"`) && strings.HasSuffix(line, " 1") {
 				partition = line
 			}
-			if strings.HasPrefix(line, "forwarded{") && strings.Contains(line, `operation="AddWorkflowTask"`) {
+			if strings.HasPrefix(line, "forwarded{") && strings.Contains(line, `operation="AddWorkflowTask"`) && strings.Contains(line, `service_role="matching"`) {
 				total = line
 			}
 		}

@@ -216,6 +216,20 @@ func (probe nexusMatchingProbe) route(ctx context.Context, kind, timeout string,
 		_, err := probe.RespondNexusTaskCompleted(ctx, &matching.RespondNexusTaskCompletedRequest{NamespaceId: probe.ns, TaskQueue: probe.queue, TaskId: token.TaskId, Request: &workflowservice.RespondNexusTaskCompletedRequest{Response: response}})
 		return err
 	}
+	if kind == "interrupt" {
+		cancel()
+		got := <-answer
+		if status.Code(got.err) != codes.Canceled || got.response != nil {
+			return fmt.Errorf("interrupted dispatch: %v %v", got.response, got.err)
+		}
+		if err := probe.route(ctx, "cancel", timeout, sender, poller, options); err != nil {
+			return fmt.Errorf("cancel operation after interrupted dispatch: %w", err)
+		}
+		if err := reply(); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "Nexus task not found or already expired" {
+			return fmt.Errorf("late response after interrupted dispatch: %v", err)
+		}
+		return mismatch
+	}
 	if kind != "expire" {
 		if err := reply(); err != nil {
 			return err
