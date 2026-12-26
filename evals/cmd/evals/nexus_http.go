@@ -231,8 +231,6 @@ func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowS
 	return nil
 }
 
-// Issue paired tokens with Go and keep the same databases while replacing
-// Frontend, History or both with their production Rust binaries.
 func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
 	var results []nexusHTTPResult
 	for _, tc := range []struct{ path, timeout, link string }{
@@ -307,6 +305,8 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 	return results, nil
 }
 
+// Issue paired tokens with Go and keep the same databases while replacing
+// Frontend, History or both with their production Rust binaries.
 func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	ns := "http-" + uuid.NewString()
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})

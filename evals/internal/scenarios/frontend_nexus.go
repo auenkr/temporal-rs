@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -19,7 +22,12 @@ import (
 
 func FrontendNexus() Scenario {
 	return Scenario{Name: "frontend_nexus", Run: func(ctx context.Context, env *Env) error {
-		operator := env.Client.OperatorService()
+		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		operator := operatorservice.NewOperatorServiceClient(conn)
 		name := "front-" + uuid.NewString()
 		spec := &nexuspb.EndpointSpec{Name: name, Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{
 			Worker: &nexuspb.EndpointTarget_Worker{Namespace: env.Namespace, TaskQueue: name},
@@ -52,7 +60,7 @@ func FrontendNexus() Scenario {
 		if err != nil || len(page.Endpoints) != 1 || !proto.Equal(page.Endpoints[0], updated.Endpoint) {
 			return fmt.Errorf("list endpoint: %v %v", page, err)
 		}
-		if err := frontendOperation(ctx, env, name); err != nil {
+		if err := frontendOperation(ctx, env, name, workflowservice.NewWorkflowServiceClient(conn)); err != nil {
 			return err
 		}
 		if _, err := operator.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{Id: id, Version: 2}); err != nil {
@@ -69,8 +77,7 @@ func FrontendNexus() Scenario {
 	}}
 }
 
-func frontendOperation(ctx context.Context, env *Env, endpoint string) error {
-	service := env.Client.WorkflowService()
+func frontendOperation(ctx context.Context, env *Env, endpoint string, service workflowservice.WorkflowServiceClient) error {
 	id := uuid.NewString()
 	input, err := converter.GetDefaultDataConverter().ToPayload("standalone input")
 	if err != nil {

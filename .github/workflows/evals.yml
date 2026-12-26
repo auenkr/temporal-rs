@@ -213,6 +213,11 @@ jobs:
           overlay=()
           if [[ "${{ inputs.matching_trace }}" == true ]]; then
             overlay=(-overlay="$RUNNER_TEMP/matching.json")
+          elif [[ "$EVALS_SCENARIO" == frontend_nexus ]]; then
+            mkdir -p "$RESULTS"/frontend/{go,rust}
+            go mod download google.golang.org/grpc
+            python3 scripts/frontend-overlay.py "$RUNNER_TEMP/client"
+            overlay=(-modfile="$RUNNER_TEMP/client/trace.mod" -overlay="$RUNNER_TEMP/client/overlay.json")
           elif [[ "$EVALS_SCENARIO" == matching_nexus ]]; then
             python3 scripts/matching-trace.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/matching.json")
@@ -272,6 +277,8 @@ jobs:
       - name: Baseline (all services in Go)
         working-directory: evals
         env:
+          FRONTEND_IMPL: go
+          FRONTEND_TRACE_DIR: ${{ env.EVALS_SCENARIO == 'frontend_nexus' && format('{0}/results/frontend/go', github.workspace) || '' }}
           MATCHING_TRACE_DIR: ${{ (inputs.matching_trace || env.EVALS_SCENARIO == 'matching_nexus') && format('{0}/results/trace/baseline', github.workspace) || '' }}
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
@@ -285,12 +292,24 @@ jobs:
         id: selection
         working-directory: evals
         env:
+          FRONTEND_TRACE_DIR: ${{ env.EVALS_SCENARIO == 'frontend_nexus' && format('{0}/results/frontend/rust', github.workspace) || '' }}
           MATCHING_TRACE_DIR: ${{ (inputs.matching_trace || env.EVALS_SCENARIO == 'matching_nexus') && format('{0}/results/trace/rust_matching', github.workspace) || '' }}
           frontend: ${{ inputs.frontend || 'auto' }}
           history: ${{ inputs.history || 'auto' }}
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
+      - name: Compare Frontend Nexus calls and listener proofs
+        if: env.EVALS_SCENARIO == 'frontend_nexus'
+        run: |
+          for side in go rust; do
+            dir="$RESULTS/frontend/$side"
+            test "$(wc -l < "$dir/proof.tsv")" -eq 2
+            cat "$dir/proof.tsv"
+            awk -F '\t' '$1=="frontend_nexus" && $2~/Nexus/ {print $2, $3}' "$dir/calls.tsv" | sort -u | tee "$dir/statuses.txt"
+            test "$(grep -c ' OK$' "$dir/statuses.txt")" -ge 13
+          done
+          diff -u "$RESULTS/frontend/"{go,rust}/statuses.txt
       - name: Verify paired Matching Nexus client statuses
         if: env.EVALS_SCENARIO == 'matching_nexus'
         run: python3 evals/scripts/matching-nexus-trace.py
@@ -344,5 +363,5 @@ jobs:
         if: always() && !inputs.matching_trace
         with:
           name: ${{ matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
-          path: ${{ env.EVALS_SCENARIO == 'matching_nexus_hosts' && 'results/*.json' || 'results' }}
+          path: ${{ env.EVALS_SCENARIO == 'frontend_nexus' && 'results/frontend' || env.EVALS_SCENARIO == 'matching_nexus_hosts' && 'results/*.json' || 'results' }}
           if-no-files-found: error

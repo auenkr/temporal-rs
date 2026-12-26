@@ -310,7 +310,10 @@ impl Call<'_> {
                 token.len()
             )));
         }
-        let links = links.into_iter().filter_map(|link| link.to_link().ok()).collect();
+        let links = links
+            .into_iter()
+            .filter_map(|link| link.to_link().ok())
+            .collect();
         let client = shared.clients.history();
         let result = if !completion.component_ref.is_empty() {
             use history::complete_nexus_operation_chasm_request::Outcome as Chasm;
@@ -462,7 +465,9 @@ impl Call<'_> {
             || operation.is_empty()
             || service.contains('/')
             || operation.contains('/')
-            || token.as_ref().is_some_and(|token| path.len() == 4 && token.contains('/'))
+            || token
+                .as_ref()
+                .is_some_and(|token| path.len() == 4 && token.contains('/'))
         {
             return Err(missing("not found"));
         }
@@ -567,10 +572,11 @@ impl Call<'_> {
         if let Some(timeout) = timeout {
             request.set_timeout(timeout);
         }
-        let response = headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request))
-        .await
-        .map_err(downstream_error)?
-        .into_inner();
+        let response =
+            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request))
+                .await
+                .map_err(downstream_error)?
+                .into_inner();
         dispatch_response(response, cancel)
     }
 }
