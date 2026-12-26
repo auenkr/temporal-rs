@@ -144,7 +144,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	}
 	if focus != "build_ack" {
 		if err := race.afterRestart(ctx, e); err != nil {
-		return err
+			return err
 		}
 	}
 	if focus == "build_crash" {
