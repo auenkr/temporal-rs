@@ -173,7 +173,13 @@ impl Engine {
             }
             let (m, _) = match self.load_for(&p, exclusive_worker).await {
                 Ok(loaded) => loaded,
-                Err(error) if self.partitions.poll_ended_by_shutdown(&error) => return Ok(None),
+                Err(error) if self.partitions.poll_ended_by_shutdown(&error) => {
+                    tokio::select! {
+                        () = self.stopping.wait() => {},
+                        () = call.canceled.cancelled() => {},
+                    }
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             };
             let _counts = m.report_counts();

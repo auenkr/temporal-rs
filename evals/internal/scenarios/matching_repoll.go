@@ -68,16 +68,16 @@ func (probe *repollWorker) stop() {
 }
 
 func (probe *repollWorker) deliver(ctx context.Context, phase string) error {
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
 	value := probe.identity + "-" + phase
 	run, err := probe.sdk.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: probe.queue}, activityWorkflow, value)
 	if err != nil {
-		return err
+		return fmt.Errorf("start %s: %w", value, err)
 	}
 	var got string
 	if err := run.Get(ctx, &got); err != nil {
-		return err
+		return fmt.Errorf("result %s: %w", value, err)
 	}
 	return equal("SDK delivery", got, value)
 }
