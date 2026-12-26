@@ -98,18 +98,18 @@ func cronAcrossOwners(ctx context.Context, e *Env, next string) error {
 		if err != nil {
 			return err
 		}
-		if len(h) == 0 {
-			return fmt.Errorf("empty child %s", run)
+		if len(h) != 5 || h[1].GetWorkflowTaskScheduledEventAttributes() == nil || h[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 || h[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 {
+			return fmt.Errorf("unexpected child task sequence %s: %v", run, h)
 		}
 		a := h[0].GetWorkflowExecutionStartedEventAttributes()
 		delay := a.GetFirstWorkflowTaskBackoff().AsDuration()
 		if a.GetCronSchedule() != schedule || delay <= 0 || delay > 2*time.Second || a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetFirstExecutionRunId() != first || a.GetContinuedExecutionRunId() != prev || a.GetParentWorkflowExecution().GetRunId() != pr || a.GetParentInitiatedEventId() != 5 {
 			return fmt.Errorf("unexpected child %s start %v", run, a)
 		}
-		if run == first && (len(h) != 5 || h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId() != second) {
+		if run == first && h[4].GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId() != second {
 			return fmt.Errorf("changed first history %v", h)
 		}
-		if run == second && (len(h) != 6 || h[5].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != "stop cron") {
+		if run == second && h[4].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != "stop cron" {
 			return fmt.Errorf("unexpected final history %v", h)
 		}
 	}
