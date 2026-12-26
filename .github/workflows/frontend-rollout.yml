@@ -77,7 +77,7 @@ jobs:
             jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_rollout"]' "$RESULTS/$label.json"
             grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
             : > "$FRONTEND_TRACE_DIR/statuses.tsv"
-            for rpc in CreateSchedule PatchSchedule DescribeSchedule DeleteSchedule SetWorkerDeploymentCurrentVersion SetWorkerDeploymentRampingVersion DescribeWorkerDeployment DescribeWorkerDeploymentVersion StartWorkflowExecution DescribeWorkflowExecution GetWorkflowExecutionHistory PollWorkflowTaskQueue RespondWorkflowTaskCompleted; do
+            for rpc in CreateSchedule PatchSchedule DescribeSchedule DeleteSchedule SetWorkerDeploymentCurrentVersion SetWorkerDeploymentRampingVersion DescribeWorkerDeployment DescribeWorkerDeploymentVersion StartWorkflowExecution SignalWorkflowExecution DescribeWorkflowExecution GetWorkflowExecutionHistory PollWorkflowTaskQueue RespondWorkflowTaskCompleted; do
               grep -Fx $'frontend_rollout\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/calls.tsv" >> "$FRONTEND_TRACE_DIR/statuses.tsv"
             done
             sort -u -o "$FRONTEND_TRACE_DIR/statuses.tsv" "$FRONTEND_TRACE_DIR/statuses.tsv"
