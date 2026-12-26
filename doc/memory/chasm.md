@@ -1141,3 +1141,35 @@ On that same revision, ownership 51873529963 and reverse 51873540651 passed
 51873535309 and chain 51873538048 passed 36 each. The test retains the Go
 write deadline control described above. Production guards and the separate
 dropped-response experiment are unchanged.
+
+### BUFFER_ONE on paused manual trigger batches
+
+`worker/m1-buffer-one` preserves the four-way evidence in a0250f25. Actions
+verified 408a5c6a11c0f5735dcee81a94508cf07b02f00b with CI 51898371221,
+`scheduler_buffer_one` 51898396624 and `scheduler_concurrent` 51903486996.
+
+Pinned Go's `ProcessBuffer` selects the first non-overlapping start even
+before its run ID is recorded. The first subsequent BUFFER_ONE start survives
+as attempt -1. Further starts increment `OverlapSkipped`. On completion Go
+resets the deferred attempt to zero and sets its desired time to the prior
+close time. The Rust CHASM processBuffer task follows this ordering and puts
+scheduler.execute on the transfer queue for takeover by either implementation.
+Manual starts use AllowDuplicate and pass through the preceding result.
+
+The comparison migrates three pending manual triggers with distinct IDs and
+nominal times while the target worker is stopped. It suspends the initial
+owner with the first reply held, checks both retained entries across stale
+rejection, then restarts the replacement before polling. Four trials each of
+Go→Go, Go→Rust, Rust→Go and Rust→Rust observed one target before release,
+two total actions in order and one skip on final Go describe. All 48 phases
+checked the original inputs, the second history's last completion payload,
+the distinct final result, desired time and SQL execution count. The SKIP
+regression separately passed 16 stale rejections and 48 delivery phases.
+
+This remains behind `eval-scheduler-chain` with `chain-buffer-` schedules,
+`sched-buffer-` request IDs and an isolated target queue. The fixture supplies
+pending entries directly via CreateFromMigrationState. Live PatchSchedule,
+backfiller generation, automatic overlap, retry/backoff, mixed policies and
+arbitrary manual request IDs remain uncovered. The controlled Go SQL deadline
+and delayed acknowledgment are unchanged. Dropped-response instrumentation
+remains on its own branch.
