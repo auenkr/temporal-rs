@@ -1122,3 +1122,22 @@ response or enable scheduler starts in production.
 
 Full CI 51864905895 passed on 3a7a1aa6, including the production service
 matrix, official SDK comparisons and isolated Worker controls.
+
+### Four-way scheduler replacement
+
+`worker/m1-scheduler-four` combined 39508147 with 04cbaf5f. All 16 Actions
+runs passed on bf97edaa001f71324f10a24cd4427bd5a2c8ab0a, including full CI
+51873509843. Concurrent ownership 51873509190 now gives each Rust-origin
+trial its own schedule for Rust and Go replacement. Four trials per direction
+observed Go→Go and Go→Rust ranges 2→3, Rust→Rust 7→8 and Rust→Go 12→13.
+Ranges reflect trial order. The required invariant is a newer range that
+remains stable while the old owner resumes. All 16 stale owners reported
+range mismatch, with one target and a pending action on both sides of resume.
+The replacements acknowledged the original runs. All 48 delivery, restart and
+Go reread phases preserved the callback payload and single completion.
+
+On that same revision, ownership 51873529963 and reverse 51873540651 passed
+24 phases each, early completion 51873532649 passed 48, and pre-dispatch
+51873535309 and chain 51873538048 passed 36 each. The test retains the Go
+write deadline control described above. Production guards and the separate
+dropped-response experiment are unchanged.
