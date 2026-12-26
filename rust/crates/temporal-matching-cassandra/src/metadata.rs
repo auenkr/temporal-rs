@@ -149,7 +149,7 @@ impl MetadataStore for CassandraMetadata {
         }
         let mut batch = Batch::default();
         batch.append_statement(ADD);
-        batch.append_statement(format!("{REMOVE} IF id=?"));
+        batch.append_statement(Statement::new(format!("{REMOVE} IF id=?")));
         batch.append_statement(ADVANCE);
         let values = (id, &u.name, &u.namespace.data, u.namespace.encoding_type.as_str(), u.notification_version, u.is_global);
         let result = self.session.batch(&batch, (values, (&r.previous_name, id), advance(u.notification_version)?)).await.map_err(unavailable)?;
@@ -172,7 +172,7 @@ impl MetadataStore for CassandraMetadata {
     async fn list_namespaces(&self, r: &PageRequest) -> Result<ListNamespacesResponse> {
         let mut response = ListNamespacesResponse::default();
         let mut size = r.page_size;
-        let mut state = if r.next_page_token.is_empty() { PagingState::start() } else { PagingState::new_from_bytes(r.next_page_token.clone()) };
+        let mut state = if r.next_page_token.is_empty() { PagingState::start() } else { PagingState::new_from_raw_bytes(r.next_page_token.clone()) };
         loop {
             let mut query = Statement::new(SELECT);
             if size > 0 { query.set_page_size(size); }

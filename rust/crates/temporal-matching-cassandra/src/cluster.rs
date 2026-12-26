@@ -1,7 +1,7 @@
 //! Cassandra cluster discovery and metadata, matching the Go partition-zero tables.
 use super::unavailable;
 use async_trait::async_trait;
-use scylla::{client::session::Session,response::query_result::QueryResult,statement::{PagingState, PagingStateResponse,unprepared::Statement},value::{CqlTimestamp,CqlValue,Row}};
+use scylla::{client::session::Session,response::{query_result::QueryResult,PagingState,PagingStateResponse},statement::unprepared::Statement,value::{CqlTimestamp,CqlValue,Row}};
 use std::{net::IpAddr,sync::Arc,time::Duration};
 use temporal_persistence::{DataBlob,PersistenceError,Result,store::ClusterMetadataStore,time,types::*};
 use uuid::Uuid;
