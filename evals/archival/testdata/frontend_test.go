@@ -62,6 +62,7 @@ func (s *WorkflowHandlerSuite) TestRustArchivedReads() {
 		resp, err := wh.GetWorkflowExecutionHistory(context.Background(), req)
 		s.Require().NoError(err)
 		s.Equal(archived, resp.Archived)
+		s.Equal(name == "first", resp.PropagatedNexusSerializationContext != nil)
 		token = resp.NextPageToken
 		data, err := proto.Marshal(resp)
 		s.Require().NoError(err)

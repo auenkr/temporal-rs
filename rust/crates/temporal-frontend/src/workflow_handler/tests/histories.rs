@@ -22,11 +22,24 @@ async fn compare_archived_reads() {
 
     let directory = std::path::PathBuf::from(std::env::var_os("ARCHIVE_DIR").unwrap());
     let mut token = prost::bytes::Bytes::new();
-    for name in ["first", "next", "skip", "disabled", "live", "unavailable", "current"] {
+    for name in [
+        "first",
+        "next",
+        "skip",
+        "disabled",
+        "live",
+        "unavailable",
+        "current",
+    ] {
         let config = testing::config(&[]);
         let mut record = testing::namespace(NAMESPACE, CURRENT);
         let uri = format!("file://{}", directory.display());
-        record.namespace.config.as_mut().unwrap().history_archival_uri = uri;
+        record
+            .namespace
+            .config
+            .as_mut()
+            .unwrap()
+            .history_archival_uri = uri;
         let registry = testing::Store::new(vec![record]).registry();
         let history = Arc::new(History::default());
         let services = Services {
@@ -66,7 +79,9 @@ async fn compare_archived_reads() {
             } else {
                 Status::not_found("missing")
             };
-            history.answers.push::<history::GetMutableStateResponse>("get_mutable_state", Err(error));
+            history
+                .answers
+                .push::<history::GetMutableStateResponse>("get_mutable_state", Err(error));
         }
         let live = GetWorkflowExecutionHistoryResponse {
             next_page_token: "live".into(),
@@ -79,17 +94,21 @@ async fn compare_archived_reads() {
                 ..Default::default()
             }),
         );
-        let response = WorkflowService::get_workflow_execution_history(&handler, Request::new(input))
-            .await
-            .unwrap()
-            .into_inner();
+        let response =
+            WorkflowService::get_workflow_execution_history(&handler, Request::new(input))
+                .await
+                .unwrap()
+                .into_inner();
         let data = std::fs::read(directory.join(format!("{name}.pb"))).unwrap();
         let expected = GetWorkflowExecutionHistoryResponse::decode(data.as_slice()).unwrap();
         assert_eq!(response, expected, "{name}");
         token = response.next_page_token;
         let calls = lock(&history.requests);
         assert_eq!(calls.get_history.is_empty(), response.archived);
-        assert_eq!(calls.state.is_empty(), matches!(name, "skip" | "disabled" | "current"));
+        assert_eq!(
+            calls.state.is_empty(),
+            matches!(name, "skip" | "disabled" | "current")
+        );
     }
 }
 

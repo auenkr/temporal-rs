@@ -70,7 +70,9 @@ impl WorkflowHandler {
         if let Some(reads) = &self.archive_reads
             && !request.skip_archival
             && reads.config.is_read_enabled()
-            && self.history_missing(&context, &namespace_id, &request).await
+            && self
+                .history_missing(&context, &namespace_id, &request)
+                .await
         {
             let namespace = self.registry.by_id(&namespace_id).await?;
             let uri = namespace.history_archival().uri;

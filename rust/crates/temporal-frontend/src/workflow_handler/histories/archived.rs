@@ -16,7 +16,11 @@ pub(in crate::workflow_handler) struct ArchiveReads {
 }
 
 impl WorkflowHandler {
-    pub fn with_archive_reads(mut self, config: ClusterArchival, provider: HistoryProvider) -> Self {
+    pub fn with_archive_reads(
+        mut self,
+        config: ClusterArchival,
+        provider: HistoryProvider,
+    ) -> Self {
         self.archive_reads = Some(ArchiveReads { config, provider });
         self
     }

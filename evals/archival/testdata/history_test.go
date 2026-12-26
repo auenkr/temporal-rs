@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/server/common/archiver"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -49,6 +50,18 @@ func TestRustHistoryPage(t *testing.T) {
 	batch := func(ids ...int64) *historypb.History {
 		history := &historypb.History{}
 		for _, id := range ids {
+			if id == 1 {
+				start := &historypb.WorkflowExecutionStartedEventAttributes{
+					PropagatedNexusSerializationContext: &nexuspb.PropagatedSerializationContext{Endpoint: "archive"},
+				}
+				history.Events = append(history.Events, &historypb.HistoryEvent{
+					EventId:    id,
+					Version:    10,
+					EventType:  enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: start},
+				})
+				continue
+			}
 			history.Events = append(history.Events, &historypb.HistoryEvent{
 				EventId:   id,
 				Version:   10,
