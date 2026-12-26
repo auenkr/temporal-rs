@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -240,6 +241,7 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		{"op", "1.5s", "broken"},
 		{"op", "invalid", `<https://example.org/a>; type="test",broken`},
 		{"op/cancel?token=abc", "invalid", ""},
+		{"op/abc/cancel", "invalid", ""},
 		{"op/abc%2Fdef/cancel", "invalid", ""},
 		{"op", "0ms", ""},
 		{"op", "1.25m", ""},
@@ -272,6 +274,34 @@ func nexusDispatchValidation(ctx context.Context, ns string) ([]nexusHTTPResult,
 		}
 		result := recordNexusHTTP(resp, body)
 		fmt.Printf("dispatch validation %v: %+v\n", tc, result)
+		results = append(results, result)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"Nexus-Operation-Start-Time", "invalid"},
+		{"Nexus-Operation-Close-Time", "Fri, 01 Jan 2021 00:00:00 GMT"},
+		{"Nexus-Operation-Close-Time", "2026-01-01T00:00:00.1234567890Z"},
+		{"Nexus-Operation-Close-Time", "2026-01-01T00:00:00.123456789Z"},
+		{"Nexus-Link", "broken"},
+		{"Nexus-Operation-State", "failed"},
+	} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243/nexus/callback", strings.NewReader("bad"))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Nexus-Operation-State", "succeeded")
+		req.Header.Set(tc.key, tc.value)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			return nil, fmt.Errorf("callback validation %v: %d %v", tc, resp.StatusCode, err)
+		}
+		result := recordNexusHTTP(resp, body)
+		fmt.Printf("callback validation %v: %+v\n", tc, result)
 		results = append(results, result)
 	}
 	return results, nil
@@ -308,8 +338,13 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	swapHistory := os.Getenv("KEEP_GO_HISTORY") != "true"
 	swapFrontend := os.Getenv("KEEP_GO_FRONTEND") != "true"
 	var validation []nexusHTTPResult
+	var dispatch []nexusHTTPResult
 	if swapFrontend && !swapHistory {
 		validation, err = nexusDispatchValidation(ctx, ns)
+		if err != nil {
+			return err
+		}
+		dispatch, err = dispatchTrials(ctx, wf, sdk.OperatorService(), ns, 7243, false, true)
 		if err != nil {
 			return err
 		}
@@ -368,6 +403,11 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		if differences != nil {
 			return differences
 		}
+		got, err := dispatchTrials(ctx, reconnected.WorkflowService(), reconnected.OperatorService(), ns, 7243, false, true)
+		if err != nil || !slices.Equal(dispatch, got) {
+			return fmt.Errorf("worker dispatch differs from Go: %v %v", got, err)
+		}
+		fmt.Printf("Frontend Nexus HTTP matched %d validation and %d worker cases\n", len(actual), len(got))
 	}
 	if swapFrontend {
 		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {

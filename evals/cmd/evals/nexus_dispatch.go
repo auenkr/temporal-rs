@@ -49,6 +49,10 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 }
 
 func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded bool) ([]nexusHTTPResult, error) {
+	return dispatchTrials(ctx, wf, op, ns, port, forwarded, false)
+}
+
+func dispatchTrials(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded, extended bool) ([]nexusHTTPResult, error) {
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	queue := "echo/" + uuid.NewString()
 	name := "echo-" + uuid.NewString()
@@ -81,7 +85,8 @@ func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, o
 		}
 		results = append(results, recordNexusHTTP(resp, body))
 	}
-	for _, trial := range []struct{ prefix, suffix, kind, content, body, encoding string }{
+	type dispatchTrial struct{ prefix, suffix, kind, content, body, encoding string }
+	trials := []dispatchTrial{
 		{direct, "", "echo", "application/json", `{"hello":"world"}`, "json/plain"},
 		{byID, "", "echo", "application/octet-stream", "\x00\xffecho", "binary/plain"},
 		{direct, "", "async", "application/json", "null", "json/plain"},
@@ -92,7 +97,16 @@ func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, o
 		{direct, "", "canceled", "application/json", "42", "json/plain"},
 		{direct, "", "typed", "application/x-protobuf; message-type=echo.Message", "abc", "binary/protobuf"},
 		{byID, "", "unknown", "text/plain; charset=utf-8", "hello", "unknown/nexus-content"},
-	} {
+	}
+	if extended {
+		trials = append(trials,
+			dispatchTrial{direct, "/cancel?token=async%2Ftoken", "cancel", "", "", ""},
+			dispatchTrial{byID, "/async-token/cancel", "cancel", "", "", ""},
+			dispatchTrial{direct, "/cancel?token=ignored", "cancel", "", "", ""},
+			dispatchTrial{byID, "", "links", "application/json", "42", "json/plain"},
+		)
+	}
+	for _, trial := range trials {
 		call, cancel := context.WithTimeout(ctx, 25*time.Second)
 		req, err := http.NewRequestWithContext(call, http.MethodPost, base+trial.prefix+"svc/echo"+trial.suffix, strings.NewReader(trial.body))
 		if err != nil {
@@ -101,11 +115,20 @@ func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, o
 		}
 		req.Header.Set("X-Echo", "present")
 		req.Header.Set("Nexus-Request-Id", "request-id")
+		expectedToken := "async-token"
 		if trial.kind == "cancel" {
-			req.Header.Set("Nexus-Operation-Token", "async-token")
+			if trial.suffix == "/cancel?token=async%2Ftoken" {
+				expectedToken = "async/token"
+			} else if trial.suffix != "/async-token/cancel" {
+				req.Header.Set("Nexus-Operation-Token", expectedToken)
+			}
 		} else {
 			req.Header.Set("Content-Type", trial.content)
 			req.Header.Set("Nexus-Callback-Test", "callback-value")
+			if trial.kind == "links" {
+				req.Header.Add("Nexus-Link", `<https://example.org/a>; type="url", <https://example.org/b>; type="url"`)
+				req.Header.Add("Nexus-Link", `<https://example.org/c>; type="url"`)
+			}
 		}
 		done := make(chan error, 1)
 		go func() {
@@ -127,13 +150,20 @@ func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, o
 			}
 			reply := &nexuspb.Response{}
 			if trial.kind == "cancel" {
-				if input.GetCancelOperation().GetOperationToken() != "async-token" {
+				if input.GetCancelOperation().GetOperationToken() != expectedToken {
 					done <- fmt.Errorf("unexpected cancel: %v", input)
 					return
 				}
 				reply.Variant = &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}
 			} else {
 				start := input.GetStartOperation()
+				if trial.kind == "links" {
+					links := start.GetLinks()
+					if len(links) != 3 || links[0].Url != "https://example.org/a" || links[1].Url != "https://example.org/b" || links[2].Url != "https://example.org/c" {
+						done <- fmt.Errorf("unexpected links: %v", links)
+						return
+					}
+				}
 				if start.GetService() != "svc" || start.GetOperation() != "echo" || start.GetRequestId() != "request-id" ||
 					start.GetCallbackHeader()["test"] != "callback-value" || string(start.GetPayload().GetMetadata()["encoding"]) != trial.encoding || string(start.GetPayload().GetData()) != trial.body {
 					done <- fmt.Errorf("unexpected start: %v", input)

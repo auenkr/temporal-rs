@@ -205,7 +205,10 @@ jobs:
       - name: Build production server for Nexus HTTP takeover
         if: matrix.peers == 'go' && inputs.nexus_history
         working-directory: rust
-        run: cargo build --locked -p temporal-server --bin temporal-server
+        run: |
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/frontend/http_api/nexus.rs || echo 'Nexus formatting differs'
+          gofmt -d ../evals/cmd/evals/nexus_{http,dispatch}.go ../evals/internal/scenarios/frontend_nexus.go
+          cargo build --locked -p temporal-server --bin temporal-server
       - name: Install the schema
         if: matrix.peers == 'go'
         run: evals/scripts/setup-postgres.sh temporal_namespace temporal_visibility_namespace

@@ -75,6 +75,33 @@ fn decode(value: &str) -> Result<String> {
     temporal_nexus::url::unescape_segment(value).map_err(|_| bad("invalid URL"))
 }
 
+fn request_timeout(value: &str) -> Result<Option<Duration>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || bad("invalid request timeout header");
+    let (number, scale) = if let Some(number) = value.strip_suffix("ms") {
+        (number, 1.0)
+    } else if let Some(number) = value.strip_suffix('s') {
+        (number, 1_000.0)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60_000.0)
+    } else {
+        return Err(invalid());
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    if !digits(whole) || !digits(fraction) {
+        return Err(invalid());
+    }
+    let amount = number.parse::<f64>().map_err(|_| invalid())?;
+    if !amount.is_finite() {
+        return Err(invalid());
+    }
+    let millis = (amount * scale) as u64;
+    Ok((millis > 0).then(|| Duration::from_millis(millis.min(60_000))))
+}
+
 struct Call<'a> {
     certificate: Option<&'a ClientCertificate>,
     gateway: &'a Gateway,
@@ -185,15 +212,43 @@ impl Call<'_> {
         Ok(payload)
     }
 
-    fn links(&self) -> impl Iterator<Item = NexusLink> + '_ {
-        self.headers
-            .get_all("nexus-link")
-            .iter()
-            .filter_map(|value| NexusLink::decode(value.to_str().ok()?).ok())
+    fn links(&self, message: &str) -> Result<Vec<NexusLink>> {
+        let mut links = Vec::new();
+        for value in self.headers.get_all("nexus-link") {
+            let value = value.to_str().map_err(|_| bad(message))?;
+            for encoded in value.split(',') {
+                links.push(NexusLink::decode(encoded).map_err(|_| bad(message))?);
+            }
+        }
+        Ok(links)
     }
 
     async fn complete(&self, path_namespace: Option<&str>) -> Result<Response> {
         use history::complete_nexus_operation_request::Outcome;
+        let start_time = match self.header("nexus-operation-start-time") {
+            "" => time::to_proto(time::zero()),
+            value => httpdate::parse_http_date(value)
+                .map_err(|_| bad("failed to parse operation start time header"))?
+                .into(),
+        };
+        let close_time = match self.header("nexus-operation-close-time") {
+            "" => None,
+            value => Some(
+                time::parse_rfc3339(value)
+                    .filter(|date| {
+                        (-62135596800..=253402300799).contains(&date.timestamp())
+                            && date.timestamp_subsec_nanos() < 1_000_000_000
+                            && value.as_bytes().get(10) == Some(&b'T')
+                            && !value.ends_with('z')
+                            && value.split_once('.').is_none_or(|(_, fraction)| {
+                                fraction.bytes().take_while(u8::is_ascii_digit).count() <= 9
+                            })
+                    })
+                    .map(time::to_proto)
+                    .ok_or_else(|| bad("failed to parse operation close time header"))?,
+            ),
+        };
+        let links = self.links("failed to decode links from request headers")?;
         let state = self.header("nexus-operation-state");
         let failure = match state {
             "succeeded" => None,
@@ -204,7 +259,8 @@ impl Call<'_> {
                 )));
             }
             "failed" | "canceled" => Some(
-                NexusFailure::from_json(self.body).map_err(|_| bad("invalid failure content"))?,
+                NexusFailure::from_json(self.body)
+                    .map_err(|_| bad("failed to decode Failure from request body"))?,
             ),
             _ => return Err(bad(format!("invalid request operation state: {state:?}"))),
         };
@@ -254,16 +310,7 @@ impl Call<'_> {
                 token.len()
             )));
         }
-        let start_time = match self.header("nexus-operation-start-time") {
-            "" => time::to_proto(time::zero()),
-            value => httpdate::parse_http_date(value)
-                .map_err(|_| bad("invalid start time"))?
-                .into(),
-        };
-        let links = self
-            .links()
-            .filter_map(|link| link.to_link().ok())
-            .collect();
+        let links = links.into_iter().filter_map(|link| link.to_link().ok()).collect();
         let client = shared.clients.history();
         let result = if !completion.component_ref.is_empty() {
             use history::complete_nexus_operation_chasm_request::Outcome as Chasm;
@@ -286,14 +333,6 @@ impl Call<'_> {
                     Chasm::Failure(failure)
                 }
                 None => Chasm::Success(self.payload(ns.name(), "result")?),
-            };
-            let close_time = match self.header("nexus-operation-close-time") {
-                "" => None,
-                value => Some(
-                    httpdate::parse_http_date(value)
-                        .map_err(|_| bad("invalid close time"))?
-                        .into(),
-                ),
             };
             let request = history::CompleteNexusOperationChasmRequest {
                 completion: Some(completion),
@@ -390,17 +429,50 @@ impl Call<'_> {
                 DISPATCH_NEXUS_BY_ENDPOINT,
             )
         };
-        let (service, operation, cancel) = match path {
-            [s, o] if !s.is_empty() && !o.is_empty() => (decode(s)?, decode(o)?, false),
-            [s, o, "cancel"] if !s.is_empty() && !o.is_empty() => (decode(s)?, decode(o)?, true),
-            _ => return Err(missing("not found")),
-        };
         if self.method != Method::POST {
             return Err(bad(format!(
                 "invalid request method: expected POST, got {:?}",
                 self.method.as_str()
             )));
         }
+        let query = |key: &str| {
+            form_urlencoded::parse(self.uri.query().unwrap_or_default().as_bytes())
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default()
+        };
+        let (service, operation, token) = match path {
+            [service, operation] => (decode(service)?, decode(operation)?, None),
+            [service, operation, "cancel"] => {
+                let token = match self.header("nexus-operation-token") {
+                    "" => query("token"),
+                    token => token.to_owned(),
+                };
+                if token.is_empty() {
+                    return Err(bad("missing operation token"));
+                }
+                (decode(service)?, decode(operation)?, Some(token))
+            }
+            [service, operation, token, "cancel"] => {
+                (decode(service)?, decode(operation)?, Some(decode(token)?))
+            }
+            _ => return Err(missing("not found")),
+        };
+        if service.is_empty()
+            || operation.is_empty()
+            || service.contains('/')
+            || operation.contains('/')
+            || token.as_ref().is_some_and(|token| path.len() == 4 && token.contains('/'))
+        {
+            return Err(missing("not found"));
+        }
+        let cancel = token.is_some();
+        let links = if cancel {
+            Vec::new()
+        } else {
+            self.links("invalid \"nexus-link\" header")?
+        };
+        let timeout = request_timeout(self.header("request-timeout"))?;
         let ns = shared
             .namespaces
             .by_name(&name)
@@ -455,32 +527,24 @@ impl Call<'_> {
                 request.header.insert(key.to_owned(), value.to_owned());
             }
         }
-        request.variant = Some(if cancel {
-            let token = self.header("nexus-operation-token");
-            if token.is_empty() {
-                return Err(bad("missing operation token"));
-            }
+        request.variant = Some(if let Some(token) = token {
             #[allow(deprecated)]
             nx::request::Variant::CancelOperation(nx::CancelOperationRequest {
                 service,
                 operation,
-                operation_token: token.into(),
-                operation_id: token.into(),
+                operation_token: token.clone(),
+                operation_id: token,
             })
         } else {
-            let callback = form_urlencoded::parse(self.uri.query().unwrap_or_default().as_bytes())
-                .find(|(k, _)| k == "callback")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
             nx::request::Variant::StartOperation(nx::StartOperationRequest {
                 service,
                 operation,
-                callback,
+                callback: query("callback"),
                 callback_header,
                 request_id: self.header("nexus-request-id").into(),
                 payload: Some(self.payload(&name, "input")?),
-                links: self
-                    .links()
+                links: links
+                    .into_iter()
                     .map(|v| nx::Link {
                         url: v.url.to_string(),
                         r#type: v.r#type,
@@ -499,10 +563,11 @@ impl Call<'_> {
             ..Default::default()
         };
         let client = shared.matching().map_err(|_| internal())?;
-        let response = headers::scope::scope(
-            admission.metadata,
-            client.dispatch_nexus_task(tonic::Request::new(req)),
-        )
+        let mut request = tonic::Request::new(req);
+        if let Some(timeout) = timeout {
+            request.set_timeout(timeout);
+        }
+        let response = headers::scope::scope(admission.metadata, client.dispatch_nexus_task(request))
         .await
         .map_err(downstream_error)?
         .into_inner();
