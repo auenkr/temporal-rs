@@ -51,9 +51,10 @@ use self::transport::Change;
 const DEFAULT_PAGE_SIZE: i32 = 100;
 
 /// Checks the URIs of archives. Only the archivers know which ones they can use.
+#[async_trait::async_trait]
 pub trait ArchivalUris: Send + Sync {
-    fn validate_history(&self, uri: &str) -> Result<(), ServiceError>;
-    fn validate_visibility(&self, uri: &str) -> Result<(), ServiceError>;
+    async fn validate_history(&self, uri: &str) -> Result<(), ServiceError>;
+    async fn validate_visibility(&self, uri: &str) -> Result<(), ServiceError>;
 }
 
 /// What the handler works with.
@@ -284,14 +285,18 @@ impl NamespaceHandler {
             &self.parts.archival.history,
             request.history_archival_state,
             request.history_archival_uri,
-            |uri| uris.validate_history(uri),
         )?;
+        if !history.uri.is_empty() {
+            uris.validate_history(&history.uri).await?;
+        }
         let visibility = register_archival(
             &self.parts.archival.visibility,
             request.visibility_archival_state,
             request.visibility_archival_uri,
-            |uri| uris.validate_visibility(uri),
         )?;
+        if !visibility.uri.is_empty() {
+            uris.validate_visibility(&visibility.uri).await?;
+        }
 
         let config = NamespaceConfig {
             retention,
@@ -557,7 +562,6 @@ fn register_archival(
     cluster: &ClusterArchival,
     state: i32,
     uri: String,
-    validate_uri: impl FnOnce(&str) -> Result<(), ServiceError>,
 ) -> Result<ArchivalConfigState, ServiceError> {
     let current = ArchivalConfigState::never_enabled();
     if !cluster.is_enabled() {
@@ -571,6 +575,6 @@ fn register_archival(
             state => state,
         },
     };
-    let (next, _) = current.next(&event, validate_uri)?;
+    let (next, _) = current.next(&event, |_| Ok(()))?;
     Ok(next)
 }

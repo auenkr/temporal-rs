@@ -113,13 +113,14 @@ impl NamespaceHandler {
                     uri: next_uri,
                     default_uri: cluster.default_uri().into(),
                 };
-                let (next, modified) = current.next(&event, |value| {
+                let (next, modified) = current.next(&event, |_| Ok(()))?;
+                if !next.uri.is_empty() {
                     if history {
-                        self.parts.archival_uris.validate_history(value)
+                        self.parts.archival_uris.validate_history(&next.uri).await?;
                     } else {
-                        self.parts.archival_uris.validate_visibility(value)
+                        self.parts.archival_uris.validate_visibility(&next.uri).await?;
                     }
-                })?;
+                }
                 if modified {
                     *state = next.state.into();
                     *uri = next.uri;

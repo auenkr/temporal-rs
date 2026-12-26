@@ -128,14 +128,14 @@ impl Filter {
     }
 }
 
-fn unquote(literal: &str) -> Result<&str, String> {
+pub(super) fn unquote(literal: &str) -> Result<&str, String> {
     literal
         .strip_prefix('\'')
         .and_then(|text| text.strip_suffix('\''))
         .ok_or_else(|| format!("value {literal} is not a string value"))
 }
 
-fn close_time(literal: &str) -> Result<DateTime<Utc>, String> {
+pub(super) fn close_time(literal: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(nanos) = literal.parse::<i64>() {
         return Ok(DateTime::from_timestamp_nanos(nanos.max(0)));
     }
