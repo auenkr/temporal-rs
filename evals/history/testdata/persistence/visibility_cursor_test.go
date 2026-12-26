@@ -23,16 +23,39 @@ func TestRustVisibilityCamelCursor(t *testing.T) {
 	namespaceID := namespace.ID(uuid.NewString())
 	start := time.Date(2025, 3, 1, 12, 0, 0, 123456000, time.UTC)
 	s.writeRecords(t, s.goManager, namespaceID, "first", start)
-	s.writeRecords(t, s.goManager, namespaceID, "second", start)
-	request := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: namespaceID, PageSize: 1}
+	s.writeRecords(t, s.VisibilityMgr.(manager.AdminVisibilityManager), namespaceID, "second", start)
+	for _, test := range []struct {
+		query string
+		rows  int
+	}{
+		{"", 10},
+		{"KeywordList01 = 'ünï' and Bool01 = true", 4},
+		{"Keyword01 is null or Int01 in (1000000007, 3000000021)", 6},
+		{"Datetime01 > '2025-03-01T12:02:00Z' and Keyword01 starts_with 'key'", 6},
+	} {
+		t.Run(test.query, func(t *testing.T) {
+			count := &manager.CountWorkflowExecutionsRequest{NamespaceID: namespaceID, Query: test.query}
+			want, err := s.goManager.CountWorkflowExecutions(s.ctx, count)
+			require.NoError(t, err)
+			require.EqualValues(t, test.rows, want.Count)
+			got, err := s.VisibilityMgr.CountWorkflowExecutions(s.ctx, count)
+			require.NoError(t, err)
+			require.Equal(t, want.Count, got.Count)
+			s.compareCursorPages(t, namespaceID, test.query, test.rows)
+		})
+	}
+}
+
+func (s *rustVisibilitySuite) compareCursorPages(t *testing.T, namespaceID namespace.ID, query string, rows int) {
+	request := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: namespaceID, PageSize: 1, Query: query}
 	seen := make(map[string]bool)
-	for page := 0; page <= 10; page++ {
+	for page := 0; page <= rows; page++ {
 		want, err := s.goManager.ListWorkflowExecutions(s.ctx, request)
 		require.NoError(t, err)
 		got, err := s.VisibilityMgr.ListWorkflowExecutions(s.ctx, request)
 		require.NoError(t, err)
-		requireSamePageToken(t, page == 0, want.NextPageToken, got.NextPageToken)
-		if page == 10 {
+		requireSamePageToken(t, page == 0 || page == 3, want.NextPageToken, got.NextPageToken)
+		if page == rows {
 			require.Empty(t, want.Executions)
 			require.Empty(t, got.Executions)
 			require.Empty(t, want.NextPageToken)
@@ -45,13 +68,25 @@ func TestRustVisibilityCamelCursor(t *testing.T) {
 		require.False(t, seen[runID])
 		seen[runID] = true
 		require.NotEmpty(t, want.NextPageToken)
-		key := "runId"
-		if page%2 == 0 {
-			key = "runID"
+		token := string(want.NextPageToken)
+		switch page {
+		case 0:
+			token = strings.NewReplacer(
+				`"CloseTime"`, `"closeTime"`, `"StartTime"`, `"startTime"`,
+				`"RunID"`, `"runId"`, `"QueryTime"`, `"queryTime"`,
+			).Replace(token)
+		case 1:
+			token = strings.NewReplacer(
+				`"CloseTime"`, `"cLoſEtImE"`, `"StartTime"`, `"STARTTIME"`,
+				`"RunID"`, `"RuNiD"`, `"QueryTime"`, `"qUeRyTiMe"`,
+			).Replace(token)
+		case 2:
+			token = strings.TrimSuffix(token, "}") + `,"QUERYTIME":null}`
+		default:
+			token = `{"RunID":"wrong","runID":"also wrong","CloseTime":"2000-01-01T00:00:00Z",` +
+				`"starttime":"2000-01-01T00:00:00Z","QueryTime":"2000-01-01T00:00:00Z",` +
+				strings.Trim(token, "{}") + `,"runid":null,"StartTime":null,"CloseTime":null,"other":[{}]}`
 		}
-		request.NextPageToken = []byte(strings.NewReplacer(
-			`"CloseTime"`, `"closeTime"`, `"StartTime"`, `"startTime"`,
-			`"RunID"`, `"`+key+`"`, `"QueryTime"`, `"queryTime"`,
-		).Replace(string(want.NextPageToken)))
+		request.NextPageToken = []byte(token)
 	}
 }

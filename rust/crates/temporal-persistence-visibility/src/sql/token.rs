@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 use temporal_persistence::{
     PersistenceError, Result,
     time::{self, Time},
@@ -11,19 +14,63 @@ const MAX_CLOSE_TIME: Time = match Time::from_timestamp(253_402_300_799, 0) {
 };
 
 /// The last row of a page. Go servers read and write the same JSON.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct PageToken {
     /// The largest datetime for open executions.
-    #[serde(alias = "closeTime", serialize_with = "serialize")]
+    #[serde(serialize_with = "serialize")]
     pub close_time: Time,
-    #[serde(alias = "startTime", serialize_with = "serialize")]
+    #[serde(serialize_with = "serialize")]
     pub start_time: Time,
-    #[serde(rename = "RunID", alias = "runID", alias = "runId")]
+    #[serde(rename = "RunID")]
     pub run_id: String,
     /// What `NOW()` means on all pages. Older servers do not set it.
-    #[serde(alias = "queryTime", serialize_with = "serialize_option")]
+    #[serde(serialize_with = "serialize_option")]
     pub query_time: Option<Time>,
+}
+
+struct PageTokenVisitor;
+
+impl<'de> Visitor<'de> for PageTokenVisitor {
+    type Value = PageToken;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a visibility page token object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<PageToken, M::Error> {
+        let mut token = PageToken::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let mut field = key.replace('ſ', "s");
+            field.make_ascii_lowercase();
+            match field.as_str() {
+                "closetime" => {
+                    if let Some(value) = map.next_value()? {
+                        token.close_time = value;
+                    }
+                }
+                "starttime" => {
+                    if let Some(value) = map.next_value()? {
+                        token.start_time = value;
+                    }
+                }
+                "runid" => {
+                    if let Some(value) = map.next_value()? {
+                        token.run_id = value;
+                    }
+                }
+                "querytime" => token.query_time = map.next_value()?,
+                _ => map.next_value::<IgnoredAny>().map(|_| ())?,
+            }
+        }
+        Ok(token)
+    }
+}
+
+impl<'de> Deserialize<'de> for PageToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(PageTokenVisitor)
+    }
 }
 
 impl Default for PageToken {
