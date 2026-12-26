@@ -40,6 +40,8 @@ pub struct GrowParams {
 pub struct CountMinSketch {
     params: SketchParams,
     hasher: RandomState,
+    #[cfg(test)]
+    fixed_hash: bool,
     /// One per row.
     seeds: Vec<u64>,
     /// Cells are offsets from this.
@@ -62,6 +64,8 @@ impl CountMinSketch {
         let rows = params.depth + 1;
         Self {
             hasher: RandomState::new(),
+            #[cfg(test)]
+            fixed_hash: false,
             seeds: (0..rows).map(|_| rng.next_u64()).collect(),
             base: 0,
             cells: vec![0; params.width * rows],
@@ -126,6 +130,12 @@ impl CountMinSketch {
     fn cells_of(&self, key: &str) -> Vec<usize> {
         let width = self.params.width;
         let h0 = self.hasher.hash_one(key);
+        #[cfg(test)]
+        let h0 = if self.fixed_hash {
+            std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(key)
+        } else {
+            h0
+        };
         self.seeds
             .iter()
             .enumerate()
@@ -422,20 +432,55 @@ mod tests {
 
     #[test]
     fn estimates_distinct_keys() {
+        // Near saturation a rare random draw can exceed the error bound. Fix both
+        // the key hash and the independent row seeds for this accuracy fixture.
+        for seed in 0..16 {
+            check_accuracy(seed);
+        }
+    }
+
+    fn check_accuracy(seed: u64) {
+        let fixture = |width, depth| {
+            let params = SketchParams {
+                width,
+                depth,
+                grow: None,
+                reseed_interval: None,
+            };
+            let mut s = CountMinSketch::new(params, StdRng::seed_from_u64(seed));
+            s.fixed_hash = true;
+            s
+        };
         for n in [0, 10, 100, 1000, 5000] {
-            let mut s = sketch(1000, 5);
-            for i in (0..n).chain(0..n / 2) {
+            let mut s = fixture(1000, 5);
+            for i in 0..n {
                 s.get_pass(&format!("key{i}"), 0, 1);
             }
+            let distinct = s.estimate_distinct_keys();
+            for i in 0..n / 2 {
+                s.get_pass(&format!("key{i}"), 0, 1);
+            }
+            assert_eq!(s.estimate_distinct_keys(), distinct, "seed {seed}, n {n}");
             let (want, got) = (n as f64 + 1.0, s.estimate_distinct_keys() as f64 + 1.0);
-            assert!((want - got).abs() / want < 0.15, "want {want}, got {got}");
+            assert!(
+                (want - got).abs() / want < 0.15,
+                "seed {seed}, want {want}, got {got}"
+            );
         }
         // Saturated: about width * ln(2 * width * rows).
-        let mut s = sketch(10, 3);
+        let mut s = fixture(10, 3);
         for i in 0..10_000 {
             s.get_pass(&format!("key{i}"), 0, 1);
         }
         let want = 10.0 * 80_f64.ln();
         assert!((s.estimate_distinct_keys() as f64 - want).abs() <= 5.0);
+    }
+
+    #[test]
+    fn near_saturation_uses_all_rows() {
+        // With 19 empty cells, Go's linear counting formula gives 5752.
+        let mut s = sketch(1000, 5);
+        s.cells[19..].fill(1);
+        assert_eq!(s.estimate_distinct_keys(), 5752);
     }
 }

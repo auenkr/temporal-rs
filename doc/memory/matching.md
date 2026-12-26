@@ -674,3 +674,26 @@ was needed and scanner defaults are unchanged.
 Also green on 9a3fda77 were graceful build_handoff 51858243750 (three
 iterations per side), Matching 51856517679 (6/6) and full CI 51856201345,
 including all 16 SDK combinations and eight isolated Worker comparisons.
+
+## Count-min sketch accuracy sampling (2026-12-25)
+
+CI 51860713230 on 36a7c754 reported 5753 vs 5001 in the distinct-key
+accuracy test. Both values include the test's +1 offset. With width 1000
+and six rows (including the shadow), 19 zero cells give a rounded linear
+count of 5752 using the formula in Go `service/matching/counter/cmsketch.go`.
+This is just beyond the 15% bound. Actions 51862161131 on isolated probe
+add7373f ran 30,000 independent trials per implementation. Pinned Go
+6f1263af exceeded the bound twice at 5000 keys (job 160339517653), and
+Rust twice with the original 5753 vs 5001 (job 160339517627). These are
+sample counts, not a guarantee about the probability of later failures.
+
+5469104f fixes key hashing and row seeds for the accuracy test only.
+Seeding StdRng alone leaves RandomState independent. All 16 fixtures must
+pass the original strict bound at every cardinality and the saturation
+check. Repeated keys must leave the estimate unchanged. A separate test
+checks the precise 19-zero case. Production hashing and estimation are
+unchanged. The probe workflow belongs only on wip/m4-sketch-repro.
+
+Both tests passed independently in CI job 160339728216 and Matching job
+160341646303 on 5469104f. Matching 51862250786 passed all six jobs,
+including the Go reference and PostgreSQL, MySQL and SQLite backlogs.
