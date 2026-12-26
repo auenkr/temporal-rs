@@ -38,3 +38,29 @@ a service account JSON file and the Google HTTPS token endpoint; no ambient
 metadata fallback. No cloud account, IAM, TLS, rotation, large service listings,
 Rust publication or cross-cluster cursor exchange was tested. Credentials and
 keys stay on the disposable runner, outside uploaded JSON reports.
+
+## Multipart follow-up
+
+`t3/m5-gcs-multipart` at `9345741328f17a1aef41adb5c1e6186093b213f2`
+passed both jobs of Actions `52004197354`. Each runs `frontend_gcs` all-Go
+then Rust-only Frontend with synthetic credentials and a fresh loopback
+emulator per job. The stock job retains the single-part control above.
+
+Pinned Go's `service/history/archival/archiver.go` supplies no progress
+manager. `common/archiver/gcloud/history_archiver.go` advances the part number
+only when one is present. For multipart publication only, the Go build overlay
+in `evals/scripts/gcs-progress.py` supplies a nonpersistent progress manager
+at that History call site. Neither reader, the Go iterator, the 2 MiB target,
+the encoder nor the object writes are patched. This proves reader behavior,
+not stock multipart publication or durable restart from saved progress.
+
+Five 800,000-byte signals yield eight events in seven batches across parts
+0/1/2 (3/2/2 batches). Page size one verifies six exact Go JSON cursors,
+including both offset resets, and joins to the live protobuf. Size two checks
+both crossings, an exact boundary and exhaustion. Deleting part 1 leaves 0
+and 2: starting on 1 or crossing from 0 returns Unavailable, `storage: object
+doesn't exist`, without a partial page. Direct resume on 2 still succeeds.
+All four executions agreed, so no Rust change was needed. `52003783942`
+exposed a fixture assumption: fake-gcs-server returns 200 rather than 204
+on DELETE. The subsequent read failures and remaining object counts verify
+the deletion independently.
