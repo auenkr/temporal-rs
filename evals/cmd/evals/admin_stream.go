@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sync/atomic"
+	"time"
+
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+)
+
+// One real standby reader per round. Never synthesize an acknowledgement or
+// let a new stream reuse evidence from the previous Frontend process.
+type adminRound struct {
+	ctx      context.Context
+	workflow string
+	ready    chan struct{}
+	done     chan error
+	last     atomic.Int64
+	ack      atomic.Int64
+}
+
+func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
+	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(r.ctx, md))
+	defer cancel()
+	stop := context.AfterFunc(down.Context(), cancel)
+	defer stop()
+	up, err := admin.NewAdminServiceClient(source).StreamWorkflowReplicationMessages(ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			req := new(admin.StreamWorkflowReplicationMessagesRequest)
+			if down.RecvMsg(req) != nil || up.Send(req) != nil {
+				cancel()
+				return
+			}
+			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if id := r.last.Load(); id > 0 && ack > id {
+				r.ack.Store(ack)
+				if up.CloseSend() != nil {
+					cancel()
+				}
+				return
+			}
+		}
+	}()
+	first := true
+	for {
+		resp, err := up.Recv()
+		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stream ended task=%d ack=%d: %w", r.last.Load(), r.ack.Load(), err)
+		}
+		if first {
+			close(r.ready)
+			first = false
+		}
+		for _, task := range resp.GetMessages().GetReplicationTasks() {
+			a := task.GetHistoryTaskAttributes()
+			if a.GetWorkflowId() == r.workflow && len(a.GetVersionHistoryItems()) > 0 && a.VersionHistoryItems[len(a.VersionHistoryItems)-1].EventId == 3 {
+				r.last.Store(task.SourceTaskId)
+			}
+		}
+		if err := down.SendMsg(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func adminStreamRound(parent context.Context, local, peer *restoreCluster, name, ns string, round int) error {
+	ctx, cancel := context.WithTimeout(parent, 80*time.Second)
+	defer cancel()
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "admin-stream-")
+	r := &adminRound{ctx: ctx, workflow: req.WorkflowId, ready: make(chan struct{}), done: make(chan error, 1)}
+	select {
+	case local.adminRounds <- r:
+	case <-ctx.Done():
+		return fmt.Errorf("no standby reader: %w", ctx.Err())
+	}
+	select {
+	case <-r.ready:
+	case err := <-r.done:
+		return fmt.Errorf("early stream end: %v", err)
+	case <-ctx.Done():
+		return fmt.Errorf("no stream response: %w", ctx.Err())
+	}
+	start, err := local.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+	if _, err := local.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "admin stream"}); err != nil {
+		return err
+	}
+	want, err := fullLocalHistory(ctx, local.workflow, name, run)
+	if err != nil || len(want.GetEvents()) != 3 || want.Events[2].EventType != enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+		return fmt.Errorf("expected three source events: %v", err)
+	}
+	select {
+	case err := <-r.done:
+		if err != nil {
+			return err
+		}
+	case <-ctx.Done():
+		return fmt.Errorf("stream timeout task=%d ack=%d", r.last.Load(), r.ack.Load())
+	}
+	got, err := fullLocalHistory(ctx, peer.workflow, name, run)
+	if err != nil || !proto.Equal(want, got) {
+		return fmt.Errorf("standby history mismatch events=%d: %v", len(got.GetEvents()), err)
+	}
+	fmt.Printf("Admin stream round=%d shard=1 task=%d ack=%d exact events=3 EOF\n", round, r.last.Load(), r.ack.Load())
+	return nil
+}
