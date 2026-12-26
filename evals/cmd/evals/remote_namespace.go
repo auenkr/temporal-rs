@@ -83,5 +83,5 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 			return err
 		}
 	}
-	return nil
+	return withAdminDLQ(ctx, local, want, adminDLQHandoffs)
 }

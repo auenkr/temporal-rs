@@ -56,7 +56,15 @@ func adminDLQReplication(ctx context.Context, local *restoreCluster, ns string, 
 	return nil
 }
 
-func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.GetNamespaceResponse, phase string) error {
+type adminDLQFixture struct {
+	*workerCluster
+	factory *sql.Factory
+	queue   persistence.NamespaceReplicationQueue
+	attrs   *replication.NamespaceTaskAttributes
+	saved   string
+}
+
+func withAdminDLQ(ctx context.Context, local *restoreCluster, ns *admin.GetNamespaceResponse, run func(context.Context, adminDLQFixture) error) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || local.name != "active" || os.Getenv("SQL_PLUGIN") != "postgres12" {
 		return fmt.Errorf("DLQ fixture requires disposable Actions PostgreSQL")
 	}
@@ -75,14 +83,43 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 		return err
 	}
 	defer queue.Close()
-	client := admin.NewAdminServiceClient(local.conn)
 	db := &workerCluster{restoreCluster: local}
 	saved, err := db.saveAcks(ctx, deadQueue)
 	if err != nil || saved == "" {
 		return fmt.Errorf("save namespace DLQ metadata: %v", err)
 	}
+	attrs := &replication.NamespaceTaskAttributes{
+		NamespaceOperation: server.NAMESPACE_OPERATION_UPDATE, Id: ns.Info.Id, Info: ns.Info, Config: ns.Config,
+		ReplicationConfig: ns.ReplicationConfig, ConfigVersion: ns.ConfigVersion, FailoverVersion: ns.FailoverVersion, FailoverHistory: ns.FailoverHistory,
+	}
+	return run(ctx, adminDLQFixture{db, factory, queue, attrs, saved})
+}
+
+func (fixture adminDLQFixture) seed(ctx context.Context, count int, marker string) error {
+	attrs := proto.Clone(fixture.attrs).(*replication.NamespaceTaskAttributes)
+	if marker != "" {
+		attrs.Info.Description = marker
+	}
+	for range count {
+		if err := fixture.queue.PublishToDLQ(ctx, &replication.ReplicationTask{
+			TaskType: server.REPLICATION_TASK_TYPE_NAMESPACE_TASK, Attributes: &replication.ReplicationTask_NamespaceTaskAttributes{NamespaceTaskAttributes: attrs},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.GetNamespaceResponse, phase string) error {
+	return withAdminDLQ(ctx, local, ns, func(ctx context.Context, fixture adminDLQFixture) error {
+		return fixture.positives(ctx, phase)
+	})
+}
+
+func (fixture adminDLQFixture) positives(ctx context.Context, phase string) error {
+	client := admin.NewAdminServiceClient(fixture.conn)
 	check := func(want string, expectedAck int64) error {
-		ids, ack, err := db.stored(ctx)
+		ids, ack, err := fixture.stored(ctx)
 		if err != nil || ids != want || ack != expectedAck {
 			return fmt.Errorf("namespace DLQ rows %q ack %d want %q ack %d: %v", ids, ack, want, expectedAck, err)
 		}
@@ -92,16 +129,8 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 	if err := check("", noAck); err != nil {
 		return err
 	}
-	attrs := &replication.NamespaceTaskAttributes{
-		NamespaceOperation: server.NAMESPACE_OPERATION_UPDATE, Id: ns.Info.Id, Info: ns.Info, Config: ns.Config,
-		ReplicationConfig: ns.ReplicationConfig, ConfigVersion: ns.ConfigVersion, FailoverVersion: ns.FailoverVersion, FailoverHistory: ns.FailoverHistory,
-	}
-	for range 3 {
-		if err := queue.PublishToDLQ(ctx, &replication.ReplicationTask{
-			TaskType: server.REPLICATION_TASK_TYPE_NAMESPACE_TASK, Attributes: &replication.ReplicationTask_NamespaceTaskAttributes{NamespaceTaskAttributes: attrs},
-		}); err != nil {
-			return err
-		}
+	if err := fixture.seed(ctx, 3, ""); err != nil {
+		return err
 	}
 	if err := check("0,1,2", noAck); err != nil {
 		return err
@@ -124,17 +153,94 @@ func adminDLQPositives(ctx context.Context, local *restoreCluster, ns *admin.Get
 	if err := check("", purgeAck); err != nil {
 		return err
 	}
-	if err := db.restoreAcks(ctx, deadQueue, saved); err != nil {
+	if err := fixture.restoreAcks(ctx, deadQueue, fixture.saved); err != nil {
 		return err
 	}
-	queues, err := factory.NewQueueV2()
+	queues, err := fixture.factory.NewQueueV2()
 	if err != nil {
 		return err
 	}
-	manager := persistence.NewHistoryTaskQueueManager(queues, serializer)
+	manager := persistence.NewHistoryTaskQueueManager(queues, serialization.NewSerializer())
 	for _, operation := range []string{"purge", "merge", "cancel"} {
-		if err := adminDLQJob(ctx, local, manager, ns.Info.Id, operation); err != nil {
+		if err := adminDLQJob(ctx, fixture.restoreCluster, manager, fixture.attrs.Id, operation); err != nil {
 			return fmt.Errorf("%s: %w", operation, err)
+		}
+	}
+	return nil
+}
+
+func adminDLQHandoffs(ctx context.Context, fixture adminDLQFixture) error {
+	const kind = server.DEAD_LETTER_QUEUE_TYPE_NAMESPACE
+	for _, order := range [][]string{{"go", "rust", "go"}, {"rust", "go", "rust"}} {
+		ids, ack, err := fixture.stored(ctx)
+		if err != nil || ids != "" || ack != noAck {
+			return fmt.Errorf("expected fresh DLQ, rows=%q ack=%d: %v", ids, ack, err)
+		}
+		marker := "refill-" + uuid.NewString()
+		for index, owner := range order {
+			label := fmt.Sprintf("dlq-%s-%d", order[0], index)
+			binary := os.Getenv("GO_SERVER")
+			if owner == "rust" {
+				binary = os.Getenv("RUST_SERVER")
+			}
+			if err := fixture.restoreCluster.swap(ctx, binary, label); err != nil {
+				return err
+			}
+			window := func(begin bool) error {
+				return adminWindow("admin_remote/"+label, owner, fixture.frontend.Process.Pid, fixture.config, begin)
+			}
+			if err := window(true); err != nil {
+				return err
+			}
+			client := admin.NewAdminServiceClient(fixture.conn)
+			if index == 0 {
+				if err := fixture.seed(ctx, 2, ""); err != nil {
+					return err
+				}
+				if _, err := client.MergeDLQMessages(ctx, &admin.MergeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1, MaximumPageSize: 10}); err != nil {
+					return err
+				}
+				if owner == "go" {
+					ack = 1
+				}
+				rows, storedAck, err := fixture.stored(ctx)
+				if err != nil || rows != "" || storedAck != ack {
+					return fmt.Errorf("%s after merge rows=%q ack=%d: %v", label, rows, storedAck, err)
+				}
+				if err := fixture.seed(ctx, 3, marker); err != nil {
+					return err
+				}
+			}
+			page, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10})
+			if err != nil || int64(len(page.GetReplicationTasks())) != 2-ack || len(page.NextPageToken) != 0 {
+				return fmt.Errorf("%s %s refill page: %v, %v", label, owner, page, err)
+			}
+			if err := window(false); err != nil {
+				return err
+			}
+			stored, _, err := fixture.queue.GetMessagesFromDLQ(ctx, noAck, 2, 10, nil)
+			if err != nil || len(stored) != 3 {
+				return fmt.Errorf("%s physical rows=%d: %v", label, len(stored), err)
+			}
+			for offset, task := range stored {
+				if task.SourceTaskId != int64(offset) || task.GetNamespaceTaskAttributes().GetInfo().GetDescription() != marker {
+					return fmt.Errorf("%s unexpected refill task %v", label, task)
+				}
+				if int64(offset) > ack && !proto.Equal(task, page.ReplicationTasks[int64(offset)-ack-1]) {
+					return fmt.Errorf("%s different payload at %d", label, offset)
+				}
+			}
+			rows, storedAck, err := fixture.stored(ctx)
+			if err != nil || rows != "0,1,2" || storedAck != ack {
+				return fmt.Errorf("%s after read rows=%q ack=%d: %v", label, rows, storedAck, err)
+			}
+			fmt.Printf("Admin %s owner=%s stored=%s ack=%d visible=%d hidden=%d\n", label, owner, rows, ack, len(page.ReplicationTasks), ack+1)
+		}
+		if err := fixture.queue.RangeDeleteMessagesFromDLQ(ctx, noAck, 2); err != nil {
+			return err
+		}
+		if err := fixture.restoreAcks(ctx, deadQueue, fixture.saved); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -52,6 +52,19 @@ for scenario, phases in windows.items():
             raise ValueError((name, calls[name] - calls[scenario + '/go'], calls[scenario + '/go'] - calls[name]))
     paired.update(calls[scenario + '/go'].keys() & calls[scenario + '/rust'].keys())
 
+for order in [('go', 'rust', 'go'), ('rust', 'go', 'rust')]:
+    for index, owner in enumerate(order):
+        name = f'admin_remote/dlq-{order[0]}-{index}/{owner}'
+        before, after = proofs[name]
+        pid, exe, inode = before
+        expected_calls = Counter({(prefix + 'GetDLQMessages', 'OK'): 1})
+        if index == 0:
+            expected_calls[prefix + 'MergeDLQMessages', 'OK'] += 1
+        if before != after or pid <= 0 or inode <= 0 or pid in processes or calls[name] != expected_calls:
+            raise ValueError((name, proofs[name], calls[name]))
+        processes.add(pid)
+        print(name, 'calls', calls[name].total(), 'pid', pid, exe)
+
 seen = {path for path, code in paired}
 ok = {path for path, code in paired if code == 'OK'}
 for label, paths in [('paired', seen), ('OK', ok), ('error only', seen - ok),
