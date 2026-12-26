@@ -34,7 +34,7 @@ func BuildHandoff(original string) Scenario {
 func buildTakeover(ctx context.Context, e *Env, next string) error {
 	queue := "compat-" + uuid.NewString()
 	service := e.Client.WorkflowService()
- update,poll,deliver:=compatibleWorkers(ctx,e,queue)
+	update, poll, deliver := compatibleWorkers(ctx, e, queue)
 	start := func() (client.WorkflowRun, error) {
 		return e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 5 * time.Minute}, "compat-fixture")
 	}
@@ -91,8 +91,8 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	return nil
 }
 
-func compatibleWorkers(ctx context.Context,e *Env,queue string)(func(string,string)error,func(string)(*wf.PollWorkflowTaskQueueResponse,error),func(string,client.WorkflowRun,bool)error){
- service:=e.Client.WorkflowService()
+func compatibleWorkers(ctx context.Context, e *Env, queue string) (func(string, string) error, func(string) (*wf.PollWorkflowTaskQueueResponse, error), func(string, client.WorkflowRun, bool) error) {
+	service := e.Client.WorkflowService()
 	update := func(id, previous string) error {
 		req := &wf.UpdateWorkerBuildIdCompatibilityRequest{Namespace: e.Namespace, TaskQueue: queue}
 		if previous == "" {
@@ -128,51 +128,93 @@ func compatibleWorkers(ctx context.Context,e *Env,queue string)(func(string,stri
 		}
 		return nil
 	}
- return update,poll,deliver
+	return update, poll, deliver
 }
 
 // The child has a separate versioned queue. A new default must not steal its second task.
 func VersionedChild(original string) Scenario {
- return Scenario{Name:"child_versioned",Once:true,Run:func(ctx context.Context,e *Env) error {
- for _,next:=range []string{cluster.Go,original} {
- if err:=versionedChildTransfer(ctx,e,next);err!=nil{return fmt.Errorf("handoff to %s: %w",next,err)}
- }
- return nil
- }}
+	return Scenario{Name: "child_versioned", Once: true, Run: func(ctx context.Context, e *Env) error {
+		for _, next := range []string{cluster.Go, original} {
+			if err := versionedChildTransfer(ctx, e, next); err != nil {
+				return fmt.Errorf("handoff to %s: %w", next, err)
+			}
+		}
+		return nil
+	}}
 }
 
-func versionedChildTransfer(ctx context.Context,e *Env,next string) error {
- p:=resetWorkflow{env:e,id:uuid.NewString(),queue:uuid.NewString()}
- c:=resetWorkflow{env:e,id:p.id+"-child",queue:uuid.NewString()}
- update,poll,deliver:=compatibleWorkers(ctx,e,c.queue)
- if err:=update("a1","");err!=nil{return err}
- parent,err:=e.Client.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:p.id,TaskQueue:p.queue},"versionParent")
- if err!=nil{return err}
- pr:=parent.GetRunID()
- err=p.sendCommands(ctx,pr,&command.Command{CommandType:enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,Attributes:&command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes:&command.StartChildWorkflowExecutionCommandAttributes{WorkflowId:c.id,WorkflowType:&common.WorkflowType{Name:"versionChild"},TaskQueue:&tq.TaskQueue{Name:c.queue},ParentClosePolicy:enums.PARENT_CLOSE_POLICY_TERMINATE}}})
- if err!=nil{return err}
- if err:=p.completeTask(ctx,pr,false);err!=nil{return err}
- h,err:=p.history(ctx,pr);if err!=nil{return err}
- if len(h)!=9{return fmt.Errorf("unexpected parent history %v",h)}
- child:=h[5].GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution()
- if child.GetWorkflowId()!=c.id || child.GetRunId()==""{return fmt.Errorf("unexpected child %v",child)}
- run:=e.Client.GetWorkflow(ctx,c.id,child.RunId)
- if err:=deliver("a1",run,false);err!=nil{return err}
- if err:=update("a2","a1");err!=nil{return err}
- if err:=update("b1","");err!=nil{return err}
- if err:=e.Cluster.SwapHistory(ctx,next);err!=nil{return err}
- if err:=c.signal(ctx,child.RunId,"resume");err!=nil{return err}
- task,err:=poll("a1")
- var stale *serviceerror.NewerBuildExists
- if !errors.As(err,&stale)||!proto.Equal(serviceerror.ToStatus(stale).Proto(),serviceerror.ToStatus(serviceerror.NewNewerBuildExists("a2")).Proto())||len(task.GetTaskToken())!=0{return fmt.Errorf("superseded a1: %v",err)}
- if err:=deliver("a2",run,true);err!=nil{return err}
- if err:=p.completeTask(ctx,pr,true);err!=nil{return err}
- if err:=verifyChildHistory(ctx,e,parent);err!=nil{return err}
- events,err:=c.history(ctx,child.RunId);if err!=nil{return err}
- if len(events)!=9 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName()!="resume" || events[8].GetWorkflowExecutionCompletedEventAttributes()==nil{return fmt.Errorf("unexpected child history %v",events)}
- for i,id:=range []string{"a1","a2"}{
- stamp:=events[3+i*4].GetWorkflowTaskCompletedEventAttributes().GetWorkerVersion()
- if !stamp.GetUseVersioning()||stamp.GetBuildId()!=id{return fmt.Errorf("task %d wanted %s, got %v",i,id,stamp)}
- }
- return nil
+func versionedChildTransfer(ctx context.Context, e *Env, next string) error {
+	p := resetWorkflow{env: e, id: uuid.NewString(), queue: uuid.NewString()}
+	c := resetWorkflow{env: e, id: p.id + "-child", queue: uuid.NewString()}
+	update, poll, deliver := compatibleWorkers(ctx, e, c.queue)
+	if err := update("a1", ""); err != nil {
+		return err
+	}
+	parent, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: p.id, TaskQueue: p.queue}, "versionParent")
+	if err != nil {
+		return err
+	}
+	pr := parent.GetRunID()
+	err = p.sendCommands(ctx, pr, &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: &command.StartChildWorkflowExecutionCommandAttributes{WorkflowId: c.id, WorkflowType: &common.WorkflowType{Name: "versionChild"}, TaskQueue: &tq.TaskQueue{Name: c.queue}, ParentClosePolicy: enums.PARENT_CLOSE_POLICY_TERMINATE}}})
+	if err != nil {
+		return err
+	}
+	if err := p.completeTask(ctx, pr, false); err != nil {
+		return err
+	}
+	h, err := p.history(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if len(h) != 9 {
+		return fmt.Errorf("unexpected parent history %v", h)
+	}
+	child := h[5].GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution()
+	if child.GetWorkflowId() != c.id || child.GetRunId() == "" {
+		return fmt.Errorf("unexpected child %v", child)
+	}
+	run := e.Client.GetWorkflow(ctx, c.id, child.RunId)
+	if err := deliver("a1", run, false); err != nil {
+		return err
+	}
+	if err := update("a2", "a1"); err != nil {
+		return err
+	}
+	if err := update("b1", ""); err != nil {
+		return err
+	}
+	if err := e.Cluster.SwapHistory(ctx, next); err != nil {
+		return err
+	}
+	if err := c.signal(ctx, child.RunId, "resume"); err != nil {
+		return err
+	}
+	task, err := poll("a1")
+	var stale *serviceerror.NewerBuildExists
+	if !errors.As(err, &stale) || !proto.Equal(serviceerror.ToStatus(stale).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("a2")).Proto()) || len(task.GetTaskToken()) != 0 {
+		return fmt.Errorf("superseded a1: %v", err)
+	}
+	if err := deliver("a2", run, true); err != nil {
+		return err
+	}
+	if err := p.completeTask(ctx, pr, true); err != nil {
+		return err
+	}
+	if err := verifyChildHistory(ctx, e, parent); err != nil {
+		return err
+	}
+	events, err := c.history(ctx, child.RunId)
+	if err != nil {
+		return err
+	}
+	if len(events) != 9 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "resume" || events[8].GetWorkflowExecutionCompletedEventAttributes() == nil {
+		return fmt.Errorf("unexpected child history %v", events)
+	}
+	for i, id := range []string{"a1", "a2"} {
+		stamp := events[3+i*4].GetWorkflowTaskCompletedEventAttributes().GetWorkerVersion()
+		if !stamp.GetUseVersioning() || stamp.GetBuildId() != id {
+			return fmt.Errorf("task %d wanted %s, got %v", i, id, stamp)
+		}
+	}
+	return nil
 }
