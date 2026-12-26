@@ -2,6 +2,8 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{IgnoredAny, MapAccess, Visitor},
 };
+use serde_json::Value;
+use temporal_common::go::strconv;
 use temporal_persistence::{
     PersistenceError, Result,
     time::{self, Time},
@@ -44,27 +46,88 @@ impl<'de> Visitor<'de> for PageTokenVisitor {
             let mut field = key.replace('ſ', "s");
             field.make_ascii_lowercase();
             match field.as_str() {
-                "closetime" => {
-                    if let Some(value) = map.next_value()? {
-                        token.close_time = value;
+                "closetime" | "starttime" | "querytime" => {
+                    let value = cursor_time(map.next_value()?).map_err(serde::de::Error::custom)?;
+                    match field.as_str() {
+                        "closetime" => token.close_time = value.unwrap_or(token.close_time),
+                        "starttime" => token.start_time = value.unwrap_or(token.start_time),
+                        _ => token.query_time = value,
                     }
                 }
-                "starttime" => {
-                    if let Some(value) = map.next_value()? {
-                        token.start_time = value;
+                "runid" => match map.next_value()? {
+                    Value::Null => {}
+                    Value::String(value) => token.run_id = value,
+                    other => {
+                        let kind = match other {
+                            Value::Array(_) => "array",
+                            Value::Object(_) => "object",
+                            Value::Bool(_) => "bool",
+                            _ => "number",
+                        };
+                        return Err(serde::de::Error::custom(format!(
+                            "json: cannot unmarshal {kind} into Go struct field VisibilityPageToken.RunID of type string"
+                        )));
                     }
-                }
-                "runid" => {
-                    if let Some(value) = map.next_value()? {
-                        token.run_id = value;
-                    }
-                }
-                "querytime" => token.query_time = map.next_value()?,
+                },
                 _ => map.next_value::<IgnoredAny>().map(|_| ())?,
             }
         }
         Ok(token)
     }
+}
+
+fn cursor_time(value: Value) -> Result<Option<Time>, String> {
+    let text = match value {
+        Value::Null => return Ok(None),
+        Value::String(text) => text,
+        _ => return Err("Time.UnmarshalJSON: input is not a JSON string".into()),
+    };
+    if let Some(time) = crate::query::datetime(&text) {
+        return Ok(Some(time));
+    }
+    let quoted = strconv::quote(&text);
+    let layout = "2006-01-02T15:04:05Z07:00";
+    let mut rest = text.as_str();
+    for (part, range) in [
+        ("2006", None),
+        ("-", None),
+        ("01", Some((1, 12, "month"))),
+        ("-", None),
+        ("02", Some((1, 31, "day"))),
+        ("T", None),
+        ("15", Some((0, 23, "hour"))),
+        (":", None),
+        ("04", Some((0, 59, "minute"))),
+        (":", None),
+        ("05", Some((0, 59, "second"))),
+    ] {
+        let next = if part.len() == 1 {
+            rest.strip_prefix(part)
+        } else if let Some(number) = rest.get(..part.len()).and_then(|s| s.parse::<u32>().ok()) {
+            if let Some((min, max, name)) = range
+                && !(min..=max).contains(&number)
+            {
+                return Err(format!("parsing time {quoted}: {name} out of range"));
+            }
+            Some(&rest[part.len()..])
+        } else {
+            None
+        };
+        let Some(next) = next else {
+            return Err(format!(
+                "parsing time {quoted} as {layout:?}: cannot parse {} as {part:?}",
+                strconv::quote(rest)
+            ));
+        };
+        rest = next;
+    }
+    if rest == "Z" {
+        return Err(format!("parsing time {quoted}: day out of range"));
+    }
+    Err(format!(
+        "parsing time {quoted} as {layout:?}: cannot parse {} as \"Z07:00\"",
+        strconv::quote(rest)
+    ))
 }
 
 impl<'de> Deserialize<'de> for PageToken {
@@ -135,7 +198,13 @@ fn token_error(data: &[u8], error: serde_json::Error) -> String {
             Some(b'"') => "string",
             Some(b't' | b'f') => "bool",
             Some(b'-' | b'0'..=b'9') => "number",
-            _ => return error.to_string(),
+            _ => {
+                let message = error.to_string();
+                return message
+                    .rsplit_once(" at line ")
+                    .map_or(message.as_str(), |(text, _)| text)
+                    .to_owned();
+            }
         };
         return format!(
             "json: cannot unmarshal {kind} into Go value of type sqlplugin.VisibilityPageToken"

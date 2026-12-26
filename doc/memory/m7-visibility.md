@@ -20,5 +20,16 @@ and exact text for truncated input, invalid value and key starts, trailing data,
 and non-object JSON roots. The interop adapter prefixes untyped Rust errors with
 `Other: `; this is not part of the actual store error. On the Rust error path,
 validate the whole JSON before reporting a type mismatch, since Go checks syntax
-first. Invalid timestamps, field type errors and other JSON diagnostics are not
-covered by these comparisons. Base `6fab8aeb` excludes unrelated History work.
+first. Base `6fab8aeb` excludes unrelated History work.
+
+Follow-up from `385fdee3`: time fields use Go's RFC3339 parsing rules rather
+than chrono's permissive leap seconds and space separator. The controls cover
+invalid dates, missing zones, malformed components, and wrong JSON types for
+RunID and each time field. Not exhaustive for malformed offsets or escapes.
+
+`visibility-east` and `visibility-west` map the same physical `Keyword01` to
+different names. The control uses a real Go namespace mapper. Supply the name
+as well as ID on list/count requests; the ID partitions rows, the name selects
+the alias map. Compare cross-namespace rejection and returned payloads on all
+pages. Unmapped custom fields are omitted from the public workflow info, so
+do not use this view to reconstruct physical fields for archival.

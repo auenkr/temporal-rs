@@ -632,7 +632,7 @@ fn execution_duration(value: &Value) -> Result<i64> {
 }
 
 /// `time.Parse(time.RFC3339Nano, text)`, for which search attributes have a port.
-fn datetime(text: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn datetime(text: &str) -> Option<DateTime<Utc>> {
     match decode_value(&encode_keyword(text), IndexedValueType::Datetime, false) {
         Ok(Some(temporal_searchattribute::Value::Datetime(time))) => Some(time.to_utc()),
         _ => None,

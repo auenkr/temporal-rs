@@ -11,13 +11,15 @@ use temporal_common::go::Duration;
 use temporal_common::metrics::Handler;
 use temporal_config::{DataStore, Persistence, Sql};
 use temporal_dynamicconfig::Property;
+use temporal_namespace::Namespace;
 use temporal_persistence::Result;
 use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_persistence_visibility::store::{ChasmRegistry, Namespaces, SearchAttributeSources};
 use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager};
 use temporal_persistence_visibility_manager::*;
-use temporal_searchattribute::NoopMapper;
-use temporal_searchattribute::testing::{TestMapperProvider, TestProvider};
+use temporal_proto::temporal::server::api::persistence::v1::{NamespaceConfig, NamespaceDetail};
+use temporal_searchattribute::testing::TestProvider;
+use temporal_searchattribute::{Mapper, MapperProvider, NoopMapper};
 use tokio::sync::OnceCell;
 
 use crate::dispatch::done;
@@ -25,6 +27,26 @@ use crate::go_json::{Go, base64, bytes};
 
 /// The namespaces that the suite registers: the name is this prefix and the ID.
 struct TestNamespaces;
+
+#[async_trait]
+impl MapperProvider for TestNamespaces {
+    async fn mapper(&self, namespace: &str) -> std::result::Result<Arc<dyn Mapper>, ServiceError> {
+        let alias = match namespace {
+            "visibility-east" => "EastCustomer",
+            "visibility-west" => "WestCustomer",
+            _ => return Ok(Arc::new(NoopMapper)),
+        };
+        let detail = NamespaceDetail {
+            config: Some(NamespaceConfig {
+                custom_search_attribute_aliases: [("Keyword01".into(), alias.into())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let namespace = Namespace::new(detail, false, 0);
+        Ok(Arc::new(namespace.custom_search_attributes_mapper()))
+    }
+}
 
 const NAME_PREFIX: &str = "namespace-";
 
@@ -121,7 +143,7 @@ impl Visibility {
         let params = ManagerParams {
             attributes: SearchAttributeSources {
                 types: Arc::new(TestProvider::Sql),
-                mappers: Arc::new(TestMapperProvider::new(NoopMapper)),
+                mappers: Arc::new(TestNamespaces),
             },
             namespaces: Arc::new(TestNamespaces),
             chasm: Arc::new(NoChasm),
