@@ -83,7 +83,10 @@ async fn archive_task_guards() {
     let mut partial = plan.clone();
     partial.visibility = true;
     let result = partial.write(provider, &manager, 1, &key).await;
-    assert!(matches!(result, Err(Error::NotPorted("visibility archival"))));
+    assert!(matches!(
+        result,
+        Err(Error::NotPorted("visibility archival"))
+    ));
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
     for _ in 0..2 {
         plan.write(provider, &manager, 1, &key).await.unwrap();

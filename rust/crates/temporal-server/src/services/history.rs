@@ -152,10 +152,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
     let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let update_config = shared.dynamic_config.clone();
-    let history_provider = temporal_persistence::archival::HistoryProvider::register(
-        &shared.config.archival.history,
-    )
-    .map_err(|error| error.to_string())?;
+    let history_provider =
+        temporal_persistence::archival::HistoryProvider::register(&shared.config.archival.history)
+            .map_err(|error| error.to_string())?;
     let archival = ArchivalMetadata::new(
         dynamic,
         &shared.config.archival,

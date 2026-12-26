@@ -2,7 +2,9 @@ use temporal_common::archival::ArchiveRequest;
 use temporal_persistence::{archival::HistoryProvider, manager::ExecutionManager};
 use temporal_proto::temporal::api::enums::v1::ArchivalState;
 
-use super::{Error, MutableState, Result, Settings, WorkflowApi, WorkflowExecutionState, WorkflowKey};
+use super::{
+    Error, MutableState, Result, Settings, WorkflowApi, WorkflowExecutionState, WorkflowKey,
+};
 
 #[cfg(test)]
 mod tests;
