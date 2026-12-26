@@ -12,7 +12,7 @@ use crate::{error::ServiceError, farm::fingerprint64};
 
 mod query;
 mod s3_query;
-pub use s3_query::{visibility_prefix,gcs_filter};
+pub use s3_query::{gcs_filter, visibility_prefix};
 
 const MISSING: &str = "requested workflow history does not exist";
 const CORRUPT: &str = "next page token is corrupted";

@@ -6,27 +6,47 @@ use super::query::{close_time, unquote};
 #[derive(Default)]
 struct Index {
     gcs: bool,
-    hashes: [Option<String>;3],
+    hashes: [Option<String>; 3],
     empty: bool,
     primary: Option<(&'static str, String)>,
     time: Option<(&'static str, DateTime<Utc>)>,
     precision: Option<&'static str>,
 }
 
-pub fn gcs_filter(query:&str)->Result<(String,impl Fn(&str)->bool),String>{
- let mut index=Index{gcs:true,..Default::default()};
- let prefix=if query.trim().is_empty(){"closeTimeout".to_owned()}else{
- let statement=temporal_sqlparser::parse(&format!("select * from dummy where {query}")).map_err(|error|error.to_string())?;
- index.apply(&statement.filter.ok_or("where expression is nil")?)?;
- let (field,time)=index.time.ok_or("requires a StartTime or CloseTime")?;
- let precision=index.precision.ok_or("SearchPrecision is required when searching for a StartTime or CloseTime")?;
- format!("{field}_{}",time.format(precision))
- };
- Ok((prefix,move |key:&str|{
- let Some(name)=key.rsplit('/').next().and_then(|name|name.strip_suffix(".visibility")) else{return false};
- let mut parts=name.split('_').skip(2);
- !index.empty && index.hashes.iter().all(|hash|parts.next().is_some_and(|part|hash.as_deref().is_none_or(|value|value==part))) && parts.next().is_none()
- }))
+pub fn gcs_filter(query: &str) -> Result<(String, impl Fn(&str) -> bool), String> {
+    let mut index = Index {
+        gcs: true,
+        ..Default::default()
+    };
+    let prefix = if query.trim().is_empty() {
+        "closeTimeout".to_owned()
+    } else {
+        let statement = temporal_sqlparser::parse(&format!("select * from dummy where {query}"))
+            .map_err(|error| error.to_string())?;
+        index.apply(&statement.filter.ok_or("where expression is nil")?)?;
+        let (field, time) = index.time.ok_or("requires a StartTime or CloseTime")?;
+        let precision = index
+            .precision
+            .ok_or("SearchPrecision is required when searching for a StartTime or CloseTime")?;
+        format!("{field}_{}", time.format(precision))
+    };
+    Ok((prefix, move |key: &str| {
+        let Some(name) = key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".visibility"))
+        else {
+            return false;
+        };
+        let mut parts = name.split('_').skip(2);
+        !index.empty
+            && index.hashes.iter().all(|hash| {
+                parts
+                    .next()
+                    .is_some_and(|part| hash.as_deref().is_none_or(|value| value == part))
+            })
+            && parts.next().is_none()
+    }))
 }
 
 pub fn visibility_prefix(query: &str) -> Result<String, String> {
@@ -78,13 +98,19 @@ impl Index {
             return Err(format!("only operation = is support for {field}"));
         }
         match field.as_str() {
-            "WorkflowId"|"WorkflowType"|"RunId" if self.gcs=>{
-                let position=match field.as_str(){"WorkflowType"=>0,"WorkflowId"=>1,_=>2};
-                let value=unquote(&value)?;
-                let hash=crate::farm::fingerprint64(value.as_bytes()).to_string();
-                self.empty |= self.hashes[position].replace(hash.clone()).is_some_and(|old|old!=hash);
+            "WorkflowId" | "WorkflowType" | "RunId" if self.gcs => {
+                let position = match field.as_str() {
+                    "WorkflowType" => 0,
+                    "WorkflowId" => 1,
+                    _ => 2,
+                };
+                let value = unquote(&value)?;
+                let hash = crate::farm::fingerprint64(value.as_bytes()).to_string();
+                self.empty |= self.hashes[position]
+                    .replace(hash.clone())
+                    .is_some_and(|old| old != hash);
             }
-            "WorkflowTypeName" if self.gcs=>return Err(format!("unknown filter name: {field}")),
+            "WorkflowTypeName" if self.gcs => return Err(format!("unknown filter name: {field}")),
             "WorkflowId" | "WorkflowTypeName" | "WorkflowType" => {
                 let key = if field == "WorkflowId" {
                     "workflowID"

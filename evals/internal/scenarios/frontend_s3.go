@@ -58,8 +58,10 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 			}
 			_, err := service.RegisterNamespace(ctx, invalid)
 			fmt.Printf("uri=%s history=%t: %v\n", uri, history, err)
-            if uri=="gs://absent-bucket/prefix" && status.Code(err)==codes.NotFound && status.Convert(err).Message()=="storage: bucket doesn't exist: googleapi: Error 404: Not Found, Not Found" {continue}
-            if status.Code(err) != codes.Unknown || hash != "" && status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
+			if uri == "gs://absent-bucket/prefix" && status.Code(err) == codes.NotFound && status.Convert(err).Message() == "storage: bucket doesn't exist: googleapi: Error 404: Not Found, Not Found" {
+				continue
+			}
+			if status.Code(err) != codes.Unknown || hash != "" && status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
 				return fmt.Errorf("invalid archive URI: %v", err)
 			}
 		}
@@ -89,9 +91,9 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 					expected = fmt.Sprintf(`{"CloseFailoverVersion":0,"HighestPart":0,"CurrentPart":0,"BatchIdxOffset":%d}`, index+1)
 				}
 				if string(page.NextPageToken) != expected {
- return nil, fmt.Errorf("unexpected archive cursor: %s", page.NextPageToken)
+					return nil, fmt.Errorf("unexpected archive cursor: %s", page.NextPageToken)
 				}
- fmt.Printf("archive history token: %s\n", page.NextPageToken)
+				fmt.Printf("archive history token: %s\n", page.NextPageToken)
 			}
 		}
 		return nil, fmt.Errorf("history cursor loop")
