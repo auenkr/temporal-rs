@@ -140,7 +140,7 @@ async fn start_ids_survive_handler_retries() {
     }
     let ids = ids.into_inner().unwrap();
     assert_eq!(ids.len(), 8);
-    for pair in ids.chunks_exact(2) {
+    for pair in ids.as_chunks::<2>().0 {
         assert_eq!(pair[0], pair[1]);
     }
     assert_ne!(ids[0], ids[2]);
