@@ -24,12 +24,22 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 	if err != nil {
 		panic(err)
 	}
+	// Temporal's Go errorInterceptor converts gRPC errors to service errors.
+	// Capture the final unary transport status before that conversion.
+	finished := make(chan string, 1)
+	opts = append(opts, grpc.OnFinish(func(e error) { finished <- status.Code(e).String() }))
 	err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	var code string
+	select {
+	case code = <-finished:
+	default:
+		code = "NoFinish" + status.Code(err).String()
+	}
 	out, openErr := os.OpenFile(c.dir+"/calls.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if openErr != nil {
 		panic(openErr)
 	}
-	if _, writeErr := out.WriteString(string(window)+"\t"+c.caller+"\t"+method+"\t"+status.Code(err).String()+"\n"); writeErr != nil {
+	if _, writeErr := out.WriteString(string(window)+"\t"+c.caller+"\t"+method+"\t"+code+"\n"); writeErr != nil {
 		panic(writeErr)
 	}
 	if closeErr := out.Close(); closeErr != nil {
@@ -85,7 +95,7 @@ def report(results):
              f'{len(observed)}/44 observed, {len(compared)} with a shared window/caller/status, '
              f'{len(exact)} identical sets, {len(methods - observed)} untested.',
              'Windows mark call start and include background work. Counts include retries. '
-             'Client statuses do not establish response equality or server receipt.', '',
+             'NoFinish denotes a missing transport callback. Statuses cannot establish response equality or receipt.', '',
              '| RPC | Go calls | Rust calls | Status sets |', '|---|---:|---:|---|']
     with (output / 'comparison.tsv').open('w') as f:
         print('rpc\twindow\tcaller\tstatus\tgo\trust', file=f)
