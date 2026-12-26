@@ -78,6 +78,10 @@ on:
         description: Limit global restore to delayed predecessor and stream gap comparisons
         type: boolean
         default: false
+      shard_control:
+        description: Observe shard renewal and verify exact Admin forwarding
+        type: boolean
+        default: false
       global_restore:
         description: Run live two-cluster restore and replication swaps
         type: boolean
@@ -194,6 +198,7 @@ jobs:
         working-directory: evals
         env:
           DBNAME: temporal_namespace
+          SHARD_CONTROL: ${{ inputs.shard_control }}
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}

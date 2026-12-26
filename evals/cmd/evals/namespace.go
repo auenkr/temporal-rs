@@ -54,6 +54,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("SHARD_CONTROL") == "true" {
+		return shardControl(ctx, c)
+	}
 	if os.Getenv("OPENAPI_QUOTA") == "true" {
 		return openAPIQuota(ctx, c)
 	}
