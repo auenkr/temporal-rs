@@ -47,3 +47,26 @@ At `c65bc7f4396c809202685b136fb577d1220ff5d6`, Actions 52001616347 completed all
 - AdminService Paired 1/52 missing AddOrUpdateRemoteCluster AddSearchAttributes AddTasks ApplyNamespaceMutation ApplyRemoteClusterNamespaceRepair CancelDLQJob CloseNamespaceRestore CloseShard CountExecutions DeepHealthCheck DeleteWorkflowExecution DescribeDLQJob DescribeHistoryHost DescribeMutableState DescribeTaskQueuePartition ForceUnloadTaskQueuePartition GenerateLastHistoryReplicationTasks GetDLQMessages GetDLQReplicationMessages GetDLQTasks GetNamespace GetNamespaceReplicationMessages GetRemoteClusterNamespace GetReplicationMessages GetSearchAttributes GetShard GetTaskQueueTasks GetTaskQueueUserData GetWorkflowExecutionRawHistory GetWorkflowExecutionRawHistoryV2 ImportWorkflowExecution ListClusterMembers ListClusters ListExecutions ListHistoryTasks ListQueues MergeDLQMessages MergeDLQTasks MigrateSchedule PurgeDLQMessages PurgeDLQTasks ReapplyEvents RebuildMutableState RefreshWorkflowTasks RemoveRemoteCluster RemoveSearchAttributes RemoveTask ResendReplicationTasks StartAdminBatchOperation StreamWorkflowReplicationMessages SyncWorkflowState
 - AdminService Error-only 0
 - AdminService Paired Unimplemented only 0
+
+## Same-revision Frontend evidence on December 26, 2026
+
+Actions 52010946047 (driver `77461de95`, artifact `frontend-evidence` 17936865351) validated three source runs on `bf057affc483e855d0f695abaf375171db6033f7`. Each fixture kept Go History, Matching and Worker. `runs.jsonl` identifies source revisions and attempts. `methods.tsv` preserves the full service path, source, scenario and paired status. Only calls paired within the same window contribute. No SDK, HTTP, storage emulator or internal listener observations enter the union.
+
+| Pinned service | Paired OK | Exact Go-limited rejection | Total |
+| --- | ---: | ---: | ---: |
+| Workflow | 115 | 8 | 123 |
+| Operator | 15 | 0 | 15 |
+| Admin | 51 | 1 | 52 |
+| All | 181 | 9 | 190 |
+
+- Local 52007732611 passed every scenario, listener proof, negative control, SDK and internal job. Its single-cluster strict check remains red. The default `all` selector had 31 OK. The matrix group including `all` had 59 OK. Configured fixtures had 96 eligible and 87 OK. Their deduplicated local union had 136 eligible and 128 OK. Workflow covered 123 with 115 OK, Operator 12 OK and Admin one OK. Eight Workflow namespace validation errors count as eligible in this report. Admin ResendReplicationTasks only returned Unimplemented and is excluded there.
+- Remote Admin 52007730592 had 49 OK, ResendReplicationTasks rejected, and two missing cluster mutations. Bootstrap 52008603826 verified those two and the three Operator cluster methods at both 7233 and 8233. None of these five is credited to the local fixture.
+- `frontend_config` and dedicated configuration 52007732497 required full typed status comparisons for the nine handlers listed in `frontend-go-limited.md`. Each side matched 27 Unimplemented, 11 InvalidArgument and nine NotFound outcomes. The aggregate requires all other methods to have OK. The strict local gate remains independent.
+- Separate checks passed for staged TLS 52009202083, default and filtered Nexus timeouts 52009926674 and 52010415997, S3 52007732519 and GCS 52007732585. The multipart GCS publication uses the documented test overlay. These checks do not establish real cloud IAM behavior.
+- Earlier 84dbfc04f run 52004363221 measured default 32 OK, matrix 54 OK, configured 83 eligible and 81 OK, union 118 eligible and 117 OK. Do not combine these observations across revisions. The intermediate 1e7e7c899 bootstrap was cancelled when the next dispatch superseded it. It is excluded.
+
+### Remaining incompatibility
+
+Follow-up `0dde220eb76682d419e802d77dcbf6d34fe1f600` integrated 338c94ef6 and passed 52009389016 separately. All-Go merge and purge can hide recycled SQL IDs 0 and 1 on refill. Go-first merge and either purge reproduce the hidden rows across readers. Rust-first merge preserves all three IDs. This is an unresolved merge difference alongside the shared Go baseline limitation. See `m5-frontend-admin-dlq.md` and the read-only `evals/scripts/namespace-dlq-visibility.sql`. A matching RPC status cannot certify persisted state equivalence.
+
+To repeat the aggregate, supply the local inventory, remote Admin and bootstrap run IDs separated by `/` to `frontend-aggregate.yml` or push its driver to `wip/m5-aggregate/<local>/<remote>/<bootstrap>`. Use a driver with the same proof checks as the source revision. The expanded all-Go control adds windows absent from the frozen sources.
