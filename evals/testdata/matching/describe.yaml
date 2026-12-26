@@ -1,0 +1,4 @@
+matching.numTaskqueueWritePartitions:
+  - value: 2
+matching.numTaskqueueReadPartitions:
+  - value: 3
