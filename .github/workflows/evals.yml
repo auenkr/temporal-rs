@@ -105,7 +105,18 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the harness
         working-directory: evals
-        run: go build -o ../bin/evals ./cmd/evals
+        run: |
+          overlay=()
+          if [[ "$EVALS_SCENARIO" == matching_nexus ]]; then
+            python3 scripts/matching-trace.py overlay "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/matching.json")
+            for label in baseline rust_matching; do
+              mkdir -p "$RESULTS/trace/$label"
+              printf %s matching_nexus > "$RESULTS/trace/$label/window"
+            done
+            echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"
+          fi
+          go build "${overlay[@]}" -o ../bin/evals ./cmd/evals
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
@@ -156,6 +167,7 @@ jobs:
         env:
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
+          MATCHING_TRACE_DIR: ${{ inputs.scenario == 'matching_nexus' && format('{0}/results/trace/baseline', github.workspace) || '' }}
         run: >-
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
@@ -170,7 +182,11 @@ jobs:
           history: ${{ inputs.history || 'auto' }}
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
+          MATCHING_TRACE_DIR: ${{ inputs.scenario == 'matching_nexus' && format('{0}/results/trace/rust_matching', github.workspace) || '' }}
         run: bash scripts/production-matrix.sh
+      - name: Verify paired Matching Nexus client statuses
+        if: inputs.scenario == 'matching_nexus'
+        run: python3 evals/scripts/matching-nexus-trace.py
       - name: Unported Rust services must fail the run
         if: ${{ !cancelled() && inputs.scenario != 'matching_nexus' && steps.selection.outputs.unported != '' }}
         working-directory: evals
