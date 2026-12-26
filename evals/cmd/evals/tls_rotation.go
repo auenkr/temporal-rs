@@ -91,10 +91,15 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 	if err := rejectClient(ctx, initial, &tls.Certificate{}, "h2", publicGRPC, "tls: certificate required"); err != nil {
 		return err
 	}
-	if err := publishTLS(dir, "replacement"); err != nil {
+	finish, cancel, err := watchRotation(ctx, persistent, impl)
+	if err != nil {
 		return err
 	}
+	defer cancel()
 	defer func() { err = errors.Join(err, publishTLS(dir, "initial")) }()
+	if err := stageListener(ctx, impl, dir, initial, cfg, clusterID); err != nil {
+		return err
+	}
 	if err := awaitRestore(ctx, impl+" refreshed gRPC listener", func(ctx context.Context) error {
 		return freshListener(ctx, cfg, next, impl+" rotated", clusterID)
 	}); err != nil {
@@ -145,7 +150,7 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 		}
 		fmt.Printf("%s %s kept established session, rejected stale roots and client, and reconnected with replacement\n", impl, proto)
 	}
-	return nil
+	return finish()
 }
 
 // Go advertises only h2. Exercise HTTP/1.1 without requiring an ALPN
