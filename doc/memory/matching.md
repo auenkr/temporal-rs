@@ -606,3 +606,124 @@ replacements including both mixed directions. Run CI and the default
 scanner matrix on that same merge. The 35 scanner jobs include the two
 read-only execution comparisons and both independent SQL guard suites.
 The fixture cursor limitation is documented in m9-scanner.md.
+
+## Concurrent assignment rules across Matching replacement
+
+`wip/m4-rule-race` extends the existing `build_handoff` selector on
+b925725a. Keep the v2 assignment queue separate from the v1 compatibility
+sets. Only the isolated build-handoff config enables the rule API.
+Go pin 6f1263af4e13f70502187053004d4680d582e043 checks the caller's
+conflict token against the marshalled user-data clock inside UpdateUserData
+in service/matching/matching_engine.go. The failure includes both byte
+slices, so compare it to the actual seed and winning tokens for each queue.
+The winning build and wall clock can differ between baseline and candidate.
+
+On 65e1f053, Actions 51848449741 job 160295406479 passed five iterations
+per side. For each owner transition two concurrent RPCs replace
+one unconditional rule using the same seed token. Exactly one succeeds and
+the other returns FailedPrecondition. Read back the timestamped rule and
+token, start a workflow, and wait for its PostgreSQL task row. After the
+new PID and executable are verified, check the rule and token again, replay the
+stale write and require the same conflict without changing either field.
+Use the previous owner's winning token to assign new tasks to the losing
+build. Poll that build first for the new execution, then the winner for
+the original persisted execution. Both must complete on attempt one.
+
+All 15 Go controls and five each Rust→Rust, Rust→Go and Go→Rust passed.
+Both targets won (left 14, right 16). No Rust discrepancy was observed.
+The barrier synchronizes client calls and the graceful replacement follows
+the acknowledged commit. This does not establish crash recovery during an
+in-flight SQL transaction or multi-partition propagation. Matching run
+51848473457 passed the Rust tests, pinned reference and PostgreSQL, MySQL
+and SQLite backlog comparisons. Scanner behavior is unchanged.
+Full CI 51848366454 also passed on 65e1f053, including the service swaps and isolated Worker controls.
+
+## Matching loss inside an assignment transaction
+
+`wip/m4-rule-crash` combines 6df7d39d and ad92400a. Run Evals with
+`scenario=build_crash` and `iterations=5`. Code 9a3fda77 keeps the
+regular `build_handoff` graceful and uses the same concurrent writers,
+v1 compatibility sets and v2 assignment queues. No production hook is
+needed. Both Go and Rust issue the user-data update inside an explicit
+transaction before updating the reverse index.
+
+The crash comparison requires GitHub Actions, the fixture queue prefix,
+loopback PostgreSQL on 5432 as temporal and the exact temporal_baseline
+or temporal_rust_matching database. An AFTER UPDATE row trigger matches
+only that queue and a one-step version increment. A separate psql session
+holds advisory lock (4198,771). Require one granted lock, start the
+replacement using the winner's token, then require a waiting transaction
+on the same key and an outstanding RPC. Kill and reap only Matching,
+cancel the client request to prevent transparent retries, release the
+holder and remove the trigger and function. The DDL waits for the writer
+transaction to finish. Check the version, encoding, full data bytes and
+sorted build mappings against the snapshot taken before this write.
+The RPC error only establishes lack of acknowledgement. The SQL snapshot
+and the replacement owner's rule and token establish rollback.
+
+Actions 51856514725 job 160321339497 verified 30 SIGKILL rollbacks at
+version 2. Five iterations per side covered 15 Go controls and five each
+of Rust→Rust, Rust→Go and Go→Rust. The older seed token still failed.
+The interrupted update's token worked once, advanced SQL to version 3
+and then failed on replay. New tasks reached the retry target while the
+persisted workflow stayed assigned to the original winner. Both possible
+winners occurred. This covers PostgreSQL before commit, leaving commit
+acknowledgement loss and other SQL backends untested. No runtime change
+was needed and scanner defaults are unchanged.
+
+Also green on 9a3fda77 were graceful build_handoff 51858243750 (three
+iterations per side), Matching 51856517679 (6/6) and full CI 51856201345,
+including all 16 SDK combinations and eight isolated Worker comparisons.
+
+## Count-min sketch accuracy sampling (2026-12-25)
+
+CI 51860713230 on 36a7c754 reported 5753 vs 5001 in the distinct-key
+accuracy test. Both values include the test's +1 offset. With width 1000
+and six rows (including the shadow), 19 zero cells give a rounded linear
+count of 5752 using the formula in Go `service/matching/counter/cmsketch.go`.
+This is just beyond the 15% bound. Actions 51862161131 on isolated probe
+add7373f ran 30,000 independent trials per implementation. Pinned Go
+6f1263af exceeded the bound twice at 5000 keys (job 160339517653), and
+Rust twice with the original 5753 vs 5001 (job 160339517627). These are
+sample counts, not a guarantee about the probability of later failures.
+
+5469104f fixes key hashing and row seeds for the accuracy test only.
+Seeding StdRng alone leaves RandomState independent. All 16 fixtures must
+pass the original strict bound at every cardinality and the saturation
+check. Repeated keys must leave the estimate unchanged. A separate test
+checks the precise 19-zero case. Production hashing and estimation are
+unchanged. The probe workflow belongs only on wip/m4-sketch-repro.
+
+Both tests passed independently in CI job 160339728216 and Matching job
+160341646303 on 5469104f. Matching 51862250786 passed all six jobs,
+including the Go reference and PostgreSQL, MySQL and SQLite backlogs.
+
+## Integrated routing recovery and sketch checks (2026-12-26)
+
+983a0c4e combines 5cba9a7f, 83a1003f and 98f68135. The randomized stress
+workflow add7373f is absent. Matching 51871730470 passed all six jobs.
+Actions 51871733326 verified 30 pre-commit rollbacks at version 2, and
+51873532085 verified 30 graceful takeovers. Each scenario ran five
+iterations per side, totaling 15 Go controls and five each of Rust→Rust,
+Rust→Go and Go→Rust. Both left and right won graceful assignment races.
+Full CI 51871727582 passed on 983a0c4e including all eight Worker controls.
+
+## Lost assignment acknowledgment after commit (2026-12-26)
+
+Select `build_ack` with auto services. An in-memory gRPC relay forwards
+one replacement to the real Go Frontend. The fixture records its success
+and token privately, observes a one-version advance through an independent
+PostgreSQL connection and closes the relay before returning the response.
+The caller must receive Unavailable and no response. Matching is then
+killed and replaced, with a different PID and the expected executable.
+The replacement must expose the exact committed rule and token. Retrying
+the original request must fail with the precise stale-token error and
+leave the SQL row and reverse index unchanged. The queued workflow still
+reaches the original winner and the fresh one reaches the new target.
+
+On 86485088, Actions 51871942884 job 160370990322 verified all 30 losses
+at version 3 with the same ownership breakdown as above, 14 left and 16
+right winners. Full CI 51871917770 passed. This covers caller-side reply
+loss after Frontend success on PostgreSQL. It does not inject a database
+COMMIT transport failure or a Matching-to-Frontend disconnect. No server
+changes were required.
