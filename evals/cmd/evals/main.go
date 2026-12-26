@@ -200,6 +200,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "build_forward" || focus == "build_child" || focus == "build_fair" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"], focus)}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
+		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
