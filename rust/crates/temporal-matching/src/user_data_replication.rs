@@ -60,77 +60,112 @@ impl Engine {
         request: ApplyTaskQueueUserDataReplicationEventRequest,
         call: CallContext,
     ) -> Result<ApplyTaskQueueUserDataReplicationEventResponse> {
-        let namespaces = &self.services.queues.namespaces;
-        let namespace = namespaces.by_id(&request.namespace_id).await?;
-        let manager = self
-            .load_owner(&request.namespace_id, &request.task_queue)
-            .await?;
-        let incoming = request.user_data.unwrap_or_default();
-        let merge_enabled = keys::MATCHING_ENABLE_TASK_QUEUE_USER_DATA_REVISION_MERGE
-            .get(&self.config)
-            .value(namespace.name());
-        // Which of the removed build IDs still have workflows. Go looks that up while it holds the
-        // lock of the user data. Here the update starts over if the data has changed meanwhile.
-        let mut in_use = BTreeMap::new();
-        loop {
-            let current = manager.user_data.latest_user_data().await?;
-            let current = current.as_ref().and_then(|d| d.data.clone());
-            for build_id in removed_build_ids(&current.unwrap_or_default(), &incoming) {
-                if in_use.contains_key(&build_id) {
-                    continue;
-                }
-                let exist = workflows_exist_for_build_id(
-                    &*self.services.visibility,
-                    namespace.id(),
-                    namespace.name(),
-                    &request.task_queue,
-                    &build_id,
-                )
-                .await?;
-                in_use.insert(build_id, exist);
+        let mut observation = crate::replication_events::root_info(
+            keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS
+                .get(&self.config)
+                .get(),
+            request.replication_info.as_ref(),
+            &self.services.queues.current_cluster,
+            &self.services.local_host,
+        );
+        let mut stage = "namespace_lookup";
+        let result: Result<_> = async {
+            let namespaces = &self.services.queues.namespaces;
+            let namespace = namespaces.by_id(&request.namespace_id).await?;
+            if let Some(info) = &mut observation {
+                namespace.name().clone_into(&mut info.namespace);
             }
-            let mut is_outdated = false;
-            let update = |current: &TaskQueueUserData| {
-                let removed = removed_build_ids(current, &incoming);
-                if removed.iter().any(|id| !in_use.contains_key(id)) {
-                    is_outdated = true;
-                    return Ok(Change::Unmodified);
-                }
-                let mut revive = removed;
-                revive.retain(|id| in_use[id]);
-                let merged = merge(current, &incoming, &revive, merge_enabled, |build_id| {
-                    tracing::info!(
-                        namespace = namespace.name(),
-                        task_queue = request.task_queue,
-                        build_id = build_id.id,
-                        "Revived build ID while applying replication event"
-                    );
-                    let time = &*self.services.queues.time;
-                    revived(build_id, self.services.cluster_id, time)
-                });
-                for conflict in &merged.conflicts {
-                    self.record_conflict(&namespace, &request.task_queue, conflict, merged.reason);
-                }
-                Ok(Change::Update {
-                    data: merged.data,
-                    // The other clusters believe that the build IDs are gone.
-                    replicate: !revive.is_empty(),
-                })
-            };
-            // Without the limit of task queues per build ID, so that the change always applies.
-            let options = UpdateOptions {
-                source: "ApplyTaskQueueUserDataReplicationEvent",
-                replication_info: request.replication_info.clone(),
-                ..Default::default()
-            };
-            manager
-                .user_data
-                .update(options, call.deadline, update)
+            stage = "partition_load";
+            let manager = self
+                .load_owner(&request.namespace_id, &request.task_queue)
                 .await?;
-            if !is_outdated {
-                return Ok(ApplyTaskQueueUserDataReplicationEventResponse {});
+            let incoming = request.user_data.unwrap_or_default();
+            let merge_enabled = keys::MATCHING_ENABLE_TASK_QUEUE_USER_DATA_REVISION_MERGE
+                .get(&self.config)
+                .value(namespace.name());
+            // Which of the removed build IDs still have workflows. Go looks that up while it holds the
+            // lock of the user data. Here the update starts over if the data has changed meanwhile.
+            let mut in_use = BTreeMap::new();
+            loop {
+                stage = "build_id_revival_visibility_check";
+                let current = manager.user_data.latest_user_data().await?;
+                let current = current.as_ref().and_then(|d| d.data.clone());
+                for build_id in removed_build_ids(&current.unwrap_or_default(), &incoming) {
+                    if in_use.contains_key(&build_id) {
+                        continue;
+                    }
+                    let exist = workflows_exist_for_build_id(
+                        &*self.services.visibility,
+                        namespace.id(),
+                        namespace.name(),
+                        &request.task_queue,
+                        &build_id,
+                    )
+                    .await?;
+                    in_use.insert(build_id, exist);
+                }
+                let mut is_outdated = false;
+                let update = |current: &TaskQueueUserData| {
+                    let removed = removed_build_ids(current, &incoming);
+                    if removed.iter().any(|id| !in_use.contains_key(id)) {
+                        is_outdated = true;
+                        return Ok(Change::Unmodified);
+                    }
+                    let mut revive = removed;
+                    revive.retain(|id| in_use[id]);
+                    let merged = merge(current, &incoming, &revive, merge_enabled, |build_id| {
+                        tracing::info!(
+                            namespace = namespace.name(),
+                            task_queue = request.task_queue,
+                            build_id = build_id.id,
+                            "Revived build ID while applying replication event"
+                        );
+                        let time = &*self.services.queues.time;
+                        revived(build_id, self.services.cluster_id, time)
+                    });
+                    for conflict in &merged.conflicts {
+                        self.record_conflict(
+                            &namespace,
+                            &request.task_queue,
+                            conflict,
+                            merged.reason,
+                        );
+                    }
+                    Ok(Change::Update {
+                        data: merged.data,
+                        // The other clusters believe that the build IDs are gone.
+                        replicate: !revive.is_empty(),
+                    })
+                };
+                // Without the limit of task queues per build ID, so that the change always applies.
+                let options = UpdateOptions {
+                    source: "ApplyTaskQueueUserDataReplicationEvent",
+                    replication_info: observation
+                        .clone()
+                        .or_else(|| request.replication_info.clone()),
+                    ..Default::default()
+                };
+                stage = "update_user_data";
+                manager
+                    .user_data
+                    .update(options, call.deadline, update)
+                    .await?;
+                if !is_outdated {
+                    return Ok(ApplyTaskQueueUserDataReplicationEventResponse {});
+                }
             }
         }
+        .await;
+        if let Some(info) = observation {
+            crate::replication_events::root_apply(
+                &info,
+                &request.namespace_id,
+                &request.task_queue,
+                stage,
+                result.as_ref().err(),
+            );
+        }
+        result
     }
 
     fn record_conflict(

@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      telemetry:
+        type: boolean
+        default: false
+        description: Compare handler metrics with pinned Go
   workflow_call:
     inputs:
       selected:
@@ -26,7 +31,7 @@ env:
 
 jobs:
   affected:
-    if: ${{ !inputs.selected }}
+    if: ${{ !inputs.selected && !inputs.telemetry }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-matching temporal-streambatcher temporal-worker-versioning
@@ -85,6 +90,7 @@ jobs:
 
   # Go and Rust backlogs that own the same queue in turn.
   backlog:
+    if: ${{ !inputs.telemetry }}
     name: backlog on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -125,3 +131,34 @@ jobs:
       - name: Summarize
         if: always()
         run: grep -E 'INTEROP|--- (PASS|FAIL|SKIP)' test.log | tee -a "$GITHUB_STEP_SUMMARY"
+
+  telemetry:
+    if: github.event_name == 'workflow_dispatch' && inputs.telemetry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture pinned Go handler metrics and exercise event settings
+        working-directory: go
+        run: |
+          export MATCHING_REFERENCE="$RUNNER_TEMP/reference.json"
+          echo "MATCHING_REFERENCE=$MATCHING_REFERENCE" >> "$GITHUB_ENV"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/service/matching/telemetry_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/reference_test.go.txt" > "$RUNNER_TEMP/overlay.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/matching ./service/matching/workers -run '^Test(MatchingTelemetryReference|NexusHandlersEmitClientNameMetric|TaskQueueUserDataReplication|WorkerConfigEvent|WorkerMetricsEventInterval|EmitWorkerMetricsEvent)'
+          test -s "$MATCHING_REFERENCE"
+      - name: Compare Rust Matching with captured Go counters and defaults
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test -p temporal-matching matching_telemetry -- --nocapture
+          cargo clippy -p temporal-matching --all-targets -- -D warnings
