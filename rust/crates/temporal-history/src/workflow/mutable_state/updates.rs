@@ -215,6 +215,14 @@ impl MutableState {
         }
         if !request_id.is_empty() {
             self.attach_request_id(request_id, event.event_type(), event.event_id);
+            if event.event_id == super::BUFFERED_EVENT_ID
+                && self.stores_update_callbacks()
+                && !callbacks.is_empty()
+                && let Some(index) = self.history.last_buffered_event_index()
+                && let Some(info) = self.execution_state.request_ids.get_mut(request_id)
+            {
+                info.buffered_event_position = index + 1;
+            }
         }
         Ok(())
     }

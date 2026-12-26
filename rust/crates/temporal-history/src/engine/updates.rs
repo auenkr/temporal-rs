@@ -75,19 +75,19 @@ async fn add_to_matching(
     Ok(())
 }
 
-/// Finds or admits the update. The second value is a workflow task to send to Matching.
+/// Finds or admits the update, returning a speculative task or an attachment write.
 async fn admit(
     state: &mut MutableState,
     registry: &Registry,
     events: &EventLoader,
     id: &str,
     request: &UpdateRequest,
-) -> Result<(Arc<Update>, Option<AddWorkflowTaskRequest>)> {
+) -> Result<(Arc<Update>, Option<AddWorkflowTaskRequest>, bool)> {
     if !state.is_running() {
         // The same request gets the same answer after the end of the workflow.
         let update = registry.find(&StoredUpdates { state, events }, id).await;
         let closed = || Error::not_found("workflow execution already completed");
-        return Ok((update.ok_or_else(closed)?, None));
+        return Ok((update.ok_or_else(closed)?, None, false));
     }
     if state.is_paused() {
         return Err(ServiceError::failed_precondition(
@@ -112,29 +112,32 @@ async fn admit(
     if !request.completion_callbacks.is_empty() && state.stores_update_callbacks() {
         let update = registry.find(&StoredUpdates { state, events }, id).await;
         let pending = registry.in_flight_callbacks()?;
-        if let Some(update) = update {
-            if update.is_completed()
+        if let Some(update) = update
+            && (update.is_completed()
                 || state.has_update_attachment(id, &request.request_id)?
                 || pending
                     .iter()
-                    .any(|item| item.update_id == id && item.request_id == request.request_id)
-            {
-                return Ok((update, None));
-            }
-            return Err(Error::NotPorted("additional update callback registration"));
+                    .any(|item| item.update_id == id && item.request_id == request.request_id))
+        {
+            return Ok((update, None, false));
         }
-        if !pending.is_empty() {
-            return Err(Error::NotPorted("concurrent update callback registration"));
-        }
-        state.validate_update_registration(request)?;
+        state.validate_update_registration(request, &pending)?;
     }
     let (update, existed) = registry
         .find_or_create(&StoredUpdates { state, events }, id)
         .await?;
-    if existed {
-        return Ok((update, None));
-    }
     let mut effects = WriteEffects::default();
+    if existed {
+        let written = update.attach_callbacks(
+            request,
+            &mut WithEffects {
+                state,
+                effects: &mut effects.0,
+            },
+        )?;
+        effects.0.apply();
+        return Ok((update, None, written));
+    }
     update.admit(
         request,
         &mut WithEffects {
@@ -149,7 +152,7 @@ async fn admit(
     } else {
         Some(schedule_speculative(state)?)
     };
-    Ok((update, task))
+    Ok((update, task, false))
 }
 
 fn is_concurrent_limit(error: &Error) -> bool {
@@ -282,7 +285,7 @@ impl WorkflowApi {
             update_id: id.to_owned(),
         };
         let normal_queue = state.execution_info().task_queue.clone();
-        let (update, task) = match admit(state, registry, &events, id, &request).await {
+        let (update, task, written) = match admit(state, registry, &events, id, &request).await {
             Ok(admitted) => admitted,
             Err(error) => {
                 // Any other error drops the workflow from the cache, and its updates with it.
@@ -292,7 +295,11 @@ impl WorkflowApi {
                 return Err(error);
             }
         };
-        lease.release()?;
+        if written {
+            self.persist_update(&shard, lease).await?;
+        } else {
+            lease.release()?;
+        }
         if let Some(task) = task {
             self.dispatch_speculative(shard.as_ref(), client, task, normal_queue)
                 .await;

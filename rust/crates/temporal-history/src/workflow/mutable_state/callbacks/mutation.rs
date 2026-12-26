@@ -424,9 +424,10 @@ impl MutableState {
         if !self.chasm_nodes.keys().any(|p| p.starts_with("Callbacks#")) {
             return Ok(());
         }
-        let callbacks = self.checked_callbacks()?;
+        let mut callbacks = self.checked_callbacks()?;
+        callbacks.retain(|path, _| path.starts_with("Callbacks#"));
         if self.new_chasm_root.is_some()
-            || !self.chasm_updates.is_empty()
+            || (!self.chasm_updates.is_empty() && !self.chasm_nodes.contains_key("Updates"))
             || callbacks
                 .values()
                 .any(|cb| cb.status() != CallbackStatus::Standby)

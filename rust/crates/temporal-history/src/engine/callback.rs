@@ -158,7 +158,9 @@ impl WorkflowApi {
         let reference = if update {
             Reference::RequestIdRef(RequestIdReference {
                 request_id: cb.request_id.clone(),
-                event_type: EventType::WorkflowExecutionUpdateAccepted as i32,
+                event_type: state
+                    .update_attachment_type(&outbound.info.path[1], &cb.request_id)?
+                    .unwrap_or(EventType::WorkflowExecutionUpdateAccepted as i32),
             })
         } else if execution
             .request_ids
