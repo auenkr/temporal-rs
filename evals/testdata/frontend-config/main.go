@@ -6,6 +6,7 @@ import (
 
 	wci "go.temporal.io/auto-scaled-workers/wci/client"
 	provider "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+	"go.temporal.io/server/common/dynamicconfig"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -19,4 +20,5 @@ func main() {
 		panic(err)
 	}
 	fmt.Printf("\n%s:\n  - value: true\n%s:\n  - value: [%q]\n", wci.WorkerControllerEnabled.Key(), wci.WorkerControllerEnabledComputeProviders.Key(), fixture.GetType())
+	fmt.Printf("%s:\n  - value: true\n", dynamicconfig.SendRawHistoryBetweenInternalServices.Key())
 }
