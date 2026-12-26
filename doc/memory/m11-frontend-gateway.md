@@ -34,3 +34,31 @@ The remaining Go peers stay running. The passing comparison checks:
 The run also checked gateway Rust formatting and the new Go probe formatting.
 It does not establish signed JWT role mapping, namespace-specific quotas,
 all gateway routes, or all response fields. The host guard was not relaxed.
+
+## Signed role controls across HTTP and gRPC
+
+Branch `wip/m11-frontend-roles` preserves the gateway branch and includes M5
+trace base `599b071fb`. Actions **51995734130** passed on
+`9eb841731a146fc9e42298e74c91d1e263565e60` using `frontend-trace.yml`,
+`scenario=frontend_roles`, `strict=false`. The report-only inventory setting
+does not relax the scenario assertions. Each side uses a separate PostgreSQL
+database and swaps only Frontend. Stop the system Worker before enabling
+authorization, keep History and Matching in Go, and use the default mapper
+and authorizer with a fresh temporary public JWKS per side. Private keys and
+five-minute bearer tokens stay in the evals process, outside reports.
+
+Each side ran 27 decisions on port 7233 and the same 27 via HTTP on 7243:
+10 allowed and 17 denied per transport. Namespace A readers can describe,
+writers can also start workflows, and admins can also update the namespace.
+All three roles were denied every operation in B. A B reader had the reverse
+read boundary. System admin registered both namespaces, exercised all three
+operations in B and terminated every successful start by its returned run ID.
+Check the returned namespace name and updated description, and require
+PermissionDenied or HTTP 403/code 7 with `Request unauthorized.` on denials.
+
+Artifact `frontend-trace` 17930448150 includes listener proofs and client
+traces. Six WorkflowService methods had paired OK statuses, including setup
+and cleanup. HTTP decisions are in the job log, not the gRPC inventory.
+The missing-method and wrong-window controls passed. No additional production
+gap was demonstrated. This does not cover JWKS rotation, custom claims,
+other services' role requirements, or audit of denied operations' storage.

@@ -190,7 +190,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}
 	env := &scenarios.Env{Cluster: c}
-	if os.Getenv("EVALS_SCENARIO") != "frontend_gateway" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_gateway" && focus != "frontend_roles" {
 		env, err = scenarios.SetupNamespace(ctx, c, namespace)
 		if err != nil {
 			return fmt.Errorf("set up scenarios: %w", err)
@@ -204,6 +204,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	selected := scenarios.All
 	if os.Getenv("EVALS_SCENARIO") == "frontend_reporting" {
 		selected = []scenarios.Scenario{{Name: "frontend_reporting", Once: true, Run: frontendReporting}}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_roles" {
+		selected = []scenarios.Scenario{{Name: "frontend_roles", Run: frontendRoles}}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_gateway" {
 		selected = []scenarios.Scenario{{Name: "frontend_gateway", Run: func(ctx context.Context, env *scenarios.Env) error {

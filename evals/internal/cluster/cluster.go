@@ -419,12 +419,15 @@ func tail(s string, n int) string {
 	return s
 }
 
-func (c *Cluster) GatewayFrontend(ctx context.Context, config string, auth bool) error {
+func (c *Cluster) GatewayFrontend(ctx context.Context, config string, auth bool, keys string) error {
 	previous := c.cfg.Env
 	defer func() { c.cfg.Env = previous }()
 	c.cfg.Env = append(append([]string{}, previous...), "DYNAMIC_CONFIG_FILE_PATH="+config)
 	if auth {
 		c.cfg.Env = append(c.cfg.Env, "TEMPORAL_AUTH_AUTHORIZER=default", "TEMPORAL_AUTH_CLAIM_MAPPER=default")
+		if keys != "" {
+			c.cfg.Env = append(c.cfg.Env, "TEMPORAL_JWT_KEY_SOURCE1=file://"+keys)
+		}
 	}
 	return c.SwapQuotaFrontend(ctx, c.cfg.Impl["frontend"])
 }
