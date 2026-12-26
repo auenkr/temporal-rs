@@ -70,6 +70,10 @@ func frontendRoles(ctx context.Context, env *scenarios.Env) error {
 	defer conn.Close()
 	service := wf.NewWorkflowServiceClient(conn)
 	first, second := "roles-a-"+uuid.NewString(), "roles-b-"+uuid.NewString()
+	lifecycle := os.Getenv("EVALS_SCENARIO") == "frontend_lifecycle"
+	if lifecycle {
+		first, second = "lifecycle-primary", "lifecycle-secondary"
+	}
 	identities := map[string]string{}
 	for name, permission := range map[string]string{
 		"reader": first + ":read", "writer": first + ":write", "admin": first + ":admin",
@@ -86,6 +90,11 @@ func frontendRoles(ctx context.Context, env *scenarios.Env) error {
 		identities[name] = "Bearer " + signed
 	}
 	system := metadata.AppendToOutgoingContext(ctx, "authorization", identities["system"])
+	if lifecycle {
+		admin := metadata.AppendToOutgoingContext(ctx, "authorization", identities["admin"])
+		reader := metadata.AppendToOutgoingContext(ctx, "authorization", identities["reader"])
+		return frontendLifecycle(system, admin, reader, service, first, second)
+	}
 	for _, namespace := range []string{first, second} {
 		_, err := service.RegisterNamespace(system, &wf.RegisterNamespaceRequest{
 			Namespace: namespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
