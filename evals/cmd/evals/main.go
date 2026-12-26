@@ -339,7 +339,23 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if scenario.Once && os.Getenv("EVALS_SCENARIO") != scenario.Name {
 			n = 1
 		}
+		// Publish the window atomically to concurrent Matching clients, including restarted peers.
+		dir := os.Getenv("MATCHING_TRACE_DIR")
+		window := filepath.Join(dir, "window")
+		if dir != "" {
+			if err := os.WriteFile(window+".tmp", []byte(scenario.Name), 0600); err != nil {
+				return err
+			}
+			if err := os.Rename(window+".tmp", window); err != nil {
+				return err
+			}
+		}
 		s := runScenario(ctx, env, scenario, n)
+		if dir != "" {
+			if err := os.Remove(window); err != nil {
+				return err
+			}
+		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
 	}
