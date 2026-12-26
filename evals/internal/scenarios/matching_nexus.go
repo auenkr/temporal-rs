@@ -93,7 +93,7 @@ func (probe nexusMatchingProbe) endpoints(ctx context.Context) error {
 		return fmt.Errorf("stale page: %v", err)
 	}
 	changed, err := probe.ListNexusEndpoints(ctx, &matching.ListNexusEndpointsRequest{PageSize: 10, Wait: true, LastKnownTableVersion: first.TableVersion})
-	if err != nil || changed.GetTableVersion() != first.TableVersion+1 || len(changed.Entries) != 2 {
+	if err != nil || changed.GetTableVersion() != first.TableVersion+1 || len(changed.Entries) != 2 || !proto.Equal(changed.Entries[0], updated.Entry) || !proto.Equal(changed.Entries[1], second.Entries[0]) {
 		return fmt.Errorf("endpoint change: %v %v", changed, err)
 	}
 	for _, id := range ids {
@@ -104,6 +104,10 @@ func (probe nexusMatchingProbe) endpoints(ctx context.Context) error {
 		if _, err := probe.DeleteNexusEndpoint(ctx, remove); status.Code(err) != codes.NotFound {
 			return fmt.Errorf("duplicate delete: %v", err)
 		}
+	}
+	empty, err := probe.ListNexusEndpoints(ctx, &matching.ListNexusEndpointsRequest{PageSize: 10})
+	if err != nil || empty.GetTableVersion() != changed.TableVersion+2 || len(empty.Entries) != 0 {
+		return fmt.Errorf("endpoint table after deletes: %v %v", empty, err)
 	}
 	return nil
 }
@@ -152,7 +156,7 @@ func (probe nexusMatchingProbe) dispatch(ctx context.Context, kind, timeout stri
 	call, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	request := &nexuspb.Request{
-		Header:  map[string]string{"operation-timeout": timeout, "test": kind},
+		Header: map[string]string{"operation-timeout": timeout, "test": kind},
 		Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{
 			Service: "service", Operation: "operation", RequestId: uuid.NewString(),
 		}},
