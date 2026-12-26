@@ -474,8 +474,8 @@ async fn archive_task_guards_on_shard() {
         assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
         if visibility {
             assert!(error.to_string().contains("visibility archival"));
-            let provider = temporal_persistence::archival::VisibilityProvider::register(&target)
-                .unwrap();
+            let provider =
+                temporal_persistence::archival::VisibilityProvider::register(&target).unwrap();
             run.api = run.api.with_visibility_provider(provider);
             std::fs::write(&records, b"blocked").unwrap();
             assert!(run.api.archive_execution(&task, None).await.is_err());

@@ -96,9 +96,10 @@ impl ArchivePlan {
             if let Some(error) = error {
                 return Err(Error::unavailable(format!("visibility archival: {error}")));
             }
-            let duration = info.execution_time.as_ref().map_or(Duration::ZERO, |time| {
-                sub(close, time_value(Some(time)))
-            });
+            let duration = info
+                .execution_time
+                .as_ref()
+                .map_or(Duration::ZERO, |time| sub(close, time_value(Some(time))));
             let record = VisibilityRecord {
                 namespace_id: key.namespace_id,
                 namespace: namespace.name().into(),
