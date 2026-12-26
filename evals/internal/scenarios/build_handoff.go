@@ -148,18 +148,30 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		return err
 	}
 	if focus == "build_redirect" {
-		if err := race.verifyChain(ctx,e);err!=nil{return err}
-		for _,id:=range []string{race.winner,"bridge"}{
-			task,err:=poll(race.queue,id)
-			var newer *serviceerror.NewerBuildExists
-			if !errors.As(err,&newer)||!proto.Equal(serviceerror.ToStatus(newer).Proto(),serviceerror.ToStatus(serviceerror.NewNewerBuildExists("terminal")).Proto())||len(task.GetTaskToken())!=0{return fmt.Errorf("redirect poll %s expected terminal, got %v",id,err)}
+		if err := race.verifyChain(ctx, e); err != nil {
+			return err
 		}
-		if err:=deliver(race.queue,"terminal",queued,true);err!=nil{return fmt.Errorf("redirect persisted task: %w",err)}
-		if err:=race.removeBridge(ctx,e);err!=nil{return err}
-		updated,err:=start(race.queue)
-		if err!=nil{return err}
-		if err:=deliver(race.queue,"bridge",updated,true);err!=nil{return fmt.Errorf("after redirect deletion: %w",err)}
-		fmt.Printf("%s redirect %s via bridge to terminal, cycle rejected and deletion routed to bridge\n",next,race.winner)
+		for _, id := range []string{race.winner, "bridge"} {
+			task, err := poll(race.queue, id)
+			var newer *serviceerror.NewerBuildExists
+			if !errors.As(err, &newer) || !proto.Equal(serviceerror.ToStatus(newer).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("terminal")).Proto()) || len(task.GetTaskToken()) != 0 {
+				return fmt.Errorf("redirect poll %s expected terminal, got %v", id, err)
+			}
+		}
+		if err := deliver(race.queue, "terminal", queued, true); err != nil {
+			return fmt.Errorf("redirect persisted task: %w", err)
+		}
+		if err := race.removeBridge(ctx, e); err != nil {
+			return err
+		}
+		updated, err := start(race.queue)
+		if err != nil {
+			return err
+		}
+		if err := deliver(race.queue, "bridge", updated, true); err != nil {
+			return fmt.Errorf("after redirect deletion: %w", err)
+		}
+		fmt.Printf("%s redirect %s via bridge to terminal, cycle rejected and deletion routed to bridge\n", next, race.winner)
 		return nil
 	}
 	if focus != "build_ack" {
