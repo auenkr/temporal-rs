@@ -96,6 +96,12 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == heartbeat_graceful ]]; then
+  run_candidate rust_frontend frontend
+  run_candidate rust_matching matching
+  run_candidate rust_frontend_matching frontend matching
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
 if [[ ${EVALS_SCENARIO:-} == build_handoff ]]; then
   run_candidate rust_matching matching
