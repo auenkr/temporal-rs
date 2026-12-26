@@ -156,9 +156,46 @@ func TestMatchingDescribeParity(t *testing.T) {
 			normalizeDescribeStats(stats)
 		}
 		compare("legacy", legacy)
+		pollCtx, stopPoll := context.WithTimeout(ctx, 65*time.Second)
+		pollDone := make(chan error, 1)
+		go func() {
+			_, err := client.PollActivityTaskQueue(pollCtx, &matching.PollActivityTaskQueueRequest{
+				NamespaceId: id, PollerId: uuid.NewString(),
+				PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: namespace, TaskQueue: queue, Identity: "describe-worker"},
+			})
+			pollDone <- err
+		}()
+		activityPartition := &matching.DescribeTaskQueuePartitionRequest{
+			NamespaceId: id, TaskQueuePartition: &internalpb.TaskQueuePartition{TaskQueue: queue.Name, TaskQueueType: activity},
+			Versions: &queuepb.TaskQueueVersionSelection{Unversioned: true}, ReportPollers: true,
+		}
+		deadline = time.Now().Add(15 * time.Second)
+		for {
+			response, err := client.DescribeTaskQueuePartition(ctx, activityPartition)
+			check(err)
+			pollers := response.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetPollers()
+			if len(pollers) == 1 && pollers[0].Identity == "describe-worker" && pollers[0].LastAccessTime != nil {
+				pollers[0].LastAccessTime = nil
+				compare("activity-pollers", response)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing activity poller: %v", response)
+			}
+			select {
+			case err := <-pollDone:
+				t.Fatalf("poll ended early: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		activityPartition.ReportPollers = false
+		hidden, err := client.DescribeTaskQueuePartition(ctx, activityPartition)
+		check(err)
+		compare("hidden-pollers", hidden)
 		request.ApiMode = enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED
 		request.IncludeTaskQueueStatus, request.ReportConfig, request.ReportPollers = false, false, true
 		request.Versions = &queuepb.TaskQueueVersionSelection{Unversioned: true}
+		request.ReportTaskReachability = true
 		for index, types := range [][]enumspb.TaskQueueType{{workflow}, {workflow, activity}, {workflow, activity}} {
 			request.TaskQueueTypes = types
 			response, err := frontend.DescribeTaskQueue(ctx, request)
@@ -166,10 +203,15 @@ func TestMatchingDescribeParity(t *testing.T) {
 			for _, version := range response.VersionsInfo {
 				for _, info := range version.TypesInfo {
 					normalizeDescribeStats(info.Stats)
+					for _, poller := range info.Pollers {
+						poller.LastAccessTime = nil
+					}
 				}
 			}
 			compare(fmt.Sprintf("enhanced-%d", index), response)
 		}
+		stopPoll()
+		<-pollDone
 		check(direct.Close())
 	}
 }
