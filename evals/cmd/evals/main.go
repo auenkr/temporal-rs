@@ -195,6 +195,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "frontend_gateway" {
+		selected = []scenarios.Scenario{{Name: "frontend_gateway", Run: func(ctx context.Context, env *scenarios.Env) error {
+			return frontendGateway(ctx, env.Cluster, impl["frontend"])
+		}}}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
