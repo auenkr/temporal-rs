@@ -58,7 +58,7 @@ jobs:
       - name: Inventory pinned descriptors and build traced client
         working-directory: evals
         run: |
-          gofmt -d internal/scenarios/frontend_activity.go | tee "$RUNNER_TEMP/activity.diff"
+          gofmt -d internal/scenarios/frontend_activity*.go | tee "$RUNNER_TEMP/activity.diff"
           test ! -s "$RUNNER_TEMP/activity.diff"
           mkdir -p "$RESULTS"
           go mod download google.golang.org/grpc
@@ -89,6 +89,7 @@ jobs:
           if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
+            if [[ $scenario == frontend_activity ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-activity.yaml"; fi
             if [[ $scenario == frontend_reporting || $scenario == frontend_rollout ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-reporting.yaml"; fi
             if [[ $scenario == operator_lifecycle ]]; then
               export DYNAMIC_CONFIG="$RUNNER_TEMP/operator.yaml"
@@ -114,9 +115,12 @@ jobs:
                 grep '^ACTIVITY ' "$RUNNER_TEMP/$scenario-$side.txt" > "$dir/$side/terminal.txt"
                 grep -E '/(PauseActivity|UnpauseActivity|ResetActivity|UpdateActivityOptions|RecordActivityTaskHeartbeatById|RespondActivityTask(Completed|Failed|Canceled)ById)[[:space:]]' "$dir/$side/calls.tsv" | sort > "$dir/$side/activity.tsv"
                 test "$(awk '$3=="OK" {print $2}' "$dir/$side/activity.tsv" | sort -u | wc -l)" = 8
+                grep -E '/((Start|Describe|Poll|Pause|Unpause|Reset|RequestCancel|Terminate|Delete)ActivityExecution|UpdateActivityExecutionOptions|(List|Count)ActivityExecutions|RecordActivityTaskHeartbeat|RespondActivityTask(Failed|Canceled))[[:space:]]' "$dir/$side/calls.tsv" | sort -u > "$dir/$side/standalone.tsv"
+                test "$(awk '$3=="OK" {print $2}' "$dir/$side/standalone.tsv" | sort -u | wc -l)" = 15
               done
               diff -u "$dir/"{go,rust}/terminal.txt
               diff -u "$dir/"{go,rust}/activity.tsv
+              diff -u "$dir/"{go,rust}/standalone.tsv
             fi
           done
       - name: Compare exact method sets and run negative controls
