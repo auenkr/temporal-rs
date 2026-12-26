@@ -198,6 +198,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
+				if strings.HasPrefix(a.GetWorkflowId(), "plain-close-") {
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) == 0 {
+						return fmt.Errorf("invalid plain close batch")
+					}
+					fmt.Printf("plain close task=%d events=%d..%d\n", task.SourceTaskId, h.Events[0].EventId, h.Events[len(h.Events)-1].EventId)
+					if h.Events[0].EventId == 3 {
+						r.mixedLast.Store(task.SourceTaskId)
+						select {
+						case <-r.release:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				}
 				if os.Getenv("FORMER_PREFIX") != "" {
 					if strings.HasPrefix(a.GetWorkflowId(), "marker-") {
 						if r.disconnect != nil && r.gate.Load() {

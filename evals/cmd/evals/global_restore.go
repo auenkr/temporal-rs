@@ -37,6 +37,8 @@ import (
 type restoreCluster struct {
 	mysqlFixture          bool
 	siblingCheck          func() error
+	plainNamespace        string
+	plainClose            *commonpb.WorkflowExecution
 	reverse               *gapRelay
 	conflict              *signalConflict
 	gateway               *nexusTLSGateway
@@ -455,6 +457,11 @@ func globalRestore() (err error) {
 		if !relay.resetDropped.Load() || request == nil || run == nil || *request != *run {
 			return fmt.Errorf("missing raw reset recovery for the reset run")
 		}
+		if os.Getenv("PLAIN_CLOSE_GAP") == "true" {
+			if err := verifyPlainClose(ctx, active, standby); err != nil {
+				return err
+			}
+		}
 		fmt.Println("verified missing reset base recovered through reset run raw history (0,4)")
 		if standby.reverse != nil {
 			return nil
@@ -708,6 +715,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
 			if i == 2 && standby.reverse != nil && successor == "retry" {
+				if os.Getenv("PLAIN_CLOSE_GAP") == "true" {
+					if err := awaitRestore(ctx, "plain close held on shard 1", func(context.Context) error {
+						if standby.reverse.mixedLast.Load() == 0 {
+							return fmt.Errorf("waiting for delayed task start")
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
 				fmt.Println("reverse release after retry failback v11")
 				close(standby.reverse.release)
 				if os.Getenv("GAP_ORDER") == "restart" {
@@ -1160,7 +1177,16 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		return err
 	}
 	starter := failoverStarter{previous.workflow, previous.name, target.name}
-	_, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
+	req := smokeStartRequest(name)
+	plain := os.Getenv("PLAIN_CLOSE_GAP") == "true" && version == 2 && target.plainClose == nil
+	if plain {
+		ns, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+		if err != nil {
+			return err
+		}
+		req.WorkflowId = shardOnePrefixed(ns.NamespaceInfo.Id, "plain-close-")
+	}
+	run, history, err := workflowSmokeRequest(ctx, starter, target.workflow, name, target.httpPort, req)
 	if err != nil {
 		return err
 	}
@@ -1168,6 +1194,11 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		if event.Version != version {
 			return fmt.Errorf("event %d has version %d, want %d", event.EventId, event.Version, version)
 		}
+	}
+	if plain {
+		target.plainNamespace = name
+		target.plainClose = run
+		fmt.Printf("plain close workflow=%s run=%s shard=1 events=5 version=2\n", run.WorkflowId, run.RunId)
 	}
 	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
 	return nil
@@ -1204,4 +1235,33 @@ func (s failoverStarter) StartWorkflowExecution(ctx context.Context, req *wf.Sta
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+func verifyPlainClose(ctx context.Context, active, standby *restoreCluster) error {
+	return awaitRestore(ctx, "plain close retained and later reset acknowledged", func(ctx context.Context) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		var prior *historypb.History
+		for _, peer := range []*restoreCluster{active, standby} {
+			h, err := fullLocalHistory(local, peer.workflow, standby.plainNamespace, standby.plainClose)
+			if err != nil || len(h.GetEvents()) != 5 || h.Events[3].GetWorkflowTaskFailedEventAttributes().GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || h.Events[4].GetWorkflowTaskScheduledEventAttributes() == nil || (prior != nil && !proto.Equal(prior, h)) {
+				return fmt.Errorf("%s wrong plain close winner %v: %v", peer.name, h, err)
+			}
+			prior = h
+			state, err := adminservice.NewAdminServiceClient(peer.conn).DescribeMutableState(local, &adminservice.DescribeMutableStateRequest{Namespace: standby.plainNamespace, Execution: standby.plainClose})
+			branches := state.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories()
+			if err != nil || len(branches.GetHistories()) != 2 || branches.CurrentVersionHistoryIndex < 0 || branches.CurrentVersionHistoryIndex > 1 {
+				return fmt.Errorf("%s missing plain close fork %v: %v", peer.name, branches, err)
+			}
+			win, lose := branches.Histories[branches.CurrentVersionHistoryIndex].Items, branches.Histories[1-branches.CurrentVersionHistoryIndex].Items
+			if len(win) != 2 || win[0].EventId != 3 || win[0].Version != 2 || win[1].EventId != 5 || win[1].Version != 11 || len(lose) != 1 || lose[0].EventId != 5 || lose[0].Version != 2 {
+				return fmt.Errorf("%s unexpected plain close fork %v", peer.name, branches)
+			}
+		}
+		r := standby.reverse
+		fmt.Printf("plain close winner=3@2,5@11 retained=5@2 held=%d reset=%d ack=%d\n", r.mixedLast.Load(), r.resetID.Load(), r.cursor.Load())
+		if r.resetID.Load() <= r.mixedLast.Load() || r.cursor.Load() <= r.resetID.Load() {
+			return fmt.Errorf("waiting for reset acknowledgement")
+		}
+		return nil
+	})
 }

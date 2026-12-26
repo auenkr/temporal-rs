@@ -37,7 +37,10 @@ func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecution
 }
 
 func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string, httpPort int) (*commonpb.WorkflowExecution, *historypb.History, error) {
-	req := smokeStartRequest(namespace)
+	return workflowSmokeRequest(ctx, starter, client, namespace, httpPort, smokeStartRequest(namespace))
+}
+
+func workflowSmokeRequest(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string, httpPort int, req *workflowservice.StartWorkflowExecutionRequest) (*commonpb.WorkflowExecution, *historypb.History, error) {
 	id, queue := req.WorkflowId, req.TaskQueue
 	// Let the Go peers learn the new namespace and the new frontend join
 	// membership. Keep the same request ID across transient startup failures.
