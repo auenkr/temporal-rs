@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -102,6 +103,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
+	completion := os.Getenv("DELAYED_COMPLETION") == "true"
 	var winner *commonpb.WorkflowExecution
 	var prefix, committed, beforeDisconnect, partial *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
@@ -140,6 +142,13 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		if len(source.Events) != count || !proto.Equal(source, replica) {
 			return fmt.Errorf("history mismatch %s", run.RunId)
+		}
+		if count == 8 && completion {
+			if !proto.Equal(committed, replica) || (beforeDisconnect != nil && !proto.Equal(beforeDisconnect, replica)) {
+				return fmt.Errorf("delayed completion changed on replay %v", replica)
+			}
+			beforeDisconnect = replica
+			return nil
 		}
 		if count == 7 {
 			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, replica) {
@@ -213,6 +222,25 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
 				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
 			}
+			if completion {
+				commands := []*commandpb.Command{
+					{CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER, Attributes: &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "delayed-marker"}}},
+					{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}},
+				}
+				if _, err := b.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: delayed.Identity, Commands: commands}); err != nil {
+					return fmt.Errorf("complete delayed task: %w", err)
+				}
+				closed, err := fullLocalHistory(local, b.workflow, name, first)
+				if err != nil || len(closed.GetEvents()) != 8 || !proto.Equal(committed, &historypb.History{Events: closed.Events[:5]}) {
+					return fmt.Errorf("unexpected delayed completion %v: %v", closed, err)
+				}
+				done := closed.Events[5].GetWorkflowTaskCompletedEventAttributes()
+				mark := closed.Events[6].GetMarkerRecordedEventAttributes()
+				if done.GetScheduledEventId() != 2 || done.GetStartedEventId() != 5 || mark.GetMarkerName() != "delayed-marker" || mark.GetWorkflowTaskCompletedEventId() != 6 || closed.Events[7].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 6 {
+					return fmt.Errorf("wrong delayed task links %v", closed)
+				}
+				committed = closed
+			}
 			for i, event := range committed.Events {
 				if event.Version != 2 || event.EventId != int64(i+1) {
 					return fmt.Errorf("wrong source epoch or event ID %v", event)
@@ -220,6 +248,9 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			}
 		}
 		runs, count = runs[1:], 7
+		if completion {
+			count = 8
+		}
 	}
 	for _, run := range runs {
 		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {
