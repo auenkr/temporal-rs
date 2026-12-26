@@ -24,7 +24,29 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 	if err != nil {
 		panic(err)
 	}
+	var remote peer.Peer
+	add, record := args.(*AddWorkflowTaskRequest)
+	record = record && string(window) == "matching_hosts" && c.caller == "history"
+	if record {
+		opts = append(opts, grpc.Peer(&remote))
+	}
 	err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	if record {
+		addr := "unknown"
+		if remote.Addr != nil {
+			addr = remote.Addr.String()
+		}
+		f, openErr := os.OpenFile(c.dir+"/routes.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if openErr != nil {
+			panic(openErr)
+		}
+		if _, writeErr := f.WriteString(time.Now().UTC().Format(time.RFC3339Nano)+"\t"+add.GetTaskQueue().GetName()+"\t"+add.GetExecution().GetWorkflowId()+"\t"+addr+"\t"+status.Code(err).String()+"\n"); writeErr != nil {
+			panic(writeErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			panic(closeErr)
+		}
+	}
 	out, openErr := os.OpenFile(c.dir+"/calls.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if openErr != nil {
 		panic(openErr)
@@ -45,7 +67,7 @@ def overlay(tmp):
     text = source.read_text()
     constructor = 'return &matchingServiceClient{cc}'
     assert text.count(constructor) == 1 and text.count('c.cc.Invoke(') == 44
-    text = text.replace('import (', 'import (\n\t"os"', 1).replace(constructor, '''if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" {
+    text = text.replace('import (', 'import (\n\t"os"\n\t"time"\n\t"google.golang.org/grpc/peer"', 1).replace(constructor, '''if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" {
 		cc = tracedMatchingConn{cc, dir, os.Getenv("MATCHING_TRACE_CALLER")}
 	}
 	''' + constructor)
@@ -77,6 +99,16 @@ def report(results):
             assert path.startswith(PREFIX) and method in methods and scenario in names
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
+        if hosts:
+            destinations = collections.Counter()
+            delivered = set()
+            for row in (output / label / 'routes.tsv').read_text().splitlines():
+                timestamp, queue, wid, addr, code = row.split('\t')
+                if code == 'OK' and 'hosts-' in queue:
+                    destinations[addr] += 1
+                    delivered.add(wid)
+            print(label, 'successful History dispatches by peer', destinations, 'unique workflows', len(delivered))
+            assert set(destinations) == {'127.0.0.1:7235', '127.0.0.1:7335'} and len(delivered) == 144
         traces.append(calls)
     assert windows[0] == windows[1]
     go, rust = traces[:2]
