@@ -727,3 +727,31 @@ right winners. Full CI 51871917770 passed. This covers caller-side reply
 loss after Frontend success on PostgreSQL. It does not inject a database
 COMMIT transport failure or a Matching-to-Frontend disconnect. No server
 changes were required.
+
+## Routing recovery on 04cbaf5f (2026-12-26)
+
+`wip/m4-routing-main` merges 53231107 into 04cbaf5f at bc3c22d0.
+The temporary randomized sketch diagnostic add7373f stays isolated.
+Matching 51881901682 passed. Five iterations per side produced 30 graceful
+handoffs in 51885211353, 30 interrupted writes rolled back to version 2 in
+51883795976 and 30 committed writes recovered at version 3 after reply loss
+in 51881904585. These use the disposable single-partition PostgreSQL setup.
+Full CI 51881898669 passed on bc3c22d0 including all eight Worker controls.
+
+## Chained build-ID redirects across owners (2026-12-26)
+
+Select `build_redirect` with auto services and five iterations. Go's
+`task_queue_partition_manager.go` applies redirects at dispatch and loads
+upstream queues when polling the terminal build. Persist a task before
+adding winner → bridge → terminal. Replace Matching, read back both rules
+and their token, then try terminal → winner. Require FailedPrecondition
+with the pinned acyclic error and unchanged SQL data, version and index.
+Poll both upstream builds and require the full NewerBuildExists(terminal)
+status. Deliver the persisted workflow to terminal. Delete bridge's outgoing
+edge, reject the old token and deliver a fresh workflow to bridge.
+
+Actions 51882369412 job 160404509295 on 7c1179cb passed 15 Go controls
+and five each Rust→Rust, Rust→Go and Go→Rust. Left won 16 times and right
+14. Full CI 51882317924 passed. No service difference was observed for
+these single-partition graceful handoffs. Multi-partition forwarding and
+concurrent redirect edits during dispatch remain outside this comparison.
