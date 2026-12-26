@@ -24,7 +24,33 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 	if err != nil {
 		panic(err)
 	}
+	var identity string
+	var remote peer.Peer
+	if string(window) == "matching_arrivals" {
+		switch req := args.(type) {
+		case *AddWorkflowTaskRequest:
+			if c.caller == "history" && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "arrival-") {
+				identity = fmt.Sprintf("%s\t%s\t%d", req.Execution.WorkflowId, req.Execution.RunId, req.ScheduledEventId)
+			}
+		case interface{ GetPollerId() string }:
+			if c.caller == "evals" {
+				identity = req.GetPollerId()+"\t-\t0"
+			}
+		}
+	}
+	var start int64
+	if identity != "" {
+		opts = append(opts, grpc.Peer(&remote))
+		start = time.Now().UnixNano()
+	}
 	err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+	if identity != "" {
+		finish := time.Now().UnixNano()
+		attempts, openErr := os.OpenFile(c.dir+"/attempts.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if openErr != nil { panic(openErr) }
+		if _, writeErr := fmt.Fprintf(attempts, "%d\t%d\t%s\t%s\t%v\t%s\n", start, finish, identity, method, remote.Addr, status.Code(err)); writeErr != nil { panic(writeErr) }
+		if closeErr := attempts.Close(); closeErr != nil { panic(closeErr) }
+	}
 	out, openErr := os.OpenFile(c.dir+"/calls.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if openErr != nil {
 		panic(openErr)
@@ -45,13 +71,63 @@ def overlay(tmp):
     text = source.read_text()
     constructor = 'return &matchingServiceClient{cc}'
     assert text.count(constructor) == 1 and text.count('c.cc.Invoke(') == 44
-    text = text.replace('import (', 'import (\n\t"os"', 1).replace(constructor, '''if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" {
+    text = text.replace('import (', 'import (\n\t"os"\n\t"fmt"\n\t"strings"\n\t"time"\n\t"google.golang.org/grpc/peer"', 1).replace(constructor, '''if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" {
 		cc = tracedMatchingConn{cc, dir, os.Getenv("MATCHING_TRACE_CALLER")}
 	}
 	''' + constructor)
     copy = tmp / source.name
     copy.write_text(text + WRAPPER)
     (tmp / 'matching.json').write_text(json.dumps({'Replace': {str(source): str(copy)}}))
+
+
+def arrivals(directory):
+    phases, stored, delivered = {}, collections.defaultdict(set), collections.Counter()
+    for line in (directory / 'arrivals.tsv').read_text().splitlines():
+        timestamp, key, run, state, *fields = line.split('\t')
+        if key == 'phase':
+            phases[state] = int(timestamp)
+        elif state == 'stored':
+            stored[key, run].add(tuple(fields))
+        else:
+            assert state == 'delivered'
+            delivered[key, run] += 1
+    assert phases['signal'] < phases['draining'] < phases['exited']
+    assert len(stored) == 64 and set(stored) == set(delivered) and set(delivered.values()) == {1}
+    adds, polls = collections.defaultdict(list), collections.defaultdict(list)
+    for line in (directory / 'attempts.tsv').read_text().splitlines():
+        start, end, key, run, event, method, address, code = line.split('\t')
+        attempt = (int(start), int(end), address, code)
+        if method.endswith('/AddWorkflowTask'):
+            assert (key, run) in stored and len(stored[key, run]) == 1
+            assert event == next(iter(stored[key, run]))[0]
+            adds[key, run].append(attempt)
+        elif method.startswith(PREFIX + 'Poll'):
+            polls[method, key].append(attempt)
+    assert set(adds) == set(stored) and len(polls) == 6
+    counts = collections.Counter()
+    for (key, run), attempts in adds.items():
+        phase = key.split('-')[1]
+        counts[phase] += 1
+        first = min(attempts)[0]
+        assert sum(item[3] == 'OK' for item in attempts) == 1, (key, attempts)
+        if phase == 'before':
+            assert first < phases['signal']
+        elif phase == 'during':
+            assert phases['draining'] <= first < phases['exited']
+        else:
+            assert first >= phases['exited']
+    assert counts == {'before': 48, 'during': 8, 'after': 8}
+    for key, attempts in polls.items():
+        first, *middle, retry = sorted(attempts)
+        assert first[2:] == ('127.0.0.1:7335', 'OK') and first[1] >= phases['signal'], (key, attempts)
+        assert retry[2:] == ('127.0.0.1:7235', 'OK') and retry[0] >= phases['exited']
+        if middle:
+            assert phases['draining'] <= first[0] < phases['exited']
+            assert len(middle) == 1 and middle[0][0] >= phases['exited'] and middle[0][3] == 'Unavailable'
+        else:
+            assert first[0] < phases['signal']
+    print(directory.name, 'acknowledged and delivered', counts, 'Add retries', sum(map(len, adds.values())) - len(adds),
+          'destinations', collections.Counter((key.split('-')[1], item[2], item[3]) for (key, run), attempts in adds.items() for item in attempts))
 
 
 def report(results):
@@ -64,7 +140,7 @@ def report(results):
     assert len(methods) == 44
     output = results / 'trace'
     force = os.environ.get('EVALS_SCENARIO') == 'matching_force'
-    hosts = focus in ('matching_hosts', 'matching_eviction')
+    hosts = focus in ('matching_hosts', 'matching_eviction', 'matching_arrivals')
     traces = []
     windows = []
     for label in ['baseline', 'rust_matching'] + (['go_rust', 'rust_go'] if hosts else []):
@@ -85,6 +161,8 @@ def report(results):
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
         traces.append(calls)
+        if focus == 'matching_arrivals':
+            arrivals(output / label)
     assert windows[0] == windows[1]
     go, rust = traces[:2]
     observed = set(go) | set(rust)
@@ -163,6 +241,11 @@ def report(results):
                 for method in ('PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue'):
                     assert calls[method][focus, 'evals', 'OK'] == 2, method
                 assert calls['CancelOutstandingPoll'][focus, 'evals', 'OK'] == 3
+            if focus == 'matching_arrivals':
+                for method in ('PollWorkflowTaskQueue', 'PollActivityTaskQueue', 'PollNexusTaskQueue'):
+                    assert calls[method][focus, 'evals', 'OK'] == 4, method
+                    assert calls[method][focus, 'evals', 'Unavailable'] == 1, method
+                assert calls['CancelOutstandingPoll'][focus, 'evals', 'OK'] == 6
         return
     if force:
         for calls in traces:

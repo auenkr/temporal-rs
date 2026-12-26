@@ -27,11 +27,12 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
-		return e.matchingHosts(ctx, peer, scenario == "matching_eviction")
+		return e.matchingHosts(ctx, peer, scenario)
 	}}
 }
 
-func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool) error {
+func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, scenario string) error {
+	arrivals := scenario == "matching_arrivals"
 	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
 	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -143,13 +144,22 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	const total = 48
 	var runs []client.WorkflowRun
-	for range total {
+	submit := func(phase string) error {
 		wid := uuid.NewString()
+		if arrivals {
+			wid = "arrival-" + phase + "-" + wid
+		}
 		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: 5 * time.Minute}, completeWorkflow, wid)
 		if err != nil {
 			return err
 		}
 		runs = append(runs, run)
+		return nil
+	}
+	for range total {
+		if err := submit("before"); err != nil {
+			return err
+		}
 	}
 	if err := eventually(ctx, 30*time.Second, func() error { return inspect(total) }); err != nil {
 		return err
@@ -159,7 +169,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		return err
 	}
 	var polls []evictionPoll
-	if graceful {
+	if scenario != "matching_hosts" {
 		bounded, cancel := context.WithTimeout(ctx, 40*time.Second)
 		defer cancel()
 		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_NEXUS} {
@@ -188,7 +198,13 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			default:
 			}
 		}
-		if err := peer.StopService("matching"); err != nil {
+		if arrivals {
+			more, err := drainArrivals(bounded, peer, second, polls, submit)
+			if err != nil {
+				return err
+			}
+			polls = append(polls, more...)
+		} else if err := peer.StopService("matching"); err != nil {
 			return err
 		}
 		for _, poll := range polls {
@@ -234,12 +250,26 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}); err != nil {
 		return err
 	}
-	after, err := matchingRows(ctx, id, name, runs)
-	if err != nil {
-		return err
+	if arrivals {
+		for range 8 {
+			if err := submit("after"); err != nil {
+				return err
+			}
+		}
 	}
-	if before != after {
-		return fmt.Errorf("persisted backlog changed across takeover")
+	if err := eventually(ctx, 30*time.Second, func() error {
+		after, err := matchingRows(ctx, id, name, runs)
+		if err != nil {
+			return err
+		}
+		for _, row := range strings.Split(before, "\n") {
+			if !strings.Contains("\n"+after+"\n", "\n"+row+"\n") {
+				return fmt.Errorf("persisted backlog changed across takeover")
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	w := worker.New(e.Client, name, worker.Options{})
 	w.RegisterWorkflow(completeWorkflow)
@@ -253,6 +283,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		}
 		if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 1); err != nil {
 			return err
+		}
+		if arrivals {
+			if err := recordArrival(run.GetID(), run.GetRunID(), "delivered"); err != nil {
+				return err
+			}
 		}
 	}
 	fmt.Println("delivered after owner loss", len(runs))
@@ -295,6 +330,11 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 		info := task.GetData()
 		if info.GetNamespaceId() != ns || info.GetRunId() == "" || pending[info.WorkflowId] != info.RunId {
 			return "", fmt.Errorf("wrong or duplicate task %v", info)
+		}
+		if strings.HasPrefix(info.WorkflowId, "arrival-") {
+			if err := recordArrival(info.WorkflowId, info.RunId, fmt.Sprintf("stored\t%d\t%d\t%d", info.ScheduledEventId, part, task.TaskId)); err != nil {
+				return "", err
+			}
 		}
 		delete(pending, info.WorkflowId)
 		counts[part]++

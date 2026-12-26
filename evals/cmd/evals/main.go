@@ -198,7 +198,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
-	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "matching_hosts" || scenario == "matching_eviction" {
+	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "matching_hosts" || scenario == "matching_eviction" || scenario == "matching_arrivals" {
 		peerImpl := getenv("MATCHING_PEER", cluster.Go)
 		peer, err := c.StartMatchingPeer(peerImpl)
 		if err != nil {
@@ -453,6 +453,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "matching_arrivals" {
+		dynamicConfig, err = filepath.Abs("config/matching-arrivals.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
 	}
