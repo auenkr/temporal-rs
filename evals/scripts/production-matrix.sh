@@ -96,6 +96,10 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ -n ${MATCHING_TRACE_DIR:-} ]]; then
+  run_candidate rust_matching matching
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
 if [[ ${EVALS_SCENARIO:-} == build_handoff || ${EVALS_SCENARIO:-} == matching_dispatch ]]; then
   run_candidate rust_matching matching
