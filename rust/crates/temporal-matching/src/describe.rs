@@ -337,9 +337,6 @@ impl Engine {
     }
 
     /// The pollers and statistics by build ID and task type.
-    ///
-    /// If one is missing in the cache, all are fetched again. Go then adds them to those that were
-    /// in the cache, which counts tasks twice; this does not.
     async fn describe_build_ids(
         &self,
         manager: &Manager,
@@ -355,24 +352,24 @@ impl Engine {
         if versions.unversioned {
             requested.push(String::new());
         }
-        let cached = requested
-            .iter()
-            .map(|build_id| {
-                let types = desc.task_queue_types.iter().map(|&task_type| {
-                    match manager.cached(&key(build_id, task_type)) {
-                        Some(Described::Queue(queue)) => Some((task_type, queue)),
-                        _ => None,
-                    }
-                });
-                Some((build_id.clone(), types.collect::<Option<BTreeMap<_, _>>>()?))
-            })
-            .collect::<Option<BTreeMap<_, _>>>();
-        if let Some(cached) = cached {
-            return Ok(cached);
+        let mut result = BTreeMap::<String, BTreeMap<i32, Arc<PhysicalTaskQueueInfo>>>::new();
+        let mut missing = false;
+        'lookup: for build_id in requested {
+            let types = result.entry(build_id.clone()).or_default();
+            for &task_type in &desc.task_queue_types {
+                let cached = manager.cached(&key(&build_id, task_type));
+                let Some(Described::Queue(queue)) = cached else {
+                    missing = true;
+                    break 'lookup;
+                };
+                types.insert(task_type, queue);
+            }
+        }
+        if !missing {
+            return Ok(result);
         }
 
         let queue = manager.partition.task_queue();
-        let mut found = BTreeMap::<String, BTreeMap<i32, PhysicalTaskQueueInfo>>::new();
         for &task_type in &desc.task_queue_types {
             for id in 0..manager.partition_count() {
                 let request = DescribeTaskQueuePartitionRequest {
@@ -389,24 +386,19 @@ impl Engine {
                     .await?;
                 for (build_id, info) in response.versions_info_internal {
                     let info = info.physical_task_queue_info.unwrap_or_default();
-                    let types = found.entry(build_id).or_default();
-                    merge_queue(types.entry(task_type).or_default(), info);
+                    let types = result.entry(build_id).or_default();
+                    let aggregate = Arc::make_mut(types.entry(task_type).or_default());
+                    if !desc.report_stats {
+                        aggregate.task_queue_stats = None;
+                    }
+                    merge_queue(aggregate, info);
                 }
             }
         }
-        let mut result: BTreeMap<_, BTreeMap<_, _>> = requested
-            .into_iter()
-            .map(|build_id| (build_id, BTreeMap::new()))
-            .collect();
-        for (build_id, types) in found {
-            let types = types.into_iter().map(|(task_type, info)| {
-                let info = Arc::new(info);
-                let cached = Described::Queue(info.clone());
-                manager.put_cached(key(&build_id, task_type), cached);
-                (task_type, info)
-            });
-            let types = types.collect::<BTreeMap<_, _>>();
-            result.entry(build_id).or_default().extend(types);
+        for (build_id, types) in &result {
+            for (&task_type, info) in types {
+                manager.put_cached(key(build_id, task_type), Described::Queue(info.clone()));
+            }
         }
         Ok(result)
     }
