@@ -1,5 +1,6 @@
 //! Matching queue leases in the Cassandra `tasks` and `tasks_v2` partitions.
 
+pub mod metadata;
 use std::sync::Arc;
 
 use async_trait::async_trait;
