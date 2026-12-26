@@ -1,0 +1,14 @@
+matching.enableFairness:
+  - value: true
+matching.fairnessPassDither:
+  - value: false
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1
+matching.updateAckInterval:
+  - value: 2s
+matching.taskDeleteInterval:
+  - value: 1s
+matching.maxTaskDeleteBatchSize:
+  - value: 1
