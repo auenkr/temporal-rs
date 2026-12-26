@@ -755,3 +755,35 @@ and five each Rust→Rust, Rust→Go and Go→Rust. Left won 16 times and right
 14. Full CI 51882317924 passed. No service difference was observed for
 these single-partition graceful handoffs. Multi-partition forwarding and
 concurrent redirect edits during dispatch remain outside this comparison.
+
+## Non-root redirect forwarding after Matching takeover (2026-12-26)
+
+`wip/m4-redirect-forward` integrates bf97edaa and 854a2ba3. Select
+`build_forward` with auto services and five iterations. The isolated
+config sets two read partitions and one write partition. History writes
+to root. A direct Matching poll addresses `/_sys/<queue>/1`, leaves
+ForwardedSource empty and has no fallback to a Frontend or root poll.
+Matching must forward that child poll to reach the root backlog. For each
+workflow ID, inspect `tasks` and `tasks_v2` and require a single matching
+row on `/_sys/<queue>/<padded URL-base64 of source build>#0`. The first
+workflow is checked before and after replacement. The fresh workflow gets
+its own check so a retained row from the first delivery cannot satisfy it.
+
+Read root and child via GetTaskQueueUserData. Compare complete versioned
+protobufs at version 2, version 4 after both additions, version 4 again
+on the new owner, then version 5 after deleting bridge → terminal. Use
+OnlyIfLoaded on the child after edits to exercise propagation to a live
+partition. Both upstream polls must name terminal in NewerBuildExists.
+The original workflow completes at terminal and a fresh one at bridge.
+Both require the expected workflow and run IDs and first delivery.
+
+On b7889817, Actions 51890671898 job 160431138390 passed 15 Go controls
+and five each Rust→Rust, Rust→Go and Go→Rust. Logs contain 90 storage
+observations, 120 matching user-data snapshots and 60 child deliveries,
+30 per target. No runtime difference was observed. This covers forwarding
+between partitions on one Matching process per owner. It does not exercise
+a network split between simultaneous Matching hosts or child writes.
+
+On the same code, full CI 51890629944 passed including the eight isolated
+Worker comparisons. Matching 51890674955 passed all six jobs. Original
+single-partition `build_redirect` 51892215047 passed all 18 takeovers.
