@@ -33,12 +33,16 @@ type shutdownProbe struct {
 }
 
 func newShutdownProbe(dir, window string) (*shutdownProbe, error) {
-	conn, err := grpc.NewClient(health["matching"].address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	address := health["matching"].address
+	if window == "matching_eviction" {
+		address = "127.0.0.1:7335"
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, err
 	}
 	probe := &shutdownProbe{dir: dir, window: window, conn: conn}
-	if os.Getenv("MATCHING_SHUTDOWN_CONTROL") == "true" {
+	if window != "matching_eviction" && os.Getenv("MATCHING_SHUTDOWN_CONTROL") == "true" {
 		probe.queue = &tq.TaskQueue{Name: "shutdown-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

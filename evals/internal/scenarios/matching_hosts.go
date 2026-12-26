@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"os"
 	"strings"
 	"time"
 
@@ -208,6 +209,17 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	peerClient := hosts[second]
 	lost := time.Now()
 	var polls []evictionPoll
+	var workers []*repollWorker
+	if graceful && os.Getenv("MATCHING_SDK_REPOLL") == "true" {
+		for index := 1; index <= 4; index++ {
+			probe, err := e.startRepoll(ctx, index, route, second)
+			if err != nil {
+				return err
+			}
+			defer probe.stop()
+			workers = append(workers, probe)
+		}
+	}
 	if graceful {
 		bounded, cancel := context.WithTimeout(ctx, 40*time.Second)
 		defer cancel()
@@ -259,6 +271,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
 		return err
+	}
+	for _, probe := range workers {
+		if err := probe.deliver(ctx, "survivor"); err != nil {
+			return err
+		}
 	}
 	for _, poll := range polls {
 		probe := poll.probe

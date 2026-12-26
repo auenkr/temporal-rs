@@ -51,6 +51,9 @@ def overlay(tmp):
 	''' + constructor)
     copy = tmp / source.name
     text += WRAPPER
+    if os.environ.get('EVALS_SCENARIO') == 'matching_eviction' and os.environ.get('MATCHING_SDK_REPOLL') == 'true':
+        from matching_repoll import instrument
+        text = instrument(text)
     if os.environ.get('EVALS_SCENARIO') == 'matching_hosts':
         from matching_routes import instrument
         text = instrument(text)
@@ -94,6 +97,9 @@ def report(results):
         if focus == 'matching_hosts':
             from matching_routes import report as route_report
             route_report(output / label)
+        if focus == 'matching_eviction' and os.environ.get('MATCHING_SDK_REPOLL') == 'true':
+            from matching_repoll import report as repoll_report
+            repoll_report(output / label)
         if focus == 'all':
             from matching_shutdown import report as shutdown_report
             shutdown_report(output / label)

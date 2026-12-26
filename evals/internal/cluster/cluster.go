@@ -308,12 +308,13 @@ func (c *Cluster) StopService(service string) error {
 		offset = info.Size()
 	}
 	var probe *shutdownProbe
-	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service == "matching" && os.Getenv("EVALS_SCENARIO") == "all" {
+	eviction := os.Getenv("MATCHING_SDK_REPOLL") == "true" && os.Getenv("EVALS_SCENARIO") == "matching_eviction" && filepath.Base(c.cfg.LogDir) == "peer"
+	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service == "matching" && (os.Getenv("EVALS_SCENARIO") == "all" || eviction) {
 		window, err := os.ReadFile(filepath.Join(dir, "window"))
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if string(window) == "restart_matching" || string(window) == "restart_matching_with_backlog" {
+		if string(window) == "restart_matching" || string(window) == "restart_matching_with_backlog" || eviction {
 			probe, err = newShutdownProbe(dir, string(window))
 			if err != nil {
 				return err
