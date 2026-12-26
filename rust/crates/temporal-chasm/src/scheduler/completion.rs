@@ -165,12 +165,23 @@ pub fn handle_completion(
             close_time: completion.close_time,
         });
     }
-    #[cfg(feature="eval-scheduler-chain")]
-    if buffer::supported(ctx.data(root)?,ctx.data(inv)?) && !ctx.data(inv)?.buffered_starts.iter().any(|b|b.run_id.is_empty() && b.attempt>0){
-        if let Some(next)=ctx.data_mut(inv)?.buffered_starts.iter_mut().find(|b|b.attempt==-1 || b.attempt==0){
-            next.attempt=0;
-            next.desired_time=completion.close_time;
-            buffer::schedule(ctx,inv)?;
+    #[cfg(feature = "eval-scheduler-chain")]
+    if buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+        && !ctx
+            .data(inv)?
+            .buffered_starts
+            .iter()
+            .any(|b| b.run_id.is_empty() && b.attempt > 0)
+    {
+        if let Some(next) = ctx
+            .data_mut(inv)?
+            .buffered_starts
+            .iter_mut()
+            .find(|b| b.attempt == -1 || b.attempt == 0)
+        {
+            next.attempt = 0;
+            next.desired_time = completion.close_time;
+            buffer::schedule(ctx, inv)?;
         }
     }
     let i = ctx.data_mut(inv)?;

@@ -83,8 +83,10 @@ pub fn initialize_migration(
         },
     )?;
     let inv = ctx.set_component(root, INVOKER, invoker.clone())?;
-    #[cfg(feature="eval-scheduler-chain")]
-    if buffer::supported(ctx.data(root)?,invoker) && buffer::fresh(invoker){buffer::schedule(ctx,inv)?;}
+    #[cfg(feature = "eval-scheduler-chain")]
+    if buffer::supported(ctx.data(root)?, invoker) && buffer::fresh(invoker) {
+        buffer::schedule(ctx, inv)?;
+    }
     ctx.set_component(inv, LOG, EventLog::default())?;
     let g = ctx.set_component(
         root,

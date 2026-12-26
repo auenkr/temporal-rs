@@ -43,7 +43,9 @@ pub(in crate::workflow::mutable_state) fn destination(state: &CallbackState) -> 
         Some(Variant::Nexus(nexus)) => {
             if cfg!(feature = "eval-scheduler-delivery")
                 && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-                && (state.request_id.starts_with("sched-auto-") || (cfg!(feature="eval-scheduler-chain") && state.request_id.starts_with("sched-buffer-")))
+                && (state.request_id.starts_with("sched-auto-")
+                    || (cfg!(feature = "eval-scheduler-chain")
+                        && state.request_id.starts_with("sched-buffer-")))
             {
                 return Ok(nexus.url.clone());
             }

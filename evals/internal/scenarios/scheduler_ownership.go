@@ -112,7 +112,7 @@ func replaceSchedulerOwner(ctx context.Context, env *Env, ns, id string, pending
 		if err != nil {
 			return err
 		}
-		if len(inv.BufferedStarts) != 1+len(deferred) || len(deferred)==1 && !proto.Equal(deferred[0],inv.BufferedStarts[1]) || !samePendingAction(pending, inv.BufferedStarts[0], recovery) {
+		if len(inv.BufferedStarts) != 1+len(deferred) || len(deferred) == 1 && !proto.Equal(deferred[0], inv.BufferedStarts[1]) || !samePendingAction(pending, inv.BufferedStarts[0], recovery) {
 			return fmt.Errorf("unexpected stale mutation %v", inv)
 		}
 		if err := singleSchedulerTarget(ctx, ns, id); err != nil {

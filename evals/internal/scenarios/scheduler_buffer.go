@@ -1,72 +1,185 @@
 package scenarios
 
 import (
-"context"
-"fmt"
-"time"
-"github.com/auenkr/temporal-rs/evals/internal/cluster"
-"github.com/google/uuid"
-commonpb "go.temporal.io/api/common/v1"
-enumspb "go.temporal.io/api/enums/v1"
-"go.temporal.io/sdk/converter"
-"go.temporal.io/sdk/worker"
-"go.temporal.io/sdk/workflow"
-schedulespb "go.temporal.io/server/api/schedule/v1"
-schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-"google.golang.org/protobuf/proto"
-"google.golang.org/protobuf/types/known/timestamppb"
+	"context"
+	"fmt"
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	"time"
 )
-func SchedulerBufferOne(original string) Scenario{return schedulerScenario(original,"scheduler_buffer_one")}
-func bufferedWorkflow(ctx workflow.Context, input string)(string,error){return input+":"+workflow.GetInfo(ctx).WorkflowExecution.ID,nil}
+
+func SchedulerBufferOne(original string) Scenario {
+	return schedulerScenario(original, "scheduler_buffer_one")
+}
+func bufferedWorkflow(ctx workflow.Context, input string) (string, error) {
+	return input + ":" + workflow.GetInfo(ctx).WorkflowExecution.ID, nil
+}
 
 // Carry three ordered manual triggers through migration with the target worker stopped.
-func checkBufferOne(ctx context.Context,env *Env,run func(string,func(schedulerpb.SchedulerServiceClient)error)error,seed *schedulerpb.CreateFromMigrationStateRequest,describe *schedulerpb.DescribeScheduleRequest,owner,recovery string)error{
-s:=seed.State.SchedulerState
-ns,id:=seed.NamespaceId,s.ScheduleId
-policy:=enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
-s.Schedule.Policies.OverlapPolicy=policy
-target:=s.Schedule.Action.GetStartWorkflow();target.WorkflowType.Name="completeWorkflow"
-dc:=converter.GetDefaultDataConverter();input,err:=dc.ToPayloads(id);if err!=nil{return err};target.Input=input
-var starts []*schedulespb.BufferedStart
-now:=time.Now().UTC().Truncate(time.Second)
-for n:=0;n<3;n++{t:=now.Add(time.Duration(n-3)*time.Second);at:=timestamppb.New(t);starts=append(starts,&schedulespb.BufferedStart{Manual:true,OverlapPolicy:policy,ActualTime:at,NominalTime:at,DesiredTime:at,RequestId:"sched-buffer-"+uuid.NewString(),WorkflowId:target.WorkflowId+"-"+t.Format(time.RFC3339)})}
-seed.State.InvokerState.BufferedStarts=starts
-var first,second string
-var done *schedulerpb.InvokerState
-env.Cluster.HoldSchedulerReply=true
-defer func(){env.Cluster.HoldSchedulerReply=false}()
-err=run(owner,func(c schedulerpb.SchedulerServiceClient)error{
-if _,err:=c.CreateFromMigrationState(ctx,seed);err!=nil{return err}
-var pending,waiting *schedulespb.BufferedStart
-if err:=eventually(ctx,40*time.Second,func()error{
-_,i,_,err:=schedulerCallbackRows(ctx,ns,id);if err!=nil{return err}
-if len(i.BufferedStarts)!=2{return fmt.Errorf("want two retained: %v",i)}
-a,b:=i.BufferedStarts[0],i.BufferedStarts[1]
-if a.RequestId!=starts[0].RequestId || a.Attempt!=1 || a.RunId!="" || b.RequestId!=starts[1].RequestId || b.Attempt!=-1 || b.RunId!=""{return fmt.Errorf("selection %v",i)}
-d,err:=env.Client.DescribeWorkflowExecution(ctx,a.WorkflowId,"");if err!=nil{return err};first=d.GetWorkflowExecutionInfo().GetExecution().GetRunId();if first=="" || !env.Cluster.SchedulerReplyHeld(a.RequestId,a.WorkflowId,first){return fmt.Errorf("waiting for first reply %v",i)}; pending,waiting=a,b;return singleSchedulerTarget(ctx,ns,id)
-});err!=nil{return err}
-if err:=pendingSchedulerTask(ctx,ns,id,true);err!=nil{return err}
-if err:=replaceSchedulerOwner(ctx,env,ns,id,pending,first,owner,recovery,waiting);err!=nil{return err}
-if err:=env.Cluster.ReleaseSchedulerReply();err!=nil{return err}
-return eventually(ctx,40*time.Second,func()error{_,i,_,err:=schedulerCallbackRows(ctx,ns,id);if err!=nil{return err};if len(i.BufferedStarts)!=2 || i.BufferedStarts[0].RunId!=first || !proto.Equal(i.BufferedStarts[1],waiting){return fmt.Errorf("waiting for first acknowledgment %v",i)};return singleSchedulerTarget(ctx,ns,id)})
-});if err!=nil{return err};env.Cluster.HoldSchedulerReply=false
-result:=func(n int)string{return id+":"+starts[n].WorkflowId}
-for phase,impl:=range []string{recovery,recovery,cluster.Go}{
-err=run(impl,func(c schedulerpb.SchedulerServiceClient)error{
-if phase==0{
-if err:=singleSchedulerTarget(ctx,ns,id);err!=nil{return err}
-w:=worker.New(env.Client,target.TaskQueue.Name,worker.Options{});w.RegisterWorkflowWithOptions(bufferedWorkflow,workflow.RegisterOptions{Name:"completeWorkflow"});if err:=w.Start();err!=nil{return err};defer w.Stop()
-if err:=wantResult(ctx,env.Client.GetWorkflow(ctx,starts[0].WorkflowId,first),result(0));err!=nil{return err}
-}
-if err:=eventually(ctx,45*time.Second,func()error{
-_,i,last,err:=schedulerCallbackRows(ctx,ns,id);if err!=nil{return err};want,err:=dc.ToPayload(result(1));if err!=nil{return err}
-if len(i.BufferedStarts)!=2 || !proto.Equal(last.Success,want) || last.Failure!=nil{return fmt.Errorf("completion %v last %v",i,last)}
-a,b:=i.BufferedStarts[0],i.BufferedStarts[1];if a.RunId!=first || b.RunId=="" || b.RunId==first || a.RequestId!=starts[0].RequestId || b.RequestId!=starts[1].RequestId || !proto.Equal(b.DesiredTime,a.GetCompleted().GetCloseTime()) || a.GetCompleted().GetStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.GetCompleted().GetStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || !a.HasCallback || !b.HasCallback{return fmt.Errorf("order %v",i)}
-if done!=nil && !proto.Equal(done.BufferedStarts[1],b){return fmt.Errorf("changed second action %v",i)};done=i;second=b.RunId;return schedulerTargetCount(ctx,ns,id,2)
-});err!=nil{return err}
-for n,rid:=range []string{first,second}{it:=env.Client.GetWorkflowHistory(ctx,starts[n].WorkflowId,rid,false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT);event,err:=it.Next();if err!=nil{return err};attrs:=event.GetWorkflowExecutionStartedEventAttributes();var last *commonpb.Payloads;if n==1{last,err=dc.ToPayloads(result(0));if err!=nil{return err}};if !proto.Equal(attrs.GetInput(),input)||!proto.Equal(attrs.GetLastCompletionResult(),last){return fmt.Errorf("unexpected history %d %v",n,attrs)}}
-if phase==2{d,err:=c.DescribeSchedule(ctx,describe);if err!=nil{return err};info:=d.GetFrontendResponse().GetInfo();if info.GetActionCount()!=2 || info.GetOverlapSkipped()!=1 || info.GetBufferSize()!=0 || len(info.GetRunningWorkflows())!=0 || len(info.GetRecentActions())!=2 || info.RecentActions[0].GetStartWorkflowResult().GetRunId()!=first || info.RecentActions[1].GetStartWorkflowResult().GetRunId()!=second{return fmt.Errorf("Go counts/order %v",info)}}
-fmt.Printf("scheduler buffer from=%s to=%s phase=%d first=%s second=%s executions=2 ordered=true payloads=true\n",owner,recovery,phase,first,second);return nil
-});if err!=nil{return fmt.Errorf("phase %d: %w",phase,err)}
-};return nil
+func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, owner, recovery string) error {
+	s := seed.State.SchedulerState
+	ns, id := seed.NamespaceId, s.ScheduleId
+	policy := enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
+	s.Schedule.Policies.OverlapPolicy = policy
+	target := s.Schedule.Action.GetStartWorkflow()
+	target.WorkflowType.Name = "completeWorkflow"
+	dc := converter.GetDefaultDataConverter()
+	input, err := dc.ToPayloads(id)
+	if err != nil {
+		return err
+	}
+	target.Input = input
+	var starts []*schedulespb.BufferedStart
+	now := time.Now().UTC().Truncate(time.Second)
+	for n := 0; n < 3; n++ {
+		t := now.Add(time.Duration(n-3) * time.Second)
+		at := timestamppb.New(t)
+		starts = append(starts, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
+	}
+	seed.State.InvokerState.BufferedStarts = starts
+	var first, second string
+	var done *schedulerpb.InvokerState
+	env.Cluster.HoldSchedulerReply = true
+	defer func() { env.Cluster.HoldSchedulerReply = false }()
+	err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+		if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
+			return err
+		}
+		var pending, waiting *schedulespb.BufferedStart
+		if err := eventually(ctx, 40*time.Second, func() error {
+			_, i, _, err := schedulerCallbackRows(ctx, ns, id)
+			if err != nil {
+				return err
+			}
+			if len(i.BufferedStarts) != 2 {
+				return fmt.Errorf("want two retained: %v", i)
+			}
+			a, b := i.BufferedStarts[0], i.BufferedStarts[1]
+			if a.RequestId != starts[0].RequestId || a.Attempt != 1 || a.RunId != "" || b.RequestId != starts[1].RequestId || b.Attempt != -1 || b.RunId != "" {
+				return fmt.Errorf("selection %v", i)
+			}
+			d, err := env.Client.DescribeWorkflowExecution(ctx, a.WorkflowId, "")
+			if err != nil {
+				return err
+			}
+			first = d.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+			if first == "" || !env.Cluster.SchedulerReplyHeld(a.RequestId, a.WorkflowId, first) {
+				return fmt.Errorf("waiting for first reply %v", i)
+			}
+			pending, waiting = a, b
+			return singleSchedulerTarget(ctx, ns, id)
+		}); err != nil {
+			return err
+		}
+		if err := pendingSchedulerTask(ctx, ns, id, true); err != nil {
+			return err
+		}
+		if err := replaceSchedulerOwner(ctx, env, ns, id, pending, first, owner, recovery, waiting); err != nil {
+			return err
+		}
+		if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
+			return err
+		}
+		return eventually(ctx, 40*time.Second, func() error {
+			_, i, _, err := schedulerCallbackRows(ctx, ns, id)
+			if err != nil {
+				return err
+			}
+			if len(i.BufferedStarts) != 2 || i.BufferedStarts[0].RunId != first || !proto.Equal(i.BufferedStarts[1], waiting) {
+				return fmt.Errorf("waiting for first acknowledgment %v", i)
+			}
+			return singleSchedulerTarget(ctx, ns, id)
+		})
+	})
+	if err != nil {
+		return err
+	}
+	env.Cluster.HoldSchedulerReply = false
+	result := func(n int) string { return id + ":" + starts[n].WorkflowId }
+	for phase, impl := range []string{recovery, recovery, cluster.Go} {
+		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
+			if phase == 0 {
+				if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+					return err
+				}
+				w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
+				w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "completeWorkflow"})
+				if err := w.Start(); err != nil {
+					return err
+				}
+				defer w.Stop()
+				if err := wantResult(ctx, env.Client.GetWorkflow(ctx, starts[0].WorkflowId, first), result(0)); err != nil {
+					return err
+				}
+			}
+			if err := eventually(ctx, 45*time.Second, func() error {
+				_, i, last, err := schedulerCallbackRows(ctx, ns, id)
+				if err != nil {
+					return err
+				}
+				want, err := dc.ToPayload(result(1))
+				if err != nil {
+					return err
+				}
+				if len(i.BufferedStarts) != 2 || !proto.Equal(last.Success, want) || last.Failure != nil {
+					return fmt.Errorf("completion %v last %v", i, last)
+				}
+				a, b := i.BufferedStarts[0], i.BufferedStarts[1]
+				if a.RunId != first || b.RunId == "" || b.RunId == first || a.RequestId != starts[0].RequestId || b.RequestId != starts[1].RequestId || !proto.Equal(b.DesiredTime, a.GetCompleted().GetCloseTime()) || a.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || !a.HasCallback || !b.HasCallback {
+					return fmt.Errorf("order %v", i)
+				}
+				if done != nil && !proto.Equal(done.BufferedStarts[1], b) {
+					return fmt.Errorf("changed second action %v", i)
+				}
+				done = i
+				second = b.RunId
+				return schedulerTargetCount(ctx, ns, id, 2)
+			}); err != nil {
+				return err
+			}
+			for n, rid := range []string{first, second} {
+				it := env.Client.GetWorkflowHistory(ctx, starts[n].WorkflowId, rid, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				event, err := it.Next()
+				if err != nil {
+					return err
+				}
+				attrs := event.GetWorkflowExecutionStartedEventAttributes()
+				var last *commonpb.Payloads
+				if n == 1 {
+					last, err = dc.ToPayloads(result(0))
+					if err != nil {
+						return err
+					}
+				}
+				if !proto.Equal(attrs.GetInput(), input) || !proto.Equal(attrs.GetLastCompletionResult(), last) {
+					return fmt.Errorf("unexpected history %d %v", n, attrs)
+				}
+			}
+			if phase == 2 {
+				d, err := c.DescribeSchedule(ctx, describe)
+				if err != nil {
+					return err
+				}
+				info := d.GetFrontendResponse().GetInfo()
+				if info.GetActionCount() != 2 || info.GetOverlapSkipped() != 1 || info.GetBufferSize() != 0 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 2 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != first || info.RecentActions[1].GetStartWorkflowResult().GetRunId() != second {
+					return fmt.Errorf("Go counts/order %v", info)
+				}
+			}
+			fmt.Printf("scheduler buffer from=%s to=%s phase=%d first=%s second=%s executions=2 ordered=true payloads=true\n", owner, recovery, phase, first, second)
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("phase %d: %w", phase, err)
+		}
+	}
+	return nil
 }

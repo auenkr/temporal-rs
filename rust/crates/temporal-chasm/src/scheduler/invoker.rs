@@ -29,8 +29,10 @@ pub(super) fn settled(i: &InvokerState) -> bool {
     i.cancel_workflows.is_empty()
         && i.terminate_workflows.is_empty()
         && i.buffered_starts.iter().all(|b| {
-            #[cfg(feature="eval-scheduler-chain")]
-            if buffer::manual(b) && b.run_id.is_empty() && (-1..=1).contains(&b.attempt){return true;}
+            #[cfg(feature = "eval-scheduler-chain")]
+            if buffer::manual(b) && b.run_id.is_empty() && (-1..=1).contains(&b.attempt) {
+                return true;
+            }
             (!b.run_id.is_empty() && (b.completed.is_some() || b.has_callback))
                 || (b.completed.is_some() && b.has_callback && b.attempt > 0)
         })

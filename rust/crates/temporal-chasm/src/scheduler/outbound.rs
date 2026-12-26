@@ -34,8 +34,13 @@ impl SideEffectTaskHandler for Execute {
         _: &TaskInvocation,
         _: &InvokerExecuteTask,
     ) -> Result<bool, ServiceError> {
-        let i=ctx.data(h)?;
-        if i.buffered_starts.iter().all(buffer::manual){return Ok(i.buffered_starts.iter().any(|b|b.attempt>0 && b.run_id.is_empty()));}
+        let i = ctx.data(h)?;
+        if i.buffered_starts.iter().all(buffer::manual) {
+            return Ok(i
+                .buffered_starts
+                .iter()
+                .any(|b| b.attempt > 0 && b.run_id.is_empty()));
+        }
         Ok(
             matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt>0 && b.run_id.is_empty() && b.completed.is_some() == b.has_callback),
         )
@@ -69,10 +74,14 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             .workflow_type
             .as_ref()
             .is_some_and(|t| t.name == "completeWorkflow")
-        && schedule
-            .policies
-            .as_ref()
-            .is_some_and(|p| p.overlap_policy == if s.schedule_id.starts_with("chain-buffer-"){ScheduleOverlapPolicy::BufferOne as i32}else{ScheduleOverlapPolicy::Skip as i32})
+        && schedule.policies.as_ref().is_some_and(|p| {
+            p.overlap_policy
+                == if s.schedule_id.starts_with("chain-buffer-") {
+                    ScheduleOverlapPolicy::BufferOne as i32
+                } else {
+                    ScheduleOverlapPolicy::Skip as i32
+                }
+        })
         && matches!(spec.interval.as_slice(),[i] if i.interval.is_some_and(|d|d.seconds==period && d.nanos==0) && i.phase.unwrap_or_default()==Default::default())
         && *spec
             == (ScheduleSpec {
@@ -87,8 +96,19 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
         return false;
     };
     if s.schedule_id.starts_with("chain-buffer-") {
-        let Some(i)=paused.invoker_state.as_mut() else{return false;};
-        if !buffer::supported(s,i) || !buffer::fresh(i) || !s.info.as_ref().is_some_and(|v|v.action_count==0) || paused.last_completion_result.as_ref().is_some_and(|l|l.failure.is_some() || l.success.is_some()){return false;}
+        let Some(i) = paused.invoker_state.as_mut() else {
+            return false;
+        };
+        if !buffer::supported(s, i)
+            || !buffer::fresh(i)
+            || !s.info.as_ref().is_some_and(|v| v.action_count == 0)
+            || paused
+                .last_completion_result
+                .as_ref()
+                .is_some_and(|l| l.failure.is_some() || l.success.is_some())
+        {
+            return false;
+        }
         i.buffered_starts.clear();
         return can_migrate(&paused);
     }
@@ -187,17 +207,35 @@ pub fn request(
     let invalid = || ServiceError::failed_precondition("invalid pending scheduler request");
     let s = ctx.data(root)?;
     let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
-    let i=ctx.data(inv)?;
-    if transfer && buffer::supported(s,i){
-        let mut ready=i.buffered_starts.iter().filter(|b|b.attempt>0 && b.run_id.is_empty());
-        let b=ready.next().ok_or_else(invalid)?;
-        if ready.next().is_some() || b.start_time.is_some() || b.completed.is_some() || b.has_callback || i.buffered_starts.iter().any(|a|!a.run_id.is_empty() && a.completed.is_none()){return Err(invalid());}
-        let reference=ComponentRef::root(ctx.execution_key().clone(),archetype());
-        let mut request=start_request(s,b,reference.serialize()).map_err(|e|ServiceError::internal(e.to_string()))?;
-        request.workflow_id_reuse_policy=temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
-        if let Some(last)=ctx.data_field(root,completion::LAST)?{
-            request.last_completion_result=last.success.clone().filter(|p|p!=&Default::default()).map(|p|temporal_proto::temporal::api::common::v1::Payloads{payloads:vec![p]});
-            request.continued_failure=last.failure.clone();
+    let i = ctx.data(inv)?;
+    if transfer && buffer::supported(s, i) {
+        let mut ready = i
+            .buffered_starts
+            .iter()
+            .filter(|b| b.attempt > 0 && b.run_id.is_empty());
+        let b = ready.next().ok_or_else(invalid)?;
+        if ready.next().is_some()
+            || b.start_time.is_some()
+            || b.completed.is_some()
+            || b.has_callback
+            || i.buffered_starts
+                .iter()
+                .any(|a| !a.run_id.is_empty() && a.completed.is_none())
+        {
+            return Err(invalid());
+        }
+        let reference = ComponentRef::root(ctx.execution_key().clone(), archetype());
+        let mut request = start_request(s, b, reference.serialize())
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        request.workflow_id_reuse_policy =
+            temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+        if let Some(last) = ctx.data_field(root, completion::LAST)? {
+            request.last_completion_result = last
+                .success
+                .clone()
+                .filter(|p| p != &Default::default())
+                .map(|p| temporal_proto::temporal::api::common::v1::Payloads { payloads: vec![p] });
+            request.continued_failure = last.failure.clone();
         }
         return Ok(request);
     }
