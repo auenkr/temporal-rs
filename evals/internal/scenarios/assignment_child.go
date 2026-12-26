@@ -20,20 +20,33 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Fairness levels sort by pass first. Priority levels have a zero pass.
+type childLevel struct {
+	pass, id int64
+}
+
+func (l childLevel) less(other childLevel) bool {
+	return l.pass < other.pass || l.pass == other.pass && l.id < other.id
+}
+
 // Read both stores for the entire fresh queue so extra rows cannot go unnoticed.
-func (c *redirectChild) stored(ctx context.Context, runs map[string]client.WorkflowRun) (string, [2]int, [2]int64, error) {
+func (c *redirectChild) stored(ctx context.Context, runs map[string]client.WorkflowRun, fair bool) (string, [2]int, [2]childLevel, error) {
 	var counts [2]int
-	var high [2]int64
-	rows, err := chainSQL(ctx, c.race.queue, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
- SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
- ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,2,3;`)
+	var high [2]childLevel
+	store := "priority"
+	if fair {
+		store = "fair"
+	}
+	rows, err := chainSQL(ctx, c.race.queue, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store,pass FROM (
+ SELECT task_queue_id,task_id,data,'priority' AS store,0 AS pass FROM tasks UNION ALL SELECT task_queue_id,task_id,data,'fair',pass FROM tasks_v2
+ ) t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0 ORDER BY 1,5,2;`)
 	if err != nil || rows == "" {
 		return "", counts, high, fmt.Errorf("missing stored tasks for %s (%v)", c.race.queue, err)
 	}
 	pending := maps.Clone(runs)
 	for _, row := range strings.Split(rows, "\n") {
 		fields := strings.Split(row, "|")
-		if len(fields) != 4 || fields[3] != "priority" {
+		if len(fields) != 5 || fields[3] != store {
 			return "", counts, high, fmt.Errorf("unexpected task row %q", row)
 		}
 		partition := 0
@@ -48,14 +61,19 @@ func (c *redirectChild) stored(ctx context.Context, runs map[string]client.Workf
 			return "", counts, high, fmt.Errorf("invalid task data for %s", fields[0])
 		}
 		id, err := strconv.ParseInt(fields[1], 10, 64)
+		pass, passErr := strconv.ParseInt(fields[4], 10, 64)
+		level := childLevel{pass, id}
+		if passErr != nil || pass != task.GetTaskPass() || fair && pass <= 0 || !high[partition].less(level) {
+			return "", counts, high, fmt.Errorf("unexpected %s level %v after %v, payload pass=%d", store, level, high[partition], task.GetTaskPass())
+		}
 		info := task.GetData()
 		run := pending[info.GetWorkflowId()]
-		if err != nil || id <= high[partition] || id != task.GetTaskId() || run == nil || info.GetRunId() != run.GetRunID() || info.GetNamespaceId() != c.namespaceID {
+		if err != nil || id <= 0 || id != task.GetTaskId() || run == nil || info.GetRunId() != run.GetRunID() || info.GetNamespaceId() != c.namespaceID {
 			return "", counts, high, fmt.Errorf("unexpected or duplicate task %s/%s on partition %d id %s", info.GetWorkflowId(), info.GetRunId(), partition, fields[1])
 		}
 		delete(pending, run.GetID())
 		counts[partition]++
-		high[partition] = id
+		high[partition] = level
 	}
 	if len(pending) != 0 {
 		return "", counts, high, fmt.Errorf("missing %d persisted tasks", len(pending))
@@ -69,28 +87,50 @@ func (c *redirectChild) storageKey(partition int) string {
 	return strings.ReplaceAll(c.namespaceID, "-", "") + hex.EncodeToString([]byte(name)) + "01"
 }
 
-func (c *redirectChild) ack(ctx context.Context, partition int, high int64) error {
+func (c *redirectChild) ack(ctx context.Context, partition int, high childLevel, fair bool) error {
+	// A migration probe can create metadata in both stores. Select the owning lease.
+	query := `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`
+	if fair {
+		query = `SELECT encode(data,'hex') FROM task_queues_v2 WHERE task_queue_id=decode(:'wid','hex');`
+	}
 	return eventually(ctx, 45*time.Second, func() error {
-		// A migration probe can create metadata in the other store even when all
-		// tasks are in the priority store. Read the lease that owns these rows.
-		row, err := chainSQL(ctx, c.storageKey(partition), `SELECT encode(data,'hex') FROM task_queues WHERE task_queue_id=decode(:'wid','hex');`)
+		row, err := chainSQL(ctx, c.storageKey(partition), query)
 		if err != nil {
 			return err
 		}
 		var info persistence.TaskQueueInfo
 		data, err := hex.DecodeString(row)
 		if err != nil || len(data) == 0 || proto.Unmarshal(data, &info) != nil {
-			return fmt.Errorf("expected one priority metadata row for partition %d, got %d hex characters", partition, len(row))
+			return fmt.Errorf("expected one matching metadata row for partition %d, got %d hex characters", partition, len(row))
 		}
-		if info.GetAckLevel() < high || info.GetApproximateBacklogCount() != 0 {
-			return fmt.Errorf("partition %d ack=%d want >=%d backlog=%d", partition, info.GetAckLevel(), high, info.GetApproximateBacklogCount())
+		ack := childLevel{id: info.GetAckLevel()}
+		if fair {
+			if len(info.Subqueues) == 0 || info.Subqueues[0].GetFairAckLevel() == nil {
+				return fmt.Errorf("missing fair ack for partition %d", partition)
+			}
+			level := info.Subqueues[0].GetFairAckLevel()
+			ack = childLevel{level.GetTaskPass(), level.GetTaskId()}
+			for i, sub := range info.Subqueues {
+				if sub.GetApproximateBacklogCount() != 0 {
+					return fmt.Errorf("partition %d subqueue %d backlog=%d", partition, i, sub.GetApproximateBacklogCount())
+				}
+			}
 		}
-		fmt.Printf("child queue=%s partition=%d ack=%d high=%d backlog=0\n", c.race.queue, partition, info.GetAckLevel(), high)
+		if ack.less(high) || info.GetApproximateBacklogCount() != 0 {
+			return fmt.Errorf("partition %d ack=%v want >=%v backlog=%d", partition, ack, high, info.GetApproximateBacklogCount())
+		}
+		if fair {
+			remaining, err := chainSQL(ctx, c.storageKey(partition), fmt.Sprintf(`SELECT count(*) FROM tasks_v2 WHERE task_queue_id=decode(:'wid','hex') AND (pass,task_id) > (%d,%d);`, ack.pass, ack.id))
+			if err != nil || remaining != "0" {
+				return fmt.Errorf("partition %d beyond fair ack %v: %s (%v)", partition, ack, remaining, err)
+			}
+		}
+		fmt.Printf("child queue=%s partition=%d fair=%t ack=%v high=%v backlog=0\n", c.race.queue, partition, fair, ack, high)
 		return nil
 	})
 }
 
-func childTakeover(ctx context.Context, e *Env, next string) error {
+func childTakeover(ctx context.Context, e *Env, next string, fair bool) error {
 	r, err := raceAssignment(ctx, e)
 	if err != nil {
 		return err
@@ -107,12 +147,16 @@ func childTakeover(ctx context.Context, e *Env, next string) error {
 	runs := make(map[string]client.WorkflowRun)
 	var before string
 	var counts [2]int
-	var high [2]int64
+	var high [2]childLevel
 	for len(runs) < 4 || counts[0] == 0 || counts[1] == 0 {
 		if len(runs) == 32 {
 			return fmt.Errorf("did not exercise both partitions: %v", counts)
 		}
-		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: r.queue, WorkflowExecutionTimeout: 5 * time.Minute}, "compat-fixture")
+		opts := client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: r.queue, WorkflowExecutionTimeout: 5 * time.Minute}
+		if fair {
+			opts.Priority.FairnessKey = fmt.Sprintf("tenant-%d", len(runs)%2)
+		}
+		run, err := e.Client.ExecuteWorkflow(ctx, opts, "compat-fixture")
 		if err != nil {
 			return err
 		}
@@ -120,7 +164,7 @@ func childTakeover(ctx context.Context, e *Env, next string) error {
 		if len(runs) >= 4 {
 			if err := eventually(ctx, 20*time.Second, func() error {
 				var readErr error
-				before, counts, high, readErr = c.stored(ctx, runs)
+				before, counts, high, readErr = c.stored(ctx, runs, fair)
 				return readErr
 			}); err != nil {
 				return err
@@ -134,7 +178,7 @@ func childTakeover(ctx context.Context, e *Env, next string) error {
 	if err := c.propagated(ctx, 2, false); err != nil {
 		return err
 	}
-	after, _, _, err := c.stored(ctx, runs)
+	after, _, _, err := c.stored(ctx, runs, fair)
 	if err != nil {
 		return err
 	}
@@ -168,8 +212,8 @@ func childTakeover(ctx context.Context, e *Env, next string) error {
 		}
 		delete(runs, run.GetID())
 	}
-	for partition, id := range high {
-		if err := c.ack(ctx, partition, id); err != nil {
+	for partition, level := range high {
+		if err := c.ack(ctx, partition, level, fair); err != nil {
 			return err
 		}
 	}
