@@ -82,3 +82,34 @@ MySQL and PostgreSQL backlog checks at the same SHA.
 This covers clean restart and peer join, not a kill during a pending request,
 Rust-only peer pairs, deployment ramping, or asynchronous external callbacks.
 No additional Matching behavior divergence appeared in this control.
+
+## Four Matching pairings and owner loss
+
+The extended `matching_nexus_hosts` runs against the unchanged Matching code
+at `16d877fc3efe2211df5d528a7e5c49ceca2276fe`. Actions 51944089050 passed
+all four pairs and 51944156415 passed the original three-iteration Nexus
+trace at `8f315f998523c6ca186d22095e5a4f3d42fa5e44`. Actions 51945805531
+passed the stricter interruption and queue-specific counter checks at
+`287987868e88ec841fe4ee82f1aa6c2a7c1153f7`.
+
+- Fresh PostgreSQL databases for Go/Go, Rust/Rust, Go/Rust and Rust/Go
+  (primary/peer). Check both `/proc` executable identities after the primary
+  restart. Both resolvers agree on opposite root/child placements for two
+  queues per pair. Other services remain pinned Go.
+- Before canceling a pending child poll, wait for exactly one root
+  `forwarded_per_tl` sample for that queue, partition 0, Nexus and
+  `PollWorkflowTaskQueue`. The namespace `forwarded` counter uses
+  `AddWorkflowTask` and role `matching`; require positive, not equal totals,
+  since unrelated forwarded work shares it. CancelOutstandingPoll returns
+  success and the pending poll ends without a response payload.
+- In each placement exercise both child dispatch and child poll. Cancel a
+  start dispatch after receipt of its worker token, require Canceled, dispatch
+  a separate cancel-operation payload over the same path, then expect NotFound
+  for the interrupted task's late completion. This checks eventual cleanup by
+  the next round trip, not synchronous cancellation across transport hops.
+- After the forwarding probes, update the external endpoint and SIGKILL its
+  verified owner (7235 in all four runs). The previous Aborted reader at 7335
+  must serve the exact version-2 entry, reject the stale write, and delete to
+  an empty version-3 table. Check a fresh external operation's HTTP input and
+  durable result before deletion. No rejoin, simultaneous owner loss during
+  dispatch, or async external callback is claimed. No runtime change needed.
