@@ -55,7 +55,8 @@ impl AdminHandler {
             }
             if changed {
                 *batch = serialize_events(&events)
-                    .map_err(|e| ServiceError::invalid_argument(e.to_string()))?.into();
+                    .map_err(|e| ServiceError::invalid_argument(e.to_string()))?
+                    .into();
             }
         }
         let response = self

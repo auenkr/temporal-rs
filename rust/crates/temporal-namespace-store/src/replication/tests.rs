@@ -640,19 +640,53 @@ async fn repair_keeps_local_rules_and_removed_peer_fences_delayed_addition() {
     let mut task = update(ID, "repair");
     let mut removal = task.clone();
     removal.config_version += 1;
-    removal.replication_config.as_mut().unwrap().clusters.retain(|c| c.cluster_name != "standby");
+    removal
+        .replication_config
+        .as_mut()
+        .unwrap()
+        .clusters
+        .retain(|c| c.cluster_name != "standby");
     assert!(f.executor.apply_mutation(&task, true, true).await.is_err());
     assert!(f.read("repair").await.is_none());
-    assert_eq!(f.executor.apply_mutation(&removal, true, true).await.unwrap(), ApplyOutcome::Created);
-    assert_eq!(f.executor.apply_mutation(&task, true, false).await.unwrap(), ApplyOutcome::NoOpStale);
+    assert_eq!(
+        f.executor
+            .apply_mutation(&removal, true, true)
+            .await
+            .unwrap(),
+        ApplyOutcome::Created
+    );
+    assert_eq!(
+        f.executor.apply_mutation(&task, true, false).await.unwrap(),
+        ApplyOutcome::NoOpStale
+    );
     let mut local = f.read("repair").await.unwrap();
-    assert_eq!(local.detail.replication_config.as_ref().unwrap().clusters, ["active"]);
-    local.detail.config.as_mut().unwrap().workflow_rules.insert("local".into(), WorkflowRule::default());
+    assert_eq!(
+        local.detail.replication_config.as_ref().unwrap().clusters,
+        ["active"]
+    );
+    local
+        .detail
+        .config
+        .as_mut()
+        .unwrap()
+        .workflow_rules
+        .insert("local".into(), WorkflowRule::default());
     local.notification_version = f.metadata.get_metadata().await.unwrap();
     f.metadata.update_namespace(&local).await.unwrap();
     task.config_version += 2;
-    assert_eq!(f.executor.apply_mutation(&task, true, false).await.unwrap(), ApplyOutcome::Applied);
+    assert_eq!(
+        f.executor.apply_mutation(&task, true, false).await.unwrap(),
+        ApplyOutcome::Applied
+    );
     let updated = f.read("repair").await.unwrap();
-    assert!(updated.detail.config.as_ref().unwrap().workflow_rules.contains_key("local"));
+    assert!(
+        updated
+            .detail
+            .config
+            .as_ref()
+            .unwrap()
+            .workflow_rules
+            .contains_key("local")
+    );
     assert_eq!(updated.detail.config_version, task.config_version);
 }
