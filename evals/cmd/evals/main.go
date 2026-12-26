@@ -191,7 +191,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "build_forward" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"], focus)}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
@@ -384,6 +384,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "build_forward" {
+		dynamicConfig, err = filepath.Abs("config/build-forward.yaml")
+	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
