@@ -62,14 +62,15 @@ for scenario, phases in windows.items():
             raise ValueError((name, calls[name] - calls[scenario + '/go'], calls[scenario + '/go'] - calls[name]))
     paired.update(calls[scenario + '/go'].keys() & calls[scenario + '/rust'].keys())
 
-for order in [('go', 'rust', 'go'), ('rust', 'go', 'rust')]:
+orders = [('go', 'go', 'go'), ('go', 'rust', 'go'), ('rust', 'go', 'rust')]
+for operation, order in [(op, owners) for op in ('Merge', 'Purge') for owners in orders]:
     for index, owner in enumerate(order):
-        name = f'admin_remote/dlq-{order[0]}-{index}/{owner}'
+        name = f'admin_remote/dlq-{operation.lower()}-{order[0]}-{order[1]}-{index}/{owner}'
         before, after = proofs[name]
         pid, exe, inode = before
         expected_calls = Counter({(prefix + 'GetDLQMessages', 'OK'): 1})
         if index == 0:
-            expected_calls[prefix + 'MergeDLQMessages', 'OK'] += 1
+            expected_calls[prefix + operation + 'DLQMessages', 'OK'] += 1
         if before != after or pid <= 0 or inode <= 0 or pid in processes or calls[name] != expected_calls:
             raise ValueError((name, proofs[name], calls[name]))
         processes.add(pid)

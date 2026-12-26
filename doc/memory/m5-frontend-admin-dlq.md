@@ -22,3 +22,22 @@ Six additional listener windows used fresh Frontend processes. The first owner m
 The merger determines visibility, not the reader. Two rows were hidden, not deleted, after Go merge. A Rust takeover does not recover them. Rust merge intentionally deletes only unchanged applied rows without advancing the ack, preserving visibility for both readers. These are passing regression checks for a known incompatibility, not evidence of identical durable behavior.
 
 No safe Frontend-only fix covers unmodified Go writers and readers. SQL allocates from the highest remaining row and starts at zero when empty. Matching Go's merge ack hides refills. Ignoring or silently resetting a persisted ack would change the meaning of saved bounds, permit replay, and cannot fix Go-only intervals. Keep the Rust safeguard. A general solution needs coordinated allocation and cursor semantics across writers and readers; even a monotonic allocator alone cannot repair stale page tokens or an unbounded purge. See [M8 ID reuse investigation](m8-namespace-replication.md#id-reuse-investigation) and [M3 Worker handoffs](m3-namespace-dlq-reuse.md). No production change, schema migration or automatic recovery was introduced. This run covers sequential Frontend replacement, not concurrent administration, Worker replacement or non-PostgreSQL stores.
+
+## All-Go control and read-only detection
+
+`t3/frontend-dlq-go-control` at `70b0d91aaa0d01ea4fc856e99d12cf3fe4bc1598` passed Actions `52007838744`, job `160802938390`, with the same selector and pin. Each of six independent cases used three fresh verified listeners, the same active PostgreSQL namespace queue throughout, and Go services other than the indicated Frontend. The all-Go cases used only Go Frontends from the initial write through the last read. The harness called pinned Go `NamespaceReplicationQueue.PublishToDLQ` directly, not a simulated SQL insert or a Worker failure. Its write observation reported IDs 0,1 before drain and 0,1,2 for each marked refill. The first owner drained through ID 1 before refill. No manually assigned IDs, cursor reset, cleanup or corrective write occurred between drain, refill and the three reads. Fixture cleanup between cases is destructive and confined to Actions.
+
+| First operation | Three successive Frontends | Ack | Returned IDs on each read | Hidden IDs |
+| --- | --- | --- | --- | --- |
+| Merge | Go → Go → Go | 1 | 2 | 0,1 |
+| Purge | Go → Go → Go | 1 | 2 | 0,1 |
+| Merge | Go → Rust → Go | 1 | 2 | 0,1 |
+| Purge | Go → Rust → Go | 1 | 2 | 0,1 |
+| Merge | Rust → Go → Rust | -1 | 0,1,2 | none |
+| Purge | Rust → Go → Rust | 1 | 2 | 0,1 |
+
+This is a pinned Go behavior independent of swapping. Only the Rust-first merge avoided it, starting with no prior ack. Do not claim transparent namespace DLQ refill support after Go merge or either purge, including an all-Go deployment. Switching binaries does not recover hidden rows. Queue V2 uses a different cursor; this finding is not about History DLQ jobs.
+
+`evals/scripts/namespace-dlq-visibility.sql` is a single PostgreSQL SELECT for the pinned JSON metadata format, separate from the destructive harness. Use a read-only role against the correct cluster's primary persistence database, not visibility. It reports metadata version, namespace ack, physical count, count at or below ack and the first/last such IDs without returning task payloads. No result means missing metadata, not a clean queue. All 18 checks compared metadata version, bytes, encoding, row IDs, encodings and payload bytes against the original refill snapshot; all were unchanged. The diagnostic returned `1|1|3|2|0|1` for hidden refills and `0|-1|3|0||` for the visible refill.
+
+The query detects rows excluded by a normal fresh listing at one snapshot. It cannot prove ID reuse by itself: generation is absent, and a bound can exceed the highest allocated ID. Proving reuse here required the writer observations, empty queue check and new payload markers. Zero hidden rows does not rule out earlier loss. If hidden rows exist, pause destructive administration, retain a consistent snapshot and correlate with enqueue and application records before any recovery decision. Do not automatically reset the ack, replay rows or reuse saved purge bounds. No runtime behavior or schema changes are part of this follow-up.

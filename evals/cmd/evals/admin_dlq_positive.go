@@ -100,13 +100,21 @@ func (fixture adminDLQFixture) seed(ctx context.Context, count int, marker strin
 	if marker != "" {
 		attrs.Info.Description = marker
 	}
-	for range count {
-		if err := fixture.queue.PublishToDLQ(ctx, &replication.ReplicationTask{
+	var ids []int64
+	for index := range count {
+		var observation persistence.NamespaceReplicationDLQWriteObservation
+		write := persistence.WithNamespaceReplicationDLQWriteObservation(ctx, &observation)
+		if err := fixture.queue.PublishToDLQ(write, &replication.ReplicationTask{
 			TaskType: server.REPLICATION_TASK_TYPE_NAMESPACE_TASK, Attributes: &replication.ReplicationTask_NamespaceTaskAttributes{NamespaceTaskAttributes: attrs},
 		}); err != nil {
 			return err
 		}
+		if observation.MessageID == nil || *observation.MessageID != int64(index) {
+			return fmt.Errorf("unexpected Go enqueue ID at index %d: %v", index, observation.MessageID)
+		}
+		ids = append(ids, *observation.MessageID)
 	}
+	fmt.Printf("Admin namespace Go PublishToDLQ refill=%t assigned=%v\n", marker != "", ids)
 	return nil
 }
 
@@ -171,14 +179,31 @@ func (fixture adminDLQFixture) positives(ctx context.Context, phase string) erro
 
 func adminDLQHandoffs(ctx context.Context, fixture adminDLQFixture) error {
 	const kind = server.DEAD_LETTER_QUEUE_TYPE_NAMESPACE
-	for _, order := range [][]string{{"go", "rust", "go"}, {"rust", "go", "rust"}} {
+	diagnostic, err := os.ReadFile("scripts/namespace-dlq-visibility.sql")
+	if err != nil {
+		return err
+	}
+	const snapshot = `SELECT version, data_encoding, encode(data,'hex'), message_id, message_encoding, encode(message_payload,'hex')
+FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY message_id`
+	for _, test := range []struct {
+		operation string
+		order     [3]string
+	}{
+		{"merge", [3]string{"go", "go", "go"}},
+		{"purge", [3]string{"go", "go", "go"}},
+		{"merge", [3]string{"go", "rust", "go"}},
+		{"purge", [3]string{"go", "rust", "go"}},
+		{"merge", [3]string{"rust", "go", "rust"}},
+		{"purge", [3]string{"rust", "go", "rust"}},
+	} {
 		ids, ack, err := fixture.stored(ctx)
 		if err != nil || ids != "" || ack != noAck {
 			return fmt.Errorf("expected fresh DLQ, rows=%q ack=%d: %v", ids, ack, err)
 		}
 		marker := "refill-" + uuid.NewString()
-		for index, owner := range order {
-			label := fmt.Sprintf("dlq-%s-%d", order[0], index)
+		var original string
+		for index, owner := range test.order {
+			label := fmt.Sprintf("dlq-%s-%s-%s-%d", test.operation, test.order[0], test.order[1], index)
 			binary := os.Getenv("GO_SERVER")
 			if owner == "rust" {
 				binary = os.Getenv("RUST_SERVER")
@@ -197,18 +222,27 @@ func adminDLQHandoffs(ctx context.Context, fixture adminDLQFixture) error {
 				if err := fixture.seed(ctx, 2, ""); err != nil {
 					return err
 				}
-				if _, err := client.MergeDLQMessages(ctx, &admin.MergeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1, MaximumPageSize: 10}); err != nil {
+				if test.operation == "purge" {
+					_, err = client.PurgeDLQMessages(ctx, &admin.PurgeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1})
+				} else {
+					_, err = client.MergeDLQMessages(ctx, &admin.MergeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1, MaximumPageSize: 10})
+				}
+				if err != nil {
 					return err
 				}
-				if owner == "go" {
+				if owner == "go" || test.operation == "purge" {
 					ack = 1
 				}
 				rows, storedAck, err := fixture.stored(ctx)
 				if err != nil || rows != "" || storedAck != ack {
-					return fmt.Errorf("%s after merge rows=%q ack=%d: %v", label, rows, storedAck, err)
+					return fmt.Errorf("%s after drain rows=%q ack=%d: %v", label, rows, storedAck, err)
 				}
 				if err := fixture.seed(ctx, 3, marker); err != nil {
 					return err
+				}
+				original, err = fixture.sql(ctx, snapshot)
+				if err != nil || original == "" {
+					return fmt.Errorf("%s missing refill snapshot: %v", label, err)
 				}
 			}
 			page, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10})
@@ -234,7 +268,19 @@ func adminDLQHandoffs(ctx context.Context, fixture adminDLQFixture) error {
 			if err != nil || rows != "0,1,2" || storedAck != ack {
 				return fmt.Errorf("%s after read rows=%q ack=%d: %v", label, rows, storedAck, err)
 			}
-			fmt.Printf("Admin %s owner=%s stored=%s ack=%d visible=%d hidden=%d\n", label, owner, rows, ack, len(page.ReplicationTasks), ack+1)
+			want := "1|1|3|2|0|1"
+			if ack == noAck {
+				want = "0|-1|3|0||"
+			}
+			result, err := fixture.sql(ctx, string(diagnostic))
+			if err != nil || result != want {
+				return fmt.Errorf("%s diagnostic %q want %q: %v", label, result, want, err)
+			}
+			current, err := fixture.sql(ctx, snapshot)
+			if err != nil || current != original {
+				return fmt.Errorf("%s changed refill or metadata: %v", label, err)
+			}
+			fmt.Printf("Admin %s owner=%s stored=%s ack=%d visible=%d diagnostic=%s unchanged=true\n", label, owner, rows, ack, len(page.ReplicationTasks), result)
 		}
 		if err := fixture.queue.RangeDeleteMessagesFromDLQ(ctx, noAck, 2); err != nil {
 			return err
