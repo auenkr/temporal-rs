@@ -1,7 +1,7 @@
 //! Cassandra cluster discovery and metadata, matching the Go partition-zero tables.
 use super::unavailable;
 use async_trait::async_trait;
-use scylla::{client::session::Session,response::query_result::QueryResult,statement::{PagingState, PagingStateResponse,unprepared::Statement},value::{CqlTimestamp,CqlValue,Row}};
+use scylla::{client::session::Session,response::query_result::QueryResult,response::{PagingState, PagingStateResponse},statement::unprepared::Statement,value::{CqlTimestamp,CqlValue,Row}};
 use std::{net::IpAddr,sync::Arc,time::Duration};
 use temporal_persistence::{DataBlob,PersistenceError,Result,store::ClusterMetadataStore,time,types::*};
 use uuid::Uuid;
@@ -12,7 +12,7 @@ impl CassandraCluster {
  async fn page(&self,sql:String,args:Vec<CqlValue>,size:i32,token:&[u8])->Result<(QueryResult,Vec<u8>)>{
  let mut statement=Statement::new(sql);
  if size>0 {statement.set_page_size(size);}
- let state=if token.is_empty(){PagingState::start()}else{PagingState::new_from_raw_bytes(token.to_vec())};
+ let state=if token.is_empty(){PagingState::start()}else{PagingState::new_from_raw_bytes(token)};
  let (rows,state)=self.session.query_single_page(statement,args,state).await.map_err(unavailable)?;
  let next=match state {PagingStateResponse::NoMorePages=>vec![],PagingStateResponse::HasMorePages{state}=>state.as_bytes_slice().map(|b|b.to_vec()).unwrap_or_default()};
  Ok((rows,next))
