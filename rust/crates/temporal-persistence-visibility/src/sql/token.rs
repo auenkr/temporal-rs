@@ -15,14 +15,14 @@ const MAX_CLOSE_TIME: Time = match Time::from_timestamp(253_402_300_799, 0) {
 #[serde(rename_all = "PascalCase", default)]
 pub struct PageToken {
     /// The largest datetime for open executions.
-    #[serde(serialize_with = "serialize")]
+    #[serde(alias = "closeTime", serialize_with = "serialize")]
     pub close_time: Time,
-    #[serde(serialize_with = "serialize")]
+    #[serde(alias = "startTime", serialize_with = "serialize")]
     pub start_time: Time,
-    #[serde(rename = "RunID")]
+    #[serde(rename = "RunID", alias = "runID", alias = "runId")]
     pub run_id: String,
     /// What `NOW()` means on all pages. Older servers do not set it.
-    #[serde(serialize_with = "serialize_option")]
+    #[serde(alias = "queryTime", serialize_with = "serialize_option")]
     pub query_time: Option<Time>,
 }
 
