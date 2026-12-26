@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use prost_reflect::{DescriptorPool, Kind};
 use prost_types::FieldMask;
+use temporal_common::go::strconv::quote;
 
 static POOL: LazyLock<Option<DescriptorPool>> =
     LazyLock::new(|| DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET).ok());
@@ -29,7 +30,9 @@ fn is_valid(path: &str, message: &str) -> bool {
 pub fn validate(mask: &FieldMask, message: &str) -> Result<(), String> {
     match mask.paths.iter().find(|path| !is_valid(path, message)) {
         Some(path) => Err(format!(
-            "proto: invalid path {path:?} for message {message:?}"
+            "proto: invalid path {} for message {}",
+            quote(path),
+            quote(message)
         )),
         None => Ok(()),
     }
@@ -83,6 +86,10 @@ mod tests {
         };
         validate(&[]).unwrap();
         validate(&["versioning_override", "priority.priority_key"]).unwrap();
+        assert_eq!(
+            validate(&["priority.\0\x07"]).unwrap_err(),
+            r#"proto: invalid path "priority.\x00\a" for message "temporal.api.workflow.v1.WorkflowExecutionOptions""#
+        );
         for path in ["", "foo", "priority.foo", "priority.priority_key.foo"] {
             let error = validate(&["priority", path]).unwrap_err();
             let expected = format!(
