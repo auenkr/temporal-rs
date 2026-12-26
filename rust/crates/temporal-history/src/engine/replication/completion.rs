@@ -10,8 +10,7 @@ use temporal_proto::temporal::api::history::v1::{
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
 pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
-    if events.len() != 3 || !closing_task(&events[0], &events[1], &events[2]) || batches.len() != 1
-    {
+    if batches.len() != 1 || !closing_task(events.iter()) {
         return false;
     }
     let [failed, scheduled] = batches[0].as_slice() else {
@@ -28,25 +27,41 @@ pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryE
         })
 }
 
-pub(crate) fn closing_task(
-    done: &HistoryEvent,
-    marker: &HistoryEvent,
-    close: &HistoryEvent,
-) -> bool {
-    done.event_type() == EventType::WorkflowTaskCompleted
-        && marker.event_type() == EventType::MarkerRecorded
-        && close.event_type() == EventType::WorkflowExecutionCompleted
-        && done.event_id > 1
-        && done.event_id.checked_add(1) == Some(marker.event_id)
-        && marker.event_id.checked_add(1) == Some(close.event_id)
-        && [done, marker, close]
-            .iter()
-            .all(|e| e.version == done.version && e.task_id > 0)
-        && WorkflowTaskCompletedEventAttributes::get(done)
-            .is_some_and(|a| a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0)
-        && MarkerRecordedEventAttributes::get(marker).is_some_and(|a| {
-            a.workflow_task_completed_event_id == done.event_id && !a.marker_name.is_empty()
+pub(crate) fn closing_task<'a>(mut events: impl DoubleEndedIterator<Item = &'a HistoryEvent>) -> bool {
+    let Some(done) = events.next() else {
+        return false;
+    };
+    let Some(close) = events.next_back() else {
+        return false;
+    };
+    if done.event_type() != EventType::WorkflowTaskCompleted
+        || done.event_id <= 1
+        || done.task_id <= 0
+        || !WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
+            a.started_event_id == done.event_id - 1 && a.scheduled_event_id > 0
         })
+    {
+        return false;
+    }
+    let mut previous = done.event_id;
+    for marker in events {
+        if marker.event_type() != EventType::MarkerRecorded
+            || previous.checked_add(1) != Some(marker.event_id)
+            || marker.version != done.version
+            || marker.task_id <= 0
+            || !MarkerRecordedEventAttributes::get(marker).is_some_and(|a| {
+                a.workflow_task_completed_event_id == done.event_id && !a.marker_name.is_empty()
+            })
+        {
+            return false;
+        }
+        previous = marker.event_id;
+    }
+    previous != done.event_id
+        && previous.checked_add(1) == Some(close.event_id)
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && close.version == done.version
+        && close.task_id > 0
         && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
             a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
         })
@@ -70,8 +85,7 @@ pub(super) async fn retain(
     let done = &batches[0][0];
     let last = batches[0].last().unwrap();
     if batches.len() != 1
-        || batches[0].len() != 3
-        || !closing_task(done, &batches[0][1], last)
+        || !closing_task(batches[0].iter().map(|event| &**event))
         || !state.is_running()
         || info.base_execution_info.is_some()
         || !info.reset_run_id.is_empty()
@@ -234,14 +248,36 @@ mod tests {
                 },
             )
         };
-        assert!(closing_task(&done, &marker(6), &close("")));
-        assert!(!closing_task(&done, &marker(4), &close("")));
-        assert!(!closing_task(&done, &marker(6), &close("next")));
-        let mut changed = marker(6);
-        changed.version = 11;
-        assert!(!closing_task(&done, &changed, &close("")));
-        changed = marker(6);
-        changed.event_type = EventType::WorkflowExecutionSignaled as i32;
-        assert!(!closing_task(&done, &changed, &close("")));
+        let mut events = vec![done, marker(6), close("")];
+        assert!(closing_task(events.iter()));
+        events[2] = close("next");
+        assert!(!closing_task(events.iter()));
+        events[2] = close("");
+        events[2].event_id = 10;
+        events.insert(2, marker(6));
+        events.insert(3, marker(6));
+        events[2].event_id = 8;
+        events[3].event_id = 9;
+        assert!(closing_task(events.iter()));
+        for i in 1..=3 {
+            let mut changed = events.clone();
+            changed[i] = marker(4);
+            changed[i].event_id = events[i].event_id;
+            assert!(!closing_task(changed.iter()));
+            changed[i] = events[i].clone();
+            changed[i].version = 11;
+            assert!(!closing_task(changed.iter()));
+            changed[i] = events[i].clone();
+            changed[i].task_id = 0;
+            assert!(!closing_task(changed.iter()));
+            changed[i] = events[i].clone();
+            changed[i].event_type = EventType::WorkflowExecutionSignaled as i32;
+            assert!(!closing_task(changed.iter()));
+        }
+        events.remove(2);
+        assert!(!closing_task(events.iter()));
+        let mut terminal = close("");
+        terminal.event_id = 7;
+        assert!(!closing_task([&events[0], &terminal].into_iter()));
     }
 }
