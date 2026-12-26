@@ -59,6 +59,7 @@ def report(results):
     methods = set(re.findall(r'^\s*rpc (\w+)\(', proto, re.M))
     assert len(methods) == 44
     output = results / 'trace'
+    force = os.environ.get('EVALS_SCENARIO') == 'matching_force'
     traces = []
     windows = []
     for label in ['baseline', 'rust_matching']:
@@ -66,7 +67,7 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == len(run['scenarios']) == 22
+        assert len(names) == len(run['scenarios']) == (1 if force else 22)
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
         for line in (output / label / 'calls.tsv').read_text().splitlines():
@@ -101,6 +102,14 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if force:
+        for calls in traces:
+            for method, status, count in [('ForceLoadTaskQueuePartition', 'OK', 12),
+                                          ('ForceUnloadTaskQueuePartition', 'OK', 16),
+                                          ('DescribeTaskQueuePartition', 'OK', 12),
+                                          ('DescribeTaskQueuePartition', 'FailedPrecondition', 16)]:
+                assert calls[method]['matching_force', 'evals', status] == count * int(os.environ['ITERATIONS']), method
+        return
     for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
         for method, role in [(f'Add{task}Task', 'history'), (f'Poll{task}TaskQueue', 'frontend')]:
             assert (window, role, 'OK') in go[method].keys() & rust[method].keys(), method

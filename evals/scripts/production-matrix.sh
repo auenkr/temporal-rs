@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ -n ${MATCHING_TRACE_DIR:-} ]]; then
+if [[ -n ${MATCHING_TRACE_DIR:-} || ${EVALS_SCENARIO:-} == matching_force ]]; then
   run_candidate rust_matching matching
   exit 0
 fi
