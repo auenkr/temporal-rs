@@ -53,6 +53,8 @@ jobs:
         run: |
           go mod tidy
           gofmt -w .
+          go run ./cmd/export-openapi
+          cp "$(go list -m -f '{{.Dir}}' go.temporal.io/api)/LICENSE" ../rust/crates/temporal-server/openapi/LICENSE
       - name: Commit and start CI
         env:
           GH_TOKEN: ${{ github.token }}

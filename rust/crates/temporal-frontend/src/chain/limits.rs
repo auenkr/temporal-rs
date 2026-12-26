@@ -247,6 +247,10 @@ impl HostRateLimit {
         } else {
             method
         };
+        self.check_api(api, metadata)
+    }
+
+    pub(super) fn check_api(&self, api: &str, metadata: &MetadataMap) -> Result<(), ServiceError> {
         let caller = headers::get(metadata, headers::CALLER_NAME);
         if self
             .limiter

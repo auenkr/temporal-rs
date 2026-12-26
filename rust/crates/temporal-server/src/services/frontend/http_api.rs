@@ -2,6 +2,7 @@
 mod https;
 use temporal_frontend::chain::ClientCertificate;
 mod nexus;
+mod openapi;
 mod payloads;
 use crate::startup::Shared;
 use axum::{
@@ -389,6 +390,8 @@ async fn handle(
         .is_match(host)
     {
         Err(Status::permission_denied("Host not allowed"))
+    } else if let Some(response) = openapi::serve(&gateway, &method, uri.path(), &headers) {
+        return response;
     } else if let Some(response) = nexus::handle(
         certificate.as_ref(),
         &gateway,
@@ -425,6 +428,16 @@ async fn handle(
         }
     };
     let format = Format::response(&uri, &headers);
+    // Unsupported OpenAPI methods fall through to Go's wildcard marshaler.
+    let content_type = if status == StatusCode::NOT_FOUND
+        && (uri.path().starts_with("/swagger.json") || uri.path().starts_with("/openapi.yaml"))
+        && !format.pretty
+        && !format.full
+    {
+        "*"
+    } else {
+        format.content_type()
+    };
     let body = if format.pretty {
         serde_json::to_vec_pretty(&json)
     } else {
@@ -432,7 +445,7 @@ async fn handle(
     };
     (
         status,
-        [("content-type", format.content_type())],
+        [("content-type", content_type)],
         body.unwrap_or_default(),
     )
         .into_response()

@@ -375,6 +375,21 @@ func tail(s string, n int) string {
 	return s
 }
 
+// SwapQuotaFrontend starts a fresh host bucket after the caller has stopped
+// the Worker. Only the Frontend serves the document requests under test.
+func (c *Cluster) SwapQuotaFrontend(ctx context.Context, impl string) error {
+	if err := c.StopService("frontend"); err != nil {
+		return err
+	}
+	c.cfg.Impl["frontend"] = impl
+	if err := c.launch("frontend"); err != nil {
+		return err
+	}
+	return c.waitFor(ctx, func(ctx context.Context) error {
+		return probeHealth(ctx, "frontend")
+	})
+}
+
 // SwapNamespaceFrontend replaces only the frontend. The Rust namespace fixture
 // exposes WorkflowService health but has no AdminService. On the way back to Go
 // require the normal membership check again.
