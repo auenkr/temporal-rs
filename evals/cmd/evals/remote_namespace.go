@@ -71,6 +71,9 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 		if err := adminGuards(ctx, client); err != nil {
 			return fmt.Errorf("%s: %w", impl, err)
 		}
+		if err := adminDLQPositives(ctx, local, want, impl); err != nil {
+			return fmt.Errorf("%s Admin DLQ: %w", impl, err)
+		}
 		for round := 1; round <= 2; round++ {
 			if err := adminStreamRound(ctx, local, peer, name, want.Info.Id, round); err != nil {
 				return fmt.Errorf("%s stream round %d: %w", impl, round, err)
