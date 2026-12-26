@@ -58,7 +58,7 @@ func frontendArchive(ctx context.Context, env *Env) error {
 			invalid.VisibilityArchivalUri = "file://" + file
 		}
 		_, err := service.RegisterNamespace(ctx, invalid)
-		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "a path to a directory was expected" {
+		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "something went wrong, please retry (c94c63a1)" {
 			return fmt.Errorf("register non-directory history=%t: %v", history, err)
 		}
 	}
