@@ -29,7 +29,27 @@ including rejection of an incorrect next event ID without replacing the file.
 The subsequent rustfmt assertion layout check failed; 3a6268ae applies its diff.
 Run 51903512766 on 3a6268ae passed both cross-reads and both formatting checks.
 
-This is a blocking file API, not a persistence iterator. Per-blob mutation
-checks, configurable file modes, legacy JSON enum aliases, URI resolution,
-provider registration, async service integration, cloud storage and the archive
-task execution path remain open.
+## Persistence and provider registration
+
+`temporal_persistence::archival::HistoryProvider::register` enables filestore
+only for an enabled history target with filestore config. Frontend registers
+this validator through `ArchivalUris`; disabled and unsupported providers still
+return Unimplemented. Only absolute local `file:///` URIs without query or
+fragment are accepted. Unix file and directory creation modes respect umask.
+
+`archive` follows `ExecutionManager::read_history_branch_by_batch` tokens to
+exhaustion, not just until a short page. It checks IDs from 1, version bounds,
+and the terminal event against the expected close version and next ID before
+publishing. File encoding and atomic replacement run on a blocking worker.
+
+Actions 51905705316 passed at 193ae025. In-memory SQLite held three nodes
+from the pinned Go fixture. With a one-node page limit, the first two partial
+branches were rejected without creating the destination; the complete branch
+round-tripped through both Rust and pinned Go, including two retrieval pages.
+Disabled-provider tests, Go/Rust formatting and `cargo check --locked -p
+temporal-server` passed. M5 confirmed no overlap with OpenAPI work.
+
+Remaining: History task execution and Frontend archived reads are not wired.
+No persistence deletion is authorized by this work. The provider buffers the
+full history, propagates missing-branch errors, and does not implement legacy
+JSON enum aliases, cloud stores or a Go-style byte-targeted blob iterator.
