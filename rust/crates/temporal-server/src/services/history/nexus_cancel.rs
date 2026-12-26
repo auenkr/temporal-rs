@@ -2,18 +2,20 @@ use std::sync::Arc;
 
 use temporal_client::MatchingClient;
 use temporal_dynamicconfig::{Collection, keys::nexus_operation};
-use temporal_history::engine::nexus_cancel::{Cancellation, Outcome};
+use temporal_history::engine::nexus_cancel::{CancelResult, Delivery, InvocationResult, Outcome};
 use temporal_history::error::Error;
 use temporal_history::queues::TaskError;
 use temporal_history::time::Duration;
-use temporal_nexus::client::{CallError, WireError, cancel_timeout};
+use temporal_nexus::client::{
+    CallError, StartFailure, WireError, add_operation_timeout, cancel_timeout, start_timeout,
+};
 use temporal_nexus::failure::NexusFailure;
 use temporal_persistence::{PersistenceError, manager::NexusEndpointManager, time};
 use temporal_proto::temporal::api::failure::v1::{
     Failure, TimeoutFailureInfo, failure::FailureInfo,
 };
 use temporal_proto::temporal::api::nexus::v1::{
-    CancelOperationRequest, Request, request, response,
+    Request, request, response, start_operation_response::Variant as Start,
 };
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
@@ -21,9 +23,9 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
 };
 use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 
-fn failed(error: CallError) -> Result<Outcome, TaskError> {
+fn failed_cancel(error: CallError) -> Result<CancelResult, TaskError> {
     if let CallError::TooLate(kind) = error {
-        return Ok(Outcome::Failed(Failure {
+        return Ok(CancelResult::Failed(Failure {
             message: "operation timed out before cancellation could be delivered".into(),
             failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                 timeout_type: kind as i32,
@@ -34,10 +36,48 @@ fn failed(error: CallError) -> Result<Outcome, TaskError> {
     }
     let (failure, retry) = error.cancel_failure().map_err(Error::internal)?;
     Ok(if retry {
-        Outcome::AttemptFailed(failure)
+        CancelResult::AttemptFailed(failure)
     } else {
-        Outcome::Failed(failure)
+        CancelResult::Failed(failure)
     })
+}
+
+fn failed_start(error: CallError) -> Result<InvocationResult, TaskError> {
+    Ok(match error.start_failure().map_err(Error::internal)? {
+        StartFailure::Unsuccessful { is_canceled, cause } => {
+            if is_canceled {
+                InvocationResult::Canceled(cause)
+            } else {
+                InvocationResult::Failed(cause)
+            }
+        }
+        StartFailure::Rejected(cause) => InvocationResult::Failed(cause),
+        StartFailure::Retry(cause) => InvocationResult::AttemptFailed(cause),
+        StartFailure::TimedOut(kind) => InvocationResult::TimedOut(Failure {
+            message: "operation timed out before start could be delivered".into(),
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                timeout_type: kind as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+    })
+}
+
+fn links(
+    values: Vec<temporal_proto::temporal::api::nexus::v1::Link>,
+) -> Vec<temporal_proto::temporal::api::common::v1::Link> {
+    values
+        .into_iter()
+        .filter_map(|value| {
+            temporal_nexus::link::NexusLink {
+                url: temporal_nexus::url::Url::parse(&value.url).ok()?,
+                r#type: value.r#type,
+            }
+            .to_link()
+            .ok()
+        })
+        .collect()
 }
 
 #[allow(deprecated)]
@@ -47,9 +87,17 @@ pub(super) async fn dispatch(
     config: &Arc<Collection>,
     namespace: &str,
     namespace_id: &str,
-    cancel: Cancellation,
+    mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
-    let entry = match endpoints.get_nexus_endpoint(&cancel.endpoint_id).await {
+    let starting = matches!(delivery.variant, request::Variant::StartOperation(_));
+    let failed = |error| {
+        if starting {
+            failed_start(error).map(Outcome::Start)
+        } else {
+            failed_cancel(error).map(Outcome::Cancel)
+        }
+    };
+    let entry = match endpoints.get_nexus_endpoint(&delivery.endpoint_id).await {
         Ok(entry) => entry,
         Err(PersistenceError::NotFound(_)) => return failed(CallError::endpoint_not_registered()),
         Err(err) => return Err(Error::from(err).into()),
@@ -60,20 +108,36 @@ pub(super) async fn dispatch(
         .as_ref()
         .and_then(|spec| spec.target.as_ref());
     let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref()) else {
-        return Err(Error::NotPorted("external Nexus cancellation").into());
+        return Err(Error::NotPorted("external Nexus delivery").into());
     };
     if worker.namespace_id != namespace_id {
-        return Err(Error::NotPorted("cross-namespace Nexus cancellation").into());
+        return Err(Error::NotPorted("cross-namespace Nexus delivery").into());
     }
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)
         .value(namespace);
-    let timeout = match cancel_timeout(
-        Duration::from_secs(10),
-        minimum,
-        cancel.start_to_close,
-        cancel.schedule_to_close,
-    ) {
+    let limit = Duration::from_secs(10);
+    let timeout = if starting {
+        add_operation_timeout(
+            &mut delivery.header,
+            delivery.start_to_close,
+            delivery.schedule_to_close,
+        );
+        start_timeout(
+            limit,
+            minimum,
+            delivery.schedule_to_start,
+            delivery.schedule_to_close,
+        )
+    } else {
+        cancel_timeout(
+            limit,
+            minimum,
+            delivery.start_to_close,
+            delivery.schedule_to_close,
+        )
+    };
+    let timeout = match timeout {
         Ok(timeout) => timeout.to_std(),
         Err(error) => return failed(error),
     };
@@ -85,18 +149,13 @@ pub(super) async fn dispatch(
             ..Default::default()
         }),
         request: Some(Request {
-            header: cancel.header,
-            endpoint: cancel.endpoint,
+            header: delivery.header,
+            endpoint: delivery.endpoint,
             scheduled_time: Some(time::to_proto(time::now())),
             capabilities: Some(request::Capabilities {
                 temporal_failure_responses: true,
             }),
-            variant: Some(request::Variant::CancelOperation(CancelOperationRequest {
-                service: cancel.service,
-                operation: cancel.operation,
-                operation_id: cancel.token.clone(),
-                operation_token: cancel.token,
-            })),
+            variant: Some(delivery.variant),
         }),
         ..Default::default()
     });
@@ -104,13 +163,41 @@ pub(super) async fn dispatch(
     let answer = match tokio::time::timeout(timeout, matching.dispatch_nexus_task(request)).await {
         Ok(Ok(reply)) => reply.into_inner().outcome,
         Ok(Err(status)) => return failed(CallError::Other(status.to_string())),
-        Err(_) => return failed(CallError::TimedOut("cancel request timed out".into())),
+        Err(_) => return failed(CallError::TimedOut("Nexus request timed out".into())),
     };
     let failure = match answer {
+        Some(Answer::Response(reply)) if starting => {
+            let Some(response::Variant::StartOperation(start)) = reply.variant else {
+                return failed(CallError::Other("invalid start response".into()));
+            };
+            match start.variant {
+                Some(Start::AsyncSuccess(success)) => {
+                    let token = if success.operation_token.is_empty() {
+                        success.operation_id
+                    } else {
+                        success.operation_token
+                    };
+                    return Ok(Outcome::Start(InvocationResult::Started {
+                        token,
+                        links: links(success.links),
+                    }));
+                }
+                Some(Start::SyncSuccess(success)) => {
+                    return Ok(Outcome::Start(InvocationResult::Succeeded {
+                        result: success.payload,
+                        links: links(success.links),
+                    }));
+                }
+                Some(Start::Failure(failure)) => {
+                    NexusFailure::from_temporal(failure).map_err(Error::internal)?
+                }
+                _ => return Err(Error::NotPorted("legacy Nexus operation error").into()),
+            }
+        }
         Some(Answer::Response(reply))
             if matches!(reply.variant, Some(response::Variant::CancelOperation(_))) =>
         {
-            return Ok(Outcome::Succeeded);
+            return Ok(Outcome::Cancel(CancelResult::Succeeded));
         }
         Some(Answer::Failure(failure)) => {
             NexusFailure::from_temporal(failure).map_err(Error::internal)?
@@ -129,7 +216,7 @@ pub(super) async fn dispatch(
             )
         }
         Some(Answer::RequestTimeout(_)) => {
-            return failed(CallError::TimedOut("cancel request timed out".into()));
+            return failed(CallError::TimedOut("Nexus request timed out".into()));
         }
         _ => return failed(CallError::Other("invalid cancellation response".into())),
     };

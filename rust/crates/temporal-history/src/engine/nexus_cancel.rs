@@ -11,30 +11,34 @@ use super::*;
 use crate::tasks::{Chasm, Task, TaskKind};
 use crate::time::Duration;
 
-pub use temporal_chasm::nexus_operation::cancellation::Outcome;
+pub use temporal_chasm::nexus_operation::{InvocationResult, cancellation::Outcome as CancelResult};
+use temporal_proto::temporal::api::nexus::v1::request;
 
-pub struct Cancellation {
+pub enum Outcome {
+    Start(InvocationResult),
+    Cancel(CancelResult),
+}
+
+pub struct Delivery {
     pub endpoint_id: String,
     pub endpoint: String,
-    pub service: String,
-    pub operation: String,
-    pub token: String,
+    pub variant: request::Variant,
     pub header: BTreeMap<String, String>,
     pub start_to_close: Option<Duration>,
+    pub schedule_to_start: Option<Duration>,
     pub schedule_to_close: Option<Duration>,
 }
 
-pub fn is_cancellation(task: &Chasm) -> bool {
+pub fn is_delivery(task: &Chasm) -> bool {
     task.info.archetype_id == generate_type_id("nexusoperation.operation")
-        && task.info.type_id == generate_type_id("nexusoperation.cancellation")
+        && (task.info.type_id == generate_type_id("nexusoperation.cancellation")
+            || task.info.type_id == generate_type_id("nexusoperation.invocation"))
 }
 
 fn outbound(task: &Task) -> Result<&Chasm> {
     match &task.kind {
-        TaskKind::Chasm(task) if is_cancellation(task) => Ok(task),
-        _ => Err(Error::invalid_argument(
-            "expected standalone Nexus cancellation",
-        )),
+        TaskKind::Chasm(task) if is_delivery(task) => Ok(task),
+        _ => Err(Error::invalid_argument("expected standalone Nexus delivery")),
     }
 }
 
@@ -72,16 +76,16 @@ impl WorkflowApi {
         persist_cancel(lease, shard.as_ref()).await
     }
 
-    pub async fn prepare_operation_cancel(&self, task: &Task) -> Result<Option<Cancellation>> {
+    pub async fn prepare_operation_delivery(&self, task: &Task) -> Result<Option<Delivery>> {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        let request = state.operation_cancel(outbound(task)?, &shard.services().metrics)?;
+        let request = state.operation_delivery(outbound(task)?, &shard.services().metrics)?;
         lease.release()?;
         Ok(request)
     }
 
-    pub async fn save_operation_cancel(&self, task: &Task, outcome: Outcome) -> Result<()> {
+    pub async fn save_operation_delivery(&self, task: &Task, outcome: Outcome) -> Result<()> {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
@@ -89,7 +93,7 @@ impl WorkflowApi {
         let policy = Exponential::new(config.initial_interval)
             .maximum(config.max_interval)
             .expiration(Duration::ZERO);
-        if !state.save_operation_cancel(
+        if !state.save_operation_delivery(
             outbound(task)?,
             &shard.services().metrics,
             outcome,

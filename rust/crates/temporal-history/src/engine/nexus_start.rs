@@ -1,0 +1,158 @@
+use super::*;
+use temporal_chasm::type_id::generate_type_id;
+use temporal_common::error::ErrorKind;
+use temporal_persistence::{
+    PersistenceError,
+    manager::NexusEndpointManager,
+    types::{CreateWorkflowMode, WorkflowKeyRequest},
+};
+use temporal_proto::temporal::api::{
+    enums::v1::{NexusOperationIdConflictPolicy as Conflict, NexusOperationIdReusePolicy as Reuse},
+    errordetails::v1::NexusOperationExecutionAlreadyStartedFailure,
+    workflowservice::v1::StartNexusOperationExecutionResponse as Response,
+};
+use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
+use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
+
+impl WorkflowApi {
+    pub(crate) async fn start_operation(
+        &self,
+        input: StartNexusOperationRequest,
+        endpoints: &NexusEndpointManager,
+    ) -> Result<Response> {
+        let namespace = input.namespace_id.as_str();
+        validate_namespace(namespace)?;
+        let start = input.frontend_request.as_ref().expect("validated request");
+        let id = start.operation_id.as_str();
+        if id.is_empty() || start.request_id.is_empty() {
+            return Err(Error::invalid_argument("missing operation or request ID"));
+        }
+        if !start.completion_callbacks.is_empty() || !start.links.is_empty() {
+            return Err(Error::NotPorted("standalone Nexus callbacks and links"));
+        }
+        let conflict = start.id_conflict_policy();
+        let reuse = start.id_reuse_policy();
+        if !matches!(conflict, Conflict::Fail | Conflict::UseExisting)
+            || !matches!(reuse, Reuse::AllowDuplicate | Reuse::RejectDuplicate)
+        {
+            return Err(Error::NotPorted("unsupported standalone Nexus ID policy"));
+        }
+        let shard = self.shard()?;
+        let ns = shard.services().namespaces.by_id(namespace).await?;
+        let cluster = shard.current_cluster_name();
+        if !ns.is_active_in(&cluster) {
+            return Err(ServiceError::namespace_not_active(
+                ns.name(),
+                &cluster,
+                ns.active_cluster_name(),
+            )
+            .into());
+        }
+        let entry = endpoints.get_nexus_endpoint(&input.endpoint_id).await?;
+        let target = entry
+            .endpoint
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.target.as_ref());
+        let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref())
+        else {
+            return Err(Error::NotPorted("external Nexus start"));
+        };
+        if worker.namespace_id != namespace {
+            return Err(Error::NotPorted("cross-namespace Nexus start"));
+        }
+        let archetype = generate_type_id("nexusoperation.operation");
+        let pointer = self
+            .cache
+            .acquire(WorkflowKey::new(namespace, id, ""), archetype, Priority::High)
+            .await?;
+        let current = shard
+            .get_current_execution(WorkflowKeyRequest {
+                namespace_id: namespace.into(),
+                workflow_id: id.into(),
+                run_id: String::new(),
+                archetype_id: archetype,
+                shard_id: shard.shard_id(),
+            })
+            .await;
+        let previous = match current {
+            Ok(current) => {
+                let key = WorkflowKey::new(namespace, id, &current.run_id);
+                let mut lease = self.any_run(&shard, &key, archetype).await?;
+                let state = lease.state().expect("loaded operation");
+                let running = state.is_running();
+                let start_request_id = state.execution_state().create_request_id.clone();
+                let version = state.last_write_version()?;
+                lease.release()?;
+                let run_id = current.run_id;
+                if start_request_id == start.request_id || running && conflict == Conflict::UseExisting {
+                    pointer.release()?;
+                    return Ok(Response {
+                        run_id,
+                        started: false,
+                    });
+                }
+                if running || reuse == Reuse::RejectDuplicate {
+                    pointer.release()?;
+                    let message = format!(
+                        "nexus operation execution already started: request_id={start_request_id}, run_id={run_id}"
+                    );
+                    let detail = NexusOperationExecutionAlreadyStartedFailure {
+                        start_request_id,
+                        run_id,
+                    };
+                    return Err(ServiceError::new(
+                        ErrorKind::NexusOperationExecutionAlreadyStarted(detail),
+                        message,
+                    )
+                    .into());
+                }
+                Some((run_id, version))
+            }
+            Err(Error::Persistence(PersistenceError::NotFound(_))) => None,
+            Err(error) => return Err(error),
+        };
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let mut state = MutableState::new(
+            shard.clone(),
+            (self.settings)(namespace),
+            ns,
+            id,
+            &run_id,
+            shard.now(),
+        );
+        state.create_operation(input, &shard.services().metrics)?;
+        let mut lease = self
+            .cache
+            .acquire(state.workflow_key(), archetype, Priority::High)
+            .await?;
+        lease.install(state)?;
+        let mode = if previous.is_some() {
+            CreateWorkflowMode::UpdateCurrent
+        } else {
+            CreateWorkflowMode::BrandNew
+        };
+        let (previous_run_id, previous_last_write_version) = previous.unwrap_or_default();
+        let write = Write::Create {
+            mode,
+            previous_run_id,
+            previous_last_write_version,
+            check_run_already_exists: false,
+        };
+        lease
+            .persist(
+                shard.as_ref(),
+                write,
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
+        pointer.release()?;
+        Ok(Response {
+            run_id,
+            started: true,
+        })
+    }
+}

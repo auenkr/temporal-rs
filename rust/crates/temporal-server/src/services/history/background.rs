@@ -174,9 +174,9 @@ impl Background {
             }
             TaskKind::Chasm(chasm)
                 if chasm.category == Category::OUTBOUND
-                    && temporal_history::engine::nexus_cancel::is_cancellation(chasm) =>
+                    && temporal_history::engine::nexus_cancel::is_delivery(chasm) =>
             {
-                if let Some(cancel) = api.prepare_operation_cancel(task).await? {
+                if let Some(delivery) = api.prepare_operation_delivery(task).await? {
                     let namespace = shard
                         .services()
                         .namespaces
@@ -188,10 +188,10 @@ impl Background {
                         &self.config,
                         namespace.name(),
                         &task.workflow_key.namespace_id,
-                        cancel,
+                        delivery,
                     )
                     .await?;
-                    api.save_operation_cancel(task, outcome).await?;
+                    api.save_operation_delivery(task, outcome).await?;
                 }
             }
             TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {

@@ -8,9 +8,10 @@ use temporal_chasm::{callback, nexus_operation, scheduler as schedule, visibilit
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::common::v1::{Memo, Payload, SearchAttributes};
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
+use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
 
 use super::*;
-use crate::engine::nexus_cancel::{Cancellation, Outcome};
+use crate::engine::nexus_cancel::{Delivery, Outcome};
 use crate::tasks::Chasm;
 
 impl MutableState {
@@ -50,7 +51,7 @@ impl MutableState {
         Ok(())
     }
 
-    fn operation_tree<'a>(&'a mut self, metrics: &'a Handler) -> Result<(Tree, Backend<'a>)> {
+    fn operation_registry() -> Result<Arc<Registry>> {
         let mut registry = Registry::default();
         for library in [
             workflow::library(),
@@ -61,13 +62,44 @@ impl MutableState {
         ] {
             registry.register(library).map_err(Error::internal)?;
         }
+        Ok(Arc::new(registry))
+    }
+
+    pub(crate) fn create_operation(
+        &mut self,
+        input: StartNexusOperationRequest,
+        metrics: &Handler,
+    ) -> Result<()> {
+        let data = nexus_operation::standalone(&input, self.now());
+        let start = input.frontend_request.expect("validated request");
+        self.attach_request_id(&start.request_id, EventType::WorkflowExecutionStarted, 0);
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::create::<nexus_operation::Operation>(
+            Self::operation_registry()?,
+            &backend,
+            data,
+        )?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| nexus_operation::initialize_standalone(ctx, root, start, |_| Ok(())),
+        )?;
+        Self::commit_tree(tree, &mut backend)
+    }
+
+    fn operation_tree<'a>(&'a mut self, metrics: &'a Handler) -> Result<(Tree, Backend<'a>)> {
         let nodes = self.chasm_nodes.clone();
         let backend = Backend {
             state: self,
             metrics,
             tasks: Vec::new(),
         };
-        let registry = Arc::new(registry);
+        let registry = Self::operation_registry()?;
         let tree = Tree::load(registry, &backend, nodes)?;
         Ok((tree, backend))
     }
@@ -277,12 +309,19 @@ impl MutableState {
         Ok(endpoint)
     }
 
-    pub(crate) fn operation_cancel(
+    #[allow(deprecated)]
+    pub(crate) fn operation_delivery(
         &mut self,
         task: &Chasm,
         metrics: &Handler,
-    ) -> Result<Option<Cancellation>> {
+    ) -> Result<Option<Delivery>> {
         use crate::time::{Duration, from_proto_duration, sub, time_value};
+        use temporal_chasm::type_id::generate_type_id;
+        use temporal_nexus::{CALLBACK_TOKEN_HEADER, callback_token, client::SYSTEM_CALLBACK_URL};
+        use temporal_proto::temporal::api::nexus::v1::{
+            CancelOperationRequest, StartOperationRequest, request::Variant,
+        };
+        use temporal_proto::temporal::server::api::token::v1::NexusOperationCompletion;
         if !self.is_running() {
             return Ok(None);
         }
@@ -306,16 +345,44 @@ impl MutableState {
                     let timeout = from_proto_duration(timeout);
                     (timeout > Duration::ZERO).then(|| timeout - sub(ctx.now(), time_value(since)))
                 };
-                Ok(Cancellation {
+                let starting = task.info.type_id == generate_type_id("nexusoperation.invocation");
+                let variant = if starting {
+                    let token = callback_token::encode(&NexusOperationCompletion {
+                        request_id: operation.request_id.clone(),
+                        component_ref: ctx.reference(root)?.serialize(),
+                        ..Default::default()
+                    });
+                    Variant::StartOperation(StartOperationRequest {
+                        service: operation.service.clone(),
+                        operation: operation.operation.clone(),
+                        request_id: operation.request_id.clone(),
+                        callback: SYSTEM_CALLBACK_URL.into(),
+                        callback_header: [(CALLBACK_TOKEN_HEADER.into(), token)].into(),
+                        payload: data.input.clone(),
+                        links: Vec::new(),
+                    })
+                } else {
+                    Variant::CancelOperation(CancelOperationRequest {
+                        service: operation.service.clone(),
+                        operation: operation.operation.clone(),
+                        operation_id: operation.operation_token.clone(),
+                        operation_token: operation.operation_token.clone(),
+                    })
+                };
+                let start_to_close = operation.start_to_close_timeout.as_ref();
+                Ok(Delivery {
                     endpoint_id: operation.endpoint_id.clone(),
                     endpoint: operation.endpoint.clone(),
-                    service: operation.service.clone(),
-                    operation: operation.operation.clone(),
-                    token: operation.operation_token.clone(),
+                    variant,
                     header: data.nexus_header.clone(),
-                    start_to_close: left(
-                        operation.start_to_close_timeout.as_ref(),
-                        operation.started_time.as_ref(),
+                    start_to_close: if starting {
+                        start_to_close.map(|value| from_proto_duration(Some(value)))
+                    } else {
+                        left(start_to_close, operation.started_time.as_ref())
+                    },
+                    schedule_to_start: left(
+                        operation.schedule_to_start_timeout.as_ref(),
+                        operation.scheduled_time.as_ref(),
                     ),
                     schedule_to_close: left(
                         operation.schedule_to_close_timeout.as_ref(),
@@ -327,7 +394,7 @@ impl MutableState {
         Ok(Some(request))
     }
 
-    pub(crate) fn save_operation_cancel(
+    pub(crate) fn save_operation_delivery(
         &mut self,
         task: &Chasm,
         metrics: &Handler,
@@ -347,15 +414,20 @@ impl MutableState {
             path: task.info.path.clone(),
             ..Default::default()
         };
-        tree.update(
-            &mut backend,
-            &reference,
-            Intent::Progress,
-            |ctx, cancellation| {
-                nexus_operation::cancellation::save_result(ctx, cancellation, outcome, policy)
-            },
-        )?;
+        match outcome {
+            Outcome::Start(result) => {
+                tree.update(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                    nexus_operation::save_invocation_result(ctx, root, result, policy)
+                })?;
+            }
+            Outcome::Cancel(result) => {
+                tree.update(&mut backend, &reference, Intent::Progress, |ctx, cancel| {
+                    nexus_operation::cancellation::save_result(ctx, cancel, result, policy)
+                })?;
+            }
+        }
         Self::commit_tree(tree, &mut backend)?;
+        self.finish_operation_close()?;
         Ok(true)
     }
 
@@ -372,6 +444,7 @@ impl MutableState {
             "nexusoperation.startToCloseTimeout",
             "nexusoperation.scheduleToCloseTimeout",
             "nexusoperation.cancellationBackoff",
+            "nexusoperation.invocationBackoff",
         ]
         .map(generate_type_id);
         let mut first = None;

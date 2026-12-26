@@ -19,6 +19,7 @@ mod history_reverse;
 pub mod machines;
 pub mod nexus_cancel;
 mod nexus_completion;
+mod nexus_start;
 mod pause;
 mod query;
 pub(crate) mod query_deadline;
