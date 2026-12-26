@@ -286,7 +286,7 @@ impl MetadataStore for CassandraMetadata {
         let mut state = if r.next_page_token.is_empty() {
             PagingState::start()
         } else {
-            PagingState::new_from_raw_bytes(r.next_page_token.clone())
+            PagingState::new_from_raw_bytes(r.next_page_token.as_slice())
         };
         loop {
             let mut query = Statement::new(SELECT);
