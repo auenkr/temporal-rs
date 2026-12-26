@@ -306,8 +306,8 @@ jobs:
             dir="$RESULTS/frontend/$side"
             test "$(wc -l < "$dir/proof.tsv")" -eq 2
             cat "$dir/proof.tsv"
-            awk -F '\t' '$1=="frontend_nexus" && $2~/Nexus/ {print $2, $3}' "$dir/calls.tsv" | sort -u | tee "$dir/statuses.txt"
-            test "$(grep -c ' OK$' "$dir/statuses.txt")" -ge 13
+            awk -F '\t' '$1=="frontend_nexus" && $2~/Nexus(Endpoint|OperationExecution)s?$/ {print $2, $3}' "$dir/calls.tsv" | sort -u | tee "$dir/statuses.txt"
+            test "$(grep -c ' OK$' "$dir/statuses.txt")" -eq 13
           done
           diff -u "$RESULTS/frontend/"{go,rust}/statuses.txt
       - name: Verify paired Matching Nexus client statuses
