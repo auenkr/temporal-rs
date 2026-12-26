@@ -36,7 +36,7 @@ func frontendS3(ctx context.Context, env *Env) error {
 		HistoryArchivalState: enumspb.ARCHIVAL_STATE_ENABLED, HistoryArchivalUri: "s3://archive-fixture/root/history",
 		VisibilityArchivalState: enumspb.ARCHIVAL_STATE_ENABLED, VisibilityArchivalUri: "s3://archive-fixture/root/visibility",
 	}
-	for _, uri := range []string{"s3:///missing", "s3://absent-bucket/prefix"} {
+	for uri, hash := range map[string]string{"s3:///missing": "78caa285", "s3://absent-bucket/prefix": "4db73244"} {
 		for _, history := range []bool{true, false} {
 			invalid := proto.Clone(register).(*wf.RegisterNamespaceRequest)
 			if history {
@@ -46,7 +46,7 @@ func frontendS3(ctx context.Context, env *Env) error {
 			}
 			_, err := service.RegisterNamespace(ctx, invalid)
 			fmt.Printf("uri=%s history=%t: %v\n", uri, history, err)
-			if status.Code(err) != codes.Unknown {
+			if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "something went wrong, please retry ("+hash+")" {
 				return fmt.Errorf("invalid archive URI: %v", err)
 			}
 		}
@@ -71,6 +71,9 @@ func frontendS3(ctx context.Context, env *Env) error {
 				return result, nil
 			}
 			if archived {
+				if string(page.NextPageToken) != fmt.Sprintf(`{"CloseFailoverVersion":0,"BatchIdx":%d}`, index+1) {
+					return nil, fmt.Errorf("unexpected S3 cursor: %s", page.NextPageToken)
+				}
 				fmt.Printf("S3 history token: %s\n", page.NextPageToken)
 			}
 		}
@@ -116,19 +119,29 @@ func frontendS3(ctx context.Context, env *Env) error {
 		for _, token := range [][]byte{nil, []byte(`{"CloseFailoverVersion":0,"BatchIdx":99}`), []byte("bad")} {
 			missing := proto.Clone(execution).(*commonpb.WorkflowExecution)
 			want := codes.NotFound
+			message := "requested workflow history does not exist"
 			if token == nil {
 				missing.RunId = uuid.NewString()
 			} else if string(token) == "bad" {
 				want = codes.InvalidArgument
+				message = "next page token is corrupted"
 			}
 			_, err := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: missing, NextPageToken: token})
-			if status.Code(err) != want {
+			if status.Code(err) != want || status.Convert(err).Message() != message {
 				return fmt.Errorf("missing history token %s: %v", token, err)
 			}
 		}
 		page, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: fmt.Sprintf("WorkflowId = '%s'", id)})
 		if err != nil || len(page.GetExecutions()) != 1 || !proto.Equal(page.Executions[0].Execution, execution) {
 			return fmt.Errorf("ID lookup: %v", err)
+		}
+		info := page.Executions[0]
+		for field, stamp := range map[string]time.Time{"StartTime": info.StartTime.AsTime(), "CloseTime": info.CloseTime.AsTime()} {
+			query := fmt.Sprintf("WorkflowId = '%s' AND %s = '%s' AND SearchPrecision = 'Second'", id, field, stamp.Format(time.RFC3339))
+			filtered, err := service.ListArchivedWorkflowExecutions(ctx, &wf.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: query})
+			if err != nil || !proto.Equal(page, filtered) {
+				return fmt.Errorf("%s lookup differs: %v", field, err)
+			}
 		}
 	}
 	for _, query := range []string{"", "WorkflowType = 'archive'"} {

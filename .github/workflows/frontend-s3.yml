@@ -90,6 +90,15 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
           ../bin/evals compare ../results/go.json ../results/rust.json
+          for side in go rust; do
+            jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
+              .status == "passed" and (.scenarios | map(.name)) == ["frontend_s3"] and
+              (.services | keys) == ["frontend","history","matching","worker"] and
+              ([.services[].pid] | unique | length) == 4 and
+              (.services | to_entries | all(.[]; (if .key == "frontend" then $side else "go" end) as $impl |
+                .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
+            ' "../results/$side.json"
+          done
       - if: failure()
         run: |
           tail -30 "$RUNNER_TEMP/moto.log" || true
