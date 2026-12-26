@@ -204,6 +204,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer)}
 		iterations = 1
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
+		selected = []scenarios.Scenario{scenarios.MatchingDispatch}
+	}
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
@@ -364,7 +367,23 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if scenario.Once && os.Getenv("EVALS_SCENARIO") != scenario.Name {
 			n = 1
 		}
+		// Publish the window atomically to concurrent Matching clients, including restarted peers.
+		dir := os.Getenv("MATCHING_TRACE_DIR")
+		window := filepath.Join(dir, "window")
+		if dir != "" {
+			if err := os.WriteFile(window+".tmp", []byte(scenario.Name), 0600); err != nil {
+				return err
+			}
+			if err := os.Rename(window+".tmp", window); err != nil {
+				return err
+			}
+		}
 		s := runScenario(ctx, env, scenario, n)
+		if dir != "" {
+			if err := os.Remove(window); err != nil {
+				return err
+			}
+		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
 	}
@@ -409,6 +428,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
+		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "build_fair" {
 		dynamicConfig, err = filepath.Abs("config/build-fair.yaml")
 	}
