@@ -8,6 +8,7 @@ pub use connection::connect;
 pub use factory::CassandraFactory;
 pub mod cluster;
 
+pub mod metadata;
 use std::sync::Arc;
 
 use async_trait::async_trait;
