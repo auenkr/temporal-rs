@@ -214,7 +214,9 @@ impl WorkflowHandler {
         };
         let types = self.search_attributes.types().await?;
         let page = tokio::task::spawn_blocking(move || {
-            let directory = provider.resolve(&uri)?;
+            let directory = provider
+                .resolve(&uri)
+                .map_err(|_| ServiceError::invalid_argument("URI is invalid"))?;
             temporal_common::archival::query_visibility_page(
                 &directory,
                 &id,

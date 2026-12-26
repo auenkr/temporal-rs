@@ -64,7 +64,9 @@ impl ArchiveReads {
         let provider = self.provider;
         let first = request.next_page_token.is_empty();
         let page = tokio::task::spawn_blocking(move || {
-            let directory = provider.resolve(&uri)?;
+            let directory = provider
+                .resolve(&uri)
+                .map_err(|_| ServiceError::invalid_argument("URI is invalid"))?;
             let execution = request.execution.expect("validated execution");
             let read = HistoryRequest {
                 namespace_id: &namespace_id,

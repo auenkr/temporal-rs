@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -14,7 +15,9 @@ import (
 	namespacepb "go.temporal.io/api/namespace/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -28,7 +31,12 @@ func frontendArchive(ctx context.Context, env *Env) error {
 		return err
 	}
 	defer os.RemoveAll(root)
-	service := env.Client.WorkflowService()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	service := wf.NewWorkflowServiceClient(conn)
 	ns := "archive-" + uuid.NewString()
 	register := &wf.RegisterNamespaceRequest{
 		Namespace:                        ns,
@@ -37,6 +45,22 @@ func frontendArchive(ctx context.Context, env *Env) error {
 		HistoryArchivalUri:               "file://" + filepath.Join(root, "history"),
 		VisibilityArchivalState:          enumspb.ARCHIVAL_STATE_ENABLED,
 		VisibilityArchivalUri:            "file://" + filepath.Join(root, "visibility"),
+	}
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		return err
+	}
+	for _, history := range []bool{true, false} {
+		invalid := proto.Clone(register).(*wf.RegisterNamespaceRequest)
+		if history {
+			invalid.HistoryArchivalUri = "file://" + file
+		} else {
+			invalid.VisibilityArchivalUri = "file://" + file
+		}
+		_, err := service.RegisterNamespace(ctx, invalid)
+		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "a path to a directory was expected" {
+			return fmt.Errorf("register non-directory history=%t: %v", history, err)
+		}
 	}
 	if _, err = service.RegisterNamespace(ctx, register); err != nil {
 		return fmt.Errorf("register archival: %w", err)

@@ -71,8 +71,9 @@ pub fn file_directory(uri: &str) -> Result<PathBuf, ServiceError> {
     let path = url.to_file_path().map_err(|_| invalid())?;
     match path.metadata() {
         Ok(info) if info.is_dir() => Ok(path),
+        Ok(_) => Err(ServiceError::unknown("a path to a directory was expected")),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(path),
-        _ => Err(invalid()),
+        Err(_) => Err(invalid()),
     }
 }
 
