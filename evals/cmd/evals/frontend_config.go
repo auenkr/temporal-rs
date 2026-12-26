@@ -14,9 +14,11 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	schedule "go.temporal.io/api/schedule/v1"
 	sdk "go.temporal.io/api/sdk/v1"
+	"go.temporal.io/api/serviceerror"
 	queue "go.temporal.io/api/taskqueue/v1"
 	workflow "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -42,22 +44,9 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 		}
 		fmt.Printf("REPORT %s %s %q\n", label, status.Code(err), status.Convert(err).Message())
 	}
-	_, err = service.DescribeDeployment(ctx, &wf.DescribeDeploymentRequest{Namespace: ns})
-	check("deprecated-describe", codes.Unimplemented, err)
-	_, err = service.GetCurrentDeployment(ctx, &wf.GetCurrentDeploymentRequest{Namespace: ns})
-	check("deprecated-current", codes.Unimplemented, err)
-	_, err = service.GetDeploymentReachability(ctx, &wf.GetDeploymentReachabilityRequest{Namespace: ns})
-	check("deprecated-reachability", codes.Unimplemented, err)
-	_, err = service.SetCurrentDeployment(ctx, &wf.SetCurrentDeploymentRequest{Namespace: ns})
-	check("deprecated-set", codes.Unimplemented, err)
-	_, err = service.ListDeployments(ctx, &wf.ListDeploymentsRequest{Namespace: ns})
-	check("deprecated-list", codes.Unimplemented, err)
-	_, err = service.FetchWorkerConfig(ctx, &wf.FetchWorkerConfigRequest{Namespace: ns})
-	check("disabled-fetch", codes.Unimplemented, err)
-	_, err = service.UpdateWorkerConfig(ctx, &wf.UpdateWorkerConfigRequest{Namespace: ns})
-	check("missing-config", codes.InvalidArgument, err)
-	_, err = service.UpdateWorkerConfig(ctx, &wf.UpdateWorkerConfigRequest{Namespace: ns, WorkerConfig: &sdk.WorkerConfig{}})
-	check("disabled-update", codes.Unimplemented, err)
+	if err := limitedFrontend(ctx, conn, ns); err != nil {
+		return err
+	}
 	_, err = service.ListTaskQueuePartitions(ctx, &wf.ListTaskQueuePartitionsRequest{Namespace: ns})
 	check("missing-queue", codes.InvalidArgument, err)
 	_, err = service.ResetStickyTaskQueue(ctx, &wf.ResetStickyTaskQueueRequest{Namespace: ns})
@@ -232,5 +221,67 @@ func frontendConfig(ctx context.Context, env *scenarios.Env) error {
 		return fmt.Errorf("delete deployment: %w", err)
 	}
 	fmt.Println("REPORT manager=config-client metadata=value deleted=version,fleet")
+	return mismatch
+}
+
+// Compare the complete wire status, including the absence of unexpected details.
+func limitedFrontend(ctx context.Context, conn *grpc.ClientConn, ns string) error {
+	client := wf.NewWorkflowServiceClient(conn)
+	const enabled, disabled, unknown = "commands-enabled", "commands-disabled", "commands-unknown"
+	for _, name := range []string{enabled, disabled} {
+		if _, err := client.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)}); err != nil {
+			return err
+		}
+	}
+	var mismatch error
+	check := func(label string, got error, want error) {
+		actual, expected := status.Convert(got).Proto(), serviceerror.ToStatus(want).Proto()
+		fmt.Printf("REPORT limited %s %s %q details=%x\n", label, status.Code(got), actual.GetMessage(), actual.GetDetails())
+		if !proto.Equal(actual, expected) && mismatch == nil {
+			mismatch = fmt.Errorf("%s expected %v, got %v", label, expected, actual)
+		}
+	}
+	for _, name := range []string{ns, enabled, disabled, "", unknown} {
+		// Namespace validation precedes the handler, even for disabled commands.
+		reject := func(method string, got, want error) {
+			switch name {
+			case "":
+				want = serviceerror.NewInvalidArgument("Namespace not set on request.")
+			case unknown:
+				want = serviceerror.NewNamespaceNotFound(name)
+			}
+			check(name+"/"+method, got, want)
+		}
+		deprecated := serviceerror.NewUnimplemented("Deployments are deprecated and no longer supported, use Worker Deployments instead")
+		_, err := client.DescribeDeployment(ctx, &wf.DescribeDeploymentRequest{Namespace: name})
+		reject("DescribeDeployment", err, deprecated)
+		_, err = client.GetCurrentDeployment(ctx, &wf.GetCurrentDeploymentRequest{Namespace: name})
+		reject("GetCurrentDeployment", err, deprecated)
+		_, err = client.GetDeploymentReachability(ctx, &wf.GetDeploymentReachabilityRequest{Namespace: name})
+		reject("GetDeploymentReachability", err, deprecated)
+		_, err = client.SetCurrentDeployment(ctx, &wf.SetCurrentDeploymentRequest{Namespace: name})
+		reject("SetCurrentDeployment", err, deprecated)
+		_, err = client.ListDeployments(ctx, &wf.ListDeploymentsRequest{Namespace: name})
+		reject("ListDeployments", err, deprecated)
+		_, err = client.FetchWorkerConfig(ctx, &wf.FetchWorkerConfigRequest{Namespace: name})
+		reject("FetchWorkerConfig", err, serviceerror.NewUnimplemented("FetchWorkerConfig command is not enabled."))
+		update := serviceerror.NewUnimplemented("UpdateWorkerConfig command is not enabled.")
+		missing := update
+		if name != disabled {
+			missing = serviceerror.NewInvalidArgument("WorkerConfig is not set")
+		}
+		_, err = client.UpdateWorkerConfig(ctx, &wf.UpdateWorkerConfigRequest{Namespace: name})
+		reject("UpdateWorkerConfig/missing", err, missing)
+		_, err = client.UpdateWorkerConfig(ctx, &wf.UpdateWorkerConfigRequest{Namespace: name, WorkerConfig: &sdk.WorkerConfig{}})
+		reject("UpdateWorkerConfig/present", err, update)
+	}
+	svc := admin.NewAdminServiceClient(conn)
+	for i, req := range []*admin.ResendReplicationTasksRequest{{}, {
+		NamespaceId: "00000000-0000-4000-8000-000000000001", WorkflowId: "resend", RunId: "00000000-0000-4000-8000-000000000002",
+		RemoteCluster: "standby", StartEventId: 1, StartVersion: 1, EndEventId: 2, EndVersion: 1,
+	}} {
+		_, err := svc.ResendReplicationTasks(ctx, req)
+		check(fmt.Sprintf("ResendReplicationTasks/%d", i), err, serviceerror.NewUnimplemented("ResendReplicationTasks is not implemented in AdminHandler"))
+	}
 	return mismatch
 }

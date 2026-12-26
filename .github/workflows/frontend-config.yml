@@ -84,6 +84,9 @@ jobs:
             ../bin/evals run -label "$label" -iterations 1 -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs" | tee "$RESULTS/$label.log"
             jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_config"]' "$RESULTS/$label.json"
             grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
+            grep -E '/(DescribeDeployment|GetCurrentDeployment|GetDeploymentReachability|SetCurrentDeployment|ListDeployments|FetchWorkerConfig|UpdateWorkerConfig|ResendReplicationTasks)[[:space:]]' "$FRONTEND_TRACE_DIR/calls.tsv" | sort > "$FRONTEND_TRACE_DIR/limited.tsv"
+            test "$(wc -l < "$FRONTEND_TRACE_DIR/limited.tsv")" -eq 42
+            test "$(cut -f2 "$FRONTEND_TRACE_DIR/limited.tsv" | sort -u | wc -l)" -eq 8
             : > "$FRONTEND_TRACE_DIR/statuses.tsv"
             for rpc in CreateSchedule UpdateSchedule DescribeSchedule CountSchedules ListSchedules DeleteSchedule CreateWorkerDeployment CreateWorkerDeploymentVersion SetWorkerDeploymentManager UpdateWorkerDeploymentVersionMetadata ValidateWorkerDeploymentVersionComputeConfig UpdateWorkerDeploymentVersionComputeConfig DeleteWorkerDeploymentVersion DeleteWorkerDeployment ListTaskQueuePartitions ResetStickyTaskQueue UpdateTaskQueueConfig; do
               grep -Fx $'frontend_config\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/calls.tsv" >> "$FRONTEND_TRACE_DIR/statuses.tsv"
@@ -95,6 +98,7 @@ jobs:
           ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/rust_frontend.json"
           diff -u "$RESULTS/"{baseline,rust_frontend}.txt
           diff -u "$RESULTS/"{go,rust}/statuses.tsv
+          diff -u "$RESULTS/"{go,rust}/limited.tsv
           gofmt -d cmd/evals/frontend_config.go
           test -z "$(gofmt -l cmd/evals/frontend_config.go)"
       - working-directory: rust
