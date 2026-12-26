@@ -25,7 +25,10 @@ async fn main() {
         ..Default::default()
     };
     let session = temporal_matching_cassandra::connect(&config).await.unwrap();
-    let mut query = Statement::new(format!("SELECT key FROM system.local /*{}*/", "x".repeat(16 << 20)));
+    let mut query = Statement::new(format!(
+        "SELECT key FROM system.local /*{}*/",
+        "x".repeat(16 << 20)
+    ));
     query.set_request_timeout(Some(Duration::from_secs(6)));
     std::fs::write("armed", []).unwrap();
     let start = Instant::now();
@@ -38,7 +41,11 @@ async fn main() {
     let expected = if distinct { 300 } else { 1200 };
     assert!((expected - 50..expected + 600).contains(&elapsed.as_millis()));
     for _ in 0..100 {
-        if session.query_unpaged("SELECT key FROM system.local", ()).await.is_ok() {
+        if session
+            .query_unpaged("SELECT key FROM system.local", ())
+            .await
+            .is_ok()
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

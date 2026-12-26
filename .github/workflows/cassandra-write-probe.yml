@@ -43,16 +43,10 @@ jobs:
           git -C "$RUNNER_TEMP/scylla" apply --unidiff-zero "$PWD/experiments/cassandra-write/scylla.patch"
           git apply --unidiff-zero experiments/cassandra-write/connector.patch
           cp experiments/cassandra-write/write_probe.rs crates/temporal-matching-cassandra/examples/
-          cargo fmt -p temporal-matching-cassandra
-          gofmt -w ../evals/matching/testdata/cassandra/write_test.go
+          cargo fmt -p temporal-matching-cassandra --check
+          test -z "$(gofmt -l ../evals/matching/testdata/cassandra/write_test.go)"
           printf '[patch.crates-io]\nscylla = { path = "%s/scylla" }\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/probe.toml"
           cargo metadata --offline --config "$RUNNER_TEMP/probe.toml" --format-version 1 >/dev/null
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: formatted-probe
-          path: |
-            rust/crates/temporal-matching-cassandra/examples/write_probe.rs
-            evals/matching/testdata/cassandra/write_test.go
       - working-directory: rust
         run: cargo build --locked --config "$RUNNER_TEMP/probe.toml" -p temporal-matching-cassandra --example write_probe
       - name: Stall CQL traffic after connection setup and verify recovery

@@ -1,6 +1,7 @@
 package cassandra_test
 
 import (
+	"context"
 	"net"
 	"os"
 	"os/exec"
@@ -9,12 +10,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gocql/gocql"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/auth"
 	"go.temporal.io/server/common/config"
 	connector "go.temporal.io/server/common/persistence/nosql/nosqlplugin/cassandra/gocql"
 	"go.temporal.io/server/common/resolver"
 )
+
+type writeAttempt struct{ err error }
+
+func (attempt *writeAttempt) ObserveQuery(_ context.Context, query gocql.ObservedQuery) {
+	attempt.err = query.Err
+}
 
 func TestBlockedSocket(t *testing.T) {
 	dir := os.Getenv("TLS_DIR")
@@ -39,17 +47,20 @@ func TestBlockedSocket(t *testing.T) {
 				require.NoError(t, err)
 				defer session.Close()
 				query := session.Query("SELECT key FROM system.local /*" + strings.Repeat("x", 16<<20) + "*/")
+				attempt := &writeAttempt{}
+				query.Observer(attempt)
 				require.NoError(t, os.WriteFile(path("armed"), nil, 0600))
 				start := time.Now()
 				err = query.Exec()
 				elapsed := time.Since(start)
 				require.NoError(t, os.Remove(path("armed")))
 				require.NoError(t, os.Remove(path("stalled")))
-				t.Logf("Go elapsed=%v: %v", elapsed, err)
+				t.Logf("Go elapsed=%v: %v, attempt: %v", elapsed, err, attempt.err)
+				require.Error(t, err)
 				var socketErr net.Error
-				require.ErrorAs(t, err, &socketErr)
+				require.ErrorAs(t, attempt.err, &socketErr)
 				require.True(t, socketErr.Timeout())
-				require.ErrorContains(t, err, "write")
+				require.ErrorContains(t, attempt.err, "write")
 				require.InDelta(t, expected.Milliseconds(), elapsed.Milliseconds(), 500)
 				require.GreaterOrEqual(t, elapsed, expected-50*time.Millisecond)
 				require.Eventually(t, func() bool { return session.Query("SELECT key FROM system.local").Exec() == nil }, 12*time.Second, 100*time.Millisecond)
