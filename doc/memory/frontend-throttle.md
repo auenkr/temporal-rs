@@ -1,0 +1,9 @@
+# Frontend namespace visibility throttling
+
+Run `frontend-trace.yml` with `scenario=frontend_throttle` and `strict=false` for focused parity. The disposable Go and Rust Frontends each use `config/frontend-throttle.yaml` with one visibility request per second, burst ratio two and global override disabled. The remaining services stay Go. Keep `frontend_history` on its original paced config.
+
+The readiness probe calls CountWorkflowExecutions in the first namespace. Actions 52005932721 showed that this consumes a token. Allow 2.2 seconds for a full refill before each round. With gRPC retries disabled, each seven-call round has a 900 ms deadline, shorter than one refill. Issue open, closed and scan requests across two namespaces, exhausting the first before testing the second and checking the first again. Reverse namespace order and rotate methods after refill. Each side must admit eight reads and reject six in the same order. This verifies full recovery, not partial refill timing, distributed quotas or sustained throughput.
+
+Actions 52008108762 showed identical admission decisions, messages and typed ResourceExhaustedFailure details, but grpc-go received RpsLimit and Namespace in trailers on Rust for all six rejections. Go uses grpc.SetHeader. Tonic emits unary errors as trailers-only responses. The Frontend gRPC router now leaves cause and scope in initial headers and moves the original gRPC status, message and binary details into a separate trailer frame for marked ResourceExhausted responses. This does not change quota calculations or the in-process HTTP gateway.
+
+At `501883185686fff5e00d95215bc74aeedcf67101`, Actions 52009959146 passed the burst comparison including initial headers, trailer placement and typed failures. Actions 52009962200 passed the paced history regression. Both passed their missing-method negative controls. Other exhaustion causes and internal Frontend traffic were not separately exercised.
