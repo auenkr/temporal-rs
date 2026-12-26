@@ -1,0 +1,43 @@
+package workers
+
+import (
+ "encoding/json"
+ "os"
+ "testing"
+ "github.com/stretchr/testify/require"
+ "go.opentelemetry.io/otel/attribute"
+ pb "go.temporal.io/api/worker/v1"
+ "google.golang.org/protobuf/proto"
+ "google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestMatchingTelemetryPlatforms(t *testing.T) {
+ var cases []any
+ for _, p := range []*pb.EnvironmentInfo_Platform{
+  nil, {},
+  {Variant:&pb.EnvironmentInfo_Platform_Linux{Linux:&pb.EnvironmentInfo_LinuxPlatform{Version:"6",Architecture:2,Libc:2}}},
+  {Variant:&pb.EnvironmentInfo_Platform_Linux{Linux:&pb.EnvironmentInfo_LinuxPlatform{Architecture:999,Libc:999}}},
+  {Variant:&pb.EnvironmentInfo_Platform_Macos{Macos:&pb.EnvironmentInfo_MacOSPlatform{Version:"14",Architecture:1}}},
+  {Variant:&pb.EnvironmentInfo_Platform_Windows{Windows:&pb.EnvironmentInfo_WindowsPlatform{Version:"11",Architecture:1,Crt:1}}},
+  {Variant:&pb.EnvironmentInfo_Platform_Windows{Windows:&pb.EnvironmentInfo_WindowsPlatform{Crt:999}}},
+ } {
+  h:=&pb.WorkerHeartbeat{Environment:&pb.EnvironmentInfo{Platform:p},StartTime:&timestamppb.Timestamp{Seconds:123456,Nanos:987654321},Plugins:[]*pb.PluginInfo{{Name:"p",Version:"1"},{Name:"p",Version:"2"}},Drivers:[]*pb.StorageDriverInfo{{Type:"z"},{Type:"a"}}}
+  for i:=range 14 { h.Environment.Runtimes=append(h.Environment.Runtimes,&pb.EnvironmentInfo_Runtime{Type:pb.EnvironmentInfo_Runtime_RuntimeType(i),Version:string(rune('A'+i))}) }
+  for i:=range 12 { h.Environment.HostingEnvironments=append(h.Environment.HostingEnvironments,&pb.EnvironmentInfo_HostingEnvironment{Type:pb.EnvironmentInfo_HostingEnvironment_HostingEnvironmentType(i),Version:string(rune('a'+i))}) }
+  logger:=&captureEventLogger{}
+  emitWorkerConfigEvent(logger,"ns",h)
+  fields:=map[string]any{}
+  logger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+   k:=string(kv.Key)
+   switch k {
+   case "runtimes","hosting_environments","plugins": fields[k]=otelMapToStringMap(kv.Value)
+   case "drivers": var drivers []string; for _, d:=range kv.Value.AsSlice(){drivers=append(drivers,d.AsString())}; fields[k]=drivers
+   case "os","architecture","libc","os_version","start_time": fields[k]=kv.Value.AsString()
+   }
+   return true
+  })
+  wire,err:=proto.Marshal(h);require.NoError(t,err)
+  cases=append(cases,[]any{wire,fields})
+ }
+ data,err:=json.Marshal(cases);require.NoError(t,err);require.NoError(t,os.WriteFile(os.Getenv("MATCHING_REFERENCE")+".platform",data,0600))
+}

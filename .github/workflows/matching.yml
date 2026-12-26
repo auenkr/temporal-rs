@@ -153,9 +153,11 @@ jobs:
         run: |
           export MATCHING_REFERENCE="$RUNNER_TEMP/reference.json"
           echo "MATCHING_REFERENCE=$MATCHING_REFERENCE" >> "$GITHUB_ENV"
-          printf '{"Replace":{"%s":"%s"}}' "$PWD/service/matching/telemetry_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/reference_test.go.txt" > "$RUNNER_TEMP/overlay.json"
-          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/matching ./service/matching/workers -run '^Test(MatchingTelemetryReference|NexusHandlersEmitClientNameMetric|TaskQueueUserDataReplication|WorkerConfigEvent|WorkerMetricsEventInterval|EmitWorkerMetricsEvent)'
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$PWD/service/matching/telemetry_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/reference_test.go.txt" "$PWD/service/matching/workers/platform_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/platform_test.go.txt" "$PWD/service/matching/merge_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/merge_test.go.txt" > "$RUNNER_TEMP/overlay.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/matching ./service/matching/workers -run '^Test(MatchingTelemetry|SummarizeDeploymentMerge|NexusHandlersEmitClientNameMetric|TaskQueueUserDataReplication|WorkerConfigEvent|WorkerMetricsEventInterval|EmitWorkerMetricsEvent)'
           test -s "$MATCHING_REFERENCE"
+          test -s "$MATCHING_REFERENCE.platform"
+          test -s "$MATCHING_REFERENCE.merge"
       - name: Compare Rust Matching with captured Go counters and defaults
         working-directory: rust
         run: |

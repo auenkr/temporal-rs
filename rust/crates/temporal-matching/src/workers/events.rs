@@ -1,4 +1,5 @@
 //! Collect eligible heartbeat events under the bucket lock and emit after releasing it.
+mod platform;
 use super::*;
 use temporal_dynamicconfig::Namespace;
 
@@ -61,7 +62,7 @@ impl Batch {
                 worker_identity = h.worker_identity, sdk_name = h.sdk_name, sdk_version = h.sdk_version,
                 deployment_name = h.deployment_version.as_ref().map(|v| v.deployment_name.as_str()),
                 build_id = h.deployment_version.as_ref().map(|v| v.build_id.as_str()),
-                start_time = ?h.start_time, environment = ?h.environment, plugins = ?h.plugins, drivers = ?h.drivers,
+                details = %platform::fields(&h),
                 workflow_poller_autoscaling = h.workflow_poller_info.as_ref().is_some_and(|p| p.is_autoscaling),
                 activity_poller_autoscaling = h.activity_poller_info.as_ref().is_some_and(|p| p.is_autoscaling),
                 nexus_poller_autoscaling = h.nexus_poller_info.as_ref().is_some_and(|p| p.is_autoscaling), "worker_config");
