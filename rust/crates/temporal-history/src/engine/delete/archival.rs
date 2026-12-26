@@ -1,6 +1,8 @@
 use temporal_common::archival::ArchiveRequest;
+use temporal_dynamicconfig::keys::DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY;
 use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence::manager::ExecutionManager;
+use temporal_persistence_visibility_manager::{GetWorkflowExecutionRequest, VisibilityManager};
 use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes};
 use temporal_proto::temporal::api::enums::v1::ArchivalState;
 use temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord;
@@ -37,7 +39,13 @@ pub(super) struct ArchivePlan {
 }
 
 impl ArchivePlan {
-    pub(super) fn capture(state: &MutableState, settings: &Settings, close: Time) -> Result<Self> {
+    pub(super) async fn capture(
+        api: &WorkflowApi,
+        state: &MutableState,
+        settings: &Settings,
+        close: Time,
+        manager: Option<&dyn VisibilityManager>,
+    ) -> Result<Self> {
         if state.execution_state().state() != WorkflowExecutionState::Completed {
             return Err(Error::unavailable("run no longer closed during archival"));
         }
@@ -51,17 +59,43 @@ impl ArchivePlan {
             && target.state == ArchivalState::Enabled
         {
             let info = state.execution_info();
-            if info.relocatable_attributes_removed {
-                return Err(Error::unavailable("visibility archival attributes relocated"));
-            }
-            let attributes = SearchAttributes {
-                indexed_fields: info.search_attributes.clone(),
+            let key = state.workflow_key();
+            let (memo, attributes) = if !info.relocatable_attributes_removed {
+                (
+                    Some(Memo {
+                        fields: info.memo.clone(),
+                    }),
+                    SearchAttributes {
+                        indexed_fields: info.search_attributes.clone(),
+                    },
+                )
+            } else if DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY
+                .get(&api.dynamic)
+                .value(namespace.name())
+            {
+                (None, SearchAttributes::default())
+            } else {
+                let request = GetWorkflowExecutionRequest {
+                    namespace_id: key.namespace_id.clone(),
+                    namespace: namespace.name().into(),
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: key.run_id.clone(),
+                };
+                let stored = manager
+                    .ok_or_else(|| Error::unavailable("missing visibility manager"))?
+                    .get_workflow_execution(&request)
+                    .await
+                    .map_err(|error| Error::unavailable(format!("visibility archival: {error}")))?;
+                (stored.memo, stored.search_attributes.unwrap_or_default())
             };
-            let (values, error) = temporal_searchattribute::stringify(&attributes, None);
+            let types = match &api.search {
+                Some(search) => Some(search.translator.types().await?),
+                None => None,
+            };
+            let (values, error) = temporal_searchattribute::stringify(&attributes, types.as_ref());
             if let Some(error) = error {
                 return Err(Error::unavailable(format!("visibility archival: {error}")));
             }
-            let key = state.workflow_key();
             let duration = info.execution_time.as_ref().map_or(Duration::ZERO, |time| {
                 sub(close, time_value(Some(time)))
             });
@@ -77,10 +111,8 @@ impl ArchivePlan {
                 execution_duration: Some(to_proto_duration(duration)),
                 status: state.execution_state().status,
                 history_length: state.next_event_id() - 1,
-                memo: Some(Memo {
-                    fields: info.memo.clone(),
-                }),
-                search_attributes: values.into_iter().collect(),
+                memo,
+                search_attributes: values,
                 history_archival_uri: history_uri.clone().unwrap_or_default(),
             };
             Some((target.uri, record))

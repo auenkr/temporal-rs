@@ -82,10 +82,8 @@ func TestArchiveRestart(t *testing.T) {
 		HistoryArchivalState:             enumspb.ARCHIVAL_STATE_ENABLED,
 		HistoryArchivalUri:               "file://" + dir,
 	}
-	if blocked {
-		register.VisibilityArchivalState = enumspb.ARCHIVAL_STATE_ENABLED
-		register.VisibilityArchivalUri = "file://" + visibility
-	}
+	register.VisibilityArchivalState = enumspb.ARCHIVAL_STATE_ENABLED
+	register.VisibilityArchivalUri = "file://" + visibility
 	_, err = service.RegisterNamespace(ctx, register)
 	check(err)
 	if blocked {
@@ -98,6 +96,7 @@ func TestArchiveRestart(t *testing.T) {
 			Namespace: ns, WorkflowId: id, RequestId: id,
 			WorkflowType: &commonpb.WorkflowType{Name: "archive"},
 			TaskQueue:    &taskqueuepb.TaskQueue{Name: "archive", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Memo:         &commonpb.Memo{Fields: map[string]*commonpb.Payload{"fixture": {Data: []byte("restart")}}},
 		})
 		if err != nil {
 			t.Log(err)
@@ -176,6 +175,29 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	}
 	marker := time.Unix(1000, 0)
 	check(os.Chtimes(files[0], marker, marker))
+	readRecord := func() (string, *archiverpb.VisibilityRecord) {
+		paths, err := filepath.Glob(filepath.Join(visibility, "*", "*.visibility"))
+		check(err)
+		if len(paths) != 1 {
+			t.Fatalf("expected one visibility record, found %v", paths)
+		}
+		data, err := os.ReadFile(paths[0])
+		check(err)
+		record := &archiverpb.VisibilityRecord{}
+		check(protojson.Unmarshal(data, record))
+		if record.RunId != run || record.WorkflowId != id || record.Namespace != ns ||
+			record.HistoryArchivalUri != register.HistoryArchivalUri || record.HistoryLength != int64(len(live.Events)) ||
+			record.Status != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || string(record.GetMemo().GetFields()["fixture"].GetData()) != "restart" {
+			t.Fatalf("incorrect visibility record: %v", record)
+		}
+		return paths[0], record
+	}
+	var before *archiverpb.VisibilityRecord
+	if !blocked {
+		var path string
+		path, before = readRecord()
+		check(os.Chtimes(path, marker, marker))
+	}
 	if sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) != "1" {
 		t.Fatal("run deleted before handoff")
 	}
@@ -191,20 +213,6 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 			t.Fatal("required visibility target did not guard retention")
 		}
 		check(os.Remove(visibility))
-		wait("visibility retry", func() bool {
-			paths, err := filepath.Glob(filepath.Join(visibility, "*", "*.visibility"))
-			check(err)
-			if len(paths) != 1 {
-				return false
-			}
-			data, err := os.ReadFile(paths[0])
-			check(err)
-			record := &archiverpb.VisibilityRecord{}
-			check(protojson.Unmarshal(data, record))
-			return record.RunId == run && record.WorkflowId == id && record.Namespace == ns &&
-				record.HistoryArchivalUri == register.HistoryArchivalUri && record.HistoryLength == int64(len(live.Events)) &&
-				record.Status == enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
-		})
 	}
 	wait("live retention", func() bool {
 		_, _, err := read(true)
@@ -212,6 +220,12 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	})
 	if !verifyFile() {
 		t.Fatal("retry changed archived history")
+	}
+	path, after := readRecord()
+	visibilityInfo, err := os.Stat(path)
+	check(err)
+	if !visibilityInfo.ModTime().After(marker) || (before != nil && !proto.Equal(before, after)) {
+		t.Fatalf("visibility replay mismatch: before=%v after=%v", before, after)
 	}
 	info, err := os.Stat(files[0])
 	check(err)

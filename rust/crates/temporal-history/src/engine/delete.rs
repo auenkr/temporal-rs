@@ -308,7 +308,11 @@ impl WorkflowApi {
         Ok(())
     }
 
-    pub async fn archive_execution(&self, task: &Task) -> Result<()> {
+    pub async fn archive_execution(
+        &self,
+        task: &Task,
+        visibility: Option<&dyn VisibilityManager>,
+    ) -> Result<()> {
         let TaskKind::ArchiveExecution { version } = task.kind else {
             return Err(Error::NotPorted("not an archival task"));
         };
@@ -326,7 +330,7 @@ impl WorkflowApi {
             let key = &task.workflow_key;
             let settings = (self.settings)(&key.namespace_id);
             let close = loader(shard.as_ref()).close_time(state).await?;
-            let plan = ArchivePlan::capture(state, &settings, close)?;
+            let plan = ArchivePlan::capture(self, state, &settings, close, visibility).await?;
             lease.release()?;
             let manager = &shard.services().execution_manager;
             plan.write(
@@ -351,7 +355,8 @@ impl WorkflowApi {
             lease = lease.load_ready(shard.clone(), settings.clone()).await?;
             let current = lease.state().expect("loaded");
             let close = loader(shard.as_ref()).close_time(current).await?;
-            plan.revalidate(ArchivePlan::capture(current, &settings, close)?)?;
+            let updated = ArchivePlan::capture(self, current, &settings, close, visibility).await?;
+            plan.revalidate(updated)?;
         }
         let state = lease.state().expect("loaded");
         let close_time = loader(shard.as_ref()).close_time(state).await?;

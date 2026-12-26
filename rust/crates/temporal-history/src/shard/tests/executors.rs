@@ -465,11 +465,11 @@ async fn archive_task_guards_on_shard() {
         };
         assert_eq!(retention(), 0);
         std::fs::write(&output, b"blocked").unwrap();
-        assert!(run.api.archive_execution(&task).await.is_err());
+        assert!(run.api.archive_execution(&task, None).await.is_err());
         assert_eq!(retention(), 0);
         std::fs::remove_file(&output).unwrap();
         run.host.store.rows().bump_record_on_history_read = !visibility;
-        let error = run.api.archive_execution(&task).await.unwrap_err();
+        let error = run.api.archive_execution(&task, None).await.unwrap_err();
         assert_eq!(retention(), 0);
         assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
         if visibility {
@@ -478,20 +478,20 @@ async fn archive_task_guards_on_shard() {
                 .unwrap();
             run.api = run.api.with_visibility_provider(provider);
             std::fs::write(&records, b"blocked").unwrap();
-            assert!(run.api.archive_execution(&task).await.is_err());
+            assert!(run.api.archive_execution(&task, None).await.is_err());
             assert_eq!(retention(), 0);
             std::fs::remove_file(&records).unwrap();
             run.host.store.rows().bump_record_on_history_read = true;
-            let error = run.api.archive_execution(&task).await.unwrap_err();
+            let error = run.api.archive_execution(&task, None).await.unwrap_err();
             assert!(error.to_string().contains("closed run changed"));
             assert_eq!(retention(), 0);
-            run.api.archive_execution(&task).await.unwrap();
+            run.api.archive_execution(&task, None).await.unwrap();
             assert_eq!(retention(), 1);
             let directory = records.join(&task.workflow_key.namespace_id);
             assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
         } else {
             assert!(error.to_string().contains("closed run changed"));
-            run.api.archive_execution(&task).await.unwrap();
+            run.api.archive_execution(&task, None).await.unwrap();
             assert_eq!(retention(), 1);
         }
         assert_eq!(run.host.store.count("delete_mutable_state"), 0);
