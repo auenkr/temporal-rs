@@ -98,7 +98,11 @@ impl NexusEndpointStore for CassandraQueues {
     }
     async fn get_nexus_endpoint(&self, id: &str) -> Result<NexusEndpoint> {
         let query = "SELECT data,data_encoding,version FROM nexus_endpoints WHERE partition=0 AND type=1 AND id=?";
-        let result = self.session.query_unpaged(query, (namespace(id)?,)).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, (namespace(id)?,))
+            .await
+            .map_err(unavailable)?;
         let (data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?

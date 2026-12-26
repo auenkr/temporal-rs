@@ -474,7 +474,11 @@ impl TaskStore for CassandraQueues {
     async fn get_task_queue_user_data(&self, id: &str, name: &str) -> Result<TaskQueueUserData> {
         let query = "SELECT data,data_encoding,version FROM task_queue_user_data \
                      WHERE namespace_id=? AND build_id='' AND task_queue_name=?";
-        let result = self.session.query_unpaged(query, (namespace(id)?, name)).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, (namespace(id)?, name))
+            .await
+            .map_err(unavailable)?;
         let (data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -579,7 +583,14 @@ impl TaskStore for CassandraQueues {
         let query = "SELECT task_queue_name,data,data_encoding,version FROM task_queue_user_data \
                      WHERE namespace_id=? AND build_id=''";
         let args = vec![CqlValue::Uuid(namespace(&request.namespace_id)?)];
-        let (result, next_page_token) = self.page(query.into(), args, request.page_size, &request.next_page_token).await?;
+        let (result, next_page_token) = self
+            .page(
+                query.into(),
+                args,
+                request.page_size,
+                &request.next_page_token,
+            )
+            .await?;
         let rows = result.into_rows_result().map_err(unavailable)?;
         let entries = rows
             .rows::<(String, Vec<u8>, String, i64)>()

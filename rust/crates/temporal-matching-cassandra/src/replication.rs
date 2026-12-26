@@ -47,14 +47,22 @@ impl CassandraQueues {
         let query = "INSERT INTO queue (queue_type,message_id,message_payload,message_encoding) \
                      VALUES (?,?,?,?) IF NOT EXISTS";
         let args = (kind, id, &blob.data, blob.encoding_type.as_str());
-        let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, args)
+            .await
+            .map_err(unavailable)?;
         applied(result, "EnqueueMessage", "namespace replication")?;
         Ok(id)
     }
 
     async fn metadata(&self, kind: i32) -> Result<QueueMetadata> {
         let query = "SELECT cluster_ack_level,data,data_encoding,version FROM queue_metadata WHERE queue_type=?";
-        let result = self.session.query_unpaged(query, (kind,)).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, (kind,))
+            .await
+            .map_err(unavailable)?;
         let (levels, data, encoding, version) = result
             .into_rows_result()
             .map_err(unavailable)?
@@ -88,7 +96,11 @@ impl CassandraQueues {
         );
         let query = "UPDATE queue_metadata SET cluster_ack_level=?,data=?,data_encoding=?,version=? \
                      WHERE queue_type=? IF version=?";
-        let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+        let result = self
+            .session
+            .query_unpaged(query, args)
+            .await
+            .map_err(unavailable)?;
         applied(result, "UpdateAckLevel", "namespace replication")
     }
 }
@@ -100,7 +112,10 @@ impl Queue for CassandraQueues {
             let query = "INSERT INTO queue_metadata (queue_type,cluster_ack_level,data,data_encoding,version) \
                          VALUES (?,{},?,?,0) IF NOT EXISTS";
             let args = (kind, &blob.data, blob.encoding_type.as_str());
-            self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+            self.session
+                .query_unpaged(query, args)
+                .await
+                .map_err(unavailable)?;
         }
         Ok(())
     }
@@ -177,7 +192,11 @@ impl Queue for CassandraQueues {
             let query = "DELETE FROM queue WHERE queue_type=? AND message_id=? \
                          IF message_payload=? AND message_encoding=?";
             let args = (DLQ, message.id, &message.data, &message.encoding);
-            let result = self.session.query_unpaged(query, args).await.map_err(unavailable)?;
+            let result = self
+                .session
+                .query_unpaged(query, args)
+                .await
+                .map_err(unavailable)?;
             match applied(result, "DeleteUnchangedMessages", "namespace replication") {
                 Ok(()) => count += 1,
                 Err(PersistenceError::ConditionFailed(_)) => {}
