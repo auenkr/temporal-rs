@@ -1,0 +1,25 @@
+name: Inspect completed Frontend pairs from interrupted suite
+on:
+  push:
+    branches: [wip/m5-frontend-partial]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  partial:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Report only the eight completed pairs from the failed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+          RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
+        run: |
+          sha=$(gh run view 51999150935 --json headSha -q .headSha)
+          test "$sha" = f3f5408b280c352b3d7995418d836126830c141e
+          gh run download 51999150935 -n frontend-trace -D partial
+          jq -e '.status=="failed"' partial/pairs/operator_lifecycle/go/result.json
+          GITHUB_SHA="$sha" python3 evals/scripts/frontend-coverage.py partial/inventory.tsv partial/pairs/{all,frontend_start,frontend_updates,frontend_reporting,frontend_rollout,frontend_nexus,frontend_archive,frontend_roles} --report-only
