@@ -6,6 +6,7 @@ mod replication;
 mod connection;
 pub use connection::connect;
 pub use factory::CassandraFactory;
+pub mod cluster;
 
 use std::sync::Arc;
 
