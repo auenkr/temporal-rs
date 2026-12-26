@@ -1,0 +1,42 @@
+# Matching RPC evidence
+
+## Default paired run
+
+Actions 51935832304, artifact 17908350382, revision `b9448575b1a3aaab4a7e65627c91f077f09d04d3` passed 22 scenarios on each side with 10 iterations for repeatable scenarios. `evals.yml` with `matching_trace=true` and `scenario=all` builds pinned Go clients via a temporary Go overlay and the unmodified release Rust binary. Each run has its own database pair. The harness verifies all four service executable paths and PIDs. Only Matching changes implementation. The Go Matching process has no trace environment, excluding internal self-calls on both sides.
+
+The trace samples the active scenario at call start. One append per completed invocation records only that window, caller role, full method and client status. Concurrent system workers, retries and calls that finish after a window closes count. A process killed before return cannot log the call. A window does not imply causality. `comparison.tsv` gives both multiplicities, `summary.md` compares sets without multiplicities. A method is observed if either side logged it, paired if a window/role/status tuple occurs on both sides, exact if the complete sets agree. No message bodies, error strings, metadata or identifiers are collected. Successful client status alone does not establish payload equality, negative-case coverage or persistent effects.
+
+The default suite observed and paired **13/44**, including **9 exact** and **4 partial**. The other 31 methods need focused runs. Exact sets were AddActivityTask, AddWorkflowTask, CancelOutstandingPoll, CancelOutstandingWorkerPolls, DescribeTaskQueue, ForceUnloadTaskQueuePartition, QueryWorkflow, RecordWorkerHeartbeat and RespondQueryTaskCompleted. The workflow_complete and transfer_dispatch gates require successful History adds and Frontend polls for workflow and activity tasks respectively. In the first run 51933397589 both scenario suites passed but the report incorrectly required an activity RPC in workflow_activity. Neither client made that call there. Explicit transfer dispatch recorded 10 successful activity adds and polls on each side.
+
+## Focused assignments and behavioral evidence
+
+Count only the additional methods listed here when forming a union. Each run has its own revision. The union is not a run of a single integrated binary.
+
+| Owner | Additional methods | Paired status evidence | Separate semantic checks |
+|---|---|---|---|
+| M9 | CountWorkers, DescribeTaskQueuePartition, DescribeVersionedTaskQueues, DescribeWorker, ListTaskQueuePartitions, ListWorkers | 51936952477 `94880773`, six OK pairs plus missing worker and invalid/unloaded partitions | Filtered heartbeat count/list, worker detail, versioned stats, ownership, priority stats and pollers |
+| M10 | CancelOutstandingWorkerPollsPartition, DrainSessionWorkerQueue, GrantEagerDispatch | 51936466222 `72349e0d`, 18, 6 and 3 OK per side plus 3 and 9 InvalidArgument for drain and grant | Cancellation counts and survivor, sticky unload, rejected normal drain, ordered eager grants and invalid counts |
+| M11 | UpdateFairnessState, UpdateTaskQueueConfig | 51936169243 `e06bd931`, six OK each per side | Empty legacy response, unchanged config, 27 to 9 weighted dispatch and 18 to 18 isolated budgets |
+| M6 | ForceLoadTaskQueuePartition, ForceUnloadTaskQueue | 51938655528 `fe3a8035`, paired 12 loads and 16 unloads after isolating auto-reload | Root and child transitions, repeated requests, flags and OnlyIfLoaded |
+| M8 | CreateNexusEndpoint, DeleteNexusEndpoint, UpdateNexusEndpoint, DispatchNexusTask, RespondNexusTaskCompleted, RespondNexusTaskFailed | 51936758682 `d351a6e4`, 99 calls per side across nine methods, 16 equal status pairs | Versions, pages, task tokens, dispatch results, failures, timeout, cancellation and late errors |
+| M2 | ApplyTaskQueueUserDataReplicationEvent, CheckTaskQueueUserDataPropagation, CheckTaskQueueVersionMembership, GetBuildIdTaskQueueMapping, GetTaskQueueUserData, GetWorkerBuildIdCompatibility, GetWorkerVersioningRules, ReplicateTaskQueueUserData, SyncDeploymentUserData, UpdateTaskQueueUserData, UpdateWorkerBuildIdCompatibility, UpdateWorkerVersioningRules | 51938116851 `95649230`, identical sets and counts on all 12 | Deployment revisions 3,2,4 read as 3,3,4, stale CAS and rule token rejection, propagation, tombstone revival, routed poll after restart |
+
+## Scanner infrastructure control
+
+On main `150e81c03fb8327e3cb69c3ed53b8516bca6bffa`, scanner 51923683119 attempt 1 finished with 34 successful jobs and one failure. Job 160536663703 (`mysql8 / handoff-go-rust`) failed at 2026-12-26 10:34:14 UTC in Docker initialization. The daemon reported `failed to bind host port for 0.0.0.0:33306:172.18.0.2:3306/tcp: address already in use`. No checkout or assertion ran. The previous green job 160454650726 (51898021162, `6fab8aeb`) used the same 33306:3306 mapping and mysql:8.4 digest `sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea`, reached healthy and passed. Neither scanner nor Matching changed between these revisions. Only the failed job was requested again after rechecking the remote SHA.
+
+Attempt 2 ran job 160587291200 successfully. All 35 scanner jobs and all 13 main workflows passed, with remote main unchanged.
+
+## Transport diagnosis and total
+
+The seven distinct rows above (default plus six focused groups) cover **44 observed, 44 paired, 0 untested** across independent revisions. This is a union of client status evidence. The default 13 are not all individually asserted and a shared status does not close a behavioral gap. M9 follow-up 51939659973 covers exact pagination tokens and malformed cursors. M11 51938224861 covers 648 unique activity deliveries each during a live rate change. M6 51939264330 covers 192 successful handoffs after a crash. Those extend behavior without adding methods.
+
+Go `common/rpc/grpc.go` converts errors through `serviceerrors.FromStatus` before generated callers regain control. Some appear as Unknown in the initial overlay. Diagnostic 51936700916 (`9891fcc2`) uses grpc.OnFinish to retain the transport code. Run 51939133593 (`f6d0e6a9`) additionally records the finish window and marks Matching StopService from immediately before SIGTERM until it returns. `completion.tsv` separates the two intervals. The normal phase includes downtime and reconnects. It cannot prove whether a call started after exit.
+
+| Polls finishing during SIGTERM | Go OK | Go Unavailable | Rust OK | Rust Unavailable |
+|---|---:|---:|---:|---:|
+| Activity | 238 | 0 | 0 | 186 |
+| Nexus | 63 | 1 | 0 | 66 |
+| Workflow | 230 | 1 | 0 | 173 |
+
+The repeatable three-poll gap is assigned to M10. Polls started in earlier windows can span a later Matching shutdown. Rust stops the transport before engine shutdown in `startup/running.rs` and closes connections after grace in `startup/serve.rs`. For ListNexusEndpoints both sides reported four Unavailable during termination and two Canceled outside scenarios. For RecordWorkerHeartbeat the backlog restart had five versus one Unavailable outside the marker and zero versus two inside. QueryWorkflow's extra Go error in the first run did not recur. AddWorkflowTask showed 11 Go versus zero Rust Unavailable outside the marker in restart_matching. A timed post-exit control is needed to distinguish reconnect timing from retry behavior.
