@@ -143,19 +143,12 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if len(source.Events) != count || !proto.Equal(source, replica) {
 			return fmt.Errorf("history mismatch %s", run.RunId)
 		}
-		if count == 8 && completion {
-			if !proto.Equal(committed, replica) || (beforeDisconnect != nil && !proto.Equal(beforeDisconnect, replica)) {
-				return fmt.Errorf("delayed completion changed on replay %v", replica)
-			}
-			beforeDisconnect = replica
-			return nil
-		}
 		if count == 7 {
 			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, replica) {
 				return fmt.Errorf("committed history changed on replay %v", replica)
 			}
 			failed := source.Events[5].GetWorkflowTaskFailedEventAttributes()
-			if !proto.Equal(committed, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.StartedEventId != 5 || failed.ScheduledEventId != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			if !proto.Equal(&historypb.History{Events: committed.Events[:5]}, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.GetStartedEventId() != 5 || failed.GetScheduledEventId() != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 				return fmt.Errorf("unexpected failover history %v", source)
 			}
 			if r.disconnect != nil && beforeDisconnect == nil {
@@ -239,6 +232,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				if done.GetScheduledEventId() != 2 || done.GetStartedEventId() != 5 || mark.GetMarkerName() != "delayed-marker" || mark.GetWorkflowTaskCompletedEventId() != 6 || closed.Events[7].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 6 {
 					return fmt.Errorf("wrong delayed task links %v", closed)
 				}
+				fmt.Printf("delayed v2 completion run=%s events=8 scheduled=2 started=5 completed=6 marker=7 close=8\n", first.RunId)
 				committed = closed
 			}
 			for i, event := range committed.Events {
@@ -248,9 +242,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			}
 		}
 		runs, count = runs[1:], 7
-		if completion {
-			count = 8
-		}
+		// The v11 failover closes the in-flight task before its v2 completion arrives.
+		// The closing batch belongs on a losing branch, never the current history.
 	}
 	for _, run := range runs {
 		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {
