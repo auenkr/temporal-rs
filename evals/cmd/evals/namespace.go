@@ -73,6 +73,9 @@ func namespaceSmoke() (err error) {
 				return err
 			}
 		}
+		if err := checkOpenAPI(ctx, implementation); err != nil {
+			return err
+		}
 		if err := cluster.CheckAuthorities(cluster.FrontendAddress, implementation); err != nil {
 			return err
 		}

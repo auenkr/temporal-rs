@@ -219,6 +219,11 @@ impl Chain {
         self.healthy.store(healthy, Ordering::Relaxed);
     }
 
+    /// OpenAPI documents consume the host budget without a namespace.
+    pub fn allow_openapi(&self, method: &str, metadata: &MetadataMap) -> bool {
+        self.host_rate.check_api(method, metadata).is_ok()
+    }
+
     /// The names and versions of clients since the last call, at most 100.
     pub fn take_sdk_versions(&self) -> Vec<(String, String)> {
         self.sdk_versions.take()

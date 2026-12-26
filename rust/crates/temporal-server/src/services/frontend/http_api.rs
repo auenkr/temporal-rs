@@ -2,6 +2,7 @@
 mod https;
 use temporal_frontend::chain::ClientCertificate;
 mod nexus;
+mod openapi;
 mod payloads;
 use crate::startup::Shared;
 use axum::{
@@ -389,6 +390,8 @@ async fn handle(
         .is_match(host)
     {
         Err(Status::permission_denied("Host not allowed"))
+    } else if let Some(response) = openapi::serve(&gateway, &method, uri.path(), &headers) {
+        return response;
     } else if let Some(response) = nexus::handle(
         certificate.as_ref(),
         &gateway,
