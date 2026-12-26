@@ -130,3 +130,50 @@ simulate storage loss, cross-host mount behavior or a crash mid-rename.
 Full CI 51912833057 passed at 705e5251, including the service swap and
 isolated Worker matrices. Only the dedicated restart workflow, fixtures and
 these notes changed afterward. No server discrepancy required a code fix.
+
+## Opt-in filestore visibility follow-up (after d85f114f)
+
+This supersedes the unsupported visibility target above. Namespace defaults
+remain disabled. History and visibility use independent cluster filestore
+configuration and modes. A visibility record is JSONPB at
+`<root>/<namespace ID>/<close Unix nanos>_<decimal FarmHash64(run ID)>.visibility`.
+Stage outside the namespace directory: Go parses **every** name in it, so a
+temporary file there can poison a concurrent query. Sync the file, rename it,
+then sync the destination and staging directories. Both paths must be on the
+same filesystem. Use trusted archive roots shared by the servers.
+
+Capture the closed execution, target URIs, memo, stringified search attributes
+and history identity under the workflow lease. When attributes were relocated,
+follow Go's fetcher: read the namespace-aware visibility manager unless the
+namespace dynamic setting disables fetching. Do not re-map aliases from that
+public result. Release the lease for file I/O. A history success followed by
+visibility failure must remain retryable. Reacquire, evict and reload, then
+compare the full plan, including record version and visibility contents,
+before inserting a retention timer. The two files are not an atomic pair;
+retry replaces the same paths. No SQL visibility schema or defaults changed.
+
+Unfiltered `ListArchivedWorkflowExecutions` orders by descending close time,
+then descending **lexicographic** decimal run hash. A full page always gets
+a cursor, even when the next response is empty. Nonempty filters return
+Unimplemented rather than silently yielding an unfiltered result. No cloud
+providers, archive indexing, or filtered query language here.
+
+Actions 51921282283 at 080d71d2 passed all three disposable PostgreSQL
+restarts. Go→Rust and Rust→Go rewrote the same run's history and visibility
+files after a rejected retention insert; Go compared the entire decoded
+visibility protobuf including memo. Rust→Rust used a regular file in place
+of the visibility directory. Across a crash and 20 seconds of retries, live
+history stayed readable and no retention insert was attempted. Removing the
+obstruction allowed publication and eventual deletion. Both Frontends then
+returned equal archived visibility pages and accepted Go's last-page cursor.
+The fixture does not force relocation or test concurrent alias configuration
+changes, host power loss, or mount failures.
+
+At c4bdb050 the full restart matrix passed again (51923145384) and
+51923145443 passed the pinned Go/Rust filestore comparison, disabled
+provider checks, SQLite, shard retention guards, Frontend history checks,
+server check and formatting. The visibility fixture exchanges cursors for
+two runs with identical close timestamps and checks binary memo, Unicode
+keyword, nanoseconds and idempotent replacement. The shard test bumps the
+persisted record version during history I/O: even when both writes succeed,
+the stale plan schedules no retention until a fresh retry succeeds.
