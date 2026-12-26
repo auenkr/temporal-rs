@@ -245,7 +245,14 @@ jobs:
           KEEP_GO_HISTORY: ${{ inputs.keep_go_history }}
           KEEP_GO_FRONTEND: ${{ inputs.keep_go_frontend }}
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
-        run: ../bin/evals namespace-smoke
+        run: |
+          if [[ "$KEEP_GO_HISTORY" == true && "$KEEP_GO_FRONTEND" != true ]]; then
+            fixture="$RUNNER_TEMP/$(basename "$DYNAMIC_CONFIG")"
+            if [[ "$DYNAMIC_CONFIG" == config/nexus-chasm.yaml ]]; then cp "$DYNAMIC_CONFIG" "$fixture"; fi
+            printf '\nsystem.forceNexusEndpointRefreshOnRead:\n  - value: true\n' >> "$fixture"
+            export DYNAMIC_CONFIG="$fixture"
+          fi
+          ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
         if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
