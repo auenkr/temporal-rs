@@ -44,3 +44,33 @@ attempts or renew across a restart. No source timer gate or clock override.
 
 Same-revision paired regressions passed for [StartToClose promotion](https://github.com/auenkr/temporal-rs/actions/runs/52142578815)
 and [completion before overdue promotion](https://github.com/auenkr/temporal-rs/actions/runs/52142582547).
+
+## Two replicated renewals before promotion
+
+M2 pick `0d8b67a3a01f582cce7815bdcced20a13677df39` on `140dde23a` from
+`wip/m2-repeated-heartbeat`. Dispatch `history-repeated-heartbeat.yml`.
+[Repeated pair 52144421068](https://github.com/auenkr/temporal-rs/actions/runs/52144421068)
+and [single-renewal control 52144437823](https://github.com/auenkr/temporal-rs/actions/runs/52144437823)
+passed on that commit with pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
+Only standby History varied. No Rust changes were needed.
+
+Send distinct checkpoints about 9s and 18s after start. After each heartbeat
+check the source count, timestamp and details against the receiver, decode the
+leading logical timer and match one physical timer at its rounded visibility.
+Before promotion require the exact bytes of each superseded timer still in
+PostgreSQL. Promote before the original 30s deadline. Five seconds past each
+old deadline and before the next one, require Running on attempt one, count
+two, the second checkpoint and timestamp, no close time and no outcome.
+
+| Receiver | Job | Original / first renewal / final due / closed UTC on December 27, 2026 |
+| --- | --- | --- |
+| Go | 161240574068 | 17:32:31.770881309 / 17:32:40.779418581 / 17:32:49.779844175 / 17:32:49.782031475 |
+| Rust | 161240574422 | 17:31:28.628431625 / 17:31:37.634428705 / 17:31:46.636572572 / 17:31:46.639744936 |
+
+Each final Heartbeat timeout carried the exact second checkpoint and
+MaximumAttemptsReached. One Outcome at version 2, transition count 4, the
+ordered CHASM rows and execution db_record_version remained stable on a
+second read 12s later. The single-renewal jobs 161240634403 and 161240634618
+retained transition count 3. These observations cover a single eager attempt
+without a restart. They do not trace timer dequeues or guarantee future
+stability beyond the readback window.
