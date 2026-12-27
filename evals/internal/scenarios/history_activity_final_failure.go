@@ -69,7 +69,7 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 			}
 		}
 		for _, probe := range pending {
-			if err := probe.failFinalAttempt(ctx, terminal); err != nil {
+			if err := probe.failRetryAttempt(ctx, terminal, 2, false); err != nil {
 				return fmt.Errorf("%s: %w", probe.label, err)
 			}
 		}
@@ -78,7 +78,7 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 			completed = probes
 		}
 		for _, probe := range completed {
-			if err := probe.checkFinalFailure(ctx, terminal, takeover); err != nil {
+			if err := probe.checkFinalFailure(ctx, terminal, takeover, 2, probe.want["activity-0"]); err != nil {
 				return fmt.Errorf("%s: %w", probe.label, err)
 			}
 		}
@@ -86,7 +86,7 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 	return nil
 }
 
-func (probe failureLimitProbe) failFinalAttempt(ctx context.Context, terminal *failurepb.Failure) error {
+func (probe failureLimitProbe) failRetryAttempt(ctx context.Context, terminal *failurepb.Failure, attempt int32, pause bool) error {
 	service := probe.env.Client.WorkflowService()
 	for {
 		task, err := service.PollActivityTaskQueue(ctx, &ws.PollActivityTaskQueueRequest{
@@ -98,8 +98,17 @@ func (probe failureLimitProbe) failFinalAttempt(ctx context.Context, terminal *f
 		if len(task.GetTaskToken()) == 0 {
 			continue
 		}
-		if task.GetAttempt() != 2 || task.GetActivityId() != "activity-0" || task.GetWorkflowExecution().GetRunId() != probe.runID {
+		if task.GetAttempt() != attempt || task.GetActivityId() != "activity-0" || task.GetWorkflowExecution().GetRunId() != probe.runID {
 			return fmt.Errorf("unexpected retry: %v", task)
+		}
+		if pause {
+			_, err := service.PauseActivity(ctx, &ws.PauseActivityRequest{
+				Namespace: probe.env.Namespace, Execution: probe.execution(probe.runID), Identity: "eval", RequestId: "pause-final", Reason: "retry limit",
+				Activity: &ws.PauseActivityRequest_Id{Id: task.GetActivityId()},
+			})
+			if err != nil {
+				return err
+			}
 		}
 		_, err = service.RespondActivityTaskFailed(ctx, &ws.RespondActivityTaskFailedRequest{
 			Namespace: probe.env.Namespace, TaskToken: task.GetTaskToken(), Identity: "final-worker", Failure: terminal,
@@ -108,7 +117,7 @@ func (probe failureLimitProbe) failFinalAttempt(ctx context.Context, terminal *f
 	}
 }
 
-func (probe failureLimitProbe) checkFinalFailure(ctx context.Context, terminal *failurepb.Failure, takeover bool) error {
+func (probe failureLimitProbe) checkFinalFailure(ctx context.Context, terminal *failurepb.Failure, takeover bool, attempt int32, prior *failurepb.Failure) error {
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -130,7 +139,7 @@ func (probe failureLimitProbe) checkFinalFailure(ctx context.Context, terminal *
 	}
 	started := events[5].GetActivityTaskStartedEventAttributes()
 	want := &historypb.ActivityTaskFailedEventAttributes{ScheduledEventId: 5, StartedEventId: 6, Identity: "final-worker", Failure: terminal, RetryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
-	if started.GetScheduledEventId() != 5 || started.GetAttempt() != 2 || !proto.Equal(started.GetLastFailure(), probe.want["activity-0"]) || !proto.Equal(events[6].GetActivityTaskFailedEventAttributes(), want) {
+	if started.GetScheduledEventId() != 5 || started.GetAttempt() != attempt || !proto.Equal(started.GetLastFailure(), prior) || !proto.Equal(events[6].GetActivityTaskFailedEventAttributes(), want) {
 		return fmt.Errorf("unexpected prior or terminal failure: %v %v", events[5], events[6])
 	}
 	fmt.Printf("failure limit terminal=%s takeover=%t prior=%d final=%d\n", probe.label, takeover, proto.Size(started.GetLastFailure()), proto.Size(terminal))

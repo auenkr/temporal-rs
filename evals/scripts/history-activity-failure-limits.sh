@@ -7,6 +7,9 @@ records=28
 if [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12
+elif [[ ${1:-} == paused ]]; then
+  export EVALS_SCENARIO=history_activity_paused_final
+  records=16
 fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
