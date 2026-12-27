@@ -32,6 +32,7 @@ mod signal_with_start;
 mod standby;
 mod start;
 mod tasks;
+mod time_skipping;
 mod timers;
 mod updates;
 mod verify;

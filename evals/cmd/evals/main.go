@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -171,12 +172,17 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "frontend_start" && os.Getenv("EVALS_UNMODIFIED_GO") != "1" {
 		serverEnv = append(serverEnv, "EVALS_FRONTEND_REPLY_LOG="+replyLog)
 	}
+	boot := impl
+	if os.Getenv("EVALS_SCENARIO") == "history_time" {
+		boot = maps.Clone(impl)
+		boot["history"] = cluster.Go
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{
 			cluster.Go:   os.Getenv("GO_SERVER"),
 			cluster.Rust: os.Getenv("RUST_SERVER"),
 		},
-		Impl:   impl,
+		Impl:   boot,
 		Env:    serverEnv,
 		LogDir: logs,
 	})
@@ -188,6 +194,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			err = errors.Join(err, fmt.Errorf("stop cluster: %w", stopErr))
 		}
 	}()
+	var historyTime scenarios.Scenario
+	if os.Getenv("EVALS_SCENARIO") == "history_time" {
+		historyTime, err = scenarios.SeedHistoryTime(ctx, c, impl["history"])
+		if err != nil {
+			return err
+		}
+	}
 	for service, pid := range c.PIDs() {
 		entry := report.Service{Impl: impl[service], PID: pid}
 		if runtime.GOOS == "linux" {
@@ -222,6 +235,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if historyTime.Name != "" {
+		selected = []scenarios.Scenario{historyTime}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}

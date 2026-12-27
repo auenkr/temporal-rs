@@ -250,6 +250,14 @@ macro_rules! workflow_methods {
                 }).await
             }
 
+            async fn poll_workflow_execution_time_skipping(&self, request: Request<PollWorkflowExecutionTimeSkippingRequest>) -> std::result::Result<Response<PollWorkflowExecutionTimeSkippingResponse>, Status> {
+                let input = request.into_inner();
+                let id = input.request.as_ref().and_then(|r| r.workflow_execution.as_ref()).map_or("", |e| e.workflow_id.as_str());
+                let engine = self.engine(&input.namespace_id, id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.poll_workflow_execution_time_skipping(input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             async fn poll_mutable_state(&self, request: Request<PollMutableStateRequest>) -> std::result::Result<Response<PollMutableStateResponse>, Status> {
                 let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
                 let input = request.into_inner();
