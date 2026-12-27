@@ -101,7 +101,12 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 	}
 	const address = "127.0.0.1:7234"
 	var lastVersion, lastEpoch int64
-	for phase, binary := range []string{active.peers[0].Path, os.Getenv("GO_SERVER")} {
+	successor, label := os.Getenv("GO_SERVER"), "Go"
+	if os.Getenv("REAPPLY_SUCCESSOR") == "rust" {
+		successor, label = os.Getenv("RUST_SERVER"), "Rust"
+	}
+	initialPID := active.peers[0].Process.Pid
+	for phase, binary := range []string{active.peers[0].Path, successor} {
 		if phase == 1 {
 			if err := stopRestoreServer(active.peers[0]); err != nil {
 				return err
@@ -112,7 +117,10 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return err
 			}
 			active.peers[0] = replacement
-			if err := awaitRestore(ctx, "Go reads original history", func(ctx context.Context) error {
+			if replacement.Process.Pid == initialPID {
+				return fmt.Errorf("History PID unchanged after restart")
+			}
+			if err := awaitRestore(ctx, label+" reads original history", func(ctx context.Context) error {
 				_, err := fullLocalHistory(ctx, active.workflow, name, execution)
 				return err
 			}); err != nil {
@@ -121,8 +129,12 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		}
 		for _, process := range []*exec.Cmd{active.frontend, active.peers[0], active.peers[1]} {
 			want := os.Getenv("GO_SERVER")
-			if process == active.peers[0] && mode == "sender" && phase == 0 {
-				want = os.Getenv("RUST_SERVER")
+			if process == active.peers[0] {
+				if phase == 1 {
+					want = successor
+				} else if mode == "sender" {
+					want = os.Getenv("RUST_SERVER")
+				}
 			}
 			actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", process.Process.Pid))
 			if err != nil || actual != want {
