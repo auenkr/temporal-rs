@@ -205,7 +205,7 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         if state.is_running() {
             if !first.is_empty() && *first != state.execution_info().first_execution_run_id {
-                return Err(Error::not_found("Workflow execution not found"));
+                return Err(Error::not_found("workflow execution not found"));
             }
             verify_parent(
                 state,
