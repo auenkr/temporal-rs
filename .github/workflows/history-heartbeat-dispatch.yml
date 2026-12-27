@@ -1,7 +1,7 @@
 name: History heartbeat notification delivery
 on:
   push:
-    branches: [t3/history-heartbeat-recheck-baseline]
+    branches: [t3/history-heartbeat-recheck-fix]
   workflow_dispatch:
     inputs:
       heartbeat_recheck:
