@@ -37,3 +37,41 @@ explicit and implicit reads agreed, the original winning token completed,
 and both pairs were checked after failback. No claim about Rust outbound
 incremental gaps, missing starts, equal versions or restart durability.
 Actions `52148846567` passed gofmt and rustfmt after wrap-only `857d507bc`.
+
+## Cold receiver after repair, before upstream acknowledgment
+
+M2 picks on `22a1d8513` are `7fb3066ee` then
+`0d52489511c246a878f0dcdff5c2804080e099f2`. Apply both together.
+[Actions 52152966169](https://github.com/auenkr/temporal-rs/actions/runs/52152966169)
+passed the cold pair and warm controls 161267953141 and 161267953435.
+Dispatch `history-displaced-order.yml` for all four. No production change.
+
+The missing-initial fixture (`017a86ae6`, run 52117333563) withholds the
+start and repairs an absent run from a nil base. Here the receiver already
+has a displaced run at version 2/count 1. On failback to version 11, the Go
+source sends the count 3 mutation ahead of count 2 in monotonic slots. The
+receiver requests SyncWorkflowState once from base 2/1 targeting cluster 1.
+While the terminal frame is held, the relay withholds acknowledgments covering
+either heartbeat, reports the one covering both and waits for disconnect
+without forwarding it. Before SIGKILL require the second heartbeat, exact
+conflict Outcome, Completed/Terminated and db_record_version 3. Recheck the
+ordered CHASM metadata/data and record version while down. Only the original
+active History restarts, using the same verified executable and database.
+
+| Receiver | Job | PID | Streams | Blocked exclusive | Replayed verification IDs for 2/2, 2/3, 2/4 | New exclusive |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go | 161267953305 | 6047 → 6707 | 1 → 6 | 1048584 | 1048581, 1048583, 1048587 | 1048590 |
+| Rust | 161267953496 | 6384 → 6975 | 2 → 5 | 1048595 | 1048592, 1048594, 1048598 | 1048599 |
+
+Each receiver covered all three original task IDs on a new stream without a
+second sync. Repaired rows stayed identical at record 3. Winner pointers
+including xmin and running rows survived, implicit and explicit reads agreed,
+and the original winning token completed. Both rounds were checked again.
+
+[First run 52150491387](https://github.com/auenkr/temporal-rs/actions/runs/52150491387)
+reached durable replay on both receivers but the opposite-direction observer
+mistook older outbound tasks for the winner's completion. Restart reconnects
+both directions. The observer now forwards already seen run/task/version/count
+identities unchanged without reordering or queuing them as new expectations.
+This tests same-binary PostgreSQL restart after a specific mutation gap. The
+replay consists of verification tasks, not retransmitted mutation bytes.
