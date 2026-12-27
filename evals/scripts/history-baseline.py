@@ -48,7 +48,32 @@ def identity(side, pids):
     return proof
 
 
+def remote_registry():
+    registry = 'service/history/hsm/registry.go'
+    hits = subprocess.check_output([
+        'git', '-C', '../go', 'grep', '-wE', 'RegisterRemoteMethod|remoteExecutors',
+        pin, '--', '*.go',
+    ], text=True).splitlines()
+    references = []
+    for hit in hits:
+        _, path, line = hit.split(':', 2)
+        if not line.strip().startswith('//'):
+            references.append((path, line.strip()))
+    expected = [
+        'remoteExecutors map[string]remoteMethodDefinition',
+        'remoteExecutors:    make(map[string]remoteMethodDefinition),',
+        'func RegisterRemoteMethod(r *Registry, method RemoteMethod, executor RemoteExecutor) error {',
+        'if existing, ok := r.remoteExecutors[methodName]; ok {',
+        'r.remoteExecutors[methodName] = remoteMethodDefinition{',
+        'defn, ok := r.remoteExecutors[methodName]',
+    ]
+    if references != [(registry, line) for line in expected]:
+        raise RuntimeError(('reassess InvokeStateMachineMethod success coverage', references))
+    print(f'{pin}: no RegisterRemoteMethod callers; InvokeStateMachineMethod rejection-only')
+
+
 def report():
+    remote_registry()
     api = Path('../go/proto/internal/temporal/server/api/historyservice/v1/service.proto').read_text()
     methods = re.findall(r'^\s*rpc (\w+)\(', api, re.M)
     handler = Path('../rust/crates/temporal-history/src/handler.rs').read_text().split('impl history_service_server::HistoryService for HistoryHandler {')[1]
@@ -104,7 +129,9 @@ def report():
     print(len(overrides), 'overrides;', len(calls['go']), 'direct methods')
 
 
-if sys.argv[1] == 'report':
+if sys.argv[1] == 'remote-registry':
+    remote_registry()
+elif sys.argv[1] == 'report':
     report()
 else:
     phase, side, raw = sys.argv[1:]
