@@ -245,6 +245,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
+	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" {
+		isolateHistory = true
+	}
 	if offset != 0 && (os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
 		isolateHistory = true
 	}

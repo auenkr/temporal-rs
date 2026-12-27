@@ -442,6 +442,12 @@ jobs:
           MIXED_REAPPLY: ${{ inputs.mixed_reapply || inputs.active_restart }}
           ACTIVE_REAPPLY_RESTART: ${{ inputs.active_restart }}
         run: |
+          if [[ "${{ inputs.fixture }}" == delayed-activity_failback* ]]; then
+            export DELAYED_HISTORY_FAILOVER=true
+            printf "\nhistory.startupMembershipJoinDelay:\n  - value: 2s\n" >> "$DYNAMIC_CONFIG"
+            gofmt -d cmd/evals/delayed_failover.go
+            test -z "$(gofmt -l cmd/evals/delayed_failover.go)"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == standby-* ]]; then
             export NATIVE_STREAM=true NATIVE_STANDBY=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#standby-}"
