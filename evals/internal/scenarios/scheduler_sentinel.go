@@ -61,7 +61,7 @@ func schedulerScenario(original, name string) Scenario {
 			}, &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)}, &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: id, LastProcessedTime: timestamppb.New(now)}, nil, nil, now)
 		}
 		run := func(owner string, check func(schedulerpb.SchedulerServiceClient) error) error {
-			if name != "scheduler_public_trace" && name != "scheduler_delete_guards" {
+			if name != "scheduler_public_trace" && name != "scheduler_delete_guards" && name != "scheduler_id_reuse" {
 				if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
 					return err
 				}
@@ -80,6 +80,11 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
+		}
+		if name == "scheduler_id_reuse" {
+			return run(original, func(c schedulerpb.SchedulerServiceClient) error {
+				return checkIDReuse(ctx, c, migrate)
+			})
 		}
 		if name == "scheduler_delete_guards" {
 			return run(original, func(c schedulerpb.SchedulerServiceClient) error {

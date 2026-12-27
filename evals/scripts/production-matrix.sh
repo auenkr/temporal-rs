@@ -103,7 +103,7 @@ if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == hi
   done
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards ]]; then
+if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == scheduler_id_reuse ]]; then
   run_candidate rust_history history
   exit 0
 fi
