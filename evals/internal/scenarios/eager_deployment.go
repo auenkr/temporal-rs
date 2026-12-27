@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,7 +38,7 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 	q := &tq.TaskQueue{Name: mode + "-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
 	options := &deployment.WorkerDeploymentOptions{DeploymentName: mode, BuildId: "blue", WorkerVersioningMode: enums.WORKER_VERSIONING_MODE_VERSIONED}
 	behavior := enums.VERSIONING_BEHAVIOR_PINNED
-	if mode == "eager-auto" {
+	if strings.HasPrefix(mode, "eager-auto") {
 		behavior = enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE
 	}
 	now := timestamppb.Now()
@@ -45,11 +46,12 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 	routing := &deployment.RoutingConfig{RevisionNumber: 1, CurrentDeploymentVersion: version, CurrentVersionChangedTime: now}
 	data := &dep.WorkerDeploymentVersionData{RevisionNumber: 1, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now}
 	result, err := matching.NewMatchingServiceClient(conn).SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
-		NamespaceId: ns.GetNamespaceInfo().GetId(), TaskQueue: q.Name, DeploymentName: mode,
-
-		TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
-
-		UpdateRoutingConfig: routing, UpsertVersionsData: map[string]*dep.WorkerDeploymentVersionData{options.BuildId: data},
+		NamespaceId:         ns.GetNamespaceInfo().GetId(),
+		TaskQueue:           q.Name,
+		DeploymentName:      mode,
+		TaskQueueTypes:      []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
+		UpdateRoutingConfig: routing,
+		UpsertVersionsData:  map[string]*dep.WorkerDeploymentVersionData{options.BuildId: data},
 	})
 	if err != nil || result.GetVersion() <= 0 {
 		return fmt.Errorf("deployment routing %v: %v", result, err)
@@ -73,7 +75,7 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 	ids := []string{"inline", "queued"}
 	var commands []*command.Command
 	for _, id := range ids {
-		a := &command.ScheduleActivityTaskCommandAttributes{ActivityId: id, ActivityType: &common.ActivityType{Name: mode}, TaskQueue: q, RequestEagerExecution: id == "inline", StartToCloseTimeout: durationpb.New(time.Minute)}
+		a := &command.ScheduleActivityTaskCommandAttributes{ActivityId: id, ActivityType: &common.ActivityType{Name: mode}, TaskQueue: q, RequestEagerExecution: id == "inline" || strings.HasSuffix(mode, "-partial"), StartToCloseTimeout: durationpb.New(time.Minute)}
 		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}})
 	}
 	response, err := workflowTask(commands)

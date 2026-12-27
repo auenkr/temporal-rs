@@ -24,14 +24,14 @@ const (
 
 func VersionedEager() []Scenario {
 	var cases []Scenario
-	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto"} {
+	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto", "eager-pinned-partial", "eager-auto-partial"} {
 		cases = append(cases, Scenario{Name: mode, Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
 				return err
 			}
 			defer e.Close()
-			if mode == "eager-pinned" || mode == "eager-auto" {
+			if strings.HasPrefix(mode, "eager-pinned") || strings.HasPrefix(mode, "eager-auto") {
 				return deploymentEager(ctx, e, mode)
 			}
 			if strings.HasPrefix(mode, "eager-cross-") && strings.HasSuffix(mode, "-legacy") {

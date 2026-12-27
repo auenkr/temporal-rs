@@ -20,6 +20,8 @@ redirect = ["eager-cross-redirect", "eager-cross-redirect-denied"]
 cross.extend(redirect)
 expected.update({redirect[0]: 2, redirect[1]: 1})
 deployments = ["eager-pinned", "eager-auto"]
+partial = [name + "-partial" for name in deployments]
+deployments.extend(partial)
 expected.update({name: 2 for name in deployments})
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
@@ -65,7 +67,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         if name in deployments:
             assert row["deployment"] == name and row["version"] == "blue", row
             if method == "RespondWorkflowTaskCompleted":
-                assert row["behavior"] == ("Pinned" if name == "eager-pinned" else "AutoUpgrade"), row
+                assert row["behavior"] == ("Pinned" if name.startswith("eager-pinned") else "AutoUpgrade"), row
                 if row["requests"]:
                     assert [a["id"] for a in row["grants"] or []] == ["inline"], row
             else:
@@ -88,7 +90,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 assert name not in followups, row
                 followups[name] = row['run']
             for item in scheduled:
-                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and item['id'] == 'queued')), row
+                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and name not in partial and item['id'] == 'queued')), row
                 requests.append((name, row['run'], item['id']))
             for grant in row['grants'] or []:
                 assert grant['run'] == row['run'] and grant['id'] in [a['id'] for a in scheduled], row
@@ -124,4 +126,6 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     for mode in ('denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
     assert logs.count('eager grant control denied destination-denied-') == 1
-    print(side, 'verified thirteen inline grants, fifteen fallback starts, twenty-eight completions and two legacy cross-queue rejections')
+    for name in partial:
+        assert logs.count('eager partial deployment grant ' + name) == 1, name
+    print(side, 'verified fifteen inline grants, seventeen fallback starts, thirty-two completions and two legacy cross-queue rejections')
