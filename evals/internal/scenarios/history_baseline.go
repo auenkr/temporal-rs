@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -28,6 +29,7 @@ type historyWindow struct{}
 func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if trace, ok := ctx.Value(historyWindow{}).(*json.Encoder); ok {
+		var traceMu sync.Mutex
 		opts = append(opts, grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			var p peer.Peer
 			ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -36,6 +38,8 @@ func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
 			if p.Addr == nil || p.Addr.String() != "127.0.0.1:7234" {
 				return fmt.Errorf("%s unexpected History peer %v: %w", method, p.Addr, err)
 			}
+			traceMu.Lock()
+			defer traceMu.Unlock()
 			if e := trace.Encode(map[string]string{"method": method, "peer": p.Addr.String(), "code": status.Code(err).String(), "message": status.Convert(err).Message()}); e != nil {
 				return e
 			}
