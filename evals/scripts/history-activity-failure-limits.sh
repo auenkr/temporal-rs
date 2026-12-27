@@ -9,9 +9,18 @@ fi
 if (( $# == 0 )); then
   export EVALS_SCENARIO=history_activity_failure_limits
   records=28
-elif [[ $1 == expiration ]]; then
+elif [[ ${1:-} == overdue ]]; then
+  export EVALS_SCENARIO=history_activity_overdue
+  records=4
+elif [[ ${1:-} == expiration ]]; then
   export EVALS_SCENARIO=history_activity_expiration
   records=14
+elif [[ ${1:-} == duration ]]; then
+  export EVALS_SCENARIO=history_activity_duration
+  records=16
+elif [[ ${1:-} == shortened ]]; then
+  export EVALS_SCENARIO=history_activity_shortened
+  records=10
 elif [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12
@@ -27,6 +36,9 @@ elif [[ ${1:-} == paused ]]; then
 elif [[ ${1:-} == enabled ]]; then
   export EVALS_SCENARIO=history_activity_paused_stamp
   records=20
+elif [[ $1 == reset_token ]]; then
+  export EVALS_SCENARIO=history_activity_reset_token EVALS_RETRY_STAMP=false
+  records=8
 else
   printf 'Unknown activity comparison mode: %q\n' "$1" >&2
   exit 2
@@ -34,6 +46,9 @@ fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
+if [[ ${1:-} == reset_token ]]; then
+  export DYNAMIC_CONFIG=config/matrix.yaml
+fi
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
 if [[ ${1:-} == timeout_first ]]; then
   cp config/activity-timeout-first.yaml "$dir/config.yaml"
@@ -58,12 +73,31 @@ for side in go rust; do
       .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
   ' "$dir/$side.json"
   expected=go
+  if [[ ${1:-} == overdue ]]; then
+    expected="$side go"
+  elif [[ ${1:-} == reset_token ]]; then
+    expected="go $side go"
+  fi
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
   if [[ $actual != "$expected" ]]; then
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
     exit 1
   fi
-  grep '^failure limit ' "$dir/$side.log" > "$dir/$side-probes.log"
+  if [[ ${1:-} == reset_token ]]; then
+    probes="$dir/$side-probes.log"
+    grep -E '^(reset token |retry safety rejected=)' "$dir/$side.log" > "$probes"
+    for stage in before-reset reset-paused closed-original closed-replacement; do
+      grep -Fxq "retry safety rejected=$stage code=NotFound unchanged=true" "$probes"
+    done
+    grep -Fxq 'reset token phase=0 prior=verified replacement=OK original=OK persisted=original-0' "$probes"
+    for phase in 1 2; do
+      grep -q "^reset token phase=$phase prior=verified replacement=OK " "$probes"
+    done
+    grep -Fxq 'reset token completion=OK result=replacement-complete takeover=go' "$probes"
+    sed "s/^/$side: /" "$probes" >> "$GITHUB_STEP_SUMMARY"
+  else
+    grep '^failure limit ' "$dir/$side.log" > "$dir/$side-probes.log"
+  fi
   test "$(wc -l < "$dir/$side-probes.log")" -eq "$records"
 done
 diff -u "$dir/go-probes.log" "$dir/rust-probes.log"

@@ -590,6 +590,46 @@ func TestHistoryImport(t *testing.T) {
 	var loser *adminservice.GetWorkflowExecutionRawHistoryResponse
 	var copies []*commonpb.DataBlob
 	var cursor []byte
+	type reverseCursor struct {
+		token []byte
+		left  int
+	}
+	var reverseEvents []*historypb.HistoryEvent
+	var beforeRetry, beforeTakeover reverseCursor
+	// Reverse reads follow the execution's committed transaction chain. A
+	// failed duplicate create can append a newer raw node without moving it.
+	reverse := func(run *commonpb.WorkflowExecution, from reverseCursor) reverseCursor {
+		t.Helper()
+		var firstPage reverseCursor
+		if len(from.token) == 0 {
+			from.left = len(reverseEvents)
+		}
+		for page := 1; page <= len(reverseEvents)+1; page++ {
+			out, err := host.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
+				NamespaceId: ns, Request: &wf.GetWorkflowExecutionHistoryReverseRequest{Namespace: name, Execution: run, MaximumPageSize: 1, NextPageToken: from.token},
+			})
+			check(err)
+			events := out.GetResponse().GetHistory().GetEvents()
+			for _, event := range events {
+				from.left--
+				if from.left < 0 || !proto.Equal(event, reverseEvents[from.left]) {
+					t.Fatalf("reverse page %d unexpected event %v, remaining=%d", page, event, from.left)
+				}
+			}
+			from.token = out.GetResponse().GetNextPageToken()
+			if page == 1 {
+				firstPage = from
+			}
+			if len(from.token) == 0 {
+				if from.left != 0 {
+					t.Fatalf("reverse ended with %d events missing", from.left)
+				}
+				return firstPage
+			}
+		}
+		t.Fatal("reverse cursor failed to terminate")
+		return reverseCursor{}
+	}
 	pageAt := func(run *commonpb.WorkflowExecution, token []byte) *adminservice.GetWorkflowExecutionRawHistoryV2Response {
 		t.Helper()
 		out, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryV2Request{
@@ -618,14 +658,31 @@ func TestHistoryImport(t *testing.T) {
 			t.Fatal("cursor skipped node 4 or failed to terminate")
 		}
 	}
+	var tied *commonpb.WorkflowExecution
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
+		if version == 11 && tied != nil {
+			// Exercise the committing reader too, especially Rust reading
+			// the three physical copies of node 4 left by Go.
+			currentRun(target, version)
+			reverse(tied, beforeTakeover)
+			reverse(tied, reverseCursor{})
+		}
 		if !wins {
 			verify("1|3")
 			checkStarted(target, version, 1, nil)
 			loser = read(target)
+			for _, blob := range loser.HistoryBatches {
+				batch := &historypb.History{}
+				check(proto.Unmarshal(blob.Data, batch))
+				reverseEvents = append(reverseEvents, batch.Events...)
+			}
+			beforeRetry = reverse(target, reverseCursor{})
+			if len(reverseEvents) != 5 || len(beforeRetry.token) == 0 || beforeRetry.left != 3 {
+				t.Fatalf("expected reverse cursor after events 5 and 4, remaining=%d", beforeRetry.left)
+			}
 			copies = append(copies, loser.HistoryBatches[2])
 			for i, node := range []int64{1, 3} {
 				page := pageAt(target, cursor)
@@ -663,6 +720,11 @@ func TestHistoryImport(t *testing.T) {
 			original, replayed := copies[attempt-1], page.HistoryBatches[2]
 			copies = append(copies, replayed)
 			resume(target, cursor, replayed)
+			reverse(target, beforeRetry)
+			beforeTakeover = reverse(target, reverseCursor{})
+			if len(beforeTakeover.token) == 0 || beforeTakeover.left != 3 {
+				t.Fatal("retry changed reverse page boundary")
+			}
 			if proto.Equal(original, replayed) != (first == cluster.Rust) {
 				t.Fatal("unexpected change in raw loser batch on retry")
 			}
@@ -711,13 +773,17 @@ func TestHistoryImport(t *testing.T) {
 	incumbent := create(1, true)
 	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
-	tied := create(1, false)
+	tied = create(1, false)
 	currentRun(incumbent, 1)
 	checkStarted(incumbent, 1, 0, nil)
 	if buffer(incumbent) != saved {
 		t.Fatal("losing import modified incumbent buffer")
 	}
 	winner := create(11, true)
+	reverse(tied, beforeRetry)
+	reverse(tied, beforeTakeover)
+	reverse(tied, reverseCursor{})
+	t.Logf("reverse %s -> %s retained original events 5..1 through retries and takeover", first, second)
 	checkStarted(incumbent, 1, 11, signals)
 	checkStarted(tied, 1, 1, nil)
 	resume(tied, cursor, copies[2])

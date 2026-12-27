@@ -1,13 +1,13 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration, wip/m2-history-nexus]
+    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration, wip/m2-history-nexus, wip/m2-history-boundaries, wip/m2-history-reset-token]
 permissions:
   contents: read
 jobs:
   combined:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17.5
@@ -46,6 +46,7 @@ jobs:
           reject expiraton
           reject ''
           reject expiration extra
+          reject reset_token extra
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -95,6 +96,22 @@ jobs:
             test "$(grep -c '^failure limit pending=' "$probes")" -eq 3
             test "$(grep -c '^failure limit terminal=' "$probes")" -eq 11
           done
+      - name: Compare duration updates and persisted retry expiration
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh duration
+      - name: Verify shortened deadline delivery during admitted backoff
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh shortened
+      - name: Compare overdue retry and expiration on restart and Go takeover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh overdue
+      - name: Compare worker heartbeat progress after paused reset reuses attempt one
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh reset_token
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

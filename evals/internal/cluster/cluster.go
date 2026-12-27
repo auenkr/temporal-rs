@@ -151,7 +151,7 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
-	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "history_options" && os.Getenv("OPTIONS_TRANSPORT") == "true" {
+	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("EVALS_SCENARIO") == "history_reactivation_concurrent" || os.Getenv("EVALS_SCENARIO") == "history_options" && os.Getenv("OPTIONS_TRANSPORT") == "true") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "HISTORY_FAULT_DIR="+os.Getenv("HISTORY_PEERS"))
 	}
 	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && service != "history" && impl == Go {
@@ -494,6 +494,10 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 		case <-time.After(31 * time.Second):
 		}
 	}
+	return c.StartStoppedHistory(ctx, impl)
+}
+
+func (c *Cluster) StartStoppedHistory(ctx context.Context, impl string) error {
 	if err := c.waitFor(ctx, func(ctx context.Context) error {
 		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
