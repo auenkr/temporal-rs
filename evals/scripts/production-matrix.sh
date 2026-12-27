@@ -104,6 +104,12 @@ fi
 if [[ ${EVALS_SCENARIO:-} == history_handoff && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then
   run_candidate rust_history history
   python3 scripts/history-baseline.py report
+  export LEGACY_DLQ_CONFIG="$RESULTS/legacy-dlq.yaml"
+  sed 's/enableGlobalNamespace: false/enableGlobalNamespace: true/' ../rust/crates/temporal-config/src/config_template_embedded.yaml > "$LEGACY_DLQ_CONFIG"
+  grep -q 'enableGlobalNamespace: true' "$LEGACY_DLQ_CONFIG"
+  run_candidate dlq_go
+  run_candidate dlq_rust history
+  python3 scripts/history-baseline.py report
   exit 0
 fi
 if [[ ${EVALS_SCENARIO:-} == matching_hosts || ${EVALS_SCENARIO:-} == matching_eviction || ${EVALS_SCENARIO:-} == matching_nexus_hosts ]]; then

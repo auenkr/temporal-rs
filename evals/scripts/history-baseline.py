@@ -7,6 +7,9 @@ import subprocess
 import sys
 
 out = Path(os.environ['RESULTS']) / 'history-baseline'
+config = os.environ.get('LEGACY_DLQ_CONFIG')
+if config:
+    out = Path(os.environ['RESULTS']) / 'history-dlq'
 pin = subprocess.check_output(['git', '-C', '../go', 'rev-parse', 'HEAD'], text=True).strip()
 if pin != '6f1263af4e13f70502187053004d4680d582e043':
     raise RuntimeError(pin)
@@ -21,7 +24,8 @@ def identity(side, pids):
         exe = (proc / 'exe').resolve(strict=True)
         impl = side if service == 'history' else 'go'
         args = (proc / 'cmdline').read_bytes().split(b'\0')[1:]
-        if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or args != [
+        prefix = [b'--config-file', config.encode()] if config else []
+        if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or args != prefix + [
                 b'--allow-no-auth', b'start', b'--service', service.encode(), b'']:
             raise RuntimeError((service, pid, exe, args))
         proof['services'][service] = dict(pid=pid, executable=str(exe), impl=impl)

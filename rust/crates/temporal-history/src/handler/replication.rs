@@ -275,10 +275,12 @@ impl Sender {
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
-        HistoryReader { shard: &*self.shard }
-            .read(key, history, task.task_id, task.visibility_time)
-            .await
-            .map(Some)
+        HistoryReader {
+            shard: &*self.shard,
+        }
+        .read(key, history, task.task_id, task.visibility_time)
+        .await
+        .map(Some)
     }
 }
 
