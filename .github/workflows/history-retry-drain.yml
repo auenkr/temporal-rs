@@ -1,0 +1,15 @@
+name: Reverse drain retry after timeout
+on:
+  push:
+    branches: [wip/m2-scheduler-timeout-retry]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: scheduler_to_workflow_drain
+      scheduler_timeout_blocker: true
+      scheduler_retry_blocker: true
+      iterations: '1'
