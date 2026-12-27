@@ -173,7 +173,7 @@ func TestHistoryImport(t *testing.T) {
 		check(err)
 		return strings.TrimSpace(string(output))
 	}
-	stage := func(version, id int64, apply bool) []byte {
+	stageExisting := func(version, id int64, apply, flush bool) []byte {
 		t.Helper()
 		batch := &historypb.History{}
 		check(proto.Unmarshal(raw.HistoryBatches[1].Data, batch))
@@ -205,10 +205,13 @@ func TestHistoryImport(t *testing.T) {
 				t.Fatalf("unexpected stage %d: %+v applied=%v", version, envelope, resp.EventsApplied)
 			}
 		}
-		if stored() != before {
-			t.Fatal("stage changed execution before commit")
+		if (stored() != before) != flush {
+			t.Fatalf("unexpected stage mutation, expected flush=%v", flush)
 		}
 		return resp.GetToken()
+	}
+	stage := func(version, id int64, apply bool) []byte {
+		return stageExisting(version, id, apply, false)
 	}
 	commit := func(token []byte) {
 		t.Helper()
@@ -518,7 +521,7 @@ func TestHistoryImport(t *testing.T) {
 		page := read(run)
 		nodes := "[1 3]"
 		last := int64(3)
-		if winner != 0 {
+		if winner != 0 || len(signals) > 0 {
 			nodes = "[1 3 4]"
 			last = 5 + int64(len(signals))
 		}
@@ -537,7 +540,7 @@ func TestHistoryImport(t *testing.T) {
 				t.Fatalf("started prefix changed: %v", got)
 			}
 		}
-		if winner == 0 {
+		if winner == 0 && len(signals) == 0 {
 			return
 		}
 		got := &historypb.History{}
@@ -560,6 +563,13 @@ func TestHistoryImport(t *testing.T) {
 				Details: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(fmt.Sprintf(`"terminated by version: %d"`, winner))}}},
 			}},
 		})
+		if winner == 0 && len(signals) > 0 {
+			startBatch := &historypb.History{}
+			check(proto.Unmarshal(prefix.HistoryBatches[0].Data, startBatch))
+			scheduled := startBatch.Events[1]
+			scheduled.EventId, scheduled.EventTime = last, nil
+			want.Events[len(want.Events)-1] = scheduled
+		}
 		for i, event := range got.Events {
 			if i >= len(want.Events) || event.TaskId <= 0 || !event.EventTime.IsValid() {
 				t.Fatalf("unexpected suppression event %v", event)
@@ -601,7 +611,19 @@ func TestHistoryImport(t *testing.T) {
 			}
 			checkStarted(target, version, 1, nil)
 			replayed = read(target).HistoryBatches[2]
-			t.Logf("retry raw changed=%v", !proto.Equal(original, replayed))
+			if proto.Equal(original, replayed) != (first == cluster.Rust) {
+				t.Fatal("unexpected change in raw loser batch on retry")
+			}
+			if first == cluster.Go {
+				before, after := &historypb.History{}, &historypb.History{}
+				check(proto.Unmarshal(original.Data, before))
+				check(proto.Unmarshal(replayed.Data, after))
+				for i, event := range before.Events {
+					if event.TaskId == after.Events[i].TaskId || proto.Equal(event.EventTime, after.Events[i].EventTime) {
+						t.Fatalf("expected regenerated failure and termination metadata: %v", after)
+					}
+				}
+			}
 		}
 		return target
 	}
@@ -652,19 +674,16 @@ func TestHistoryImport(t *testing.T) {
 	t.Logf("started %s -> %s owner=%s buffered signals flushed once", first, second, winner.RunId)
 	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
 	fork := create(1, true)
-	queueSignals(fork)
-	saved = buffer(fork)
-	token := stage(11, 3, true)
-	verify("1|3")
+	signals = queueSignals(fork)
+	token := stageExisting(11, 3, true, true)
+	verify("1|4")
 	currentRun(fork, 1)
-	checkStarted(fork, 1, 0, nil)
-	if buffer(fork) != saved {
-		t.Fatal("fork stage changed buffer")
-	}
+	checkStarted(fork, 1, 0, signals)
+	flushed := read(fork).HistoryBatches[2]
 	checkFork := func() {
 		t.Helper()
 		currentRun(fork, 11)
-		verify("1|3")
+		verify("1|4")
 		page := read(fork)
 		items := page.VersionHistory.Items
 		if buffer(fork) != "" || fmt.Sprint(page.HistoryNodeIds) != "[1 3]" || len(page.HistoryBatches) != 2 || len(items) != 2 || items[0].EventId != 2 || items[0].Version != 1 || items[1].EventId != 3 || items[1].Version != 11 {
@@ -681,9 +700,9 @@ func TestHistoryImport(t *testing.T) {
 				t.Fatalf("fork batch %d got %v want %v", i, got, want)
 			}
 		}
-		old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: fork, StartEventId: 3, StartEventVersion: 1, EndEventId: 3, EndEventVersion: 1, MaximumPageSize: 100}})
+		old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: fork, StartEventId: 3, StartEventVersion: 1, EndEventId: 8, EndEventVersion: 1, MaximumPageSize: 100}})
 		check(err)
-		if fmt.Sprint(old.Response.HistoryNodeIds) != "[3]" || len(old.Response.HistoryBatches) != 1 {
+		if fmt.Sprint(old.Response.HistoryNodeIds) != "[3 4]" || len(old.Response.HistoryBatches) != 2 || !proto.Equal(old.Response.HistoryBatches[1], flushed) {
 			t.Fatalf("lost original task start: %v", old.Response)
 		}
 		got, want := &historypb.History{}, &historypb.History{}
