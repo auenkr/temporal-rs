@@ -1,7 +1,7 @@
 name: History cancellation task persistence by namespace
 on:
   push:
-    branches: [t3/history-cancel-task-flag]
+    branches: [t3/history-cancel-task-flag, wip/m2-history-settings]
   workflow_dispatch:
 permissions:
   contents: read
