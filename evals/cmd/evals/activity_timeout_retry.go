@@ -47,9 +47,18 @@ func standaloneTimeoutRetries(ctx context.Context, cell *restoreCluster) error {
 }
 
 func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind enums.TimeoutType, owner string) error {
-	const window = 6 * time.Second
+	window := 6 * time.Second
+	observation := 24 * time.Second
 	delay := 10 * time.Second
 	roundtrip := os.Getenv("TIMEOUT_ROUNDTRIP") == "true"
+	startedReturn := os.Getenv("TIMEOUT_STARTED_RETURN") == "true"
+	if startedReturn {
+		if owner == "" || roundtrip || os.Getenv("TIMEOUT_BUDGET") == "true" {
+			return fmt.Errorf("started return requires one backoff takeover")
+		}
+		window = 40 * time.Second
+		observation = window + 18*time.Second
+	}
 	if roundtrip {
 		if owner == "" || os.Getenv("TIMEOUT_BUDGET") == "true" {
 			return fmt.Errorf("round trip requires takeover during retry backoff")
@@ -72,7 +81,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		req.StartToCloseTimeout = durationpb.New(time.Minute)
 		req.HeartbeatTimeout = durationpb.New(window)
 	}
-	if roundtrip || kind == enums.TIMEOUT_TYPE_HEARTBEAT {
+	if startedReturn || roundtrip || kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
 	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
@@ -115,7 +124,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
 	}
 	var due time.Time
-	if err := awaitRestoreFor(ctx, 24*time.Second, "timeout backoff", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, observation, "timeout backoff", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
 		due = info.GetNextAttemptScheduleTime().AsTime()
@@ -187,10 +196,27 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	if err != nil || proto.Unmarshal(second.GetTaskToken(), &token) != nil || token.ActivityAttemptStamp != 2 || second.GetActivityRunId() != first.ActivityRunId || second.GetAttempt() != 2 || second.GetStartedTime().AsTime().Before(due) || !proto.Equal(second.GetHeartbeatDetails(), checkpoint) {
 		return fmt.Errorf("retry delivery attempt=%d stamp=%d: %v", second.GetAttempt(), token.ActivityAttemptStamp, err)
 	}
+	if startedReturn {
+		deadline := second.StartedTime.AsTime().Add(window)
+		if err := returnStartedRetry(ctx, cell, owner, desc, second, prior, checkpoint, due, deadline); err != nil {
+			return err
+		}
+		if err := stale(first.TaskToken); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("missed live stale completion window")
+		}
+		middle := "history"
+		if owner == "history" {
+			middle = "go"
+		}
+		fmt.Printf("timeout-started-return=%s owner=%s->%s stamp=2 checkpoint=preserved stale=NotFound\n", kind, middle, owner)
+	}
 	want := proto.Clone(prior).(*failure.Failure)
 	want.Cause = prior
 	want.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
-	if err := awaitRestoreFor(ctx, 24*time.Second, "retry exhaustion", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, observation, "retry exhaustion", func(call context.Context) error {
 		final, err := client.DescribeActivityExecution(call, desc)
 		info := final.GetInfo()
 		if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime().Add(window-time.Millisecond)) || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), want) || !proto.Equal(info.GetLastFailure(), want) {
@@ -217,6 +243,52 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return fmt.Errorf("duplicate observation interrupted")
 	}
 	fmt.Printf("timeout-retry=%s stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0\n", kind)
+	return nil
+}
+
+func returnStartedRetry(ctx context.Context, cell *restoreCluster, owner string, desc *wf.DescribeActivityExecutionRequest, second *wf.PollActivityTaskQueueResponse, prior *failure.Failure, checkpoint *common.Payloads, due, deadline time.Time) error {
+	run := uuid.MustParse(desc.RunId)
+	before, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	if err := stopRestoreServer(cell.peers[0]); err != nil {
+		return err
+	}
+	cell.peers[0] = nil
+	if err := retryStamp(ctx, &workerCluster{restoreCluster: cell}, run, due, 2); err != nil {
+		return err
+	}
+	binary := os.Getenv("GO_SERVER")
+	if owner == "history" {
+		binary = os.Getenv("RUST_SERVER")
+	}
+	cell.peers[0], err = cell.launch(ctx, binary, "timeout-started-return-"+owner, "history")
+	if err != nil {
+		return err
+	}
+	if err := awaitRestoreFor(ctx, time.Until(deadline), "returned History saw started retry", func(call context.Context) error {
+		resp, err := cell.workflow.DescribeActivityExecution(call, desc)
+		info := resp.GetInfo()
+		if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetAttempt() != 2 || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetLastFailure(), prior) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || resp.GetOutcome() != nil {
+			return fmt.Errorf("lost started retry %v: %v", resp, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	want, err := os.Stat(binary)
+	if err != nil {
+		return err
+	}
+	got, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cell.peers[0].Process.Pid))
+	if err != nil || !os.SameFile(got, want) {
+		return fmt.Errorf("unexpected returned History executable: %v", err)
+	}
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil || after != before || !time.Now().Before(deadline) {
+		return fmt.Errorf("started retry changed or deadline missed: %v", err)
+	}
 	return nil
 }
 
