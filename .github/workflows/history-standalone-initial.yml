@@ -1,7 +1,7 @@
 name: Standalone activity initial dispatch
 on:
   push:
-    branches: [t3/history-standalone-initial, wip/m2-retry-owner]
+    branches: [t3/history-standalone-initial, wip/m2-retry-owner, wip/m2-validity-transitions]
 permissions:
   contents: read
 jobs:

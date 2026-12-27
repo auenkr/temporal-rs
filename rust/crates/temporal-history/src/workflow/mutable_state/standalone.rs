@@ -1,6 +1,7 @@
 //! CHASM nodes for standalone activities.
 mod dispatch;
 mod retry;
+mod validity;
 use super::*;
 use a::ActivityExecutionStatus as Phase;
 use prost::Message;

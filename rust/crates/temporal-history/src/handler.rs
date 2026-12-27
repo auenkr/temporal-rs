@@ -636,12 +636,7 @@ macro_rules! workflow_methods {
                             || reference.key.namespace_id != input.namespace_id || reference.key.business_id.is_empty() || reference.key.run_id.is_empty() {
                             return Err(Status::invalid_argument("invalid standalone activity component"));
                         }
-                        if !reference.path.is_empty() {
-                            // Dispatch targets the activity root. Go CHASM reports a missing
-                            // component using the archetype display name and business ID.
-                            if stringify!($request) == "IsActivityTaskValidRequest" {
-                                return Err(Status::not_found(format!("activity not found for ID: {}", reference.key.business_id)));
-                            }
+                        if !reference.path.is_empty() && stringify!($request) != "IsActivityTaskValidRequest" {
                             return Err(Status::invalid_argument("invalid standalone activity component"));
                         }
                         let engine = self.engine(&input.namespace_id, &reference.key.business_id).await.map_err(|e| self.status(e))?;

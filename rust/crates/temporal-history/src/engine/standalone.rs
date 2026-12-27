@@ -1,5 +1,6 @@
 use super::*;
 use crate::workflow::mutable_state::standalone::{Import, archetype};
+use temporal_chasm::component_ref::ComponentRef;
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
@@ -13,12 +14,58 @@ use temporal_proto::temporal::server::api::{
 
 impl WorkflowApi {
     pub(super) async fn standalone_lease(&self, data: &[u8]) -> Result<Lease> {
-        let reference = temporal_chasm::component_ref::ComponentRef::deserialize(data)?;
+        let reference = ComponentRef::deserialize(data)?;
+        self.load_standalone(&reference).await
+    }
+
+    async fn load_standalone(&self, reference: &ComponentRef) -> Result<Lease> {
         let shard = self.shard()?;
-        let key = reference.key;
+        let key = &reference.key;
         Self::active_namespace(&shard, &key.namespace_id).await?;
         let workflow = WorkflowKey::new(&key.namespace_id, &key.business_id, &key.run_id);
         self.any_run(&shard, &workflow, archetype()).await
+    }
+
+    pub(super) async fn standalone_validity(&self, data: &[u8], stamp: i32) -> Result<bool> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
+
+        let reference = ComponentRef::deserialize(data)?;
+        let mut lease = self.load_standalone(&reference).await?;
+        // Like Go getExecutionLeaseInShard, resolve execution consistency before
+        // looking up the child. Only a potentially stale cache warrants a reload.
+        if let Some(transition) = &reference.execution_last_update {
+            let check = |lease: &mut Lease| {
+                let state = lease.state().expect("loaded");
+                check_staleness(&state.execution_info().transition_history, transition)
+            };
+            let mut result = check(&mut lease);
+            if matches!(result, Err(StalenessError::StaleState(_))) {
+                lease.clear();
+                lease = lease
+                    .load_ready(self.shard()?, (self.settings)(&reference.key.namespace_id))
+                    .await?;
+                result = check(&mut lease);
+            }
+            if let Err(error) = result {
+                lease.release()?;
+                return Err(match error {
+                    StalenessError::StaleState(_) => {
+                        Error::unavailable("stale state, please retry")
+                    }
+                    StalenessError::StaleReference(_) => Error::not_found(format!(
+                        "activity not found for ID: {}",
+                        reference.key.business_id
+                    )),
+                    StalenessError::EmptyHistory => Error::internal(error.to_string()),
+                });
+            }
+        }
+        let result = lease
+            .state()
+            .expect("loaded")
+            .validate_activity_reference(&reference, stamp);
+        lease.release()?;
+        result
     }
 
     pub fn is_standalone_dispatch(task: &crate::tasks::Task) -> bool {
