@@ -287,6 +287,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_sticky_reset" {
 		selected = []scenarios.Scenario{scenarios.HistoryStickyReset}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_sticky_loss" {
+		selected = []scenarios.Scenario{scenarios.HistoryStickyLoss}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}
