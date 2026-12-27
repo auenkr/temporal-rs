@@ -104,7 +104,7 @@ impl WorkflowApi {
                 if let Some(histories) = &info.version_histories {
                     for history in &histories.histories {
                         if !history.branch_token.is_empty() {
-                            branches.push(history.branch_token.clone());
+                            branches.push(history.branch_token.to_vec());
                         }
                     }
                 }
