@@ -100,7 +100,8 @@ pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<()
     }
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     period(schedule).ok_or_else(invalid)?;
-    let i = ctx.data(ctx.component(root, INVOKER)?.ok_or_else(invalid)?)?;
+    let invoker = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
+    let i = ctx.data(invoker)?;
     if !i.buffered_starts.is_empty()
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
