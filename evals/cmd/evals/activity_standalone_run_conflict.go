@@ -202,7 +202,7 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		if cold := round.loser.activityRelay.cold; cold != nil {
 			slots := cold.original.Load()
 			fmt.Printf("cold displaced replay stream=%d exclusive=%d syncs=%d\n", cold.replay.Load(), cold.covered.Load(), cold.syncs.Load())
-			if cold.covered.Load() <= slots.last || cold.replay.Load() == 0 || cold.syncs.Load() != 1 {
+			if cold.terminal.Load() <= slots.last || cold.covered.Load() <= cold.terminal.Load() || cold.replay.Load() == 0 || cold.syncs.Load() != 1 {
 				return fmt.Errorf("missing covered heartbeat verification replay or repeated repair")
 			}
 			if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {

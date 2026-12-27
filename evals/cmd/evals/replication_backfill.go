@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -31,6 +32,7 @@ import (
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
 	forkActivity      *activityFork
+	seenDisplaced     sync.Map
 	cold              *coldDisplaced
 	outbound          *outboundActivityTrace
 	activityReplay    atomic.Bool
@@ -110,6 +112,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
 		if r.cold != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "split-runs-2-") {
+			if req.GetVersionedTransition().GetNamespaceFailoverVersion() != 2 || req.GetVersionedTransition().GetTransitionCount() != 1 || req.TargetClusterId != 1 {
+				return fmt.Errorf("unexpected displaced repair base %v target %d", req.VersionedTransition, req.TargetClusterId)
+			}
 			r.cold.syncs.Add(1)
 			fmt.Printf("displaced sync run=%s base=%v err=%v\n", req.Execution.RunId, req.VersionedTransition, err)
 		}
@@ -327,6 +332,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			// source produces the heartbeat. Release in order after promotion.
 			buffer := len(delayed) != 0
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				// Restart also reconnects the receiver as a sender. Forward its
+				// replay unchanged without feeding old slots into the next gate.
+				if os.Getenv("DISPLACED_COLD") == "true" && r.forkActivity.version == 1 && r.repeatedDisplaced(task) {
+					continue
+				}
 				if r.cold != nil && r.cold.replayed(connection, task) {
 					replaySlot.Store(task.SourceTaskId)
 				}

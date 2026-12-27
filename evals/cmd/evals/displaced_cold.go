@@ -21,11 +21,16 @@ type coldDisplaced struct {
 	disconnected chan struct{}
 	syncs        atomic.Int64
 	replay       atomic.Int64
+	heartbeats   atomic.Int64
+	terminal     atomic.Int64
 	covered      atomic.Int64
 }
 
 func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 	slots := c.original.Load()
+	if slots != nil && stream == slots.stream && task.GetSyncVersionedTransitionTaskAttributes().GetRunId() == slots.run && task.GetVersionedTransition().GetTransitionCount() == 4 {
+		c.terminal.Store(task.SourceTaskId)
+	}
 	if slots == nil || stream == slots.stream || task.GetVerifyVersionedTransitionTaskAttributes().GetRunId() != slots.run {
 		return false
 	}
@@ -37,7 +42,10 @@ func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 	if task.SourceTaskId == slots.first && vt.GetTransitionCount() == 2 {
 		c.replay.Store(stream)
 	}
-	return task.SourceTaskId == slots.last && vt.GetTransitionCount() == 3 && c.replay.Load() == stream
+	if task.SourceTaskId == slots.last && vt.GetTransitionCount() == 3 && c.replay.Load() == stream {
+		c.heartbeats.Store(stream)
+	}
+	return task.SourceTaskId == c.terminal.Load() && vt.GetTransitionCount() == 4 && c.heartbeats.Load() == stream
 }
 
 func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string) error {
@@ -78,4 +86,20 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 	}
 	fmt.Printf("displaced repair durable while down run=%s impl=%s pid=%d->%d\n", run, impl, old.Process.Pid, next.Process.Pid)
 	return nil
+}
+
+func (r *gapRelay) repeatedDisplaced(task *rep.ReplicationTask) bool {
+	run := task.GetSyncVersionedTransitionTaskAttributes().GetRunId()
+	if run == "" {
+		run = task.GetVerifyVersionedTransitionTaskAttributes().GetRunId()
+	}
+	if run == "" || task.VersionedTransition == nil {
+		return false
+	}
+	key := fmt.Sprintf("%s/%d/%d/%d", run, task.SourceTaskId, task.VersionedTransition.NamespaceFailoverVersion, task.VersionedTransition.TransitionCount)
+	_, seen := r.seenDisplaced.LoadOrStore(key, struct{}{})
+	if seen {
+		fmt.Printf("forwarding repeated outbound slot %s\n", key)
+	}
+	return seen
 }
