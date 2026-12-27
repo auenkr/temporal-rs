@@ -48,7 +48,7 @@ on:
       history_case:
         description: Focused History comparison (enable global_restore except for shard_control)
         type: choice
-        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, shard_control, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation]
+        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, shard_control, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback]
         default: none
       reset_mysql:
         description: Use MySQL 8 for the global reset interruption matrix
@@ -457,6 +457,12 @@ jobs:
               printf "\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n" >> "$DYNAMIC_CONFIG"
             fi
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#activity-}"
+            if [[ '${{ inputs.history_case }}' == activity_failback ]]; then
+              export ACTIVITY_FAILBACK=true
+              if [[ "$RESTORE_RUST_PEERS" == receiver ]]; then export RESTORE_RUST_PEERS=receiver-reverse; fi
+              sed -i '/^system.namespaceCacheRefreshInterval:/{N;d;}' "$DYNAMIC_CONFIG"
+              if grep -qi namespaceCacheRefreshInterval "$DYNAMIC_CONFIG"; then exit 1; fi
+            fi
           fi
           if [[ "$RESTORE_RUST_PEERS" == bootstrap-* ]]; then
             export FRONTEND_IMPL="${RESTORE_RUST_PEERS#bootstrap-}"

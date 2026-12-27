@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
+	rep "go.temporal.io/api/replication/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func activityFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
+	cells := []*restoreCluster{active, standby}
+	rejected := func(err error, owner int) bool {
+		if status.Code(err) != codes.FailedPrecondition {
+			return false
+		}
+		for _, detail := range status.Convert(err).Details() {
+			if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.CurrentCluster == cells[1-owner].name && d.ActiveCluster == cells[owner].name {
+				return true
+			}
+		}
+		return false
+	}
+	// M2's missing-execution signal observes ownership without consuming a token.
+	move := func(owner int, version int64) error {
+		target := cells[owner].name
+		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
+			return err
+		}
+		for _, cell := range cells {
+			if err := awaitRestore(ctx, fmt.Sprintf("%s observed version %d", cell.name, version), func(ctx context.Context) error {
+				d, err := cell.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil || d.GetNamespaceInfo().GetId() != ns || !d.GetIsGlobalNamespace() || d.GetFailoverVersion() != version || d.GetReplicationConfig().GetActiveClusterName() != target {
+					return fmt.Errorf("namespace %v: %v", d, err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		for shard := uint32(1); shard <= 4; shard++ {
+			id := uuid.NewString()
+			for farm.Fingerprint32([]byte(ns+"_"+id))%4+1 != shard {
+				id = uuid.NewString()
+			}
+			probe := &hs.SignalWorkflowExecutionRequest{NamespaceId: ns, SignalRequest: &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: &common.WorkflowExecution{WorkflowId: id}, SignalName: "failback-probe", RequestId: uuid.NewString()}}
+			if err := awaitRestore(ctx, fmt.Sprintf("owner=%s shard=%d", target, shard), func(ctx context.Context) error {
+				_, old := clients[1-owner].SignalWorkflowExecution(ctx, probe)
+				_, current := clients[owner].SignalWorkflowExecution(ctx, probe)
+				if !rejected(old, owner) || status.Code(current) != codes.NotFound {
+					return fmt.Errorf("old=%v current=%v", old, current)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := move(1, 2); err != nil {
+		return err
+	}
+	held, err := beginFailoverActivity(ctx, standby, name)
+	if err != nil {
+		return err
+	}
+	ex := held.execution
+	pending := func(ctx context.Context) error {
+		for i := range cells {
+			s, err := read(ctx, i, ex)
+			ai := s.GetActivityInfos()[5]
+			if err != nil || s.GetNextEventId() != 6 || len(s.GetActivityInfos()) != 1 || ai.GetVersion() != 2 || ai.GetAttempt() != 1 || ai.GetStartedEventId() == 0 || !proto.Equal(ai.GetLastHeartbeatDetails(), held.beat) {
+				return fmt.Errorf("cell=%d next=%d pending=%v err=%v", i, s.GetNextEventId(), ai, err)
+			}
+		}
+		return nil
+	}
+	if err := awaitRestore(ctx, "both cells persisted promoted heartbeat", pending); err != nil {
+		return err
+	}
+	if err := move(0, 11); err != nil {
+		return err
+	}
+	finish := &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity, Result: held.beat}
+	_, err = clients[1].RespondActivityTaskCompleted(ctx, &hs.RespondActivityTaskCompletedRequest{NamespaceId: ns, CompleteRequest: finish})
+	if !rejected(err, 0) {
+		return fmt.Errorf("previous owner accepted or misclassified live completion: %v", err)
+	}
+	if err := pending(ctx); err != nil {
+		return err
+	}
+	fmt.Println("previous owner rejected live token, both cells unchanged")
+	if _, err := active.workflow.RespondActivityTaskCompleted(ctx, finish); err != nil {
+		return fmt.Errorf("failback completion: %w", err)
+	}
+	if _, err := active.workflow.RespondActivityTaskCompleted(ctx, finish); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("failback replay: %v", err)
+	}
+	verify := func(ctx context.Context) error {
+		s, err := read(ctx, 0, ex)
+		if err != nil || s.GetNextEventId() != 9 || len(s.GetActivityInfos()) != 0 {
+			return fmt.Errorf("next=%d pending=%d err=%v", s.GetNextEventId(), len(s.GetActivityInfos()), err)
+		}
+		h, err := active.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: ex})
+		e := h.GetHistory().GetEvents()
+		if err != nil || len(e) != 8 || len(h.GetNextPageToken()) != 0 || e[4].Version != 2 || e[5].GetActivityTaskStartedEventAttributes().GetAttempt() != 1 || e[6].Version != 11 || e[6].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 || e[6].GetActivityTaskCompletedEventAttributes().GetStartedEventId() != 6 || !proto.Equal(e[6].GetActivityTaskCompletedEventAttributes().GetResult(), held.beat) {
+			return fmt.Errorf("failback history=%v err=%v", e, err)
+		}
+		return nil
+	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	until := time.Now().Add(12 * time.Second)
+	for time.Now().Before(until) {
+		short, cancel := context.WithDeadline(ctx, until)
+		extra, err := active.workflow.PollActivityTaskQueue(short, held.poll)
+		cancel()
+		if len(extra.GetTaskToken()) != 0 || extra.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) || ctx.Err() != nil {
+			return fmt.Errorf("unexpected failback poll: %v %v parent=%v", extra, err, ctx.Err())
+		}
+	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	fmt.Printf("failback run=%s version=11 single completion, replay rejected, no extra delivery, next=9\n", ex.RunId)
+	return nil
+}

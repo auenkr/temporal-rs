@@ -49,6 +49,9 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		d, err := clients[i].DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: ex})
 		return d.GetDatabaseMutableState(), err
 	}
+	if os.Getenv("ACTIVITY_FAILBACK") == "true" {
+		return activityFailback(ctx, active, standby, name, ns, clients, read)
+	}
 	var due time.Time
 	mode := os.Getenv("ACTIVITY_PROMOTION")
 	check := func(probe *failoverActivity, attempt int32) error {
