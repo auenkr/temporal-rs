@@ -278,24 +278,58 @@ impl WorkflowApi {
         {
             Ok(current) if current.run_id == key.run_id => {
                 let mut lease = self.any_run(&shard, &key, archetype()).await?;
-                use temporal_chasm::transition_history::check_staleness;
+                use temporal_chasm::transition_history::{StalenessError, check_staleness};
                 let state = lease.state().expect("loaded");
                 let history = &state.execution_info().transition_history;
-                if check_staleness(history, &transition).is_ok() {
+                let relation = check_staleness(history, &transition);
+                if relation.is_ok() {
                     tracing::info!(run_id = %key.run_id, incoming = transition.transition_count, current = history.last().map(|t|t.transition_count), "ignored covered standalone transition");
                     lease.release()?;
                     return pointer.release();
                 }
+                let local_tip = history
+                    .last()
+                    .ok_or_else(|| Error::unavailable("missing local activity history"))?;
+                let newer_owner =
+                    transition.namespace_failover_version > local_tip.namespace_failover_version;
+                // Go backfills events on a losing branch. These activities have
+                // no event batches, so an older owner's late write is a no-op.
+                if matches!(relation, Err(StalenessError::StaleReference(_)))
+                    && transition.namespace_failover_version < local_tip.namespace_failover_version
+                    && transition.transition_count > 0
+                {
+                    tracing::info!(run_id=%key.run_id, incoming=?transition, current=?local_tip, "ignored losing activity branch");
+                    lease.release()?;
+                    return pointer.release();
+                }
+                let incoming = &info.transition_history;
+                let fork = history
+                    .iter()
+                    .any(|t| check_staleness(incoming, t).is_err());
+                // Only a complete snapshot from the promoted owner can erase
+                // changes on a divergent suffix. Require a shared initial run.
+                let replace_fork = fork
+                    && incremental.is_none()
+                    && newer_owner
+                    && history[0].namespace_failover_version
+                        == incoming[0].namespace_failover_version
+                    && history[0].transition_count > 0
+                    && incoming[0].transition_count > 0
+                    && incoming.windows(2).all(|pair| {
+                        pair[0].transition_count < pair[1].transition_count
+                            && pair[0].namespace_failover_version
+                                < pair[1].namespace_failover_version
+                    });
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
-                    || history.is_empty()
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
-                    || history
-                        .iter()
-                        .any(|t| check_staleness(&info.transition_history, t).is_err())
+                    || (fork && !replace_fork)
                     || !state.is_running()
                 {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
+                }
+                if replace_fork {
+                    tracing::info!(run_id=%key.run_id, incoming=?incoming, current=?history, "switching standalone activity branch");
                 }
                 let mode = if incremental.is_some() {
                     Import::Mutation
