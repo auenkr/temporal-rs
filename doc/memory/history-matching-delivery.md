@@ -31,3 +31,5 @@ All three recorded the same-ID Unavailable followed by a different stamp-2 reque
 Earlier `52155148814` job `161274992031` inserted an additional Go → Rust swap before the worker poll. Public Describe still reported Scheduled attempt 2, but the CHASM rows plus version differed after takeover. That separate pre-pickup difference remains unresolved. The final reverse job uses Rust from creation and only replaces History after the lost pickup commits.
 
 Integration base `5482405c6`. Import `92512849e` is the Rust timeout retry dependency from `d008686d6` with existing validity and obsolete handling preserved. Skip that import if already integrated. Fixture changes are limited to `evals` and `.github/workflows` between base and tested SHA. The push wrapper targets only `wip/m5-validity-delivery`.
+
+Follow-up [queued takeover](history-queued-takeover.md) reproduces and fixes the pre-poll mutation and extra retry dispatch write in a separate three-owner sequence.
