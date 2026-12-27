@@ -83,6 +83,22 @@ fn override_survives_policy_cap_and_due_replay() {
 }
 
 #[test]
+fn cancellation_fences_both_retry_timers() {
+    let (mut state, shard) = after_failure(Duration::HOUR);
+    state
+        .apply_standalone(&Token::default(), Update::RequestCancel(Default::default()))
+        .unwrap();
+    assert!(!state.is_running());
+    assert!(!state.standalone_valid(2).unwrap());
+    for seconds in [60, 62] {
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(seconds);
+        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+    }
+    assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+}
+
+#[test]
 fn retry_at_schedule_to_close_deadline_is_terminal() {
     let (mut state, _) = after_failure(Duration::MINUTE);
     let outcome = state.standalone_outcome().unwrap().unwrap();
