@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -101,6 +102,18 @@ func prepareStandaloneHeartbeat(ctx context.Context, cell, returning *restoreClu
 				}
 			}
 		}
+		result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("completed-" + start.RunId)}}}
+		_, err := returning.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: name, TaskToken: task.TaskToken, Identity: held.poll.Identity, Result: result,
+		})
+		if err != nil {
+			return fmt.Errorf("returning Go standalone completion: %w", err)
+		}
+		closed, err := returning.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: start.RunId, IncludeOutcome: true})
+		if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(closed.GetOutcome().GetResult(), result) {
+			return fmt.Errorf("returning Go standalone outcome mismatch: %v %v", closed, err)
+		}
+		fmt.Printf("returning Go completed standalone run=%s with original token and exact result\n", start.RunId)
 		return nil
 	}, nil
 }

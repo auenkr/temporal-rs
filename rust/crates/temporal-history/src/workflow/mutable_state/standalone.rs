@@ -114,7 +114,6 @@ impl MutableState {
             retry_policy: start.retry_policy.clone(),
             priority: start.priority.clone(),
             start_delay: start.start_delay,
-            ..Default::default()
         };
         self.activity_node(
             "",
@@ -159,7 +158,6 @@ impl MutableState {
                 propagated_nexus_serialization_context: start
                     .propagated_nexus_serialization_context
                     .clone(),
-                ..Default::default()
             },
         );
         self.activity_node("Outcome", None, &a::ActivityOutcome::default());
