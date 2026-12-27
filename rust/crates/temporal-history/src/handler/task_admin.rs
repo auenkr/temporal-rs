@@ -3,7 +3,9 @@ use temporal_persistence::types::{CompleteHistoryTaskRequest, GetHistoryTasksReq
 use temporal_proto::temporal::server::api::{
     adminservice::v1::{ListHistoryTasksResponse, Task},
     history::v1::TaskKey,
-    historyservice::v1::{ListTasksRequest, ListTasksResponse, RemoveTaskRequest, RemoveTaskResponse},
+    historyservice::v1::{
+        ListTasksRequest, ListTasksResponse, RemoveTaskRequest, RemoveTaskResponse,
+    },
 };
 
 use super::HistoryHandler;
