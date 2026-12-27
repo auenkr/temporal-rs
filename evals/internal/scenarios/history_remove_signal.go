@@ -22,7 +22,12 @@ import (
 
 var HistoryRemoveSignal = Scenario{Name: "history_remove_signal", Once: true, Run: historyRemoveSignal}
 
+const signalBacklinksName = "history_signal_backlinks"
+
+var HistorySignalBacklinks = Scenario{Name: signalBacklinksName, Once: true, Run: historyRemoveSignal}
+
 func historyRemoveSignal(ctx context.Context, env *Env) error {
+	backlinks := os.Getenv("EVALS_SCENARIO") == signalBacklinksName
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions postgres")
 	}
@@ -56,7 +61,11 @@ func historyRemoveSignal(ctx context.Context, env *Env) error {
 		}
 		return nil
 	}
+	var saved string
 	check := func(events []string, ids ...string) error {
+		if backlinks {
+			ids = nil
+		}
 		slices.Sort(ids)
 		rows, err := repairRows(ctx, ns, run, `SELECT signal_id FROM signals_requested_sets WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid) ORDER BY signal_id COLLATE "C";`)
 		if err != nil || rows != strings.Join(ids, "\n") {
@@ -64,6 +73,11 @@ func historyRemoveSignal(ctx context.Context, env *Env) error {
 		}
 		state, err := history.DescribeMutableState(ctx, &h.DescribeMutableStateRequest{NamespaceId: ns, Execution: execution})
 		db := state.GetDatabaseMutableState()
+		if backlinks && err == nil {
+			if err := checkSignalBacklinks(ctx, ns, run, db, events, &saved); err != nil {
+				return err
+			}
+		}
 		stored := db.GetSignalRequestedIds()
 		slices.Sort(stored)
 		if err != nil || !slices.Equal(stored, ids) || db.GetExecutionInfo().GetSignalCount() != int64(len(events)) || db.GetExecutionInfo().GetWorkflowTaskScheduledEventId() != 2 || db.GetNextEventId() != int64(len(events)+3) {
@@ -125,7 +139,11 @@ func historyRemoveSignal(ctx context.Context, env *Env) error {
 			return err
 		}
 	}
-	before, err := inspectRun(ctx, ns, run)
+	owner := inspectRun
+	if backlinks {
+		owner = signalOwner
+	}
+	before, err := owner(ctx, ns, run)
 	if err != nil {
 		return err
 	}
@@ -148,7 +166,7 @@ func historyRemoveSignal(ctx context.Context, env *Env) error {
 	if err := check(events, other); err != nil {
 		return err
 	}
-	after, err := inspectRun(ctx, ns, run)
+	after, err := owner(ctx, ns, run)
 	if err != nil || after.shard != before.shard || after.epoch <= before.epoch {
 		return fmt.Errorf("ownership %d -> %d: %v", before.epoch, after.epoch, err)
 	}
@@ -157,7 +175,10 @@ func historyRemoveSignal(ctx context.Context, env *Env) error {
 			return err
 		}
 	}
-	if err := check(append(events, first), first, other); err != nil {
+	if !backlinks {
+		events = append(events, first)
+	}
+	if err := check(events, first, other); err != nil {
 		return err
 	}
 	if err := env.Client.TerminateWorkflow(ctx, id, run.GetRunID(), "signal removal"); err != nil {

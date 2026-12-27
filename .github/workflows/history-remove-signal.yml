@@ -1,7 +1,7 @@
 name: History remove signal mutable state
 on:
   push:
-    branches: [t3/history-remove-signal]
+    branches: [t3/history-remove-signal, t3/history-signal-backlinks]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,8 +28,8 @@ jobs:
       FRONTEND_IMPL: go
       MATCHING_IMPL: go
       WORKER_IMPL: go
-      EVALS_SCENARIO: history_remove_signal
-      DYNAMIC_CONFIG: config/matrix.yaml
+      EVALS_SCENARIO: ${{ github.ref_name == 't3/history-signal-backlinks' && 'history_signal_backlinks' || 'history_remove_signal' }}
+      DYNAMIC_CONFIG: ${{ github.ref_name == 't3/history-signal-backlinks' && 'config/history-signal-backlinks.yaml' || 'config/matrix.yaml' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -48,6 +48,22 @@ jobs:
           go -C evals build -o ../bin/evals ./cmd/evals
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Establish pinned Go signal storage and takeover
+        working-directory: evals
+        env:
+          HISTORY_IMPL: go
+          DBNAME: temporal_signal_go
+          VISIBILITY_DBNAME: temporal_visibility_signal_go
+        run: |
+          set -euo pipefail
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go 2>&1 | tee ../results/go.trace
+          jq -e --arg go "$(realpath "$GO_SERVER")" '
+            .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
+            (.services | keys) == ["frontend","history","matching","worker"] and
+            ([.services[].pid] | unique | length) == 4 and
+            (.services | all(.[]; .impl == "go" and .pid > 0 and .executable == $go))
+          ' ../results/go.json
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -59,10 +75,10 @@ jobs:
         working-directory: evals
         run: |
           set -euo pipefail
+          export HISTORY_IMPL=rust DBNAME=temporal_signal_rust VISIBILITY_DBNAME=temporal_visibility_signal_rust
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust 2>&1 | tee ../results/rust.trace
           for side in go rust; do
-            export HISTORY_IMPL="$side" DBNAME="temporal_signal_$side" VISIBILITY_DBNAME="temporal_visibility_signal_$side"
-            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/evals run -label "$side" -iterations 1 -out "../results/$side.json" -logs "../results/$side" 2>&1 | tee "../results/$side.trace"
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
               .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
               (.services | keys) == ["frontend","history","matching","worker"] and
@@ -75,7 +91,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-remove-signal
+          name: ${{ github.ref_name == 't3/history-signal-backlinks' && 'history-signal-backlinks' || 'history-remove-signal' }}
           path: |
             results/*.json
             results/*.trace

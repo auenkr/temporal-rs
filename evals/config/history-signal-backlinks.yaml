@@ -1,0 +1,6 @@
+history.enableChasm:
+  - value: true
+history.enableCHASMWorkflowRootOnStart:
+  - value: true
+history.enableCHASMSignalBacklinks:
+  - value: true
