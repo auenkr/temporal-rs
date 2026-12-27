@@ -44,7 +44,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	}); err != nil {
 		return err
 	}
-	db := workerCluster{name: standby.name}
+	db := workerCluster{restoreCluster: standby}
 	rows, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0`, run))
 	if err != nil {
 		return err
