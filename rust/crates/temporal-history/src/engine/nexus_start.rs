@@ -53,18 +53,18 @@ impl WorkflowApi {
 
     pub(crate) async fn start_operation(
         &self,
-        input: StartNexusOperationRequest,
+        mut input: StartNexusOperationRequest,
         endpoints: &NexusEndpointManager,
     ) -> Result<Response> {
         let namespace = input.namespace_id.as_str();
         validate_namespace(namespace)?;
-        let start = input.frontend_request.as_ref().expect("validated request");
+        let start = input.frontend_request.as_mut().expect("validated request");
         let id = start.operation_id.as_str();
         if id.is_empty() || start.request_id.is_empty() {
             return Err(Error::invalid_argument("missing operation or request ID"));
         }
-        if !start.completion_callbacks.is_empty() || !start.links.is_empty() {
-            return Err(Error::NotPorted("standalone Nexus callbacks and links"));
+        if !start.links.is_empty() { 
+            return Err(Error::NotPorted("standalone Nexus links"));
         }
         let conflict = start.id_conflict_policy();
         let reuse = start.id_reuse_policy();
@@ -96,6 +96,19 @@ impl WorkflowApi {
         };
         if worker.namespace_id != namespace {
             return Err(Error::NotPorted("cross-namespace Nexus start"));
+        }
+        if !start.completion_callbacks.is_empty() {
+            use temporal_validation::callbacks::{Limits, Usage, Validator};
+            use temporal_dynamicconfig::{converters::CallbackKind,keys::nexus_operation};
+            if start.on_conflict_options.as_ref().is_some_and(|o|o.attach_completion_callbacks) {
+                return Err(Error::NotPorted("attach Nexus callbacks on conflict"));
+            }
+            let validator=Validator::new(Limits::new(&self.dynamic),shard.services().namespaces.clone(),shard.services().metrics.clone());
+            let mut kinds=nexus_operation::ENABLED_CALLBACK_KINDS.get(&self.dynamic).value(ns.name());
+            kinds.retain(|kind|matches!(kind,CallbackKind::Nexus));
+            validator.validate(ns.name(),&mut start.completion_callbacks,&kinds).await?;
+            // A fresh operation has no existing callbacks. Replays do not attach again.
+            validator.validate_additions(ns.name(),&start.completion_callbacks,Usage::default())?;
         }
         let archetype = generate_type_id("nexusoperation.operation");
         let pointer = self
