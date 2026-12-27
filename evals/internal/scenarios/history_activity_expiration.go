@@ -101,14 +101,14 @@ func (probe *expirationProbe) startExpiration(ctx context.Context) error {
 		ActivityId: "expiry", ActivityType: &commonpb.ActivityType{Name: "expiry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: probe.queue},
 		ScheduleToCloseTimeout: durationpb.New(probe.budget), ScheduleToStartTimeout: durationpb.New(probe.budget - 2*time.Second),
 		StartToCloseTimeout: durationpb.New(probe.budget - 3*time.Second),
-		RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(delay), MaximumInterval: durationpb.New(delay), MaximumAttempts: probe.maximum},
+		RetryPolicy:         &commonpb.RetryPolicy{InitialInterval: durationpb.New(delay), MaximumInterval: durationpb.New(delay), MaximumAttempts: probe.maximum},
 	}
 	if probe.heartbeat {
 		schedule.HeartbeatTimeout = durationpb.New(4 * time.Second)
 	}
 	if err := probe.sendCommands(ctx, probe.runID, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
+		Attributes:  &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
 	}); err != nil {
 		return err
 	}
