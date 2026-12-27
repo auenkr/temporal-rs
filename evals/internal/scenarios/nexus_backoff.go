@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -173,7 +174,8 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 			return err
 		}
 		if env.Cluster.PIDs()["history"] != 0 || offline.raw != row.raw || physical != timer || len(receiver.received) != 1 {
-			return fmt.Errorf("pending retry changed during downtime")
+			return fmt.Errorf("pending retry changed during downtime pid=%d rowEqual=%t version=%d->%d infoEqual=%t stateEqual=%t nodesEqual=%t timerEqual=%t requests=%d",
+				env.Cluster.PIDs()["history"], offline.raw == row.raw, row.Version, offline.Version, offline.Info == row.Info, offline.State == row.State, maps.Equal(row.Nodes, offline.Nodes), physical == timer, len(receiver.received))
 		}
 		receiver.restartAfter = time.Now().UTC()
 		fmt.Printf("Nexus offline %s->%s stopped=%s due=%s restartAfter=%s overdue=%s timer=identical requests=1\n", from, to, stopped, due, receiver.restartAfter, receiver.restartAfter.Sub(due))
