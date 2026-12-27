@@ -29,3 +29,28 @@ checks a durable initial acknowledgement across reacquisition and a new
 persisted acknowledgement after delivery, not a second crash after delivery.
 Single-lane HistoryV2 only; no SyncActivity, tiered lanes or default write
 throttling claim. No production changes were needed for this case.
+
+## Go active, default checkpoint timing, two standby restarts
+
+Branch `t3/codex-history-native-standby`, tested
+`7c6ed8e2714d3a9945284ab84969f06211f5d44e` with pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Actions `52046874807`
+passed on the first dispatch of `namespace-smoke.yml global_restore=true
+history_case=native_standby`. No shard update interval overrides (Go defaults:
+10 seconds first update, five minutes minimum thereafter). Transition history
+was off. Only standby History changed; its Rust PIDs were 13062, 13740, 17803.
+
+Both jobs stopped standby after its initial durable acknowledgement. While
+offline, a direct 7234 reader cancelled without acknowledging task 1048582
+and received the same task after shard reacquisition (epoch 1→2, persisted
+next still 1048576). The first standby restart consumed that backlog natively.
+From the post-start history check to observing next=2097152 in PostgreSQL:
+4m42.948s all-Go (160928465602), 4m46.200s Rust standby (160928465385).
+These are persistence observations, not wire acknowledgement latency.
+
+After that durable acknowledgement both jobs stopped standby, closed the
+active shard again and restarted standby. Epoch 3 retained next=2097152
+and the same two-event history. A new termination produced exactly three
+matching events with redirection disabled. No relay or manual application.
+This is graceful restart around a pending task, not a receiver crash between
+applying a task and sending its acknowledgement. No SyncActivity coverage.
