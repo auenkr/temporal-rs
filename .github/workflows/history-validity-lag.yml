@@ -4,6 +4,7 @@ on:
     branches: [wip/m5-validity-lag]
 permissions:
   contents: read
+  actions: read
 jobs:
   lag:
     uses: ./.github/workflows/namespace-smoke.yml
