@@ -1,4 +1,4 @@
-# Workflow heartbeat notification delivery probe (baseline pending)
+# Workflow heartbeat notification delivery probe (baseline divergence confirmed)
 
 `t3/history-heartbeat-dispatch-probe` builds on the ordinary-start capability
 candidate 57a01519, not the cancellation branch. The baseline excludes the
@@ -40,10 +40,12 @@ intermediate rollout, timeout-failure, long-term absence or metrics claims.
 
 ## Baseline and sender candidate
 
-Baseline 52069684680 at 91610617deddffe4ad68401e394cedf9dcc60dbe was
-last reported installing the toolchain. No Go or Rust runtime result yet.
-`t3/history-heartbeat-dispatch-candidate` is a skip-CI sync only; hold the
-verification trigger until the baseline supplies runtime evidence.
+Baseline 52069684680, job 161001392990 at 91610617deddffe4ad68401e394cedf9dcc60dbe:
+the coordinator reported that pinned Go History passed. Rust History failed
+`whn-enabled` with capability true: missing eligible heartbeat notification.
+Each of the other three Rust controls had zero sends, two signals and zero
+outbound tasks. Verification combines sender 06888350 and write regression
+1cb2db6f with unchanged comparison assertions. Candidate result pending.
 
 The candidate uses the successful active Lease::persist update as its commit
 boundary. HistoryBuilder::finish appends newly buffered events after the old
