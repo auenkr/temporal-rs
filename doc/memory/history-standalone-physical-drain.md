@@ -70,3 +70,32 @@ forcing one partition in these four cases. These samples do not establish
 reliable drain for all placements, either cross-owner direction under
 spaced default routing, or a passing overall run. The branch caller is
 for evidence only. No production or pending partition changes.
+
+## Default spaced cross-owner follow-up
+
+GitHub reported only “The operation was canceled” for 52181526847, with
+no specific cause in the job annotation. No replacement was active. A single
+new [Actions run 52183440366](https://github.com/auenkr/temporal-rs/actions/runs/52183440366)
+passed at `b59a9e83a48b7f69d4ae822d5d4a1627d207bce3` on
+`wip/m2-standalone-spaced-cross`, job 161366063240, artifact 18006166639.
+Use `matching_cross_only: true` with `matching_drain: spaced-default` and
+`history_standalone_lost_ack`. Build Rust before starting the Go fixture so
+it can switch directly to Rust. Each fresh database runs exactly one switch
+from its initial History owner. The four completed same-owner cases were
+not repeated. This isolates each direction from prior queue and process state.
+
+| History | Run | Stored partition and task ID pairs | Rows before, started, completed, rechecked |
+| --- | --- | --- | --- |
+| Go → Rust | `01a2b9bc-cd50-7f1c-80fc-0078477cfa2a` | (1, 1), (2, 1) | 2, 1, 0, 0 |
+| Rust → Go | `89c23a53-0a08-42b6-9e99-6c8783825c0f` | (3, 1), (3, 2) | 2, 1, 0, 0 |
+
+Both retained the default routing, unchanged GC settings, sequential public
+polls and original bounds. Both passed the PID and binary checks, durable
+replay checks, duplicate-token rejection, exact result and one committed
+start and completion. The run verified exactly one direction marker per
+trace. Combined with the four completed cases from 52181526847, all six
+now have evidence across two runs. The cancellation remains recorded.
+This covers observed shared and distinct partition placements without
+claiming every routing outcome or future cleanup. For M2 the branch caller
+is optional. The selection delta is in the reusable workflow and pending
+swap scenario on top of `6855dfc25`.
