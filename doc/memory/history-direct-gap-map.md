@@ -14,4 +14,10 @@ Strict checker `52165116389`, artifact `17998385588`, measured `2c81a273651494dd
 | ReplicateWorkflowState, ReapplyEvents | history_replicate_state / 52051239555; history_direct_reapply / 52068719587 | Require compatible replication setup and isolated state. |
 | StreamWorkflowReplicationMessages | native_stream / 52051278316 | Outside unary instrumentation. A stream opening alone does not prove delivery. |
 
-Candidate `f7c1267a0` adds only the deletion group in default HANDOFF. It keeps the existing listener-scoped encoder, verifies visibility removal without primary deletion, removes an independent closed execution and checks the first remains, then force-deletes the first without warnings. Stable invalid-argument controls remain exact. The dedicated scenario retains its typed, open-run and retry cases. The checker is unchanged. Never add partial results to the 59 or mix revisions.
+## Verified deletion capture
+
+HANDOFF `52169296374` and unchanged checker discovery `52173094023` (job `161332587165`) passed at `f7c1267a09049ee3e7254a8f53e5ff392268fb07`. `DeleteExecution` and `DeleteWorkflowVisibilityRecord` each paired on success and rejection. `ForceDeleteWorkflowExecution` paired on success.
+
+The default HANDOFF probe keeps the listener-scoped encoder, verifies visibility removal without primary deletion, removes an independent closed execution and checks the first remains, then force-deletes the first without warnings. The dedicated scenario retains its typed, open-run and retry cases.
+
+HANDOFF alone: **51 paired successes, 26 unobserved, two rejection-only** (`InvokeStateMachineMethod`, `SyncActivity`). PEERS and SYNC were missing at this SHA. This is not an updated three-window total. Pick `f7c1267a0` for the fixture only.
