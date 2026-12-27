@@ -100,12 +100,14 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return err
 	}
 	for n, start := range i.BufferedStarts[1:] {
+		// Pinned V1 defaults to the version before MigrationHandoffFixes.
+		target := id + "-target-" + start.NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
 		var rid string
 		if err := eventually(ctx, 30*time.Second, func() error {
 			var err error
-			rid, err = legacyOwner(ctx, ns, start.WorkflowId)
+			rid, err = legacyOwner(ctx, ns, target)
 			if err != nil || rid == "" {
-				return fmt.Errorf("waiting for deferred %s %v", start.WorkflowId, err)
+				return fmt.Errorf("waiting for deferred %s %v", target, err)
 			}
 			return nil
 		}); err != nil {
@@ -115,7 +117,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 		if n == 0 {
-			if err := awaitWatcher(ctx, env, wid, start.WorkflowId); err != nil {
+			if err := awaitWatcher(ctx, env, wid, target); err != nil {
 				return err
 			}
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
@@ -129,14 +131,14 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err != nil {
 			return err
 		}
-		task := resetWorkflow{env: env, id: start.WorkflowId, queue: "sentinel-test"}
+		task := resetWorkflow{env: env, id: target, queue: "sentinel-test"}
 		if err := task.completeTask(ctx, run.String(), true); err != nil {
 			return fmt.Errorf("complete deferred %d: %w", n, err)
 		}
-		if err := env.Client.GetWorkflow(ctx, start.WorkflowId, run.String()).Get(ctx, nil); err != nil {
+		if err := env.Client.GetWorkflow(ctx, target, run.String()).Get(ctx, nil); err != nil {
 			return err
 		}
-		fmt.Printf("reverse drained ordinal=%d target=%s run=%s\n", n+1, start.WorkflowId, rid)
+		fmt.Printf("reverse drained ordinal=%d target=%s run=%s\n", n+1, target, rid)
 	}
 	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 		return fmt.Errorf("legacy changed %s %v", current, err)
