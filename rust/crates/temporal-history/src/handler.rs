@@ -81,7 +81,8 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
-    pub deep: Arc<health::DeepHealth>,
+    pub deep: health::DeepHealth,
+    pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -190,7 +191,7 @@ macro_rules! workflow_methods {
             }
 
             async fn deep_health_check(&self, _: Request<DeepHealthCheckRequest>) -> std::result::Result<Response<DeepHealthCheckResponse>, Status> {
-                Ok(Response::new(self.deep.check()))
+                Ok(Response::new(self.deep.check((self.grpc_health)().await)))
             }
 
             async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {

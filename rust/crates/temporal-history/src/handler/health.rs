@@ -1,9 +1,6 @@
 //! History host checks in Go's diagnostic order. Only completed standard RPCs
 //! contribute to latency and errors. Polls and the health RPC itself are excluded.
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use temporal_common::metrics::{Handler, defs};
 use temporal_dynamicconfig::{
@@ -110,7 +107,6 @@ impl Rpc {
 }
 pub struct DeepHealth {
     started: Instant,
-    serving: AtomicBool,
     config: Arc<Collection>,
     db: Option<Arc<HealthSignals>>,
     rpc: Mutex<Rpc>,
@@ -130,7 +126,6 @@ impl DeepHealth {
         .unwrap_or_default();
         Self {
             started: Instant::now(),
-            serving: AtomicBool::new(false),
             config,
             db,
             metrics,
@@ -142,9 +137,6 @@ impl DeepHealth {
                 groups: vec![],
             }),
         }
-    }
-    pub fn set_serving(&self, serving: bool) {
-        self.serving.store(serving, Ordering::Release);
     }
     pub(super) async fn observe<T>(
         &self,
@@ -204,26 +196,27 @@ impl DeepHealth {
         }
         result
     }
-    pub(super) fn check(&self) -> DeepHealthCheckResponse {
+    pub(super) fn check(&self, status: Result<&str,Status>) -> DeepHealthCheckResponse {
         let cfg = &self.config;
-        let up = self.serving.load(Ordering::Acquire);
+        let status = match status {
+            Ok(status) => status,
+            Err(err) => {
+                defs::HISTORY_HOST_HEALTH_GAUGE.with(&self.metrics).record(f64::from(DOWN));
+                return summarize(vec![HealthCheck { check_type: "grpc_health".into(), state: DOWN,
+                    message: format!("gRPC health check failed: rpc error: code = {:?} desc = {}", err.code(), err.message()),
+                    enforced: true, ..Default::default() }]);
+            }
+        };
+        let initializing=self.started.elapsed()<keys::HEALTH_HISTORY_INITIALIZATION_TIME.get(cfg).get().to_std();
         let mut checks = vec![HealthCheck {
             check_type: "grpc_health".into(),
-            state: if up
-                || self.started.elapsed()
-                    < keys::HEALTH_HISTORY_INITIALIZATION_TIME
-                        .get(cfg)
-                        .get()
-                        .to_std()
-            {
-                UP
-            } else {
-                DOWN
+            state: match status {
+                _ if initializing => UP,
+                "SERVING" => UP,
+                "NOT_SERVING" => DOWN,
+                _ => HealthState::Unspecified as i32,
             },
-            message: format!(
-                "historyservice gRPC health check: {}",
-                if up { "SERVING" } else { "NOT_SERVING" }
-            ),
+            message: format!("historyservice gRPC health check: {status}"),
             enforced: true,
             ..Default::default()
         }];
@@ -388,10 +381,20 @@ mod tests {
         let r = summarize(vec![same, advisory]);
         assert_eq!((r.state, r.unenforced_state), (UP, DOWN));
     }
+    #[test]
+    fn initialization_suppresses_status_but_not_probe_failure() {
+        let mut h = DeepHealth::new(Collection::noop(), None, Handler::noop());
+        assert_eq!(h.check(Ok("NOT_SERVING")).state, UP);
+        let failed=h.check(Err(Status::not_found("unknown service")));
+        assert_eq!((failed.state,failed.unenforced_state,failed.checks.len()),(DOWN,DOWN,1));
+        h.started -= Duration::from_secs(61);
+        assert_eq!(h.check(Ok("NOT_SERVING")).state, DOWN);
+        assert_eq!(h.check(Ok("UNKNOWN")).checks[0].state, HealthState::Unspecified as i32);
+    }
     #[tokio::test]
     async fn standard_errors_only() {
         let h = DeepHealth::new(Collection::noop(), None, Handler::noop());
-        h.set_serving(true);
+
         for (code, poll) in [
             (Code::Unavailable, true),
             (Code::InvalidArgument, false),
@@ -403,6 +406,6 @@ mod tests {
                 })
                 .await;
         }
-        assert_eq!(h.check().checks[2].value, 0.5);
+        assert_eq!(h.check(Ok("SERVING")).checks[2].value, 0.5);
     }
 }
