@@ -66,6 +66,9 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 					if ai.ScheduledTime == nil {
 						return fmt.Errorf("missing persisted retry time")
 					}
+					if !due.IsZero() && !due.Equal(ai.ScheduledTime.AsTime()) {
+						return fmt.Errorf("retry deadline changed from %v to %v", due, ai.ScheduledTime)
+					}
 					due = ai.ScheduledTime.AsTime()
 				}
 				source = ai
@@ -89,12 +92,28 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	}
 	first, poll, ex, beat := retry.first, retry.poll, retry.execution, retry.beat
 	failed := &failure.Failure{Message: "retry-once", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}}
+	before := time.Now()
 	if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Failure: failed, Identity: poll.Identity}); err != nil {
 		return err
 	}
+	after := time.Now()
 	if err := check(retry, 2); err != nil {
 		return err
 	}
+	scheduled := due.Add(-35 * time.Second)
+	mode := os.Getenv("ACTIVITY_PROMOTION")
+	fmt.Printf("retry mode=%s source_due=%s inferred_failure_from_send=%v ack_from_inferred_failure=%v replicated_offset=%v\n", mode, due.UTC().Format(time.RFC3339Nano), scheduled.Sub(before), after.Sub(scheduled), time.Since(due))
+	if scheduled.Before(before) || scheduled.After(after) {
+		return fmt.Errorf("source backoff outside failure RPC window [%v, %v]", before, after)
+	}
+	if mode == "delayed" || mode == "delayed-repeat" {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(12 * time.Second):
+		}
+	}
+	fmt.Printf("promotion requested offset=%v\n", time.Since(due))
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
 		return err
 	}
@@ -139,7 +158,9 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	}
 	fmt.Println("in-flight token completed once after promotion and replay rejected")
 	for n := 1; n <= 3; n++ {
+		pollStart := time.Now()
 		second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
+		delivered := time.Now()
 		fmt.Printf("promoted poll %d status=%v attempt=%d offset_from_persisted_retry=%v\n", n, status.Code(err), second.GetAttempt(), time.Since(due))
 		if n < 3 && (status.Code(err) == codes.Canceled || (err == nil && len(second.GetTaskToken()) == 0)) {
 			continue
@@ -147,6 +168,11 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		if err != nil || second.GetAttempt() != 2 || !proto.Equal(second.GetWorkflowExecution(), ex) || !proto.Equal(second.GetHeartbeatDetails(), beat) || second.ActivityId != "a" {
 			return fmt.Errorf("retry delivery: %v %v", second, err)
 		}
+		if second.StartedTime == nil || second.CurrentAttemptScheduledTime == nil || !second.CurrentAttemptScheduledTime.AsTime().Equal(due) {
+			return fmt.Errorf("invalid retry timestamps: started=%v scheduled=%v due=%v", second.StartedTime, second.CurrentAttemptScheduledTime, due)
+		}
+		started := second.StartedTime.AsTime()
+		fmt.Printf("retry eligibility poll_offset=%v history_start_offset=%v delivery_offset=%v early=%t\n", pollStart.Sub(due), started.Sub(due), delivered.Sub(due), started.Before(due))
 		if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: first.TaskToken, Identity: poll.Identity}); status.Code(err) != codes.NotFound {
 			return fmt.Errorf("superseded attempt while retry running: %v", err)
 		}
