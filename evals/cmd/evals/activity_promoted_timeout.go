@@ -420,18 +420,53 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 		return err
 	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("success-" + query.RunId)}}}
-	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: poll.Identity, TaskToken: second.TaskToken, Result: result}); err != nil {
+	limit := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
+	var closed time.Time
+	if limit {
+		if second.GetHeartbeatTimeout().AsDuration() != 55*time.Second {
+			return fmt.Errorf("unexpected replacement heartbeat interval %v", second.GetHeartbeatTimeout())
+		}
+		due = second.StartedTime.AsTime().Add(second.HeartbeatTimeout.AsDuration())
+		want.Cause = proto.Clone(want).(*failure.Failure)
+		want.GetTimeoutFailureInfo().LastHeartbeatDetails = details
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(-5 * time.Second))):
+		}
+		desc, err := client.DescribeActivityExecution(ctx, query)
+		info := desc.GetInfo()
+		if err != nil || !time.Now().Before(due) || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetAttempt() != 2 || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetLastFailure(), want.Cause) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil {
+			return fmt.Errorf("replacement before expiry %v: %v", desc, err)
+		}
+	} else if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: poll.Identity, TaskToken: second.TaskToken, Result: result}); err != nil {
 		return err
 	}
-	check := func() (string, error) {
-		desc, err := client.DescribeActivityExecution(ctx, query)
+	check := func(call context.Context) (string, error) {
+		desc, err := client.DescribeActivityExecution(call, query)
 		info, outcome := desc.GetInfo(), desc.GetOutcome()
-		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) || !proto.Equal(outcome.GetResult(), result) || outcome.GetFailure() != nil {
+		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) {
 			return "", fmt.Errorf("replacement result %v: %v", desc, err)
 		}
-		return standaloneRows(ctx, "global_"+db.restoreCluster.name, run)
+		if limit {
+			if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.CloseTime.AsTime().Before(due) || outcome.GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(outcome.GetFailure(), want) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || (!closed.IsZero() && !closed.Equal(info.CloseTime.AsTime())) {
+				return "", fmt.Errorf("replacement terminal mismatch %v", desc)
+			}
+			closed = info.CloseTime.AsTime()
+		} else if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(outcome.GetResult(), result) || outcome.GetFailure() != nil {
+			return "", fmt.Errorf("replacement completion mismatch %v", desc)
+		}
+		return standaloneRows(call, "global_"+db.restoreCluster.name, run)
 	}
-	before, err := check()
+	if limit {
+		if err := awaitRestore(ctx, "replacement expiry", func(call context.Context) error {
+			_, err := check(call)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	before, err := check(ctx)
 	if err != nil {
 		return err
 	}
@@ -445,11 +480,15 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 			return fmt.Errorf("duplicate replacement: %v %v", extra, err)
 		}
 	}
-	after, err := check()
+	after, err := check(ctx)
 	if ctx.Err() != nil || quiet.Err() != context.Canceled || err != nil || after != before {
 		return fmt.Errorf("unstable replacement outcome: %v %v", ctx.Err(), err)
 	}
-	fmt.Printf("promoted heartbeat retry run=%s due=%s dispatch=%s started=%s stamp=2 checkpoint=2 success no extra token for 12s\n", run, due, dispatch, second.StartedTime.AsTime())
+	if limit {
+		fmt.Printf("promoted heartbeat limit run=%s started=%s due=%s closed=%s stamp=2 checkpoint=2 MaximumAttemptsReached exact cause no extra token for 12s\n", run, second.StartedTime.AsTime(), due, closed)
+	} else {
+		fmt.Printf("promoted heartbeat retry run=%s due=%s dispatch=%s started=%s stamp=2 checkpoint=2 success no extra token for 12s\n", run, due, dispatch, second.StartedTime.AsTime())
+	}
 	return nil
 }
 

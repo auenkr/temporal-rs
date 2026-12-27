@@ -459,7 +459,7 @@ impl MutableState {
             };
             if stamp != attempt.stamp
                 || attempt.started_time.is_none()
-                || attempt.complete_time.is_some()
+                || (attempt.started_stamp != 0 && stamp != attempt.started_stamp)
             {
                 continue;
             }
@@ -638,10 +638,11 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                if root
-                    .retry_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.maximum_attempts == 1)
+                if (root.eager_execution_accepted && attempt.count > 1)
+                    || root
+                        .retry_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.maximum_attempts == 1)
                 {
                     self.schedule_standalone_timer(
                         heartbeat_timer(),
@@ -690,6 +691,13 @@ impl MutableState {
                 if let Some(FailureInfo::TimeoutFailureInfo(timeout)) = &mut failure.failure_info {
                     timeout.last_heartbeat_details = self.standalone_info(true)?.heartbeat_details;
                 }
+                failure.cause = attempt
+                    .last_failure_details
+                    .take()
+                    .and_then(|details| details.failure)
+                    .map(Box::new);
+                attempt.current_retry_interval = None;
+                attempt.current_retry_interval_source = 0;
                 attempt.complete_time = now;
                 attempt.last_failure_details =
                     Some(a::activity_attempt_state::LastFailureDetails {
