@@ -82,7 +82,6 @@ impl SchedulerService for HistoryHandler {
         Ok(Response::new(pb::CreateScheduleResponse {
             frontend_response: Some(public::CreateScheduleResponse {
                 conflict_token: 1_i64.to_le_bytes().to_vec().into(),
-                ..Default::default()
             }),
         }))
     }
