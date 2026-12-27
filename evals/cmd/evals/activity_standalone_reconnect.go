@@ -20,6 +20,10 @@ import (
 )
 
 type reconnectTrace struct {
+	lostReply bool
+	ready     bool
+	first     proto.Message
+	sourceDB  string
 	lossIndex int
 	repaired  string
 	syncs     int
@@ -87,6 +91,14 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 		index = i + 2
 		if i == 0 {
 			index = 1 // Hold the verification that repaired initial state.
+			if os.Getenv("FAILBACK_LOST_SYNC") == "true" && r.blocked == 0 && len(r.frames) > 1 {
+				index = len(r.frames) - 1
+				if !r.ready && ack > r.frames[index].task.SourceTaskId {
+					r.unsafe = true
+					r.mu.Unlock()
+					return true
+				}
+			}
 		}
 	}
 	if r.drop == nil || r.blocked != 0 || len(r.frames) <= index || r.frames[index].stream != stream || ack <= r.frames[index].task.SourceTaskId {
@@ -107,6 +119,12 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, name, ns string, held *failoverActivity) (func(context.Context, *restoreCluster) error, error) {
 	r := source.outbound
 	predelivery := os.Getenv("FAILBACK_PREDELIVERY") == "true"
+	lostSync := os.Getenv("FAILBACK_LOST_SYNC") == "true"
+	wantSyncs := 1
+	if lostSync {
+		wantSyncs = 2
+	}
+	repairIndex := 1
 	lossStep := int64(2)
 	if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" {
 		lossStep = 1
@@ -270,6 +288,9 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 				return nil, fmt.Errorf("receiver changed before delivery: %v", err)
 			}
 			fmt.Printf("predelivery source committed receiver unchanged run=%s\n", run)
+			r.mu.Lock()
+			r.sourceDB = rows
+			r.mu.Unlock()
 			close(r.loss)
 			if step == 1 {
 				if err := awaitRestore(ctx, "initial repair covering ack", func(context.Context) error {
@@ -289,15 +310,29 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			frames := append([]reconnectFrame(nil), r.frames...)
 			unsafe := r.unsafe
 			repaired := r.repaired
+			lostReply := r.lostReply
 			r.mu.Unlock()
 			if step == 1 && repaired != t.ActivityRunId {
 				return nil, fmt.Errorf("missing initial SyncWorkflowState for %s", run)
 			}
-			if unsafe || len(frames) != int(step)+1 || frames[step].stream == stream || frames[step].task.SourceTaskId != previous {
+			repairIndex = int(step)
+			if lostSync {
+				if !lostReply || len(frames) < 2 || len(frames) > 3 {
+					return nil, fmt.Errorf("lost reply=%t repair frames=%d", lostReply, len(frames))
+				}
+				repairIndex = len(frames) - 1
+				for _, retry := range frames[1:] {
+					if retry.task.SourceTaskId != previous || !proto.Equal(retry.task.VersionedTransition, f.task.VersionedTransition) ||
+						!proto.Equal(retry.task.GetVerifyVersionedTransitionTaskAttributes(), frames[1].task.GetVerifyVersionedTransitionTaskAttributes()) {
+						return nil, fmt.Errorf("verification changed during repair")
+					}
+				}
+			}
+			if unsafe || len(frames) != repairIndex+1 || frames[repairIndex].stream == stream || frames[repairIndex].task.SourceTaskId != previous {
 				return nil, fmt.Errorf("predelivery replay unsafe=%t frames=%d", unsafe, len(frames))
 			}
-			stream = frames[step].stream
-			replay := frames[step].task
+			stream = frames[repairIndex].stream
+			replay := frames[repairIndex].task
 			if rust {
 				a := replay.GetSyncVersionedTransitionTaskAttributes()
 				if a.GetRunId() != t.ActivityRunId || !proto.Equal(a.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()[path], node) {
@@ -329,6 +364,9 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			index := 2
 			if predelivery {
 				index = int(blockedStep) + 1
+				if lostSync {
+					index = repairIndex + 1
+				}
 				old := receiver.peers[0]
 				binary := os.Getenv("GO_SERVER")
 				if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" {
@@ -365,10 +403,10 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			frames := append([]reconnectFrame(nil), r.frames...)
 			syncs := r.syncs
 			r.mu.Unlock()
-			if step == 1 && (syncs != 1 || len(frames) != 3 ||
+			if step == 1 && (syncs != wantSyncs || len(frames) != index+1 ||
 				!proto.Equal(frames[0].task.VersionedTransition, frames[1].task.VersionedTransition) ||
-				!proto.Equal(frames[1].task.VersionedTransition, frames[2].task.VersionedTransition) ||
-				!proto.Equal(frames[1].task.GetVerifyVersionedTransitionTaskAttributes(), frames[2].task.GetVerifyVersionedTransitionTaskAttributes())) {
+				!proto.Equal(frames[1].task.VersionedTransition, frames[index].task.VersionedTransition) ||
+				!proto.Equal(frames[1].task.GetVerifyVersionedTransitionTaskAttributes(), frames[index].task.GetVerifyVersionedTransitionTaskAttributes())) {
 				return nil, fmt.Errorf("initial replay frames=%d syncs=%d", len(frames), syncs)
 			}
 			if len(frames) != index+1 || frames[index].stream == stream || frames[index].task.SourceTaskId != previous {

@@ -114,10 +114,35 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				fmt.Printf("initial sync run=%s snapshot=%t first=%t\n", req.Execution.RunId, snapshot != nil, a.GetIsFirstSync())
 				r.outbound.mu.Lock()
 				r.outbound.syncs++
+				attempt := r.outbound.syncs
+				rows := r.outbound.sourceDB
 				if err == nil && req.VersionedTransition == nil && req.TargetClusterId == 1 && snapshot.GetExecutionState().GetRunId() == req.Execution.RunId {
 					r.outbound.repaired = req.Execution.RunId
 				}
 				r.outbound.mu.Unlock()
+				if os.Getenv("FAILBACK_LOST_SYNC") == "true" {
+					if err != nil || req.VersionedTransition != nil || req.TargetClusterId != 1 || snapshot.GetExecutionState().GetRunId() != req.Execution.RunId {
+						return status.Error(codes.InvalidArgument, "unexpected full sync")
+					}
+					run := uuid.MustParse(req.Execution.RunId)
+					got, readErr := readStandaloneRows(ctx, "global_active", run, true)
+					source, sourceErr := standaloneRows(ctx, "global_standby", run)
+					if readErr != nil || sourceErr != nil || got != "" || source != rows {
+						return status.Error(codes.InvalidArgument, "state changed before snapshot delivery")
+					}
+					r.outbound.mu.Lock()
+					defer r.outbound.mu.Unlock()
+					fmt.Printf("full sync run=%s attempt=%d receiver absent source unchanged\n", run, attempt)
+					if attempt == 1 {
+						r.outbound.first = snapshot
+						r.outbound.lostReply = true
+						return status.Error(codes.Unavailable, "injected lost full sync response before SendMsg")
+					}
+					if attempt != 2 || !proto.Equal(r.outbound.first, snapshot) {
+						return status.Error(codes.InvalidArgument, "changed or repeated repair snapshot")
+					}
+					r.outbound.ready = true
+				}
 			}
 			fmt.Printf("repair run=%s target=%d base=%v mutationBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, req.VersionedTransition, resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), err)
 		}
