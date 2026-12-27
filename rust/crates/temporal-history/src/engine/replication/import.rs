@@ -138,7 +138,7 @@ impl WorkflowApi {
             MutableState::new(
                 shard.clone(),
                 settings,
-                namespace,
+                namespace.clone(),
                 &key.workflow_id,
                 &key.run_id,
                 crate::time::time_value(first.event_time.as_ref()),
@@ -147,11 +147,15 @@ impl WorkflowApi {
             MutableState::from_record(
                 shard.clone(),
                 settings,
-                namespace,
+                namespace.clone(),
                 decode_state(&request.token, &key)?,
                 1,
             )?
         };
+        state.provide_namespace(
+            crate::error::NamespaceKey::Id(key.namespace_id.clone()),
+            Ok(namespace),
+        )?;
         if batches.is_empty() {
             let events = updates::loader(shard.as_ref());
             state.refresh_tasks(&events, false).await?;
@@ -181,13 +185,18 @@ impl WorkflowApi {
             if event.event_id != next || next == i64::MAX {
                 return Err(Error::invalid_argument("event ID mismatch"));
             }
-            if event.version != version || version_history::event_version(&history, next)? != version
+            if event.version != version
+                || version_history::event_version(&history, next)? != version
             {
                 return Err(Error::invalid_argument("event version mismatch"));
             }
             next += 1;
         }
-        state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, NewRun::default())?;
+        state.apply_events(
+            &uuid::Uuid::new_v4().to_string(),
+            batches,
+            NewRun::default(),
+        )?;
         let (_, events) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
         for batch in events {
             let append = AppendHistoryNodesRequest {
@@ -199,7 +208,9 @@ impl WorkflowApi {
                 prev_transaction_id: batch.prev_transaction_id,
                 transaction_id: batch.transaction_id,
             };
-            let size = shard.append_history_events(&key.namespace_id, append).await?;
+            let size = shard
+                .append_history_events(&key.namespace_id, append)
+                .await?;
             state.add_history_size(size as i64);
         }
         let mut row = describe::record_to_proto(state.to_record());
