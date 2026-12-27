@@ -1,7 +1,7 @@
 name: History standalone schedule-to-start
 on:
   push:
-    branches: [t3/history-schedule-to-start-swap]
+    branches: [t3/history-pickup-before-deadline]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,3 +11,4 @@ jobs:
     with:
       schedule_to_start: true
       timeout_takeover: true
+      pickup_before_deadline: true

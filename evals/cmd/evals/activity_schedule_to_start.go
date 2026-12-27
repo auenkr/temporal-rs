@@ -64,8 +64,13 @@ func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error 
 	due := info.ScheduleTime.AsTime().Add(window)
 	expiryWait := 25 * time.Second
 	if swap {
-		if err := swapWaitingActivity(ctx, cell, query, due, window); err != nil {
+		var original int64
+		if err := swapWaitingActivity(ctx, cell, query, due, window, &original); err != nil {
 			return err
+		}
+		if os.Getenv("PICKUP_BEFORE_DEADLINE") == "true" {
+			poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: "before-deadline"}
+			return pickupBeforeDeadline(ctx, cell, query, poll, due, original)
 		}
 		expiryWait += time.Until(due)
 	}

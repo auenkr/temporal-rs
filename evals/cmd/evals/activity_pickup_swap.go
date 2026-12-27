@@ -18,7 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func checkPickupTimers(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, due time.Time) error {
+func checkPickupTimers(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, due time.Time, original *int64) error {
 	db := &workerCluster{restoreCluster: cell}
 	run := uuid.MustParse(query.RunId)
 	row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND octet_length(chasm_path)=0`, run[:]))
@@ -57,6 +57,10 @@ func checkPickupTimers(ctx context.Context, cell *restoreCluster, query *wf.Desc
 			if !task.GetVisibilityTime().AsTime().Equal(physicalDue) {
 				return fmt.Errorf("pickup physical deadline drift=%s", task.GetVisibilityTime().AsTime().Sub(physicalDue))
 			}
+			if task.TaskId <= 0 || (*original != 0 && *original != task.TaskId) {
+				return fmt.Errorf("original pickup wake identity lost")
+			}
+			*original = task.TaskId
 			physical++
 		}
 	}
@@ -66,7 +70,7 @@ func checkPickupTimers(ctx context.Context, cell *restoreCluster, query *wf.Desc
 	return nil
 }
 
-func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, due time.Time, window time.Duration) error {
+func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, due time.Time, window time.Duration, original *int64) error {
 	owner, next := os.Getenv("RESTORE_RUST_PEERS"), "history"
 	from, to := os.Getenv("GO_SERVER"), os.Getenv("RUST_SERVER")
 	if owner == "history" {
@@ -92,7 +96,7 @@ func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.De
 		return err
 	}
 	cell.peers[0] = nil
-	if err := checkPickupTimers(ctx, cell, query, due); err != nil {
+	if err := checkPickupTimers(ctx, cell, query, due, original); err != nil {
 		return err
 	}
 	var err error
@@ -113,7 +117,7 @@ func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.De
 	if err := check(to); err != nil {
 		return err
 	}
-	if err := checkPickupTimers(ctx, cell, query, due); err != nil {
+	if err := checkPickupTimers(ctx, cell, query, due, original); err != nil {
 		return err
 	}
 	if !time.Now().Before(due) {
