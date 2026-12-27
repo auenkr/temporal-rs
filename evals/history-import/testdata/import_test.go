@@ -82,7 +82,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	multi := os.Getenv("MULTI_IMPORT") == "true"
+	inFlight := os.Getenv("TRANSFER_IMPORT") == "true"
+	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
 	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
@@ -330,8 +331,8 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 					t.Fatal(staged)
 				}
 				if concurrent {
-					// Hold the first insert open long enough to observe both outgoing
-					// payloads. No process is stopped until both callers have returned.
+					// Hold each insert open long enough to observe both outbound
+					// payloads before the transaction becomes visible.
 					sql(`CREATE FUNCTION import_overlap() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(827361, 492153);
@@ -403,6 +404,76 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						t.Fatal("both calls must be outstanding during uncommitted insert")
 					}
 					t.Log("both final payloads sent, insert open, zero replies, SQL 0|4")
+					moveShard := func() {
+						epoch := func() int64 {
+							v, err := strconv.ParseInt(sql(fmt.Sprintf("SELECT range_id FROM shards WHERE shard_id=%d;", shardID)), 10, 64)
+							check(err)
+							return v
+						}
+						old := epoch()
+						transfer()
+						deadline := time.Now().Add(30 * time.Second)
+						for epoch() <= old {
+							if time.Now().After(deadline) {
+								t.Fatal("shard range did not advance")
+							}
+							time.Sleep(100 * time.Millisecond)
+						}
+						t.Logf("shard %d range %d -> %d", shardID, old, epoch())
+					}
+					if inFlight {
+						moveShard()
+						for range 2 {
+							r := <-results
+							if r.resp != nil || status.Code(r.err) != codes.Unavailable {
+								t.Fatalf("caller %d interrupted result %v %v", r.caller, r.resp, r.err)
+							}
+							t.Logf("caller %d interrupted %v", r.caller, r.err)
+						}
+						verify("0|4")
+						if sql(overlap) != "0" || sql(state) != staged || !bytes.Equal(original, request.Token) {
+							t.Fatal("unexpected state after owner crash")
+						}
+						retry, stop := context.WithTimeout(ctx, 10*time.Second)
+						defer stop()
+						release := make(chan struct{})
+						for i := range sent {
+							sent[i] = make(chan struct{}, 1)
+							conn, err := grpc.NewClient("passthrough:///127.0.0.1:7334", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(importSent{sent[i]}))
+							check(err)
+							defer conn.Close()
+							client := historyservice.NewHistoryServiceClient(conn)
+							input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+							go func() {
+								<-release
+								var remote peer.Peer
+								resp, err := client.ImportWorkflowExecution(retry, input, grpc.Peer(&remote))
+								if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7334" {
+									err = fmt.Errorf("wrong survivor peer %v: %v", remote.Addr, err)
+								}
+								results <- result{i, resp, err}
+							}()
+						}
+						close(release)
+						for _, signal := range sent {
+							select {
+							case <-signal:
+							case <-retry.Done():
+								t.Fatal(retry.Err())
+							}
+						}
+						for sql(overlap) != "1" {
+							if retry.Err() != nil || len(results) != 0 {
+								t.Fatalf("survivor insert missing: %+v", <-results)
+							}
+							time.Sleep(25 * time.Millisecond)
+						}
+						verify("0|4")
+						if sql(state) != staged || sql(overlap) != "1" || len(results) != 0 {
+							t.Fatal("survivor retries did not overlap")
+						}
+						t.Log("both retries outstanding on survivor with uncommitted insert")
+					}
 					wins := 0
 					for range 2 {
 						r := <-results
@@ -419,26 +490,18 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					verify("1|4")
 					before := snapshot()
 					for index, side := range []string{first, second} {
+						if inFlight {
+							side = second
+						}
 						_, err := host.ImportWorkflowExecution(ctx, request)
 						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
 							t.Fatalf("%s replay %v", side, err)
 						}
 						if index == 0 && multi {
-							epoch := func() int64 {
-								v, err := strconv.ParseInt(sql(fmt.Sprintf("SELECT range_id FROM shards WHERE shard_id=%d;", shardID)), 10, 64)
-								check(err)
-								return v
+							if inFlight {
+								break
 							}
-							old := epoch()
-							transfer()
-							deadline := time.Now().Add(30 * time.Second)
-							for epoch() <= old {
-								if time.Now().After(deadline) {
-									t.Fatal("shard range did not advance")
-								}
-								time.Sleep(100 * time.Millisecond)
-							}
-							t.Logf("shard %d range %d -> %d", shardID, old, epoch())
+							moveShard()
 							if snapshot() != before {
 								t.Fatal("transfer changed durable state")
 							}
