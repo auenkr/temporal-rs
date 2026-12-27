@@ -312,13 +312,7 @@ impl WorkflowApi {
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
         let mut lease = self.running(&shard, key, token.clock.take()).await?;
         let state = lease.state().expect("loaded");
-        let ai = if token.scheduled_event_id == EMPTY_EVENT_ID {
-            state.pending().activity_by_id(&token.activity_id)
-        } else {
-            state.pending().activity(token.scheduled_event_id)
-        }
-        .filter(|ai| valid_attempt(&token, ai))
-        .ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let ai = super::activity_failure::find(state, &token)?;
         let response = api::RecordActivityTaskHeartbeatResponse {
             cancel_requested: ai.cancel_requested,
             activity_paused: ai.paused,

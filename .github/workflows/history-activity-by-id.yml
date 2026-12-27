@@ -1,0 +1,19 @@
+name: History activity by ID
+on:
+  push:
+    branches: [t3/history-activity-by-id]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-by-id.yml', '.github/workflows/evals.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_activity_by_id
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'

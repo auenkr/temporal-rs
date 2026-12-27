@@ -1,0 +1,19 @@
+name: History activity failure and cancellation by ID
+on:
+  push:
+    branches: [t3/history-activity-terminal-by-id]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-terminal.yml', '.github/workflows/evals.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_activity_terminal
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'

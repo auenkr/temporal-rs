@@ -276,6 +276,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_by_id" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityByID(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}
@@ -583,6 +589,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
 		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_admin" {
+		selected = []scenarios.Scenario{scenarios.ActivityAdmin(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
@@ -776,7 +785,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "history_forward" {
 		dynamicConfig, err = filepath.Abs("config/history-forward.yaml")
 	}
-	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "pause_handoff" || focus == "history_activity_admin" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
