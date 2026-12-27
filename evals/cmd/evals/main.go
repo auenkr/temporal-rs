@@ -616,6 +616,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_handoff" || focus == "history_sync" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_backoff" {
+		selected = []scenarios.Scenario{scenarios.NexusBackoff(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
 		selected = []scenarios.Scenario{scenarios.NexusDelivery(impl["frontend"], impl["history"])}
 	}
@@ -854,6 +857,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
 		dynamicConfig, err = filepath.Abs("config/nexus-delivery.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_backoff" {
+		dynamicConfig, err = filepath.Abs("config/nexus-backoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
 		dynamicConfig, err = filepath.Abs("config/nexus-standalone.yaml")

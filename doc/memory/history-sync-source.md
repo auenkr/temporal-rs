@@ -37,3 +37,17 @@ On 90cf9c299, run 52062407763 caught an undercount in the test on pinned Go. Bac
 Both sides persisted exactly one callback. Completed took two attempts, database version 3 to 7 and transition 2 to 6. Failed and Canceled took one attempt each, database version 3 to 5 and transition 2 to 4. Each case advanced from five nodes to six. Four nodes changed, both delta reads matched, the current delta was empty, all four snapshots matched SQL and the sibling execution stayed unchanged. Go takeover occurred after delivery, so this does not establish recovery from an owner crash during backoff.
 
 Three automatic Frontend checks on the earlier integration push 8cd6a67eb failed before service comparisons. Runs 52060860390, 52060860386 and 52060860492 all reported the same unexpected MATCHING_TRACE_DIR source anchor in the Frontend overlay. This History branch leaves that unrelated overlay untouched.
+
+## Callback takeover during persisted 503 backoff
+
+Branch `wip/m6-nexus-backoff` from cb93fc8b5 adds the isolated `nexus_backoff` selector. Use `evals.yml` with `iterations=1 frontend=go history=rust matching=go worker=go`. Actions 52073980830 job 161014991848 passed on `c3fd161e6844c9cb5fcf9b2aca31ead914ad254d`. CI 52073903569 check 161014742666 passed. The new selector has its own 20-second retry configuration. The existing same-owner delivery test retains three seconds. The observed deadline includes jitter, so compare receipt time with the stored deadline.
+
+After the receiver returned 503 the test waited for BACKING_OFF, attempt 1, a failure, completion time and future retry timestamp. The stored CHASM timer had visibility at the next millisecond. Replacement had to change PID, start the expected executable, serve both snapshots and confirm identical serialized timer and database rows before the deadline, with just one HTTP request received. The Go control replaced Go with Go. The mixed comparison replaced Rust with Go and then, on a separate operation, Go with Rust.
+
+| History replacement | Retry after stored deadline | HTTP requests | Extra deliveries |
+| --- | ---: | ---: | ---: |
+| Go to Go | 8.34 ms | 2 | 0 |
+| Rust to Go | 7.96 ms | 2 | 0 |
+| Go to Rust | 6.50 ms | 2 | 0 |
+
+All three recorded database versions 3, 5 and 7 and transitions 2, 4 and 6. One callback succeeded on attempt 2. The repeated sync delta contained four changed nodes, the current delta was empty and the sibling was unchanged. A fresh Go History owner rejected duplicate completion with FailedPrecondition and returned the exact outcome and attempts through both run lookups. The receiver checked for extra delivery for two seconds after success and three seconds after Go reload, and the terminal row stayed unchanged. This demonstrates controlled replacement during committed backoff. It does not establish behavior on a crash during an in-flight HTTP request or an unbounded exactly-once guarantee.

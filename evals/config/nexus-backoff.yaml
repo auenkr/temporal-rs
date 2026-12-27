@@ -1,0 +1,11 @@
+# Leave time for verified History replacement while the callback is backing off.
+callback.allowedAddresses:
+  - value:
+      - Pattern: "127.0.0.1:18988"
+        AllowInsecure: true
+callback.retryPolicy.initialInterval:
+  - value: 20s
+callback.retryPolicy.maxInterval:
+  - value: 20s
+nexusoperation.enabledCallbackKinds:
+  - value: ["nexus"]
