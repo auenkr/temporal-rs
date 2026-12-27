@@ -38,6 +38,11 @@ func HistoryEagerOwner(initial, name string) Scenario {
 			return err
 		}
 		if initial == cluster.Rust {
+			if name == "history_eager_retry_backoff" {
+				if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+					return err
+				}
+			}
 			return eagerOwnerSwap(ctx, env, cluster.Go, cluster.Rust, name)
 		}
 		return nil
@@ -46,7 +51,8 @@ func HistoryEagerOwner(initial, name string) Scenario {
 
 func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) error {
 	cancelActivity := name == "history_eager_heartbeat_cancel"
-	retryHeartbeat := name == "history_eager_heartbeat_retry"
+	backoffSwap := name == "history_eager_retry_backoff"
+	retryHeartbeat := name == "history_eager_heartbeat_retry" || backoffSwap
 	id := uuid.NewString()
 	queue, activityQueue := "owner-wf-"+id, "owner-act-"+id
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, "eager-owner")
@@ -74,6 +80,9 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 	} else if retryHeartbeat {
 		heartbeatTimeout = durationpb.New(30 * time.Second)
 		retryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
+		if backoffSwap {
+			retryPolicy.InitialInterval = durationpb.New(30 * time.Second)
+		}
 	}
 	grant, err := complete(task.TaskToken, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
@@ -148,22 +157,29 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 	if heartbeatTimeout != nil && (info.CancelRequested || info.LastHeartbeatUpdateTime == nil || !proto.Equal(info.LastHeartbeatDetails, checkpoint)) {
 		return fmt.Errorf("missing pre-crash checkpoint or premature cancellation")
 	}
-	if err := env.Cluster.StartStoppedHistory(ctx, second); err != nil {
-		return err
-	}
-	after := env.Cluster.PIDs()
-	for _, peer := range []string{"frontend", "matching", "worker"} {
-		if before[peer] <= 0 || before[peer] != after[peer] {
-			return fmt.Errorf("changed peer %s", peer)
+	restart := func(owner string) error {
+		if err := env.Cluster.StartStoppedHistory(ctx, owner); err != nil {
+			return err
 		}
+		after := env.Cluster.PIDs()
+		for _, peer := range []string{"frontend", "matching", "worker"} {
+			if before[peer] <= 0 || before[peer] != after[peer] {
+				return fmt.Errorf("changed peer %s", peer)
+			}
+		}
+		actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", after["history"]))
+		if err != nil {
+			return err
+		}
+		expected, err := os.Stat(os.Getenv(strings.ToUpper(owner) + "_SERVER"))
+		if err != nil || !os.SameFile(actual, expected) || before["history"] == after["history"] {
+			return fmt.Errorf("wrong replacement %s: %v", owner, err)
+		}
+		before = after
+		return nil
 	}
-	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", after["history"]))
-	if err != nil {
+	if err := restart(second); err != nil {
 		return err
-	}
-	expected, err := os.Stat(os.Getenv(strings.ToUpper(second) + "_SERVER"))
-	if err != nil || !os.SameFile(actual, expected) || before["history"] == after["history"] {
-		return fmt.Errorf("wrong replacement %s: %v", second, err)
 	}
 	desc, err := env.Client.DescribeWorkflowExecution(ctx, id, run.GetRunID())
 	if err != nil {
@@ -188,6 +204,53 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 		deadline := info.LastHeartbeatUpdateTime.AsTime().Add(heartbeatTimeout.AsDuration())
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("replacement recovered after heartbeat deadline")
+		}
+		if backoffSwap {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(deadline)):
+			}
+			var backingOff persistencepb.ActivityInfo
+			var snapshot string
+			if err := eventually(ctx, 15*time.Second, func() error {
+				row, err := chainSQL(ctx, id, pending)
+				if err != nil {
+					return err
+				}
+				encoded, err := hex.DecodeString(row)
+				if err != nil {
+					return err
+				}
+				if err := proto.Unmarshal(encoded, &backingOff); err != nil {
+					return err
+				}
+				snapshot = row
+				return equal("persisted retry attempt", backingOff.Attempt, int32(2))
+			}); err != nil {
+				return err
+			}
+			due := backingOff.GetScheduledTime().AsTime()
+			if backingOff.StartedEventId != 0 || backingOff.ScheduledEventId != token.ScheduledEventId || backingOff.ActivityId != id || !proto.Equal(backingOff.LastHeartbeatDetails, checkpoint) || backingOff.GetRetryLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT || !time.Now().Before(due) {
+				return fmt.Errorf("invalid heartbeat backoff: started=%d due=%v checkpoint=%t cause=%v", backingOff.StartedEventId, due, proto.Equal(backingOff.LastHeartbeatDetails, checkpoint), backingOff.GetRetryLastFailure())
+			}
+			if err := env.Cluster.CrashService("history"); err != nil {
+				return err
+			}
+			if err := restart(first); err != nil {
+				return err
+			}
+			recovered, err := env.Client.DescribeWorkflowExecution(ctx, id, run.GetRunID())
+			if err != nil {
+				return err
+			}
+			if len(recovered.PendingActivities) != 1 || recovered.PendingActivities[0].ActivityId != id || recovered.PendingActivities[0].Attempt != 2 || recovered.PendingActivities[0].State != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED || !proto.Equal(recovered.PendingActivities[0].NextAttemptScheduleTime, backingOff.ScheduledTime) {
+				return fmt.Errorf("replacement did not recover scheduled retry: %v", recovered.PendingActivities)
+			}
+			if current, err := chainSQL(ctx, id, pending); err != nil || current != snapshot || !time.Now().Before(due) {
+				return fmt.Errorf("retry changed or due before recovery: unchanged=%t remaining=%s err=%v", current == snapshot, time.Until(due), err)
+			}
+			deadline = due
 		}
 		retry, err := service.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{
 			Namespace: env.Namespace, Identity: "retry-worker", TaskQueue: &taskqueuepb.TaskQueue{Name: activityQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -316,7 +379,11 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 				return err
 			}
 		}
-		fmt.Printf("eager retry %s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second)
+		if backoffSwap {
+			fmt.Printf("eager backoff %s->%s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second, first)
+		} else {
+			fmt.Printf("eager retry %s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second)
+		}
 		return nil
 	}
 	rows, err := chainSQL(ctx, activityQueue, `SELECT (SELECT count(*) FROM tasks WHERE position(convert_to(:'wid', 'UTF8') IN task_queue_id)>0) + (SELECT count(*) FROM tasks_v2 WHERE position(convert_to(:'wid', 'UTF8') IN task_queue_id)>0);`)
