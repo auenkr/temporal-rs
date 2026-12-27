@@ -117,10 +117,20 @@ impl WorkflowApi {
         }
         state.sync_activity(info, reset)?;
         state.create_next_activity_timer()?;
+        let mode = if temporal_dynamicconfig::keys::ENABLE_UPDATE_WORKFLOW_MODE_IGNORE_CURRENT
+            .get(&self.dynamic)
+            .get()
+        {
+            UpdateWorkflowMode::IgnoreCurrent
+        } else if state.execution_state().state() == State::Zombie {
+            UpdateWorkflowMode::BypassCurrent
+        } else {
+            UpdateWorkflowMode::UpdateCurrent
+        };
         lease
             .persist(
                 shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::IgnoreCurrent),
+                Write::Update(mode),
                 TransactionPolicy::Passive,
                 None,
                 WriteEffects::default(),

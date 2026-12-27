@@ -2,6 +2,8 @@ package scenarios
 
 import (
  "context"
+ "encoding/hex"
+ "strings"
  "fmt"
  "os"
  "time"
@@ -12,6 +14,7 @@ import (
  enums "go.temporal.io/api/enums/v1"
  queue "go.temporal.io/api/taskqueue/v1"
  "go.temporal.io/sdk/client"
+ serverenums "go.temporal.io/server/api/enums/v1"
  details "go.temporal.io/server/api/errordetails/v1"
  history "go.temporal.io/server/api/history/v1"
  hs "go.temporal.io/server/api/historyservice/v1"
@@ -79,8 +82,25 @@ func historySync(ctx context.Context, env *Env, h hs.HistoryServiceClient, ns st
  if err:=sync(stale,codes.AlreadyExists,duplicate);err!=nil{return err}
  after,err:=read();if err!=nil{return err};stored=after.ActivityInfos[r.ScheduledEventId]
  if after.NextEventId!=prior.NextEventId||stored.GetAttempt()!=r.Attempt||stored.GetStartedEventId()!=0||stored.GetStartedTime()!=nil||!proto.Equal(stored.GetScheduledTime(),r.ScheduledTime)||stored.GetLastHeartbeatDetails()!=nil{return fmt.Errorf("retry not persisted: %v",stored)}
+ if err:=checkSyncRetry(ctx,r);err!=nil{return err}
  fmt.Printf("SyncActivity persisted heartbeat and retry attempt=%d next=%d, rejected stale delivery and verified resend details\n",r.Attempt,after.NextEventId)
  return nil
 }
 
 func asRetryDetail(v any)*details.RetryReplicationFailure {r,_:=v.(*details.RetryReplicationFailure);return r}
+
+func checkSyncRetry(ctx context.Context, r *hs.SyncActivityRequest) error {
+ rows,err:=chainSQL(ctx,r.RunId,timersInQueue)
+ if err!=nil{return err}
+ count:=0
+ for _,row:=range strings.Fields(rows){
+ data,err:=hex.DecodeString(row);if err!=nil{return err}
+ var timer pb.TimerTaskInfo
+ if err:=proto.Unmarshal(data,&timer);err!=nil{return err}
+ if timer.TaskType!=serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER{continue}
+ if timer.NamespaceId!=r.NamespaceId || timer.WorkflowId!=r.WorkflowId || timer.RunId!=r.RunId ||timer.EventId!=r.ScheduledEventId ||timer.Version!=r.Version ||timer.ScheduleAttempt!=r.Attempt ||timer.Stamp!=r.Stamp ||!proto.Equal(timer.VisibilityTime,r.ScheduledTime){return fmt.Errorf("unexpected persisted retry timer: %v",&timer)}
+ count++
+ }
+ if count!=1{return fmt.Errorf("got %d persisted activity retry timers, want one",count)}
+ return nil
+}

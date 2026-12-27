@@ -30,5 +30,7 @@ jobs:
         with:
           name: sync-format
           path: /tmp/sync.patch
+      - working-directory: evals
+        run: go build ./cmd/evals
       - working-directory: rust
         run: cargo clippy -p temporal-history --locked -- -D warnings
