@@ -7,10 +7,6 @@ import subprocess
 import sys
 import traceback
 
-assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['SQL_HOST'] == '127.0.0.1'
-assert os.environ['DYNAMIC_CONFIG'] == 'config/scheduler-create.yaml'
-assert os.environ['HISTORY_TRACE'] == 'true' and os.environ['EVALS_SCENARIO'] == 'scheduler_unlimited'
-root = Path(os.environ['RESULTS'])
 summary = ['|Pair|History|Last refused dial ms|Connected ms|Ready ms|Public create ms|First invoke ms|Channel|Attempts|Strict|',
            '|---|---|---:|---:|---:|---:|---:|---|---|---|']
 
@@ -29,6 +25,10 @@ def sample(pair, folder, side):
         result = subprocess.run(['../bin/evals', 'run', '-label', label, '-iterations', '1',
                                  '-out', folder / (label + '.json'), '-logs', logs],
                                 env=env, stdout=out, stderr=subprocess.STDOUT)
+    return analyze(pair, folder, side, logs, console, result.returncode)
+
+
+def analyze(pair, folder, side, logs, console, returncode):
     frontend, = logs.glob('*frontend-go.log')
     events = sorted((int(t), msg) for path in (console, frontend)
                     for t, msg in re.findall(r'peer-timing (\d+) (.*)', path.read_text()))
@@ -46,7 +46,7 @@ def sample(pair, folder, side):
     attempts = [row for row in map(json.loads, calls) if row['scenario'] == 'scheduler_unlimited_replay'
                 and row['method'].endswith('/CreateSchedule')]
     codes = [row['code'] for row in attempts]
-    passed = (result.returncode == 0 and codes == ['OK'] and attempts[0]['peer'] == '127.0.0.1:7234'
+    passed = (returncode == 0 and codes == ['OK'] and attempts[0]['peer'] == '127.0.0.1:7234'
               and channel == creates[0][1][0] and len(creates) == 1 + len(attempts)
               and launch - stop >= 31_000_000_000 and ready <= public <= first)
     offsets = '|'.join(f'{(t-launch)/1e6:.3f}' for t in (refused, connected, ready, public, first))
@@ -55,23 +55,28 @@ def sample(pair, folder, side):
     return passed
 
 
-failed = False
-for pair in range(1, 6):
-    folder = root / f'pair-{pair}'
-    folder.mkdir()
-    for side in (('go', 'rust') if pair % 2 else ('rust', 'go')):
-        try:
-            if not sample(pair, folder, side):
+if __name__ == "__main__":
+    assert os.environ["GITHUB_ACTIONS"] == "true" and os.environ["SQL_HOST"] == "127.0.0.1"
+    assert os.environ["DYNAMIC_CONFIG"] == "config/scheduler-create.yaml"
+    assert os.environ["HISTORY_TRACE"] == "true" and os.environ["EVALS_SCENARIO"] == "scheduler_unlimited"
+    root = Path(os.environ["RESULTS"])
+    failed = False
+    for pair in range(1, 6):
+        folder = root / f'pair-{pair}'
+        folder.mkdir()
+        for side in (('go', 'rust') if pair % 2 else ('rust', 'go')):
+            try:
+                if not sample(pair, folder, side):
+                    failed = True
+            except Exception:
+                traceback.print_exc()
+                summary.append(f'|{pair}|{side}| | | | | |incomplete|see artifacts|FAIL|')
                 failed = True
-        except Exception:
-            traceback.print_exc()
-            summary.append(f'|{pair}|{side}| | | | | |incomplete|see artifacts|FAIL|')
+        # Keep the original strict trace and PID checks in addition to timing.
+        if subprocess.run([sys.executable, 'scripts/history-peers.py', 'report', folder]).returncode:
             failed = True
-    # Keep the original strict trace and PID checks in addition to timing.
-    if subprocess.run([sys.executable, 'scripts/history-peers.py', 'report', folder]).returncode:
-        failed = True
-    report = 'Milliseconds from History process launch. Negative times precede launch.\n\n' + '\n'.join(summary) + '\n'
-    (root / 'timing.md').write_text(report)
-with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-    out.write(report)
-sys.exit(int(failed))
+        report = 'Milliseconds from History process launch. Negative times precede launch.\n\n' + '\n'.join(summary) + '\n'
+        (root / 'timing.md').write_text(report)
+    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+        out.write(report)
+    sys.exit(int(failed))
