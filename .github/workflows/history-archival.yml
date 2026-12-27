@@ -12,6 +12,7 @@ on:
       - rust/crates/temporal-history/src/engine/delete/archival.rs
       - rust/crates/temporal-history/src/engine/delete/archival/**
       - rust/crates/temporal-history/src/engine/delete.rs
+      - rust/crates/temporal-history/src/engine/replication/raw_history.rs
       - rust/crates/temporal-history/src/shard/tests/executors.rs
       - .github/workflows/history-archival.yml
   workflow_dispatch:
@@ -53,6 +54,9 @@ jobs:
           (cd rust && cargo test --locked -p temporal-history --lib archive_task_guards -- --ignored) | tee "$RUNNER_TEMP/task.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/task.log"
           test -d "$ARCHIVE_DIR/task"
+          (cd rust && cargo test --locked -p temporal-history --lib raw_history_v1_branch_bounds) | tee "$RUNNER_TEMP/raw.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/raw.log"
           (cd rust && cargo check --locked -p temporal-server)
-          test -z "$(gofmt -l "$source")"
+          gofmt -d "$source" evals/internal/scenarios/history_raw_v1.go
+          test -z "$(gofmt -l "$source" evals/internal/scenarios/history_raw_v1.go)"
           (cd rust && cargo fmt -p temporal-common -p temporal-persistence -p temporal-server -p temporal-history --check)

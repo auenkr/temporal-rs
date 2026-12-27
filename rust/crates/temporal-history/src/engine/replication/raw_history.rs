@@ -69,7 +69,11 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("Invalid event query range."));
         }
         let shard = self.shard()?;
-        shard.services().namespaces.by_id(&input.namespace_id).await?;
+        shard
+            .services()
+            .namespaces
+            .by_id(&input.namespace_id)
+            .await?;
         let mut token = if request.next_page_token.is_empty() {
             let record = shard
                 .get_workflow_execution(WorkflowKeyRequest {
@@ -131,7 +135,11 @@ impl WorkflowApi {
         let mut response = admin::GetWorkflowExecutionRawHistoryResponse {
             version_history: Some(branch.clone()),
             history_node_ids: page.node_ids,
-            history_batches: page.history_event_blobs.into_iter().map(Into::into).collect(),
+            history_batches: page
+                .history_event_blobs
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             ..Default::default()
         };
         if !page.next_page_token.is_empty() {
@@ -142,4 +150,30 @@ impl WorkflowApi {
             response: Some(response),
         })
     }
+}
+
+#[test]
+fn raw_history_v1_branch_bounds() {
+    use version_history::{item, new_histories, new_history};
+
+    let mut histories = new_histories(new_history(vec![1], vec![item(3, 7), item(9, 10)]));
+    histories
+        .histories
+        .push(new_history(vec![2], vec![item(3, 7), item(8, 12)]));
+    let mut request = admin::GetWorkflowExecutionRawHistoryRequest {
+        start_event_id: 5,
+        start_event_version: 10,
+        end_event_id: 8,
+        end_event_version: 12,
+        ..Default::default()
+    };
+    let target = select_branch(&mut request, &histories).unwrap();
+    assert_eq!(target, &histories.histories[1]);
+    assert_eq!((request.start_event_id, request.start_event_version), (3, 7));
+    request.start_event_version = 0;
+    request.end_event_id = 0;
+    let target = select_branch(&mut request, &histories).unwrap();
+    assert_eq!(target, &histories.histories[0]);
+    assert_eq!((request.start_event_id, request.start_event_version), (1, 7));
+    assert_eq!((request.end_event_id, request.end_event_version), (9, 10));
 }
