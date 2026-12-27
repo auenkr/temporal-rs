@@ -42,8 +42,10 @@ impl HistoryHandler {
             .and_then(|value| std::str::from_utf8(value).ok());
         let invalid = || Status::invalid_argument("invalid SignalWithStart payload");
         let signal = match encoding {
-            Some(encoding::PROTO) => wf::SignalWithStartWorkflowExecutionRequest::decode(payload.data)
-                .map_err(|_| invalid())?,
+            Some(encoding::PROTO) => {
+                wf::SignalWithStartWorkflowExecutionRequest::decode(payload.data)
+                    .map_err(|_| invalid())?
+            }
             Some(encoding::PROTO_JSON) => {
                 temporal_persistence::serialization::json::decode(&payload.data, false)
                     .map_err(|_| invalid())?
@@ -54,7 +56,9 @@ impl HistoryHandler {
             .get(&self.dynamic_config)
             .value(&signal.namespace)
         {
-            return Err(Status::unimplemented("SignalWithStart operation is disabled"));
+            return Err(Status::unimplemented(
+                "SignalWithStart operation is disabled",
+            ));
         }
         let namespace = self
             .controller
@@ -63,7 +67,10 @@ impl HistoryHandler {
             .by_name(&signal.namespace)
             .await
             .map_err(|error| {
-                Status::invalid_argument(format!("Invalid namespace {:?}: {error}", signal.namespace))
+                Status::invalid_argument(format!(
+                    "Invalid namespace {:?}: {error}",
+                    signal.namespace
+                ))
             })?;
         if !input.namespace_id.is_empty() && input.namespace_id != namespace.id() {
             return Err(Status::invalid_argument("namespace mismatch"));
@@ -93,7 +100,10 @@ impl HistoryHandler {
         let payload = Payload {
             metadata: [
                 (ENCODING.into(), encoding::PROTO.into()),
-                (MESSAGE_TYPE.into(), wf::SignalWithStartWorkflowExecutionResponse::full_name().into()),
+                (
+                    MESSAGE_TYPE.into(),
+                    wf::SignalWithStartWorkflowExecutionResponse::full_name().into(),
+                ),
                 ("__temporal_system_payload".into(), "true".into()),
             ]
             .into(),
@@ -109,7 +119,9 @@ impl HistoryHandler {
         };
         Ok(history::StartNexusOperationResponse {
             response: Some(nexus::StartOperationResponse {
-                variant: Some(nexus::start_operation_response::Variant::SyncSuccess(success)),
+                variant: Some(nexus::start_operation_response::Variant::SyncSuccess(
+                    success,
+                )),
             }),
         })
     }
