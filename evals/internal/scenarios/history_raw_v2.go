@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -147,8 +148,16 @@ func HistoryRawV2(original string) Scenario {
 			fmt.Printf("direct V2 %s -> %s verified current, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
 		}
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+		other, err := env.start(ctx, completeWorkflow, "other execution")
+		if err != nil {
+			return err
+		}
+		if err := wantResult(ctx, other, "completed:other execution"); err != nil {
+			return err
+		}
+		alternate := &commonpb.WorkflowExecution{WorkflowId: other.GetID(), RunId: other.GetRunID()}
 		for _, target := range []string{original, cluster.Go} {
-			if err := rawHistorySwitch(ctx, env, ns, execution, fixture, target); err != nil {
+			if err := rawHistorySwitch(ctx, env, ns, execution, alternate, fixture, target); err != nil {
 				return err
 			}
 		}
@@ -163,7 +172,7 @@ type rawSwitchPage interface {
 	GetNextPageToken() []byte
 }
 
-func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
+func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alternate *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
 	type probe struct {
 		version    string
 		start, end int64
@@ -249,10 +258,78 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution *commo
 		if _, err := read(test, fixture.histories, nil, 1, false); err != nil {
 			return fmt.Errorf("%s fresh default on %s: %w", test.version, target, err)
 		}
+		if err := rejectRawSwitchCursors(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
+			return fmt.Errorf("%s rejection on %s: %w", test.version, target, err)
+		}
 		if _, err := read(test, before, test.saved, 3, false); err != nil {
 			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)
 		}
 		fmt.Printf("%s switch on %s: fresh branch %d events 1..5, saved branch %d events 3..5 exactly once\n", test.version, target, fixture.histories.CurrentVersionHistoryIndex, before.CurrentVersionHistoryIndex)
 	}
+	return nil
+}
+
+var rawDiagnosticFields = regexp.MustCompile(`"([^"\\]|\\.)*"|  (histories|items|version):`)
+
+func rawDiagnosticText(message string) string {
+	return rawDiagnosticFields.ReplaceAllStringFunc(message, func(field string) string {
+		if field[0] == ' ' {
+			return field[1:]
+		}
+		return field
+	})
+}
+
+func rejectRawSwitchCursors(ctx context.Context, ns string, execution, alternate *commonpb.WorkflowExecution, version string, saved []byte, before *historyspb.VersionHistories) error {
+	conn, err := historyConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	host := historyservice.NewHistoryServiceClient(conn)
+	const mismatch = "Invalid pagination token."
+	unknown := func(id int64) string {
+		return fmt.Sprintf("version histories does not contains given item: %v, %v", &historyspb.VersionHistoryItem{EventId: id, Version: 9}, before)
+	}
+	endLookup := int64(4)
+	if version == "V2" {
+		endLookup--
+	}
+	for _, check := range []struct {
+		name       string
+		exec       *commonpb.WorkflowExecution
+		start, end int64
+		boundary   int64
+		code       codes.Code
+		message    string
+	}{
+		{"other execution", alternate, 1, 0, 0, codes.InvalidArgument, mismatch},
+		{"other workflow", &commonpb.WorkflowExecution{WorkflowId: alternate.WorkflowId, RunId: execution.RunId}, 1, 0, 0, codes.InvalidArgument, mismatch},
+		{"other run", &commonpb.WorkflowExecution{WorkflowId: execution.WorkflowId, RunId: alternate.RunId}, 1, 0, 0, codes.InvalidArgument, mismatch},
+		{"changed start", execution, 4, 0, 10, codes.InvalidArgument, mismatch},
+		{"changed end", execution, 0, 4, 10, codes.InvalidArgument, mismatch},
+		{"negative start", execution, -1, 0, 10, codes.InvalidArgument, "Invalid FirstEventId and NextEventId combination."},
+		{"unknown start version", execution, 4, 0, 9, codes.Internal, unknown(4)},
+		{"unknown end version", execution, 0, 4, 9, codes.Internal, unknown(endLookup)},
+	} {
+		var response rawSwitchPage
+		if version == "V1" {
+			req := &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: check.exec, MaximumPageSize: 1, NextPageToken: saved, StartEventId: check.start, EndEventId: check.end, StartEventVersion: check.boundary, EndEventVersion: check.boundary}
+			reply, callErr := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: req})
+			response, err = reply.GetResponse(), callErr
+		} else {
+			req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: check.exec, MaximumPageSize: 1, NextPageToken: saved, StartEventId: check.start, EndEventId: check.end, StartEventVersion: check.boundary, EndEventVersion: check.boundary}
+			reply, callErr := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+			response, err = reply.GetResponse(), callErr
+		}
+		actual, expected := status.Convert(err).Message(), check.message
+		if check.code == codes.Internal {
+			actual, expected = rawDiagnosticText(actual), rawDiagnosticText(expected)
+		}
+		if status.Code(err) != check.code || actual != expected || len(response.GetHistoryBatches())+len(response.GetHistoryNodeIds())+len(response.GetNextPageToken()) != 0 || response.GetVersionHistory() != nil {
+			return fmt.Errorf("%s: expected %s %q without data, got %v, %v", check.name, check.code, check.message, response, err)
+		}
+	}
+	fmt.Printf("%s rejected eight stale boundaries and cross-execution probes without data\n", version)
 	return nil
 }
