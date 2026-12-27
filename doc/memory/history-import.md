@@ -442,3 +442,47 @@ budgets apply. No application retry wraps either sample. Internal Frontend
 attempts are not counted. Redirection was disabled. This covers PostgreSQL
 and classic replication after confirmed demotion, not stale writes before
 the old owner learns of promotion or simultaneous failure of both cells.
+
+## Completion after promotion acknowledgment and before observed demotion
+
+[Actions 52102371208](https://github.com/auenkr/temporal-rs/actions/runs/52102371208)
+passed all four jobs at `15ba9bc5de0fda2430f4e3b4a4e05e29ddccbb41` on
+`t3/m2-before-demotion`, isolated from `6f0fc20b`. Both cells persisted the
+started version-2 activity before restarting only the returning History with
+its 20-second join delay. Immediately after UpdateNamespace acknowledged the
+move to version 11, issue a missing-run signal, one live-token completion and
+a second missing-run signal directly to outgoing History. Both unique probe
+IDs hash to the activity shard. Both probes had to return NotFound, the
+owner response. All writes returned OK. Later, the outgoing cell returned
+typed NamespaceNotActiveFailure while the returning ring was still empty.
+
+Times are milliseconds after the update acknowledgment, rounded. The final
+column is the first confirmed demotion in the observation sequence, not the
+instant of registry publication.
+
+| Job | Outgoing → returning | Shard | Pre | Write send → OK | Post | Confirmed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 161106080447 | Go → Go | 3 | 0.843 | 0.846 → 4.061 | 4.768 | 1280 |
+| 161106080177 | Rust → Go | 2 | 3.232 | 3.236 → 11.670 | 13.740 | 1277 |
+| 161106080393 | Go → Go | 1 | 0.832 | 0.834 → 4.520 | 5.308 | 2296 |
+| 161106080453 | Go → Rust | 1 | 1.029 | 1.031 → 5.000 | 6.510 | 2293 |
+
+The outgoing local reverse page retained the original five events and
+contained event 7, a version-2 completion with the expected result. First
+public reverse reads on the returning cell were Unavailable in all jobs.
+After ownership, health and persistence convergence the separate recovery
+read matched the outgoing eight-event page exactly. Both database mutable
+states had next event 9 and no activity before and after the extra-delivery
+check. Both local forward and reverse histories matched with redirection
+disabled. There was no resubmission or extra task. Existing parent and
+convergence deadlines remain in force. Only observation barriers poll.
+
+[Earlier run 52099852955](https://github.com/auenkr/temporal-rs/actions/runs/52099852955)
+passed three jobs. Outgoing Rust job 161097978771 got an empty workflow poll
+before it could establish the window. Its standby namespace Worker started
+after the poll began. The final fixture observes that Worker's startup before
+creating the workflow on the first move, without retrying the poll or adding
+a wait between the second move's acknowledgment and the write. This is a
+behavioral bracket on one shard per run. It does not establish the precise
+cache switch time, a write overlapping the switch itself, or a production
+failure rate. No service code changed.
