@@ -82,3 +82,29 @@ artifact pairs deterministic task and history digests **within** each lane;
 independent runs have different IDs. This proves durable acknowledgement,
 not wire ACK timing or Rust receiver behavior. Do not add this bidirectional
 method to unary counts or pool results across revisions.
+
+## Rust receiver pair and cold readback
+
+`t3/history-native-stream-receiver` extends `6f4032e79`. Actions `52174056913`
+attempt 1 passed at `e0105800e43ed72e839122b6087fa9bd33ab42b3` with the
+same Go pin. Pair job `161339702134`, `history-stream-evidence` artifact
+`18001094015`. Dispatch `history-native-stream-evidence.yml` with
+`receiver=rust` to select only the two Rust receiver lanes. Unlike the
+older default-interval Go → Rust check, this also compares Rust → Rust
+with the same fast shard writes, live listener attribution and digest checks.
+
+| Source | Job | Task / exclusive bound | Rust receiver PID before → after cold restart |
+| --- | --- | --- | --- |
+| Go | 161335710751 | 1048582 / 1048583 | 25216 → 25858 |
+| Rust | 161335710453 | 1048581 / 1048582 | 23640 → 24294 |
+
+Both direct reads replayed the identical task after source reacquisition
+(epoch 1 → 2, PostgreSQL reader `8589934593` unchanged at `1048576`).
+Native Rust consumption matched both local events with redirection disabled
+and advanced the durable next cursor to `2097152`. After stopping standby,
+closing the source shard and starting a new Rust listener on 8234, the same
+two events were readable at epoch 3 with next `3145728`. A fresh termination
+then produced exactly three matching events. No runtime fix was needed.
+This is graceful restart after durable acknowledgement, not a crash during
+apply or a measurement of wire timing. The earlier Go receiver pair remains
+separate evidence at its own revision; no unary coverage change.
