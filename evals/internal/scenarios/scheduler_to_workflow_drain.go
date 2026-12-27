@@ -135,7 +135,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				}
 				return nil
 			}
-			end, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+			// Close-only history rewrites a retrying timeout as ContinuedAsNew.
+			events := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			end, err := events.Next()
+			for err == nil && end.GetWorkflowExecutionTimedOutEventAttributes() == nil && events.HasNext() {
+				end, err = events.Next()
+			}
 			timed := end.GetWorkflowExecutionTimedOutEventAttributes()
 			terminal = timed.GetNewExecutionRunId()
 			if err != nil || timed.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS || terminal == "" || terminal == block.RunId || end.GetEventTime().AsTime().Before(deadline.Add(-time.Millisecond)) {
