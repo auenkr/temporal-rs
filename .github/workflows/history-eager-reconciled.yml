@@ -1,0 +1,21 @@
+name: Reconciled eager retry and timer takeover checks
+on:
+  push:
+    branches: [t3/history-eager-retry-reconciled]
+    paths: ['.github/workflows/history-eager-reconciled.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - history_eager_retry_backoff
+          - history_eager_retry_started
+          - history_eager_takeover
+          - history_eager_timeouts
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: ${{ matrix.scenario }}
