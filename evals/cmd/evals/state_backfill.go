@@ -185,6 +185,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 	}
 	baseReads := relay.stateReads.Load()
+	if baseReads != 1+int32(len(takeover)) {
+		return fmt.Errorf("expected one successful fetch per closed root, got %d", baseReads)
+	}
 	for _, kind := range []string{"retry", "continue"} {
 		chain, err := snapshotSuccessor(local, active, name, ns, kind)
 		if err != nil {
@@ -405,6 +408,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			return nil, fmt.Errorf("invalid %s start or result: %v", kind, start)
 		}
 		fmt.Printf("source %s attempt=%d initiator=%s backoff=%s\n", kind, start.Attempt, start.Initiator, start.GetFirstWorkflowTaskBackoff().AsDuration())
+		if kind == "retry" {
+			if start.Attempt != 2 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != 2*time.Second {
+				return nil, fmt.Errorf("unexpected retry metadata")
+			}
+		} else if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_WORKFLOW {
+			return nil, fmt.Errorf("unexpected continue-as-new metadata")
+		}
 	}
 	return []*snapshotRun{old, next}, nil
 }
