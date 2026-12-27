@@ -1,0 +1,26 @@
+name: Structured History import archive controls
+on:
+  push:
+    branches: [t3/history-isolated-import-controls]
+    paths: [.github/workflows/history-import-archive-controls.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a2b622ad22c150e99f4d18de75ff443932dfee94
+          path: tested
+          submodules: true
+          persist-credentials: false
+      - run: python3 evals/scripts/history-isolated-evidence.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: '{"family":"import","revision":"a2b622ad22c150e99f4d18de75ff443932dfee94","run":"52172275731"}'
