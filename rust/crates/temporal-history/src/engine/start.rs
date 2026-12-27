@@ -519,8 +519,14 @@ impl WorkflowApi {
         };
         let run_id = Uuid::new_v4().to_string();
         let mut previous = None;
+        let mut initial_branch = None;
         let mut response = loop {
-            let state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
+            let mut state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
+            if let Some(token) = initial_branch.take() {
+                state.set_current_branch_token(token)?;
+            } else {
+                initial_branch = Some(bytes::Bytes::copy_from_slice(state.current_branch_token()?));
+            }
             let mut current = match self.create_run(&shard, state, previous.as_ref()).await {
                 Ok(()) => break started(run_id),
                 Err(Error::Persistence(PersistenceError::CurrentWorkflowConditionFailed(

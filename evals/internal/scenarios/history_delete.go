@@ -207,13 +207,13 @@ func historyDelete(ctx context.Context, env *Env) error {
 		}
 		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "run="+execution.RunId, "-v", "branch="+branches[execution.RunId])
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-		cmd.Stdin = strings.NewReader(`SELECT EXISTS(SELECT FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
+		cmd.Stdin = strings.NewReader(`SELECT EXISTS(SELECT FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
 		out, err := cmd.CombinedOutput()
-		want := "f|f"
+		want := "f|f|0|f"
 		if present {
-			want = "t|t"
+			want = "t|t|1|t"
 		}
-		if err != nil || !strings.HasPrefix(string(out), want+"|") {
+		if err != nil || strings.TrimSpace(string(out)) != want {
 			return fmt.Errorf("history %s got %q want %s: %v", execution, out, want, err)
 		}
 		fmt.Printf("history tree and nodes %s branch=%s presence and total=%s", execution.RunId, branches[execution.RunId], out)

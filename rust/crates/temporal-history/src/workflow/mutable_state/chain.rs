@@ -102,6 +102,10 @@ impl MutableState {
             from_proto_duration(info.workflow_execution_timeout.as_ref()),
             self.namespace.retention(),
         )?;
+        self.set_current_branch_token(token)
+    }
+
+    pub(crate) fn set_current_branch_token(&mut self, token: bytes::Bytes) -> Result<()> {
         let histories = self.execution_info.version_histories.as_mut();
         let histories =
             histories.ok_or_else(|| Error::internal("version histories index is out of range."))?;
