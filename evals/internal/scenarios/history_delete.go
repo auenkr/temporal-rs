@@ -184,7 +184,7 @@ func historyDelete(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
-		if response.Response == nil || len(response.Response.Warnings) > 1 || strings.Join(response.Response.Warnings, "") != warning {
+		if response.Response == nil || (warning == "" && len(response.Response.Warnings) != 0) || (warning != "" && (len(response.Response.Warnings) != 1 || response.Response.Warnings[0] != warning)) {
 			return fmt.Errorf("force delete: got %v want warning %q", response, warning)
 		}
 		fmt.Printf("force delete %s warning=%q\n", execution, warning)
@@ -257,6 +257,25 @@ func historyDelete(ctx context.Context, env *Env) error {
 	}
 	if err := force(current, 0, ""); status.Code(err) != codes.NotFound {
 		return fmt.Errorf("current retry: %v", err)
+	}
+	if err := ReserveAndCommitSlot(ctx, ns, keep.WorkflowId, uuid.NewString(), nil); err != nil {
+		return err
+	}
+	if err := typedRows(limiter, "1|2"); err != nil {
+		return err
+	}
+	typed := &commonpb.WorkflowExecution{WorkflowId: keep.WorkflowId}
+	if err := force(typed, limiter, ""); err != nil {
+		return err
+	}
+	if err := typedRows(limiter, "0|1"); err != nil {
+		return err
+	}
+	if err := force(typed, limiter, ""); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("limiter retry: %v", err)
+	}
+	if _, err := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: keep}); err != nil {
+		return err
 	}
 	if err := branch(keep, true); err != nil {
 		return err
