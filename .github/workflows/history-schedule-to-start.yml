@@ -1,7 +1,7 @@
 name: History standalone schedule-to-start
 on:
   push:
-    branches: [t3/history-schedule-to-start-probe]
+    branches: [t3/history-schedule-to-start-fix]
   workflow_dispatch:
 permissions:
   contents: read
