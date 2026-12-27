@@ -110,7 +110,7 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 		return nil, err
 	}
 	closed, err := api.DescribeActivityExecution(ctx, query)
-	if err != nil || closed.GetInfo().GetRunId() != query.RunId || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || closed.GetInfo().GetLastStartedTime() != nil || closed.GetOutcome().GetFailure().GetCanceledFailureInfo().GetIdentity() != "reuse" {
+	if err != nil || closed.GetRunId() != query.RunId || closed.GetInfo().GetRunId() != query.RunId || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || closed.GetInfo().GetLastStartedTime() != nil || closed.GetOutcome().GetFailure().GetCanceledFailureInfo().GetIdentity() != "reuse" {
 		return nil, fmt.Errorf("old cancellation %v: %v", closed, err)
 	}
 	info := closed.GetInfo()
@@ -243,7 +243,7 @@ func (old *retiredActivity) rejectStale(ctx context.Context, api wf.WorkflowServ
 		return fmt.Errorf("retired queue delivered %v: %v", task, err)
 	}
 	current, err := api.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: next.Namespace, ActivityId: next.ActivityId})
-	if err != nil || !pendingScheduled(current, next) {
+	if err != nil || current.GetRunId() != next.RunId || !pendingScheduled(current, next) {
 		return fmt.Errorf("wrong current run after stale poll %v: %v", current, err)
 	}
 	return nil
@@ -255,7 +255,7 @@ func (old *retiredActivity) checkCompletion(ctx context.Context, api wf.Workflow
 		return fmt.Errorf("wrong pickup reference %v", &ref)
 	}
 	current, err := api.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: next.Namespace, ActivityId: next.ActivityId, IncludeOutcome: true})
-	if err != nil || current.GetInfo().GetRunId() != next.RunId || !proto.Equal(current.GetOutcome().GetResult(), result) {
+	if err != nil || current.GetRunId() != next.RunId || current.GetInfo().GetRunId() != next.RunId || !proto.Equal(current.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("wrong latest completion %v: %v", current, err)
 	}
 	closed, err := api.DescribeActivityExecution(ctx, old.query)
@@ -268,7 +268,9 @@ func (old *retiredActivity) checkCompletion(ctx context.Context, api wf.Workflow
 	fmt.Printf("reuse old=%s estimated-bytes=%d->%d\n", old.query.RunId, old.closed.Info.StateSizeBytes, closed.Info.StateSizeBytes)
 	closed.Info.StateSizeBytes = old.closed.Info.StateSizeBytes
 	if !proto.Equal(closed, old.closed) {
-		return fmt.Errorf("old run changed: %v", cancelFields(old.closed.Info, closed.Info, true))
+		return fmt.Errorf("old run changed: SQL=unchanged response=%v info=%v outcome=%v run=%q->%q",
+			cancelFields(old.closed, closed, false), cancelFields(old.closed.Info, closed.Info, true),
+			cancelFields(old.closed.GetOutcome(), closed.GetOutcome(), true), old.closed.GetRunId(), closed.GetRunId())
 	}
 	count, err := executionRows(ctx, "", next.ActivityId, old.query.RunId, `SELECT count(*) FROM pending_attempt_audit WHERE activity=:'wid' AND run=uuid_send(:'rid'::uuid);`)
 	if err != nil || count != "1" {
