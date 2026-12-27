@@ -601,6 +601,19 @@ impl MutableState {
             && let Some(previous) = &root.cancel_state
         {
             if !req.request_id.is_empty() && req.request_id == previous.request_id {
+                if root.status() == Phase::Canceled {
+                    let transition = VersionedTransition {
+                        namespace_failover_version: self.current_version(),
+                        transition_count: self.next_transition_count(),
+                    };
+                    let node = self
+                        .chasm_nodes
+                        .get_mut("")
+                        .ok_or_else(|| Error::internal("missing activity root"))?;
+                    node.metadata.last_update_versioned_transition = Some(transition);
+                    self.chasm_updates.insert(String::new());
+                    return Ok(WriteResult::Applied);
+                }
                 return Ok(WriteResult::Duplicate);
             }
             if root.status() == Phase::CancelRequested {

@@ -520,7 +520,9 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	req := &wf.RequestCancelActivityExecutionRequest{Namespace: query.Namespace, ActivityId: query.ActivityId, RunId: query.RunId, Identity: "backoff-requester", RequestId: uuid.NewString(), Reason: "cancel before retry"}
 	want := &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Identity: req.Identity, Details: &common.Payloads{Payloads: []*common.Payload{payload.EncodeString(req.Reason)}}}}}
 	var closed time.Time
-	check := func() (string, error) {
+	replica := &workerCluster{restoreCluster: source}
+	var firstToken []byte
+	check := func(expected int64) (string, error) {
 		desc, err := client.DescribeActivityExecution(ctx, query)
 		info, outcome := desc.GetInfo(), desc.GetOutcome()
 		if err != nil || info.GetRunId() != query.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetAttempt() != 2 || info.GetCloseTime() == nil || !info.CloseTime.AsTime().Before(dispatch) || info.GetNextAttemptScheduleTime() != nil || info.GetCurrentRetryInterval() != nil || !proto.Equal(info.GetLastFailure(), prior) || info.GetTotalHeartbeatCount() != 2 || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || outcome.GetRetryState() != enums.RETRY_STATE_UNSPECIFIED || !proto.Equal(outcome.GetFailure(), want) {
@@ -538,24 +540,28 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 			return "", err
 		}
 		fmt.Printf("cancel describe transitions=%d tokenBytes=%d tokenVT=%v\n", info.StateTransitionCount, len(desc.LongPollToken), ref.ExecutionVersionedTransition)
-		for _, cell := range []*workerCluster{db, {restoreCluster: source}} {
-			if err := traceCancelVersion(ctx, cell, run); err != nil {
-				return "", err
-			}
+		if info.StateTransitionCount != expected+1 || ref.BusinessId != query.ActivityId || ref.RunId != query.RunId || ref.NamespaceId == "" || ref.ArchetypeId != activity.ArchetypeID || ref.ExecutionVersionedTransition.GetNamespaceFailoverVersion() != 2 || ref.ExecutionVersionedTransition.GetTransitionCount() != expected {
+			return "", fmt.Errorf("expected canceled transition 2:%d, got count=%d ref=%v", expected, info.StateTransitionCount, &ref)
+		}
+		if firstToken == nil {
+			firstToken = desc.LongPollToken
+		}
+		if err := verifyCancelVersion(ctx, db, run, expected, info.StateTransitionCount); err != nil {
+			return "", err
 		}
 		return standaloneRows(ctx, "global_"+db.restoreCluster.name, run)
 	}
 	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
 		return err
 	}
-	before, err := check()
+	before, err := check(5)
 	if err != nil {
 		return err
 	}
 	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
 		return fmt.Errorf("cancel replay: %w", err)
 	}
-	replayed, err := check()
+	replayed, err := check(6)
 	if err != nil {
 		return err
 	}
@@ -568,11 +574,14 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	if err := noPromotedDelivery(ctx, client, poll, time.Until(dispatch.Add(12*time.Second))); err != nil {
 		return err
 	}
-	after, err := check()
+	after, err := check(6)
 	if err != nil {
 		return err
 	}
 	if err := compareCanceledNodes("timer", replayed, after); err != nil {
+		return err
+	}
+	if err := verifyCancelVersion(ctx, replica, run, 6, 0); err != nil {
 		return err
 	}
 	fmt.Printf("promoted cancel run=%s closed=%s dispatch=%s checkpoint=2 startedStamp=1 replay stable no delivery through %s\n", run, closed, dispatch, time.Now().UTC())
@@ -592,21 +601,34 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	}); err != nil {
 		return err
 	}
-	reloaded, err := check()
+	reloaded, err := check(6)
 	if err != nil || reloaded != after {
 		return fmt.Errorf("takeover changed canceled state: %v", err)
+	}
+	stale := proto.Clone(query).(*wf.DescribeActivityExecutionRequest)
+	stale.LongPollToken = firstToken
+	read, cancel := context.WithTimeout(ctx, 5*time.Second)
+	changed, err := client.DescribeActivityExecution(read, stale)
+	cancel()
+	if err != nil || changed.GetInfo().GetStateTransitionCount() != 7 || changed.GetInfo().GetRunId() != query.RunId {
+		return fmt.Errorf("takeover did not expose replay to old token: %v %v", changed, err)
 	}
 	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
 		return fmt.Errorf("takeover replay: %w", err)
 	}
-	final, err := check()
+	final, err := check(7)
 	if err != nil {
 		return err
 	}
-	return compareCanceledNodes("takeover", reloaded, final)
+	if err := compareCanceledNodes("takeover", reloaded, final); err != nil {
+		return err
+	}
+	return awaitRestoreFor(ctx, 30*time.Second, "takeover cancellation replay replicated", func(ctx context.Context) error {
+		return verifyCancelVersion(ctx, replica, run, 7, 0)
+	})
 }
 
-func traceCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID) error {
+func verifyCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID, expected, count int64) error {
 	row, err := cell.sql(ctx, fmt.Sprintf(`SELECT encode(e.data,'hex'),encode(n.metadata,'hex'),encode(n.data,'hex') FROM executions e JOIN chasm_node_maps n USING(run_id) WHERE e.run_id=decode('%x','hex') AND length(n.chasm_path)=0`, run[:]))
 	fields := strings.Split(row, "|")
 	if err != nil || len(fields) != 3 {
@@ -622,6 +644,10 @@ func traceCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID)
 		}
 	}
 	fmt.Printf("cancel database=%s status=%v count=%d history=%v rootInitial=%v rootLast=%v\n", cell.name, root.Status, info.StateTransitionCount, info.TransitionHistory, meta.InitialVersionedTransition, meta.LastUpdateVersionedTransition)
+	want := &persistence.VersionedTransition{NamespaceFailoverVersion: 2, TransitionCount: expected}
+	if root.Status != activitypb.ACTIVITY_EXECUTION_STATUS_CANCELED || (count != 0 && info.StateTransitionCount != count) || len(info.TransitionHistory) != 2 || !proto.Equal(info.TransitionHistory[1], want) || !proto.Equal(meta.LastUpdateVersionedTransition, want) {
+		return fmt.Errorf("%s expected canceled root and execution transition %v", cell.name, want)
+	}
 	return nil
 }
 
@@ -640,7 +666,11 @@ func compareCanceledNodes(stage, before, after string) error {
 		return err
 	}
 	after, version, err := split(after)
-	if err != nil || previous <= 0 || version < previous || version > previous+1 || (stage == "timer" && previous != version) {
+	want := previous + 1
+	if stage == "timer" {
+		want = previous
+	}
+	if err != nil || previous <= 0 || version != want {
 		return fmt.Errorf("cancel %s record %d -> %d: %v", stage, previous, version, err)
 	}
 	fmt.Printf("cancel %s record=%d->%d raw nodes unchanged=%t\n", stage, previous, version, before == after)

@@ -371,20 +371,20 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
-        let mut info = lease
-            .state()
-            .expect("loaded")
-            .standalone_info(query.include_heartbeat_details)?;
+        let state = lease.state().expect("loaded");
+        let mut info = state.standalone_info(query.include_heartbeat_details)?;
+        let long_poll_token = state.standalone_reference().serialize().into();
         if !query.include_last_failure {
             info.last_failure = None;
         }
         let outcome = if query.include_outcome {
-            lease.state().expect("loaded").standalone_outcome()?
+            state.standalone_outcome()?
         } else {
             None
         };
         lease.release()?;
         Ok(wf::DescribeActivityExecutionResponse {
+            long_poll_token,
             info: Some(info),
             outcome,
             ..Default::default()
