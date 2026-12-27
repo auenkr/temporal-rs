@@ -94,3 +94,27 @@ SQL LastHeartbeat retained the details, exact timestamp and count 2. Replaying
 completion returned NotFound. A 45s poll spanning the 40s retry interval
 returned no replacement, and all CHASM rows remained byte-identical. This is
 a bounded observation, not a concurrent completion/reset race or timeout test.
+
+## Cancellation supersedes pending reset
+
+`t3/history-standalone-retry-reset-cancel` from `9c9f336ed`, verified at
+`a3d989d5ba3691dba2660c08ab6b00456a6d4163`. Actions `52143204541` passed 8/8
+with the same pinned Go, PostgreSQL and History-only swaps. Rust jobs checked
+formatting, six focused tests and the locked server build. Job IDs in Go→Go,
+Go→Rust, Rust→Go, Rust→Rust order:
+
+- `reset-cancel-retain`: 161236727365, 161236727568, 161236727381, 161236727067.
+- `reset-cancel-clear`: 161236727455, 161236727397, 161236727430, 161236727531.
+
+After restart the original worker sees reset on heartbeat 2. RequestCancel
+supersedes it. The old reset ID replays successfully; a different ID now gets
+FailedPrecondition `cannot reset an activity with a pending cancellation`
+instead of Rust's unported reset path. Heartbeat 3 reports cancellation only.
+SQL root shows CancelRequested, the cancellation request ID and no deferred
+clear or restore flag. The original worker acknowledges with distinct details;
+Describe returns Canceled with requester identity, reason and worker payload.
+Both options preserve heartbeat 3, its timestamp and checkpoint in Describe
+and SQL. The same cancellation ID succeeds after closure. After that replay,
+worker replay returns NotFound and CHASM rows remain byte-identical through a
+45s poll without delivery. This tests ordered requests, not simultaneous races
+or a second restart after closure.
