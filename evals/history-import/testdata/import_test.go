@@ -14,9 +14,11 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
@@ -147,5 +149,109 @@ func TestHistoryImport(t *testing.T) {
 		if !proto.Equal(batch, imported.HistoryBatches[index]) || imported.HistoryNodeIds[index] != raw.HistoryNodeIds[index] {
 			t.Fatalf("changed node %d", index)
 		}
+	}
+	initial := imported.VersionHistory.Items[0].Version
+	if initial != 1 || imported.HistoryNodeIds[1] != 3 {
+		t.Fatalf("unexpected root %v", imported)
+	}
+	stored := func() string {
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+target.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT db_record_version,next_event_id,last_write_version,md5(data),md5(state) FROM executions WHERE run_id=uuid_send(:'rid'::uuid);`)
+		output, err := cmd.CombinedOutput()
+		check(err)
+		return strings.TrimSpace(string(output))
+	}
+	stage := func(version, id int64, apply bool) []byte {
+		t.Helper()
+		batch := &historypb.History{}
+		check(proto.Unmarshal(raw.HistoryBatches[1].Data, batch))
+		batch.Events[0].Version = version
+		batch.Events[0].EventId = id
+		data, err := proto.Marshal(batch)
+		check(err)
+		request.Token = nil
+		request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 2, Version: initial}, {EventId: id, Version: version}}}
+		if version == initial {
+			request.VersionHistory = imported.VersionHistory
+		}
+		request.HistoryBatches = []*commonpb.DataBlob{{EncodingType: raw.HistoryBatches[1].EncodingType, Data: data}}
+		before := stored()
+		resp, err := host.ImportWorkflowExecution(ctx, request)
+		if id > 3 {
+			if status.Code(err) != codes.Aborted || status.Convert(err).Message() != "Resend events due to out of order delivery" {
+				t.Fatalf("gap: %v", err)
+			}
+		} else {
+			check(err)
+			var envelope struct {
+				ExistsInDB      bool
+				DBRecordVersion int64
+				DBHistorySize   int64
+			}
+			check(json.Unmarshal(resp.Token, &envelope))
+			if !envelope.ExistsInDB || envelope.DBRecordVersion < 1 || envelope.DBHistorySize <= 0 || resp.EventsApplied != apply {
+				t.Fatalf("unexpected stage %d: %+v applied=%v", version, envelope, resp.EventsApplied)
+			}
+		}
+		if stored() != before {
+			t.Fatal("stage changed execution before commit")
+		}
+		return resp.GetToken()
+	}
+	commit := func(token []byte) {
+		t.Helper()
+		request.Token, request.HistoryBatches = token, nil
+		resp, err := host.ImportWorkflowExecution(ctx, request)
+		check(err)
+		if len(resp.Token) != 0 || resp.EventsApplied {
+			t.Fatalf("unexpected commit: %v", resp)
+		}
+	}
+	before := stored()
+	commit(stage(initial, 3, false))
+	stage(21, 4, false)
+	verify("1|2")
+	if stored() != before {
+		t.Fatal("duplicate or gap changed execution")
+	}
+	versions := []int64{initial}
+	for index, version := range []int64{21, 11, 31} {
+		token := stage(version, 3, true)
+		verify(fmt.Sprintf("1|%d", index+3))
+		check(servers.SwapHistory(ctx, second))
+		host = connect(second)
+		commit(token)
+		if version != 11 {
+			before := stored()
+			commit(token)
+			if stored() != before {
+				t.Fatal("duplicate commit changed execution")
+			}
+		}
+		check(servers.SwapHistory(ctx, first))
+		host = connect(first)
+		versions = append(versions, version)
+		current := read(target)
+		want := max(version, int64(21))
+		if items := current.VersionHistory.Items; items[len(items)-1].Version != want {
+			t.Fatalf("wrong current branch: %v", items)
+		}
+		for _, previous := range versions {
+			page, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 3, StartEventVersion: previous, EndEventId: 3, EndEventVersion: previous, MaximumPageSize: 100}})
+			check(err)
+			if len(page.Response.HistoryBatches) != 1 || page.Response.HistoryNodeIds[0] != 3 {
+				t.Fatalf("missing version %d: %v", previous, page)
+			}
+			got, expected := &historypb.History{}, &historypb.History{}
+			check(proto.Unmarshal(page.Response.HistoryBatches[0].Data, got))
+			check(proto.Unmarshal(raw.HistoryBatches[1].Data, expected))
+			expected.Events[0].Version = previous
+			if !proto.Equal(got, expected) {
+				t.Fatalf("changed version %d: %v", previous, got)
+			}
+		}
+		verify(fmt.Sprintf("1|%d", index+3))
+		t.Logf("existing import %s -> %s version=%d current=%d preserved=%v SQL=%s", first, second, version, want, versions, stored())
 	}
 }
