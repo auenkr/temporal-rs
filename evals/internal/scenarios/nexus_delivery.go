@@ -27,6 +27,7 @@ type deliveredOperation struct {
 
 type deliveryReceiver struct {
 	retryDue time.Time
+	restartAfter time.Time
 	server   *httptest.Server
 	received chan deliveredOperation
 }
@@ -124,6 +125,7 @@ func (d *deliveryReceiver) verify(ctx context.Context, cases map[enumspb.NexusOp
 				return fmt.Errorf("wrong callback state %s for %v", h.Get("Nexus-Operation-State"), state)
 			}
 			seen[state]++
+			if seen[state]==2 && !d.restartAfter.IsZero() && delivery.at.Before(d.restartAfter){return fmt.Errorf("retry before History restart at %s",delivery.at)}
 			if !d.retryDue.IsZero() {
 				if seen[state] == 1 && !delivery.at.Before(d.retryDue) || seen[state] == 2 && delivery.at.Before(d.retryDue) {
 					return fmt.Errorf("attempt %d at %s violates retry deadline %s", seen[state], delivery.at, d.retryDue)

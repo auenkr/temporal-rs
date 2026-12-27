@@ -479,6 +479,12 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	if err := c.StopService("history"); err != nil {
 		return err
 	}
+	return c.StartHistoryReplacement(ctx, impl)
+}
+
+// StartHistoryReplacement waits for the stopped owner to leave membership before launching its replacement.
+func (c *Cluster) StartHistoryReplacement(ctx context.Context, impl string) error {
+	if c.processes["history"] != nil { return fmt.Errorf("history still running") }
 	if err := c.waitFor(ctx, func(ctx context.Context) error {
 		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})

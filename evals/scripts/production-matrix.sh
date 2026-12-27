@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ ${EVALS_SCENARIO:-} == nexus_backoff ]]; then
+if [[ ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue ]]; then
   run_candidate rust_history history
   exit 0
 fi

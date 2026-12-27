@@ -21,16 +21,16 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-func NexusBackoff(owner string) Scenario {
-	return Scenario{Name: "nexus_backoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+func NexusBackoff(owner, scenario string) Scenario {
+	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
 			return fmt.Errorf("requires disposable History databases")
 		}
-		if err := backoffRound(ctx, env, owner, cluster.Go); err != nil {
+		if err := backoffRound(ctx, env, owner, cluster.Go, scenario == "nexus_overdue"); err != nil {
 			return fmt.Errorf("%s to Go: %w", owner, err)
 		}
 		if owner != cluster.Go {
-			return backoffRound(ctx, env, cluster.Go, owner)
+			return backoffRound(ctx, env, cluster.Go, owner, scenario == "nexus_overdue")
 		}
 		return nil
 	}}
@@ -104,7 +104,7 @@ func awaitBackoff(ctx context.Context, q *nexusSyncProbe) (nexusSyncRow, time.Ti
 	}
 }
 
-func backoffRound(ctx context.Context, env *Env, from, to string) error {
+func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -148,8 +148,21 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 		return fmt.Errorf("expected one HTTP request before takeover")
 	}
 	old := env.Cluster.PIDs()["history"]
+	if overdue {
+		if err:=env.Cluster.StopService("history");err!=nil{return err}
+		stopped:=time.Now().UTC()
+		if !stopped.Before(due)||env.Cluster.PIDs()["history"]!=0{return fmt.Errorf("owner did not stop before %s",due)}
+		select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Until(due.Add(2*time.Second))):}
+		offline,err:=q.key.read(ctx);if err!=nil{return err}
+		physical,err:=retryTimer(ctx,q.key,due);if err!=nil{return err}
+		if env.Cluster.PIDs()["history"]!=0||offline.raw!=row.raw||physical!=timer||len(receiver.received)!=1{return fmt.Errorf("pending retry changed during downtime")}
+		receiver.restartAfter=time.Now().UTC()
+		fmt.Printf("Nexus offline %s->%s stopped=%s due=%s restartAfter=%s overdue=%s timer=identical requests=1\n",from,to,stopped,due,receiver.restartAfter,receiver.restartAfter.Sub(due))
+		if err:=env.Cluster.StartHistoryReplacement(ctx,to);err!=nil{return err}
+	} else {
 	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
+	}
 	}
 	next := env.Cluster.PIDs()["history"]
 	if old == next || next <= 0 {
@@ -161,6 +174,7 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 	}
 	defer fresh.Close()
 	svc = h.NewHistoryServiceClient(fresh)
+	if !overdue {
 	if err := q.key.snapshots(ctx, svc, row); err != nil {
 		return err
 	}
@@ -174,6 +188,7 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 	}
 	if !time.Now().Before(due) || physical != timer || resumed.raw != row.raw || len(receiver.received) != 1 {
 		return fmt.Errorf("backoff changed or elapsed during takeover due=%s", due)
+	}
 	}
 	fmt.Printf("Nexus retry owner=%s->%s pid=%d->%d db=%d transition=%d timer=identical due=%s\n", from, to, old, next, row.Version, row.transition.TransitionCount, due)
 	receiver.retryDue = due
