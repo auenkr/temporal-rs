@@ -10,10 +10,14 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	details "go.temporal.io/server/api/errordetails/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	tokenpb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -51,16 +55,33 @@ var HistoryStandaloneInitial = Scenario{Name: "history_standalone_initial", Once
 	if err := proto.Unmarshal(task.GetTaskToken(), &token); err != nil || len(token.GetComponentRef()) == 0 || token.GetActivityId() != id || token.GetActivityAttemptStamp() != 1 || token.GetAttempt() != 1 {
 		return fmt.Errorf("invalid standalone poll token: %v", err)
 	}
+	var ref persistence.ChasmComponentRef
+	if err := proto.Unmarshal(token.GetComponentRef(), &ref); err != nil || ref.GetBusinessId() != id || ref.GetRunId() != start.GetRunId() ||
+		ref.GetNamespaceId() != token.GetNamespaceId() || len(ref.GetComponentPath()) != 0 || ref.GetComponentInitialVersionedTransition() != nil {
+		return fmt.Errorf("invalid standalone root reference %v: %v", &ref, err)
+	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	valid, err := history.NewHistoryServiceClient(conn).IsActivityTaskValid(ctx, &history.IsActivityTaskValidRequest{
+	service := history.NewHistoryServiceClient(conn)
+	valid, err := service.IsActivityTaskValid(ctx, &history.IsActivityTaskValidRequest{
 		NamespaceId: token.GetNamespaceId(), ComponentRef: token.GetComponentRef(), Stamp: token.GetActivityAttemptStamp(),
 	})
 	if err != nil || valid.GetIsValid() {
 		return fmt.Errorf("dispatch remains valid after pickup %v: %v", valid, err)
+	}
+	_, err = service.RecordActivityTaskStarted(ctx, &history.RecordActivityTaskStartedRequest{
+		NamespaceId: token.GetNamespaceId(), ComponentRef: token.GetComponentRef(), Stamp: token.GetActivityAttemptStamp() + 1,
+		RequestId: uuid.NewString(), PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "stale-worker"},
+	})
+	rejection := status.Convert(err)
+	if rejection.Code() != codes.FailedPrecondition || rejection.Message() != "activity attempt stamp mismatch" || len(rejection.Details()) != 1 {
+		return fmt.Errorf("unexpected stale pickup status: %v", err)
+	}
+	if _, ok := rejection.Details()[0].(*details.ObsoleteMatchingTaskFailure); !ok {
+		return fmt.Errorf("unexpected stale pickup detail: %T", rejection.Details()[0])
 	}
 	saved, err = api.DescribeActivityExecution(ctx, query)
 	info = saved.GetInfo()

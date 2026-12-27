@@ -28,9 +28,7 @@ impl MutableState {
             business_id: key.workflow_id,
             run_id: key.run_id,
         }, archetype());
-        let metadata = &self.chasm_nodes[""].metadata;
-        reference.execution_last_update = metadata.last_update_versioned_transition;
-        reference.component_initial = metadata.initial_versioned_transition;
+        reference.execution_last_update = self.current_versioned_transition().copied();
         Ok(Some(AddActivityTaskRequest {
             namespace_id: key.namespace_id,
             schedule_to_start_timeout: root.schedule_to_start_timeout,
@@ -128,7 +126,7 @@ impl MutableState {
         let data: Option<temporal_proto::temporal::api::common::v1::DataBlob> = Some(encode(&a::ActivityDispatchTask {
             stamp,
             dispatch_reason: if retry { a::DispatchReason::Retry } else { a::DispatchReason::Immediate } as i32,
-            ..Default::default()
+            start_delay_bucket: a::StartDelayBucket::None as i32,
         }).into());
         attrs.side_effect_tasks.retain(|task| task.type_id != type_id);
         attrs.side_effect_tasks.push(Logical {
