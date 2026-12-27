@@ -356,6 +356,7 @@ impl WorkflowApi {
             .complete_request
             .ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
         let shard = self.shard()?;
+        Self::active_namespace(&shard, &req.namespace_id).await?;
         let mut lease = self
             .activity_lease(&shard, &mut token, &req.namespace_id)
             .await?;

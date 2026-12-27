@@ -1,4 +1,4 @@
-//! Single-lane HistoryV2 replication. A reader position always denotes the first
+//! Single-lane classic replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
 use super::*;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
@@ -21,6 +21,8 @@ use temporal_proto::temporal::server::api::{
     },
 };
 use tonic::{Streaming, codegen::BoxStream};
+
+mod activity;
 
 fn end(shard: &dyn ShardContext) -> i64 {
     shard
@@ -263,12 +265,26 @@ impl Sender {
     }
 
     async fn convert(&self, task: Task) -> Result<Option<ReplicationTask>> {
-        let key = task.workflow_key;
+        let key = &task.workflow_key;
         let services = self.shard.services();
         let ns = services.namespaces.by_id(&key.namespace_id).await?;
         if !ns.is_global() || !ns.cluster_names().contains(&self.remote) {
             return Ok(None);
         }
+        if let TaskKind::SyncActivity {
+            version,
+            scheduled_event_id,
+            target_clusters,
+            ..
+        } = &task.kind
+        {
+            if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            return self.activity_task(&task, *scheduled_event_id, *version).await;
+        }
+        let key = task.workflow_key;
+
         let TaskKind::HistoryReplication(history) = task.kind else {
             return Err(Error::NotPorted("outbound non-HistoryV2 replication"));
         };
