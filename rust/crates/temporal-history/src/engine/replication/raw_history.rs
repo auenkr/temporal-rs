@@ -169,11 +169,17 @@ fn raw_history_v1_branch_bounds() {
     };
     let target = select_branch(&mut request, &histories).unwrap();
     assert_eq!(target, &histories.histories[1]);
-    assert_eq!((request.start_event_id, request.start_event_version), (3, 7));
+    assert_eq!(
+        (request.start_event_id, request.start_event_version),
+        (3, 7)
+    );
     request.start_event_version = 0;
     request.end_event_id = 0;
     let target = select_branch(&mut request, &histories).unwrap();
     assert_eq!(target, &histories.histories[0]);
-    assert_eq!((request.start_event_id, request.start_event_version), (1, 7));
+    assert_eq!(
+        (request.start_event_id, request.start_event_version),
+        (1, 7)
+    );
     assert_eq!((request.end_event_id, request.end_event_version), (9, 10));
 }
