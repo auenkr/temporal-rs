@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/history-delayed-failover.yml
       - evals/cmd/evals/delayed_failover.go
+      - evals/cmd/evals/activity_failback.go
   workflow_dispatch:
 permissions:
   contents: read

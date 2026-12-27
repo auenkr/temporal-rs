@@ -142,3 +142,22 @@ count 52088907610 as parity or accept Unimplemented as a permanent
 expectation. The omitted-run workflow heartbeat needed a Rust retry.
 A separate eager creation comparison cannot establish non-eager or
 terminal behavior.
+
+923802c5c passed full CI 52087119847, and 9c74d3379 passed 52089925570.
+At 8d364fe7f the isolated snapshot race passed 52094350314. The ten
+iteration Nexus run 52094371947 passed 30 rounds and 60 strict calls
+across three directions with deterministic SQL node ordering. That
+does not identify the original offline difference.
+
+3f5351a42 passed readiness 52096434022, open snapshots 52096434004,
+overdue 52096480196 and catchup 52096790445. Use history_trace=true
+for catchup. The missing flag stopped 52096539804 before compilation.
+Independent scheduler selectors need separate refs because the common
+Evals concurrency group canceled 52096473516 and 52096477019.
+50c6e1fb4 passed delayed promotion 52098017454 and in-flight guards
+52098017411. Delayed timing is scoped to the delayed fixture.
+
+The combined eager candidate uses the same Rust tree as f25e61111.
+The shared activity failback harness retains delayed readiness and
+post-failback reads separately from the implicit-run selector. Keep the
+original session tests. Scope and exclusions are in history-standalone-create.md.
