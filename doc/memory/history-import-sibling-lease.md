@@ -1,0 +1,7 @@
+# Same-token publication after staged sibling continuation
+
+M2 `8c47d4de2` predates both lines. They diverge at `b601dc86d`: do not replace either entire import fixture or workflow with the other. Keep both sets of selectors and the shared gRPC stats import once. The sibling fix selects and validates the LCA parent in staged history. Its `0af2e9841` fixes Rust ownership of a branch ID, not workflow ownership. The independent `f7e1c24ea` rechecks current execution after acquiring the target lease; it applied cleanly as `6021e92f5` atop `d64523b3d`. Use only one copy.
+
+Prior sibling coverage published once after sequential swaps. Prior concurrent publication had no sibling ancestry. In the existing sibling window, after v21 continuation replay, hold the first finalization inside its execution insert. Require a second independent client to send the same token while both results are outstanding, no execution or current row is visible and seven physical nodes are unchanged. Release the insert, require empty OK and exact duplicate AlreadyExists, then check the current row and node digest and retain cold reads of root, v11 and v21 on the other implementation.
+
+Pending Actions. This exercises absent-to-current publication, not replacement of a different current run, a third fork, or live Ringpop discovery. The outbound payload and SQL gate prove overlap, not the exact instant of the second server lookup.

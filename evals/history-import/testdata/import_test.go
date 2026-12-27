@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -565,10 +566,92 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			}
 		}
 		request.HistoryBatches = nil
-		commit, err := host.ImportWorkflowExecution(ctx, request)
-		check(err)
-		if commit.EventsApplied || len(commit.Token) != 0 {
-			t.Fatalf("invalid commit %v", commit)
+		if sibling && os.Getenv("SIBLING_LEASE_IMPORT") == "true" {
+			attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			sql := func(query string) string {
+				t.Helper()
+				cmd := exec.CommandContext(attempt, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+				cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+				cmd.Stdin = strings.NewReader(query)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("sibling SQL %v %s", err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			const state = `SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+			const locked = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
+			staged := sql(state)
+			if !strings.HasPrefix(staged, "0|") {
+				t.Fatal(staged)
+			}
+			sql(`CREATE SEQUENCE sibling_release;
+CREATE FUNCTION sibling_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE expires timestamptz := clock_timestamp() + interval '25 seconds';
+BEGIN
+  PERFORM pg_advisory_xact_lock(827361, 492153);
+  WHILE NOT (SELECT is_called FROM sibling_release) LOOP
+    IF clock_timestamp() >= expires THEN RAISE EXCEPTION 'sibling pause expired'; END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER sibling_pause AFTER INSERT ON executions FOR EACH ROW
+WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
+			sent := make(chan struct{}, 1)
+			conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(siblingPayload{sent}))
+			check(err)
+			defer conn.Close()
+			type result struct {
+				resp *historyservice.ImportWorkflowExecutionResponse
+				err  error
+			}
+			start := func(client historyservice.HistoryServiceClient) <-chan result {
+				done := make(chan result, 1)
+				input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+				go func() {
+					resp, err := client.ImportWorkflowExecution(attempt, input)
+					done <- result{resp, err}
+				}()
+				return done
+			}
+			winner := start(host)
+			for sql(locked) != "1" {
+				select {
+				case early := <-winner:
+					t.Fatalf("missing sibling insert: %v", early.err)
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+			loser := start(historyservice.NewHistoryServiceClient(conn))
+			select {
+			case <-sent:
+			case <-attempt.Done():
+				t.Fatal(attempt.Err())
+			}
+			verify("0|7")
+			if sql(state) != staged || sql(locked) != "1" || len(winner) != 0 || len(loser) != 0 {
+				t.Fatal("missing sibling overlap before publication")
+			}
+			sql(`SELECT nextval('sibling_release');`)
+			published, duplicate := <-winner, <-loser
+			t.Logf("sibling publication winner=%v duplicate=%v", published.err, duplicate.err)
+			check(published.err)
+			if !proto.Equal(published.resp, &historyservice.ImportWorkflowExecutionResponse{}) || duplicate.resp != nil || status.Code(duplicate.err) != codes.AlreadyExists || status.Convert(duplicate.err).Message() != "duplicate task, completing it" {
+				t.Fatalf("unexpected sibling responses %v %v", published.resp, duplicate.resp)
+			}
+			if sql(state) != "1|"+strings.TrimPrefix(staged, "0|") || sql(locked) != "0" {
+				t.Fatal("changed sibling rows or outstanding insert")
+			}
+			sql(`DROP TRIGGER sibling_pause ON executions; DROP FUNCTION sibling_pause(); DROP SEQUENCE sibling_release;`)
+			t.Log("sibling lease overlap OK+AlreadyExists unchanged seven nodes")
+		} else {
+			commit, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			if commit.EventsApplied || len(commit.Token) != 0 {
+				t.Fatalf("invalid commit %v", commit)
+			}
 		}
 		verify("1|" + nodes)
 		crash(second)
@@ -1532,6 +1615,24 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 
 // The test forwards the received request to History and stops the relay
 // after observing the SQL commit. Never send the upstream reply downstream.
+type siblingPayload struct{ sent chan struct{} }
+
+func (s siblingPayload) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+func (s siblingPayload) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (s siblingPayload) HandleConn(context.Context, stats.ConnStats) {}
+func (s siblingPayload) HandleRPC(_ context.Context, event stats.RPCStats) {
+	if _, ok := event.(*stats.OutPayload); ok {
+		select {
+		case s.sent <- struct{}{}:
+		default:
+		}
+	}
+}
+
 type importRelay struct {
 	historyservice.UnimplementedHistoryServiceServer
 	incoming chan *historyservice.ImportWorkflowExecutionRequest
