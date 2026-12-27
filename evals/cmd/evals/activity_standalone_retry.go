@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,12 +13,78 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	serverenums "go.temporal.io/server/api/enums/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	tokens "go.temporal.io/server/api/token/v1"
+	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.Time, started int32) error {
+	row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('LastAttempt','UTF8')`, run[:]))
+	if err != nil {
+		return err
+	}
+	data, err := hex.DecodeString(row)
+	if err != nil {
+		return err
+	}
+	var attempt activity.ActivityAttemptState
+	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
+		return fmt.Errorf("stored retry attempt %v: %v", &attempt, err)
+	}
+	fmt.Printf("durable retry count=%d stamp=%d started=%d dispatch=%s\n", attempt.Count, attempt.Stamp, attempt.StartedStamp, due)
+	return nil
+}
+
+func duplicateRetryTimer(ctx context.Context, db *workerCluster, run uuid.UUID) error {
+	rows, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0`, run))
+	if err != nil {
+		return err
+	}
+	var original []byte
+	var timer persistence.TimerTaskInfo
+	for _, row := range strings.Fields(rows) {
+		data, err := hex.DecodeString(row)
+		if err != nil {
+			return err
+		}
+		var candidate persistence.TimerTaskInfo
+		if err := proto.Unmarshal(data, &candidate); err != nil {
+			return err
+		}
+		if candidate.TaskType != serverenums.TASK_TYPE_CHASM || candidate.RunId != run.String() {
+			continue
+		}
+		var dispatch activity.ActivityDispatchTask
+		if err := proto.Unmarshal(candidate.GetChasmTaskInfo().GetData().GetData(), &dispatch); err != nil || dispatch.Stamp != 2 || dispatch.DispatchReason != activity.DISPATCH_REASON_RETRY || original != nil {
+			return fmt.Errorf("unexpected retry timer %v: %v", &candidate, err)
+		}
+		original = data
+	}
+	if original == nil {
+		return fmt.Errorf("no persisted dispatch timer for %s", run)
+	}
+	if err := proto.Unmarshal(original, &timer); err != nil {
+		return err
+	}
+	timer.VisibilityTime = timestamppb.New(timer.VisibilityTime.AsTime().Add(2 * time.Second))
+	duplicate, err := proto.Marshal(&timer)
+	if err != nil {
+		return err
+	}
+	result, err := db.sql(ctx, fmt.Sprintf(`WITH copied AS (INSERT INTO timer_tasks (shard_id,visibility_timestamp,task_id,data,data_encoding)
+SELECT shard_id,visibility_timestamp+interval '2 seconds',task_id,decode('%x','hex'),data_encoding FROM timer_tasks WHERE data=decode('%x','hex') RETURNING task_id) SELECT count(*) FROM copied`, duplicate, original))
+	if err != nil || result != "1" {
+		return fmt.Errorf("duplicate timer copied=%s: %v", result, err)
+	}
+	fmt.Printf("retry timer %d duplicate scheduled at %s\n", timer.TaskId, timer.VisibilityTime.AsTime())
+	return nil
+}
 
 func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || len(cell.peers) != 2 {
@@ -50,6 +118,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return err
 	}
 	run := uuid.MustParse(first.ActivityRunId)
+	db := &workerCluster{restoreCluster: cell}
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
 	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 	fail := func(token []byte) error {
@@ -72,7 +141,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 		due = next
 		fmt.Printf("retry %s count=2 backoff=%s due=%s\n", run, delay, due)
-		return nil
+		return retryStamp(call, db, run, due, 1)
 	}
 	if err := backoff(ctx); err != nil {
 		return err
@@ -84,9 +153,20 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := stopRestoreServer(cell.peers[0]); err != nil {
 		return err
 	}
+	cell.peers[0] = nil
+	if err := duplicateRetryTimer(ctx, db, run); err != nil {
+		return err
+	}
+	restart := os.Getenv("RETRY_RESTART")
+	if restart == "" {
+		restart = os.Getenv("RESTORE_RUST_PEERS")
+	}
+	fmt.Printf("retry ownership %s -> %s\n", os.Getenv("RESTORE_RUST_PEERS"), restart)
 	binary := os.Getenv("GO_SERVER")
-	if os.Getenv("RESTORE_RUST_PEERS") == "history" {
+	if restart == "history" {
 		binary = os.Getenv("RUST_SERVER")
+	} else if restart != "go" {
+		return fmt.Errorf("unknown restart owner %q", restart)
 	}
 	cell.peers[0], err = cell.launch(ctx, binary, "retry-restart", "history")
 	if err != nil {
@@ -121,6 +201,9 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	var token tokens.Task
 	if err := proto.Unmarshal(second.TaskToken, &token); err != nil || second.ActivityRunId != first.ActivityRunId || second.Attempt != 2 || token.ActivityAttemptStamp != 2 || second.StartedTime.AsTime().Before(due) {
 		return fmt.Errorf("retry delivery %v token %v: %v", second, &token, err)
+	}
+	if err := retryStamp(ctx, db, run, due, 2); err != nil {
+		return err
 	}
 	rows, err = standaloneRows(ctx, "global_active", run)
 	if err != nil {
@@ -166,5 +249,5 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
 	}
 	fmt.Printf("retry %s started=%s stamp=2 exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime())
-	return nil
+	return retryStamp(ctx, db, run, due, 2)
 }

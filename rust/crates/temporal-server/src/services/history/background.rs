@@ -198,6 +198,12 @@ impl Background {
             TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {
                 self.deliver_callback(shard.as_ref(), api, task).await?;
             }
+            TaskKind::Chasm(chasm)
+                if chasm.category == Category::TIMER
+                    && WorkflowApi::is_standalone_dispatch(task) =>
+            {
+                api.process_standalone_timer(task).await?
+            }
             TaskKind::ChasmPure { .. } => api.process_chasm_timer(task).await?,
             TaskKind::WorkflowRunTimeout { .. } => api.time_out_run(task).await?,
             TaskKind::WorkflowExecutionTimeout { .. } => api.time_out_execution(task).await?,

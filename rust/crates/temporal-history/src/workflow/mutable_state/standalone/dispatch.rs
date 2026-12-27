@@ -146,6 +146,15 @@ impl MutableState {
     }
 
     pub(crate) fn enqueue_standalone_dispatch(&mut self, stamp: i32, retry: bool) -> Result<()> {
+        self.persist_standalone_dispatch(stamp, retry, crate::time::ZERO)
+    }
+
+    pub(super) fn persist_standalone_dispatch(
+        &mut self,
+        stamp: i32,
+        retry: bool,
+        due: Time,
+    ) -> Result<()> {
         let transition = Some(VersionedTransition {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
@@ -177,7 +186,7 @@ impl MutableState {
         attrs.side_effect_tasks.push(Logical {
             type_id,
             data: data.clone(),
-            scheduled_time: Some(to_proto_timestamp(crate::time::ZERO)),
+            scheduled_time: Some(to_proto_timestamp(due)),
             versioned_transition: transition,
             versioned_transition_offset: 1,
             physical_task_status: 1,
@@ -186,7 +195,11 @@ impl MutableState {
         node.metadata.last_update_versioned_transition = transition;
         self.chasm_updates.insert(String::new());
         let task = Chasm {
-            category: Category::TRANSFER,
+            category: if due == crate::time::ZERO {
+                Category::TRANSFER
+            } else {
+                Category::TIMER
+            },
             destination: String::new(),
             outbound_task_group: String::new(),
             info: ChasmTaskInfo {
@@ -200,7 +213,7 @@ impl MutableState {
                 path: Vec::new(),
             },
         };
-        self.add_task(self.new_task(crate::time::ZERO, TaskKind::Chasm(Box::new(task))));
+        self.add_task(self.new_task(due, TaskKind::Chasm(Box::new(task))));
         Ok(())
     }
 }
