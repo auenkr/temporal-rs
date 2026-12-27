@@ -43,7 +43,8 @@ def capture(phase):
     if swap:
         sender = modes[mode][0] if phase == 'original' else ('rust' if swap == 'go' else 'go')
         active = listener(sys.argv[2], 7234, sender)
-        standby = listener(sys.argv[3], 8234, 'go')
+        receiver = 'rust' if os.environ.get('NATIVE_SOURCE_LOSS') == 'true' else 'go'
+        standby = listener(sys.argv[3], 8234, receiver)
         require(active['services'] == standby['services'] == ['history'], active)
         trace = json.load(sys.stdin)
         trace.update(identity=identity, mode=swap, active=active, standby=standby)
@@ -112,7 +113,8 @@ def pair(receiver):
     print(json.dumps(reports))
 
 
-def source_pair():
+def source_pair(scenario):
+    require(scenario in ('abrupt', 'graceful'), scenario)
     reports = {}
     go, rust = 'temporal-server-go', 'temporal-server'
     for mode, order in [('control', (go, go)), ('go', (go, rust)), ('sender', (rust, go))]:
@@ -123,7 +125,10 @@ def source_pair():
             require(trace['mode'] == mode and trace['identity'] == identity, trace)
             for key in ('standby', 'run', 'task', 'digest'):
                 require(trace[key] == first[key], trace)
-        require(first['standby']['binary'] == go and re.fullmatch('[0-9a-f]{64}', first['digest']), first)
+        receiver = rust if scenario == 'abrupt' else go
+        require(first['standby']['binary'] == receiver and re.fullmatch('[0-9a-f]{64}', first['digest']), first)
+        if scenario == 'abrupt':
+            require(final['killedPID'] == first['active']['pid'] and final['offlineNext'] == final['initial'], final)
         require((first['active']['binary'], replay['active']['binary']) == order, records)
         require(replay['active'] == final['active'] and replay['epoch'] > first['epoch'], records)
         for key in ('pid', 'inode'):
@@ -170,7 +175,7 @@ root = Path(__file__).resolve().parents[2]
 for directory, revision in [(root, identity['GITHUB_SHA']), (root / 'go', identity['go'])]:
     require(subprocess.check_output(['git', '-C', directory, 'rev-parse', 'HEAD'], text=True).strip() == revision, directory)
 if sys.argv[1] == 'source-pair':
-    source_pair()
+    source_pair(sys.argv[2])
 elif sys.argv[1] == 'crash-pair':
     crash_pair(sys.argv[2])
 elif sys.argv[1] == 'pair':

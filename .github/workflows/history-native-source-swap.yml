@@ -1,9 +1,14 @@
 name: History native source replacement
 on:
   push:
-    branches: [t3/history-native-source-swap]
+    branches: [t3/history-native-source-swap, t3/history-native-source-loss]
     paths: ['evals/**', '.github/workflows/history-native-source-swap.yml', '.github/workflows/namespace-smoke.yml', 'rust/**']
   workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        options: [graceful, abrupt]
+        default: graceful
 permissions:
   contents: read
   actions: read
@@ -12,6 +17,7 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: native-source-swap
+      source_loss: ${{ inputs.scenario == 'abrupt' || (!inputs.scenario && github.ref_name == 't3/history-native-source-loss') }}
       global_restore: true
       history_case: native_crash
   evidence:
@@ -25,9 +31,10 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          SCENARIO: ${{ inputs.scenario || (github.ref_name == 't3/history-native-source-loss' && 'abrupt' || 'graceful') }}
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'stream-evidence-crash-*' --dir captures
-          python3 evals/scripts/native-stream.py source-pair
+          python3 evals/scripts/native-stream.py source-pair "$SCENARIO"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: history-native-source-swap
