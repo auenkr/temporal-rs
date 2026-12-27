@@ -40,3 +40,33 @@ from `75321e829..0121546a3` including the helper rename. Omit the branch caller
 and use `matching_drain: observe` or `spaced` with `history_standalone_lost_ack`.
 The default leaves existing runs unchanged. Initial run 52179568076 failed
 before evidence collection due to a helper name collision.
+
+## Spaced public polls with default routing
+
+`wip/m2-standalone-default-spaced` at `06574cd43c183da80f390c00498beaab7d6fadb7`
+adds `matching_drain: spaced-default` in reusable `history-delete.yml`.
+Only the workflow changes. Use the existing spaced harness unmodified with
+no partition overrides. Pinned Go `6f1263af4` defaults to four read and four
+write partitions for these queues. The default-routing workflow checks that
+matrix.yaml has neither override. Both spaced configurations use 16s before
+each of two sequential logical public polls with 25s and 3s bounds. No
+concurrent polls, direct partition probes or GC setting changes.
+
+[Actions 52181526847](https://github.com/auenkr/temporal-rs/actions/runs/52181526847)
+job 161359920097 was **canceled** during Rust → Go after the first durable
+row. Go → Rust was never reached. No rerun was dispatched. The logs show
+four completed cases with two distinct priority queue keys each, one
+remaining before poll two, zero after completion and zero on recheck.
+Each recorded one committed start and completion, verified the exact result
+and observed no second token. Partition suffixes from the two SQL keys were
+3/1, 2/3 and 3/2 for Go → Go, and 1/3 for Rust → Rust. They describe stored
+rows, not the poll route.
+
+Compare the same four directions/iterations in prior run 52179613725.
+Job 161353677064 (one partition, spaced) also drained 2 → 1 → 0. Job
+161353676780 (default routing, original polling timing) retained both rows
+16s after completion. Spacing was sufficient to observe cleanup without
+forcing one partition in these four cases. These samples do not establish
+reliable drain for all placements, either cross-owner direction under
+spaced default routing, or a passing overall run. The branch caller is
+for evidence only. No production or pending partition changes.
