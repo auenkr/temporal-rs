@@ -41,7 +41,10 @@ def capture(phase):
     mode = os.environ['RESTORE_RUST_PEERS']
     active = listener(sys.argv[2], 7234, modes[mode][0])
     if phase in ('cut1', 'cut2', 'recovered'):
-        standby = listener(sys.argv[3], 8234, modes[mode][1])
+        receiver = modes[mode][1]
+        if phase == 'cut2' and os.environ.get('NATIVE_CRASH_SWAP') == 'true':
+            receiver = 'go' if receiver == 'rust' else 'rust'
+        standby = listener(sys.argv[3], 8234, receiver)
         require(standby['services'] == ['history'], standby)
         trace = json.load(sys.stdin)
         trace.update(identity=identity, mode=mode, active=active, standby=standby)
@@ -99,15 +102,19 @@ def pair(receiver):
     print(json.dumps(reports))
 
 
-def crash_pair():
+def crash_pair(replacement):
+    require(replacement in ('same', 'swap'), replacement)
     reports = {}
     for mode, binary in [('go', 'temporal-server-go'), ('receiver', 'temporal-server')]:
         folder = Path('captures') / ('stream-evidence-crash-' + mode)
         records = [json.loads((folder / f'{phase}.json').read_text()) for phase in ('cut1', 'cut2', 'recovered')]
         first, second, final = records
-        for trace in records:
+        middle = binary
+        if replacement == 'swap':
+            middle = 'temporal-server' if mode == 'go' else 'temporal-server-go'
+        for trace, expected in zip(records, (binary, middle, binary), strict=True):
             require(trace['mode'] == mode and trace['identity'] == identity, trace)
-            require(trace['active']['binary'] == 'temporal-server-go' and trace['standby']['binary'] == binary, trace)
+            require(trace['active']['binary'] == 'temporal-server-go' and trace['standby']['binary'] == expected, trace)
             for key in ('active', 'run', 'task', 'digest'):
                 require(trace[key] == first[key], trace)
         for key in ('pid', 'inode'):
@@ -129,7 +136,7 @@ root = Path(__file__).resolve().parents[2]
 for directory, revision in [(root, identity['GITHUB_SHA']), (root / 'go', identity['go'])]:
     require(subprocess.check_output(['git', '-C', directory, 'rev-parse', 'HEAD'], text=True).strip() == revision, directory)
 if sys.argv[1] == 'crash-pair':
-    crash_pair()
+    crash_pair(sys.argv[2])
 elif sys.argv[1] == 'pair':
     pair(sys.argv[2] if len(sys.argv) > 2 else 'go')
 else:

@@ -146,7 +146,18 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 				return err
 			}
 		}
-		standby.peers[0], err = standby.launch(ctx, cmd.Path, fmt.Sprintf("history-restart-%d", attempt), "history")
+		binary := cmd.Path
+		if os.Getenv("NATIVE_CRASH_SWAP") == "true" {
+			switch binary {
+			case os.Getenv("GO_SERVER"):
+				binary = os.Getenv("RUST_SERVER")
+			case os.Getenv("RUST_SERVER"):
+				binary = os.Getenv("GO_SERVER")
+			default:
+				return fmt.Errorf("unexpected receiver binary %q", binary)
+			}
+		}
+		standby.peers[0], err = standby.launch(ctx, binary, fmt.Sprintf("history-restart-%d", attempt), "history")
 		if err != nil {
 			return err
 		}
