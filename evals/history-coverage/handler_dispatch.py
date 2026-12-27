@@ -137,7 +137,8 @@ def members(text, masked, depth, open_idx, close_idx):
 
 def block_after(masked, header):
     for m in re.finditer(header, masked):
-        open_idx = masked.find('{', m.end())
+        # Headers either end at the open brace (consumed by the match) or before it.
+        open_idx = m.end() - 1 if masked[m.end() - 1] == '{' else masked.find('{', m.end())
         require(open_idx >= 0, ('no block after header', header))
         yield open_idx, match_brace(masked, open_idx)
 
