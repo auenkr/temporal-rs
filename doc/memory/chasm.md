@@ -1537,3 +1537,36 @@ checks. The artifact has no database snapshot, and target.json records
 service identity and listener metadata. The late TCP connection provides
 no state read. Post-failure catch-up, uniqueness, final scheduler state
 and settled cleanup remain unknown for all four samples.
+
+### Independent durable observations after public failure
+
+Dispatch `scheduler_durable` with history_trace=true, Go Frontend,
+Matching and Worker, Rust candidate History and iterations=1. This is a
+separate fixed five-pair diagnostic. It preserves the 31s outage, default
+channel, immediate single public replay, existing fallback delete, and
+strict first-attempt verdict. No API polling or additional retry. After a
+failed verdict, two read-only PostgreSQL statements bracket the existing
+12s passive window. Each joins executions to the CHASM root in one snapshot.
+See pair-N/{go,rust}-durable.json and the corresponding console logs.
+
+Build 52082646444 failed before trials due to a misspelled harness field.
+Actions 52083166296 at `e0617e92405f40e45d494377c1c639baa61f006f`
+(evals artifact 17966927778) ran all ten samples. Seven passed immediately.
+Three failed publicly and kept the run red. Each had four Unavailable
+internal create attempts and a failed fallback delete. Times in ms from
+launch, and counts at first and second snapshots.
+
+|Pair|History|Public call|TCP connected|Actions|Missed ticks with matching run IDs|Extra runs per target ID|Closed|
+|---|---|---:|---:|---|---|---|---|
+|1|Go|5325.731|6907.254|1 → 4|0 → 2|0 → 0|false → false|
+|1|Rust|5326.119|6403.024|1 → 4|0 → 2|0 → 0|false → false|
+|5|Go|5324.996|6001.526|1 → 4|0 → 2|0 → 0|false → false|
+
+Each snapshot had exactly the original root run. By the second snapshot
+both missed ticks had one retained target each with a run ID matching the
+scheduler record. The window also crossed the fourth tick. Catch-up was
+visible despite public failure, and cleanup had not settled. Counts cover
+retained executions grouped by deterministic workflow ID, not attempted
+starts, worker completion or future ticks. Two snapshots cannot establish
+exact catch-up time or ordering relative to tick four. These results do
+not fill the missing snapshots for the four failures in 52076082960.
