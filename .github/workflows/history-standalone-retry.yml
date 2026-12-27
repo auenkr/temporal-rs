@@ -75,6 +75,9 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
+          if [ "$RETRY_OUTCOME" = pause ]; then
+            printf '\nhistory.enableStandaloneActivityOperatorCommands:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore
       - if: failure()
