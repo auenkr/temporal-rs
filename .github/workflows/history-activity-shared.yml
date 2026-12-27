@@ -1,8 +1,7 @@
-name: Shared History activity verification
+name: History activity reset token reuse
 on:
   push:
-    branches: [t3/history-activity-shared-verification, t3/history-activity-retry-stamp-fix]
-    paths: ['.github/workflows/history-activity-shared.yml', 'evals/scripts/history-activity-shared.sh', 'rust/crates/temporal-server/src/services/history.rs']
+    branches: [t3/history-activity-reset-token]
 permissions:
   contents: read
 jobs:
@@ -55,21 +54,9 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
-      - name: Public forced completion and oversized routes
+      - name: Compare original worker heartbeat after paused reset reuses attempt one
         working-directory: evals
-        run: bash scripts/history-activity-shared.sh public
-      - name: Direct activity validity and takeover
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-shared.sh validity
-      - name: Retry with default stamp policy
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-shared.sh retry_default
-      - name: Retry with stamp increment enabled
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-shared.sh retry_increment
+        run: bash scripts/history-activity-shared.sh reset_token
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

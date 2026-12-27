@@ -2,10 +2,12 @@ set -euo pipefail
 
 [[ ${GITHUB_ACTIONS:-} == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 5432 && $SQL_USER == temporal ]]
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
+[[ $# == 1 ]] || exit 2
 mode=$1
 unset EVALS_RETRY_STAMP
 export DYNAMIC_CONFIG=config/matrix.yaml
 case "$mode" in
+  reset_token) export EVALS_SCENARIO=history_activity_reset_token EVALS_RETRY_STAMP=false ;;
   public) export EVALS_SCENARIO=history_activity_force_public ;;
   validity) export EVALS_SCENARIO=history_activity_validity DYNAMIC_CONFIG=config/pause.yaml ;;
   retry_default) export EVALS_SCENARIO=history_pause_heartbeat EVALS_RETRY_STAMP=false ;;
@@ -31,6 +33,10 @@ for side in go rust; do
   ' "$dir/$side.json"
   expected="go $side go"
   case "$mode" in
+    reset_token)
+      grep '^reset token ' "$dir/$side.log" > "$dir/$side-probes.log"
+      test "$(wc -l < "$dir/$side-probes.log")" -eq 3
+      test "$(grep -c '^retry safety rejected=' "$dir/$side.log")" -eq 4 ;;
     public) expected=go ;;
     validity)
       grep '^activity validity stage=' "$dir/$side.log" > "$dir/$side-probes.log"
