@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -100,6 +101,12 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		return version, epoch, nil
 	}
 	const address = "127.0.0.1:7234"
+	proof := func(stage string) error {
+		cmd := exec.CommandContext(ctx, "python3", "scripts/history-baseline.py", "reapply-"+stage, mode, active.config,
+			fmt.Sprint(active.frontend.Process.Pid), fmt.Sprint(active.peers[0].Process.Pid), fmt.Sprint(active.peers[1].Process.Pid))
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
 	var lastVersion, lastEpoch int64
 	for phase, binary := range []string{active.peers[0].Path, os.Getenv("GO_SERVER")} {
 		if phase == 1 {
@@ -130,6 +137,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 			fmt.Printf("phase=%d pid=%d executable=%s args=%v\n", phase, process.Process.Pid, actual, process.Args)
 		}
+		if phase == 0 {
+			if err := proof("before"); err != nil {
+				return err
+			}
+		}
 		conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 		if err != nil {
 			return err
@@ -151,6 +163,12 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			fmt.Printf("ReapplyEvents peer=%v phase=%d events=%d code=%s err=%v\n", remote.Addr, phase, len(events), status.Code(err), err)
 			if remote.Addr == nil || remote.Addr.String() != address || status.Code(err) != code || (err == nil && !proto.Equal(response, &historyservice.ReapplyEventsResponse{})) {
 				return fmt.Errorf("expected direct %s, got %v", code, err)
+			}
+			if phase == 0 {
+				return json.NewEncoder(os.Stdout).Encode(map[string]string{
+					"method": historyservice.HistoryService_ReapplyEvents_FullMethodName, "peer": remote.Addr.String(),
+					"code": status.Code(err).String(), "message": status.Convert(err).Message(),
+				})
 			}
 			return nil
 		}
@@ -174,6 +192,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			lastVersion, lastEpoch, err = check(int64(phase + 1))
 			if err != nil || lastVersion != version+1 || lastEpoch != epoch {
 				return fmt.Errorf("expected one committed mutation for phase %d: %v", phase, err)
+			}
+		}
+		if phase == 0 {
+			if err := proof("after"); err != nil {
+				return err
 			}
 		}
 	}

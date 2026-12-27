@@ -29,6 +29,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: history_replicate_state
+      HISTORY_PEERS: ${{ github.workspace }}/results/state
       DYNAMIC_CONFIG: config/matrix.yaml
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -61,7 +62,8 @@ jobs:
           grep -q 'enableGlobalNamespace: true' "$RUNNER_TEMP/state.yaml"
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
+          set -o pipefail
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/state-go.trace
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -77,7 +79,8 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_rust_history
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          set -o pipefail
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/state-rust.trace
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
@@ -88,6 +91,15 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-direct-state
+          path: |
+            results/state-*.trace
+            results/state/history_replicate_state/history-baseline/*/target.json
+            results/go.json
+            results/rust.json
+          if-no-files-found: error
       - if: failure()
         run: |
           grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true
