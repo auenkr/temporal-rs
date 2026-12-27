@@ -18,6 +18,8 @@ mod start;
 #[cfg(feature = "eval-scheduler-dispatch")]
 pub use start::dispatch;
 pub use start::start_request;
+#[cfg(feature = "eval-scheduler-chain")]
+mod buffer;
 mod completion;
 #[cfg(feature = "eval-scheduler-chain")]
 pub mod outbound;
@@ -35,10 +37,15 @@ pub fn archetype() -> u32 {
 pub fn library() -> Library {
     let library = Library::new("scheduler");
     #[cfg(feature = "eval-scheduler-chain")]
-    let library = library.task(crate::task::TaskType::side_effect(
-        "execute",
-        outbound::Execute,
-    ));
+    let library = library
+        .task(crate::task::TaskType::pure(
+            "processBuffer",
+            buffer::Process,
+        ))
+        .task(crate::task::TaskType::side_effect(
+            "execute",
+            outbound::Execute,
+        ));
     library
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
