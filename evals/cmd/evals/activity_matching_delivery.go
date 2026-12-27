@@ -37,16 +37,21 @@ func deliveryOwner(ctx context.Context, cell *restoreCluster, from, to, label st
 		return err
 	}
 	cell.peers[0] = next
-	return awaitRestore(ctx, fmt.Sprintf("delivery History %s pid=%d to %s pid=%d", from, old.Process.Pid, to, next.Process.Pid), func(ctx context.Context) error {
-		if _, err := verifiedExecutable(next.Process.Pid, to); err != nil {
-			return err
-		}
+	if _, err := verifiedExecutable(next.Process.Pid, to); err != nil {
+		return err
+	}
+	for {
 		out, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :7234").CombinedOutput()
-		if err != nil || bytes.Count(out, []byte("pid=")) != 1 || !bytes.Contains(out, []byte(fmt.Sprintf("pid=%d,", next.Process.Pid))) {
-			return fmt.Errorf("replacement listener: %s %v", out, err)
+		if err == nil && bytes.Count(out, []byte("pid=")) == 1 && bytes.Contains(out, []byte(fmt.Sprintf("pid=%d,", next.Process.Pid))) {
+			fmt.Printf("delivery History %s pid=%d to %s pid=%d\n", from, old.Process.Pid, to, next.Process.Pid)
+			return nil
 		}
-		return nil
-	})
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, q *tq.TaskQueue) error {
@@ -105,11 +110,11 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		}
 	}
 	line := fmt.Sprintf("%s %s 2 %d %d\n", attempt.StartRequestId, run, attempt.StartedTime.AsTime().UnixNano(), cell.peers[1].Process.Pid)
-	fmt.Printf("Matching commit version=%d to %d calls=%q\n", base, v, read("calls"))
+	fmt.Printf("Matching commit version=%d to %d budget=%s calls=%q\n", base, v, read("budget"), read("calls"))
 	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != worker || !bytes.Equal(attempt.ComponentRef, queued.ComponentRef) || read("calls") != line {
 		return fmt.Errorf("unexpected committed pickup")
 	}
-	if err := deliveryOwner(ctx, cell, "go", "go", "delivery-replacement"); err != nil {
+	if err := deliveryOwner(pollCtx, cell, "go", "go", "delivery-replacement"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {

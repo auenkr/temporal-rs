@@ -501,6 +501,9 @@ jobs:
             printf '\nhistory.shardUpdateMinInterval:\n  - value: 0s\nhistory.shardFirstUpdateInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
             if [[ "$RESTORE_RUST_PEERS" == go ]]; then printf 'history.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"; fi
           fi
+          if [[ -n "$PICKUP_DELIVERY" ]]; then
+            printf '\nmatching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == activity-* ]]; then
             export ACTIVITY_FAILOVER=true
             export ACTIVITY_PROMOTION="${{ matrix.promotion }}"

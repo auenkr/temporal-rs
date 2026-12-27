@@ -17,6 +17,8 @@ text = text[:pos] + r'''    if dir := os.Getenv("PICKUP_GATE"); dir != "" && req
         marker, err := os.OpenFile(dir+"/held", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
         if err == nil {
             marker.Close()
+            deadline, _ := ctx.Deadline()
+            _ = os.WriteFile(dir+"/budget", []byte(time.Until(deadline).String()), 0600)
             for {
                 if _, err := os.Stat(dir+"/release"); err == nil { break }
                 select {
