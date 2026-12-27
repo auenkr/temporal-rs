@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      non_eager_heartbeat:
+        type: boolean
+        default: false
       timeout_retries:
         type: boolean
         default: false
@@ -23,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, history]
-        kind: ${{ fromJSON(inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
+        kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -47,6 +50,7 @@ jobs:
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       TIMEOUT_KIND: ${{ matrix.kind }}
+      NON_EAGER_HEARTBEAT: ${{ inputs.non_eager_heartbeat }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
@@ -104,5 +108,11 @@ jobs:
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-budget=' results/retry.trace)" = 1
           ! grep -q '^timeout-retry=' results/retry.trace
+      - if: inputs.non_eager_heartbeat
+        run: |
+          for entry in 'attempts=1 heartbeat=true' 'attempts=2 heartbeat=false' 'attempts=2 heartbeat=true'; do
+            test "$(grep -Fxc "non-eager $entry scheduled=1 matching=1" results/retry.trace)" = 1
+          done
+          test "$(grep -c '^non-eager ' results/retry.trace)" = 3
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true

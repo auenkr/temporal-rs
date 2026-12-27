@@ -1,0 +1,13 @@
+name: History non-eager heartbeat admission
+on:
+  push:
+    branches: [t3/history-non-eager-heartbeat]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      non_eager_heartbeat: true

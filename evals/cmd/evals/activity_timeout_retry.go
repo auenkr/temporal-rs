@@ -75,7 +75,17 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 	}
 	var first *wf.PollActivityTaskQueueResponse
-	if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
+	if os.Getenv("NON_EAGER_HEARTBEAT") == "true" {
+		if checkpoint == nil || budget || owner != "" {
+			return fmt.Errorf("invalid non-eager heartbeat mode")
+		}
+		req.RequestEagerExecution = false
+		var err error
+		first, err = nonEagerHeartbeat(ctx, cell, req)
+		if err != nil {
+			return err
+		}
+	} else if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
 		start, err := client.StartActivityExecution(call, req)
 		first = start.GetEagerActivityTask()
 		if err != nil || first.GetAttempt() != 1 || len(first.GetTaskToken()) == 0 || first.GetStartedTime() == nil {
