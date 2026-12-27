@@ -1,0 +1,13 @@
+# Build-ID eligibility for eager workflow activities
+
+`wip/m5-eager-versioned` extends `ff79cb84c`. The existing `history_eager_peers` selector retains the four SDK scenarios and five fallback controls. Two isolated namespaces add a legacy compatibility set and an unconditional build assignment rule. Each real versioned worker submits two eager requests on its own workflow queue, first default and then compatible (`UseWorkflowBuildId=true`). Only the compatible command may return inline. The default command must reach a versioned activity poll via Matching. The worker completes both actual tokens and closes the workflow through a second versioned workflow poll.
+
+## Evidence
+
+- `52174941121` on `6dd5486d3` established both Go outcomes. Rust returned only the compatible task for the legacy case, then rejected the Matching start with `versioned activity poll`. Assignment failed earlier at RecordWorkflowTaskStarted with `versioned or limited workflow dispatch`.
+- `dd8ef2cbc` passes worker stamps and activity redirect information to the existing mutable-state start paths and allows the existing assigned-build transfer directive for the next workflow task. Matching hides legacy build IDs during pickup. Preserve that distinction using the shared stamp helper. The eager eligibility expression itself already matched pinned Go. Deployment-version and workflow limiter guards remain. `52177028648` passed both versioned cases, but the strict checker rejected a `Workflow task not found.` response from an unversioned child_workflow call. Its cause is unproven.
+- `da3586766f0e57c49d3fe93651780c514f276ada` scopes new poll stamps to workers using versioning. Actions `52178820108`, job `161351128096`, artifact `18005150491` passed formatting, release build and all eleven scenarios. Go pin `6f1263af4e13f70502187053004d4680d582e043`, PostgreSQL, one iteration per side, Go Frontend, Matching and Worker. Only History changed.
+
+Both implementations recorded eight inline grants, seven Matching starts and fifteen completions per side. The checker joins run, activity ID, scheduled event and attempt across deliveries and completions. Each versioned case additionally checks two scheduled, started and completed events, the worker build stamp, both compatibility flags and exactly one compatible inline grant. The five original fallback controls remain opt-out, disabled, denial, malformed grant and grant RPC failure.
+
+This covers same-queue build-ID eligibility. It does not establish deployment-based versioning, redirection chains, cross-queue eligibility, pause, crash recovery or general PEERS coverage. The dedicated role switches and checker remain independent of the strict History union.
