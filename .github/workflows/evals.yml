@@ -250,15 +250,6 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
-      - name: Show legacy DLQ formatting patch
-        if: env.EVALS_SCENARIO == 'history_handoff'
-        working-directory: rust
-        run: |
-          gofmt -w ../evals/internal/scenarios/legacy_dlq.go
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication}.rs
-          git diff | sed -e '/^diff --git/d' -e '/^index /d' -e '/^--- /d' -e 's|^+++ b/|*** Update File: |' -e 's/^@@ .*/@@/' | base64 -w0
-          echo
-          git restore ../evals/internal/scenarios/legacy_dlq.go crates/temporal-history/src/handler/{legacy_dlq,replication}.rs
       - name: Check HTTP gateway comparison formatting
         if: env.EVALS_SCENARIO == 'frontend_gateway'
         working-directory: rust
