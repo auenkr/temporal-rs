@@ -111,7 +111,7 @@ func (probe failureLimitProbe) startHeartbeatTimeout(ctx context.Context, detail
 	}
 	if err := probe.sendCommands(ctx, probe.runID, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
+		Attributes:  &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
 	}); err != nil {
 		return err
 	}

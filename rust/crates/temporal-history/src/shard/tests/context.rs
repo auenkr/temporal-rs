@@ -1410,7 +1410,10 @@ async fn heartbeat_failed_write_rolls_back_before_retry() {
     lease.release().unwrap();
     let rollbacks = Arc::new(AtomicUsize::new(0));
     for conflict in [true, false] {
-        let mut lease = cache.acquire(key(LOCAL_NS), 0, Priority::High).await.unwrap();
+        let mut lease = cache
+            .acquire(key(LOCAL_NS), 0, Priority::High)
+            .await
+            .unwrap();
         if !conflict {
             assert!(lease.state().is_none());
         }

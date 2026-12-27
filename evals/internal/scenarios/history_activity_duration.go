@@ -114,7 +114,7 @@ func (probe *durationProbe) updateRunning(ctx context.Context) error {
 	}
 	if err := probe.sendCommands(ctx, probe.runID, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
+		Attributes:  &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
 	}); err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (probe *durationProbe) updateRunning(ctx context.Context) error {
 		NamespaceId: probe.namespaceID, UpdateRequest: &ws.UpdateActivityOptionsRequest{
 			Namespace: probe.env.Namespace, Execution: probe.execution(probe.runID), Activity: &ws.UpdateActivityOptionsRequest_Id{Id: "expiry"},
 			ActivityOptions: &activitypb.ActivityOptions{ScheduleToCloseTimeout: durationpb.New(probe.updated)},
-			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"schedule_to_close_timeout"}},
+			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"schedule_to_close_timeout"}},
 		},
 	})
 	if err != nil || response.GetActivityOptions().GetScheduleToCloseTimeout().AsDuration() != probe.updated {
