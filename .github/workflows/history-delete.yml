@@ -26,6 +26,9 @@ on:
       verify_child:
         type: boolean
         default: false
+      completion_order:
+        type: boolean
+        default: false
       record_child:
         type: boolean
         default: false
@@ -56,7 +59,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
-      EVALS_SCENARIO: ${{ inputs.record_child && 'history_record_child' || inputs.verify_child && 'history_verify_child' || inputs.task_refresh && 'history_task_refresh' || inputs.sticky_roundtrip && 'history_sticky_roundtrip' || inputs.sticky_loss && 'history_sticky_loss' || inputs.sticky_reset && 'history_sticky_reset' || inputs.mutable_poll && 'history_mutable_poll' || inputs.inspection && 'history_inspection' || inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
+      EVALS_SCENARIO: ${{ inputs.completion_order && 'history_completion_order' || inputs.record_child && 'history_record_child' || inputs.verify_child && 'history_verify_child' || inputs.task_refresh && 'history_task_refresh' || inputs.sticky_roundtrip && 'history_sticky_roundtrip' || inputs.sticky_loss && 'history_sticky_loss' || inputs.sticky_reset && 'history_sticky_reset' || inputs.mutable_poll && 'history_mutable_poll' || inputs.inspection && 'history_inspection' || inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
       DYNAMIC_CONFIG: ${{ inputs.mutable_poll && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -120,10 +123,10 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - if: always() && (inputs.shard_admin || inputs.inspection || inputs.mutable_poll || inputs.sticky_reset || inputs.sticky_loss || inputs.sticky_roundtrip || inputs.task_refresh || inputs.verify_child || inputs.record_child)
+      - if: always() && (inputs.shard_admin || inputs.inspection || inputs.mutable_poll || inputs.sticky_reset || inputs.sticky_loss || inputs.sticky_roundtrip || inputs.task_refresh || inputs.verify_child || inputs.record_child || inputs.completion_order)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.record_child && 'history-record-child' || inputs.verify_child && 'history-verify-child' || inputs.task_refresh && 'history-task-refresh' || inputs.sticky_roundtrip && 'history-sticky-roundtrip' || inputs.sticky_loss && 'history-sticky-loss' || inputs.sticky_reset && 'history-sticky-reset' || inputs.mutable_poll && 'history-mutable-poll' || inputs.inspection && 'history-inspection' || 'history-shard-admin' }}
+          name: ${{ inputs.completion_order && 'history-completion-order' || inputs.record_child && 'history-record-child' || inputs.verify_child && 'history-verify-child' || inputs.task_refresh && 'history-task-refresh' || inputs.sticky_roundtrip && 'history-sticky-roundtrip' || inputs.sticky_loss && 'history-sticky-loss' || inputs.sticky_reset && 'history-sticky-reset' || inputs.mutable_poll && 'history-mutable-poll' || inputs.inspection && 'history-inspection' || 'history-shard-admin' }}
           path: |
             results/*.json
             results/*.trace
