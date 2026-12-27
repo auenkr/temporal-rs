@@ -10,6 +10,9 @@ use temporal_proto::temporal::api::common::v1::link::{
     workflow_event::{EventReference, Reference, RequestIdReference},
 };
 use temporal_proto::temporal::api::enums::v1::EventType;
+use temporal_proto::temporal::api::failure::v1::{
+    CanceledFailureInfo, Failure, failure::FailureInfo,
+};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::callback::Variant;
 
@@ -155,6 +158,20 @@ impl WorkflowApi {
                     .clone()
                     .ok_or_else(|| Error::internal("missing workflow failure"))?;
                 (None, Some((false, cause)))
+            }
+            Some(Attributes::WorkflowExecutionCanceledEventAttributes(canceled))
+                if scheduler && update.is_none() =>
+            {
+                let info = CanceledFailureInfo {
+                    details: canceled.details.clone(),
+                    ..Default::default()
+                };
+                let cause = Failure {
+                    message: "operation canceled".into(),
+                    failure_info: Some(FailureInfo::CanceledFailureInfo(info)),
+                    ..Default::default()
+                };
+                (None, Some((true, cause)))
             }
             Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed))
                 if update.is_some() =>
