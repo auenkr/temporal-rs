@@ -581,6 +581,10 @@ func TestHistoryImport(t *testing.T) {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
+		if !wins {
+			verify("1|3")
+			checkStarted(target, version, 1, nil)
+		}
 		swap(first)
 		if wins {
 			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
@@ -589,7 +593,13 @@ func TestHistoryImport(t *testing.T) {
 			checkStarted(target, version, 0, nil)
 		} else {
 			retry(request.Token, codes.OK, "")
-			verify("1|3")
+			// Go writes another transaction for node 4 before detecting
+			// the duplicate create. Rust detects the existing run first.
+			if first == cluster.Go {
+				verify("1|4")
+			} else {
+				verify("1|3")
+			}
 			checkStarted(target, version, 1, nil)
 		}
 		return target
