@@ -68,7 +68,8 @@ impl MutableState {
         // Only the initial snapshot must describe the first eager attempt. A
         // validated descendant mutation can include one or more retries.
         let prior_attempt = if incremental {
-            self.activity_data::<a::ActivityAttemptState>("LastAttempt")?.count
+            self.activity_data::<a::ActivityAttemptState>("LastAttempt")?
+                .count
         } else {
             1
         };
@@ -105,11 +106,14 @@ impl MutableState {
         }
         let info = self.standalone_info(false)?;
         if !info.eager_execution_accepted
-            || (!incremental && (info.run_state() != PendingActivityState::Started || info.attempt != 1))
+            || (!incremental
+                && (info.run_state() != PendingActivityState::Started || info.attempt != 1))
             || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
             || info.attempt < prior_attempt
         {
-            return Err(Error::NotPorted("invalid eager activity snapshot or retry regression"));
+            return Err(Error::NotPorted(
+                "invalid eager activity snapshot or retry regression",
+            ));
         }
         if !self.is_running() {
             self.standalone_outcome()?;

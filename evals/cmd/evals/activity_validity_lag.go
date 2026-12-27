@@ -127,7 +127,7 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 	}
 	select {
 	case count := <-gate.held:
-		if count != ref.ExecutionVersionedTransition.TransitionCount || queued.Stamp != 2 {
+		if count != 2 || count != ref.ExecutionVersionedTransition.TransitionCount || ref.ExecutionVersionedTransition.NamespaceFailoverVersion != 1 || queued.Stamp != 2 {
 			return fmt.Errorf("held transition %d disagrees with Matching retry %v stamp=%d", count, ref.ExecutionVersionedTransition, queued.Stamp)
 		}
 		fmt.Printf("held run=%s transition=%d queued=%v stamp=%d\n", run, count, ref.ExecutionVersionedTransition, queued.Stamp)

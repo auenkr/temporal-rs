@@ -12,3 +12,7 @@ jobs:
       global_restore: true
       history_case: activity_failback_incremental
       fixture: validity-lag
+  local-regression:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_activity_validity
