@@ -107,7 +107,7 @@ impl Outcome {
     }
 }
 
-fn request(
+pub(super) fn request(
     namespace_id: &str,
     control_queue: &str,
     commands: &[WorkerCommand],

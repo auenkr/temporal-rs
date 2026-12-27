@@ -1292,11 +1292,12 @@ async fn no_age_without_a_backlog() {
     assert_eq!(host.store.count("get_tasks"), 0);
 }
 
-/// Exercise the shard, execution manager and cache with real encoded columns.
-/// Simulate a newer server writing a field unknown to this reader.
-#[tokio::test(start_paused = true)]
-async fn cache_round_trip_preserves_future_fields() {
-    use crate::workflow::cache::{Cache, Write, WriteEffects};
+async fn create_cached_run(
+    host: &Host,
+    shard: &Arc<ShardImpl>,
+    cache: &crate::workflow::cache::Cache,
+) -> crate::workflow::cache::Lease {
+    use crate::workflow::cache::{Write, WriteEffects};
     use crate::workflow::mutable_state::{MutableState, Settings, TransactionPolicy};
     use temporal_common::locks::Priority;
     use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};
@@ -1304,11 +1305,8 @@ async fn cache_round_trip_preserves_future_fields() {
     use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest as Start;
     use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
 
-    let host = Host::new().await;
-    let shard = host.shard().await;
     let namespace = host.services.namespaces.by_id(LOCAL_NS).await.unwrap();
     let key = key(LOCAL_NS);
-    let cache = Cache::new(SHARD, 1, Duration::HOUR);
     let mut lease = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
     let mut state = MutableState::new(
         shard.clone(),
@@ -1354,7 +1352,7 @@ async fn cache_round_trip_preserves_future_fields() {
         previous_last_write_version: 0,
         check_run_already_exists: false,
     };
-    let mut lease = lease
+    lease
         .persist(
             shard.as_ref(),
             create,
@@ -1363,7 +1361,130 @@ async fn cache_round_trip_preserves_future_fields() {
             WriteEffects::default(),
         )
         .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_failed_write_rolls_back_before_retry() {
+    use crate::effect::Controller as _;
+    use crate::workflow::cache::{Cache, Write, WriteEffects};
+    use crate::workflow::mutable_state::{Settings, TransactionPolicy, WorkflowTaskStart};
+    use temporal_common::locks::Priority;
+    use temporal_proto::temporal::api::history::v1::WorkflowExecutionSignaledEventAttributes;
+
+    let host = Host::new().await;
+    let shard = host.shard().await;
+    let notices = Arc::new(AtomicUsize::new(0));
+    let observed = notices.clone();
+    let cache = Cache::new(SHARD, 1, Duration::HOUR).with_heartbeat_notifier(move |state| {
+        assert!(state.has_started_workflow_task());
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut lease = create_cached_run(&host, &shard, &cache)
+        .await
+        .load_ready(shard.clone(), Settings::default())
+        .await
         .unwrap();
+    let state = lease.state().unwrap();
+    state
+        .add_workflow_task_started(WorkflowTaskStart {
+            scheduled_event_id: state.execution_info().workflow_task_scheduled_event_id,
+            request_id: "start-request".into(),
+            task_queue: Some(state.current_task_queue()),
+            identity: "worker".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let update = || Write::Update(UpdateWorkflowMode::UpdateCurrent);
+    let mut lease = lease
+        .persist(
+            shard.as_ref(),
+            update(),
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await
+        .unwrap();
+    let original = lease.state().unwrap().update_condition();
+    lease.release().unwrap();
+    let rollbacks = Arc::new(AtomicUsize::new(0));
+    for conflict in [true, false] {
+        let mut lease = cache.acquire(key(LOCAL_NS), 0, Priority::High).await.unwrap();
+        if !conflict {
+            assert!(lease.state().is_none());
+        }
+        let mut lease = lease
+            .load_ready(shard.clone(), Settings::default())
+            .await
+            .unwrap();
+        let state = lease.state().unwrap();
+        assert_eq!(state.update_condition(), original);
+        assert!(state.first_heartbeat_input().is_none());
+        state.add_signal_requested("retry");
+        state
+            .add_workflow_execution_signaled(
+                WorkflowExecutionSignaledEventAttributes {
+                    signal_name: "wake".into(),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .unwrap();
+        let mut effects = WriteEffects::default();
+        let observed = rollbacks.clone();
+        effects.0.on_after_rollback(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+        if conflict {
+            failing(
+                &host,
+                "update",
+                PersistenceError::ConditionFailed("conflict".into()),
+            )
+            .await;
+        }
+        let result = lease
+            .persist(
+                shard.as_ref(),
+                update(),
+                TransactionPolicy::Active,
+                None,
+                effects,
+            )
+            .await;
+        if conflict {
+            assert!(matches!(
+                result,
+                Err(Error::Persistence(PersistenceError::ConditionFailed(_)))
+            ));
+            assert!(host.store.rows().buffered_events.is_empty());
+            assert_eq!(notices.load(Ordering::SeqCst), 0);
+        } else {
+            let mut lease = result.unwrap();
+            assert_eq!(lease.state().unwrap().update_condition().1, original.1 + 1);
+            assert_eq!(notices.load(Ordering::SeqCst), 1);
+            lease.release().unwrap();
+            assert_eq!(notices.load(Ordering::SeqCst), 1);
+            assert_eq!(host.store.rows().buffered_events.len(), 1);
+        }
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Exercise the shard, execution manager and cache with real encoded columns.
+/// Simulate a newer server writing a field unknown to this reader.
+#[tokio::test(start_paused = true)]
+async fn cache_round_trip_preserves_future_fields() {
+    use crate::workflow::cache::{Cache, Write, WriteEffects};
+    use crate::workflow::mutable_state::{Settings, TransactionPolicy};
+    use temporal_common::locks::Priority;
+
+    let host = Host::new().await;
+    let shard = host.shard().await;
+    let key = key(LOCAL_NS);
+    let cache = Cache::new(SHARD, 1, Duration::HOUR);
+    let mut lease = create_cached_run(&host, &shard, &cache).await;
     let expected = lease.state().unwrap().update_condition();
     let stats = lease.state().unwrap().execution_info().execution_stats;
     lease.clear();

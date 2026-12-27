@@ -45,4 +45,7 @@ version and execution info. Force an inline successor with a third queue on
 completion. Its stored queue must inherit the original gated value, and its
 token must close the same run with exactly eight linked events. No activity
 or cancellation fixture, eager start, timeout retry or notification delivery
-is involved. Actions artifact `history-heartbeat-capability`; result pending.
+is involved. Coordinator confirmed Actions 52069212306 passed the paired
+fixture on `t3/history-heartbeat-capability` (57a01519). The production-only
+pick sent to M2 is af857e64b6e69a12a3d13f2355f1ce4e4c5ca3fd, the same
+engine/tasks.rs change extracted on 275cf594, not a separate test run.
