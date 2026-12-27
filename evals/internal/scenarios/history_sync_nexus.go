@@ -36,7 +36,7 @@ type nexusSyncRow struct {
 func (k nexusSyncKey) read(ctx context.Context) (nexusSyncRow, error) {
 	var row nexusSyncRow
 	raw, err := executionRows(ctx, k.ns, k.id, k.run, fmt.Sprintf(`SELECT json_build_object('Version',e.db_record_version,'Next',e.next_event_id,'Info',encode(e.data,'hex'),'State',encode(e.state,'hex'),'Pointer',to_jsonb(c),'Nodes',
- (SELECT json_object_agg(convert_from(n.chasm_path,'UTF8'),json_build_object('Meta',encode(n.metadata,'hex'),'Data',encode(n.data,'hex'))) FROM chasm_node_maps n WHERE (n.shard_id,n.namespace_id,n.workflow_id,n.run_id)=(e.shard_id,e.namespace_id,e.workflow_id,e.run_id)))
+ (SELECT json_object_agg(convert_from(n.chasm_path,'UTF8'),json_build_object('Meta',encode(n.metadata,'hex'),'Data',encode(n.data,'hex')) ORDER BY n.chasm_path) FROM chasm_node_maps n WHERE (n.shard_id,n.namespace_id,n.workflow_id,n.run_id)=(e.shard_id,e.namespace_id,e.workflow_id,e.run_id)))
  FROM current_chasm_executions c JOIN executions e ON (e.shard_id,e.namespace_id,e.workflow_id,e.run_id)=(c.shard_id,c.namespace_id,c.business_id,c.run_id)
  WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.business_id=:'wid' AND c.run_id=uuid_send(:'rid'::uuid) AND c.archetype_id=%d;`, chasm.GenerateTypeID("nexusoperation.operation")))
 	if err != nil {
