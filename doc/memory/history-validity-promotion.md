@@ -55,3 +55,16 @@ A loopback gRPC relay forwards both competing pickup requests to the promoted ow
 Every race advanced version 3 to 4 exactly once. All four winner replays preserved byte-identical LastAttempt data, request ID, worker, component reference, stamps, count and start time. Every loser replay returned the same typed FailedPrecondition and left both the stored rows and LastAttempt transaction ID unchanged. Validity stayed false after replacement and replay.
 
 The strict physical no-write criterion failed for Rust → Go in [52144087626](https://github.com/auenkr/temporal-rs/actions/runs/52144087626). The Go → Go control reproduced the extra write. The final fixture asserts this distinction explicitly using PostgreSQL xmin and the execution version. Rust replay must leave the entire observed snapshot unchanged. Go replay must advance the version once and rewrite the tuple with identical bytes. No duplicate start occurred. Physical no-write is verified only for Rust replay and only for the observed rows. The controls cover one race per pairing.
+
+## Complete the recovered second attempt
+
+The earlier standalone terminal fixture uses eager attempt one. The previous lost-response selector ends at replay. [Actions 52146878024](https://github.com/auenkr/temporal-rs/actions/runs/52146878024) extends the latter through completion on `d653c593b1d97b841c2c0a66bdc285e725842a7c`. Apply after `a87f9e576` from `wip/m5-validity-complete`. Use `history-validity-complete.yml` or `namespace-smoke.yml` with `global_restore=true`, `history_case=activity_failback_incremental` and `fixture=validity-complete`.
+
+| Race → replay and completion | Job | Artifact | Replay version | Completion version |
+| --- | --- | --- | --- | --- |
+| Go → Rust | 161248476543 | 17990279495 | 4 → 4 | 4 → 5 |
+| Rust → Go | 161248476837 | 17990683398 | 4 → 5 | 5 → 6 |
+
+After successful replay and rejection of the loser, construct the task token with pinned Go `tasktoken.NewActivityTaskToken` and its serializer using the same fields as Matching `createPollActivityTaskQueueResponse`. The real queued task supplies the namespace, workflow and run fields, scheduled event ID, component bytes and stamp. The replacement History replay supplies the scheduled activity identity and type, attempt, clock and versions. The lost response remains an oracle only. This tests a reconstructed worker token, without automatic Matching redelivery.
+
+Go Frontend accepted RespondActivityTaskCompleted once per direction using the winning worker identity. Each promoted database advanced one version and had exactly one decoded Outcome node with the winner-specific output. DescribeActivityExecution returned the same result, run, Completed status, close time and attempt 2. An identical completion and a conflicting payload using the same token each returned exact activity-specific NotFound with a single empty NotFoundFailure. All observed CHASM rows and the execution record version stayed identical after each rejection. This covers the promoted database only. No production changes were needed.
