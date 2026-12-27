@@ -61,3 +61,20 @@ In the first run both sides were serving and in membership after 36.32 s.
 Both caught up the two missed intervals and completed Create, Describe and
 Delete on a connected peer. This leaves first-attempt parity unresolved.
 Do not count those functional results as a green trace.
+
+Full CI 52060453956 passed at 24dca2467. All nine focused workflows
+listed above and CI passed on that exact head. Keep the unlimited outage
+runs on their later revision separate.
+
+## Shared verification inputs
+
+The combined runner retains the ten scenarios from c25f5ba0f. It adds
+signal_with_start, schedule_task and update_close. The termination and
+unbind scripts retain their own takeover-order and probe-count assertions.
+Raw V2 uses the original disposable database names in a separate workflow.
+ReapplyEvents uses global restore and must stay separate. The transport
+comparison uses both normal operation and connection loss.
+
+The production-only retry stamp pick 48063ca87 is present once, as
+0bb294013, after 52067240680 passed. Cancellation and activity failure
+limits are outside this revision. The namespace refresh period is unchanged.
