@@ -400,3 +400,39 @@ serving. Socket snapshots can miss short connections and Go core logs have
 second precision, so use their ordering alongside timestamped dial and
 resolver logs. The trace does not measure every network attempt or establish
 why startup timing differs. No service behavior changed.
+
+## History readiness ordering parity
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043`,
+`go/service/history/service.go` Service.Start, starts the handler and
+listener, then launches membership startup with an optional positive
+`history.startupMembershipJoinDelay` (default zero). The independent health
+task waits for InitialShardsAcquired and a cancellable five-second
+stabilization interval. Rust already started serving before scheduling
+membership, but used the default zero join delay regardless of configuration
+and published both health names immediately upon initial acquisition.
+
+`t3/history-readiness-parity` uses the existing cancellable membership
+scheduler with the configured delay. After acquisition, replication runs
+concurrently with Go's exact five-second stabilization interval. The
+readiness task owns both futures and drain aborts and joins it before
+clearing health. This changes when health is advertised, without delaying
+RPC handling, adding a test sleep or requiring peer acknowledgments.
+
+[Actions 52091608651](https://github.com/auenkr/temporal-rs/actions/runs/52091608651)
+passed all four jobs at `2a1b4f06610c33668c59732ae84a9cfc2d990af4`.
+All 24 first calls returned the exact suffix, including 12/12 after Rust
+replacement versus 8/12 in traced baseline 52089097137. No recovery calls
+ran. First attempts still precede the convergence wait with unchanged
+five-second deadlines. The launch-time lower bound is checked after calls.
+Rust → Rust launches took 5.613, 5.600 and 5.687 seconds to observed health.
+In round 1 the last acquisition logged at 10:08:42.533 UTC, Rust and Go
+resolvers added History at 42.641 and 42.843, and health passed at 47.690.
+The Go History subchannel reached READY during second 42.
+
+The earlier health signal exposed resolver lag and reconnect backoff in
+this fixture. Stabilization gives those processes time to recover without
+guaranteeing peer convergence. One loopback PostgreSQL matrix cannot rule
+out longer outages. Nonzero configured join delay, drain during stabilization
+and global replication were not exercised by this matrix. The five-second
+startup cost also applies to standalone Rust History.
