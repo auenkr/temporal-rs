@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -85,7 +86,12 @@ func nexusCompletion(name, frontend, history string) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
 			return err
 		}
-		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		options := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+		var trace nexusCompletionTrace
+		if os.Getenv("EVALS_NEXUS_REPLAY") == "true" {
+			options = append(options, grpc.WithUnaryInterceptor(trace.record))
+		}
+		conn, err := grpc.NewClient("127.0.0.1:7234", options...)
 		if err != nil {
 			return err
 		}
@@ -123,6 +129,11 @@ func nexusCompletion(name, frontend, history string) Scenario {
 		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
+		}
+		if os.Getenv("EVALS_NEXUS_REPLAY") == "true" {
+			if err := trace.replay(ctx, len(cases)); err != nil {
+				return err
+			}
 		}
 		for _, test := range cases {
 			if err := test.verify(ctx, env); err != nil {
