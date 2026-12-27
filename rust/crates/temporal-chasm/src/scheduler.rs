@@ -28,6 +28,8 @@ mod generator;
 mod listing;
 mod migration;
 pub use listing::list_info;
+#[cfg(feature = "eval-scheduler-chain")]
+pub use listing::{describe_hourly, isolated_hourly};
 pub use migration::{can_migrate, initialize_migration};
 pub mod invoker;
 

@@ -30,7 +30,8 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 '''
 
 
-scheduler = os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
+create = os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
+scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
 
 def overlay(tmp):
@@ -61,15 +62,31 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
         if scheduler:
-            assert names == {'scheduler_public_trace'}
+            assert names == ({'scheduler_create', 'scheduler_replay'} if create else {'scheduler_public_trace'})
         else:
             assert len(names) == 22
         folder = results / 'history-peers' / side
         seen = set()
         patches = 0
+        if create:
+            proofs = [json.loads((folder / name / 'history-baseline' / side / 'target.json').read_text())
+                      for name in ('scheduler_create', 'scheduler_replay')]
+            for service, entry in proofs[0]['services'].items():
+                assert entry['pid'] == run['services'][service]['pid']
+                assert (entry['pid'] != proofs[1]['services'][service]['pid']) == (service == 'history')
+            outcomes = {name: [] for name in names}
         for raw in (folder / 'calls.jsonl').read_text().splitlines():
             r = json.loads(raw)
             m = r['method'].removeprefix('/temporal.server.api.historyservice.v1.HistoryService/')
+            if create:
+                prefix = '/temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService/'
+                assert r['method'].startswith(prefix) and r['caller'] == 'frontend' and r['peer'] == '127.0.0.1:7234', r
+                outcomes[r['scenario']].append((r['method'][len(prefix):], r['code']))
+                if r['code'] == 'AlreadyExists':
+                    assert re.fullmatch(r'schedule "eval-paused-[a-f0-9-]{36}" is already registered', r['message']), r
+                else:
+                    assert not r['message'], r
+                continue
             if scheduler:
                 assert r['method'] == '/temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService/PatchSchedule', r
                 assert r['caller'] == 'frontend' and r['code'] == 'OK' and not r['message'], r
@@ -84,6 +101,13 @@ def report(results):
             assert proof['commit'] == run['commit'] and proof['services']['history']['pid'] == run['services']['history']['pid']
             assert proof['services'][r['caller']]['impl'] == 'go'
             seen.add((m, r['scenario'], r['caller'], r['code'], r['message']))
+        if create:
+            for name, calls in outcomes.items():
+                print(side, name, calls)
+                assert calls == [('CreateSchedule', 'OK'), ('CreateSchedule', 'OK'),
+                                 ('CreateSchedule', 'AlreadyExists'), ('DescribeSchedule', 'OK')]
+            sides.append(outcomes)
+            continue
         if scheduler:
             # Five triggers twice, five replays, two extras, then all seven again.
             assert patches == 24, (side, patches)
