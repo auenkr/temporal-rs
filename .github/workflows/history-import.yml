@@ -79,6 +79,8 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          TRANSFER_IMPORT=true RESULTS="$RESULTS/transfer" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/transfer.log"
+          grep -F -- "both retries outstanding on survivor" "$RUNNER_TEMP/transfer.log"
           MULTI_IMPORT=true RESULTS="$RESULTS/multi" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/multi.log"
           grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/multi.log"
           CONCURRENT_IMPORT=true RESULTS="$RESULTS/concurrent" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/concurrent.log"
