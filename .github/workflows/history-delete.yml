@@ -163,6 +163,8 @@ jobs:
             once 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0'
             if [[ '${{ inputs.heartbeat_reload }}' == true ]]; then
               test "$WHN_RELOAD" = 1
+              once 'canary-before=whn-disabled sends=1 signals=2 outbound=0'
+              once 'canary-before=whn-enabled sends=1 signals=2 outbound=0'
               once 'reload=whn-disabled sends=1 signals=2 outbound=0'
               once 'reload=whn-enabled sends=0 signals=2 outbound=0'
             fi

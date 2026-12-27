@@ -83,7 +83,7 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	if err != nil {
 		return err
 	}
-	return finishHeartbeatProbe(ctx, env, logPath, capable, fault, task, false)
+	return finishHeartbeatProbe(ctx, env, logPath, capable, fault, task, "")
 }
 
 func startHeartbeatProbe(ctx context.Context, env *Env, capable bool, fault string, timeout time.Duration) (*ws.PollWorkflowTaskQueueResponse, error) {
@@ -138,14 +138,21 @@ func probeHeartbeatReload(ctx context.Context, peers []*Env, logPath string) err
 	case <-time.After(65 * time.Second):
 	}
 	for index, peer := range peers {
-		if err := finishHeartbeatProbe(ctx, peer, logPath, true, "", tasks[index], true); err != nil {
+		canary, err := startHeartbeatProbe(ctx, peers[0], true, "", time.Minute)
+		if err != nil {
+			return err
+		}
+		if err := finishHeartbeatProbe(ctx, peers[0], logPath, true, "", canary, "canary-before="+peer.Namespace); err != nil {
+			return fmt.Errorf("reload not confirmed before %s: %w", peer.Namespace, err)
+		}
+		if err := finishHeartbeatProbe(ctx, peer, logPath, true, "", tasks[index], "reload="+peer.Namespace); err != nil {
 			return fmt.Errorf("reload %s: %w", peer.Namespace, err)
 		}
 	}
 	return nil
 }
 
-func finishHeartbeatProbe(ctx context.Context, env *Env, logPath string, capable bool, fault string, task *ws.PollWorkflowTaskQueueResponse, reloaded bool) error {
+func finishHeartbeatProbe(ctx context.Context, env *Env, logPath string, capable bool, fault string, task *ws.PollWorkflowTaskQueueResponse, reloadMarker string) error {
 	id, runID := task.WorkflowExecution.WorkflowId, task.WorkflowExecution.RunId
 	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
 	api := env.Client.WorkflowService()
@@ -165,6 +172,7 @@ func finishHeartbeatProbe(ctx context.Context, env *Env, logPath string, capable
 		return err
 	}
 	probe := resetWorkflow{env: env, id: id, queue: id}
+	reloaded := reloadMarker != ""
 	eligible := (env.Namespace == "whn-enabled") != reloaded && capable
 	started := time.Now()
 	if err := probe.signal(ctx, runID, "first"); err != nil {
@@ -248,7 +256,7 @@ func finishHeartbeatProbe(ctx context.Context, env *Env, logPath string, capable
 		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
 	}
 	if reloaded {
-		fmt.Printf("reload=%s sends=%d signals=2 outbound=0\n", env.Namespace, sends)
+		fmt.Printf("%s sends=%d signals=2 outbound=0\n", reloadMarker, sends)
 	} else if fault != "" {
 		fmt.Printf("fault=%s sends=%d signals=2 outbound=0\n", fault, sends)
 	} else {

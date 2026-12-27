@@ -35,3 +35,15 @@ This distinguishes startup/task-start snapshots from live input-time settings.
 It does not hit the narrow double-read race. For that, use controlled settings
 at snapshot and send boundaries, not a timed file write or a Matching stall
 (already past both checks). Keep this slow probe separate from the token run.
+
+## Live run evidence requirements
+
+On top of 1e18757d, each held-task observation is preceded by a distinct fresh
+capable task in the formerly disabled namespace. Both canaries must deliver one
+matching token and expose 700–2100ms remaining at Matching (not the 600ms default)
+before proceeding. The same History process reads both constraints from the one
+atomically replaced file. A failed canary stops the leg rather than treating a
+stale configuration as suppression. Require the two `canary-before=` and two
+`reload=` lines exactly once per owner in addition to all 13 original lines.
+Run requested, not verified. This is ordinary live reload, not a forced refresh
+between Go's two rollout reads. No change to production or polling intervals.
