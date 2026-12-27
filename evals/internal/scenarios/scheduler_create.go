@@ -53,9 +53,7 @@ func SchedulerCreate(probe bool) []Scenario {
 			response, firstErr := workflowservice.NewWorkflowServiceClient(conn).CreateSchedule(ctx, request)
 			fmt.Printf("first public attempt status=%s elapsed=%s err=%v\n", status.Code(firstErr), time.Since(started), firstErr)
 			if firstErr != nil {
-				if status.Code(firstErr) != codes.Unavailable || !strings.Contains(firstErr.Error(), "127.0.0.1:7234: connect: connection refused") {
-					return firstErr
-				}
+				return firstErr
 			} else if !bytes.Equal(response.GetConflictToken(), token) {
 				return fmt.Errorf("unexpected replay token %v", response)
 			}

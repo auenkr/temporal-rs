@@ -92,8 +92,7 @@ def report(results):
                     else:
                         assert r['code'] == 'Unavailable' and '127.0.0.1:7234: connect: connection refused' in r['message']
                 print(side, name, 'FIRST', rows[0]['code'], 'all attempts', [r['code'] for r in rows])
-                if 'settled' in name:
-                    assert len(rows) == 1 and rows[0]['code'] == 'OK'
+                assert len(rows) == 1 and rows[0]['code'] == 'OK', rows
             assert len(pids) == 7
             continue
         if once:
