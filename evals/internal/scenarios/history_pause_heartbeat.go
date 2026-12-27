@@ -163,6 +163,7 @@ func (probe *pausedRetry) pauseRunning(ctx context.Context) error {
 	if os.Getenv("EVALS_RETRY_STAMP") == "true" {
 		probe.retryStamp++
 	}
+	fmt.Printf("retry safety increment=%s before=%d expected=%d\n", os.Getenv("EVALS_RETRY_STAMP"), before.GetStamp(), probe.retryStamp)
 	_, err = probe.api.RespondActivityTaskFailed(ctx, &ws.RespondActivityTaskFailedRequest{
 		Namespace: probe.env.Namespace, Identity: "eval", TaskToken: probe.token, LastHeartbeatDetails: progressPayload("last"),
 		Failure: &failurepb.Failure{Message: "retry while paused", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
@@ -206,6 +207,7 @@ func (probe pausedRetry) checkRetry(ctx context.Context, paused bool, details *c
 	if activity.GetStamp() != wantStamp {
 		return fmt.Errorf("retry paused=%t stamp=%d, want %d", paused, activity.GetStamp(), wantStamp)
 	}
+	fmt.Printf("retry safety paused=%t attempt=%d stamp=%d\n", paused, activity.GetAttempt(), activity.GetStamp())
 	if activity.GetAttempt() != 2 || activity.GetPaused() != paused || (activity.GetPauseInfo() != nil) != paused || !proto.Equal(activity.GetLastHeartbeatDetails(), details) || (activity.GetLastHeartbeatUpdateTime() != nil) != (details != nil) {
 		return fmt.Errorf("unexpected persisted retry: %v", activity)
 	}
@@ -234,6 +236,7 @@ func (probe pausedRetry) rejectLate(ctx context.Context, stage string, token []b
 	if !proto.Equal(before, after) {
 		return fmt.Errorf("%s: rejected heartbeat changed activity: %v -> %v", stage, before, after)
 	}
+	fmt.Printf("retry safety rejected=%s code=%s unchanged=true\n", stage, status.Code(late))
 	return nil
 }
 

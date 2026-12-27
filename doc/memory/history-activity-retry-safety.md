@@ -1,6 +1,6 @@
 # Retry stamp and late-heartbeat supplement
 
-Prepared only, not dispatched. Branch `t3/history-activity-retry-safety` extends
+Preparation branch `t3/history-activity-retry-safety` extends
 `1d3b32af` (paused heartbeat run `52062080458`), not the start-race or validity
 branches. Validity run `52062899984` was reported queued. No results inferred.
 
@@ -21,7 +21,11 @@ heartbeat while paused before redelivery, on delivery and after new progress.
 After completion reject the final token and require the activity stays absent.
 These are ordered calls, not a concurrent race or a cache-only mutation test.
 
-After authorization, run `history_pause_heartbeat` in disposable Actions with
-the existing Go baseline and History-only candidate. Run default first, then
-set `EVALS_RETRY_STAMP=true` on both eval processes to select the enabled
-configuration and expected delta. No trigger added; no Rust changes.
+Comparison branch `t3/history-activity-retry-comparison` extends `25a5e1e2`.
+The scoped Actions workflow builds pinned Go `6f1263af4e13f70502187053004d4680d582e043`,
+Rust and evals once. Each policy runs all-Go then Rust History with Go peers
+on fresh PostgreSQL pairs. The enabled step runs even after a default step
+failure. A failed baseline skips only its own candidate. Both legs must show
+three replacements, eight unchanged-state rejections and matching probe logs.
+Retrieve `history-activity-retry-comparison` for revision, per-policy JSON,
+logs and comparisons. Results pending; no Rust changes or forced completion.
