@@ -26,7 +26,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/frontend-pause-time.yaml
+      DYNAMIC_CONFIG: ${{ github.workspace }}/bin/history-time.yaml
       RESULTS: ${{ github.workspace }}/logs
       HISTORY_TRACE: 'true'
       EVALS_SCENARIO: history_time
@@ -51,6 +51,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-history
+          gofmt -w ../evals/internal/scenarios/history_time.go
           cd ..
           git diff > "$RUNNER_TEMP/format.patch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -61,3 +62,39 @@ jobs:
         run: |
           cargo build --locked -p temporal-server
           cargo test --locked -p temporal-history --lib time_skipping_precedence
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
+          go build -overlay "$RUNNER_TEMP/history.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cp ../evals/config/frontend-pause-time.yaml "$DYNAMIC_CONFIG"
+          printf '\nhistory.longPollExpirationInterval:\n  - value: 1s\n    constraints:\n      namespace: frontend-pause-enabled\n' >> "$DYNAMIC_CONFIG"
+      - working-directory: evals
+        shell: bash
+        run: |
+          mkdir -p "$RESULTS"
+          go build -o ../bin/evals ./cmd/evals
+          rpc=/temporal.server.api.historyservice.v1.HistoryService/PollWorkflowExecutionTimeSkipping
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_history_time_$side" VISIBILITY_DBNAME="visibility_history_time_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+            dir="$RESULTS/history-peers/$side"
+            jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time"]' "$RESULTS/$side.json"
+            jq -se --arg rpc "$rpc" 'length==10 and all(.[]; .method==$rpc and .peer=="127.0.0.1:7234") and ([.[]|select(.code=="OK")]|length)==6' "$dir/direct.jsonl"
+            jq -sc --arg rpc "$rpc" '[.[]|select(.method==$rpc)]' "$dir/calls.jsonl" > "$dir/forwarded.json"
+            jq -e 'length==6 and all(.[]; .scenario=="history_time" and .caller=="frontend" and .peer=="127.0.0.1:7234" and .code=="OK")' "$dir/forwarded.json"
+            grep '^HISTORY_TIME ' "$RESULTS/$side.log" > "$dir/results.txt"
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          for file in direct.jsonl forwarded.json results.txt; do
+            diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-time
+          path: logs
+          retention-days: 3
