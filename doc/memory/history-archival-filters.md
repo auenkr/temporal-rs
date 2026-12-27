@@ -38,3 +38,9 @@ retention. Rust→Rust instead blocks visibility publication, checks live
 history remains readable without archival fallback, then repairs the path.
 Go Frontend verifies the archived events, matching and nonmatching filters,
 the final empty page and invalid status rejection.
+
+Actions `52037062558` on `d55aa5633` passed pinned-Go/Rust filestore
+history and visibility cross-reads, filtered pagination, SQLite writes,
+disabled-provider and archive-task guards, V1 alternate branch/default
+bounds, server check, gofmt and rustfmt. Changes since the paired run
+were formatting, a unit test and workflow checks, and these notes.
