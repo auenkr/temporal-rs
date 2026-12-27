@@ -67,6 +67,30 @@ impl MutableState {
         Self::commit_tree(tree, &mut backend)
     }
 
+    pub(crate) fn close_schedule(&mut self, metrics: &Handler) -> Result<()> {
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            scheduler::active::close,
+        )?;
+        Self::commit_tree(tree, &mut backend)?;
+        if self.execution_state.state() != State::Completed {
+            return Err(Error::internal("schedule did not close"));
+        }
+        let now = self.now();
+        self.execution_info.close_time = Some(to_proto_timestamp(now));
+        self.add_task(self.delete_history_event_task(now, self.retention()?)?);
+        Ok(())
+    }
+
     pub(crate) fn process_scheduler_timer(
         &mut self,
         visibility: Time,

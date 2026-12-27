@@ -1397,3 +1397,26 @@ the root and public description agreed on token 4 and zero remaining actions.
 This covers finite limits and one outstanding start RPC at a time. It does
 not establish unlimited recurrence, multi-boundary outage parity, lost RPC
 reply recovery, or tracked overlap policies.
+
+### Unlimited ALLOW_ALL and a two-interval outage
+
+[Actions 52058774605](https://github.com/auenkr/temporal-rs/actions/runs/52058774605)
+passed scheduler_unlimited on 538a5f40bb73e6f26a3442c901d4b4cbbd02ef58.
+Use history_trace=true, history=rust and Go for all peers. The baseline
+uses pinned Go 6f1263af4e13f70502187053004d4680d582e043. Go leaves token 1
+unchanged for unlimited actions. The nominal boundary distinguishes start
+requests. Compare catch-up results by schedule time because actual starts
+may arrive in a different order.
+
+After the first persisted target the harness stopped History for 31 seconds
+across two 15-second boundaries. Including this delay, Go was ready in 36.35s
+and Rust in 36.34s. Both retained the original schedule and first target on
+create replay, recovered both missed starts before tick four, completed all
+four targets and advertised ten correct future boundaries. Each trace had
+one connected OK per expected RPC including DeleteSchedule. Two seconds
+past tick five, PostgreSQL still showed a closed root and exactly four targets.
+
+Rust serializes start acknowledgements without waiting for target completion.
+Deletion supports settled fixed-interval schedules only. This run does not
+test deletion during dispatch, large buffer overruns, missed actions outside
+the default catch-up window, or lost start replies.

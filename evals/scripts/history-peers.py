@@ -42,7 +42,7 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 
 probe = os.environ.get('EVALS_SCENARIO') == 'scheduler_restart'
 active = os.environ.get('EVALS_SCENARIO')
-once = active in ('scheduler_once', 'scheduler_recurring')
+once = active in ('scheduler_once', 'scheduler_recurring', 'scheduler_unlimited')
 create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
 scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
@@ -161,7 +161,10 @@ def report(results):
             for name, calls in outcomes.items():
                 print(side, name, calls)
                 if once:
-                    assert calls == [('CreateSchedule', 'OK'), ('DescribeSchedule', 'OK')]
+                    expected = [('CreateSchedule', 'OK'), ('DescribeSchedule', 'OK')]
+                    if name == 'scheduler_unlimited_replay':
+                        expected.append(('DeleteSchedule', 'OK'))
+                    assert calls == expected
                     continue
                 assert calls == [('CreateSchedule', 'OK'), ('CreateSchedule', 'OK'),
                                  ('CreateSchedule', 'AlreadyExists'), ('DescribeSchedule', 'OK')]
