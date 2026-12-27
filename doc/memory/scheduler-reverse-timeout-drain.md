@@ -132,3 +132,34 @@ standby and delivered callback states, successful result, expected invoker,
 source and legacy ownership, and exactly two target executions. Rust History
 logs showed no failed task or DLQ entry. The stale deadline passes under Go
 after handback. This case does not trace its dequeue or inject delivery faults.
+
+## First internal delivery fails after retry success
+
+On `wip/m2-scheduler-retry-fault`, take the `evals/` and reusable
+`.github/workflows/evals.yml` changes at `2b62cc295ae6932d41b6b47a244e43c0f676be0c`
+on top of `4d08e2643`. Omit the branch caller. Select the successful retry
+above with `scheduler_callback_fault: true`. Existing HTTP callback retries
+and late duplicate probes do not exercise this internal client failure.
+
+[Actions 52159686085](https://github.com/auenkr/temporal-rs/actions/runs/52159686085)
+job 161289464059 passed one PostgreSQL iteration per lane. Only the disposable
+runner sources were instrumented. For pinned Go `6f1263af4` and Rust the
+first internal call carrying the retry-success payload returned Unavailable
+before sending to History. Both used the ordinary error classification and
+retry path with a 5s initial interval and jitter. Attempt one persisted a
+failure and a future retry time. The same callback succeeded on attempt two
+after that time and cleared the failure and next attempt fields.
+
+| History | Retry closed | First target | Retry due | Callback succeeded | Second target |
+| --- | --- | --- | --- | --- | --- |
+| Go | 19:42:55.780 | 19:42:55.796 | 19:42:59.970 | 19:42:59.980 | 19:43:05.569 |
+| Go→Rust→Go | 19:45:13.967 | 19:45:13.984 | 19:45:18.555 | 19:45:18.566 | 19:45:26.092 |
+
+UTC December 27, 2026. V1 watches closure independently. Both first targets
+started during callback backoff, after terminal closure. Gating them on
+callback success would reject Go. Both lanes had zero targets during the
+workflow retry, held the first target open across handback, and retained
+exactly two ordered target executions, the run-specific result and unchanged
+callback states five seconds beyond the unused deadline. Recovery occurred
+before handback. This does not cover response loss after receiver commit,
+restart during backoff, or arbitrary duplicate network delivery.
