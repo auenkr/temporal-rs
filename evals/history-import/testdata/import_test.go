@@ -87,8 +87,17 @@ func TestHistoryImport(t *testing.T) {
 	}
 	host := connect(first)
 	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
-		result, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}})
+		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}}
+		result, err := host.GetWorkflowExecutionRawHistory(ctx, query)
 		check(err)
+		for len(result.Response.NextPageToken) != 0 {
+			query.Request.NextPageToken = result.Response.NextPageToken
+			page, err := host.GetWorkflowExecutionRawHistory(ctx, query)
+			check(err)
+			result.Response.HistoryBatches = append(result.Response.HistoryBatches, page.Response.HistoryBatches...)
+			result.Response.HistoryNodeIds = append(result.Response.HistoryNodeIds, page.Response.HistoryNodeIds...)
+			result.Response.NextPageToken = page.Response.NextPageToken
+		}
 		return result.Response
 	}
 	raw := read(source)
@@ -263,5 +272,131 @@ func TestHistoryImport(t *testing.T) {
 	verify("1|5")
 	if stored() != before {
 		t.Fatal("replaying a noncurrent branch changed the execution")
+	}
+	swap := func(impl string) {
+		check(servers.SwapHistory(ctx, impl))
+		host = connect(impl)
+	}
+	currentRun := func(run *commonpb.WorkflowExecution, version int64) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT run_id=uuid_send(:'rid'::uuid),last_write_version FROM current_executions WHERE workflow_id=:'wid';`)
+		output, err := cmd.CombinedOutput()
+		check(err)
+		if strings.TrimSpace(string(output)) != fmt.Sprintf("t|%d", version) {
+			t.Fatalf("wrong current run: expected %s version %d, got %s", run.RunId, version, output)
+		}
+	}
+	retry := func(token []byte, code codes.Code, message string) {
+		t.Helper()
+		before := stored()
+		request.Token, request.HistoryBatches = token, nil
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, err := host.ImportWorkflowExecution(attempt, request)
+		if status.Code(err) != code || status.Convert(err).Message() != message || stored() != before {
+			t.Fatalf("retry: %v before=%s after=%s", err, before, stored())
+		}
+	}
+	left := stage(41, 3, true)
+	right := stage(51, 3, true)
+	swap(second)
+	commit(left)
+	const stale = "lockAndCheckExecution failed. DBRecordVersion expected: 5, actually 6."
+	retry(right, codes.Unavailable, stale)
+	currentRun(target, 41)
+	swap(first)
+	retry(right, codes.Unavailable, stale)
+	verify("1|7")
+	currentRun(target, 41)
+	commit(stage(51, 3, true))
+	currentRun(target, 51)
+	verify("1|8")
+	primary := target
+	compete := func(version int64) *commonpb.WorkflowExecution {
+		target = &commonpb.WorkflowExecution{WorkflowId: primary.WorkflowId, RunId: uuid.NewString()}
+		request.Execution = target
+		request.Token = nil
+		request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: version}}}
+		for _, blob := range raw.HistoryBatches {
+			batch := &historypb.History{}
+			check(proto.Unmarshal(blob.Data, batch))
+			for _, event := range batch.Events {
+				event.Version = version
+			}
+			data, err := proto.Marshal(batch)
+			check(err)
+			request.HistoryBatches = []*commonpb.DataBlob{{EncodingType: blob.EncodingType, Data: data}}
+			resp, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			request.Token = resp.Token
+		}
+		verify("0|2")
+		swap(second)
+		commit(request.Token)
+		verify("1|2")
+		swap(first)
+		if version == 11 {
+			retry(request.Token, codes.OK, "")
+			currentRun(primary, 51)
+		} else {
+			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
+			currentRun(target, version)
+		}
+		verify("1|2")
+		return target
+	}
+	older := compete(11)
+	newer := compete(71)
+	target, request.Execution = primary, primary
+	versions = append(versions, 41, 51)
+	for _, version := range []int64{61, 81, 101} {
+		var late []byte
+		if version == 101 {
+			late = stage(91, 3, true)
+		}
+		token := stage(version, 3, true)
+		swap(second)
+		commit(token)
+		if late != nil {
+			commit(late)
+			versions = append(versions, 91)
+		}
+		swap(first)
+		retry(token, codes.OK, "")
+		if version == 61 {
+			currentRun(newer, 71)
+			verify("1|9")
+		} else if version == 81 {
+			currentRun(primary, 81)
+			verify("1|10")
+		} else {
+			currentRun(primary, 101)
+			verify("1|12")
+		}
+		for index, run := range []*commonpb.WorkflowExecution{primary, older, newer} {
+			page := read(run)
+			items := page.VersionHistory.Items
+			if len(page.HistoryBatches) != 2 || items[len(items)-1].Version != []int64{version, 11, 71}[index] {
+				t.Fatalf("compete %d run=%s nodes=%v history=%v", version, run.RunId, page.HistoryNodeIds, items)
+			}
+		}
+		versions = append(versions, version)
+		for _, previous := range versions {
+			page, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: primary, StartEventId: 3, StartEventVersion: previous, EndEventId: 3, EndEventVersion: previous, MaximumPageSize: 100}})
+			check(err)
+			if len(page.Response.HistoryBatches) != 1 {
+				t.Fatalf("missing branch %d after %d", previous, version)
+			}
+			got, expected := &historypb.History{}, &historypb.History{}
+			check(proto.Unmarshal(page.Response.HistoryBatches[0].Data, got))
+			check(proto.Unmarshal(raw.HistoryBatches[1].Data, expected))
+			expected.Events[0].Version = previous
+			if !proto.Equal(got, expected) {
+				t.Fatalf("lost branch %d after %d: %v", previous, version, got)
+			}
+		}
+		t.Logf("compete %s -> %s version=%d SQL=%s", first, second, version, stored())
 	}
 }
