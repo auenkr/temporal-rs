@@ -1,0 +1,13 @@
+name: Eager workflow activity heartbeat cancellation after replacement
+on:
+  push:
+    branches: [t3/history-workflow-eager-heartbeat-cancel]
+    paths: ['evals/**', '.github/workflows/history-eager-heartbeat-cancel.yml', '.github/workflows/history-delete.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_heartbeat_cancel
