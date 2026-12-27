@@ -1,7 +1,7 @@
 name: Reverse drain retry after timeout
 on:
   push:
-    branches: [wip/m2-scheduler-timeout-retry]
+    branches: [wip/m2-scheduler-timeout-retry-control]
 permissions:
   contents: read
   actions: read
