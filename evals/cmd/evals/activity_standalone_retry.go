@@ -121,6 +121,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if strings.HasPrefix(outcome, "reset-timeout-") {
 		req.StartToCloseTimeout = durationpb.New(25 * time.Second)
 	} else if strings.HasPrefix(outcome, "reset-heartbeat-") {
+		req.RetryPolicy.MaximumAttempts = 1
 		req.HeartbeatTimeout = durationpb.New(25 * time.Second)
 	}
 	var first *wf.PollActivityTaskQueueResponse
