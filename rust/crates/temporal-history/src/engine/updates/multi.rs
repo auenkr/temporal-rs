@@ -77,9 +77,10 @@ impl WorkflowApi {
         }
         match self.multi_attempt(&input, client, &shard, &namespace).await {
             Err(error) if error == aborted_by_closing_workflow() => {
-                let retryable = keys::ENABLE_UPDATE_WITH_START_RETRYABLE_ERROR_ON_CLOSED_WORKFLOW_ABORT
-                    .get(&self.dynamic)
-                    .value(namespace.name());
+                let retryable =
+                    keys::ENABLE_UPDATE_WITH_START_RETRYABLE_ERROR_ON_CLOSED_WORKFLOW_ABORT
+                        .get(&self.dynamic)
+                        .value(namespace.name());
                 Err(update_error(if retryable {
                     ServiceError::aborted(error.to_string()).into()
                 } else {

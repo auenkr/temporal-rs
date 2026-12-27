@@ -25,19 +25,30 @@ import (
 )
 
 func multiContention(ctx context.Context, env *Env, service history.HistoryServiceClient, ns string, template *history.ExecuteMultiOperationRequest) error {
+	callbacks, err := SetupNamespace(ctx, env.Cluster, "multi-callbacks")
+	if err != nil {
+		return err
+	}
+	defer callbacks.Close()
 	for _, mode := range []string{"replace", "retry", "twice", "multi-no-retry", "multi-no-conversion"} {
 		target, namespace := env, ns
+		if mode == "replace" || mode == "retry" {
+			target = callbacks
+		}
 		if strings.HasPrefix(mode, "multi-") {
 			other, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
 				return err
 			}
 			defer other.Close()
-			desc, err := other.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: mode})
+			target = other
+		}
+		if target != env {
+			desc, err := target.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: target.Namespace})
 			if err != nil {
 				return err
 			}
-			target, namespace = other, desc.NamespaceInfo.Id
+			namespace = desc.NamespaceInfo.Id
 		}
 		req := proto.Clone(template).(*history.ExecuteMultiOperationRequest)
 		req.NamespaceId, req.WorkflowId = namespace, uuid.NewString()
