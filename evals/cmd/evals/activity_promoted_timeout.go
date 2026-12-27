@@ -379,6 +379,11 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration) error {
 	client := db.restoreCluster.workflow
 	run := uuid.MustParse(query.RunId)
+	requestData, err := db.sql(ctx, fmt.Sprintf(`SELECT data_encoding,coalesce(octet_length(data),-1) FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('RequestData','UTF8')`, run[:]))
+	if err != nil || requestData == "" {
+		return fmt.Errorf("missing request data row: %v", err)
+	}
+	fmt.Printf("promoted retry RequestData encoding|bytes=%s (-1 means NULL)\n", requestData)
 	query.IncludeLastFailure = true
 	details := want.GetTimeoutFailureInfo().LastHeartbeatDetails
 	want.GetTimeoutFailureInfo().LastHeartbeatDetails = nil

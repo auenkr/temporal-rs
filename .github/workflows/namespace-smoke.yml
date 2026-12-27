@@ -522,6 +522,7 @@ jobs:
                 export FAILBACK_REPEATED_HEARTBEAT="${{ inputs.fixture == 'repeated-heartbeat' }}"
                 if [[ '${{ inputs.fixture }}' == *promoted-heartbeat-retry ]]; then
                   export FAILBACK_HEARTBEAT_RETRY=true FAILBACK_REPEATED_HEARTBEAT=true FAILBACK_RENEWED_HEARTBEAT=true
+                  rustfmt --edition 2024 --check --config skip_children=true ../rust/crates/temporal-history/src/workflow/mutable_state/standalone/dispatch.rs
                 fi
                 if [[ '${{ inputs.fixture }}' == swap-promoted-heartbeat-retry ]]; then
                   export FAILBACK_COLD_RENEWALS=true FAILBACK_SWAP_RENEWALS=true
