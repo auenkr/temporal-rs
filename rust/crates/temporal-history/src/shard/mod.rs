@@ -289,10 +289,17 @@ pub trait ShardContext: Shard {
         let engine = self.engine().await?;
         if cluster == self.services().clusters.current_cluster_name() {
             // Match the Go service error interceptor without panicking under the shard lock.
-            return Err(Error::internal("panic: Cannot set current time for current cluster"));
+            return Err(Error::internal(
+                "panic: Cannot set current time for current cluster",
+            ));
         }
         self.set_current_time(cluster, time);
-        let wake = self.services().categories.iter().map(|category| (category, Vec::new())).collect();
+        let wake = self
+            .services()
+            .categories
+            .iter()
+            .map(|category| (category, Vec::new()))
+            .collect();
         engine.notify_new_tasks(&wake);
         Ok(())
     }
