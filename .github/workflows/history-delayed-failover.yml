@@ -1,11 +1,17 @@
-name: Delayed History membership and global failover
+name: Promotion during History join
 on:
   push:
     paths:
       - .github/workflows/history-delayed-failover.yml
       - evals/cmd/evals/delayed_failover.go
+      - evals/cmd/evals/promotion_join.go
       - evals/cmd/evals/activity_failback.go
   workflow_dispatch:
+    inputs:
+      promotion_during_join:
+        description: Promote before the returning owner joins membership
+        type: boolean
+        default: true
 permissions:
   contents: read
   actions: read
@@ -18,5 +24,6 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: delayed-${{ matrix.scenario }}
+      promotion_during_join: ${{ github.event_name == 'push' || inputs.promotion_during_join }}
       history_case: ${{ matrix.scenario }}
       global_restore: true

@@ -88,7 +88,11 @@ func delayedHistoryReady(ctx context.Context, cells []*restoreCluster) error {
 				ready = entry.Ts
 			}
 		}
-		if start.IsZero() || join.Sub(start) < 2*time.Second || ready.Before(join) {
+		minimum := 2 * time.Second
+		if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "rejoin.yaml")); i == 0 && err == nil {
+			minimum = 20 * time.Second
+		}
+		if start.IsZero() || join.Sub(start) < minimum || ready.Before(join) {
 			return fmt.Errorf("%s startup=%v bootstrap=%v acquired=%v", cell.name, start, join, ready)
 		}
 		fmt.Printf("delayed %s %s pid=%d member=%s bootstrap=%s acquired=%s SERVING\n", cell.name, impl, pid, addr, join.Sub(start), ready.Sub(start))
