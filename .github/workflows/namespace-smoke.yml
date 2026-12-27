@@ -448,8 +448,8 @@ jobs:
           if [[ "${{ inputs.fixture }}" == delayed-activity_failback* ]]; then
             export DELAYED_HISTORY_FAILOVER=true
             printf "\nhistory.startupMembershipJoinDelay:\n  - value: 2s\n" >> "$DYNAMIC_CONFIG"
-            gofmt -d cmd/evals/{delayed_failover,promotion_join,activity_failback}.go
-            test -z "$(gofmt -l cmd/evals/{delayed_failover,promotion_join,activity_failback}.go)"
+            gofmt -d cmd/evals/{delayed_failover,promotion_join,activity_failback,before_demotion}.go
+            test -z "$(gofmt -l cmd/evals/{delayed_failover,promotion_join,activity_failback,before_demotion}.go)"
           fi
           if [[ "$RESTORE_RUST_PEERS" == standby-* ]]; then
             export NATIVE_STREAM=true NATIVE_STANDBY=true
