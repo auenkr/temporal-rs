@@ -68,7 +68,31 @@ def overlay(tmp):
         trace = trace.replace('status.Code(err)', 'serviceerror.ToStatus(err).Code()').replace(
             'status.Convert(err)', 'serviceerror.ToStatus(err)')
     dest.write_text(text + trace)
-    (tmp / 'history.json').write_text(json.dumps({'Replace': {str(src): str(dest)}}))
+    replacements = {str(src): str(dest)}
+    if active == 'scheduler_unlimited':
+        # Observe actual TCP dials separately from cached gRPC failures. Never
+        # reset backoff, connect, or use WaitForReady in the observation path.
+        for path, anchor, event in [
+            ('common/rpc/grpc.go', 'dtrace.endNetworkDial(ndt, dialErr)',
+             'if s == "127.0.0.1:7234" { fmt.Fprintf(os.Stderr, "peer-timing %d dial %v\\n", time.Now().UnixNano(), dialErr) }'),
+            ('client/history/connections.go', 'if v, ok := c.conns.LoadAndDelete(addr); ok {',
+             'fmt.Fprintf(os.Stderr, "peer-timing %d evict %s\\n", time.Now().UnixNano(), addr)'),
+        ]:
+            source = root / 'go' / path
+            code = source.read_text()
+            assert code.count(anchor) == 1
+            imports = 'import (\n "os"' + ('\n "fmt"' if path.endswith('grpc.go') else '')
+            code = code.replace('import (', imports, 1).replace(anchor, anchor + '\n' + event)
+            patched = tmp / source.name
+            patched.write_text(code)
+            replacements[str(source)] = str(patched)
+        text = text.replace('import (', 'import (\n "fmt"\n "time"', 1)
+        trace = trace.replace('    var p peer.Peer', '''    if conn, ok := c.ClientConnInterface.(*grpc.ClientConn); ok {
+        fmt.Fprintf(os.Stderr, "peer-timing %d invoke %p %s %s\\n", time.Now().UnixNano(), conn, conn.GetState(), method)
+    }
+    var p peer.Peer''')
+        dest.write_text(text + trace)
+    (tmp / 'history.json').write_text(json.dumps({'Replace': replacements}))
 
 
 def report(results):

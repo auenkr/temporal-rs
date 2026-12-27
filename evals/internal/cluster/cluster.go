@@ -508,8 +508,14 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 		return err
 	}
 	c.cfg.Impl["history"] = impl
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+		fmt.Printf("peer-timing %d launch %s\n", time.Now().UnixNano(), impl)
+	}
 	if err := c.StartService(ctx, "history"); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+		fmt.Printf("peer-timing %d healthy and joined %s\n", time.Now().UnixNano(), impl)
 	}
 	pid := c.PIDs()["history"]
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
