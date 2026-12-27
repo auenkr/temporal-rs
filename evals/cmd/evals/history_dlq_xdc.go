@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
+	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
+	api "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	events "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
@@ -20,6 +23,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
@@ -56,6 +60,7 @@ func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster,
 	ns := desc.NamespaceInfo.Id
 	request := smokeStartRequest(name)
 	request.WorkflowId = shardOneWorkflow(ns)
+	request.WorkflowExecutionTimeout = durationpb.New(8 * time.Minute)
 	started, err := active.workflow.StartWorkflowExecution(ctx, request)
 	if err != nil {
 		return err
@@ -69,7 +74,7 @@ func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster,
 	if err != nil {
 		return err
 	}
-	check := func(phase, ids string, ack int64, applied bool) error {
+	queue := func(phase, ids string, ack int64) error {
 		rows, err := db.sql(ctx, `SELECT coalesce(string_agg(task_id::text,',' ORDER BY task_id),'') FROM replication_tasks_dlq WHERE source_cluster_name='active' AND shard_id=1`)
 		if err != nil || rows != ids {
 			return fmt.Errorf("%s pending=%q expected=%q: %v", phase, rows, ids, err)
@@ -82,6 +87,12 @@ func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster,
 		var shard persistence.ShardInfo
 		if err != nil || proto.Unmarshal(blob, &shard) != nil || shard.ReplicationDlqAckLevel["active"] != ack {
 			return fmt.Errorf("%s expected ACK %d got %v: %v", phase, ack, shard.ReplicationDlqAckLevel, err)
+		}
+		return nil
+	}
+	check := func(phase, ids string, ack int64, applied bool) error {
+		if err := queue(phase, ids, ack); err != nil {
+			return err
 		}
 		key := fmt.Sprintf("uuid_send('%s'::uuid)", run.RunId)
 		state, err := db.sql(ctx, `SELECT next_event_id FROM executions WHERE shard_id=1 AND run_id=`+key)
@@ -99,8 +110,8 @@ func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster,
 				return fmt.Errorf("%s persisted batch mismatch: %v %v", phase, &actual, err)
 			}
 		}
-		fmt.Printf("DLQ XDC %s pending=%q ack=%d next=%q reads=%d\n", phase, rows, ack, state, relay.dlqReads.Load())
-		fmt.Fprintf(trace, "%s\t%s\t%d\t%s\n", phase, rows, ack, state)
+		fmt.Printf("DLQ XDC %s pending=%q ack=%d next=%q reads=%d\n", phase, ids, ack, state, relay.dlqReads.Load())
+		fmt.Fprintf(trace, "%s\t%s\t%d\t%s\n", phase, ids, ack, state)
 		return nil
 	}
 	if _, err := client.PurgeDLQMessages(ctx, &history.PurgeDLQMessagesRequest{ShardId: 1, SourceCluster: "active", InclusiveEndMessageId: 9}); err != nil {
@@ -201,5 +212,88 @@ WHEN (OLD.shard_id=1 AND OLD.source_cluster_name='active' AND OLD.task_id=10) EX
 		}
 		merge.InclusiveEndMessageId++
 	}
-	return nil
+	apply := func(kind enums.TaskType, first, next int64) error {
+		id := merge.InclusiveEndMessageId
+		descriptor := &persistence.ReplicationTaskInfo{NamespaceId: ns, WorkflowId: run.WorkflowId, RunId: run.RunId, TaskType: kind, Version: want.Events[0].Version, FirstEventId: first, NextEventId: next}
+		if kind == enums.TASK_TYPE_REPLICATION_SYNC_ACTIVITY {
+			descriptor.ScheduledEventId = 5
+		}
+		blob, err := proto.Marshal(descriptor)
+		if err != nil {
+			return err
+		}
+		if _, err := db.sql(ctx, fmt.Sprintf(`INSERT INTO replication_tasks_dlq VALUES ('active',1,%d,decode('%x','hex'),'Proto3')`, id, blob)); err != nil {
+			return err
+		}
+		before := relay.dlqReads.Load()
+		_, err = client.MergeDLQMessages(ctx, merge)
+		if relay.dlqReads.Load() <= before {
+			return fmt.Errorf("%s missing source read: %v", kind, err)
+		}
+		if kind == enums.TASK_TYPE_REPLICATION_SYNC_HSM {
+			if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "unknown replication task" {
+				return fmt.Errorf("HSM rejection: %v", err)
+			}
+			return queue("unsupported HSM", fmt.Sprint(id), id-1)
+		}
+		if err != nil {
+			return fmt.Errorf("merge %d %s: %w", id, kind, err)
+		}
+		merge.InclusiveEndMessageId++
+		return queue(kind.String(), "", id)
+	}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: request.TaskQueue, Identity: request.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+		return fmt.Errorf("workflow task: %v %v", task, err)
+	}
+	schedule := &command.ScheduleActivityTaskCommandAttributes{ActivityId: "retry", ActivityType: &common.ActivityType{Name: "dlq"}, TaskQueue: request.TaskQueue, StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(2 * time.Minute), MaximumAttempts: 3}}
+	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Commands: []*command.Command{{CommandType: api.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule}}}})
+	if err != nil {
+		return err
+	}
+	for _, bounds := range [][2]int64{{3, 4}, {4, 6}} {
+		if err := apply(enums.TASK_TYPE_REPLICATION_HISTORY, bounds[0], bounds[1]); err != nil {
+			return err
+		}
+	}
+	activity, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: request.TaskQueue, Identity: request.Identity})
+	if err != nil || !proto.Equal(activity.GetWorkflowExecution(), run) || activity.GetAttempt() != 1 {
+		return fmt.Errorf("activity: %v %v", activity, err)
+	}
+	failed := &failure.Failure{Message: "dlq-retry", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}}
+	if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: activity.TaskToken, Failure: failed, Identity: request.Identity}); err != nil {
+		return err
+	}
+	read := func() (*persistence.WorkflowMutableState, error) {
+		response, err := client.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: ns, Execution: run})
+		return response.GetDatabaseMutableState(), err
+	}
+	for _, phase := range []string{"activity", "activity-replay"} {
+		if err := apply(enums.TASK_TYPE_REPLICATION_SYNC_ACTIVITY, 0, 0); err != nil {
+			return err
+		}
+		state, err := read()
+		pending := state.GetActivityInfos()[5]
+		if err != nil || state.GetNextEventId() != 6 || pending.GetAttempt() != 2 || pending.GetRetryLastFailure().GetMessage() != failed.Message || pending.GetStartedEventId() != 0 {
+			return fmt.Errorf("%s persisted retry %v: %v", phase, pending, err)
+		}
+		fmt.Printf("DLQ XDC %s ack=%d attempt=2 next=6\n", phase, merge.InclusiveEndMessageId-1)
+	}
+	if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "dlq-close"}); err != nil {
+		return err
+	}
+	if err := apply(enums.TASK_TYPE_REPLICATION_HISTORY, 6, 7); err != nil {
+		return err
+	}
+	for _, phase := range []string{"snapshot", "snapshot-replay"} {
+		if err := apply(enums.TASK_TYPE_REPLICATION_SYNC_WORKFLOW_STATE, 0, 0); err != nil {
+			return err
+		}
+		state, err := read()
+		if err != nil || state.GetNextEventId() != 7 || state.GetExecutionState().GetStatus() != api.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+			return fmt.Errorf("%s persisted close %v: %v", phase, state.GetExecutionState(), err)
+		}
+		fmt.Printf("DLQ XDC %s ack=%d terminated next=7\n", phase, merge.InclusiveEndMessageId-1)
+	}
+	return apply(enums.TASK_TYPE_REPLICATION_SYNC_HSM, 0, 0)
 }
