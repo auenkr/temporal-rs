@@ -87,10 +87,11 @@ before release, with no additional callback at release. This exercises the
 cache hook, not Matching delivery or an ambiguous post-commit timeout. The
 heartbeat Actions selector checks the named test and captures `rollback.trace`.
 
-## Failure isolation controls (prepared only)
+## Failure isolation controls (verification pending)
 
 Run 52070859606 at c3548f66 was queued without these controls. The separate
-`t3/history-heartbeat-failure-controls` branch has not been dispatched.
+`t3/history-heartbeat-failure-run` branch runs the unchanged 3abce89f controls
+on push, independently of the original verification. Results pending.
 
 Pinned Go `workflow_heartbeat_notification.go:227` detaches cancellation,
 then bounds the RPC by the namespace timeout. Deadline exceeded and a Matching

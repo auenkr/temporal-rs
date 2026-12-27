@@ -1,7 +1,7 @@
 name: History heartbeat notification delivery probe
 on:
   push:
-    branches: [t3/history-heartbeat-dispatch-run]
+    branches: [t3/history-heartbeat-dispatch-run, t3/history-heartbeat-failure-run]
   workflow_dispatch:
 permissions:
   contents: read
