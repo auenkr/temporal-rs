@@ -329,6 +329,10 @@ impl MutableState {
                 ActivityExecutionStatus::Canceled,
                 PendingActivityState::Unspecified,
             ),
+            Phase::TimedOut => (
+                ActivityExecutionStatus::TimedOut,
+                PendingActivityState::Unspecified,
+            ),
             _ => return Err(Error::NotPorted("unsupported standalone activity status")),
         };
         Ok(ActivityExecutionInfo {

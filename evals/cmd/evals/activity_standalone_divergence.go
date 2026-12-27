@@ -62,7 +62,7 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 		a := task.GetSyncVersionedTransitionTaskAttributes()
 		vt := task.GetVersionedTransition()
 		if a.GetRunId() != run || vt.GetNamespaceFailoverVersion() != version || vt.GetTransitionCount() != count {
-			return nil, fmt.Errorf("unexpected split transition %v for %s", vt, run)
+			return nil, fmt.Errorf("unexpected split transition %v run=%s, want %d/%d for %s", vt, a.GetRunId(), version, count, run)
 		}
 		art := a.GetVersionedTransitionArtifact()
 		if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {

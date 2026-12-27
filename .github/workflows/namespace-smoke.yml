@@ -225,6 +225,9 @@ jobs:
       - name: Trace activity dispatch in disposable server builds
         if: inputs.global_restore && (inputs.history_case == 'activity_trace' || inputs.history_case == 'activity_owner_trace' || inputs.history_case == 'activity_propagation')
         run: python3 evals/scripts/activity-dispatch.py instrument
+      - name: Delay the competing timer before lock acquisition on the promoted Go owner
+        if: inputs.history_case == 'activity_failback_closed_timeout' && inputs.fixture == 'closed-cancel' && matrix.peers == 'activity-go'
+        run: python3 evals/scripts/closed-timer-gate.py
       - name: Build the Go server and schema tool
         working-directory: go
         env:
@@ -508,6 +511,7 @@ jobs:
               export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
               if [[ '${{ inputs.history_case }}' == activity_failback_closed_timeout ]]; then
                 export FAILBACK_CANCEL_TIMEOUT=true FAILBACK_CLOSED_FORK=true
+                export TIMEOUT_WINS="${{ inputs.fixture == 'closed-timeout' }}"
                 test -z "$(gofmt -l cmd/evals/activity_standalone_{closed_fork,divergence}.go)"
               elif [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
                 export FAILBACK_CLOSED_FORK=true

@@ -67,14 +67,20 @@ func closedActivityFork(ctx context.Context, active, standby *restoreCluster, na
 	var later *wf.PollActivityTaskQueueResponse
 	if cancelTimeout {
 		count = 3
-		rounds = []conflict{{standby, active, 0, 2, 11}, {active, standby, 1, 11, 12}}
+		rounds = []conflict{{standby, active, 0, 2, 11}}
 		if err := move(1, 2); err != nil {
 			return err
 		}
-		var err error
-		later, err = start(standby, active, 2, 11, 75*time.Second)
-		if err != nil {
-			return err
+		if os.Getenv("TIMEOUT_WINS") == "true" {
+			rounds = []conflict{{active, standby, 1, 11, 12}}
+			var err error
+			later, err = start(standby, active, 2, 11, 40*time.Second)
+			if err != nil {
+				return err
+			}
+			if err := move(0, 11); err != nil {
+				return err
+			}
 		}
 	}
 	var checks []func() error

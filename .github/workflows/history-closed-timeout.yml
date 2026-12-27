@@ -9,8 +9,12 @@ permissions:
   actions: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        winner: [cancel, timeout]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: closed-timeout
+      fixture: closed-${{ matrix.winner }}
       global_restore: true
       history_case: activity_failback_closed_timeout
