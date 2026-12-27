@@ -272,6 +272,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_terminate_direct" {
+		selected = []scenarios.Scenario{scenarios.HistoryTerminateDirect()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}

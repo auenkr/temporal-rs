@@ -414,7 +414,7 @@ impl WorkflowApi {
         if !terminate.first_execution_run_id.is_empty()
             && terminate.first_execution_run_id != info.first_execution_run_id
         {
-            return Err(Error::not_found("child first run does not match"));
+            return Err(Error::not_found("workflow execution not found"));
         }
         if req.child_workflow_only
             && (!state.has_parent()
