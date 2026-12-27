@@ -106,3 +106,24 @@ through the later of renewed heartbeat expiry and the unused policy deadline
 plus 5s. Neither token could complete again; no extra task arrived. No Rust
 change required. This covers a positive shorter override, not option updates,
 longer delays or promotion.
+
+## Worker delay beyond schedule-to-close
+
+`t3/history-non-eager-delay-budget` from `13127fb50` reuses the non-eager
+fixture with `worker_budget: true`. Run `52168367747` passed 4/4 at
+`6d5ea6c43dc25e3f560c1d0af94cdba890f40602`: Go→Go `161317374782`, Go→Rust
+`161317375142`, Rust→Go `161317375069`, Rust→Rust `161317375123`.
+
+After real Matching pickup and one checkpoint, attempt one of two reports
+Transient with NextRetryDelay 25.25s. The ordinary 10s policy would fit the
+20s schedule-to-close window; the override cannot. Go `HandleFailed` calls
+`tryReschedule` then `TransitionFailed`: status Failed, retry state Timeout,
+no next attempt or interval. Unlike timer-driven budget exhaustion, both
+LastFailure and Outcome retain the worker failure including its explicit
+delay, not a ScheduleToClose timeout failure. The checkpoint stays separate.
+
+Restart History **after closure** and verify the executable and terminal state
+before policy due. Both mixed owners preserved the checkpoint timestamp,
+failure, closure and CHASM rows, returned NotFound for late completion and
+delivered nothing through rejected dispatch +5s. No Rust change needed.
+This does not exercise exact deadline equality or namespace promotion.
