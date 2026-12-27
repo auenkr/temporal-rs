@@ -158,7 +158,7 @@ func TestHistoryImport(t *testing.T) {
 					if ring.Role != "history" || ring.MemberCount != count {
 						continue
 					}
-					health, err := healthpb.NewHealthClient(conn).Check(probe, &healthpb.HealthCheckRequest{Service: "temporal.api.historyservice.v1.HistoryService"})
+					health, err := healthpb.NewHealthClient(conn).Check(probe, &healthpb.HealthCheckRequest{Service: "temporal.api.workflowservice.v1.HistoryService"})
 					if err != nil || health.Status != healthpb.HealthCheckResponse_SERVING {
 						continue
 					}
