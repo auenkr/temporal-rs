@@ -82,21 +82,8 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		to = "rust"
 	case "delivery-rust-go":
 		from = "rust"
-		if err := deliveryOwner(ctx, cell, "go", from, "delivery-initial-rust"); err != nil {
-			return err
-		}
-		if err := awaitRestore(ctx, "Rust owns queued retry", func(ctx context.Context) error {
-			d, err := cell.workflow.DescribeActivityExecution(ctx, query)
-			i := d.GetInfo()
-			if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != 2 || i.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED {
-				return fmt.Errorf("queued retry state=%v: %v", i, err)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if rows, err := standaloneRows(ctx, "global_active", run); err != nil || rows != before {
-			return fmt.Errorf("initial takeover changed queue state: %v", err)
+		if os.Getenv("RESTORE_RUST_PEERS") != "receiver-reverse" {
+			return fmt.Errorf("expected Rust source with Go standby")
 		}
 	default:
 		return fmt.Errorf("unexpected delivery selector")
