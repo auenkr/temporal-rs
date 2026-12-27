@@ -388,7 +388,9 @@ impl WorkflowApi {
         if state.last_write_version()? > ns.failover_version() {
             return Err(Error::unavailable("standalone timer ahead of namespace ownership"));
         }
-        if !state.expire_standalone(task.visibility_time)? {
+        if !(state.dispatch_standalone_retry(task.visibility_time)?
+            || state.expire_standalone(task.visibility_time)?)
+        {
             return lease.release();
         }
         lease

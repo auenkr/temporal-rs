@@ -1,5 +1,6 @@
 //! CHASM nodes for standalone activities.
 mod dispatch;
+mod retry;
 use super::*;
 use a::ActivityExecutionStatus as Phase;
 use prost::Message;
@@ -460,6 +461,8 @@ impl MutableState {
             ),
             _ => return Err(Error::NotPorted("unsupported standalone activity status")),
         };
+        let waiting = root.status() == Phase::Scheduled
+            && time_value(attempt.dispatch_time.as_ref()) > self.now();
         Ok(ActivityExecutionInfo {
             activity_id: key.workflow_id,
             run_id: key.run_id,
@@ -469,6 +472,9 @@ impl MutableState {
             run_state: run_state as i32,
             close_time: self.execution_info.close_time,
             attempt: attempt.count,
+            last_attempt_complete_time: attempt.complete_time,
+            current_retry_interval: attempt.current_retry_interval.filter(|_| waiting),
+            next_attempt_schedule_time: attempt.dispatch_time.filter(|_| waiting),
             last_worker_identity: attempt.last_worker_identity,
             last_failure: attempt.last_failure_details.and_then(|details| details.failure),
             last_started_time: attempt.started_time,
@@ -537,6 +543,7 @@ impl MutableState {
         }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         if !self.is_running()
+            || (root.status() == Phase::Scheduled && !matches!(update, Update::RequestCancel(_)))
             || (token.attempt != 0 && token.attempt != info.attempt)
             || (token.activity_attempt_stamp != 0
                 && attempt.started_stamp != 0
@@ -625,23 +632,22 @@ impl MutableState {
                 let Some(failure) = failure else {
                     return Err(Error::NotPorted("standalone failure without details"));
                 };
-                if !matches!(&failure.failure_info,Some(FailureInfo::ApplicationFailureInfo(f)) if f.non_retryable)
-                {
-                    return Err(Error::NotPorted("standalone retry policy"));
-                }
+                let retry = retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()));
+                outcome.retry_state = match retry {
+                    Ok(delay) => {
+                        self.schedule_standalone_retry(root, attempt, *failure, identity, delay, time_value(now.as_ref()))?;
+                        return Ok(WriteResult::Applied);
+                    }
+                    Err(reason) => reason as i32,
+                };
                 attempt.complete_time = now;
+                attempt.current_retry_interval = None;
+                attempt.current_retry_interval_source = 0;
                 attempt.last_failure_details =
                     Some(a::activity_attempt_state::LastFailureDetails {
                         time: now,
                         failure: Some(*failure),
                     });
-                outcome.retry_state = if root.retry_policy.is_none() {
-                    RetryState::RetryPolicyNotSet
-                } else if root.status() == Phase::CancelRequested {
-                    RetryState::CancelRequested
-                } else {
-                    RetryState::NonRetryableFailure
-                } as i32;
                 (Phase::Failed, identity)
             }
             Update::Cancel(details, identity) => {

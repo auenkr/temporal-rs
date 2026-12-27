@@ -105,7 +105,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 		return nil
 	}
-	if err := stale(first.TaskToken, "activity task not found"); err != nil {
+	if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 		return err
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity}
@@ -131,7 +131,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err != nil {
 		return err
 	}
-	if err := stale(wrong, "activity task not found"); err != nil {
+	if err := stale(wrong, "activity not found for ID: "+req.ActivityId); err != nil {
 		return err
 	}
 	if err := fail(second.TaskToken); err != nil {
