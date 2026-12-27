@@ -299,17 +299,24 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
 	var afterFailover []func() error
-	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff"} {
-		running := test == "running" || test == "handoff"
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "same-version"} {
+		running := test == "running" || test == "handoff" || test == "same-version"
 		lateOwner := test == "new-owner" || running
-		chain, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
-		if err != nil {
+		var chain []*snapshotRun
+		var root, owner *snapshotRun
+		prepare := func() error {
+			runs, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
+			if err != nil {
+				return err
+			}
+			chain, root, owner = runs, runs[0], runs[2]
+			root.state, err = read(ctx, source, root.run)
 			return err
 		}
-		root, owner := chain[0], chain[2]
-		root.state, err = read(ctx, source, root.run)
-		if err != nil {
-			return err
+		if test != "same-version" {
+			if err := prepare(); err != nil {
+				return err
+			}
 		}
 		seed := func() error {
 			if test == "competing" || lateOwner {
@@ -356,6 +363,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		probe := func() error {
+			if test == "same-version" {
+				if err := prepare(); err != nil {
+					return err
+				}
+			}
 			if lateOwner {
 				if err := seed(); err != nil {
 					return err
@@ -366,6 +378,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			var previous *snapshotRun
 			if test == "handoff" {
 				previous = owner
+				var err error
 				owner, err = changeSnapshotOwner(local, active, target, relay, name, ns, previous, root, send)
 				if err != nil {
 					return err
@@ -380,7 +393,14 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			if lateOwner {
 				wantVersion = 11
 			}
-			if root.events.Events[0].Version != 1 || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
+			rootVersion := int64(1)
+			if test == "same-version" {
+				rootVersion = 11
+				if root.state.ExecutionInfo.LastRunningClock >= original.ExecutionInfo.LastRunningClock {
+					return fmt.Errorf("running owner clock did not advance")
+				}
+			}
+			if root.events.Events[0].Version != rootVersion || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
 				return fmt.Errorf("%s invalid versions or middle link", test)
 			}
 			check := func() error {

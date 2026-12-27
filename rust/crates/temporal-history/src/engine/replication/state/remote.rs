@@ -153,7 +153,7 @@ fn valid_successor(
     }
 }
 
-async fn newer_closed_owner(
+async fn newer_snapshot_owner(
     shard: &dyn ShardContext,
     info: &WorkflowExecutionInfo,
     version: i64,
@@ -175,7 +175,12 @@ async fn newer_closed_owner(
     let owner = &record.state.execution_info;
     let branch = current(owner)?;
     let owner_version = version_history::last_item(branch)?.version;
-    if record.state.execution_state.state() != State::Completed
+    let execution = &record.state.execution_state;
+    let running = execution.state() == State::Running
+        && execution.status() == WorkflowExecutionStatus::Running
+        && owner_version == namespace_version
+        && owner.new_execution_run_id.is_empty();
+    if (execution.state() != State::Completed && !running)
         || owner.base_execution_info.is_some()
         || branch.items.len() != 1
         || owner_version > namespace_version
@@ -385,7 +390,7 @@ impl WorkflowApi {
                 {
                     return Err(Error::invalid_argument("snapshot close clock mismatch"));
                 }
-                let older = newer_closed_owner(
+                let older = newer_snapshot_owner(
                     shard.as_ref(),
                     info,
                     last.version,
