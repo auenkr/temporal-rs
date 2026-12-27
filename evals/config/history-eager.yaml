@@ -14,3 +14,6 @@ system.enableActivityEagerDispatchCheck:
   - value: true
     constraints:
       namespace: eager-error
+  - value: true
+    constraints:
+      namespace: eager-mixed

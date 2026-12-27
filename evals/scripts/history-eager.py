@@ -9,6 +9,8 @@ results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
 controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error"]
 expected.update(controls)
+expected["eager-mixed"] = 3
+fallbacks = Counter(controls + ["eager-mixed"])
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -56,9 +58,11 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     assert Counter(key[0] for key in requests) == expected and len(set(requests)) == sum(expected.values())
     assert Counter(requests) == Counter(key[:3] for key in grants + starts)
     assert Counter(grants + starts) == Counter(completions)
-    assert Counter(key[0] for key in starts) == Counter(controls)
-    assert Counter(key[0] for key in grants) == expected - Counter(controls)
+    assert Counter(key[0] for key in starts) == fallbacks
+    assert Counter(key[0] for key in grants) == expected - fallbacks
+    assert [(k[2], k[3]) for k in grants if k[0] == "eager-mixed"] == [("first", 5), ("last", 7)]
+    assert [(k[2], k[3]) for k in starts if k[0] == "eager-mixed"] == [("middle", 6)]
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
-    for mode in ('denied', 'malformed', 'error'):
+    for mode in ('mixed', 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
-    print(side, 'verified six inline grants, five fallback starts and eleven completions')
+    print(side, 'verified eight inline grants, six fallback starts and fourteen completions')

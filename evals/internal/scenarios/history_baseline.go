@@ -139,6 +139,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 			if err := baselineWorkflowTasks(ctx, env, ns, h); err != nil {
 				return fmt.Errorf("%s direct workflow tasks: %w", impl, err)
 			}
+			if err := baselineActivityValidity(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct activity validity: %w", impl, err)
+			}
 			if err := baselineActivities(ctx, env, ns, h); err != nil {
 				return fmt.Errorf("%s direct activities: %w", impl, err)
 			}
