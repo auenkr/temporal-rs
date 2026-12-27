@@ -1,9 +1,14 @@
 name: Workflow eager activity owner replacement
 on:
   push:
-    branches: [t3/history-workflow-eager-combined]
+    branches: [t3/history-workflow-eager-combined, t3/history-workflow-eager-rust-restart]
     paths: ['evals/**', '.github/workflows/history-eager-owner.yml', '.github/workflows/history-delete.yml']
   workflow_dispatch:
+    inputs:
+      rust_restart_only:
+        description: Run only the Rust to Rust restart controls
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -15,3 +20,4 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: ${{ matrix.scenario }}
+      eager_rust_restart_only: ${{ inputs.rust_restart_only || (github.event_name == 'push' && github.ref_name == 't3/history-workflow-eager-rust-restart') }}
