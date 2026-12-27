@@ -1,4 +1,4 @@
-//! History checks deployment membership on the base queue before resetting a run.
+//! History checks deployment membership before resetting a run or updating its options.
 use super::*;
 use async_trait::async_trait;
 use matching::matching_service_server::MatchingService;
@@ -97,23 +97,39 @@ impl ResetVersions {
         queue: &str,
         value: &VersioningOverride,
     ) -> Result<Option<(String, i64)>> {
-        let result = self
+        let result = self.eligibility(namespace, queue, value).await?;
+        Ok(Self::signal_target(result, value))
+    }
+
+    pub(super) async fn eligibility(
+        &self,
+        namespace: &str,
+        queue: &str,
+        value: &VersioningOverride,
+    ) -> Result<membership::Reactivation> {
+        Ok(self
             .checker
             .validate_override(namespace, queue, TaskQueueType::Workflow, value)
-            .await?;
+            .await?)
+    }
+
+    pub(super) fn signal_target(
+        result: membership::Reactivation,
+        value: &VersioningOverride,
+    ) -> Option<(String, i64)> {
         if result.should_skip {
-            return Ok(None);
+            return None;
         }
-        Ok(overrides::target_version(value).map(|target| {
+        overrides::target_version(value).map(|target| {
             let name = version::external_to_string(Some(&target));
             (
                 format!("{WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX}:{name}"),
                 result.revision,
             )
-        }))
+        })
     }
 
-    /// Go signals only after a successful reset. A signal failure cannot undo that commit.
+    /// Go signals only after persistence. A signal failure cannot undo that commit.
     pub(super) fn reactivate(
         &self,
         namespace_id: &str,
