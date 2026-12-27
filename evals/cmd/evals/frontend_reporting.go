@@ -10,6 +10,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	schedule "go.temporal.io/api/schedule/v1"
 	queue "go.temporal.io/api/taskqueue/v1"
 	worker "go.temporal.io/api/worker/v1"
@@ -210,5 +211,61 @@ func frontendReporting(ctx context.Context, env *scenarios.Env) error {
 	}
 	_, err = client.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: "missing"})
 	reject("worker-missing", err)
-	return unexpected
+	if unexpected != nil {
+		return unexpected
+	}
+	return reportingPolls(ctx, client, env.Namespace)
+}
+
+// Keep all three polls inside the reporting window. Require empty normal
+// completions, then cancel a separate Nexus call only after registration.
+func reportingPolls(ctx context.Context, client wf.WorkflowServiceClient, ns string) error {
+	q := &queue.TaskQueue{Name: "reporting-empty"}
+	for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY, enums.TASK_QUEUE_TYPE_NEXUS} {
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var reply proto.Message
+		var err error
+		switch kind {
+		case enums.TASK_QUEUE_TYPE_WORKFLOW:
+			reply, err = client.PollWorkflowTaskQueue(call, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: q.Name})
+		case enums.TASK_QUEUE_TYPE_ACTIVITY:
+			reply, err = client.PollActivityTaskQueue(call, &wf.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: q.Name})
+		case enums.TASK_QUEUE_TYPE_NEXUS:
+			reply, err = client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: q.Name})
+		}
+		cancel()
+		if err != nil || proto.Size(reply) != 0 {
+			return fmt.Errorf("empty %v poll: %v %v", kind, reply, err)
+		}
+		fmt.Printf("REPORT empty poll %v OK\n", kind)
+	}
+	q = &queue.TaskQueue{Name: "reporting-cancel"}
+	call, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: q.Name})
+		done <- err
+	}()
+	for {
+		r, err := client.DescribeTaskQueue(call, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_NEXUS})
+		if err != nil {
+			return err
+		}
+		for _, p := range r.Pollers {
+			if p.Identity == q.Name {
+				cancel()
+				if err := <-done; status.Code(err) != codes.Canceled {
+					return fmt.Errorf("cancel registered Nexus poll: %v", err)
+				}
+				fmt.Println("REPORT registered Nexus poll Canceled")
+				return nil
+			}
+		}
+		select {
+		case err := <-done:
+			return fmt.Errorf("Nexus poll ended before registration: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }

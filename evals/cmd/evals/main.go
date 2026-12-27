@@ -206,7 +206,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	env := &scenarios.Env{Cluster: c}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_gateway" && focus != "frontend_roles" && focus != "frontend_lifecycle" {
-		env, err = scenarios.SetupNamespace(ctx, c, namespace)
+		if focus == "frontend_reporting" {
+			// Reporting drives its own polls inside the trace window.
+			env, _, err = scenarios.SetupExternalApplication(ctx, c, namespace)
+		} else {
+			env, err = scenarios.SetupNamespace(ctx, c, namespace)
+		}
 		if err != nil {
 			return fmt.Errorf("set up scenarios: %w", err)
 		}
