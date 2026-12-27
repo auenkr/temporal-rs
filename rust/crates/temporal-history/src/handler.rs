@@ -5,6 +5,7 @@ pub(crate) mod dlq;
 mod nexus;
 mod replication;
 mod scheduler;
+mod system_nexus;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -257,6 +258,17 @@ macro_rules! workflow_methods {
                     workflow_status: response.workflow_status,
                     first_execution_run_id: response.first_execution_run_id,
                 }))
+            }
+
+            async fn start_nexus_operation(&self, request: Request<StartNexusOperationRequest>) -> std::result::Result<Response<StartNexusOperationResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, self.start_system_operation(input)).await.map(Response::new)
+            }
+
+            async fn cancel_nexus_operation(&self, request: Request<CancelNexusOperationRequest>) -> std::result::Result<Response<CancelNexusOperationResponse>, Status> {
+                let cancel = request.into_inner().request.unwrap_or_default();
+                system_nexus::validate_operation(&cancel.service, &cancel.operation)?;
+                Err(Status::unknown("handler error (NOT_IMPLEMENTED): not implemented"))
             }
 
             async fn complete_nexus_operation_chasm(&self, request: Request<CompleteNexusOperationChasmRequest>) -> std::result::Result<Response<CompleteNexusOperationChasmResponse>, Status> {

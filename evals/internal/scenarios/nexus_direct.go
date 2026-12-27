@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	operationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	"go.temporal.io/server/common"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/sdk"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -68,15 +69,21 @@ func NexusDirect() Scenario {
 		}
 		start := &historyservice.StartNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.StartOperationRequest{Service: service, Operation: operation, Payload: payload, RequestId: input.RequestId}}
 		cancel := &historyservice.CancelNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.CancelOperationRequest{Service: service, Operation: operation, OperationToken: "synthetic"}}
-		fmt.Println("system service", service)
-		for _, name := range []string{"MissingService", service} {
-			start.Request.Service, cancel.Request.Service = name, name
-			if name != service {
-				if _, err := client.StartNexusOperation(ctx, start); err == nil {
-					return fmt.Errorf("unexpected unknown service success")
+		for _, target := range [][2]string{{"MissingService", operation}, {service, "MissingOperation"}} {
+			start.Request.Service, cancel.Request.Service = target[0], target[0]
+			start.Request.Operation, cancel.Request.Operation = target[1], target[1]
+			_, startErr := client.StartNexusOperation(ctx, start)
+			_, cancelErr := client.CancelNexusOperation(ctx, cancel)
+			for _, callErr := range []error{startErr, cancelErr} {
+				if status.Code(callErr) != codes.Unknown || !strings.HasPrefix(status.Convert(callErr).Message(), "handler error (NOT_FOUND):") {
+					return fmt.Errorf("unknown system target: %v", callErr)
 				}
 			}
-			_, _ = client.CancelNexusOperation(ctx, cancel)
+		}
+		start.Request.Operation, cancel.Request.Operation = operation, operation
+		_, err = client.CancelNexusOperation(ctx, cancel)
+		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "handler error (NOT_IMPLEMENTED): not implemented" {
+			return fmt.Errorf("synchronous system cancellation: %v", err)
 		}
 		result, err := client.StartNexusOperation(ctx, start)
 		if err != nil {
@@ -87,9 +94,36 @@ func NexusDirect() Scenario {
 		if err := proto.Unmarshal(sync.GetPayload().GetData(), &response); err != nil || !response.Started || response.RunId == "" || len(sync.GetLinks()) != 1 {
 			return fmt.Errorf("invalid sync response: %v", err)
 		}
+		metadata := sync.Payload.Metadata
+		if string(metadata["encoding"]) != "binary/protobuf" || string(metadata["messageType"]) != string(response.ProtoReflect().Descriptor().FullName()) || string(metadata[commonnexus.SystemPayloadMetadataKey]) != "true" {
+			return fmt.Errorf("invalid system payload metadata")
+		}
+		event := response.GetSignalLink().GetWorkflowEvent()
+		if event.GetWorkflowId() != workflow || event.GetRunId() != response.RunId || event.GetNamespace() != env.Namespace || event.GetRequestIdRef().GetRequestId() != input.RequestId {
+			return fmt.Errorf("signal link does not identify the requested signal")
+		}
+		link := commonnexus.ConvertLinkWorkflowEventToNexusLink(event)
+		if sync.Links[0].Type != link.Type || sync.Links[0].Url != link.URL.String() {
+			return fmt.Errorf("Nexus link does not match signal link")
+		}
 		row, err := inspectRun(ctx, id, env.Client.GetWorkflow(ctx, workflow, response.RunId))
 		if err != nil || row.next != 4 {
 			return fmt.Errorf("persisted signal: next=%d %v", row.next, err)
+		}
+		history, err := env.Client.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: workflow, RunId: response.RunId},
+		})
+		if err != nil {
+			return err
+		}
+		signals := 0
+		for _, entry := range history.GetHistory().GetEvents() {
+			if signal := entry.GetWorkflowExecutionSignaledEventAttributes(); signal != nil && signal.SignalName == input.SignalName {
+				signals++
+			}
+		}
+		if signals != 1 {
+			return fmt.Errorf("expected one signal, got %d", signals)
 		}
 		return nil
 	}}
