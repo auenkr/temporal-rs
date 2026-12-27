@@ -64,7 +64,7 @@ def overlay(tmp):
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
     if active == "history_eager_peers":
-        text = text.replace("import (", 'import (\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
+        text = text.replace("import (", 'import (\n "go.temporal.io/api/serviceerror"\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
         fields = Path(__file__).with_name("history-eager.go.inc").read_text()
         trace = trace.replace("map[string]string", "map[string]any").replace("    f, e :=", fields + "    f, e :=")
     if active == 'scheduler_public_id_reuse':
