@@ -2,6 +2,7 @@ use temporal_chasm::path::{decode as names, encode as path};
 use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_persistence::manager::execution::ChasmNode;
 use temporal_persistence::serialization::encode;
+use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmComponentAttributes, ChasmNodeMetadata,
 };
@@ -132,7 +133,6 @@ impl MutableState {
                     if attrs != &component(generate_type_id("workflow.update"))
                         || update.has_unknown_fields()
                         || update.update_id != *id
-                        || update.rejection_failure.is_some()
                         || path(&parts, true)? != *key
                     {
                         return Err(unsupported());
@@ -169,16 +169,37 @@ impl MutableState {
         Ok(callbacks)
     }
 
-    pub(crate) fn update_attachment_type(&self, id: &str, request: &str) -> Result<Option<i32>> {
-        let Some(node) = self.chasm_nodes.get(&path(&["Updates", id], true)?) else {
-            return Ok(None);
+    pub(crate) fn callback_update(&self, id: &str) -> Result<Stored<UpdateState>> {
+        let node = self
+            .chasm_nodes
+            .get(&path(&["Updates", id], true)?)
+            .ok_or_else(unsupported)?;
+        Stored::from_blob(node.data.as_ref().ok_or_else(unsupported)?).map_err(invalid)
+    }
+
+    pub(crate) fn reject_update_callbacks(
+        &mut self,
+        id: &str,
+        failure: Option<&Failure>,
+    ) -> Result<()> {
+        if !self.settings.chasm_callbacks || !self.chasm_nodes.contains_key("Updates") {
+            return Ok(());
+        }
+        let key = path(&["Updates", id], true)?;
+        if !self.chasm_nodes.contains_key(&key) {
+            return Ok(());
+        }
+        let mut update = self.callback_update(id)?;
+        update.rejection_failure = failure.cloned();
+        let transition = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
         };
-        let update: Stored<UpdateState> =
-            Stored::from_blob(node.data.as_ref().ok_or_else(unsupported)?).map_err(invalid)?;
-        Ok(update
-            .callback_attachment_event_references
-            .get(request)
-            .map(|reference| reference.event_type))
+        let node = self.chasm_nodes.get_mut(&key).ok_or_else(unsupported)?;
+        node.data = Some(update.to_blob().map_err(invalid)?);
+        node.metadata.last_update_versioned_transition = Some(transition);
+        self.chasm_updates.insert(key);
+        self.schedule_update_callbacks(Some(id))
     }
 
     pub(crate) fn has_update_attachment(&self, id: &str, request: &str) -> Result<bool> {
@@ -324,14 +345,17 @@ impl MutableState {
 
     pub(in crate::workflow::mutable_state) fn schedule_update_callbacks(
         &mut self,
-        id: &str,
+        id: Option<&str>,
     ) -> Result<()> {
         if !self.chasm_nodes.contains_key("Updates") {
             return Ok(());
         }
         for (path, state) in self.checked_update_callbacks()? {
             let parts = names(&path)?;
-            if parts.len() != 4 || parts[1] != id || state.status() != CallbackStatus::Standby {
+            if parts.len() != 4
+                || id.is_some_and(|id| parts[1] != id)
+                || state.status() != CallbackStatus::Standby
+            {
                 continue;
             }
             let node = self.chasm_nodes[&path].clone();

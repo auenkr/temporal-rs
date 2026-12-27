@@ -151,7 +151,7 @@ impl MutableState {
         });
         self.set_update(update_id, value, None);
         self.cache_event(event);
-        self.schedule_update_callbacks(update_id)
+        self.schedule_update_callbacks(Some(update_id))
     }
 
     pub(in crate::workflow) fn updates_by_event(&self) -> Vec<(&str, &UpdateInfo)> {

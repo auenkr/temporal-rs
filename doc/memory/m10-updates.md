@@ -28,4 +28,6 @@ Actions 51921394006 on 04925aec passed `callback_handoff` for the Go control, se
 
 Full CI 51922150777 passed on f7548a75 after correcting the formatting and redundant clone reported by 51921167603.
 
+Paused follow-up on `t3/m10-terminal-update-callbacks` (ba797ede): unverified fixtures and implementation for validator rejection after Go reset and early closure. Go `RejectUpdate` only delivers for a persisted Update component; ordinary speculative rejection has no callback. Rejection carries no link or timestamps. Closure uses `AcceptedUpdateCompletedWorkflow` and the workflow close time without writing an update completion event. Resume by running focused `callback_handoff` and CI; 51929450016 was the pre-fix comparison and 51929624254 the initial CI, interrupted for Matching priority. Do not treat this as verified support.
+
 Scope: HTTP Nexus callbacks, not Nexus handler destinations. Unverified: failure payloads, retries of nested HTTP tasks, reset/reapply, and toggling registration after acceptance. Rejected updates with pre-existing callbacks and workflow closure without update completion are not implemented. No change to the default registration flag, workflow-only write restrictions or scheduler destination policy.

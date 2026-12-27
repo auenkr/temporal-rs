@@ -61,13 +61,21 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}
 		id := ns.GetNamespaceInfo().GetId()
 		if name == "callback_handoff" {
+			if err := rejectedUpdateCallback(ctx, env, id, original); err != nil {
+				return fmt.Errorf("reapplied rejection on %s: %w", original, err)
+			}
+			for _, next := range []string{original, cluster.Go} {
+				if err := updateCallbackHandoff(ctx, env, id, next, true); err != nil {
+					return fmt.Errorf("early closure by %s: %w", next, err)
+				}
+			}
 			for _, next := range []string{original, cluster.Go} {
 				if err := concurrentUpdateCallbacks(ctx, env, id, next); err != nil {
 					return fmt.Errorf("concurrent update takeover by %s: %w", next, err)
 				}
 			}
 			for _, next := range []string{original, cluster.Go} {
-				if err := updateCallbackHandoff(ctx, env, id, next); err != nil {
+				if err := updateCallbackHandoff(ctx, env, id, next, false); err != nil {
 					return fmt.Errorf("update callback takeover by %s: %w", next, err)
 				}
 			}
