@@ -22,6 +22,10 @@ import (
 const cancelReason = "standalone handoff"
 
 func cancelAttempt(ctx context.Context, env *Env, id string, attempt int) error {
+	return answerCancel(ctx, env, id, attempt, attempt < 3)
+}
+
+func answerCancel(ctx context.Context, env *Env, id string, attempt int, retry bool) error {
 	call, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	queue := "standalone-" + id
@@ -34,10 +38,10 @@ func cancelAttempt(ctx context.Context, env *Env, id string, attempt int) error 
 	}
 	input := task.GetRequest().GetCancelOperation()
 	if input.GetOperationToken() != "async-token" || input.GetService() != "completion" || input.GetOperation() != "capture" || task.GetRequest().GetHeader()["x-cancel-control"] != id {
-		return fmt.Errorf("wrong cancel attempt %d: %v", attempt, task.GetRequest())
+		return fmt.Errorf("wrong cancel attempt %d", attempt)
 	}
 	fmt.Printf("standalone cancellation attempt %d for %s\n", attempt, id)
-	if attempt < 3 {
+	if retry {
 		_, err = wf.RespondNexusTaskFailed(call, &workflowservice.RespondNexusTaskFailedRequest{
 			Namespace: env.Namespace, Identity: "cancel-control", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
 			Failure: &failurepb.Failure{Message: "retry cancellation", FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
