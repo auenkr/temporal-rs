@@ -429,6 +429,9 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
+	if os.Getenv("NATIVE_STREAM") == "true" {
+		return nativeStream(ctx, active, standby, name)
+	}
 	if os.Getenv("REPLICATION_POLL_LIVE") == "true" {
 		return liveReplicationPoll(ctx, active, standby, name, relay)
 	}
