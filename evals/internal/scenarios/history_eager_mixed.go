@@ -23,6 +23,15 @@ func eagerMixed(ctx context.Context, env *Env) error {
 		return err
 	}
 	defer e.Close()
+	batch := MixedSwap{env: e}
+	if err := batch.deliver(ctx); err != nil {
+		return err
+	}
+	return batch.finish(ctx, false)
+}
+
+func (batch *MixedSwap) deliver(ctx context.Context) error {
+	e := batch.env
 	queue := "eager-mixed-" + uuid.NewString()
 	workflowQueue := "wf-" + uuid.NewString()
 	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: workflowQueue}, "mixed")
@@ -63,13 +72,28 @@ func eagerMixed(ctx context.Context, env *Env) error {
 	if err != nil || middle.GetActivityId() != "middle" {
 		return fmt.Errorf("mixed fallback %q: %v", middle.GetActivityId(), err)
 	}
-	for _, task := range []*ws.PollActivityTaskQueueResponse{inline[0], middle, inline[1]} {
+	batch.workflow = w
+	batch.tasks = []*ws.PollActivityTaskQueueResponse{inline[0], middle, inline[1]}
+	for _, task := range batch.tasks {
 		if err := e.isFirstDelivery(run, task.GetWorkflowExecution(), task.GetAttempt()); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (batch *MixedSwap) finish(ctx context.Context, replay bool) error {
+	e, w := batch.env, batch.workflow
+	api := e.Client.WorkflowService()
+	for _, task := range batch.tasks {
 		if _, err := api.RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{
 			Namespace: e.Namespace, TaskToken: task.GetTaskToken(), Identity: "mixed",
 		}); err != nil {
+			return err
+		}
+	}
+	if replay {
+		if err := batch.rejectDuplicates(ctx); err != nil {
 			return err
 		}
 	}
@@ -80,9 +104,19 @@ func eagerMixed(ctx context.Context, env *Env) error {
 	if err != nil {
 		return err
 	}
+	if len(events) == 0 || events[len(events)-1].GetWorkflowExecutionCompletedEventAttributes() == nil {
+		return fmt.Errorf("mixed workflow did not close successfully")
+	}
+	scheduled := 0
 	starts := map[int64]int64{}
 	completed := map[int64]bool{}
 	for _, event := range events {
+		if attr := event.GetActivityTaskScheduledEventAttributes(); attr != nil {
+			if scheduled >= len(batch.tasks) || event.EventId != int64(5+scheduled) || attr.ActivityId != batch.tasks[scheduled].ActivityId {
+				return fmt.Errorf("unexpected mixed schedule %d", event.EventId)
+			}
+			scheduled++
+		}
 		if start := event.GetActivityTaskStartedEventAttributes(); start != nil {
 			id := start.ScheduledEventId
 			if id < 5 || id > 7 || starts[id] != 0 || start.Attempt != 1 {
@@ -97,6 +131,9 @@ func eagerMixed(ctx context.Context, env *Env) error {
 			}
 			completed[id] = true
 		}
+	}
+	if scheduled != 3 {
+		return fmt.Errorf("mixed schedules: %d", scheduled)
 	}
 	return equal("distinct completed activities", len(completed), 3)
 }

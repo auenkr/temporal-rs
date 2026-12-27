@@ -108,6 +108,12 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == s
   exit 0
 fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
+  if [[ ${EVALS_SCENARIO:-} == history_eager_mixed_swap ]]; then
+    run_candidate go_to_rust
+    run_candidate rust_to_go history
+    python3 scripts/history-eager-mixed-swap.py "$RESULTS"
+    exit 0
+  fi
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
     for owner in go rust; do
