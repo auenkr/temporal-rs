@@ -2,10 +2,11 @@
 use super::*;
 use a::ActivityExecutionStatus as Phase;
 use prost::Message;
+use temporal_common::enums::GoEnum;
 use temporal_proto::temporal::api::{
     activity::v1::{ActivityExecutionOutcome, activity_execution_outcome::Value},
-    enums::v1::RetryState,
-    failure::v1::{CanceledFailureInfo, Failure, failure::FailureInfo},
+    enums::v1::{RetryState, TimeoutType},
+    failure::v1::{CanceledFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo},
 };
 
 pub(crate) enum Update {
@@ -14,6 +15,7 @@ pub(crate) enum Update {
     Complete(Option<Payloads>, String),
     Fail(Option<Box<Failure>>, String),
     Cancel(Option<Payloads>, String),
+    Timeout(TimeoutType),
 }
 pub(crate) enum WriteResult {
     Applied,
@@ -32,6 +34,7 @@ use temporal_proto::temporal::server::{
     api::{
         persistence::v1::{
             ChasmComponentAttributes, ChasmNodeMetadata, ChasmVisibilityData,
+            chasm_component_attributes::Task as PureTask,
             chasm_node_metadata::Attributes,
         },
         token::v1::Task as Token,
@@ -41,6 +44,14 @@ use temporal_proto::temporal::server::{
 
 pub(crate) fn archetype() -> u32 {
     temporal_chasm::type_id::generate_type_id("activity.activity")
+}
+
+fn start_timer() -> u32 {
+    temporal_chasm::type_id::generate_type_id("activity.startToCloseTimer")
+}
+
+fn heartbeat_timer() -> u32 {
+    temporal_chasm::type_id::generate_type_id("activity.heartbeatTimer")
 }
 
 impl MutableState {
@@ -259,6 +270,11 @@ impl MutableState {
                 &sa,
             );
         }
+        if start.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1) {
+            let started = time_value(now.as_ref());
+            self.schedule_standalone_timer(start_timer(), started, start.start_to_close_timeout, 1)?;
+            self.schedule_standalone_timer(heartbeat_timer(), started, start.heartbeat_timeout, 1)?;
+        }
         Ok(wf::PollActivityTaskQueueResponse {
             task_token: token.encode_to_vec().into(),
             activity_id: key.workflow_id,
@@ -279,6 +295,122 @@ impl MutableState {
             propagated_nexus_serialization_context: start.propagated_nexus_serialization_context,
             ..Default::default()
         })
+    }
+
+    fn schedule_standalone_timer(
+        &mut self,
+        type_id: u32,
+        base: Time,
+        timeout: Option<prost_types::Duration>,
+        stamp: i32,
+    ) -> Result<()> {
+        let interval = crate::time::from_proto_duration(timeout.as_ref());
+        if interval <= Duration::ZERO {
+            return Ok(());
+        }
+        let due = crate::time::add(base, interval);
+        let transition = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        };
+        let data = if type_id == start_timer() {
+            a::StartToCloseTimeoutTask { stamp }.encode_to_vec()
+        } else {
+            a::HeartbeatTimeoutTask { stamp }.encode_to_vec()
+        };
+        let root = self
+            .chasm_nodes
+            .get_mut("")
+            .ok_or_else(|| Error::internal("missing activity root"))?;
+        root.metadata.last_update_versioned_transition = Some(transition);
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("invalid activity component"));
+        };
+        attrs.pure_tasks.retain(|task| task.type_id != type_id);
+        attrs.pure_tasks.push(PureTask {
+            type_id,
+            scheduled_time: Some(to_proto_timestamp(due)),
+            data: Some(DataBlob::proto3(data).into()),
+            versioned_transition: Some(transition),
+            versioned_transition_offset: if type_id == start_timer() { 1 } else { 2 },
+            physical_task_status: 1,
+            ..Default::default()
+        });
+        attrs
+            .pure_tasks
+            .sort_by_key(|task| time_value(task.scheduled_time.as_ref()));
+        self.chasm_updates.insert(String::new());
+        self.add_task(self.new_task(
+            due,
+            crate::tasks::TaskKind::ChasmPure {
+                archetype_id: archetype(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn expire_standalone(&mut self, fire: Time) -> Result<bool> {
+        if !self.is_running() {
+            return Ok(false);
+        }
+        let root: a::ActivityState = self.activity_data("")?;
+        if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
+            || !root.eager_execution_accepted
+            || !root.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1)
+        {
+            return Ok(false);
+        }
+        let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
+        let Some(Attributes::ComponentAttributes(attrs)) =
+            self.chasm_nodes[""].metadata.attributes.as_ref()
+        else {
+            return Err(Error::internal("invalid activity component"));
+        };
+        for task in &attrs.pure_tasks {
+            let due = time_value(task.scheduled_time.as_ref());
+            if due > fire {
+                break;
+            }
+            let Some(data) = task.data.as_ref() else {
+                continue;
+            };
+            let (kind, stamp) = if task.type_id == start_timer() {
+                let timer = a::StartToCloseTimeoutTask::decode(data.data.as_ref())
+                    .map_err(|err| Error::internal(err.to_string()))?;
+                (TimeoutType::StartToClose, timer.stamp)
+            } else if task.type_id == heartbeat_timer() {
+                let timer = a::HeartbeatTimeoutTask::decode(data.data.as_ref())
+                    .map_err(|err| Error::internal(err.to_string()))?;
+                (TimeoutType::Heartbeat, timer.stamp)
+            } else {
+                continue;
+            };
+            if stamp != attempt.stamp || attempt.started_time.is_none() || attempt.complete_time.is_some() {
+                continue;
+            }
+            if kind == TimeoutType::Heartbeat {
+                let info = self.standalone_info(false)?;
+                let base = time_value(attempt.started_time.as_ref())
+                    .max(time_value(info.last_heartbeat_time.as_ref()));
+                let interval = crate::time::from_proto_duration(root.heartbeat_timeout.as_ref());
+                if due < crate::time::add(base, interval) {
+                    continue;
+                }
+            }
+            if self.now() < due {
+                return Err(Error::unavailable("activity timeout not due"));
+            }
+            self.apply_standalone(
+                &Token {
+                    activity_attempt_stamp: attempt.started_stamp,
+                    attempt: attempt.count,
+                    ..Default::default()
+                },
+                Update::Timeout(kind),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(crate) fn standalone_info(&self, include: bool) -> Result<ActivityExecutionInfo> {
@@ -304,6 +436,10 @@ impl MutableState {
                 ActivityExecutionStatus::Completed,
                 PendingActivityState::Unspecified,
             ),
+            Phase::TimedOut => (
+                ActivityExecutionStatus::TimedOut,
+                PendingActivityState::Unspecified,
+            ),
             Phase::Failed => (
                 ActivityExecutionStatus::Failed,
                 PendingActivityState::Unspecified,
@@ -324,6 +460,7 @@ impl MutableState {
             close_time: self.execution_info.close_time,
             attempt: attempt.count,
             last_worker_identity: attempt.last_worker_identity,
+            last_failure: attempt.last_failure_details.and_then(|details| details.failure),
             last_started_time: attempt.started_time,
             schedule_time: root.schedule_time,
             execution_time: root.schedule_time,
@@ -410,10 +547,18 @@ impl MutableState {
                     None,
                     &a::ActivityHeartbeatState {
                         details,
-                        recorded_time: Some(to_proto_timestamp(self.now())),
+                        recorded_time: now,
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
+                if root.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1) {
+                    self.schedule_standalone_timer(
+                        heartbeat_timer(),
+                        time_value(now.as_ref()),
+                        root.heartbeat_timeout,
+                        attempt.stamp,
+                    )?;
+                }
                 return Ok(if root.status() == Phase::CancelRequested {
                     WriteResult::CancelRequested
                 } else {
@@ -430,6 +575,36 @@ impl MutableState {
                 root.status = Phase::CancelRequested as i32;
                 self.activity_node("", Some(archetype()), &root);
                 return Ok(WriteResult::Applied);
+            }
+            Update::Timeout(kind) => {
+                let failure = Failure {
+                    message: format!("activity {} timeout", kind.go_name()),
+                    failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                        timeout_type: kind as i32,
+                        last_heartbeat_details: self.standalone_info(true)?.heartbeat_details,
+                    })),
+                    ..Default::default()
+                };
+                let policy = root
+                    .retry_policy
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("missing timeout policy"))?;
+                outcome.retry_state = if root.status() == Phase::CancelRequested {
+                    RetryState::CancelRequested
+                } else if !crate::workflow::retry::is_retryable(
+                    Some(&failure),
+                    &policy.non_retryable_error_types,
+                ) {
+                    RetryState::NonRetryableFailure
+                } else {
+                    RetryState::MaximumAttemptsReached
+                } as i32;
+                attempt.complete_time = now;
+                attempt.last_failure_details = Some(a::activity_attempt_state::LastFailureDetails {
+                    time: now,
+                    failure: Some(failure),
+                });
+                (Phase::TimedOut, attempt.last_worker_identity.clone())
             }
             Update::Complete(output, identity) => {
                 outcome.variant = Some(Variant::Successful(Successful { output }));
@@ -478,6 +653,15 @@ impl MutableState {
         root.status = phase as i32;
         attempt.last_worker_identity = identity;
         self.activity_node("", Some(archetype()), &root);
+        if let Some(Attributes::ComponentAttributes(attrs)) = self
+            .chasm_nodes
+            .get_mut("")
+            .and_then(|node| node.metadata.attributes.as_mut())
+        {
+            attrs.pure_tasks.retain(|task| {
+                task.type_id != start_timer() && task.type_id != heartbeat_timer()
+            });
+        }
         self.activity_node("LastAttempt", None, &attempt);
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
