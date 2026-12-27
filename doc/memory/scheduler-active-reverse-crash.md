@@ -16,3 +16,18 @@ Actions run `52121480407`, job `161167134354`, passed on 2026-12-27 at `45063d95
 | Rust → Go | 30291 → 30425 | `443d96607ee24eccab52c33f32e2d44a` | `01a2b7e9-acb7-7bf5-b864-db2f6106118e` |
 
 Integrate the three scenario files on top of the active reverse migration base. The temporary Actions caller was removed; select `scheduler_to_workflow_active`, one iteration, in the existing eval workflow. No additional production change, deadline extension or application retry. One crash per direction; no claim about callback delivery, blocker completion, subsequent draining, or a tick during recovery. The idle-only scenarios were not rerun in this job.
+
+## Blocker completion and ordered drain after recovery
+
+`wip/m5-scheduler-reverse-crash-drain` extends `061e9a751`. Actions `52174989906`, job `161338742189`, artifact `evals` `18002591558` passed at `fecd370ba7bb6825521dfa5684b305ccf6e70483` with one iteration of `scheduler_to_workflow_active`. Integrate the net scenario delta and this note. The temporary workflow caller was removed. Earlier clean drain `52130828202` covered real callback delivery without the crash at source close. Here the existing active seed retains HasCallback=true without attaching a real callback. V1 WatchWorkflow drives the drain.
+
+All earlier export, rollback, opposite-owner recovery, input, replay and zero-target checks remain. The original V1 run scheduled long polls at events 8 and 19 for the exact first execution IDs of the blocker and first target. Complete the blocker and each target by polling its exact workflow task run and require successful results. Pinned Go 6f1263af uses nominal UTC seconds in target IDs. All four paths drained in enqueue order, with the later nominal timestamp first. PostgreSQL showed zero targets with the blocker open, one with target one open and exactly two after completion. The same single V1 run stayed current and the closed source root remained protobuf-equal.
+
+| Export and recovery | Retained V1 run | Target nominal times on 2026-12-27 UTC |
+| --- | --- | --- |
+| Go clean restart | `01a2b97a3191710598bc05d95e1bc6c8` | 21:48:36 then 21:48:35 |
+| Go → Rust crash, PID 30047 → 30203 | `01a2b97a727a7d0581eaaa5ccb6fed50` | 21:48:52 then 21:48:51 |
+| Rust clean restart | `f6c343a791944ee1a79e0a52978ae010` | 21:49:18 then 21:49:17 |
+| Rust → Go crash, PID 31044 → 31157 | `31333e9ac95044d6ac972951b2ca2c39` | 21:49:36 then 21:49:35 |
+
+Initial run `52173026585` drained Go's clean case but the final prefix query also selected its expected target executions. Use schedulerRoot with exact lookup after drain and count targets independently. No production changes, application write retries or deadline extensions. This verifies successful no-result completions, without a periodic tick or a second crash during the drain.
