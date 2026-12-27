@@ -1,0 +1,13 @@
+name: Eager activity replacement during heartbeat retry backoff
+on:
+  push:
+    branches: [t3/history-eager-retry-backoff-swap]
+    paths: ['evals/**', '.github/workflows/history-eager-retry-backoff.yml', '.github/workflows/history-delete.yml', 'rust/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_retry_backoff
