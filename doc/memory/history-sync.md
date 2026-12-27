@@ -31,3 +31,22 @@ Run 52047111101 passed both workflows but delivery timing differed. Go returned 
 Actions 52048103588 passed at 77b0722f9afe4e93474ac92f1099f94cc554cc44. Go job 160932411410 artifact 17951263132 and Rust receiver job 160932411597 artifact 17951197316 both returned attempt 2 on the first promoted poll. The original live token completed once. The stale first attempt was rejected while attempt 2 was running. All repeated completions returned NotFound. Neither promoted queue yielded another task. The retry queue was observed through at least six seconds past its stored deadline, then the other queue for another six seconds. Both histories and promoted database states passed.
 
 Timing remains unresolved. Go delivered 33.9615 seconds before the stored deadline and Rust 15.94 milliseconds after. Earlier readiness-gated run 52047671108 at a104a81ac returned early on both sides (within three seconds of failure). Do not infer deterministic backoff behavior from either observation. The timing value is diagnostic and does not gate the persistence and duplicate checks. The production changes also passed History and server Clippy and the focused shard test in 52047727298 before the last harness-only timing extension. Rust as initial sender, failback and transition-history replication are outside this fixture.
+
+### Retry clock and transfer eligibility
+
+Run namespace-smoke.yml with global_restore=true. Only standby History varies. The Go source and all peers use 6f1263af4e13f70502187053004d4680d582e043. Each job uses fresh databases. The fixture brackets the source failure RPC on the same runner and requires the persisted deadline minus 35s to fall within that window. Both databases must retain that deadline across promotion and the poll response must return it as CurrentAttemptScheduledTime. Compare StartedTime and client receipt separately. Timing relative to eligibility remains diagnostic.
+
+Actions 52049330504 at 970e49261be83b86718320813ec09a53caecacb8 used history_case=activity_failover. The delay occurs after both cells persist attempt 2 and before promotion. Actions 52049463217 at 68c283629259646c0a4b8fc1ad11f283ed89c07a used history_case=activity_stamp, enabling system.enableActivityRetryStampIncrement on the disposable fixture and requiring a one-step stamp increase on both cells. This revision also checks unchanged stamps in default mode. The default run predates that extra assertion.
+
+| Promotion | Standby History | Start offsets | Delivery offsets |
+| --- | --- | --- | --- |
+| Immediate | Go | -33.925s, -33.918s | -33.921s, -33.911s |
+| Immediate | Rust | +6.71ms, +6.41ms | +12.94ms, +15.44ms |
+| Delayed 12s | Go | -21.926s, -21.903s | -21.923s, -21.896s |
+| Delayed 12s | Rust | +6.90ms, +6.28ms | +13.76ms, +12.58ms |
+| Immediate, increment stamp | Go | +2.83ms, +3.74ms | +6.35ms, +8.68ms |
+| Immediate, increment stamp | Rust | +7.60ms, +6.86ms | +13.34ms, +14.05ms |
+
+All twelve successful observations passed heartbeat, superseded token, replay, exact history, final database and bounded duplicate checks. Immediate Rust job 160936376059 first failed before polling. Both Frontends saw version 2 but the held completion returned FailedPrecondition naming the old owner. Unchanged rerun 160949507978 passed. Keep this intermittent ownership failure separate from retry timing.
+
+Go transfer_queue_active_task_executor.go processActivityTask and Rust engine/activity.rs prepare_activity_transfer compare version and stamp without checking ScheduledTime. The standby paths can retire the original transfer when they see attempt 1 started. After failure, attempt 2 has no start and by default retains the stamp. A surviving transfer can therefore dispatch before the retry timer. The 12s shift and the stamp intervention support this explanation. Neither traces which task reached Matching or proves why a transfer survived. Earlier Rust early delivery also rules out assuming Rust always waits. No production change is justified to force early delivery or change the pinned default. For stronger attribution trace the original transfer and retry timer by run ID at dispatch.
