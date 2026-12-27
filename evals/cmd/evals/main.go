@@ -511,8 +511,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "scheduler_once" {
-		selected = scenarios.SchedulerOnce()
+	if name := os.Getenv("EVALS_SCENARIO"); name == "scheduler_once" || name == "scheduler_recurring" {
+		selected = scenarios.SchedulerOnce(name)
 		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_create" || os.Getenv("EVALS_SCENARIO") == "scheduler_restart" {
@@ -520,7 +520,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		iterations = 1
 	}
 	for _, scenario := range selected {
-		if scenario.Name == "scheduler_once_replay" || scenario.Name == "scheduler_replay" || strings.HasPrefix(scenario.Name, "scheduler_probe_") {
+		if scenario.Name == "scheduler_recurring_replay" || scenario.Name == "scheduler_once_replay" || scenario.Name == "scheduler_replay" || strings.HasPrefix(scenario.Name, "scheduler_probe_") {
 			started := time.Now()
 			if err := c.SwapHistory(ctx, impl["history"]); err != nil {
 				return err

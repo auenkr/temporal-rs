@@ -57,7 +57,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
     let Action::StartWorkflow(target) = schedule.action.as_ref()?.action.as_ref()?;
     if state.paused
         || !state.limited_actions
-        || !(0..=1).contains(&state.remaining_actions)
+        || state.remaining_actions < 0
         || duration.nanos != 0
         || !(5..=86400).contains(&duration.seconds)
         || interval.phase.unwrap_or_default() != Default::default()
@@ -86,11 +86,41 @@ pub fn fresh(schedule: &Schedule) -> bool {
         && schedule
             .state
             .as_ref()
-            .is_some_and(|v| v.remaining_actions == 1)
+            .is_some_and(|v| v.remaining_actions > 0)
 }
 
 fn invalid() -> ServiceError {
     ServiceError::failed_precondition("unsupported limited schedule state")
+}
+
+// The action count advances only after a durable start acknowledgement.
+// Derive the same boundary both before dispatch and when replaying a transfer.
+fn next_fire(s: &SchedulerState, period: i64) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
+    let info = s.info.as_ref().ok_or_else(invalid)?;
+    let created = info.create_time.ok_or_else(invalid)?;
+    let seconds = created
+        .seconds
+        .div_euclid(period)
+        .checked_add(info.action_count)
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(period))
+        .ok_or_else(invalid)?;
+    chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(invalid)
+}
+
+pub(super) fn upcoming(
+    s: &SchedulerState,
+    period: i64,
+) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
+    let state = s
+        .schedule
+        .as_ref()
+        .and_then(|v| v.state.as_ref())
+        .ok_or_else(invalid)?;
+    let first = next_fire(s, period)?;
+    Ok((0..state.remaining_actions.min(10))
+        .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
+        .collect())
 }
 
 fn start(
@@ -105,9 +135,10 @@ fn start(
         .ok_or_else(invalid)?;
     let ms = fire.timestamp_millis();
     let key = format!(
-        "{}-{}-1-{ms}-{ms}",
+        "{}-{}-{}-{ms}-{ms}",
         strconv::quote(&s.namespace_id),
-        strconv::quote(&s.schedule_id)
+        strconv::quote(&s.schedule_id),
+        s.info.as_ref().ok_or_else(invalid)?.action_count + 1
     );
     let at = Some(to_proto_timestamp(fire));
     Ok(BufferedStart {
@@ -142,26 +173,21 @@ pub(super) fn generate(
         return Ok(());
     }
     let i = ctx.data(inv)?;
-    if s.conflict_token != 1
+    let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
+    if count < 0
+        || s.conflict_token != count.checked_add(1).ok_or_else(invalid)?
         || !i.buffered_starts.is_empty()
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
     {
         return Err(invalid());
     }
-    let created = s
-        .info
-        .as_ref()
-        .and_then(|v| v.create_time)
-        .ok_or_else(invalid)?;
-    let fire =
-        chrono::DateTime::from_timestamp((created.seconds.div_euclid(period) + 1) * period, 0)
-            .ok_or_else(invalid)?;
+    let fire = next_fire(s, period)?;
     let now = ctx.now();
     if fire > now {
+        let future = upcoming(s, period)?;
         let generator = ctx.data_mut(g)?;
-        generator.last_processed_time = Some(created);
-        generator.future_action_times = vec![to_proto_timestamp(fire)];
+        generator.future_action_times = future;
         return ctx.add_task::<Generate>(g, TaskAttributes::at(fire), GeneratorTask::default());
     }
     if now.timestamp() - fire.timestamp() > 365 * 86400 {
@@ -169,12 +195,12 @@ pub(super) fn generate(
     }
     let b = start(s, fire)?;
     let s = ctx.data_mut(root)?;
-    s.conflict_token = 2;
+    s.conflict_token = s.conflict_token.checked_add(1).ok_or_else(invalid)?;
     s.schedule
         .as_mut()
         .and_then(|v| v.state.as_mut())
         .ok_or_else(invalid)?
-        .remaining_actions = 0;
+        .remaining_actions -= 1;
     let generator = ctx.data_mut(g)?;
     generator.last_processed_time = b.actual_time;
     generator.future_action_times.clear();
@@ -199,19 +225,12 @@ pub fn request(
     let [b] = i.buffered_starts.as_slice() else {
         return Err(invalid());
     };
-    let created = s
-        .info
-        .as_ref()
-        .and_then(|v| v.create_time)
-        .ok_or_else(invalid)?;
-    let fire =
-        chrono::DateTime::from_timestamp((created.seconds.div_euclid(period) + 1) * period, 0)
-            .ok_or_else(invalid)?;
+    let fire = next_fire(s, period)?;
     if s.closed
         || s.sentinel
         || s.workflow_migration.is_some()
-        || s.conflict_token != 2
-        || fresh(schedule)
+        || s.conflict_token < 2
+        || s.info.as_ref().ok_or_else(invalid)?.action_count != s.conflict_token - 2
         || s.namespace_id != ctx.execution_key().namespace_id
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()

@@ -61,13 +61,7 @@ pub fn record_successes(
             .as_ref()
             .and_then(|s| s.state.as_ref())
             .is_some_and(|s| {
-                s.paused
-                    || (s.remaining_actions == 0
-                        && scheduler
-                            .schedule
-                            .as_ref()
-                            .and_then(active::period)
-                            .is_some())
+                s.paused || scheduler.schedule.as_ref().and_then(active::period).is_some()
             })
     {
         return Err(ServiceError::failed_precondition(

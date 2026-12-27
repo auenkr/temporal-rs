@@ -20,14 +20,39 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// A private queue and one allowed action bound the number of disposable starts.
-func SchedulerOnce() []Scenario {
+// Use a private queue and a finite action budget for disposable targets.
+func SchedulerOnce(name string) []Scenario {
+	const period = 15 * time.Second
+	total := 1
+	if name == "scheduler_recurring" {
+		total = 3
+	}
 	id := "once-" + uuid.NewString()
-	var ns, run, target string
+	var ns, run string
+	runs := make([]string, total)
 	var request *workflowservice.CreateScheduleRequest
 	var fire time.Time
 	describe := func(ctx context.Context, env *Env) (*workflowservice.DescribeScheduleResponse, error) {
 		return env.Client.WorkflowService().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
+	}
+	targetID := func(at time.Time) string { return id + "-target-" + at.UTC().Format(time.RFC3339) }
+	recorded := func(ctx context.Context, count int) error {
+		scheduleRun, s, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		if scheduleRun != run || s.GetConflictToken() != int64(count+1) || s.GetSchedule().GetState().GetPaused() || s.GetSchedule().GetState().GetRemainingActions() != int64(total-count) || s.GetInfo().GetActionCount() != int64(count) || len(s.GetInfo().GetRecentActions()) != count {
+			return fmt.Errorf("waiting for %d recorded actions %s %v", count, scheduleRun, s)
+		}
+		for j, a := range s.Info.RecentActions {
+			at := fire.Add(time.Duration(j) * period)
+			rid := a.GetStartWorkflowResult().GetRunId()
+			if rid == "" || (runs[j] != "" && runs[j] != rid) || a.GetStartWorkflowResult().GetWorkflowId() != targetID(at) || !a.GetScheduleTime().AsTime().Equal(at) {
+				return fmt.Errorf("wrong action %v", a)
+			}
+			runs[j] = rid
+		}
+		return schedulerTargetCount(ctx, ns, id, count)
 	}
 	create := func(ctx context.Context, env *Env) error {
 		c := env.Client.WorkflowService()
@@ -40,7 +65,6 @@ func SchedulerOnce() []Scenario {
 		if err != nil {
 			return err
 		}
-		const period = 15 * time.Second
 		// Leave at least ten seconds before the first UTC boundary for the restart.
 		if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < 10*time.Second {
 			time.Sleep(wait + 100*time.Millisecond)
@@ -48,7 +72,7 @@ func SchedulerOnce() []Scenario {
 		request = &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: &schedulepb.Schedule{
 			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
-			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1},
+			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: int64(total)},
 			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "once"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, Input: input}}},
 		}}
 		created, err := c.CreateSchedule(ctx, request)
@@ -59,48 +83,26 @@ func SchedulerOnce() []Scenario {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(created.ConflictToken, []byte{1, 0, 0, 0, 0, 0, 0, 0}) || !bytes.Equal(d.ConflictToken, created.ConflictToken) || len(d.GetInfo().GetFutureActionTimes()) != 1 || !proto.Equal(d.GetSchedule().GetState(), request.Schedule.State) {
+		if !bytes.Equal(created.ConflictToken, []byte{1, 0, 0, 0, 0, 0, 0, 0}) || !bytes.Equal(d.ConflictToken, created.ConflictToken) || len(d.GetInfo().GetFutureActionTimes()) != total || !proto.Equal(d.GetSchedule().GetState(), request.Schedule.State) {
 			return fmt.Errorf("before fire: %v", d)
 		}
 		fire = d.Info.CreateTime.AsTime().Truncate(period).Add(period)
-		if !fire.Equal(d.Info.FutureActionTimes[0].AsTime()) {
-			return fmt.Errorf("unexpected fire time %v", d)
+		for j, at := range d.Info.FutureActionTimes {
+			if !fire.Add(time.Duration(j) * period).Equal(at.AsTime()) {
+				return fmt.Errorf("unexpected fire time %v", d)
+			}
 		}
-		target = id + "-target-" + fire.UTC().Format(time.RFC3339)
 		run, _, err = migrationRows(ctx, ns, id)
 		if err != nil || run == "" {
 			return fmt.Errorf("seed %s %v", run, err)
 		}
+		if total > 1 {
+			return eventually(ctx, 30*time.Second, func() error { return recorded(ctx, 1) })
+		}
 		return nil
 	}
-	verify := func(ctx context.Context, env *Env) error {
-		if request == nil || run == "" || !time.Now().Before(fire) {
-			return fmt.Errorf("replacement missed first boundary %v", fire)
-		}
-		w := worker.New(env.Client, id, worker.Options{})
-		w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "once"})
-		if err := w.Start(); err != nil {
-			return err
-		}
-		defer w.Stop()
-		var rid string
-		if err := eventually(ctx, 45*time.Second, func() error {
-			scheduleRun, s, err := schedulerRoot(ctx, ns, id, true)
-			if err != nil {
-				return err
-			}
-			if scheduleRun != run || s.GetConflictToken() != 2 || s.GetSchedule().GetState().GetPaused() || s.GetSchedule().GetState().GetRemainingActions() != 0 || s.GetInfo().GetActionCount() != 1 || len(s.GetInfo().GetRecentActions()) != 1 {
-				return fmt.Errorf("waiting for recorded action %s %v", scheduleRun, s)
-			}
-			a := s.Info.RecentActions[0]
-			rid = a.GetStartWorkflowResult().GetRunId()
-			if rid == "" || a.GetStartWorkflowResult().GetWorkflowId() != target || !a.GetScheduleTime().AsTime().Equal(fire) {
-				return fmt.Errorf("wrong action %v", a)
-			}
-			return singleSchedulerTarget(ctx, ns, id)
-		}); err != nil {
-			return err
-		}
+	check := func(ctx context.Context, env *Env, fire time.Time, rid string) error {
+		target := targetID(fire)
 		if err := wantResult(ctx, env.Client.GetWorkflow(ctx, target, rid), id+":"+target); err != nil {
 			return err
 		}
@@ -116,11 +118,31 @@ func SchedulerOnce() []Scenario {
 		if start.GetIdentity() != "temporal-scheduler-"+env.Namespace+"-"+id || start.GetTaskQueue().GetName() != id || !proto.Equal(start.GetInput(), request.Schedule.Action.GetStartWorkflow().Input) || dc.FromPayload(attrs["TemporalScheduledById"], &scheduledBy) != nil || scheduledBy != id || dc.FromPayload(attrs["TemporalScheduledStartTime"], &scheduledAt) != nil || !scheduledAt.Equal(fire) {
 			return fmt.Errorf("unexpected scheduled workflow history %v", start)
 		}
+		return nil
+	}
+	verify := func(ctx context.Context, env *Env) error {
+		if request == nil || run == "" || !time.Now().Before(fire.Add(time.Duration(total/2)*period)) {
+			return fmt.Errorf("replacement missed next boundary %v", fire)
+		}
+		w := worker.New(env.Client, id, worker.Options{})
+		w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "once"})
+		if err := w.Start(); err != nil {
+			return err
+		}
+		defer w.Stop()
 		if _, err := env.Client.WorkflowService().CreateSchedule(ctx, request); err != nil {
 			return err
 		}
+		if err := eventually(ctx, 60*time.Second, func() error { return recorded(ctx, total) }); err != nil {
+			return err
+		}
+		for j, rid := range runs {
+			if err := check(ctx, env, fire.Add(time.Duration(j)*period), rid); err != nil {
+				return err
+			}
+		}
 		// Observe the following boundary before asserting that the limit held.
-		if wait := time.Until(fire.Add(16 * time.Second)); wait > 0 {
+		if wait := time.Until(fire.Add(time.Duration(total)*period + time.Second)); wait > 0 {
 			time.Sleep(wait)
 		}
 		d, err := describe(ctx, env)
@@ -128,11 +150,16 @@ func SchedulerOnce() []Scenario {
 			return err
 		}
 		info := d.GetInfo()
-		if !bytes.Equal(d.ConflictToken, []byte{2, 0, 0, 0, 0, 0, 0, 0}) || info.GetActionCount() != 1 || len(info.GetFutureActionTimes()) != 0 || len(info.GetRecentActions()) != 1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != rid || len(info.GetRunningWorkflows()) != 0 || info.GetBufferSize() != 0 || d.GetSchedule().GetState().GetRemainingActions() != 0 || d.GetSchedule().GetState().GetPaused() {
+		if !bytes.Equal(d.ConflictToken, []byte{byte(total + 1), 0, 0, 0, 0, 0, 0, 0}) || info.GetActionCount() != int64(total) || len(info.GetFutureActionTimes()) != 0 || len(info.GetRecentActions()) != total || len(info.GetRunningWorkflows()) != 0 || info.GetBufferSize() != 0 || d.GetSchedule().GetState().GetRemainingActions() != 0 || d.GetSchedule().GetState().GetPaused() {
 			return fmt.Errorf("after replay %v", d)
 		}
-		fmt.Printf("single active schedule=%s target=%s run=%s token=2 actions=1 remaining=0\n", run, target, rid)
-		return singleSchedulerTarget(ctx, ns, id)
+		for j, a := range info.RecentActions {
+			if a.GetStartWorkflowResult().GetRunId() != runs[j] {
+				return fmt.Errorf("changed run %v", a)
+			}
+		}
+		fmt.Printf("active schedule=%s runs=%v token=%d actions=%d remaining=0\n", run, runs, total+1, total)
+		return recorded(ctx, total)
 	}
-	return []Scenario{{Name: "scheduler_once", Once: true, Run: create}, {Name: "scheduler_once_replay", Once: true, Run: verify}}
+	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify}}
 }

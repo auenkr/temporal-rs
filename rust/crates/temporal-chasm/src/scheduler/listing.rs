@@ -209,12 +209,7 @@ pub fn describe_hourly(
             .filter(|b| b.run_id.is_empty())
             .count() as i64;
         if fresh && info.future_action_times.is_empty() {
-            let mut next = info
-                .create_time
-                .ok_or_else(|| ServiceError::internal("missing schedule creation time"))?;
-            next.seconds = (next.seconds.div_euclid(period) + 1) * period;
-            next.nanos = 0;
-            info.future_action_times.push(next);
+            info.future_action_times = active::upcoming(s, period)?;
         }
     } else if info.future_action_times.is_empty() {
         let hour = ctx.now().timestamp().div_euclid(3600);

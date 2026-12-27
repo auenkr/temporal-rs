@@ -31,7 +31,8 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 
 
 probe = os.environ.get('EVALS_SCENARIO') == 'scheduler_restart'
-once = os.environ.get('EVALS_SCENARIO') == 'scheduler_once'
+active = os.environ.get('EVALS_SCENARIO')
+once = active in ('scheduler_once', 'scheduler_recurring')
 create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
 scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
@@ -96,7 +97,7 @@ def report(results):
             assert len(pids) == 7
             continue
         if once:
-            assert names == {'scheduler_once', 'scheduler_once_replay'}
+            assert names == {active, active + '_replay'}
         elif scheduler:
             assert names == ({'scheduler_create', 'scheduler_replay'} if create else {'scheduler_public_trace'})
         else:
@@ -106,7 +107,7 @@ def report(results):
         patches = 0
         if create:
             proofs = [json.loads((folder / name / 'history-baseline' / side / 'target.json').read_text())
-                      for name in (('scheduler_once', 'scheduler_once_replay') if once else ('scheduler_create', 'scheduler_replay'))]
+                      for name in ((active, active + '_replay') if once else ('scheduler_create', 'scheduler_replay'))]
             for service, entry in proofs[0]['services'].items():
                 assert entry['pid'] == run['services'][service]['pid']
                 assert (entry['pid'] != proofs[1]['services'][service]['pid']) == (service == 'history')
