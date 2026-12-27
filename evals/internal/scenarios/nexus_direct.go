@@ -208,7 +208,7 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 		return err
 	}
 	for _, target := range []struct{ service, operation, message string }{
-		{"completion", "capture", "handler error (NOT_FOUND): service completion not found"},
+		{"completion", "capture", "handler error (NOT_FOUND): service \"completion\" not found"},
 		{workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName, "SignalWithStartWorkflowExecution", "handler error (NOT_IMPLEMENTED): not implemented"},
 	} {
 		for range 2 {
