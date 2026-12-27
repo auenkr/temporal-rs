@@ -21,7 +21,9 @@ fn failure(error: Error, index: usize, started: bool) -> Error {
     let message = format!("MultiOperation could not be executed: {operation} failed: {cause}");
     let mut errors = vec![None, None];
     if !started {
-        errors[1 - index] = Some(ServiceError::multi_operation_aborted("Operation was aborted."));
+        errors[1 - index] = Some(ServiceError::multi_operation_aborted(
+            "Operation was aborted.",
+        ));
     }
     errors[index] = Some(cause);
     ServiceError::multi_operation_execution(message, errors).into()
@@ -82,11 +84,16 @@ impl WorkflowApi {
         if start.namespace_id != input.namespace_id
             || update.namespace_id != input.namespace_id
             || request.workflow_id != *workflow_id
-            || update_request.workflow_execution.as_ref().is_none_or(|execution| {
-                execution.workflow_id != *workflow_id || !execution.run_id.is_empty()
-            })
+            || update_request
+                .workflow_execution
+                .as_ref()
+                .is_none_or(|execution| {
+                    execution.workflow_id != *workflow_id || !execution.run_id.is_empty()
+                })
         {
-            return Err(Error::invalid_argument("inconsistent multi-operation target"));
+            return Err(Error::invalid_argument(
+                "inconsistent multi-operation target",
+            ));
         }
         let id = update_request
             .request
@@ -114,29 +121,50 @@ impl WorkflowApi {
                 let mut lease = self.request_lease(&shard, key).await.map_err(start_error)?;
                 let events = loader(shard.as_ref());
                 let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
-                let known = registry.find(&StoredUpdates { state, events: &events }, id).await;
+                let known = registry
+                    .find(
+                        &StoredUpdates {
+                            state,
+                            events: &events,
+                        },
+                        id,
+                    )
+                    .await;
                 let completed = known.as_ref().is_some_and(|update| update.is_completed());
-                if completed || state.is_running() && (known.is_some()
-                    || state.execution_state().create_request_id == request.request_id
-                    || request.workflow_id_conflict_policy() == Conflict::UseExisting)
+                if completed
+                    || state.is_running()
+                        && (known.is_some()
+                            || state.execution_state().create_request_id == request.request_id
+                            || request.workflow_id_conflict_policy() == Conflict::UseExisting)
                 {
                     let result = api::StartWorkflowExecutionResponse {
                         clock: Some(shard.new_vector_clock()?),
-                        link: (!completed).then(|| event_link(namespace.name(), workflow_id, &current.run_id)),
+                        link: (!completed)
+                            .then(|| event_link(namespace.name(), workflow_id, &current.run_id)),
                         run_id: current.run_id,
                         status: state.execution_state().status,
                         ..Default::default()
                     };
                     pointer.release()?;
-                    let updated = self.update_locked(&shard, lease, update_request, client).await.map_err(update_error)?;
+                    let updated = self
+                        .update_locked(&shard, lease, update_request, client)
+                        .await
+                        .map_err(update_error)?;
                     return Ok(response(result, updated));
                 }
-                self.prepare_start(namespace.name(), request).map_err(start_error)?;
+                self.prepare_start(namespace.name(), request)
+                    .map_err(start_error)?;
                 let record = current_record(state);
-                let policy = self.resolve_duplicate(
-                    shard.now(), namespace.name(), workflow_id, &record,
-                    request.workflow_id_reuse_policy(), request.workflow_id_conflict_policy(),
-                ).map_err(start_error)?;
+                let policy = self
+                    .resolve_duplicate(
+                        shard.now(),
+                        namespace.name(),
+                        workflow_id,
+                        &record,
+                        request.workflow_id_reuse_policy(),
+                        request.workflow_id_conflict_policy(),
+                    )
+                    .map_err(start_error)?;
                 match policy {
                     Duplicate::Terminate => replacement = Some(lease),
                     Duplicate::Follow => {
@@ -145,34 +173,66 @@ impl WorkflowApi {
                         previous = Some((current.run_id, version));
                         lease.release()?;
                     }
-                    Duplicate::UseExisting => return Err(start_error(Error::unavailable("Workflow was not started"))),
+                    Duplicate::UseExisting => {
+                        return Err(start_error(Error::unavailable("Workflow was not started")));
+                    }
                 }
             }
             Err(error) if is_not_found(&error) => {
-                self.prepare_start(namespace.name(), request).map_err(start_error)?;
+                self.prepare_start(namespace.name(), request)
+                    .map_err(start_error)?;
             }
             Err(error) => return Err(start_error(error)),
         }
         let run_id = Uuid::new_v4().to_string();
-        let state = self.new_run(&shard, &namespace, &start, &run_id, None).map_err(start_error)?;
-        let mut lease = self.cache.acquire(state.workflow_key(), workflow_archetype_id(), Priority::High).await.map_err(start_error)?;
+        let state = self
+            .new_run(&shard, &namespace, &start, &run_id, None)
+            .map_err(start_error)?;
+        let mut lease = self
+            .cache
+            .acquire(
+                state.workflow_key(),
+                workflow_archetype_id(),
+                Priority::High,
+            )
+            .await
+            .map_err(start_error)?;
         lease.install(state).map_err(start_error)?;
-        let (lease, pending) = self.prepare_update(shard.as_ref(), lease, update_request).await.map_err(update_error)?;
+        let (lease, pending) = self
+            .prepare_update(shard.as_ref(), lease, update_request)
+            .await
+            .map_err(update_error)?;
         if let Some(current) = replacement {
-            self.replace_locked(&shard, current, &namespace, &run_id, Write::Replace(Box::new(lease))).await.map_err(start_error)?;
+            self.replace_locked(
+                &shard,
+                current,
+                &namespace,
+                &run_id,
+                Write::Replace(Box::new(lease)),
+            )
+            .await
+            .map_err(start_error)?;
         } else {
-            Self::create_locked(&shard, lease, previous.as_ref()).await.map_err(start_error)?;
+            Self::create_locked(&shard, lease, previous.as_ref())
+                .await
+                .map_err(start_error)?;
         }
         pointer.release()?;
-        let updated = self.finish_update(shard.as_ref(), pending, client).await.map_err(|error| failure(error, 1, true))?;
-        Ok(response(api::StartWorkflowExecutionResponse {
-            clock: Some(shard.new_vector_clock()?),
-            link: Some(event_link(namespace.name(), workflow_id, &run_id)),
-            first_execution_run_id: run_id.clone(),
-            run_id,
-            started: true,
-            status: Status::Running as i32,
-            ..Default::default()
-        }, updated))
+        let updated = self
+            .finish_update(shard.as_ref(), pending, client)
+            .await
+            .map_err(|error| failure(error, 1, true))?;
+        Ok(response(
+            api::StartWorkflowExecutionResponse {
+                clock: Some(shard.new_vector_clock()?),
+                link: Some(event_link(namespace.name(), workflow_id, &run_id)),
+                first_execution_run_id: run_id.clone(),
+                run_id,
+                started: true,
+                status: Status::Running as i32,
+                ..Default::default()
+            },
+            updated,
+        ))
     }
 }

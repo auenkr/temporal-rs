@@ -116,7 +116,9 @@ impl WorkflowApi {
         let update = (outbound.info.path.len() == 4)
             .then(|| state.callback_update(&outbound.info.path[1]))
             .transpose()?;
-        let rejection = update.as_ref().and_then(|data| data.rejection_failure.as_ref());
+        let rejection = update
+            .as_ref()
+            .and_then(|data| data.rejection_failure.as_ref());
         let event = if rejection.is_some() {
             None
         } else if update.is_some() {
@@ -232,11 +234,15 @@ impl WorkflowApi {
         };
         let invocation = CallbackInvocation {
             internal,
-            link: rejection.is_none().then_some(temporal_proto::temporal::api::common::v1::Link {
-                variant: Some(
-                    temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link),
-                ),
-            }),
+            link: rejection
+                .is_none()
+                .then_some(temporal_proto::temporal::api::common::v1::Link {
+                    variant: Some(
+                        temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(
+                            link,
+                        ),
+                    ),
+                }),
             failure,
             start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
             close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),

@@ -21,6 +21,20 @@ use temporal_dynamicconfig::keys;
 
 mod multi;
 
+fn update_identity(input: &public::UpdateWorkflowExecutionRequest) -> Result<(&UpdateRequest, &str)> {
+    let request = input
+        .request
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("missing update"))?;
+    let id = request
+        .meta
+        .as_ref()
+        .map(|meta| meta.update_id.as_str())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::invalid_argument("missing update ID"))?;
+    Ok((request, id))
+}
+
 struct PendingUpdate {
     update: Arc<Update>,
     reference: UpdateRef,
@@ -263,6 +277,7 @@ impl WorkflowApi {
             .request
             .ok_or_else(|| Error::invalid_argument("missing update request"))?;
         let key = key(req.namespace_id, input.workflow_execution.clone())?;
+        update_identity(&input)?;
         let shard = self.shard()?;
         let lease = self.request_lease(&shard, key).await?;
         self.update_locked(&shard, lease, input, client).await
@@ -274,17 +289,10 @@ impl WorkflowApi {
         mut lease: Lease,
         input: public::UpdateWorkflowExecutionRequest,
     ) -> Result<(Lease, PendingUpdate)> {
-        let request = input
-            .request
-            .ok_or_else(|| Error::invalid_argument("missing update"))?;
-        let id = request
-            .meta
-            .as_ref()
-            .map(|m| m.update_id.as_str())
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| Error::invalid_argument("missing update ID"))?;
+        let (request, id) = update_identity(&input)?;
         let stage = input
             .wait_policy
+            .as_ref()
             .map_or(Stage::Completed, |p| p.lifecycle_stage());
         let events = loader(shard);
         let (state, registry) = self.update_registry(&mut lease, shard, &events);
@@ -306,7 +314,7 @@ impl WorkflowApi {
             update_id: id.to_owned(),
         };
         let normal_queue = state.execution_info().task_queue.clone();
-        let (update, task, written) = match admit(state, registry, &events, id, &request).await {
+        let (update, task, written) = match admit(state, registry, &events, id, request).await {
             Ok(admitted) => admitted,
             Err(error) => {
                 // Any other error drops the workflow from the cache, and its updates with it.
@@ -316,9 +324,18 @@ impl WorkflowApi {
                 return Err(error);
             }
         };
-        Ok((lease, PendingUpdate {
-            update, reference, stage, timeout, task, normal_queue, written,
-        }))
+        Ok((
+            lease,
+            PendingUpdate {
+                update,
+                reference,
+                stage,
+                timeout,
+                task,
+                normal_queue,
+                written,
+            },
+        ))
     }
 
     async fn update_locked(
@@ -343,7 +360,15 @@ impl WorkflowApi {
         pending: PendingUpdate,
         client: &dyn MatchingService,
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
-        let PendingUpdate { update, reference, stage, timeout, task, normal_queue, .. } = pending;
+        let PendingUpdate {
+            update,
+            reference,
+            stage,
+            timeout,
+            task,
+            normal_queue,
+            ..
+        } = pending;
         if let Some(task) = task {
             self.dispatch_speculative(shard, client, task, normal_queue)
                 .await;
