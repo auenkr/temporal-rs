@@ -1755,3 +1755,34 @@ harmless duplicate. No Rust discrepancy was observed. The race accepts
 only outcomes consistent with one of the two ordered controls. A caller
 barrier cannot force a specific server order. This covers paused imports
 and direct History calls, not active schedules or public dual-stack routing.
+
+### Public stale deletes through Go Frontend after ID reuse
+
+Actions 52106115145 passed at `c51f0b431e2f68d9877d961af4f959fb20b57054`
+with default Rust server features and pinned Go 6f1263af4. Run 52106056760
+was superseded before trials to remove an unintended optional build feature.
+Dispatch `scheduler_public_id_reuse` with history_trace=true, one iteration,
+Go Frontend, Matching and Worker and Rust History. Imports still use the
+direct paused migration RPC. Both initial delete and one identical replay
+use the public Go Frontend with client retries disabled. No deadline change.
+
+|Replay ordering|Public result on both|History on both|Current replacement|
+|---|---|---|---|
+|Before reuse|NotFound for legacy scheduler workflow|FailedPrecondition, schedule closed|open, paused|
+|After competing imports|OK|OK|closed|
+|Concurrent with reuse, observed|OK|OK|closed|
+
+Each side had exactly six connected Frontend-to-History scheduler deletes
+at 127.0.0.1:7234, two per ID. In the after control, one import succeeded
+and one returned AlreadyExists. The winning run was open before replay
+and closed afterward. A stale public delete can therefore close a replacement
+under the same ID. Every case retained exactly two scheduler executions,
+the unchanged original closed root and the replacement as current, with
+zero actions and no target rows. The race also permits the before ordering
+only when the public error, internal status and open replacement agree.
+The barrier does not force server ordering. No legacy schedule was created.
+
+Artifact 17974904007 contains history-peers/{go,rust}/calls.jsonl, service
+proofs, before.json, after.json and race.json mapping the IDs to outcomes.
+Per-ID TSV snapshots store business ID, run ID, current run ID and hex root
+protobuf. The boolean filename suffix denotes replacement closure.
