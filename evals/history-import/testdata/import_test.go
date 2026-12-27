@@ -662,11 +662,52 @@ func TestHistoryImport(t *testing.T) {
 	}
 	// An omitted run ID resolves current only when opening a traversal.
 	// Keep the original wire bytes so a restart cannot refresh the cursor.
+	public := service
+	publicLabel := "go"
+	withRustFrontend := func(phase string, compare func()) {
+		t.Helper()
+		if first == cluster.Go && second == cluster.Go {
+			return
+		}
+		// Keep the original Go Frontend alive for History membership checks.
+		// Stop the extra listener before the next membership convergence check.
+		check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
+		extra := &restoreCluster{name: "active", config: config, env: append(environment[:len(environment):len(environment)],
+			"FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")}
+		process, err := extra.launch(ctx, binaries[cluster.Rust], "reverse-"+phase, "frontend")
+		check(err)
+		defer func() { check(stopRestoreServer(process)) }()
+		conn, err := grpc.NewClient("passthrough:///127.0.0.1:9233", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		check(err)
+		defer conn.Close()
+		public, publicLabel = wf.NewWorkflowServiceClient(conn), "rust"
+		defer func() { public, publicLabel = service, "go" }()
+		compare()
+	}
 	implicitPage := func(run *commonpb.WorkflowExecution, token []byte) (*wf.GetWorkflowExecutionHistoryReverseResponse, error) {
-		out, err := host.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
-			NamespaceId: ns, Request: &wf.GetWorkflowExecutionHistoryReverseRequest{Namespace: name, Execution: run, MaximumPageSize: 1, NextPageToken: token},
+		t.Helper()
+		req := &wf.GetWorkflowExecutionHistoryReverseRequest{Namespace: name, Execution: run, MaximumPageSize: 1, NextPageToken: token}
+		out, directErr := host.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: ns, Request: req,
 		})
-		return out.GetResponse(), err
+		// A live Frontend may still be reconnecting to the replaced History.
+		wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		var remote peer.Peer
+		page, err := public.GetWorkflowExecutionHistoryReverse(wait, req, grpc.Peer(&remote))
+		for status.Code(err) == codes.Unavailable && wait.Err() == nil {
+			time.Sleep(250 * time.Millisecond)
+			page, err = public.GetWorkflowExecutionHistoryReverse(wait, req, grpc.Peer(&remote))
+		}
+		address := cluster.FrontendAddress
+		if publicLabel == "rust" {
+			address = "127.0.0.1:9233"
+		}
+		if remote.Addr == nil || remote.Addr.String() != address || status.Code(err) != status.Code(directErr) || status.Convert(err).Message() != status.Convert(directErr).Message() || !proto.Equal(page, out.GetResponse()) {
+			t.Fatalf("%s Frontend peer=%v page=%v err=%v, direct page=%v err=%v", publicLabel, remote.Addr, page, err, out.GetResponse(), directErr)
+		}
+		t.Logf("paired %s Frontend %s implicit=%t continuation=%t status=%s", publicLabel, address, run.RunId == "", len(token) != 0, status.Code(err))
+		return page, err
 	}
 	openCurrent := func(owner *commonpb.WorkflowExecution, version int64) []byte {
 		t.Helper()
@@ -717,6 +758,7 @@ func TestHistoryImport(t *testing.T) {
 		commit(request.Token)
 		if version == 11 && tied != nil {
 			checkTakeover(target)
+			withRustFrontend("commit", func() { checkTakeover(target) })
 			// Exercise the committing reader too, especially Rust reading
 			// the three physical copies of node 4 left by Go.
 			currentRun(target, version)
@@ -826,6 +868,11 @@ func TestHistoryImport(t *testing.T) {
 	}
 	incumbent = create(1, true)
 	oldCursor = openCurrent(incumbent, 1)
+	withRustFrontend("initial", func() {
+		if !bytes.Equal(oldCursor, openCurrent(incumbent, 1)) {
+			t.Fatal("public Frontends returned different original cursors")
+		}
+	})
 	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
 	tied = create(1, false)
@@ -836,6 +883,7 @@ func TestHistoryImport(t *testing.T) {
 	}
 	winner := create(11, true)
 	checkTakeover(winner)
+	withRustFrontend("restart", func() { checkTakeover(winner) })
 	reverse(tied, beforeRetry)
 	reverse(tied, beforeTakeover)
 	reverse(tied, reverseCursor{})
