@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,21 +31,33 @@ type retiredActivity struct {
 }
 
 func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) (*persistence.TaskInfo, error) {
-	row, err := chainSQL(ctx, queue, `SELECT encode(data,'hex') FROM (
- SELECT task_queue_id,data FROM tasks UNION ALL SELECT task_queue_id,data FROM tasks_v2
+	row, err := chainSQL(ctx, queue, `SELECT store || ':' || encode(task_queue_id,'hex') || ':' || task_id,encode(data,'hex') FROM (
+ SELECT 'priority' AS store,task_queue_id,task_id,data FROM tasks UNION ALL SELECT 'fair',task_queue_id,task_id,data FROM tasks_v2
 ) q WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0;`)
 	if err != nil {
 		return nil, err
 	}
-	data, err := hex.DecodeString(row)
-	var task persistence.AllocatedTaskInfo
-	var ref persistence.ChasmComponentRef
-	if err != nil || proto.Unmarshal(data, &task) != nil || task.GetData().GetStamp() != 1 ||
-		proto.Unmarshal(task.GetData().GetComponentRef(), &ref) != nil || ref.GetNamespaceId() == "" || ref.GetNamespaceId() != task.GetData().GetNamespaceId() ||
-		ref.GetRunId() != query.RunId || ref.GetBusinessId() != query.ActivityId || len(ref.GetComponentPath()) != 0 {
-		return nil, fmt.Errorf("wrong durable task for %s: %v", query.RunId, &task)
+	var found *persistence.TaskInfo
+	entries := strings.Fields(row)
+	for _, entry := range entries {
+		key, encoded, ok := strings.Cut(entry, "|")
+		data, err := hex.DecodeString(encoded)
+		var task persistence.AllocatedTaskInfo
+		var ref persistence.ChasmComponentRef
+		if !ok || err != nil || proto.Unmarshal(data, &task) != nil || proto.Unmarshal(task.GetData().GetComponentRef(), &ref) != nil {
+			return nil, fmt.Errorf("malformed durable row queue=%s run=%s key=%s", queue, query.RunId, key)
+		}
+		found = task.GetData()
+		fmt.Printf("reuse queue=%s rows=%d key=%s want=%s ref=%v stamp=%d namespace=%s\n", queue, len(entries), key, query.RunId, &ref, found.GetStamp(), found.GetNamespaceId())
+		if found.GetStamp() != 1 || ref.GetNamespaceId() == "" || ref.GetNamespaceId() != found.GetNamespaceId() ||
+			ref.GetRunId() != query.RunId || ref.GetBusinessId() != query.ActivityId || len(ref.GetComponentPath()) != 0 {
+			return nil, fmt.Errorf("wrong durable task queue=%s want=%s ref=%v stamp=%d namespace=%s", queue, query.RunId, &ref, found.GetStamp(), found.GetNamespaceId())
+		}
 	}
-	return task.GetData(), nil
+	if len(entries) != 1 {
+		return nil, fmt.Errorf("queue=%s run=%s expected one durable task, got %d", queue, query.RunId, len(entries))
+	}
+	return found, nil
 }
 
 func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.StartActivityExecutionRequest) (*retiredActivity, error) {
