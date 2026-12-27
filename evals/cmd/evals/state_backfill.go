@@ -1,0 +1,195 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	replication "go.temporal.io/api/replication/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	versions "go.temporal.io/server/api/history/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || relay == nil || len(standby.peers) != 2 {
+		return fmt.Errorf("requires isolated Actions standby")
+	}
+	desc, err := active.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	ns := desc.NamespaceInfo.Id
+	var clients []hs.HistoryServiceClient
+	for _, addr := range []string{"127.0.0.1:7234", "127.0.0.1:8234"} {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		clients = append(clients, hs.NewHistoryServiceClient(conn))
+	}
+	source, target := clients[0], clients[1]
+	read := func(ctx context.Context, client hs.HistoryServiceClient, run *common.WorkflowExecution) (*pb.WorkflowMutableState, error) {
+		resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: run})
+		return resp.GetDatabaseMutableState(), err
+	}
+	start := func() (*common.WorkflowExecution, error) {
+		req := smokeStartRequest(name)
+		req.WorkflowId = shardOnePrefixed(ns, "snapshot-")
+		resp, err := active.workflow.StartWorkflowExecution(ctx, req)
+		return &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: resp.GetRunId()}, err
+	}
+	closeRun := func(run *common.WorkflowExecution) error {
+		_, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "source close"})
+		return err
+	}
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	first, err := start()
+	if err != nil {
+		return err
+	}
+	if err := closeRun(first); err != nil {
+		return err
+	}
+	firstHistory, err := fullLocalHistory(local, active.workflow, name, first)
+	if err != nil || len(firstHistory.GetEvents()) != 3 {
+		return fmt.Errorf("first history %v: %v", firstHistory, err)
+	}
+	firstState, err := read(ctx, source, first)
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "confirmed missing before direct replication", func(ctx context.Context) error {
+		_, err := read(ctx, target, first)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected NotFound: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	send := func(state *pb.WorkflowMutableState) error {
+		call, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, err := target.ReplicateWorkflowState(call, &hs.ReplicateWorkflowStateRequest{NamespaceId: ns, WorkflowState: state, RemoteCluster: active.name, IsForceReplication: true, IsCloseTransferTaskAcked: true})
+		fmt.Printf("direct snapshot %s status=%v\n", state.ExecutionState.RunId, err)
+		return err
+	}
+	verify := func(run *common.WorkflowExecution, want *history.History, count int) error {
+		state, err := read(ctx, target, run)
+		if err != nil {
+			return err
+		}
+		histories := state.ExecutionInfo.VersionHistories
+		fmt.Printf("stored %s branches=%d next=%d transitions=%v\n", run.RunId, len(histories.Histories), state.NextEventId, state.ExecutionInfo.TransitionHistory)
+		if len(histories.Histories) != count || state.NextEventId != 4 || state.ExecutionState.Status != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+			return fmt.Errorf("unexpected persisted state %v", histories)
+		}
+		got, err := fullLocalHistory(local, standby.workflow, name, run)
+		if err != nil || !proto.Equal(got, want) {
+			return fmt.Errorf("standby events %v want %v: %v", got, want, err)
+		}
+		return nil
+	}
+	for range 2 {
+		if err := send(firstState); err != nil {
+			return err
+		}
+		if err := verify(first, firstHistory, 1); err != nil {
+			return err
+		}
+	}
+	if relay.stateReads.Load() == 0 {
+		return fmt.Errorf("no remote Admin reads")
+	}
+	fork, err := start()
+	if err != nil {
+		return err
+	}
+	prefix, err := fullLocalHistory(local, active.workflow, name, fork)
+	if err != nil || len(prefix.GetEvents()) != 2 {
+		return fmt.Errorf("missing prefix: %v", err)
+	}
+	loser := proto.Clone(firstHistory.Events[2]).(*history.HistoryEvent)
+	loser.GetWorkflowExecutionTerminatedEventAttributes().Reason = "old owner close"
+	for _, batch := range [][]*history.HistoryEvent{prefix.Events, {loser}} {
+		raw, err := proto.Marshal(&history.History{Events: batch})
+		if err != nil {
+			return err
+		}
+		_, err = target.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: fork, VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: batch[len(batch)-1].EventId, Version: 1}}, Events: &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: raw}})
+		if err != nil {
+			return fmt.Errorf("seed branch: %w", err)
+		}
+	}
+	prior := &history.History{Events: append(prefix.Events, loser)}
+	if err := verify(fork, prior, 1); err != nil {
+		return err
+	}
+	for index, owner := range []*restoreCluster{standby, active} {
+		_, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: owner.name}})
+		if err != nil {
+			return err
+		}
+		for _, cell := range []*restoreCluster{active, standby} {
+			if err := awaitRestore(ctx, "owner "+owner.name, func(ctx context.Context) error {
+				state, err := cell.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil || state.GetFailoverVersion() != []int64{2, 11}[index] {
+					return fmt.Errorf("failover: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := closeRun(fork); err != nil {
+		return err
+	}
+	winner, err := fullLocalHistory(local, active.workflow, name, fork)
+	if err != nil || len(winner.GetEvents()) != 3 || winner.Events[2].Version != 11 {
+		return fmt.Errorf("unexpected winner %v: %v", winner, err)
+	}
+	snapshot, err := read(ctx, source, fork)
+	if err != nil {
+		return err
+	}
+	snapshot.ExecutionInfo.TransitionHistory = []*pb.VersionedTransition{{NamespaceFailoverVersion: 11, TransitionCount: 3}}
+	for range 2 {
+		if err := send(snapshot); err != nil {
+			return err
+		}
+		if err := verify(fork, winner, 2); err != nil {
+			return err
+		}
+	}
+	if err := stopRestoreServer(standby.peers[0]); err != nil {
+		return err
+	}
+	standby.peers[0], err = standby.launch(ctx, os.Getenv("GO_SERVER"), "history-return", "history")
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "Go takeover", func(ctx context.Context) error {
+		_, err := read(ctx, target, fork)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := verify(fork, winner, 2); err != nil {
+		return err
+	}
+	return verify(first, firstHistory, 1)
+}

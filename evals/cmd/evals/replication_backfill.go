@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	stateReads atomic.Int32
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64
@@ -109,6 +110,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			return err
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			r.stateReads.Add(1)
+			fmt.Printf("snapshot source read run=%s bounds=%d..%d batches=%d err=%v\n", req.Execution.RunId, req.StartEventId, req.EndEventId, len(page.GetHistoryBatches()), err)
+		}
 		if err != nil {
 			return err
 		}
