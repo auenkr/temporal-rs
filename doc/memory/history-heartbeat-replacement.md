@@ -23,3 +23,11 @@ History revokes a previously dispatched command or require cancellation of an
 in-flight RPC. Attempt 1 deliberately receives no signal: new events between
 attempts can turn a transient retry into an ordinary task. No eager, sticky,
 cross-owner or worker-side stale-command behavior is inferred.
+
+## Verification request
+
+`t3/history-heartbeat-replacement-run` enables the unchanged 835c3d47 fixture
+on push. Require both owners to pass all 13 controls plus three `retry=failure`
+markers and one `retry=timeout` marker. The latter requires a persisted
+start-to-close timeout at event 4, not a polling deadline or worker failure.
+The reusable workflow also requires reload and rollback. Result pending.
