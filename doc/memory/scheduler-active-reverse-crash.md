@@ -16,3 +16,9 @@ Actions run `52121480407`, job `161167134354`, passed on 2026-12-27 at `45063d95
 | Rust → Go | 30291 → 30425 | `443d96607ee24eccab52c33f32e2d44a` | `01a2b7e9-acb7-7bf5-b864-db2f6106118e` |
 
 Integrate the three scenario files on top of the active reverse migration base. The temporary Actions caller was removed; select `scheduler_to_workflow_active`, one iteration, in the existing eval workflow. No additional production change, deadline extension or application retry. One crash per direction; no claim about callback delivery, blocker completion, subsequent draining, or a tick during recovery. The idle-only scenarios were not rerun in this job.
+
+## Combined History verification
+
+`wip/m2-active-reverse-crash` at `061e9a751` includes the active export base `6b29ea2a9` and recovery through `c7297798a`. The three scenario files and Rust conversion match `45063d953`. The cleanup removed only the temporary caller and its two workflow inputs from the source branch. M2 retained its existing reusable inputs and dispatched `scheduler_to_workflow_active` once through Evals.
+
+Run `52168449867` passed both directions (artifact `17999658157`). Go → Rust retained legacy run `01a2b9491ecf7781ad855373cbb7621f` and Rust → Go retained `28291c50bbd141f080d18ae089fea915`. Each preserved its running blocker and both deferred request IDs in enqueue order across recovery. The clean export and restart controls passed too. Archival `52168434887`, delayed failover `52168434826`, readiness `52168434837` and import `52168434911` also passed. This scenario ends before the blocker completes or deferred work drains.
