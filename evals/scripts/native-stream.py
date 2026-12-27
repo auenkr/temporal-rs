@@ -40,6 +40,13 @@ def capture(phase):
     folder.mkdir(exist_ok=True)
     mode = os.environ['RESTORE_RUST_PEERS']
     active = listener(sys.argv[2], 7234, modes[mode][0])
+    if phase in ('cut1', 'cut2', 'recovered'):
+        standby = listener(sys.argv[3], 8234, modes[mode][1])
+        require(standby['services'] == ['history'], standby)
+        trace = json.load(sys.stdin)
+        trace.update(identity=identity, mode=mode, active=active, standby=standby)
+        (folder / f'{phase}.json').write_text(json.dumps(trace, indent=2))
+        return
     before = folder / 'before.json'
     if phase == 'before':
         before.write_text(json.dumps(active))
@@ -92,6 +99,28 @@ def pair(receiver):
     print(json.dumps(reports))
 
 
+def crash_pair():
+    reports = {}
+    for mode, binary in [('go', 'temporal-server-go'), ('receiver', 'temporal-server')]:
+        folder = Path('captures') / ('stream-evidence-crash-' + mode)
+        records = [json.loads((folder / f'{phase}.json').read_text()) for phase in ('cut1', 'cut2', 'recovered')]
+        first, second, final = records
+        for trace in records:
+            require(trace['mode'] == mode and trace['identity'] == identity, trace)
+            require(trace['active']['binary'] == 'temporal-server-go' and trace['standby']['binary'] == binary, trace)
+            for key in ('active', 'run', 'task', 'digest'):
+                require(trace[key] == first[key], trace)
+        for key in ('pid', 'inode'):
+            require(len({trace['standby'][key] for trace in records}) == 3, records)
+        require(re.fullmatch('[0-9a-f]{64}', first['digest']), first)
+        require(final['checkpoints'] == [final['initial']] * 2 and final['rowsAfterKill'] == ['absent', '3'], final)
+        require(0 < final['initial'] <= final['task'] < final['durable'] and second['held'] > final['task'], records)
+        require(final['events'] == 2 and final['closedEvents'] == 3, final)
+        reports[mode] = records
+    Path('stream-evidence.json').write_text(json.dumps(reports, indent=2))
+    print(json.dumps(reports))
+
+
 modes = {'go': ('go', 'go'), 'sender': ('rust', 'go'),
          'receiver': ('go', 'rust'), 'history': ('rust', 'rust')}
 identity = {key: os.environ[key] for key in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
@@ -99,7 +128,9 @@ identity['go'] = '6f1263af4e13f70502187053004d4680d582e043'
 root = Path(__file__).resolve().parents[2]
 for directory, revision in [(root, identity['GITHUB_SHA']), (root / 'go', identity['go'])]:
     require(subprocess.check_output(['git', '-C', directory, 'rev-parse', 'HEAD'], text=True).strip() == revision, directory)
-if sys.argv[1] == 'pair':
+if sys.argv[1] == 'crash-pair':
+    crash_pair()
+elif sys.argv[1] == 'pair':
     pair(sys.argv[2] if len(sys.argv) > 2 else 'go')
 else:
     capture(sys.argv[1])
