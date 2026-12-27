@@ -1,0 +1,14 @@
+name: Active reverse migration resumed periodic tick
+on:
+  push:
+    branches: [wip/m5-scheduler-resumed-tick]
+    paths: ['evals/internal/scenarios/scheduler_to_workflow_active.go', '.github/workflows/active-resumed-tick.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: scheduler_to_workflow_active
+      iterations: '1'
