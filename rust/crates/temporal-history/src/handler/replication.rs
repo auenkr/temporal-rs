@@ -154,8 +154,9 @@ pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
 }
 
 struct Sender {
-    // Per peer and shard stream. Reconnects and eviction deliberately lose the
-    // optimization. Only a reader watermark beyond the task establishes a base.
+    // Frames on this stream are ordered. Like Go's conversion progress, a
+    // prior send can supply a mutation base before the reader acknowledges it.
+    // Reconnects and eviction still fall back to a persisted snapshot.
     activity_bases:
         std::collections::VecDeque<(i64, crate::tasks::WorkflowKey, pb::VersionedTransition)>,
     shard: Arc<dyn ShardContext>,
@@ -301,7 +302,7 @@ impl Sender {
                     self.activity_bases
                         .iter()
                         .rev()
-                        .find(|(id, sent, _)| *id < self.acked && sent == &key)
+                        .find(|(id, sent, _)| *id < task.task_id && sent == &key)
                         .map(|(_, _, t)| *t)
                         .filter(|t| {
                             !sync.is_first_task

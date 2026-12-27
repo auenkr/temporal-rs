@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	enums "go.temporal.io/api/enums/v1"
+	serverenums "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	rep "go.temporal.io/server/api/replication/v1"
 	"google.golang.org/protobuf/proto"
@@ -20,6 +22,8 @@ type displacedSlots struct {
 }
 
 type coldDisplaced struct {
+	beat         atomic.Pointer[pb.ChasmNode]
+	outcome      atomic.Pointer[pb.ChasmNode]
 	original     atomic.Pointer[displacedSlots]
 	disconnected chan struct{}
 	secondDown   chan struct{}
@@ -29,6 +33,42 @@ type coldDisplaced struct {
 	heartbeats   atomic.Int64
 	terminal     atomic.Int64
 	covered      atomic.Int64
+}
+
+// A new Rust stream has no conversion cache. Each unacknowledged slot
+// carries the persisted terminal snapshot, including the last heartbeat.
+func (c *coldDisplaced) regenerated(stream int64, task *rep.ReplicationTask) (bool, error) {
+	slots := c.original.Load()
+	a := task.GetSyncVersionedTransitionTaskAttributes()
+	if slots == nil || stream == slots.stream || a.GetRunId() != slots.run {
+		return false, nil
+	}
+	vt := task.GetVersionedTransition()
+	state := a.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState()
+	exec := state.GetExecutionState()
+	nodes := state.GetChasmNodes()
+	if vt.GetNamespaceFailoverVersion() != 2 || vt.GetTransitionCount() != 4 || exec.GetRunId() != slots.run || exec.GetState() != serverenums.WORKFLOW_EXECUTION_STATE_COMPLETED || exec.GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED || !proto.Equal(nodes["LastHeartbeat"], c.beat.Load()) || !proto.Equal(nodes["Outcome"], c.outcome.Load()) {
+		return true, fmt.Errorf("invalid regenerated displaced snapshot task=%d transition=%v", task.SourceTaskId, vt)
+	}
+	fmt.Printf("displaced snapshot replay stream=%d task=%d run=%s transition=%v\n", stream, task.SourceTaskId, slots.run, vt)
+	switch task.SourceTaskId {
+	case slots.first:
+		c.replay.Store(stream)
+	case slots.last:
+		if c.replay.Load() != stream {
+			return true, fmt.Errorf("missing first displaced replay slot")
+		}
+		c.heartbeats.Store(stream)
+	case c.terminal.Load():
+		if c.heartbeats.Load() != stream {
+			return true, fmt.Errorf("missing displaced heartbeat replay")
+		}
+	default:
+		if task.SourceTaskId >= slots.first {
+			return true, fmt.Errorf("unexpected displaced slot %d", task.SourceTaskId)
+		}
+	}
+	return true, nil
 }
 
 func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {

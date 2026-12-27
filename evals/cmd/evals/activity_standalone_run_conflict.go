@@ -197,6 +197,8 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				}
 			}
 			if cold := round.loser.activityRelay.cold; cold != nil {
+				cold.beat.Store(beat)
+				cold.outcome.Store(termination)
 				checkDown := func() error {
 					if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {
 						return err
