@@ -309,6 +309,7 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("Invalid activity token"));
         }
         let shard = self.shard()?;
+        Self::active_namespace(&shard, &req.namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
         let mut lease = self.running(&shard, key, token.clock.take()).await?;
         let state = lease.state().expect("loaded");
