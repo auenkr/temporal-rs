@@ -1,0 +1,10 @@
+name: Eager activity timeout comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_timeouts

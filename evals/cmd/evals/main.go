@@ -346,6 +346,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_failure_limits" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityFailureLimits}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_timeouts" {
+		selected = []scenarios.Scenario{scenarios.HistoryEagerTimeouts}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}
