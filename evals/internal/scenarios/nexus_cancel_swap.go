@@ -162,12 +162,27 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if _, err := history.CompleteNexusOperationChasm(ctx, completion); err != nil {
 		return err
 	}
+	// Compare live state before duplicate completion can invalidate the cache.
+	live, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	closed, err := describeSwap(ctx, client, env.Namespace, key, nil, live, completion)
+	if err != nil {
+		return err
+	}
+	if err := wakeClose(closed); err != nil {
+		return err
+	}
 	if _, err := history.CompleteNexusOperationChasm(ctx, completion); status.Code(err) != codes.FailedPrecondition {
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
 	end, err := key.read(ctx)
 	if err != nil {
 		return err
+	}
+	if end.raw != live.raw {
+		return fmt.Errorf("duplicate completion changed persisted state")
 	}
 	if end.Version != replayed.Version+1 || end.transition.TransitionCount != replayed.transition.TransitionCount+1 {
 		return fmt.Errorf("completion versions %d->%d transitions %d->%d", replayed.Version, end.Version, replayed.transition.TransitionCount, end.transition.TransitionCount)
@@ -187,9 +202,6 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	terminal, err := describeSwap(ctx, client, env.Namespace, key, advanced.LongPollToken, end, completion)
 	if err != nil {
 		return fmt.Errorf("terminal describe: %w", err)
-	}
-	if err := wakeClose(terminal); err != nil {
-		return err
 	}
 	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
