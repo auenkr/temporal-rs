@@ -179,8 +179,18 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	snapshot.ExecutionInfo.TransitionHistory = []*pb.VersionedTransition{{NamespaceFailoverVersion: 11, TransitionCount: 3}}
 	for range 2 {
-		if err := send(snapshot); err != nil {
+		var delivery error
+		if err := awaitRestore(ctx, "delivered after namespace refresh", func(context.Context) error {
+			delivery = send(snapshot)
+			if status.Code(delivery) == codes.Unavailable && status.Convert(delivery).Message() == "snapshot namespace version not yet observed" {
+				return delivery
+			}
+			return nil
+		}); err != nil {
 			return err
+		}
+		if delivery != nil {
+			return delivery
 		}
 		if err := verify(fork, winner, 2); err != nil {
 			return err

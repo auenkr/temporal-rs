@@ -21,6 +21,9 @@ impl WorkflowApi {
         let branch = temporal_persistence::manager::history_branch::parse_history_branch(
             &history.branch_token,
         )?;
+        if namespace.is_global() && namespace.failover_version() < last.version {
+            return Err(Error::unavailable("snapshot namespace version not yet observed"));
+        }
         if !namespace.is_global()
             || namespace.active_cluster_name() != source
             || services.clusters.current_cluster_name() == source
