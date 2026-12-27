@@ -132,7 +132,14 @@ func legacyDLQ(ctx context.Context, service history.HistoryServiceClient, shard 
 		if err != nil || len(merged.GetNextPageToken()) != 0 {
 			return fmt.Errorf("legacy DLQ replay: %v %v", merged, err)
 		}
-		return query("", "active|9\nactive|11\nother|10")
+		if err := query("", "active|9\nactive|11\nother|10"); err != nil {
+			return err
+		}
+		purge.InclusiveEndMessageId = 11
+		if _, err := service.PurgeDLQMessages(ctx, purge); err != nil {
+			return err
+		}
+		return query("", "active|9\nother|10")
 	}
 	_, readErr := service.GetDLQMessages(ctx, get)
 	_, mergeErr := service.MergeDLQMessages(ctx, merge)

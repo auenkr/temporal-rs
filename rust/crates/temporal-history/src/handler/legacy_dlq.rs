@@ -220,13 +220,21 @@ impl HistoryHandler {
                 return Err(Status::unavailable("replication DLQ replay mismatch"));
             }
         }
-        for (task, info) in page.replication_tasks.into_iter().zip(page.replication_tasks_info) {
-            if task.source_task_id != info.task_id {
-                return Err(Status::unavailable("replication DLQ task ID mismatch"));
-            }
+        for (task, info) in page
+            .replication_tasks
+            .into_iter()
+            .zip(page.replication_tasks_info)
+        {
             let Some(Attributes::HistoryTaskAttributes(history)) = task.attributes else {
                 return Err(Status::unimplemented("non-history replication task"));
             };
+            if task.source_task_id != info.task_id
+                || history.namespace_id != info.namespace_id
+                || history.workflow_id != info.workflow_id
+                || history.run_id != info.run_id
+            {
+                return Err(Status::unavailable("replication DLQ task identity mismatch"));
+            }
             let count = range.shard.services().config.shard_count;
             if workflow_shard(&history.namespace_id, &history.workflow_id, count) != input.shard_id
             {
