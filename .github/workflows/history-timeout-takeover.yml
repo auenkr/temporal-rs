@@ -1,0 +1,11 @@
+name: History timeout retry takeover
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      timeout_takeover: true
