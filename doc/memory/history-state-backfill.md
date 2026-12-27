@@ -106,3 +106,31 @@ These are single-version, nonfork completed/failed roots. Arbitrary batch
 boundaries, signals, activities, task timeouts, child runs, successor chains
 and completed/failed forks remain outside the verified grammar. A successful
 17-task live test is not a throughput or maximum-history-size claim.
+
+## Closed retry and continue-as-new successors
+
+Actions 52073220550 passed both state_backfill jobs at
+`719a9c8b356e3d78403a4173f6bbfbf065d0ec80` on t3/history-state-successors.
+The all-Go control and the Rust standby History swap each used Go source
+History at 6f1263af4e13f70502187053004d4680d582e043, PostgreSQL and a
+cold Go takeover. Both malformed batch and successor link tests passed.
+
+The initial control in 52071956032 found 1|0|1 execution, current and tree
+rows for a linked failed predecessor. Go's NDC new-workflow manager bypasses
+current when a completed snapshot already names its successor. Creating the
+predecessor as current even briefly would resurrect it. Both corrected jobs
+required NotFound on current-only lookup between deliveries. The receiver
+loads the predecessor by run ID and checks status, chain identity, forward
+link and version before creating the completed successor as brand new.
+
+Each run had five events. Retry used attempt 2, the continued application
+failure and a two-second delay. Explicit continue-as-new used attempt 1
+and also had a delayed schedule (about 980 ms and 971 ms respectively).
+Allow the start and schedule in separate batches for delayed successors.
+Each run fetched remote history once. Replays before and after takeover
+preserved both SQL histories, links, inputs, results and sole successor
+ownership without another fetch. Existing interruption and fork checks passed.
+
+Coverage is predecessor-first, two closed runs, same version, no transition
+history. Reverse delivery, existing competing current runs, cron, open runs,
+multi-hop chains and forks of these pairs remain unverified.
