@@ -15,5 +15,7 @@ with separate fresh PostgreSQL database pairs per scenario. The combined
 job includes all seven affected scenarios plus sticky reset and mutable
 poll controls. Failures are accumulated, never treated as passes. Inspect
 `history-fixture-retest` per-scenario traces, comparison and manifests.
-Results pending; combined validation covers the cumulative head, not each
-historical branch independently.
+Coordinator-confirmed pass: Actions run 52063485929, paired job 160981672884,
+on 32ca01df555a037ec84df8c1dd1c09223e74c85f. This covers the cumulative
+head, not each historical branch independently. See history-nine-verified.md
+for the integration boundary and overlapping M2 change.
