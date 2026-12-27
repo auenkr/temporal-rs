@@ -71,3 +71,26 @@ row changes. No extra delivery or row change was observed in the five-second
 post-exhaustion window. The Rust tests additionally exercise duplicate due
 handling before pickup. This does not prove unbounded duplicate suppression,
 concurrent pollers, or cross-cluster failover.
+
+## Cancellation during persisted failure backoff
+
+Actions 52123306721 passed 8/8 at `8ecf3545c4a6eaffd521b7df6f342550d8811a26`
+on `t3/history-standalone-retry-cancel` from `eea188bab`. Cancellation jobs:
+Go→Go 161172947891, Go→Rust 161172947848, Rust→Go 161172947752,
+Rust→Rust 161172947745. All four exhaustion controls passed too. The only
+swapped service was History; pinned Go `6f1263af4e13f70502187053004d4680d582e043`,
+disposable PostgreSQL, `standalone_retry`, `RETRY_OUTCOME=cancel`.
+
+Go's `handleCancellationRequested` closes immediately without an in-flight
+attempt. Rust previously waited for a worker acknowledgment even when scheduled.
+Scheduled cancellation now records the requester and Go JSON reason payload,
+retains the failed attempt and exposes the cancellation reason. Started work
+still requires acknowledgment. Require cancellation before the original 40s
+deadline and identical close time and outcome on same-ID replay. In 52122217685
+both Go receivers changed raw CHASM rows across the combined replay/stale probe;
+do not infer stale-token mutation from that combined window. Capture raw rows
+after replay, then require byte equality across stale failure rejection and
+polling through deadline +7s (physical duplicate at +2s). Count/stamp/started
+remain 2/2/1 and dispatch time is unchanged. Rust unit coverage invokes both
+late timer callbacks directly. The live poll proves bounded non-delivery, not
+physical queue deletion, concurrent cancellation at pickup, or global failover.
