@@ -528,3 +528,38 @@ Crashes occur between acknowledged RPCs. This does not simulate a torn SQL
 write or a lost response followed by replay with an older token. Other stores,
 mixed-version requests and divergent continuation branches remain outside
 this comparison.
+
+## Lost import replies and replay with the older prefix token
+
+M2 can take `t3/m2-import-lost-response` on top of preserved `dde761298`.
+[Actions 52119871853](https://github.com/auenkr/temporal-rs/actions/runs/52119871853)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`ceb725fc516e6c04972ab4ed73cf842ade2c6ef6` including interrupted and full
+import regressions with Go peers. No production change was needed.
+[Calibration 52118573574](https://github.com/auenkr/temporal-rs/actions/runs/52118573574)
+failed the fixture's guessed record version 1. Pinned Go and Rust both stored 2.
+
+At Go `6f1263af4e13f70502187053004d4680d582e043`, see
+`service/history/ndc/history_importer.go` lines 278–317 for persistence before
+token serialization and lines 318–349 for creation from a staged token.
+`LOST_IMPORT_RESPONSE=true` places a loopback gRPC relay between the caller
+and direct History. The test forwards the decoded request once, checks the
+upstream success and independent PostgreSQL row counts, then stops the relay
+while its handler withholds the response. Both downstream calls must return
+Unavailable with nil response and unchanged request token. Retries are disabled.
+
+1. Stage nodes 1 and 3. Lose the reply for 4 and 5 after SQL shows zero
+   executions and four nodes. SIGKILL History and replay 4 and 5 with the
+   prefix token. Go returns OK, applied=true and next ID 6. SQL now has six
+   physical rows with IDs `1,3,4,4,5,5`.
+2. Commit using the replay token. Lose that reply after one execution and six
+   nodes are visible. SIGKILL back to the first implementation. Repeating the
+   commit returns AlreadyExists with `duplicate task, completing it`.
+3. SIGKILL into the second implementation again. The current run still owns
+   version 1. Record version 2, next ID 6, execution data/state hashes and the
+   ordered physical node digest survive retry and cold read unchanged. Raw
+   history returns `[1 3 4 5]` and all four original blobs exactly once.
+
+This covers downstream transport loss after successful upstream completion
+on PostgreSQL. It does not exercise partial SQL writes, a crash inside the
+History handler, concurrent retries or other persistence backends.
