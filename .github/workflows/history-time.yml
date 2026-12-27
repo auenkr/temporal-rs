@@ -1,0 +1,63 @@
+name: History time skipping
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/m3-history-time]
+    paths: ['.github/workflows/history-time.yml', 'rust/**', 'evals/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: [5432:5432]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/frontend-pause-time.yaml
+      RESULTS: ${{ github.workspace }}/logs
+      HISTORY_TRACE: 'true'
+      EVALS_SCENARIO: history_time
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history
+          cd ..
+          git diff > "$RUNNER_TEMP/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatting
+          path: ${{ runner.temp }}/format.patch
+      - working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-history --lib time_skipping_precedence

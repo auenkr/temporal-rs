@@ -266,6 +266,10 @@ pub enum Write {
 }
 
 impl Lease {
+    pub(crate) fn lookup(&self) -> WorkflowKeyRequest {
+        self.request.clone()
+    }
+
     /// Consume the lease so even a cancelled write cannot cache the closed,
     /// potentially uncommitted transaction. The shard fences and assigns keys.
     pub async fn persist(
