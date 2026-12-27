@@ -1,0 +1,586 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	command "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
+	history "go.temporal.io/api/history/v1"
+	replication "go.temporal.io/api/replication/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	versions "go.temporal.io/server/api/history/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || relay == nil || len(standby.peers) != 2 {
+		return fmt.Errorf("requires isolated Actions standby")
+	}
+	desc, err := active.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	ns := desc.NamespaceInfo.Id
+	var clients []hs.HistoryServiceClient
+	for _, addr := range []string{"127.0.0.1:7234", "127.0.0.1:8234"} {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		clients = append(clients, hs.NewHistoryServiceClient(conn))
+	}
+	source, target := clients[0], clients[1]
+	read := func(ctx context.Context, client hs.HistoryServiceClient, run *common.WorkflowExecution) (*pb.WorkflowMutableState, error) {
+		resp, err := client.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: run})
+		return resp.GetDatabaseMutableState(), err
+	}
+	start := func() (*common.WorkflowExecution, error) {
+		req := smokeStartRequest(name)
+		req.WorkflowId = shardOnePrefixed(ns, "snapshot-")
+		resp, err := active.workflow.StartWorkflowExecution(ctx, req)
+		return &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: resp.GetRunId()}, err
+	}
+	closeRun := func(run *common.WorkflowExecution) error {
+		_, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "source close"})
+		return err
+	}
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	first, err := start()
+	if err != nil {
+		return err
+	}
+	if err := closeRun(first); err != nil {
+		return err
+	}
+	firstHistory, err := fullLocalHistory(local, active.workflow, name, first)
+	if err != nil || len(firstHistory.GetEvents()) != 3 {
+		return fmt.Errorf("first history %v: %v", firstHistory, err)
+	}
+	firstState, err := read(ctx, source, first)
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "confirmed missing before direct replication", func(ctx context.Context) error {
+		_, err := read(ctx, target, first)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected NotFound: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	send := func(state *pb.WorkflowMutableState) error {
+		call, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, err := target.ReplicateWorkflowState(call, &hs.ReplicateWorkflowStateRequest{NamespaceId: ns, WorkflowState: state, RemoteCluster: active.name, IsForceReplication: true, IsCloseTransferTaskAcked: true})
+		fmt.Printf("direct snapshot %s status=%v\n", state.ExecutionState.RunId, err)
+		return err
+	}
+	var prior *history.History
+	superseded := make(map[string]bool)
+	verify := func(run *common.WorkflowExecution, want *history.History, count int) error {
+		state, err := read(ctx, target, run)
+		if err != nil {
+			return err
+		}
+		histories := state.ExecutionInfo.VersionHistories
+		fmt.Printf("stored %s branches=%d next=%d transitions=%v\n", run.RunId, len(histories.Histories), state.NextEventId, state.ExecutionInfo.TransitionHistory)
+		wantStatus := enums.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		switch want.Events[len(want.Events)-1].EventType {
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_FAILED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
+			if len(want.Events) != 3 {
+				return fmt.Errorf("unexpected termination length %d", len(want.Events))
+			}
+		default:
+			return fmt.Errorf("unexpected close event")
+		}
+		if len(histories.Histories) != count || state.NextEventId != int64(len(want.Events)+1) || state.ExecutionState.Status != wantStatus {
+			return fmt.Errorf("unexpected persisted state %v", histories)
+		}
+		got, err := fullLocalHistory(local, standby.workflow, name, run)
+		if err != nil || !proto.Equal(got, want) {
+			return fmt.Errorf("standby events %v want %v: %v", got, want, err)
+		}
+		return snapshotRows(ctx, ns, run, histories, want, prior, !superseded[run.RunId])
+	}
+	relay.rejectSnapshot.Store(true)
+	if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
+		return fmt.Errorf("missing remote rejection: %v", err)
+	}
+	if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("failed fetch published state: %v", err)
+	}
+	for range 2 {
+		if err := send(firstState); err != nil {
+			return err
+		}
+		if err := verify(first, firstHistory, 1); err != nil {
+			return err
+		}
+	}
+	if relay.stateReads.Load() != 1 {
+		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+	}
+	var takeover []func() error
+	for _, tasks := range []int{1, 2, 3, 7, 17} {
+		for _, failed := range []bool{false, true} {
+			run, events, err := closedSnapshotRoot(local, active, name, ns, tasks, failed)
+			if err != nil {
+				return err
+			}
+			snapshot, err := read(ctx, source, run)
+			if err != nil {
+				return err
+			}
+			if _, err := read(ctx, target, run); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("root present before delivery: %v", err)
+			}
+			before := relay.stateReads.Load()
+			for range 2 {
+				if err := send(snapshot); err != nil {
+					return err
+				}
+				if err := verify(run, events, 1); err != nil {
+					return err
+				}
+				if relay.stateReads.Load() != before+1 {
+					return fmt.Errorf("unexpected remote reads for %s", run.RunId)
+				}
+			}
+			takeover = append(takeover, func() error {
+				if err := verify(run, events, 1); err != nil {
+					return err
+				}
+				before := relay.stateReads.Load()
+				if err := send(snapshot); err != nil {
+					return err
+				}
+				if relay.stateReads.Load() != before {
+					return fmt.Errorf("Go refetched existing run %s", run.RunId)
+				}
+				return verify(run, events, 1)
+			})
+		}
+	}
+	baseReads := relay.stateReads.Load()
+	if baseReads != 1+int32(len(takeover)) {
+		return fmt.Errorf("expected one successful fetch per closed root, got %d", baseReads)
+	}
+	for _, scenario := range []struct {
+		kind  string
+		order []int
+	}{
+		{"retry", []int{0, 1}}, {"continue", []int{0, 1}},
+		{"retry", []int{1, 0}}, {"continue", []int{1, 0}},
+		{"retry", []int{0, 1, 2}}, {"continue", []int{0, 1, 2}},
+		{"retry", []int{0, 2, 1}}, {"continue", []int{0, 2, 1}},
+		{"retry", []int{1, 0, 2}}, {"continue", []int{1, 0, 2}},
+		{"retry", []int{1, 2, 0}}, {"continue", []int{1, 2, 0}},
+		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
+		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
+	} {
+		kind := scenario.kind
+		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
+		chain, err := snapshotSuccessor(local, active, name, ns, kind, len(scenario.order))
+		if err != nil {
+			return err
+		}
+		last := chain[len(chain)-1].run
+		hasCurrent := false
+		checkOwner := func() error {
+			current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: last.WorkflowId}})
+			if hasCurrent {
+				if err != nil || !proto.Equal(current.GetExecution(), last) {
+					return fmt.Errorf("%s expected %v current, got %v: %v", kind, last, current.GetExecution(), err)
+				}
+			} else if status.Code(err) != codes.NotFound {
+				return fmt.Errorf("%s linked predecessor unexpectedly current: %v", kind, err)
+			}
+			return nil
+		}
+		for _, index := range scenario.order {
+			item := chain[index]
+			item.state, err = read(ctx, source, item.run)
+			if err != nil {
+				return err
+			}
+			if _, err := read(ctx, target, item.run); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("unexpected preexisting %s run: %v", kind, err)
+			}
+			before := relay.stateReads.Load()
+			for range 2 {
+				if err := send(item.state); err != nil {
+					return fmt.Errorf("%s run %d: %w", kind, index, err)
+				}
+				superseded[item.run.RunId] = item.run != last
+				hasCurrent = hasCurrent || item.run == last
+				if err := checkOwner(); err != nil {
+					return err
+				}
+				if err := verify(item.run, item.events, 1); err != nil {
+					return err
+				}
+				stored, err := read(ctx, target, item.run)
+				if err != nil {
+					return err
+				}
+				if item.branches == nil {
+					item.branches = stored.ExecutionInfo.VersionHistories
+				} else if !proto.Equal(item.branches, stored.ExecutionInfo.VersionHistories) {
+					return fmt.Errorf("%s duplicate changed branch %s", kind, item.run.RunId)
+				}
+				if relay.stateReads.Load() != before+1 {
+					return fmt.Errorf("unexpected %s backfill count", kind)
+				}
+			}
+		}
+		check := func() error {
+			before := relay.stateReads.Load()
+			for _, item := range chain {
+				if err := send(item.state); err != nil {
+					return err
+				}
+				if err := verify(item.run, item.events, 1); err != nil {
+					return err
+				}
+				if err := checkOwner(); err != nil {
+					return err
+				}
+				got, err := read(ctx, target, item.run)
+				if err != nil || got.ExecutionInfo.FirstExecutionRunId != chain[0].run.RunId || got.ExecutionInfo.NewExecutionRunId != item.state.ExecutionInfo.NewExecutionRunId {
+					return fmt.Errorf("%s persisted links: %v", kind, err)
+				}
+				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
+					return fmt.Errorf("%s branch or attempt changed for %s", kind, item.run.RunId)
+				}
+			}
+			if relay.stateReads.Load() != before {
+				return fmt.Errorf("%s duplicate fetch", kind)
+			}
+			fmt.Printf("verified %s order=%v current=%s without refetch\n", kind, scenario.order, last.RunId)
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		takeover = append(takeover, check)
+	}
+	const chainReads = 2 * (2*2 + 6*3)
+	if relay.stateReads.Load() != baseReads+chainReads {
+		return fmt.Errorf("expected %d successor-chain reads", chainReads)
+	}
+	fork, err := start()
+	if err != nil {
+		return err
+	}
+	prefix, err := fullLocalHistory(local, active.workflow, name, fork)
+	if err != nil || len(prefix.GetEvents()) != 2 {
+		return fmt.Errorf("missing prefix: %v", err)
+	}
+	loser := proto.Clone(firstHistory.Events[2]).(*history.HistoryEvent)
+	loser.GetWorkflowExecutionTerminatedEventAttributes().Reason = "old owner close"
+	for _, batch := range [][]*history.HistoryEvent{prefix.Events, {loser}} {
+		raw, err := proto.Marshal(&history.History{Events: batch})
+		if err != nil {
+			return err
+		}
+		_, err = target.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: fork, VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: batch[len(batch)-1].EventId, Version: 1}}, Events: &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: raw}})
+		if err != nil {
+			return fmt.Errorf("seed branch: %w", err)
+		}
+	}
+	prior = &history.History{Events: append(prefix.Events, loser)}
+	if err := verify(fork, prior, 1); err != nil {
+		return err
+	}
+	for index, owner := range []*restoreCluster{standby, active} {
+		_, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: owner.name}})
+		if err != nil {
+			return err
+		}
+		for _, cell := range []*restoreCluster{active, standby} {
+			if err := awaitRestore(ctx, "owner "+owner.name, func(ctx context.Context) error {
+				state, err := cell.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil || state.GetFailoverVersion() != []int64{2, 11}[index] {
+					return fmt.Errorf("failover: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := closeRun(fork); err != nil {
+		return err
+	}
+	winner, err := fullLocalHistory(local, active.workflow, name, fork)
+	if err != nil || len(winner.GetEvents()) != 3 || winner.Events[2].Version != 11 {
+		return fmt.Errorf("unexpected winner %v: %v", winner, err)
+	}
+	snapshot, err := read(ctx, source, fork)
+	if err != nil {
+		return err
+	}
+	snapshot.ExecutionInfo.TransitionHistory = []*pb.VersionedTransition{{NamespaceFailoverVersion: 11, TransitionCount: 3}}
+	for range 2 {
+		var delivery error
+		if err := awaitRestore(ctx, "delivered after namespace refresh", func(context.Context) error {
+			delivery = send(snapshot)
+			if status.Code(delivery) == codes.Unavailable && status.Convert(delivery).Message() == "snapshot namespace version not yet observed" {
+				return delivery
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if delivery != nil {
+			return delivery
+		}
+		if err := verify(fork, winner, 2); err != nil {
+			return err
+		}
+	}
+	if relay.stateReads.Load() != baseReads+chainReads+1 {
+		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
+	}
+	if err := stopRestoreServer(standby.peers[0]); err != nil {
+		return err
+	}
+	standby.peers[0], err = standby.launch(ctx, os.Getenv("GO_SERVER"), "history-return", "history")
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "Go takeover", func(ctx context.Context) error {
+		_, err := read(ctx, target, fork)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := verify(fork, winner, 2); err != nil {
+		return err
+	}
+	for _, check := range takeover {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return verify(first, firstHistory, 1)
+}
+
+type snapshotRun struct {
+	run      *common.WorkflowExecution
+	events   *history.History
+	state    *pb.WorkflowMutableState
+	branches *versions.VersionHistories
+}
+
+func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, kind string, size int) ([]*snapshotRun, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
+	configureSuccessor(req, kind)
+	if kind == "retry" {
+		req.RetryPolicy.MaximumAttempts = int32(size)
+	}
+	resp, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	old := &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: resp.RunId}}
+	chain := []*snapshotRun{old}
+	for len(chain) < size {
+		chain = append(chain, &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId}})
+	}
+	reason := &failure.Failure{Message: "backfill retry", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+	for index, item := range chain {
+		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
+			return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
+		}
+		var outcome *command.Command
+		switch {
+		case index == size-1:
+			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: successorInput()},
+			}}
+		case kind == "retry":
+			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
+				FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
+			}}
+		default:
+			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+				ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: successorInput(), WorkflowTaskTimeout: req.WorkflowTaskTimeout},
+			}}
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{outcome}}); err != nil {
+			return nil, err
+		}
+		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
+		if err != nil || len(item.events.GetEvents()) != 5 {
+			return nil, fmt.Errorf("%s history %v: %v", kind, item.events, err)
+		}
+		closeEvent := item.events.Events[4]
+		if index < size-1 {
+			next := chain[index+1]
+			next.run.RunId = closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+			if kind == "retry" {
+				ended := closeEvent.GetWorkflowExecutionFailedEventAttributes()
+				if ended.GetRetryState() != enums.RETRY_STATE_IN_PROGRESS || !proto.Equal(ended.GetFailure(), reason) {
+					return nil, fmt.Errorf("missing retry failure")
+				}
+				next.run.RunId = ended.NewExecutionRunId
+			}
+			if next.run.RunId == "" || next.run.RunId == item.run.RunId || next.run.RunId == old.run.RunId {
+				return nil, fmt.Errorf("invalid %s link", kind)
+			}
+		} else if !proto.Equal(closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetResult(), successorInput()) {
+			return nil, fmt.Errorf("invalid %s result", kind)
+		}
+		if index == 0 {
+			continue
+		}
+		start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		if start.GetContinuedExecutionRunId() != chain[index-1].run.RunId || start.GetFirstExecutionRunId() != old.run.RunId || start.GetOriginalExecutionRunId() != item.run.RunId || !proto.Equal(start.GetInput(), successorInput()) {
+			return nil, fmt.Errorf("invalid %s start or result: %v", kind, start)
+		}
+		fmt.Printf("source %s attempt=%d initiator=%s backoff=%s\n", kind, start.Attempt, start.Initiator, start.GetFirstWorkflowTaskBackoff().AsDuration())
+		if kind == "retry" {
+			if start.Attempt != int32(index+1) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<index {
+				return nil, fmt.Errorf("unexpected retry metadata")
+			}
+		} else if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_WORKFLOW {
+			return nil, fmt.Errorf("unexpected continue-as-new metadata")
+		}
+	}
+	return chain, nil
+}
+
+func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns string, tasks int, failed bool) (*common.WorkflowExecution, *history.History, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "closed-snapshot-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	result := &common.Payloads{Payloads: []*common.Payload{{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(run.RunId)}}}
+	outcome := &command.Command{
+		CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+			CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
+		},
+	}
+	reason := &failure.Failure{Message: "snapshot failure " + run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+		ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Backfill", NonRetryable: true, Details: result},
+	}}
+	if failed {
+		outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
+			FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
+		}}
+	}
+	for index := range tasks {
+		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
+			return nil, nil, fmt.Errorf("poll root %s task %d: %v", run.RunId, index, err)
+		}
+		reply := &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken}
+		if index+1 == tasks {
+			reply.Commands = []*command.Command{outcome}
+		} else {
+			reply.ForceCreateNewWorkflowTask = true
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, reply); err != nil {
+			return nil, nil, err
+		}
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || len(events.GetEvents()) != 2+3*tasks {
+		return nil, nil, fmt.Errorf("root history length %d: %v", len(events.GetEvents()), err)
+	}
+	last := events.Events[len(events.Events)-1]
+	if failed && !proto.Equal(last.GetWorkflowExecutionFailedEventAttributes().GetFailure(), reason) || !failed && !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
+		return nil, nil, fmt.Errorf("unexpected outcome %v", last)
+	}
+	fmt.Printf("closed root %s status=%s tasks=%d events=%d\n", run.RunId, last.EventType, tasks, len(events.Events))
+	return run, events, nil
+}
+
+func snapshotRows(ctx context.Context, ns string, run *common.WorkflowExecution, histories *versions.VersionHistories, winner, prior *history.History, current bool) error {
+	query := func(sql string) (string, error) {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "global_standby", "-v", "ns="+ns, "-v", "wf="+run.WorkflowId, "-v", "run="+run.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(sql)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	rows, err := query(`SELECT (SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM current_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
+	owner := 0
+	if current {
+		owner = 1
+	}
+	if err != nil || rows != fmt.Sprintf("1|%d|%d", owner, len(histories.Histories)) {
+		return fmt.Errorf("persisted owner and tree count %s: %v", rows, err)
+	}
+	encoded, err := query(`SELECT encode(branch_id,'hex') || ':' || encode(data,'hex') FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') ORDER BY branch_id,node_id,txn_id;`)
+	if err != nil {
+		return fmt.Errorf("read history nodes %s: %v", encoded, err)
+	}
+	nodes := make(map[string][]*history.HistoryEvent)
+	for _, row := range strings.Fields(encoded) {
+		id, data, _ := strings.Cut(row, ":")
+		raw, err := hex.DecodeString(data)
+		if err != nil {
+			return err
+		}
+		var batch history.History
+		if err := proto.Unmarshal(raw, &batch); err != nil {
+			return err
+		}
+		nodes[id] = append(nodes[id], batch.Events...)
+	}
+	for index, version := range histories.Histories {
+		var token pb.HistoryBranch
+		if err := proto.Unmarshal(version.BranchToken, &token); err != nil || token.TreeId != run.RunId {
+			return fmt.Errorf("branch identity: %v", err)
+		}
+		want := winner
+		if int32(index) != histories.CurrentVersionHistoryIndex {
+			want = prior
+		}
+		got := &history.History{}
+		for _, ancestor := range token.Ancestors {
+			for _, event := range nodes[strings.ReplaceAll(ancestor.BranchId, "-", "")] {
+				if event.EventId >= ancestor.BeginNodeId && event.EventId < ancestor.EndNodeId {
+					got.Events = append(got.Events, event)
+				}
+			}
+		}
+		got.Events = append(got.Events, nodes[strings.ReplaceAll(token.BranchId, "-", "")]...)
+		if !proto.Equal(got, want) {
+			return fmt.Errorf("persisted branch %s got %v want %v", token.BranchId, got, want)
+		}
+		fmt.Printf("verified SQL owner=%s branch=%s current=%t events=%d\n", rows, token.BranchId, int32(index) == histories.CurrentVersionHistoryIndex, len(got.Events))
+	}
+	return nil
+}

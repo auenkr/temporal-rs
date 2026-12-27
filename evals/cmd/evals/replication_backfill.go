@@ -33,6 +33,8 @@ type gapRelay struct {
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
 	dlqReads          atomic.Int32
+	stateReads        atomic.Int32
+	rejectSnapshot    atomic.Bool
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64
@@ -123,7 +125,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err := down.RecvMsg(req); err != nil {
 			return err
 		}
+		if r.rejectSnapshot.Swap(false) {
+			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
+		}
+		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			req.MaximumPageSize = 1
+		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			if len(req.NextPageToken) == 0 {
+				r.stateReads.Add(1)
+			}
+			fmt.Printf("snapshot source read run=%s bounds=%d..%d batches=%d err=%v\n", req.Execution.RunId, req.StartEventId, req.EndEventId, len(page.GetHistoryBatches()), err)
+		}
 		if err != nil {
 			return err
 		}

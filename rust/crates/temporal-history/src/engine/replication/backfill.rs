@@ -147,6 +147,7 @@ pub(super) async fn current_successor(
     chain: &str,
     version: i64,
     incoming_previous: Option<&str>,
+    snapshot_child: Option<&str>,
 ) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
@@ -173,7 +174,18 @@ pub(super) async fn current_successor(
         if !seen.insert(req.run_id.clone()) || incoming_previous == Some(req.run_id.as_str()) {
             return Err(Error::invalid_argument("cyclic continuation ancestry"));
         }
-        let record = shard.get_workflow_execution(req.clone()).await?;
+        let record = match shard.get_workflow_execution(req.clone()).await {
+            Ok(record) => record,
+            Err(error)
+                if is_not_found(&error)
+                    && seen.len() == 2
+                    && key.run_id == chain
+                    && snapshot_child == Some(req.run_id.as_str()) =>
+            {
+                return Ok(Some(Late::Continuation(req.run_id)));
+            }
+            Err(error) => return Err(error),
+        };
         let info = &record.state.execution_info;
         if info.first_execution_run_id != chain {
             return Err(Error::NotPorted("unrelated or reset continuation ancestry"));

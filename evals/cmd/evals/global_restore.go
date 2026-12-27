@@ -245,7 +245,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
-	if offset != 0 && os.Getenv("LEGACY_DLQ_XDC") == "true" {
+	if offset != 0 && (os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -345,6 +345,9 @@ func globalRestore() (err error) {
 			active.adminRounds = make(chan *adminRound)
 		}
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
+		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			relay.adminRounds = make(chan *adminRound)
+		}
 		address, stop, e := relay.listen()
 		if e != nil {
 			return e
@@ -451,6 +454,9 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("LEGACY_DLQ_XDC") == "true" {
 		return legacyDLQCrossCluster(ctx, active, standby, name, relay)
+	}
+	if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+		return stateBackfill(ctx, active, standby, name, relay)
 	}
 	if os.Getenv("MATCHING_XDC") == "true" {
 		return matchingXDC(ctx, active, standby, name)
