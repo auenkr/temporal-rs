@@ -47,3 +47,31 @@ the same reset ID cannot re-pause it. Both paths reject the old attempt-1 token,
 observe no duplicate for at least five seconds while the new task is open,
 and complete with the fresh token. No evidence for running resets, jitter,
 option restoration, heartbeat clearing, or concurrent pickup races.
+
+## Running reset and deferred heartbeat clearing
+
+`t3/history-standalone-retry-reset-running` from `d12e29aa3`, verified at
+`34935988d0253071c32507a9341eadd4803b037a`. Actions `52138731537` passed 8/8
+with the same pinned Go and disposable database. Rust jobs checked formatting,
+six retry unit tests and locked server build. Job IDs in Go→Go, Go→Rust,
+Rust→Go, Rust→Rust order:
+
+- `reset-retain`: 161222382976, 161222382916, 161222382923, 161222382566.
+- `reset-clear`: 161222382876, 161222382795, 161222382803, 161222382830.
+
+The issuer records a heartbeat on eager attempt 1, requests reset and stops.
+The receiver sees Started and the original details. Same-ID replay succeeds;
+a competing ID with the opposite option gets FailedPrecondition, `cannot
+reset an activity with a pending reset`. The original token's next heartbeat
+stores a new checkpoint and reports ActivityReset without cancel or pause.
+No replacement is delivered during the three-second pre-yield poll.
+
+Worker failure consumes the reset rather than waiting for the 40s policy.
+Describe and SQL LastHeartbeat agree: both retain count 2; ResetHeartbeat
+clears details and recorded time only on yield, otherwise the latest checkpoint
+survives. The replacement poll carries the corresponding details, attempt 1,
+stamp 2, and dispatch time inside the failure RPC. SQL confirms 1/2/2. The old
+token gets NotFound, CHASM rows stay unchanged and another poll stays quiet
+through failure acknowledgement +45s. Only the fresh token completes the run.
+This covers failure yield, not timeout yield, option restoration, pending pause,
+or races between a reset and simultaneous worker commands.
