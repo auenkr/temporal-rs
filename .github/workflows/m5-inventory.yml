@@ -68,7 +68,6 @@ jobs:
                   for m in e:errors.setdefault(m,n)
                   print(*log,sep='\n');ok.update(h);err.update(e)
           print('CORE',len(ok),'ERROR',err-ok,'REMAIN',sorted(set(methods)-ok))
-          PY
           fixture={
               '52051239582':'ForceDeleteWorkflowExecution DeleteExecution DeleteWorkflowVisibilityRecord',
               '52051239555':'ReplicateWorkflowState',
@@ -96,3 +95,4 @@ jobs:
               print('ROW',m,group,n,errors.get(m,'—'))
           for g,v in groups.items():print('GROUP',g,len(v),' '.join(v))
           print('TOTAL',len(ok),len(ok&err),len(ok-err),len(ok|set(' '.join(fixture.values()).split())),len(ok|set(' '.join(fixture.values()).split())|set(' '.join(indirect.values()).split())))
+          PY
