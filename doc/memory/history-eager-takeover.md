@@ -27,3 +27,7 @@ the manual caller only removes the branch push trigger. Retain the
 shared CHASM timer route from standalone retry; do not reapply `a4636961`
 or `92fc81cb` if already included. Merge the selector into the pin gate
 without dropping other scenarios. The handoff adds no production code.
+
+## Combined History verification
+
+On `wip/m2-eager-takeover` at `8c47d4de2`, Actions `52160837354` passed Go → Go, Rust → Go and Go → Rust. Attempt one remained running after the obsolete wake, timed out once at the renewed heartbeat deadline and rejected late completion with NotFound. The shared timeout helper also passed the original paired StartToClose and Heartbeat checks in `52160841100`. No production changes or retry dispatch coverage were added.
