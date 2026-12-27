@@ -1,7 +1,7 @@
 name: History timeout retries
 on:
   push:
-    branches: [t3/history-timeout-retries-fix]
+    branches: [t3/history-timeout-retry-corrected]
   workflow_dispatch:
 permissions:
   contents: read

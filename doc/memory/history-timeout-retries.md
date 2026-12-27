@@ -15,7 +15,11 @@ backoff, but the heartbeat request cannot reach the new timer path. Both
 same-owner cases run independently; the swap fixture stops on first error.
 The separate admission correction permits eager heartbeat retries only;
 non-eager retryable heartbeats, callbacks, links and delayed starts stay
-guarded. No corrected run yet; do not infer success from source inspection.
+guarded. Candidate Rust job `161167722835` passed all four focused tests
+but the eval reported Heartbeat Unimplemented; the marker gate was skipped.
+This is not standalone proof of StartToClose parity. Corrected comparison
+uses `ca5107b47` on M7 dispatch, with independent non-fail-fast jobs per
+kind and owner for same-owner, takeover and budget. Results pending.
 
 The separate
 `standalone_timeout_retry` selector keeps Go Frontend, Matching and Worker

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -32,7 +31,6 @@ func standaloneTimeoutRetries(ctx context.Context, cell *restoreCluster) error {
 	}); err != nil {
 		return err
 	}
-	var failures []error
 	owner := ""
 	if os.Getenv("TIMEOUT_TAKEOVER") == "true" {
 		owner = os.Getenv("RESTORE_RUST_PEERS")
@@ -41,19 +39,11 @@ func standaloneTimeoutRetries(ctx context.Context, cell *restoreCluster) error {
 		}
 	}
 	for _, kind := range []enums.TimeoutType{enums.TIMEOUT_TYPE_HEARTBEAT, enums.TIMEOUT_TYPE_START_TO_CLOSE} {
-		if err := timeoutRetry(ctx, cell, name, kind, owner); err != nil {
-			if owner != "" {
-				return fmt.Errorf("%s takeover: %w", kind, err)
-			}
-			failures = append(failures, fmt.Errorf("%s: %w", kind, err))
-		}
-		if owner == "go" {
-			owner = "history"
-		} else if owner == "history" {
-			owner = "go"
+		if kind.String() == os.Getenv("TIMEOUT_KIND") {
+			return timeoutRetry(ctx, cell, name, kind, owner)
 		}
 	}
-	return errors.Join(failures...)
+	return fmt.Errorf("invalid TIMEOUT_KIND %q", os.Getenv("TIMEOUT_KIND"))
 }
 
 func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind enums.TimeoutType, owner string) error {
@@ -76,6 +66,13 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		req.StartToCloseTimeout = durationpb.New(time.Minute)
 		req.HeartbeatTimeout = durationpb.New(window)
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
+	}
+	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
+	if budget {
+		req.ScheduleToCloseTimeout = durationpb.New(14 * time.Second)
+		if checkpoint != nil {
+			req.StartToCloseTimeout = durationpb.New(12 * time.Second)
+		}
 	}
 	var first *wf.PollActivityTaskQueueResponse
 	if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
@@ -103,6 +100,10 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		base = beat.Info.LastHeartbeatTime.AsTime()
 	}
 	prior := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
+	if budget {
+		prior.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
+		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
+	}
 	var due time.Time
 	if err := awaitRestoreFor(ctx, 24*time.Second, "timeout backoff", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)

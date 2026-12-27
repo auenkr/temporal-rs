@@ -8,6 +8,9 @@ on:
       timeout_takeover:
         type: boolean
         default: false
+      timeout_budget:
+        type: boolean
+        default: false
   push:
     branches: [t3/history-standalone-retry]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-standalone-retry.yml']
@@ -20,6 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, history]
+        kind: ${{ fromJSON(inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -42,7 +46,9 @@ jobs:
       EVALS_SCENARIO: ${{ inputs.timeout_retries && 'standalone_timeout_retry' || 'standalone_retry' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
+      TIMEOUT_KIND: ${{ matrix.kind }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
+      TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -83,19 +89,20 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           set -o pipefail
           ../bin/evals global-restore | tee ../results/retry.trace
-      - if: inputs.timeout_retries
+      - if: inputs.timeout_retries && !inputs.timeout_budget
         run: |
-          for kind in Heartbeat StartToClose; do
-            test "$(grep -Fxc "timeout-retry=$kind stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
-          done
+          test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
       - if: inputs.timeout_takeover
         run: |
           from=$RESTORE_RUST_PEERS
-          for kind in Heartbeat StartToClose; do
-            if test "$from" = go; then to=history; else to=go; fi
-            test "$(grep -Fxc "timeout-takeover=$kind owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
-            from=$to
-          done
-          test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 2
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+      - if: inputs.timeout_budget
+        run: |
+          test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-budget=' results/retry.trace)" = 1
+          ! grep -q '^timeout-retry=' results/retry.trace
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true

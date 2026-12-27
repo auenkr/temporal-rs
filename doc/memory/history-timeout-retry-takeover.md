@@ -1,12 +1,12 @@
 # Timeout retry takeover preparation
 
-Fixture only, based on `3314454c3`. Same-owner candidate `52121663825`
-and baseline `52121273449` were pending at preparation. No takeover run yet.
+Original takeover `52122238340` at `8c9b1e622` predates the admission fix.
+The corrected comparison uses the same dispatch with eager admission enabled.
 
 Use `history-timeout-takeover.yml`, not the failure-driven swap selector.
-Each matrix leg swaps History after heartbeat expiry and swaps back on a
-different activity after start-to-close expiry. Opposite initial owners
-give both directions per timeout. Go Frontend, Matching and Worker remain.
+Each job swaps History once during persisted backoff. Separate jobs for
+each timeout and initial owner give both directions per timeout, even if
+one fails. Go Frontend, Matching and Worker remain.
 Only swap mode extends retry delay to 40 seconds for membership convergence.
 Before restarting, decode the persisted attempt, stamp, prior timeout and
 deadline. Require the replacement executable to serve the same checkpoint,
