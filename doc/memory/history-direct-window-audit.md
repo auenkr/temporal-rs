@@ -269,3 +269,34 @@ This confirms the routing difference in the focused run. It cannot recover
 uncaptured fields from the original PEERS run or establish behavior outside
 these windows. The focused report is separate from the strict inventory.
 No new paired credit, production changes or repeated full suites.
+
+### Workflow activity eager dispatch after the Rust change
+
+[Evals 52171148861](https://github.com/auenkr/temporal-rs/actions/runs/52171148861)
+passed formatting, release build and all nine `history_eager_peers` scenarios
+on `ba01e8bbc80fdb7829da437a6cb35fad176d95bd`. Artifact `18001147349`
+contains the listener proofs, raw calls and Matching logs. Same Go pin as
+above, PostgreSQL, one iteration, only History swapped. Earlier 52169007613
+stopped at a Rust token buffer type error and supplied no runtime evidence.
+
+On **each** side the original six eager requests returned six inline tasks
+and generated zero Matching starts. The five controls each returned no
+inline task, stored one Matching activity task before polling, and recorded
+one scheduled, started and completed activity event in persisted history.
+The controls exercise worker opt-out, namespace disablement, explicit denial,
+wrong response length and RPC failure. The last three use an eval-only Go
+Matching overlay scoped to disposable queues. Each injected path logged one
+grant request per side. All eleven identities per side matched one delivery
+and one successful completion at attempt one in the captured windows.
+
+Rust defers candidate starts until commands succeed, skips removed activities
+and closed runs, and bypasses normal task generation for candidates. With
+grant checks enabled it groups by queue and restores ordinary dispatch for
+ungranted items. The start and clock are recorded in the workflow update
+before returning a token. This supersedes the earlier ignored-request note
+in history.md for workflow activities. No standalone activity changes.
+
+The six positives used the default unchecked grant policy. Versioned workers,
+paused runs, same-task cancellation, mixed partial grants and crash recovery
+were not independently exercised here. No full PEERS rerun or change to the
+strict union. Apply 3c0ec687a and ba01e8bbc together above c9290f8c8.
