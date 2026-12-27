@@ -351,6 +351,7 @@ impl WorkflowApi {
                     &info.first_execution_run_id,
                     last.version,
                     None,
+                    Some(&info.new_execution_run_id),
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)

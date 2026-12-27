@@ -428,6 +428,7 @@ impl WorkflowApi {
                             &state.execution_info().first_execution_run_id,
                             version,
                             None,
+                            None,
                         )
                         .await?
                         .ok_or(Error::NotPorted("unrelated non-current replication"))?,
@@ -634,6 +635,7 @@ impl WorkflowApi {
                     &start.first_execution_run_id,
                     version,
                     Some(&previous_run_id),
+                    None,
                 )
                 .await?;
                 if former && late_for.is_some() {
