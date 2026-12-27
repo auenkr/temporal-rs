@@ -1,8 +1,17 @@
 # Live History discovery during import takeover
 
-## Default budget comparison (pending Actions)
+## Default budget comparison
 
-`DISCOVER_IMPORT=true DEFAULT_IMPORT=true` adds a separate window in every direction. Expect each pinned Go client to exhaust two direct attempts at 7234 with Unavailable, without static ownership redirects. Before one explicit replay per client, require the original resolver to see only 7334, the shard range to advance, the insert lock to disappear, no published state, identical staged history and the original token and deadline. Unavailable alone does not prove rollback. Require one survivor call each, one empty success and one duplicate, stable durable state through duplicate replay and exact cold nodes `[1 3 4 5]`. This does not change production retries or exercise a Rust caller.
+Actions 52152168436 passed all four jobs at cba30a77b34ede5eb8b5c2f0013bcb2c211670cc (base dd9beead0), retaining the extended and static controls. `DISCOVER_IMPORT=true DEFAULT_IMPORT=true` ran separately in each job.
+
+| Owner → survivor | Job | Elapsed through explicit recovery |
+| --- | --- | --- |
+| Go → Go | 161265387383 | 7.770 s |
+| Go → Rust | 161265386999 | 8.072 s |
+| Rust → Go | 161265387265 | 7.807 s |
+| Rust → Rust | 161265387359 | 7.717 s |
+
+In every pair both pinned Go clients exhausted two direct attempts at 7234 with Unavailable, without static ownership redirects. Unavailable alone does not prove rollback. Before replay the original resolver saw only 7334, the shard range advanced, the insert lock disappeared, no state was published and the staged history was unchanged. Each client made one explicit call to the survivor with the original token and remaining deadline. One empty success and one duplicate yielded a single commit. Duplicate replay preserved durable state and exact cold nodes `[1 3 4 5]`. This does not change production retries or exercise a Rust caller.
 
 ## Extended budget control
 
