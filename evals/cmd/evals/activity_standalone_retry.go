@@ -130,7 +130,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return fmt.Errorf("retryable failure: %w", err)
 	}
 	var due time.Time
-	backoff := func(call context.Context) error {
+	stamp := int32(2)
+	scheduledRetry := func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
 		if err != nil || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !proto.Equal(info.GetLastFailure(), cause) || resp.GetOutcome() != nil {
@@ -142,12 +143,14 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 		due = next
 		fmt.Printf("retry %s count=2 backoff=%s due=%s\n", run, delay, due)
-		return retryStamp(call, db, run, due, 2, 1)
+		return retryStamp(call, db, run, due, stamp, 1)
 	}
+	backoff := scheduledRetry
 	if err := backoff(ctx); err != nil {
 		return err
 	}
-	paused := os.Getenv("RETRY_OUTCOME") == "pause"
+	early := os.Getenv("RETRY_OUTCOME") == "early"
+	paused := early || os.Getenv("RETRY_OUTCOME") == "pause"
 	pause := &wf.PauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", Reason: "hold retry", RequestId: uuid.NewString()}
 	if paused {
 		if _, err := client.PauseActivityExecution(ctx, pause); err != nil {
@@ -253,13 +256,16 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		fmt.Printf("retry %s canceled before %s; both timers fenced through %s\n", run, due, time.Now())
 		return nil
 	}
-	stamp := int32(2)
 	var resumed, acknowledged time.Time
 	if paused {
 		if !time.Now().Before(due) {
 			return fmt.Errorf("missed paused handoff deadline %s", due)
 		}
-		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+		window := time.Until(due) + 7*time.Second
+		if early {
+			window = 3 * time.Second
+		}
+		if err := quietRetry(ctx, client, poll, window); err != nil {
 			return err
 		}
 		if err := backoff(ctx); err != nil {
@@ -278,6 +284,12 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 			return fmt.Errorf("resume replay: %w", err)
 		}
 		stamp = 4
+		if early {
+			if err := scheduledRetry(ctx); err != nil {
+				return fmt.Errorf("resumed backoff: %w", err)
+			}
+			fmt.Printf("retry resumed early at %s original due=%s\n", acknowledged, due)
+		}
 	}
 	wait, cancel := context.WithTimeout(ctx, time.Until(due)+45*time.Second)
 	defer cancel()
@@ -289,7 +301,11 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 	}
 	var token tokens.Task
-	if paused {
+	if early {
+		if !second.CurrentAttemptScheduledTime.AsTime().Equal(due) {
+			return fmt.Errorf("resume moved retry deadline from %s to %v", due, second.CurrentAttemptScheduledTime)
+		}
+	} else if paused {
 		scheduled := second.CurrentAttemptScheduledTime.AsTime()
 		if scheduled.Before(resumed) || scheduled.After(acknowledged) {
 			return fmt.Errorf("resume dispatch %s outside RPC [%s,%s]", scheduled, resumed, acknowledged)
@@ -306,6 +322,11 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	rows, err = standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
+	}
+	if early {
+		if err := quietRetry(ctx, client, poll, 5*time.Second); err != nil {
+			return err
+		}
 	}
 	token.ActivityAttemptStamp = stamp - 1
 	wrong, err := proto.Marshal(&token)
