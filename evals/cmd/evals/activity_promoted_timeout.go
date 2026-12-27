@@ -187,7 +187,6 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
 			impl = "rust"
 		}
-		old := standby.peers[0]
 		timerRows := func() (string, error) {
 			return db.sql(ctx, fmt.Sprintf(`SELECT shard_id,visibility_timestamp,task_id,data_encoding,encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0 ORDER BY shard_id,visibility_timestamp,task_id`, run))
 		}
@@ -203,25 +202,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 				next = "go"
 			}
 		}
-		if _, err := verifiedExecutable(old.Process.Pid, impl); err != nil {
-			return err
-		}
-		if err := old.Process.Kill(); err != nil {
-			return err
-		}
-		standby.peers[0] = nil
-		if err := old.Wait(); err == nil || old.ProcessState.Success() {
-			return fmt.Errorf("standby History did not crash")
-		}
-		restarted, err := standby.launch(ctx, os.Getenv(strings.ToUpper(next)+"_SERVER"), "history-cold-renewals", "history")
-		if err != nil {
-			return err
-		}
-		standby.peers[0] = restarted
-		if restarted.Process.Pid == old.Process.Pid {
-			return fmt.Errorf("unchanged standby History PID")
-		}
-		if _, err := verifiedExecutable(restarted.Process.Pid, next); err != nil {
+		if err := replacePromotedHistory(ctx, standby, impl, next, "history-cold-renewals"); err != nil {
 			return err
 		}
 		if err := awaitRestore(ctx, "cold checkpoint readable before promotion", func(ctx context.Context) error {
@@ -248,7 +229,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 				return fmt.Errorf("cold superseded timer %d count %q: %v", index, count, err)
 			}
 		}
-		fmt.Printf("cold renewal impl=%s->%s pid=%d->%d run=%s count=2 checkpoint=%s timers=3 rows=unchanged\n", impl, next, old.Process.Pid, restarted.Process.Pid, run, recorded)
+		fmt.Printf("cold renewal impl=%s->%s run=%s count=2 checkpoint=%s timers=3 rows=unchanged\n", impl, next, run, recorded)
 	}
 	if overdue {
 		before := map[*restoreCluster]string{}
@@ -329,7 +310,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		fmt.Printf("renewed attempt still running run=%s after deadline %d by %s count=%d\n", run, n, time.Since(stale), len(offsets))
 	}
 	if policy.MaximumAttempts == 2 {
-		return promotedHeartbeatRetry(ctx, &db, query, poll, due, want, policy.InitialInterval.AsDuration())
+		return promotedHeartbeatRetry(ctx, &db, active, query, poll, due, want, policy.InitialInterval.AsDuration())
 	}
 	var timeoutClose time.Time
 	check := func(ctx context.Context) error {
@@ -379,7 +360,32 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	return nil
 }
 
-func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration) error {
+func replacePromotedHistory(ctx context.Context, standby *restoreCluster, impl, next, label string) error {
+	old := standby.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, impl); err != nil {
+		return err
+	}
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	standby.peers[0] = nil
+	if err := old.Wait(); err == nil || old.ProcessState.Success() {
+		return fmt.Errorf("standby History did not crash")
+	}
+	restarted, err := standby.launch(ctx, os.Getenv(strings.ToUpper(next)+"_SERVER"), label, "history")
+	if err != nil {
+		return err
+	}
+	standby.peers[0] = restarted
+	if restarted.Process.Pid == old.Process.Pid {
+		return fmt.Errorf("unchanged standby History PID")
+	}
+	fmt.Printf("%s impl=%s->%s pid=%d->%d\n", label, impl, next, old.Process.Pid, restarted.Process.Pid)
+	_, err = verifiedExecutable(restarted.Process.Pid, next)
+	return err
+}
+
+func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration) error {
 	client := db.restoreCluster.workflow
 	run := uuid.MustParse(query.RunId)
 	requestData, err := db.sql(ctx, fmt.Sprintf(`SELECT data_encoding,coalesce(octet_length(data),-1) FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('RequestData','UTF8')`, run[:]))
@@ -406,7 +412,7 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 		return err
 	}
 	if os.Getenv("FAILBACK_HEARTBEAT_CANCEL") == "true" {
-		return cancelPromotedRetry(ctx, db, query, poll, dispatch, details, want)
+		return cancelPromotedRetry(ctx, db, source, query, poll, dispatch, details, want)
 	}
 	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -508,7 +514,7 @@ func noPromotedDelivery(ctx context.Context, client wf.WorkflowServiceClient, po
 	return nil
 }
 
-func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, dispatch time.Time, checkpoint *common.Payloads, prior *failure.Failure) error {
+func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, dispatch time.Time, checkpoint *common.Payloads, prior *failure.Failure) error {
 	client := db.restoreCluster.workflow
 	run := uuid.MustParse(query.RunId)
 	req := &wf.RequestCancelActivityExecutionRequest{Namespace: query.Namespace, ActivityId: query.ActivityId, RunId: query.RunId, Identity: "backoff-requester", RequestId: uuid.NewString(), Reason: "cancel before retry"}
@@ -526,6 +532,16 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.Descr
 		closed = info.CloseTime.AsTime()
 		if err := retryStamp(ctx, db, run, dispatch, 1); err != nil {
 			return "", err
+		}
+		var ref persistence.ChasmComponentRef
+		if err := proto.Unmarshal(desc.LongPollToken, &ref); err != nil {
+			return "", err
+		}
+		fmt.Printf("cancel describe transitions=%d tokenBytes=%d tokenVT=%v\n", info.StateTransitionCount, len(desc.LongPollToken), ref.ExecutionVersionedTransition)
+		for _, cell := range []*workerCluster{db, {restoreCluster: source}} {
+			if err := traceCancelVersion(ctx, cell, run); err != nil {
+				return "", err
+			}
 		}
 		return standaloneRows(ctx, "global_"+db.restoreCluster.name, run)
 	}
@@ -560,6 +576,52 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.Descr
 		return err
 	}
 	fmt.Printf("promoted cancel run=%s closed=%s dispatch=%s checkpoint=2 startedStamp=1 replay stable no delivery through %s\n", run, closed, dispatch, time.Now().UTC())
+	if os.Getenv("FAILBACK_SWAP_RENEWALS") != "true" || os.Getenv("GITHUB_ACTIONS") != "true" {
+		return fmt.Errorf("cancel takeover requires isolated swapped History")
+	}
+	impl, next := "rust", "go"
+	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+		impl, next = next, impl
+	}
+	if err := replacePromotedHistory(ctx, db.restoreCluster, impl, next, "history-cancel-replay"); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "canceled run readable", func(ctx context.Context) error {
+		_, err := client.DescribeActivityExecution(ctx, query)
+		return err
+	}); err != nil {
+		return err
+	}
+	reloaded, err := check()
+	if err != nil || reloaded != after {
+		return fmt.Errorf("takeover changed canceled state: %v", err)
+	}
+	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
+		return fmt.Errorf("takeover replay: %w", err)
+	}
+	final, err := check()
+	if err != nil {
+		return err
+	}
+	return compareCanceledNodes("takeover", reloaded, final)
+}
+
+func traceCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID) error {
+	row, err := cell.sql(ctx, fmt.Sprintf(`SELECT encode(e.data,'hex'),encode(n.metadata,'hex'),encode(n.data,'hex') FROM executions e JOIN chasm_node_maps n USING(run_id) WHERE e.run_id=decode('%x','hex') AND length(n.chasm_path)=0`, run[:]))
+	fields := strings.Split(row, "|")
+	if err != nil || len(fields) != 3 {
+		return fmt.Errorf("%s missing root: %v", cell.name, err)
+	}
+	var info persistence.WorkflowExecutionInfo
+	var meta persistence.ChasmNodeMetadata
+	var root activitypb.ActivityState
+	for index, message := range []proto.Message{&info, &meta, &root} {
+		data, err := hex.DecodeString(fields[index])
+		if err != nil || proto.Unmarshal(data, message) != nil {
+			return fmt.Errorf("invalid %s field %d", cell.name, index)
+		}
+	}
+	fmt.Printf("cancel database=%s status=%v count=%d history=%v rootInitial=%v rootLast=%v\n", cell.name, root.Status, info.StateTransitionCount, info.TransitionHistory, meta.InitialVersionedTransition, meta.LastUpdateVersionedTransition)
 	return nil
 }
 
