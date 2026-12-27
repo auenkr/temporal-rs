@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -74,6 +75,10 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 		for index, want := range []expected{directWant, adminWant} {
 			bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
 			page, err := call(bounded, index == 1, req)
+			for index == 1 && status.Code(err) == codes.Unavailable && strings.Contains(err.Error(), "127.0.0.1:7234: connect: connection refused") && bounded.Err() == nil {
+				time.Sleep(100 * time.Millisecond)
+				page, err = call(bounded, true, req)
+			}
 			cancel()
 			actual := status.Convert(err)
 			message := actual.Message()
