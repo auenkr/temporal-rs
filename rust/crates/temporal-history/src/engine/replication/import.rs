@@ -138,7 +138,16 @@ impl WorkflowApi {
             Err(error) => return Err(error),
         };
         if current.is_empty() || current == key.run_id {
-            return Ok((acquire(key.clone()).await?, None, current == key.run_id));
+            let target = acquire(key.clone()).await?;
+            // Another caller may have committed this token while we waited.
+            // Classify replay using ownership observed under the target lease.
+            let is_current = match shard.get_current_execution(lookup.clone()).await {
+                Ok(owner) if owner.run_id == key.run_id => true,
+                Err(error) if current.is_empty() && is_not_found(&error) => false,
+                Ok(_) => return Err(Error::unavailable("import current run changed")),
+                Err(error) => return Err(error),
+            };
+            return Ok((target, None, is_current));
         }
         let other = WorkflowKey::new(&key.namespace_id, &key.workflow_id, &current);
         let (target, mut incumbent) = if *key < other {
