@@ -5,6 +5,7 @@ on:
       - .github/workflows/history-import.yml
       - evals/history-import/testdata/import_test.go
       - rust/crates/temporal-history/src/engine/replication/import.rs
+      - rust/crates/temporal-history/Cargo.toml
   workflow_dispatch:
 permissions:
   contents: read
@@ -67,7 +68,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build --locked -p temporal-server
+          if [[ "$FIRST" == rust || "$SECOND" == rust ]]; then cargo build --locked -p temporal-server; fi
       - run: evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: evals
         shell: bash
