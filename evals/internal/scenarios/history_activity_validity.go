@@ -145,6 +145,47 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 	if err := stamps("standalone", r); err != nil {
 		return err
 	}
+	var failures []error
+	vt := func(version, count int64) *persistence.VersionedTransition {
+		return &persistence.VersionedTransition{NamespaceFailoverVersion: version, TransitionCount: count}
+	}
+	missing := "activity not found for ID: " + id
+	for _, tc := range []struct {
+		stage, child       string
+		execution, initial *persistence.VersionedTransition
+		code               codes.Code
+		message            string
+	}{
+		{"attempt", "LastAttempt", nil, nil, codes.Internal, "component value is not of type Component: *activity.ActivityAttemptState"},
+		{"visibility", "Visibility", nil, nil, codes.Internal, "panic: interface conversion: chasm.Component is *chasm.Visibility, not *activity.Activity"},
+		{"stale-child", "Visibility", nil, vt(0, 999), codes.NotFound, missing},
+		{"root-initial", "", nil, vt(0, 999), codes.OK, ""},
+		{"current", "", vt(0, 1), nil, codes.OK, ""},
+		{"old-version", "", vt(-99, 1), nil, codes.NotFound, missing},
+		{"old-count", "", vt(0, -1), nil, codes.NotFound, missing},
+		{"future-count", "", vt(0, 999), nil, codes.Unavailable, "stale state, please retry"},
+		{"future-version", "", vt(999, 1), nil, codes.Unavailable, "stale state, please retry"},
+		{"future-missing", "missing", vt(999, 1), nil, codes.Unavailable, "stale state, please retry"},
+		{"after-reload", "", nil, nil, codes.OK, ""},
+	} {
+		ref.ComponentPath = nil
+		if tc.child != "" {
+			ref.ComponentPath = []string{tc.child}
+		}
+		ref.ExecutionVersionedTransition = tc.execution
+		ref.ComponentInitialVersionedTransition = tc.initial
+		r.ComponentRef, err = proto.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		if err := check("standalone/"+tc.stage, r, tc.code == codes.OK, tc.code, tc.message); err != nil {
+			fmt.Println(err)
+			failures = append(failures, err)
+		}
+	}
+	if len(failures) != 0 {
+		return fmt.Errorf("standalone component checks failed: %v", failures)
+	}
 	ref.ComponentPath = []string{"missing"}
 	r.ComponentRef, err = proto.Marshal(ref)
 	if err != nil {
