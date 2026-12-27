@@ -77,7 +77,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	natural := os.Getenv("IMPORT_NATURAL_ROLLBACK") == "true"
+	pending := os.Getenv("IMPORT_PENDING_ROLLBACK") == "true"
+	natural := pending || os.Getenv("IMPORT_NATURAL_ROLLBACK") == "true"
 	handlerCrash := natural || os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
 	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
@@ -253,7 +254,9 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 					t.Fatal(staged)
 				}
 				pause := `PERFORM pg_sleep(120); RAISE EXCEPTION 'import pause expired';`
-				if natural {
+				if pending {
+					pause = `PERFORM pg_sleep(11); RETURN NEW;`
+				} else if natural {
 					pause = `PERFORM pg_sleep(4); RETURN NEW;`
 				}
 				sql(`CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -303,8 +306,44 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(original, request.Token) {
 					t.Fatalf("interrupted commit: %v", err)
 				}
+				restarting := time.Now()
+				var started chan error
 				if natural {
 					interruptedAt := time.Since(killed)
+					if pending {
+						startCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+						started = make(chan error, 1)
+						go func() {
+							defer close(started)
+							started <- servers.StartStoppedHistory(startCtx, second)
+						}()
+						defer func() {
+							cancel()
+							<-started
+						}()
+						waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity
+WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='transactionid'
+AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking_pids(pid)) ORDER BY pid`
+						for {
+							select {
+							case err := <-started:
+								t.Fatalf("startup returned before shard wait: %v", err)
+							default:
+							}
+							if blocked := sql(waiter); blocked != "" {
+								verify("0|4")
+								if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) != blocked {
+									t.Fatal("changed staging or lost replacement lock dependency")
+								}
+								t.Logf("pending takeover %s -> %s at=%v backend=%s waiter=%s", first, second, time.Since(killed), backend, blocked)
+								break
+							}
+							if sql("SELECT pid "+marker) != backend || time.Since(killed) > 15*time.Second {
+								t.Fatal("no blocked replacement before autonomous rollback")
+							}
+							time.Sleep(75 * time.Millisecond)
+						}
+					}
 					observe := "SELECT (SELECT count(*) " + marker + "),(SELECT count(*) FROM pg_stat_activity WHERE pid=" + backend + ")"
 					var lastHeld time.Duration
 					for {
@@ -335,10 +374,18 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				}
 				cleanup()
 				verify("0|4")
-				restarting := time.Now()
-				check(servers.StartStoppedHistory(ctx, second))
-				if servers.PIDs()["history"] == pid {
-					t.Fatal("unchanged History PID")
+				if pending {
+					check(<-started)
+					verify("0|4")
+					if sql(state) != staged {
+						t.Fatal("replacement changed staged state before retry")
+					}
+				} else {
+					restarting = time.Now()
+					check(servers.StartStoppedHistory(ctx, second))
+				}
+				if servers.PIDs()["history"] == pid || !bytes.Equal(original, request.Token) {
+					t.Fatal("unchanged History PID or changed token")
 				}
 				host = connect(second)
 				commit, err := host.ImportWorkflowExecution(ctx, request)
