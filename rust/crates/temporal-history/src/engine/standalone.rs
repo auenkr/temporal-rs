@@ -8,6 +8,46 @@ use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
+    /// Receive the initial eventless snapshot. Leave other artifacts unacknowledged
+    /// until their corresponding mutation and conflict handling is implemented.
+    pub async fn apply_standalone_snapshot(&self,source:&str,sync:temporal_proto::temporal::server::api::replication::v1::SyncVersionedTransitionTaskAttributes)->Result<()>{
+        use temporal_proto::temporal::server::api::replication::v1::versioned_transition_artifact::StateAttributes;
+        if sync.archetype_id!=archetype(){return Err(Error::NotPorted("non-activity versioned replication"))}
+        let artifact=sync.versioned_transition_artifact.ok_or_else(||Error::invalid_argument("missing standalone artifact"))?;
+        if !artifact.event_batches.is_empty()||artifact.new_run_info.is_some(){return Err(Error::NotPorted("standalone snapshot with events or successor"))}
+        let Some(StateAttributes::SyncWorkflowStateSnapshotAttributes(snapshot))=artifact.state_attributes else{return Err(Error::NotPorted("standalone mutation"))};
+        let snapshot=snapshot.state.ok_or_else(||Error::invalid_argument("missing standalone snapshot"))?;
+        let key=WorkflowKey::new(sync.namespace_id,sync.workflow_id,sync.run_id);
+        let info=snapshot.execution_info.as_ref().ok_or_else(||Error::invalid_argument("missing standalone execution info"))?;
+        if key.workflow_id.is_empty()||uuid::Uuid::parse_str(&key.run_id).is_err()||info.namespace_id!=key.namespace_id||info.workflow_id!=key.workflow_id||snapshot.execution_state.as_ref().is_none_or(|s|s.run_id!=key.run_id){return Err(Error::invalid_argument("invalid standalone snapshot key"))}
+        let transition=info.transition_history.last().copied().ok_or_else(||Error::invalid_argument("missing activity transition"))?;
+        let shard=self.shard()?;
+        let ns=shard.services().namespaces.by_id(&key.namespace_id).await?;
+        let local=shard.current_cluster_name();
+        if !ns.is_global()||source==local||!ns.cluster_names().iter().any(|n|n==source)||!ns.cluster_names().iter().any(|n|n==&local)||shard.cluster_name_for_failover_version(true,transition.namespace_failover_version)!=source{return Err(Error::unavailable("invalid standalone replication source"))}
+        let pointer=self.cache.acquire(WorkflowKey::new(&key.namespace_id,&key.workflow_id,""),archetype(),Priority::High).await?;
+        match shard.get_current_execution(WorkflowKeyRequest{namespace_id:key.namespace_id.clone(),workflow_id:key.workflow_id.clone(),run_id:String::new(),archetype_id:archetype(),shard_id:shard.shard_id()}).await{
+            Ok(current) if current.run_id==key.run_id=>{
+                let mut lease=self.any_run(&shard,&key,archetype()).await?;
+                let history=&lease.state().expect("loaded").execution_info().transition_history;
+                temporal_chasm::transition_history::check_staleness(history,&transition).map_err(|_|Error::NotPorted("divergent standalone snapshot"))?;
+                lease.release()?;
+                return pointer.release();
+            }
+            Ok(_)=>return Err(Error::NotPorted("standalone current run conflict")),
+            Err(Error::Persistence(PersistenceError::NotFound(_)))=>(),
+            Err(err)=>return Err(err),
+        }
+        if ns.active_cluster_name()!=source||ns.failover_version()!=transition.namespace_failover_version{return Err(Error::unavailable("standalone source is not current owner"))}
+        let mut state=MutableState::new(shard.clone(),(self.settings)(&key.namespace_id),ns,&key.workflow_id,&key.run_id,shard.now());
+        state.import_standalone(snapshot)?;
+        let mut lease=self.cache.acquire(key,archetype(),Priority::High).await?;
+        lease.install(state)?;
+        let write=Write::Create{mode:CreateWorkflowMode::BrandNew,previous_run_id:String::new(),previous_last_write_version:0,check_run_already_exists:true};
+        lease.persist(shard.as_ref(),write,TransactionPolicy::Passive,None,WriteEffects::default()).await?.release()?;
+        pointer.release()
+    }
+
     pub(crate) async fn start_standalone(
         &self,
         namespace: &str,

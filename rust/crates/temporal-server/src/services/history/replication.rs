@@ -16,7 +16,7 @@ use temporal_proto::temporal::server::api::{
     enums::v1::{ReplicationFlowControlCommand, TaskPriority},
     replication::v1::{
         ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
-        replication_task::Attributes::{HistoryTaskAttributes, SyncActivityTaskAttributes},
+        replication_task::Attributes::{HistoryTaskAttributes, SyncActivityTaskAttributes,SyncVersionedTransitionTaskAttributes},
     },
 };
 use tokio_stream::StreamExt;
@@ -106,6 +106,11 @@ impl Receiver {
             }
             let ack = progress.advance(&batch)?;
             for task in batch.replication_tasks {
+                if let Some(SyncVersionedTransitionTaskAttributes(sync))=task.attributes {
+                    if workflow_shard(&sync.namespace_id,&sync.workflow_id,self.shards)!=client.shard_id{return Err(Error::invalid_argument("replicated component belongs to another shard"))}
+                    Box::pin(api.apply_standalone_snapshot(remote,sync)).await?;
+                    continue;
+                }
                 if let Some(SyncActivityTaskAttributes(activity)) = task.attributes {
                     if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
                         != client.shard_id
