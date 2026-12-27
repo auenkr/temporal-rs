@@ -145,8 +145,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}); err != nil {
 		return err
 	}
+	var trace map[string]any
 	if !defaults {
-		trace := map[string]any{
+		trace = map[string]any{
 			"method": history.HistoryService_StreamWorkflowReplicationMessages_FullMethodName,
 			"peer":   address,
 		}
@@ -162,7 +163,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			}
 			trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
 		}
-		return streamProof(ctx, "after", active, standby, trace)
+		if err := streamProof(ctx, "after", active, standby, trace); err != nil {
+			return err
+		}
 	}
 	if err := standby.close(); err != nil {
 		return err
@@ -174,15 +177,18 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
+	var restartEpoch, restartNext int64
+	var restored, terminated proto.Message
 	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
 			return fmt.Errorf("post-ack standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)
-		if err != nil || owner <= current || ack < durable {
+		if err != nil || owner <= current || owner <= ackEpoch || ack < durable {
 			return fmt.Errorf("post-ack epoch=%d next=%d expected at least %d: %v", owner, ack, durable, err)
 		}
+		restartEpoch, restartNext, restored = owner, ack, got
 		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
 		return nil
 	}); err != nil {
@@ -195,13 +201,26 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return err
 	}
-	return awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
+	if err := awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
+		terminated = got
 		return nil
-	})
+	}); err != nil || defaults {
+		return err
+	}
+	trace["restart_epoch"], trace["restart_next"] = restartEpoch, restartNext
+	trace["closed_events"] = len(closed.Events)
+	for key, message := range map[string]proto.Message{"restored": restored, "closed": closed, "terminated": terminated} {
+		data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(message)
+		if err != nil {
+			return err
+		}
+		trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	return streamProof(ctx, "restart", active, standby, trace)
 }
 
 func streamProof(ctx context.Context, phase string, active, standby *restoreCluster, trace map[string]any) error {

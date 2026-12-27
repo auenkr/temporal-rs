@@ -1,7 +1,7 @@
 name: History native stream evidence
 on:
   push:
-    branches: [t3/history-native-stream-evidence]
+    branches: [t3/history-native-stream-evidence, t3/history-stream-postack]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-native-stream-evidence.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
