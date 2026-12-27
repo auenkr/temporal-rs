@@ -139,8 +139,11 @@ impl EventStore for WithEffects<'_> {
         Ok(())
     }
 
-    /// Without CHASM, request IDs are unique within the run, not only for the update.
-    fn has_callbacks(&self, _: &str, request_id: &str) -> Result<bool> {
-        Ok(self.state.has_request_id(request_id))
+    fn has_callbacks(&self, update_id: &str, request_id: &str) -> Result<bool> {
+        if self.state.stores_update_callbacks() {
+            self.state.has_update_attachment(update_id, request_id)
+        } else {
+            Ok(self.state.has_request_id(request_id))
+        }
     }
 }

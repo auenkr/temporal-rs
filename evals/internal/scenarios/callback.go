@@ -60,6 +60,18 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			return err
 		}
 		id := ns.GetNamespaceInfo().GetId()
+		if name == "callback_handoff" {
+			for _, next := range []string{original, cluster.Go} {
+				if err := concurrentUpdateCallbacks(ctx, env, id, next); err != nil {
+					return fmt.Errorf("concurrent update takeover by %s: %w", next, err)
+				}
+			}
+			for _, next := range []string{original, cluster.Go} {
+				if err := updateCallbackHandoff(ctx, env, id, next); err != nil {
+					return fmt.Errorf("update callback takeover by %s: %w", next, err)
+				}
+			}
+		}
 		input := uuid.NewString()
 		workflowID := uuid.NewString()
 		want := "completed:" + input
