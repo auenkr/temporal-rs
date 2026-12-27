@@ -123,7 +123,8 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	until := time.Now().Add(12 * time.Second)
 	for time.Now().Before(until) {
-		short, cancel := context.WithDeadline(ctx, until)
+		// Frontend reserves time to return an empty long poll before its deadline.
+		short, cancel := context.WithDeadline(ctx, until.Add(2*time.Second))
 		extra, err := active.workflow.PollActivityTaskQueue(short, held.poll)
 		cancel()
 		if len(extra.GetTaskToken()) != 0 || extra.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) || ctx.Err() != nil {
