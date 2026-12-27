@@ -567,6 +567,18 @@ impl MutableState {
         };
         let waiting = root.status() == Phase::Scheduled
             && time_value(attempt.dispatch_time.as_ref()) > self.now();
+        let attributes_path = temporal_chasm::path::encode(&["Visibility", "SA"], false)?;
+        let search_attributes = if self.chasm_nodes.contains_key(&attributes_path) {
+            self.activity_data(&attributes_path)?
+        } else {
+            Default::default()
+        };
+        let execution_duration = self.execution_info.close_time.as_ref().map(|close| {
+            to_proto_duration(crate::time::sub(
+                time_value(Some(close)),
+                time_value(root.schedule_time.as_ref()),
+            ))
+        });
         Ok(ActivityExecutionInfo {
             activity_id: key.workflow_id,
             run_id: key.run_id,
@@ -575,6 +587,8 @@ impl MutableState {
             status: status as i32,
             run_state: run_state as i32,
             close_time: self.execution_info.close_time,
+            execution_duration,
+            search_attributes: Some(search_attributes),
             canceled_reason: root
                 .cancel_state
                 .map(|cancel| cancel.reason)
