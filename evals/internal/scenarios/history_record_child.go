@@ -3,13 +3,16 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	h "go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc/codes"
@@ -89,10 +92,36 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 	if err := unchanged(before, raw); err != nil {
 		return err
 	}
+	const directResult = "direct-completion"
+	result, err := converter.GetDefaultDataConverter().ToPayloads(directResult)
+	if err != nil {
+		return err
+	}
+	direct := proto.Clone(base).(*request)
+	direct.CompletionEvent = &historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
+			WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{Result: result},
+		},
+	}
+	response, err := history.RecordChildExecutionCompleted(ctx, direct)
+	if err != nil || !proto.Equal(response, &h.RecordChildExecutionCompletedResponse{}) {
+		return fmt.Errorf("direct child completion: %v, %v", response, err)
+	}
+	if err := env.waitForState(ctx, parent, "recorded"); err != nil {
+		return err
+	}
+	if got, err := childRow(); err != nil || got != "" {
+		return fmt.Errorf("pending child after direct completion: %q, %v", got, err)
+	}
+	if err := env.waitForState(ctx, child, waiting); err != nil {
+		return err
+	}
+	fmt.Printf("owner=%s direct RecordChildExecutionCompleted OK parent=%s child=%s initiated=%d started=%d pending removed before child close\n", os.Getenv("HISTORY_IMPL"), parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId)
 	if err := env.Client.SignalWorkflow(ctx, child.GetID(), child.GetRunID(), finishSignal, "hello"); err != nil {
 		return err
 	}
-	if err := env.waitForState(ctx, parent, "recorded"); err != nil {
+	if err := wantResult(ctx, child, "hello"); err != nil {
 		return err
 	}
 	closeEvents := env.Client.GetWorkflowHistory(ctx, child.GetID(), child.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
@@ -142,7 +171,7 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 	if err := env.Client.SignalWorkflow(ctx, parent.GetID(), parent.GetRunID(), finishSignal, "close"); err != nil {
 		return err
 	}
-	if err := wantResult(ctx, parent, "hello"); err != nil {
+	if err := wantResult(ctx, parent, directResult); err != nil {
 		return err
 	}
 	if err := reject(nil, codes.NotFound, "workflow execution already completed"); err != nil {
