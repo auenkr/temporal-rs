@@ -342,11 +342,15 @@ func globalRestore() (err error) {
 		return err
 	}
 	var relay *gapRelay
-	if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
+	if os.Getenv("FAILBACK_DIVERGENCE") == "true" || os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
 		if os.Getenv("REMOTE_NAMESPACE") == "true" {
 			active.adminRounds = make(chan *adminRound)
 		}
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
+		if os.Getenv("FAILBACK_DIVERGENCE") == "true" {
+			active.activityRelay = relay
+			relay.forkActivity = newActivityFork(1, 2)
+		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			relay.adminRounds = make(chan *adminRound)
 		}
@@ -417,6 +421,10 @@ func globalRestore() (err error) {
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
 		standby.outbound = &outboundActivityTrace{}
 		observer := &gapRelay{source: standby.conn, outbound: standby.outbound}
+		if os.Getenv("FAILBACK_DIVERGENCE") == "true" {
+			standby.activityRelay = observer
+			observer.forkActivity = newActivityFork(2, 3)
+		}
 		address, stop, e := observer.listen()
 		if e != nil {
 			return e
