@@ -33,6 +33,12 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(hc.compare(entry([OK]), entry([OK, OK]), False), ('paired', ['count-mismatch']))
         self.assertEqual(hc.compare(entry([OK]), entry([OK]), False), ('paired', []))
 
+    def test_peer_counts_alone_do_not_set_label_mismatch(self):
+        peer_ok = ('frontend', 'OK', '')
+        g = entry([peer_ok, peer_ok], [(peer_ok, 'a'), (peer_ok, 'a')])
+        r = entry([peer_ok], [(peer_ok, 'a')])
+        self.assertEqual(hc.compare(g, r, True), ('paired', ['count-mismatch']))
+
     def test_peer_label_mismatch_is_flagged_not_divergent(self):
         peer_ok = ('frontend', 'OK', '')
         g = entry([peer_ok], [(peer_ok, 'a')])

@@ -144,7 +144,8 @@ def compare(gentry, rentry, peer):
     flags = []
     if gkeys != rkeys:
         flags.append('count-mismatch')
-    if peer and gentry['labels'] != rentry['labels']:
+    # Distinct (key, workflow) labels only. A plain count difference is already count-mismatch.
+    if peer and set(gentry['labels']) != set(rentry['labels']):
         flags.append('label-mismatch')
     return 'paired', flags
 
