@@ -935,10 +935,64 @@ impl WorkflowApi {
         &self,
         namespace: &str,
         query: wf::DescribeActivityExecutionRequest,
+        deadline: Option<crate::time::Time>,
     ) -> Result<wf::DescribeActivityExecutionResponse> {
+        use temporal_dynamicconfig::keys;
+
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
-        let mut lease = self.activity_execution(&shard, &key).await?;
+        let mut lease = if query.long_poll_token.is_empty() {
+            self.activity_execution(&shard, &key).await?
+        } else {
+            let mut timeout = keys::activity::LONG_POLL_TIMEOUT
+                .get(&self.dynamic)
+                .value(&query.namespace)
+                .to_std();
+            if let Some(end) = deadline {
+                let buffer = keys::activity::LONG_POLL_BUFFER
+                    .get(&self.dynamic)
+                    .value(&query.namespace)
+                    .to_std();
+                let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
+                timeout = timeout.min(remaining.saturating_sub(buffer));
+            }
+            let submitted = temporal_chasm::component_ref::ComponentRef::deserialize(
+                &query.long_poll_token,
+            )
+            .map_err(|_| Error::invalid_argument("invalid long poll token"))?;
+            let wait = async {
+                loop {
+                    let mut lease = self.activity_execution(&shard, &key).await?;
+                    let state = lease.state().expect("loaded");
+                    let current = state.standalone_reference();
+                    if submitted.key != current.key {
+                        lease.release()?;
+                        return Err(Error::invalid_argument(
+                            "long poll token does not match execution",
+                        ));
+                    }
+                    match temporal_chasm::transition_history::compare(
+                        submitted.execution_last_update.as_ref(),
+                        current.execution_last_update.as_ref(),
+                    ) {
+                        std::cmp::Ordering::Less => return Ok(lease),
+                        std::cmp::Ordering::Greater => {
+                            lease.release()?;
+                            return Err(Error::unavailable("activity state behind long poll token"));
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let mut watch = self.cache.notifier.watch(state.workflow_key());
+                            lease.release()?;
+                            watch.next().await;
+                        }
+                    }
+                }
+            };
+            match tokio::time::timeout(timeout, wait).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(Default::default()),
+            }
+        };
         let state = lease.state().expect("loaded");
         let mut info = state.standalone_info(query.include_heartbeat_details)?;
         let long_poll_token = state.standalone_reference().serialize().into();

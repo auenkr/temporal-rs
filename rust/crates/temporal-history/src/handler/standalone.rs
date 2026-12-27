@@ -147,11 +147,12 @@ macro_rules! activity_service {
                 Ok(Response::new(svc::UpdateActivityExecutionOptionsResponse { frontend_response: Some(response) }))
             }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
+                let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
                 let input = request.into_inner();
                 let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
                 let engine = self.engine(&input.namespace_id, &query.activity_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-                let response = api.describe_standalone(&input.namespace_id, query).await.map_err(|e| self.status(e))?;
+                let response = api.describe_standalone(&input.namespace_id, query, deadline).await.map_err(|e| self.status(e))?;
                 Ok(Response::new(svc::DescribeActivityExecutionResponse { frontend_response: Some(response) }))
             }
             async fn delete_activity_execution(&self, request: Request<svc::DeleteActivityExecutionRequest>) -> Reply<svc::DeleteActivityExecutionResponse> {
