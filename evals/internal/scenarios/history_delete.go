@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -140,29 +141,39 @@ func historyDelete(ctx context.Context, env *Env) error {
 	if err := ReserveAndCommitSlot(ctx, ns, keep.WorkflowId, uuid.NewString(), nil); err != nil {
 		return err
 	}
-	limiterRows := func(want string) error {
-		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wf="+keep.WorkflowId, "-v", fmt.Sprint("arch=", limiter))
+	typedRows := func(archetype uint32, want string) error {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wf="+keep.WorkflowId, "-v", fmt.Sprint("arch=", archetype))
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM current_chasm_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND business_id=:'wf' AND archetype_id=:arch),(SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf');`)
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != want {
-			return fmt.Errorf("limiter and workflow got %q want %s: %v", out, want, err)
+			return fmt.Errorf("archetype %d and workflow got %q want %s: %v", archetype, out, want, err)
 		}
-		fmt.Printf("limiter and workflow %s\n", want)
+		fmt.Printf("archetype %d and workflow %s\n", archetype, want)
 		return nil
 	}
-	if err := limiterRows("1|2"); err != nil {
+	deleteTyped := func(archetype uint32, name string) error {
+		if err := typedRows(archetype, "1|2"); err != nil {
+			return err
+		}
+		current := &commonpb.WorkflowExecution{WorkflowId: keep.WorkflowId}
+		if err := remove(ns, current, archetype); err != nil {
+			return fmt.Errorf("delete %s: %w", name, err)
+		}
+		if err := eventually(ctx, 45*time.Second, func() error { return typedRows(archetype, "0|1") }); err != nil {
+			return err
+		}
+		if err := remove(ns, current, archetype); status.Code(err) != codes.NotFound || status.Convert(err).Message() != name+" not found for ID: "+keep.WorkflowId {
+			return fmt.Errorf("%s retry: %v", name, err)
+		}
+		return rows(keep, "1|1", "1")
+	}
+	if err := deleteTyped(limiter, "concurrency_limiter"); err != nil {
 		return err
 	}
-	current := &commonpb.WorkflowExecution{WorkflowId: keep.WorkflowId}
-	if err := remove(ns, current, limiter); err != nil {
-		return fmt.Errorf("delete limiter: %w", err)
-	}
-	if err := eventually(ctx, 45*time.Second, func() error { return limiterRows("0|1") }); err != nil {
+	_, err = schedulerpb.NewSchedulerServiceClient(conn).CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{NamespaceId: ns, Namespace: env.Namespace, ScheduleId: keep.WorkflowId, RequestId: uuid.NewString()})
+	if err != nil {
 		return err
 	}
-	if err := remove(ns, current, limiter); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "concurrency_limiter not found for ID: "+keep.WorkflowId {
-		return fmt.Errorf("limiter retry: %v", err)
-	}
-	return rows(keep, "1|1", "1")
+	return deleteTyped(chasm.GenerateTypeID("scheduler.scheduler"), "scheduler")
 }
