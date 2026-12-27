@@ -264,6 +264,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	selected := scenarios.All
 	var writes scenarios.HistoryTimeWrites
 	var options scenarios.HistoryOptions
+	var chain scenarios.OptionsChain
+	if os.Getenv("EVALS_SCENARIO") == "history_options_continue" {
+		selected = []scenarios.Scenario{{Name: "history_options_continue", Run: chain.Step}}
+	}
 	var concurrent scenarios.ConcurrentReactivation
 	if os.Getenv("EVALS_SCENARIO") == "history_reactivation_concurrent" {
 		selected = []scenarios.Scenario{{Name: "history_reactivation_concurrent", Run: concurrent.Write}}
@@ -803,8 +807,18 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				}
 			}
 		}
-		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent") && s.Status == report.Passed {
+		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent" || s.Name == "history_options_continue") && s.Status == report.Passed {
 			readBack := writes.ReadBack
+			readers := []string{impl["history"], cluster.Go}
+			if s.Name == "history_options_continue" {
+				readBack = chain.Step
+				if os.Getenv("OPTIONS_SWAP") == "true" {
+					readers = []string{cluster.Rust, cluster.Go}
+					if impl["history"] == cluster.Rust {
+						readers = []string{cluster.Go, cluster.Rust}
+					}
+				}
+			}
 			if s.Name == "history_options" {
 				readBack = options.ReadBack
 			}
@@ -813,7 +827,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			}
 			readCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
-			for _, reader := range []string{impl["history"], cluster.Go} {
+			for _, reader := range readers {
 				before := c.PIDs()["history"]
 				if err := c.SwapHistory(readCtx, reader); err != nil {
 					return err
