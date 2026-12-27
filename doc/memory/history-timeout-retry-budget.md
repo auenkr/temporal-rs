@@ -38,7 +38,10 @@ Diagnostic run `52125827056` at `7db68baa4`, Go StartToClose job
 `info=[state_size_bytes:982->1007] outcome=[] sql=[] version=3->3`.
 The 25-byte difference was already present after stale completion; polling
 introduced no further drift. Neither the terminal outcome nor persisted
-execution/CHASM columns changed. The other three jobs remain pending.
+execution/CHASM columns changed. Go Heartbeat job `161181015397` reported
+`info=[state_size_bytes:1079->1104] outcome=[] sql=[] version=4->4` at both
+stages. Both Go cases therefore showed only a positive size estimate change,
+not a persisted mutation. Rust diagnostic results remain pending.
 
 At Go `6f1263af4e13f70502187053004d4680d582e043`, `chasm/lib/activity/responses.go:255`
 projects `executionInfo.ApproximateStateSize`; `chasm/context.go:226` obtains
