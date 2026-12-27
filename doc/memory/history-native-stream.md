@@ -108,3 +108,38 @@ then produced exactly three matching events. No runtime fix was needed.
 This is graceful restart after durable acknowledgement, not a crash during
 apply or a measurement of wire timing. The earlier Go receiver pair remains
 separate evidence at its own revision; no unary coverage change.
+
+## Paired SIGKILL during application and after commit
+
+Recovered the isolated `9fa7e9731` fixture (prior Actions `52049204643`,
+not on this base) rather than adding another crash protocol. The new run
+adds live History listener attribution, a digest of the replicated History
+attributes on every delivery, an exact two-event read before termination
+and a paired artifact covering both cuts. No production or unary edits.
+
+`t3/history-native-crash-evidence` from `629cd3ccb`, tested
+`d3ed7f5cb55b518dc496655d56c469fbffd7cca7`, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. `history-native-crash-evidence.yml`
+run `52175836913` attempt 1 passed. Pair job `161344079461`, artifact
+`history-native-crash-evidence` `18002274256`.
+
+| Go source → receiver | Job | Task | Receiver PIDs: insert / after commit / recovered |
+| --- | --- | --- | --- |
+| Go | 161341523162 | 1048580 | 23080 / 23205 / 23283 |
+| Rust | 161341523348 | 1048582 | 23286 / 23403 / 23435 |
+
+1. A disposable PostgreSQL AFTER INSERT trigger held the standby execution
+   transaction. Once its advisory lock was visible, SIGKILL stopped only
+   standby History. The harness terminated the paused backend and removed
+   the trigger. No execution was visible; source next stayed `1048576`.
+2. On replay the source Go Frontend build overlay observed and withheld
+   acknowledgement `1048584` before forwarding to source History. Another
+   SIGKILL left one committed execution at next_event_id 3, source next still
+   `1048576`. This is lost acknowledgement **after send**, not a pre-send cut.
+3. After releasing the gate, the third listener received the same run, task
+   and History attributes. Both source SQL cursors advanced to `1048584`.
+   With redirection disabled, local histories matched exactly at two events,
+   then three after termination, with one execution at next_event_id 4.
+
+Scope: single-task batches, immediate shard writes, HistoryV2 on disposable
+PostgreSQL. No synthetic ack, manual replay, source crash or DLQ coverage.
