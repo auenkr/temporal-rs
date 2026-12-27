@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_update_boundary:
+        type: boolean
+        default: false
       heartbeat_recheck:
         type: boolean
         default: false
@@ -87,11 +90,16 @@ jobs:
       - name: Observe synchronous Update counter calls in disposable builds
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: python3 evals/scripts/heartbeat-update-deltas.py
-      - name: Script the rollout property for a single probe namespace
-        if: inputs.heartbeat_recheck
+      - name: Script heartbeat rollout and timeout lookups
+        if: inputs.heartbeat_recheck || inputs.heartbeat_update_boundary
         run: |
           python3 evals/scripts/heartbeat-recheck.py
-          echo 'WHN_RECHECK=1' >> "$GITHUB_ENV"
+          if [[ '${{ inputs.heartbeat_update_boundary }}' == true ]]; then
+            test '${{ inputs.heartbeat_recheck }}' != true
+            echo 'WHN_UPDATE_BOUNDARY=1' >> "$GITHUB_ENV"
+          else
+            echo 'WHN_RECHECK=1' >> "$GITHUB_ENV"
+          fi
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -169,7 +177,7 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - name: Require 21 distinct heartbeat markers on each owner
+      - name: Require exact selected heartbeat markers on each owner
         id: heartbeat_traces
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: |
@@ -183,6 +191,15 @@ jobs:
             declare -A markers=()
             trace="results/$side.trace"
             jq -e --arg side "$side" '.status == "passed" and .services.history.impl == $side and (.scenarios | map(.name)) == ["history_heartbeat_dispatch"]' "results/$side.json"
+            if [[ '${{ inputs.heartbeat_update_boundary }}' == true ]]; then
+              test "$WHN_UPDATE_BOUNDARY" = 1
+              once 'update=withdraw rollout=100,0 timeout_reads=0 sends=0 duplicate=0 outcomes=2 signals=1 outbound=0'
+              once 'update=deadline rollout=100,100 detached=4s sends=1 duplicate=0 outcomes=2 signals=1 outbound=0'
+              cases=${#markers[@]}
+              test "$cases" = 2
+              echo "$side: both Update dispatch boundaries verified"
+              continue
+            fi
             once 'namespace=whn-disabled capable=false sends=0 signals=2 outbound=0'
             once 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0'
             once 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0'
