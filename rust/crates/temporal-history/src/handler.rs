@@ -10,6 +10,7 @@ mod replication;
 mod replication_poll;
 mod replication_sync;
 mod scheduler;
+mod standalone;
 mod system_nexus;
 mod task_admin;
 use std::sync::Arc;
@@ -522,6 +523,9 @@ macro_rules! workflow_methods {
                     let input = request.into_inner();
                     let heartbeat = input.heartbeat_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing heartbeat request."))?;
                     let token = Task::decode(&heartbeat.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if !token.component_ref.is_empty() {
+                        return self.standalone_heartbeat(token, input).await;
+                    }
                     if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
                         return Err(Status::invalid_argument("invalid task token"));
                     }

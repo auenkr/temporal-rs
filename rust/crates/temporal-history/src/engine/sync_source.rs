@@ -152,7 +152,7 @@ fn can_mutate(info: &pb::WorkflowExecutionInfo, target: &Transition) -> bool {
                 && target.transition_count.checked_add(1) == Some(first.transition_count)))
 }
 
-fn state_attributes(
+pub(crate) fn state_attributes(
     mut state: pb::WorkflowMutableState,
     target: Option<Transition>,
 ) -> StateAttributes {
