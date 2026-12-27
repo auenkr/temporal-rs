@@ -13,9 +13,34 @@ use temporal_proto::temporal::api::{
 use temporal_proto::temporal::server::api::token::v1::HistoryContinuation;
 
 impl WorkflowApi {
+    fn history_poll_deadline(
+        &self,
+        namespace: &str,
+        caller_deadline: Option<crate::time::Time>,
+    ) -> tokio::time::Instant {
+        let mut timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
+            .get(&self.dynamic)
+            .value(namespace)
+            .to_std();
+        if let Some(end) = caller_deadline {
+            let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
+            timeout = timeout.min(remaining.saturating_sub(std::time::Duration::from_secs(1)));
+        }
+        tokio::time::Instant::now() + timeout
+    }
+
     pub async fn get_workflow_execution_history(
         &self,
         input: api::GetWorkflowExecutionHistoryRequest,
+    ) -> Result<api::GetWorkflowExecutionHistoryResponse> {
+        self.get_workflow_execution_history_with_deadline(input, None)
+            .await
+    }
+
+    pub(crate) async fn get_workflow_execution_history_with_deadline(
+        &self,
+        input: api::GetWorkflowExecutionHistoryRequest,
+        caller_deadline: Option<crate::time::Time>,
     ) -> Result<api::GetWorkflowExecutionHistoryResponse> {
         let mut req = input
             .request
@@ -23,16 +48,21 @@ impl WorkflowApi {
         let close = req.history_event_filter_type() == HistoryEventFilterType::CloseEvent;
         let mut key = key(input.namespace_id, req.execution.take())?;
         let mut token = HistoryContinuation::decode(&req.next_page_token[..])
-            .map_err(|_| Error::invalid_argument("Invalid history token"))?;
+            .map_err(|_| Error::invalid_argument("Invalid NextPageToken."))?;
         let continuation = !req.next_page_token.is_empty();
         if continuation {
-            if token.run_id.is_empty() || (!key.run_id.is_empty() && token.run_id != key.run_id) {
+            if !key.run_id.is_empty() && token.run_id != key.run_id {
+                return Err(Error::invalid_argument(
+                    "RunId in the request does not match the NextPageToken.",
+                ));
+            }
+            if token.run_id.is_empty() {
                 return Err(Error::invalid_argument("Invalid history run"));
             }
             key.run_id.clone_from(&token.run_id);
         }
         let shard = self.shard()?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut deadline = None;
         loop {
             let mut lease = self
                 .cache
@@ -76,14 +106,21 @@ impl WorkflowApi {
             if token.persistence_token.is_empty() {
                 token.next_event_id = next;
                 token.is_workflow_running = running;
+                token.version_history_item = Some(item);
+                token.versioned_transition = transition.clone();
             }
             let waiting = running && (close || token.first_event_id == token.next_event_id);
-            if waiting && req.wait_new_event && tokio::time::Instant::now() < deadline {
-                // Subscribe under the lease to close the read-to-watch race.
-                let mut watch = self.cache.notifier.watch(key.clone());
-                lease.release()?;
-                let _ = tokio::time::timeout_at(deadline, watch.next()).await;
-                continue;
+            if waiting && req.wait_new_event {
+                let end = *deadline.get_or_insert_with(|| {
+                    self.history_poll_deadline(state.namespace().name(), caller_deadline)
+                });
+                if tokio::time::Instant::now() < end {
+                    // Subscribe under the lease to close the read-to-watch race.
+                    let mut watch = self.cache.notifier.watch(key.clone());
+                    lease.release()?;
+                    let _ = tokio::time::timeout_at(end, watch.next()).await;
+                    continue;
+                }
             }
             lease.release()?;
             let mut events = Vec::new();
@@ -258,17 +295,7 @@ impl WorkflowApi {
                     == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
             {
                 let end = *deadline.get_or_insert_with(|| {
-                    let mut timeout =
-                        temporal_dynamicconfig::keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
-                            .get(&self.dynamic)
-                            .value(state.namespace().name())
-                            .to_std();
-                    if let Some(end) = caller_deadline {
-                        let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
-                        timeout = timeout
-                            .min(remaining.saturating_sub(std::time::Duration::from_secs(1)));
-                    }
-                    tokio::time::Instant::now() + timeout
+                    self.history_poll_deadline(state.namespace().name(), caller_deadline)
                 });
                 if tokio::time::Instant::now() < end {
                     let mut watch = self.cache.notifier.watch(key.clone());
