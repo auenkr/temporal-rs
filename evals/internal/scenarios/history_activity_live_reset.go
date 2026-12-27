@@ -18,8 +18,8 @@ import (
 	"go.temporal.io/sdk/workflow"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/service/history/consts"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -183,7 +183,8 @@ func (probe *liveResetProbe) liveHeartbeat(ctx context.Context, phase string) er
 	response, err := probe.api.RecordActivityTaskHeartbeat(ctx, &ws.RecordActivityTaskHeartbeatRequest{
 		Namespace: probe.env.Namespace, TaskToken: probe.token, Identity: "live", Details: progressPayload(phase),
 	})
-	code := status.Code(err)
+	heartbeatStatus := serviceerror.ToStatus(err)
+	code := heartbeatStatus.Code()
 	if probe.attempt == 1 {
 		if err != nil || !response.GetActivityPaused() || !response.GetActivityReset() || response.GetCancelRequested() {
 			return fmt.Errorf("live heartbeat: %v %v", response, err)
@@ -192,8 +193,8 @@ func (probe *liveResetProbe) liveHeartbeat(ctx context.Context, phase string) er
 			return err
 		}
 	} else {
-		if code != codes.NotFound {
-			return fmt.Errorf("expected attempt-two token rejection: %v", err)
+		if code != codes.NotFound || heartbeatStatus.Message() != consts.ErrActivityTaskNotFound.Error() {
+			return fmt.Errorf("expected attempt-two token rejection, got %s (%T): %v", code, err, err)
 		}
 		after, err := probe.persistedActivity(ctx)
 		if err != nil || !proto.Equal(before, after) {
@@ -228,9 +229,9 @@ func (probe *liveResetProbe) finishLive(ctx context.Context, owner string) error
 			return err
 		}
 		err = probe.env.Client.CompleteActivity(ctx, probe.token, "rejected", nil)
-		var notFound *serviceerror.NotFound
-		if !errors.As(err, &notFound) && status.Code(err) != codes.NotFound {
-			return fmt.Errorf("expected attempt-two completion rejection: %v", err)
+		completionStatus := serviceerror.ToStatus(err)
+		if completionStatus.Code() != codes.NotFound || completionStatus.Message() != consts.ErrActivityTaskNotFound.Error() {
+			return fmt.Errorf("expected attempt-two completion rejection, got %s (%T): %v", completionStatus.Code(), err, err)
 		}
 		after, err := probe.persistedActivity(ctx)
 		if err != nil || !proto.Equal(before, after) {
