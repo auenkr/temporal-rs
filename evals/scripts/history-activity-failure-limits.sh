@@ -36,6 +36,9 @@ elif [[ ${1:-} == paused ]]; then
 elif [[ ${1:-} == enabled ]]; then
   export EVALS_SCENARIO=history_activity_paused_stamp
   records=20
+elif [[ $1 == sdk_cause ]]; then
+  export EVALS_SCENARIO=history_activity_sdk_cause
+  records=8
 elif [[ $1 == live_reset ]]; then
   export EVALS_SCENARIO=history_activity_live_reset
   records=10
@@ -49,7 +52,7 @@ fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
-if [[ ${1:-} == reset_token || ${1:-} == live_reset ]]; then
+if [[ ${1:-} == reset_token || ${1:-} == live_reset || ${1:-} == sdk_cause ]]; then
   export DYNAMIC_CONFIG=config/matrix.yaml
 fi
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
@@ -86,7 +89,10 @@ for side in go rust; do
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
     exit 1
   fi
-  if [[ ${1:-} == live_reset ]]; then
+  if [[ ${1:-} == sdk_cause ]]; then
+    grep '^sdk cause ' "$dir/$side.log" > "$dir/$side-probes.log"
+    sed "s/^/$side: /" "$dir/$side-probes.log" >> "$GITHUB_STEP_SUMMARY"
+  elif [[ ${1:-} == live_reset ]]; then
     grep '^live reset ' "$dir/$side.log" > "$dir/$side-probes.log"
     sed "s/^/$side: /" "$dir/$side-probes.log" >> "$GITHUB_STEP_SUMMARY"
   elif [[ ${1:-} == reset_token ]]; then
