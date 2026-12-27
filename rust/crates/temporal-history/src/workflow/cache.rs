@@ -9,7 +9,8 @@ use temporal_common::clock::{RealTimeSource, TimeSource};
 
 use crate::shard::ShardContext;
 use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
-use temporal_common::metrics::Handler;
+use temporal_common::enums::GoEnum;
+use temporal_common::metrics::{Handler, defs, tags};
 use temporal_persistence::manager::execution::{
     CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
 };
@@ -63,7 +64,23 @@ impl Drop for Pin {
     }
 }
 
-type HeartbeatNotifier = Arc<dyn Fn(&MutableState) + Send + Sync>;
+type HeartbeatNotifier = Arc<dyn Fn(&MutableState, &str) + Send + Sync>;
+
+fn record_input(metrics: &Handler, state: &MutableState, event: &str, first: bool) {
+    let tags = [
+        tags::operation(defs::names::WORKFLOW_CONTEXT_SCOPE),
+        tags::namespace(state.namespace().name()),
+        tags::event_type(event),
+    ];
+    defs::WORKFLOW_HEARTBEAT_NOTIFICATION_BUFFERED_INPUT
+        .with(metrics)
+        .record_with(1, &tags);
+    if first {
+        defs::WORKFLOW_HEARTBEAT_NOTIFICATION_ESTIMATED_FIRST_BUFFERED_INPUT
+            .with(metrics)
+            .record_with(1, &tags);
+    }
+}
 
 pub struct Cache {
     heartbeat: Option<HeartbeatNotifier>,
@@ -75,7 +92,7 @@ pub struct Cache {
 impl Cache {
     pub fn with_heartbeat_notifier(
         mut self,
-        notify: impl Fn(&MutableState) + Send + Sync + 'static,
+        notify: impl Fn(&MutableState, &str) + Send + Sync + 'static,
     ) -> Self {
         self.heartbeat = Some(Arc::new(notify));
         self
@@ -204,6 +221,7 @@ impl Cache {
         Ok(Lease {
             heartbeat: self.heartbeat.clone(),
             notify_update: false,
+            admitted_update: None,
             notifier: self.notifier.clone(),
             request: WorkflowKeyRequest {
                 shard_id: self.shard_id,
@@ -226,6 +244,7 @@ impl Cache {
 pub struct Lease {
     heartbeat: Option<HeartbeatNotifier>,
     notify_update: bool,
+    admitted_update: Option<Handler>,
     notifier: crate::events::Notifier,
     request: WorkflowKeyRequest,
     context: Context,
@@ -391,18 +410,24 @@ impl Lease {
         };
         state.record_write(&written);
         effects.0.apply();
-        if policy == TransactionPolicy::Active
-            && added > 0
-            && !self.notify_update
-            && let Some(notify) = &self.heartbeat
-            && state.has_started_workflow_task()
-            && state.first_heartbeat_input_is_new(added)
-            && !self.context.updates.as_ref().is_some_and(|updates| {
-                updates.failover_version() == state.current_version()
-                    && updates.has_outgoing_messages(false)
-            })
-        {
-            notify(state);
+        if policy == TransactionPolicy::Active && added > 0 && state.has_started_workflow_task() {
+            let first = !self.notify_update
+                && state.first_heartbeat_input_is_new(added)
+                && !self.context.updates.as_ref().is_some_and(|updates| {
+                    updates.failover_version() == state.current_version()
+                        && updates.has_outgoing_messages(false)
+                });
+            let mut trigger = None;
+            for (index, kind) in state.new_heartbeat_inputs(added).enumerate() {
+                let event = kind.go_name();
+                record_input(&shard.services().metrics, state, &event, first && index == 0);
+                if first && index == 0 {
+                    trigger = Some(event);
+                }
+            }
+            if let (Some(notify), Some(event)) = (&self.heartbeat, trigger) {
+                notify(state, &event);
+            }
         }
         self.notify();
         Ok(self)
@@ -546,8 +571,9 @@ impl Lease {
         Some((state, registry))
     }
 
-    pub(crate) fn notify_update_on_release(&mut self) {
-        self.notify_update = true;
+    pub(crate) fn admitted_update(&mut self, metrics: Handler, first: bool) {
+        self.admitted_update = Some(metrics);
+        self.notify_update |= first;
     }
 
     pub fn release(mut self) -> Result<()> {
@@ -561,11 +587,13 @@ impl Lease {
                 "Cache encountered dirty mutable state transaction",
             ));
         }
-        if self.notify_update
-            && let (Some(notify), Some(state)) = (&self.heartbeat, &self.context.state)
+        if let (Some(metrics), Some(state)) = (&self.admitted_update, &self.context.state)
             && state.has_started_workflow_task()
         {
-            notify(state);
+            record_input(metrics, state, "UpdateAdmitted", self.notify_update);
+            if self.notify_update && let Some(notify) = &self.heartbeat {
+                notify(state, "UpdateAdmitted");
+            }
         }
         *self
             .entry

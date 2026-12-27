@@ -110,12 +110,12 @@ async fn admit(
     events: &EventLoader,
     id: &str,
     request: &UpdateRequest,
-) -> Result<(Arc<Update>, Option<AddWorkflowTaskRequest>, bool)> {
+) -> Result<(Arc<Update>, Option<AddWorkflowTaskRequest>, bool, bool)> {
     if !state.is_running() {
         // The same request gets the same answer after the end of the workflow.
         let update = registry.find(&StoredUpdates { state, events }, id).await;
         let closed = || Error::not_found("workflow execution already completed");
-        return Ok((update.ok_or_else(closed)?, None, false));
+        return Ok((update.ok_or_else(closed)?, None, false, false));
     }
     if state.is_paused() {
         return Err(ServiceError::failed_precondition(
@@ -147,7 +147,7 @@ async fn admit(
                     .iter()
                     .any(|item| item.update_id == id && item.request_id == request.request_id))
         {
-            return Ok((update, None, false));
+            return Ok((update, None, false, false));
         }
         state.validate_update_registration(request, &pending)?;
     }
@@ -164,8 +164,9 @@ async fn admit(
             },
         )?;
         effects.0.apply();
-        return Ok((update, None, written));
+        return Ok((update, None, written, false));
     }
+    let buffered = state.has_started_workflow_task();
     update.admit(
         request,
         &mut WithEffects {
@@ -180,7 +181,7 @@ async fn admit(
     } else {
         Some(schedule_speculative(state)?)
     };
-    Ok((update, task, false))
+    Ok((update, task, false, buffered))
 }
 
 fn is_concurrent_limit(error: &Error) -> bool {
@@ -319,7 +320,7 @@ impl WorkflowApi {
         let first_input = state.has_started_workflow_task()
             && !registry.has_outgoing_messages(false)
             && state.first_heartbeat_input().is_none();
-        let (update, task, written) = match admit(state, registry, &events, id, request).await {
+        let (update, task, written, buffered) = match admit(state, registry, &events, id, request).await {
             Ok(admitted) => admitted,
             Err(error) => {
                 // Any other error drops the workflow from the cache, and its updates with it.
@@ -329,8 +330,9 @@ impl WorkflowApi {
                 return Err(error);
             }
         };
-        if first_input && registry.has_outgoing_messages(false) {
-            lease.notify_update_on_release();
+        let notify = first_input && registry.has_outgoing_messages(false);
+        if buffered || notify {
+            lease.admitted_update(shard.services().metrics.clone(), notify);
         }
         Ok((
             lease,
