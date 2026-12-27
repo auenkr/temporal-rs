@@ -1570,3 +1570,42 @@ retained executions grouped by deterministic workflow ID, not attempted
 starts, worker completion or future ticks. Two snapshots cannot establish
 exact catch-up time or ordering relative to tick four. These results do
 not fill the missing snapshots for the four failures in 52076082960.
+
+### One-shot cleanup and tick five
+
+`scheduler_cleanup_observe` uses the same dispatch settings as
+`scheduler_durable`. Actions 52087284096, artifact 17968491547, tested
+`64907ad4eb8c4dd7c85dc5aaedc5f27285f536ec`. The run remains red. Four
+first replays passed, Go pair 5 recovered inside the original Frontend
+call after Unavailable (still strict FAIL), and five failed publicly.
+The strict peer report rejected failed scenarios and the recovered first
+attempt. No replacement trials. Default config, 31s outage, readiness
+and immediate replay unchanged. No second public delete in this diagnostic.
+
+Each pair-N/{go,rust}-cleanup.json links one public delete to Frontend
+invocations, peer results and SQL observations. See *-durable.json for
+raw retained runs. All ten submitted a delete to Frontend. No sample had
+an absent public submission.
+
+|History|Public replay and fallback delete failed|Connected delete OK|
+|---|---|---|
+|Go|1, 4|2, 3, 5|
+|Rust|1, 2, 4|3, 5|
+
+In each failed case all four internal delete attempts were peerless
+Unavailable. The public delete returned before the first successful
+post-launch TCP dial (even Rust pair 4 by about 48 ms). There is no
+observed delivery to History. The original root stayed open at verdict,
++12s and +32s with 1, 4 and 5 recorded actions respectively. Tick five
+had a matching retained run in every case. Thus no closure was visible
+through the last snapshot, and activity continued beyond catch-up.
+
+Each connected delete had a History peer and OK. After tick five the
+original root was closed with only ticks 1–4 recorded and matched to
+retained runs. All samples had zero extra retained executions per target
+ID. This split tracks Frontend transport on both owners. There was no
+connected fallback delete after a failed public replay, so these data
+cannot test that specific path or ambiguous lost delete replies. Peer
+traces do not replace a server ingress audit. Snapshots bound conclusions
+to the observed period and do not establish worker completion, physical
+row removal, or the state of any prior trial.
