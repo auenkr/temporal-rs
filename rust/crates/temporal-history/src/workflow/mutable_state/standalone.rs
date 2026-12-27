@@ -11,6 +11,12 @@ use temporal_proto::temporal::api::{
     failure::v1::{CanceledFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo},
 };
 
+pub(crate) enum Import {
+    Create,
+    Replace,
+    Mutation,
+}
+
 pub(crate) enum Update {
     Heartbeat(Option<Payloads>),
     RequestCancel(wf::RequestCancelActivityExecutionRequest),
@@ -59,7 +65,7 @@ impl MutableState {
     pub(crate) fn import_standalone(
         &mut self,
         snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
-        incremental: bool,
+        mode: Import,
     ) -> Result<()> {
         if snapshot.next_event_id != self.next_event_id()
             || !snapshot.buffered_events.is_empty()
@@ -75,7 +81,18 @@ impl MutableState {
         let mut info = snapshot
             .execution_info
             .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
-        if incremental {
+        if matches!(mode, Import::Replace) {
+            // A snapshot describes the entire tree. Paths absent from it must
+            // disappear from both the live cache and the persisted node map.
+            self.chasm_nodes.retain(|path, _| {
+                if snapshot.chasm_nodes.contains_key(path) {
+                    return true;
+                }
+                self.chasm_deletes.insert(path.clone());
+                false
+            });
+            state_sync::merge_execution_info(&mut self.execution_info, info, true);
+        } else if matches!(mode, Import::Mutation) {
             let batches = std::mem::take(&mut info.sub_state_machine_tombstone_batches);
             state_sync::merge_execution_info(&mut self.execution_info, info, false);
             self.execution_info
@@ -108,7 +125,7 @@ impl MutableState {
         }
         let info = self.standalone_info(false)?;
         if !info.eager_execution_accepted
-            || (!incremental && info.run_state() != PendingActivityState::Started)
+            || (matches!(mode, Import::Create) && info.run_state() != PendingActivityState::Started)
             || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
             || info.attempt != 1
         {

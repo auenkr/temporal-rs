@@ -18,7 +18,7 @@ use temporal_proto::temporal::server::api::{
         ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
         replication_task::Attributes::{
             HistoryTaskAttributes, SyncActivityTaskAttributes,
-            SyncVersionedTransitionTaskAttributes,
+            SyncVersionedTransitionTaskAttributes, VerifyVersionedTransitionTaskAttributes,
         },
     },
 };
@@ -109,6 +109,27 @@ impl Receiver {
             }
             let ack = progress.advance(&batch)?;
             for task in batch.replication_tasks {
+                if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
+                    if workflow_shard(&verify.namespace_id, &verify.workflow_id, self.shards)
+                        != client.shard_id
+                    {
+                        return Err(Error::invalid_argument(
+                            "verification belongs to another shard",
+                        ));
+                    }
+                    let transition = task
+                        .versioned_transition
+                        .ok_or_else(|| Error::invalid_argument("missing verified transition"))?;
+                    Box::pin(api.verify_standalone_transition(
+                        remote,
+                        admin.as_ref(),
+                        client.cluster_id,
+                        verify,
+                        transition,
+                    ))
+                    .await?;
+                    continue;
+                }
                 if let Some(SyncVersionedTransitionTaskAttributes(sync)) = task.attributes {
                     if workflow_shard(&sync.namespace_id, &sync.workflow_id, self.shards)
                         != client.shard_id

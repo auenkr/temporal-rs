@@ -25,7 +25,7 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 	q := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: t.ActivityId, RunId: t.ActivityRunId, IncludeHeartbeatDetails: true}
 	run := uuid.MustParse(t.ActivityRunId)
 	for count := 1; count <= 2; count++ {
-		prior, err := standaloneRows(ctx, "global_standby", run)
+		prior, err := standaloneRows(ctx, "global_"+standby.name, run)
 		if err != nil {
 			return err
 		}
@@ -43,7 +43,7 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 			if err != nil || i.GetRunId() != t.ActivityRunId || i.GetAttempt() != 1 || int(i.GetTotalHeartbeatCount()) != count || !proto.Equal(i.GetHeartbeatDetails(), p) || !proto.Equal(i.GetLastHeartbeatTime(), source.GetInfo().GetLastHeartbeatTime()) {
 				return fmt.Errorf("heartbeat %d: %v %v", count, i, err)
 			}
-			rows, err := standaloneRows(ctx, "global_standby", run)
+			rows, err := standaloneRows(ctx, "global_"+standby.name, run)
 			if err != nil || rows == prior {
 				return fmt.Errorf("heartbeat rows unchanged: %v", err)
 			}
@@ -52,6 +52,11 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 		fmt.Printf("durable heartbeat run=%s count=%d\n", run, count)
+		if active.outbound != nil {
+			if err := active.outbound.acked(ctx, t, count+1); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

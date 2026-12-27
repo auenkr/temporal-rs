@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,9 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		}
 		for _, want := range []enums.ActivityExecutionStatus{enums.ACTIVITY_EXECUTION_STATUS_COMPLETED, enums.ACTIVITY_EXECUTION_STATUS_FAILED, enums.ACTIVITY_EXECUTION_STATUS_CANCELED} {
 			id := uuid.NewString()
+			if standby.outbound != nil && cell == standby && want == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED {
+				id = "outbound-" + id
+			}
 			if delta != nil && len(trials) == 0 {
 				id = delta.barrier
 			}
@@ -58,11 +62,11 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			}
 			trials = append(trials, trial{cell.name, t, want})
 			if cell == active {
-				if err := awaitRestore(ctx, "Go eager snapshot on standby", func(ctx context.Context) error {
+				if err := awaitRestore(ctx, "eager state on standby", func(ctx context.Context) error {
 					desc, err := standby.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: t.ActivityRunId})
 					i := desc.GetInfo()
 					if err != nil || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetAttempt() != 1 || i.GetRunId() != t.ActivityRunId || !proto.Equal(i.GetLastStartedTime(), t.StartedTime) {
-						return fmt.Errorf("Go snapshot %v: %v", i, err)
+						return fmt.Errorf("initial replica %v: %v", i, err)
 					}
 					_, err = standaloneRows(ctx, "global_standby", uuid.MustParse(t.ActivityRunId))
 					return err
@@ -92,6 +96,15 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		var wantFailure *failure.Failure
 		var wantRetry enums.RetryState
 		client := standby.workflow
+		outbound := standby.outbound != nil && test.issuer == standby.name && test.want == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
+		if outbound {
+			if err := standby.outbound.acked(ctx, t, 1); err != nil {
+				return err
+			}
+			if err := incrementalBeats(ctx, standby, active, name, t, held); err != nil {
+				return err
+			}
+		}
 		if test.want == enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
 			_, premature := client.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{Namespace: name, TaskToken: t.TaskToken, Identity: worker, Details: payload})
 			if status.Code(premature) != codes.InvalidArgument {
@@ -128,6 +141,9 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		check := func(ctx context.Context, cell *restoreCluster) error {
 			d, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: t.ActivityId, RunId: t.ActivityRunId, IncludeOutcome: true})
 			i, o := d.GetInfo(), d.GetOutcome()
+			if outbound && i.GetTotalHeartbeatCount() != 2 {
+				return fmt.Errorf("%s lost outbound heartbeats: %v", cell.name, d)
+			}
 			if err != nil || i.GetRunId() != t.ActivityRunId || i.GetStatus() != test.want || i.GetCloseTime() == nil || i.GetAttempt() != 1 || o.GetRetryState() != wantRetry || !proto.Equal(o.GetFailure(), wantFailure) || (wantFailure == nil && !proto.Equal(o.GetResult(), payload)) {
 				return fmt.Errorf("%s expected %s got %v: %v", cell.name, test.want, d, err)
 			}
@@ -137,10 +153,15 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			return err
 		}
 		checks = append(checks, check)
-		if err := awaitRestore(ctx, "Go terminal replica", func(ctx context.Context) error { return check(ctx, active) }); err != nil {
+		if err := awaitRestore(ctx, "terminal replica", func(ctx context.Context) error { return check(ctx, active) }); err != nil {
 			return err
 		}
 		before := map[string]string{}
+		if outbound {
+			if err := standby.outbound.acked(ctx, t, 4); err != nil {
+				return err
+			}
+		}
 		for _, db := range []string{"global_active", "global_standby"} {
 			rows, err := standaloneRows(ctx, db, run)
 			if err != nil {
@@ -149,6 +170,17 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			before[db] = rows
 		}
 		err := respond()
+		if outbound {
+			checks = append(checks, func(ctx context.Context, _ *restoreCluster) error {
+				for db, want := range before {
+					got, err := standaloneRows(ctx, db, run)
+					if err != nil || got != want {
+						return fmt.Errorf("outbound rows changed after failback %s: %v", db, err)
+					}
+				}
+				return nil
+			})
+		}
 		replay := status.Convert(err)
 		fmt.Printf("terminal issuer=%s run=%s status=%s replay=%v details=%#v\n", test.issuer, run, test.want, err, replay.Details())
 		if status.Code(err) != codes.NotFound || replay.Message() != "activity not found for ID: "+t.ActivityId || len(replay.Details()) != 1 || !replay.Proto().Details[0].MessageIs(&errorpb.NotFoundFailure{}) || len(replay.Proto().Details[0].Value) != 0 {
@@ -160,6 +192,13 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 				return fmt.Errorf("replay changed %s %s: %v", db, run, err)
 			}
 		}
+	}
+	if os.Getenv("FAILBACK_RECONNECT") == "true" {
+		check, err := reconnectActivity(ctx, standby, active, name, ns, held)
+		if err != nil {
+			return err
+		}
+		checks = append(checks, check)
 	}
 	if err := move(0, 11); err != nil {
 		return err
@@ -174,6 +213,6 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			return err
 		}
 	}
-	fmt.Println("returning Go verified six exact terminal outcomes after takeover")
+	fmt.Println("returning owner verified six exact terminal outcomes after takeover")
 	return nil
 }

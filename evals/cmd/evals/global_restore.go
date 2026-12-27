@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
 	mysqlFixture          bool
@@ -245,7 +246,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
-	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
+	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
 	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" {
 		isolateHistory = true
 	}
@@ -421,9 +422,24 @@ func globalRestore() (err error) {
 			}
 		}()
 	}
+	var outboundAddress string
+	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
+		standby.outbound = &outboundActivityTrace{}
+		observer := &gapRelay{source: standby.conn, outbound: standby.outbound}
+		address, stop, e := observer.listen()
+		if e != nil {
+			return e
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	for _, pair := range [][2]*restoreCluster{{active, standby}, {standby, active}} {
+		address := pair[1].address
+		if pair[1] == standby && outboundAddress != "" {
+			address = outboundAddress
+		}
 		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{
-			FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true,
+			FrontendAddress: address, EnableRemoteClusterConnection: true, EnableReplication: true,
 		})
 		if err != nil {
 			return fmt.Errorf("connect %s: %w", pair[0].name, err)

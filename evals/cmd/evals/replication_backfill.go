@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	outbound          *outboundActivityTrace
 	activityReplay    atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
@@ -100,6 +101,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
+	if r.outbound != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
+		req := new(adminservice.SyncWorkflowStateRequest)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
+		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
+			fmt.Printf("repair run=%s target=%d base=%v mutationBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, req.VersionedTransition, resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), err)
+		}
+		if err != nil {
+			return err
+		}
+		return down.SendMsg(resp)
+	}
 	if method == adminservice.AdminService_ReapplyEvents_FullMethodName {
 		req := new(adminservice.ReapplyEventsRequest)
 		if err := down.RecvMsg(req); err != nil {
@@ -200,6 +215,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return err
 	}
 	var rejectedTask atomic.Int64
+	var connection int64
+	if r.outbound != nil {
+		connection = r.outbound.next.Add(1)
+	}
 	var stream int32
 	if r.disconnect != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 		stream = r.streams.Add(1)
@@ -252,6 +271,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cursor.Store(state.GetInclusiveLowWatermark())
 				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
+			if r.outbound != nil && r.outbound.hold(ctx, connection, req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
+				return
+			}
 			if up.Send(req) != nil {
 				return
 			}
@@ -265,6 +287,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		resp, err := up.Recv()
 		if err != nil {
 			return err
+		}
+		if r.outbound != nil {
+			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				r.outbound.observe(task)
+				r.outbound.record(connection, task)
+				if r.outbound.lose(ctx, connection, task) {
+					return fmt.Errorf("injected loss before downstream SendMsg")
+				}
+			}
 		}
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" && resp.GetMessages() != nil {
 			batch := resp.GetMessages()
