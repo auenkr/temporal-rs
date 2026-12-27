@@ -31,13 +31,15 @@ def fetch():
     jobs = [job for job in listing['jobs'] if not (
         family == 'stream' and job['conclusion'] == 'skipped' and job['name'].endswith('bootstrap-pair'))]
     print('producer jobs', [(job['name'], job['conclusion']) for job in jobs])
-    require(len(jobs) == {'stream': 3, 'nexus': 1, 'state': 1}.get(family, 4)
+    require(len(jobs) == {'stream': 3, 'nexus': 1, 'state': 1, 'reapply': 2}.get(family, 4)
             and all(job['conclusion'] == 'success' and job['head_sha'] == revision
                     and str(job['run_id']) == run_id for job in jobs), 'producer jobs')
     if family == 'nexus':
         require(jobs[0]['name'] == 'combined', 'Nexus producer')
     if family == 'state':
         require(jobs[0]['name'] == 'paired', 'state producer')
+    if family == 'reapply':
+        require({job['name'] for job in jobs} == {'reapply (go)', 'reapply (rust)'}, 'reapply jobs')
     listing = json.loads(api(f'runs/{run_id}/artifacts?per_page=100'))
     require(len(listing['artifacts']) == listing['total_count'], 'incomplete listing')
     files, provenance = {}, {}
@@ -52,6 +54,10 @@ def fetch():
         provenance[name] = dict(id=item['id'], paths=sorted(required[name]))
         archive = api(f"artifacts/{item['id']}/zip")
         require(len(archive) <= 50_000_000, name)
+        if family == 'reapply':
+            provenance[name].update(revision=item['workflow_run']['head_sha'], run=str(item['workflow_run']['id']),
+                                    digest=item['digest'])
+            require(item['digest'] == 'sha256:' + hashlib.sha256(archive).hexdigest(), 'reapply digest')
         if family == 'state':
             require(str(item['id']) == str(target['artifact']) and str(item['workflow_run']['id']) == run_id
                     and item['workflow_run']['head_sha'] == revision, 'state artifact')
@@ -228,9 +234,52 @@ def nexus(files):
     return evidence
 
 
+def reapply(files):
+    evidence = {}
+    uuid = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    for side in sides:
+        name = 'history-direct-reapply-' + side
+        source = artifacts[name]
+        require(source.get('revision') == revision, 'revision')
+        require(source.get('run') == run_id and str(source.get('id')) == target[side], 'reapply origin')
+        lines = [line for line in files[name, 'reapply.trace'].splitlines()
+                 if line.startswith(('phase=', 'ReapplyEvents', 'run=', 'Go reads original history'))]
+        require(len(lines) == 23 and lines[11] == 'Go reads original history', 'reapply sequence')
+        owners, snapshots = [], []
+        for phase, offset in enumerate((0, 12)):
+            processes = {}
+            for index, role in enumerate(('frontend', 'history', 'worker --service matching')):
+                impl = side if role == 'history' and not phase else 'go'
+                match = re.fullmatch(rf'phase={phase} pid=([1-9]\d*) executable=(/\S+/{binaries[impl]}) '
+                                     rf'args=\[\2 --config-file \S+/active.yaml --allow-no-auth start --service {role}\]',
+                                     lines[offset + index])
+                require(match is not None, 'reapply process')
+                processes[role] = int(match[1])
+            require(len(set(processes.values())) == 3, 'reapply pids')
+            owners.append(processes)
+            for index, size in enumerate((1, 1, 2, 1)):
+                call, snapshot = lines[offset + 3 + index * 2:offset + 5 + index * 2]
+                outcome = ('OK err=<nil>' if index else
+                           'NotFound err=rpc error: code = NotFound desc = workflow not found for ID: ' + uuid)
+                require(re.fullmatch(rf'ReapplyEvents peer=127\.0\.0\.1:7234 phase={phase} events={size} code={outcome}',
+                                     call), 'reapply call')
+                row = re.fullmatch(rf'run=({uuid}) source=({uuid}) signals=(\d+) version=(\d+) range=(\d+) requested=0', snapshot)
+                require(row and row[1] != row[2], 'reapply snapshot')
+                snapshots.append(row.groups())
+        require(all((owners[0][role] != owners[1][role]) == (role == 'history') for role in owners[0]), 'takeover')
+        require(len({row[:2] for row in snapshots}) == 1, 'reapply identity')
+        require([int(row[2]) for row in snapshots] == [0, 0, 1, 1, 1, 1, 2, 2], 'reapply signals')
+        require(all(int(row[3]) == int(snapshots[0][3]) + int(row[2]) for row in snapshots), 'reapply version')
+        epochs = [int(row[4]) for row in snapshots]
+        require(0 < epochs[0] < epochs[4] and epochs == [epochs[0]] * 4 + [epochs[4]] * 4, 'reapply range')
+        evidence[side] = dict(measured=lines[:11], go_successor=lines[12:])
+    return {'ReapplyEvents': evidence}
+
+
 def validate(files):
     require(set(files) == {(name, path) for name, paths in required.items() for path in paths}, 'incomplete')
-    return {'replication': replication, 'import': imports, 'stream': stream, 'nexus': nexus, 'state': state}[family](files)
+    return {'replication': replication, 'import': imports, 'stream': stream, 'nexus': nexus,
+            'state': state, 'reapply': reapply}[family](files)
 
 
 def reject(files, reason):
@@ -247,6 +296,7 @@ require(os.environ.get('GITHUB_ACTIONS') == 'true', 'Actions only')
 target = json.loads(os.environ['TARGET'])
 family, revision, run_id = target['family'], target['revision'], str(target['run'])
 workflows = {'replication': 'history-direct-replication.yml', 'import': 'history-import.yml',
+             'reapply': 'history-direct-reapply.yml',
              'state': 'history-replicate-state.yml',
              'nexus': 'history-nexus-window.yml',
              'stream': 'history-native-stream-evidence.yml'}
@@ -273,6 +323,7 @@ state_target = 'state/history_replicate_state/history-baseline/{}/target.json'
 nexus_methods = {'nexus_completion': ('CompleteNexusOperation', 'InvalidArgument'),
                  'nexus_chasm': ('CompleteNexusOperationChasm', 'Unimplemented')}
 required = {
+    'reapply': {'history-direct-reapply-' + side: ['reapply.trace'] for side in sides},
     'state': {state_name: ['state-evidence.json'] + [path for side in sides for path in
                           (side + '.json', f'state-{side}.trace', state_target.format(side))]},
     'nexus': {nexus_name: ['revision.txt'] + [f'{scenario}/{path}' for scenario in nexus_methods
@@ -337,13 +388,42 @@ elif family == 'nexus':
     missing_ok = copy.deepcopy(files)
     missing_ok[nexus_name, 'nexus_completion/history-baseline/go/calls.jsonl'][3]['code'] = 'NotFound'
     reject(missing_ok, 'ordered calls')
+elif family == 'reapply':
+    name = 'history-direct-reapply-rust'
+    key = name, 'reapply.trace'
+    for old, new, reason in [('phase=1 pid=', 'missing=', 'reapply sequence'),
+                             ('/temporal-server args=', '/temporal-server-go args=', 'reapply process'),
+                             ('events=2 code=OK', 'events=1 code=OK', 'reapply call'),
+                             ('requested=0', 'requested=1', 'reapply snapshot'),
+                             ('signals=1', 'signals=2', 'reapply signals'),
+                             ('signals=2', 'signals=1', 'reapply signals'),
+                             ('version=', 'version=99', 'reapply version'),
+                             ('range=', 'range=99', 'reapply range')]:
+        bad = files.copy()
+        bad[key] = bad[key].replace(old, new, 1)
+        reject(bad, reason)
+    warm = result['ReapplyEvents']['rust']['measured']
+    cold = result['ReapplyEvents']['rust']['go_successor']
+    for line, replacement, reason in [(warm[-1], warm[-1].replace('signals=1', 'signals=2'), 'reapply signals'),
+                                      (cold[1], cold[1].replace(cold[1].split()[1], warm[1].split()[1]), 'takeover')]:
+        before, _, after = files[key].rpartition(line)
+        bad = files.copy()
+        bad[key] = before + replacement + after
+        reject(bad, reason)
+    original = artifacts[name]
+    artifacts[name] = dict(original, id=target['go'])
+    reject(files, 'reapply origin')
+    artifacts[name] = dict(original, revision=other)
+    reject(files, 'revision')
+    artifacts[name] = original
 elif family == 'replication':
     wrong[replication_key]['revision'] = other
 elif family == 'stream':
     wrong[stream_key]['rust']['identity']['GITHUB_SHA'] = other
 else:
     wrong['history-import-go-rust', 'global-direct/ImportWorkflowExecution/target.json']['commit'] = other
-reject(wrong, 'revision')
+if family != 'reapply':
+    reject(wrong, 'revision')
 report = dict(family=family, revision=revision, pin=pin, run=run_id, attempt=1, workflow=workflows[family],
               jobs=jobs, artifacts=artifacts, evidence=result,
               kind='native-delivery' if family == 'stream' else 'isolated-unary')
