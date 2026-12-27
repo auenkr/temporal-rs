@@ -23,7 +23,6 @@ impl WorkflowApi {
         verify: rep::VerifyVersionedTransitionTaskAttributes,
         expected: VersionedTransition,
     ) -> Result<()> {
-        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         if verify.archetype_id != archetype()
             || !verify.new_run_id.is_empty()
             || !verify.event_version_history.is_empty()
@@ -33,6 +32,19 @@ impl WorkflowApi {
             return Err(Error::NotPorted("non-eventless activity verification"));
         }
         let key = WorkflowKey::new(verify.namespace_id, verify.workflow_id, verify.run_id);
+        self.repair_standalone(source, remote, target_cluster_id, key, expected)
+            .await
+    }
+
+    async fn repair_standalone(
+        &self,
+        source: &str,
+        remote: &dyn temporal_client::AdminClient,
+        target_cluster_id: i32,
+        key: WorkflowKey,
+        expected: VersionedTransition,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
         let local = shard.current_cluster_name();
@@ -89,7 +101,7 @@ impl WorkflowApi {
             archetype_id: archetype(),
             versioned_transition_artifact: artifact,
         };
-        Box::pin(self.apply_standalone_snapshot(source, sync)).await?;
+        Box::pin(self.apply_standalone_snapshot(source, sync, None)).await?;
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
         check_staleness(
             &lease
@@ -108,7 +120,8 @@ impl WorkflowApi {
     pub async fn apply_standalone_snapshot(
         &self,
         source: &str,
-        sync:temporal_proto::temporal::server::api::replication::v1::SyncVersionedTransitionTaskAttributes,
+        sync: rep::SyncVersionedTransitionTaskAttributes,
+        repair: Option<(&dyn temporal_client::AdminClient, i32)>,
     ) -> Result<()> {
         use temporal_proto::temporal::server::api::replication::v1::versioned_transition_artifact::StateAttributes;
         if sync.archetype_id != archetype() {
@@ -319,9 +332,22 @@ impl WorkflowApi {
                 return pointer.release();
             }
             Ok(current) => {
-                Box::pin(self.resolve_activity_runs(key, current.run_id, snapshot, incremental))
-                    .await?;
-                return pointer.release();
+                let gap = Box::pin(self.resolve_activity_runs(
+                    key,
+                    current.run_id,
+                    snapshot,
+                    incremental,
+                ))
+                .await?;
+                pointer.release()?;
+                if let Some(key) = gap {
+                    let (remote, cluster) = repair.ok_or_else(|| {
+                        Error::unavailable("standalone repair still missing mutation base")
+                    })?;
+                    return Box::pin(self.repair_standalone(source, remote, cluster, key, transition))
+                        .await;
+                }
+                return Ok(());
             }
             Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
             Err(err) => return Err(err),
@@ -372,8 +398,8 @@ impl WorkflowApi {
         current_id: String,
         snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
         base: Option<VersionedTransition>,
-    ) -> Result<()> {
-        use temporal_chasm::transition_history::check_staleness;
+    ) -> Result<Option<WorkflowKey>> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
@@ -398,7 +424,8 @@ impl WorkflowApi {
                     let prior = existing.state().expect("loaded");
                     let local = &prior.execution_info().transition_history;
                     if check_staleness(local, &tip).is_ok() {
-                        return existing.release();
+                        existing.release()?;
+                        return Ok(None);
                     }
                     if prior.execution_state().state() != WorkflowExecutionState::Zombie
                         || !matches!(
@@ -409,9 +436,18 @@ impl WorkflowApi {
                         )
                         || local.is_empty()
                         || local.iter().any(|v| check_staleness(history, v).is_err())
-                        || base.is_some_and(|v| check_staleness(local, &v).is_err())
                     {
                         return Err(Error::NotPorted("unsupported noncurrent activity update"));
+                    }
+                    if let Some(base) = base {
+                        match check_staleness(local, &base) {
+                            Ok(()) => (),
+                            Err(StalenessError::StaleState(_)) => {
+                                existing.release()?;
+                                return Ok(Some(key));
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
                     }
                     prior.import_standalone(
                         snapshot,
@@ -429,7 +465,7 @@ impl WorkflowApi {
                             WorkflowExecutionStatus::Running,
                         )?;
                     }
-                    return existing
+                    existing
                         .persist(
                             shard.as_ref(),
                             Write::Update(UpdateWorkflowMode::BypassCurrent),
@@ -438,7 +474,8 @@ impl WorkflowApi {
                             WriteEffects::default(),
                         )
                         .await?
-                        .release();
+                        .release()?;
+                    return Ok(None);
                 }
                 Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
                 Err(err) => return Err(err),
@@ -467,7 +504,7 @@ impl WorkflowApi {
                 previous_last_write_version: 0,
                 check_run_already_exists: true,
             };
-            return lease
+            lease
                 .persist(
                     shard.as_ref(),
                     write,
@@ -476,7 +513,8 @@ impl WorkflowApi {
                     WriteEffects::default(),
                 )
                 .await?
-                .release();
+                .release()?;
+            return Ok(None);
         }
         if incoming != ns.failover_version()
             || base.is_some()
@@ -508,7 +546,8 @@ impl WorkflowApi {
                 WriteEffects::default(),
             )
             .await?
-            .release()
+            .release()?;
+        Ok(None)
     }
 
     pub(crate) async fn start_standalone(

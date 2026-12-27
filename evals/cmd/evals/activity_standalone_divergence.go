@@ -24,10 +24,11 @@ type activityFork struct {
 	release        chan struct{}
 	terminal       chan struct{}
 	checkpoint     chan int64
+	gap            bool
 }
 
 func newActivityFork(version, count int64) *activityFork {
-	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{}), make(chan struct{}), make(chan int64, 1)}
+	return &activityFork{version: version, count: count, frames: make(chan *rep.ReplicationTask, 16), release: make(chan struct{}), terminal: make(chan struct{}), checkpoint: make(chan int64, 1)}
 }
 func displacedTerminal() int64 {
 	if os.Getenv("DISPLACED_ORDER") == "true" {
@@ -94,11 +95,12 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 			return nil, fmt.Errorf("unexpected split transition %v for %s", vt, run)
 		}
 		art := a.GetVersionedTransitionArtifact()
-		if path == "LastHeartbeat" && g.displaced(task) && version == 2 {
+		if path == "LastHeartbeat" && g.displaced(task) && (version == 2 || art.GetSyncWorkflowStateSnapshotAttributes() == nil) {
 			base := art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
 			if base.GetNamespaceFailoverVersion() != version || base.GetTransitionCount() != count-1 {
-				return nil, fmt.Errorf("expected displaced Go mutation from start, got %v", base)
+				return nil, fmt.Errorf("unexpected displaced mutation base %v", base)
 			}
+			g.gap = count == 3
 		}
 		if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {
 			return nil, fmt.Errorf("winning close is not a full snapshot at %v", vt)

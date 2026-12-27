@@ -28,7 +28,7 @@ func activityOwner(ctx context.Context, cell *restoreCluster, ns, id string) (st
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
-func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID, beat *pb.ChasmNode) error {
+func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID, beat, repaired *pb.ChasmNode) error {
 	db := "global_" + cell.name
 	rows, err := standaloneRows(ctx, db, run)
 	if err != nil {
@@ -47,7 +47,14 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 	raw, version, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
 	data, err := hex.DecodeString(raw)
 	var state pb.WorkflowExecutionState
-	if err != nil || proto.Unmarshal(data, &state) != nil || state.State != serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE || state.Status != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || version != "3" {
+	wantState, wantStatus := serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE, enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+	if repaired != nil {
+		wantState, wantStatus = serverenums.WORKFLOW_EXECUTION_STATE_COMPLETED, enums.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		if err := checkOutboundRow(rows, "Outcome", repaired); err != nil {
+			return err
+		}
+	}
+	if err != nil || proto.Unmarshal(data, &state) != nil || state.State != wantState || state.Status != wantStatus || version != "3" {
 		return fmt.Errorf("displaced state=%v status=%v record=%s", state.State, state.Status, version)
 	}
 	fmt.Printf("displaced heartbeat cell=%s run=%s state=%v status=%v record=%s\n", cell.name, run, state.State, state.Status, version)
@@ -152,7 +159,12 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
+		var repairedRows string
 		if beat != nil {
+			var repaired *pb.ChasmNode
+			if fork.gap {
+				repaired = termination
+			}
 			if terminalCount == 4 {
 				select {
 				case ack := <-fork.checkpoint:
@@ -162,13 +174,19 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				}
 			}
 			if err := awaitRestore(ctx, "displaced heartbeat", func(ctx context.Context) error {
-				return displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat)
+				return displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, repaired)
 			}); err != nil {
 				return err
 			}
 			for cell, prior := range before {
 				if got, err := current(cell, false); err != nil || got != prior {
 					return fmt.Errorf("heartbeat changed current %s: %v", cell.name, err)
+				}
+			}
+			if fork.gap {
+				repairedRows, err = standaloneRows(ctx, "global_"+round.winner.name, uuid.MustParse(old.ActivityRunId))
+				if err != nil {
+					return err
 				}
 			}
 			close(fork.terminal)
@@ -201,6 +219,9 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				return fmt.Errorf("late start changed current %s: %v", cell.name, err)
 			}
 			losers[cell], err = terminated(cell)
+			if cell == round.winner && repairedRows != "" && losers[cell] != repairedRows {
+				return fmt.Errorf("terminal replay changed repaired run %s", old.ActivityRunId)
+			}
 			if err != nil {
 				return err
 			}
