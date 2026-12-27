@@ -18,3 +18,21 @@ details; `attempt.go` sets message `activity <kind> timeout` without a source.
 Request both optional fields and compare exact failure protos, then omit both
 and check that Outcome is still complete. Do not infer Rust behavior from
 the original failed control.
+
+## Candidate and integration
+
+The corrected baseline is 1d030ef6. Apply the shared activity timer route
+a4636961 and projection fix 92fc81cb once. The verification branch uses
+equivalent cherry-picks and a branch-only trigger; do not integrate the trigger.
+Only one branch in `process_chasm_timer` routes the activity archetype. The
+retry owner can put `dispatch_standalone_retry` before `expire_standalone`
+under the same run lease, owner check and UpdateCurrent write. Scheduled,
+closed and retryable activity runs do not expire in this implementation.
+
+Persist the two task types from pinned Go `chasm/lib/activity/library.go`
+as sorted root pure tasks, using attempt stamp payloads and physical ChasmPure
+timers. A heartbeat replaces the logical deadline in the checkpoint write.
+The old wake cannot expire the new deadline. Check the actual attempt stamp
+and latest heartbeat and remove only these two task types on terminal writes.
+Do not add polling-time expiration. No retry dispatch, schedule timeout,
+general standby timer recovery, or process-restart verification is claimed.

@@ -1,7 +1,7 @@
 name: Eager activity timeout comparison
 on:
   push:
-    branches: [t3/history-eager-activity-timeouts]
+    branches: [t3/history-eager-timeouts-verify]
   workflow_dispatch:
 permissions:
   contents: read
