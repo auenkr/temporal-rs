@@ -1,6 +1,6 @@
 # Live SDK reset candidate
 
-Isolated `live_reset` on `189724ac` (M2 `3a4f423d` plus audit). No bulk or timeout controls. Go runs first, then Rust History with Go peers. Prepared only; dispatch held pending the earlier SDK checks. The following are expected assertions, not results.
+Isolated `live_reset` on `189724ac` (M2 `3a4f423d` plus audit). Go runs first, then Rust History with Go peers. Submitted once via notes-only push from `f0f37bdd1845dce55b57812856a1f6c3e4d7ac2b`, independently of SDK cause run `52078726122`. The following are expected assertions, not results.
 
 Use normal SDK workflow execution, activity dispatch and retry, not hand-built task tokens or workflow commands. The handler exposes a copy of its real token and waits. Public WorkflowService heartbeat calls deliberately expose response bits that SDK RecordHeartbeat does not return. Check ordinary progress, then pause-only progress, then reset with KeepPaused and ResetHeartbeat while still started. Require the same start request, event and time, retained progress, attempt one and deferred flags. These calls do not test automatic SDK cancellation in response to a heartbeat.
 
