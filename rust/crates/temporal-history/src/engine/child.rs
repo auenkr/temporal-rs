@@ -19,6 +19,10 @@ pub(super) fn require_active(state: &MutableState, shard: &dyn ShardContext) -> 
     Ok(())
 }
 
+fn missing_child() -> Error {
+    Error::not_found("Pending child execution not found.")
+}
+
 fn completion_start(
     pending: &ChildExecutionInfo,
     child: &WorkflowExecution,
@@ -33,11 +37,9 @@ fn completion_start(
     if child.run_id.is_empty()
         || child.workflow_id.is_empty()
         || pending.started_workflow_id != child.workflow_id
-        || pending.version != version
+        || (version != 0 && pending.version != version)
     {
-        return Err(Error::not_found(
-            "child execution does not match pending child",
-        ));
+        return Err(missing_child());
     }
     if pending.started_event_id == EMPTY_EVENT_ID {
         return Ok(Some(WorkflowExecution {
@@ -45,10 +47,8 @@ fn completion_start(
             run_id: first.to_owned(),
         }));
     }
-    if pending.started_run_id != first {
-        return Err(Error::not_found(
-            "child first run does not match pending child",
-        ));
+    if !first_run.is_empty() && pending.started_run_id != first_run {
+        return Err(missing_child());
     }
     Ok(None)
 }
@@ -512,6 +512,7 @@ impl WorkflowApi {
         &self,
         req: api::RecordChildExecutionCompletedRequest,
     ) -> Result<api::RecordChildExecutionCompletedResponse> {
+        validate_namespace(&req.namespace_id)?;
         let shard = self.shard()?;
         let mut lease = self
             .running(
@@ -523,13 +524,8 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;
         let id = req.parent_initiated_id;
-        let Some(pending) = state.pending().child(id) else {
-            lease.release()?;
-            return Ok(api::RecordChildExecutionCompletedResponse {});
-        };
-        let child = req
-            .child_execution
-            .ok_or_else(|| Error::invalid_argument("missing child execution"))?;
+        let pending = state.pending().child(id).ok_or_else(missing_child)?;
+        let child = req.child_execution.ok_or_else(missing_child)?;
         // Like Go's recordStartedEventIfMissing, persist both events in one transaction
         // when a close notification wins the race with the start acknowledgement.
         if let Some(start) = completion_start(
@@ -661,5 +657,6 @@ mod tests {
                 .is_none()
         );
         assert!(completion_start(&pending, &child, "unrelated", 7).is_err());
+        assert_eq!(completion_start(&pending, &child, "", 0).unwrap(), None);
     }
 }

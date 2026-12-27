@@ -1,0 +1,12 @@
+name: History record child retries
+on:
+  push:
+    branches: [t3/history-record-child]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      record_child: true

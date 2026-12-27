@@ -299,6 +299,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_verify_child" {
 		selected = []scenarios.Scenario{scenarios.HistoryVerifyChild}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_record_child" {
+		selected = []scenarios.Scenario{scenarios.HistoryRecordChild}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}
