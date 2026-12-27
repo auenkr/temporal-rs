@@ -8,3 +8,15 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
+  require-heartbeat-evidence:
+    needs: paired
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject skipped verification or a fallback scenario
+        env:
+          RESULT: ${{ needs.paired.result }}
+          VERIFIED: ${{ needs.paired.outputs.heartbeat_verified }}
+        run: |
+          test "$RESULT" = success
+          test "$VERIFIED" = history_heartbeat_dispatch

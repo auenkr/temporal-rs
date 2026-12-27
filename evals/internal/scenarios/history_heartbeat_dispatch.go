@@ -190,7 +190,11 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	if err != nil || rows != "0" {
 		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
 	}
-	fmt.Printf("namespace=%s capable=%t sends=%d signals=2 outbound=0\n", env.Namespace, capable, sends)
+	if fault != "" {
+		fmt.Printf("fault=%s sends=%d signals=2 outbound=0\n", fault, sends)
+	} else {
+		fmt.Printf("namespace=%s capable=%t sends=%d signals=2 outbound=0\n", env.Namespace, capable, sends)
+	}
 	return nil
 }
 
