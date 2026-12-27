@@ -52,7 +52,7 @@ on:
       history_case:
         description: Focused History comparison (enable global_restore except for shard_control)
         type: choice
-        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_divergence, activity_failback_missing_initial, activity_failback_closed_fork, activity_failback_run_conflict]
+        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_divergence, activity_failback_missing_initial, activity_failback_closed_fork, activity_failback_run_conflict, activity_failback_closed_run_conflict]
         default: none
       reset_mysql:
         description: Use MySQL 8 for the global reset interruption matrix
@@ -520,7 +520,9 @@ jobs:
               if [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
                 export FAILBACK_CLOSED_FORK=true
               fi
-              if [[ '${{ inputs.history_case }}' == activity_failback_run_conflict ]]; then
+              if [[ '${{ inputs.history_case }}' == activity_failback_closed_run_conflict ]]; then
+                export FAILBACK_CLOSED_RUN=true FAILBACK_RUN_CONFLICT=true
+              elif [[ '${{ inputs.history_case }}' == activity_failback_run_conflict ]]; then
                 export FAILBACK_RUN_CONFLICT=true
               fi
               if [[ '${{ inputs.history_case }}' == activity_failback_divergence || "${FAILBACK_CLOSED_FORK:-}" == true || "${FAILBACK_RUN_CONFLICT:-}" == true ]]; then
