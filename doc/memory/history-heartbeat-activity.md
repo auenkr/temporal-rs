@@ -2,7 +2,7 @@
 
 Source review against Go 6f1263af, sender candidate 06888350. Independent
 fixture branch `t3/history-heartbeat-activity-pair` starts at c3548f66;
-recovery run 52071734801 was reported queued separately. The activity-only
+recovery run 52071734801 passed separately. The activity-only
 preparation commit 7911cdd0 was not dispatched separately.
 
 Go `workflow_heartbeat_notification.go:50` and Rust mutable state's
@@ -35,7 +35,11 @@ end on flush: activity start 10, later signal 11, completion 12 linked to 5
 and 10. This is history ordering, not arrival order. The probe does not assume
 the activity start is persisted separately from its completion.
 
-## Consolidated verification (pending)
+## Six input cells (passed in 52072256295)
+
+Coordinator confirmed the isolated pair at 93b536fd passed all six cases.
+This supersedes the initial source-only assessment for those cells, not for
+other terminal outcomes, Nexus or Update admission.
 
 `t3/history-heartbeat-inputs-run` uses one paired job with the original signal
 controls and six additional cells. Only History changes. Each input runs with

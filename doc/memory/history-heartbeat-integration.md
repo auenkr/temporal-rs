@@ -7,7 +7,7 @@ and namespace cancellation gating. No change to ordinary starts, readiness,
 reactivation retries, cancellation or activity size settings. Only source
 inspection was performed locally. `t3/history-heartbeat-m2-run` adds one
 branch-specific push trigger for the unchanged deacedc6 checks. The combined
-run 52073031671 at e9ce6140 was confirmed queued, not passed. The candidate
+run 52073031671 at e9ce6140 was last reported running, not passed. The candidate
 itself retains its manual-only caller.
 
 ## Minimal picks for M2 b0a30e994
@@ -99,6 +99,8 @@ isolated runs; verify the final integrated tree only after authorization.
   comparison and both Rust regressions, not the expanded 13-case suite.
 - Coordinator confirmed isolated stall and Unavailable run 52071197225
   (4e64a7d1) passed. This does not establish recovery after a dropped send.
-- Await independent outcomes: recovery 52071734801 (cc833a14), inputs
-  52072256295 (93b536fd). The last was confirmed queued. Incorporate any
-  proven follow-up fixes at the relevant step before integration.
+- Coordinator confirmed recovery 52071734801 (cc833a14) and all six input
+  cases 52072256295 (93b536fd) passed. Neither is a combined-suite result.
+- Metrics 52074055281 queued at bf0da0d8 (implementation c46c41df), a
+  separate descendant of deacedc6. Do not add it to the minimal picks on
+  queue status alone. Combined 52073031671 does not contain the metrics patch.

@@ -96,7 +96,7 @@ Run 52070859606 at c3548f66 was queued without these controls. The separate
 `t3/history-heartbeat-failure-run` branch runs the unchanged 3abce89f controls
 on push, independently of the original verification. Run 52071197225 at
 4e64a7d1 was confirmed passed by the coordinator for both the Matching stall
-and Unavailable controls. Combined verification 52073031671 was queued at
+and Unavailable controls. Combined verification 52073031671 was running at
 e9ce6140; the isolated result is not evidence of a combined pass.
 
 Pinned Go `workflow_heartbeat_notification.go:227` detaches cancellation,
@@ -150,7 +150,10 @@ caches it for the service lifetime. Neither path adds a WHN startup dependency.
   recovery, isolate WHN routing after a task starts, restore it, then require
   delivery for a newly started task without replaying the first notification.
 
-## One-shot Matching RPC recovery (verification pending)
+## One-shot Matching RPC recovery (passed in 52071734801)
+
+Coordinator confirmed the isolated pair at cc833a14 passed. This is a
+one-shot handler fault, not process restart or service discovery recovery.
 
 `t3/history-heartbeat-recovery-run` triggers the unchanged 82f2a753 fixture
 independently of the earlier dispatch and failure-control runs.
@@ -169,3 +172,42 @@ require an accepted notification with task 7's exact token and execution.
 Check one drop and one forwarded call through completion, two persisted
 signals at events 5 and 9, linked task completions 4/8/12, close 13 and no
 category-7 inserts. This bounds the no-replay claim to the observation window.
+
+## Remaining delivery scope beyond metrics
+
+Source review of deacedc6 against Go 6f1263af. No new runtime failure is
+established. The following differences are narrower than missing event types:
+
+- **Rollout timing.** Go checks before building a snapshot and again at send
+  (`workflow_heartbeat_notification.go:145,236`). Update preparation also
+  snapshots under the lease, then sends on success before the long poll
+  (`api/updateworkflow/api.go:155,196,532`). Rust records a release flag in
+  `engine/updates.rs` and builds/checks once in `services/history/heartbeat.rs`.
+  A live flag change between preparation and send can change eligibility;
+  the static 0/100 controls cannot establish this race. Both use namespace,
+  NUL, workflow ID as the rollout key. Intermediate percentages remain unpaired.
+- **Eager task path.** Go `api/create_workflow_util.go:119` uses the eager
+  capability and control queue. Rust `engine/start.rs:177` declines optional
+  eager execution. A fallback ordinary poll is not evidence of eager delivery.
+- **Detached context.** Go uses `context.WithoutCancel` plus a fresh deadline
+  and panic capture. Rust spawns a Tokio task with local and RPC deadlines;
+  its sender does not explicitly propagate caller metadata. Check actual
+  Matching ingress headers before inferring an interoperability difference.
+
+Prioritize a capable outstanding task with Update A, duplicate A, Update B
+and a later signal, then reverse signal/Update order. Check exactly one
+notification before completion, the same started token, no second send,
+correct acknowledged Update outcomes and no outbound task. Include existing-run
+Update-with-Start (`engine/updates/multi.rs:190`); a newly created run need
+not have a started task. This tests the registry path rather than just the
+buffered-event predicate. No such result is claimed by the signal suite.
+
+Next compare delivery after timeout on a different worker (queue replacement
+and capability removal), transient and clean speculative starts, inline token
+reconstruction and cache reload. Pinned Go `workflow_heartbeat_notification_token_test.go`
+and `workflow_heartbeat_notification_worker_control_queue_test.go:122` cover
+these distinctions. Rust `has_started_workflow_task` already checks both
+scheduled and started IDs (`workflow_task.rs:224`); absence of duplicate
+checks inside token encoding alone is not a proven bug. Other unpaired cases
+include external signal/cancel outcomes, child start behind an outstanding
+task, failure/cancel/timeout outcomes, Nexus inputs and actual host churn.
