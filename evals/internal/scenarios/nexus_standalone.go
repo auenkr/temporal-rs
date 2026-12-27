@@ -172,7 +172,9 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			var probe *nexusSyncProbe
 			if name == "nexus_standalone" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
 				probe, err = beginNexusSync(ctx, h, req, cases)
-				if err != nil { return fmt.Errorf("%s before completion: %w",state,err) }
+				if err != nil {
+					return fmt.Errorf("%s before completion: %w", state, err)
+				}
 			}
 			bad := proto.Clone(req).(*historyservice.CompleteNexusOperationChasmRequest)
 			bad.Completion.RequestId = "wrong-request"
@@ -187,7 +189,11 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			} else {
 				fmt.Printf("%s standalone duplicate: %v\n", state, err)
 			}
-			if probe != nil { if err:=probe.finish(ctx,h);err!=nil{return fmt.Errorf("%s after completion: %w",state,err)} }
+			if probe != nil {
+				if err := probe.finish(ctx, h); err != nil {
+					return fmt.Errorf("%s after completion: %w", state, err)
+				}
+			}
 		}
 		if receiver != nil {
 			if err := receiver.verify(ctx, cases); err != nil {
