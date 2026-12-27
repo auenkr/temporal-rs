@@ -1,0 +1,14 @@
+name: History timeout backoff cancellation
+on:
+  push:
+    branches: [t3/history-timeout-backoff-cancel]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      timeout_takeover: true
+      timeout_cancel: true
