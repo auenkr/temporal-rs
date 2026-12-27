@@ -99,7 +99,11 @@ func (c *restoreCluster) close() error {
 }
 
 func awaitRestore(ctx context.Context, label string, check func(context.Context) error) error {
-	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+	return awaitRestoreFor(ctx, 90*time.Second, label, check)
+}
+
+func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, check func(context.Context) error) error {
+	wait, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 	for {
 		attempt, done := context.WithTimeout(wait, 5*time.Second)
@@ -317,7 +321,11 @@ func (c *restoreCluster) waitState(ctx context.Context, name string, state enums
 }
 
 func globalRestore() (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	limit := 10 * time.Minute
+	if os.Getenv("NATIVE_STANDBY") == "true" {
+		limit = 18 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if err := os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0755); err != nil {
 		return err

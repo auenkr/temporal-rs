@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func nativeStream(ctx context.Context, active, standby *restoreCluster, name string) error {
@@ -25,7 +26,12 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return err
 	}
-	if err := awaitRestore(ctx, "native standby acknowledged initial watermark", func(ctx context.Context) error {
+	defaults := os.Getenv("NATIVE_STANDBY") == "true"
+	limit := 90 * time.Second
+	if defaults {
+		limit = 7 * time.Minute
+	}
+	if err := awaitRestoreFor(ctx, limit, "native standby acknowledged initial watermark", func(ctx context.Context) error {
 		_, next, err := pollCheckpoint(ctx)
 		if err != nil || next <= 0 {
 			return fmt.Errorf("initial checkpoint=%d: %v", next, err)
@@ -43,6 +49,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	req := smokeStartRequest(name)
+	if defaults {
+		req.WorkflowExecutionTimeout = durationpb.New(20 * time.Minute)
+	}
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "native-")
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
 	if err != nil {
@@ -106,7 +115,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return err
 	}
-	return awaitRestore(local, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
+	start := time.Now()
+	var durable int64
+	if err := awaitRestoreFor(local, limit, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || len(want.Events) != 2 || !proto.Equal(want, got) {
 			return fmt.Errorf("standby history differs: %v", err)
@@ -115,7 +126,48 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err != nil || ack <= first.SourceTaskId {
 			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, first.SourceTaskId, err)
 		}
-		fmt.Printf("native ack epoch=%d next=%d task=%d events=%d\n", owner, ack, first.SourceTaskId, len(got.Events))
+		durable = ack
+		fmt.Printf("native ack epoch=%d next=%d task=%d events=%d elapsed=%s\n", owner, ack, first.SourceTaskId, len(got.Events), time.Since(start))
+		return nil
+	}); err != nil || !defaults {
+		return err
+	}
+	if err := standby.close(); err != nil {
+		return err
+	}
+	*standby = restoreCluster{name: "standby"}
+	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
+		return err
+	}
+	if err := standby.start(ctx, 1000); err != nil {
+		return err
+	}
+	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
+		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+		if err != nil || !proto.Equal(want, got) {
+			return fmt.Errorf("post-ack standby history differs: %v", err)
+		}
+		owner, ack, err := pollCheckpoint(ctx)
+		if err != nil || owner <= current || ack < durable {
+			return fmt.Errorf("post-ack epoch=%d next=%d expected at least %d: %v", owner, ack, durable, err)
+		}
+		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "after durable native acknowledgement"}); err != nil {
+		return err
+	}
+	closed, err := fullLocalHistory(local, active.workflow, name, run)
+	if err != nil {
+		return err
+	}
+	return awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
+		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
+			return fmt.Errorf("post-ack termination differs: %v", err)
+		}
 		return nil
 	})
 }
