@@ -1644,3 +1644,25 @@ Operation::Delete. Keep missing and closed cases distinct when investigating
 compatibility. No server behavior or config was changed. This covers a
 lost reply downstream of Frontend, not a lost History-to-Frontend reply,
 SDK retry policy, worker completion or long-term retention.
+
+### Closed delete replay parity and absent-ID control
+
+Rust-only integration commit `4d52650f180f5560f95ce83150142a215421f63c`
+reads the persisted sentinel and closed flags in one decode. As in pinned
+Go `Scheduler.Delete`, a closed root returns FailedPrecondition with the
+exact message `schedule closed` before mutation. The missing execution
+path remains NotFound. Do not infer closure from non-running status alone.
+Go Frontend routes both statuses to its legacy fallback, which returns
+public NotFound in this fixture without a legacy schedule.
+
+Actions 52093324708 passed at `bd56d1f099d26de9ed4fac5d6630f59aec5e395b`
+(artifact 17970496054, delete-loss/comparison.json). Same dispatch as
+above, including Go peers and pinned Go 6f1263af4. Both sides now require
+exactly three connected History deletes in order, OK on initial commit,
+FailedPrecondition with `schedule closed` on explicit replay and NotFound
+for a never-created ID. Both clients still saw Unavailable after the cut
+and public NotFound on replay and on the absent control. The missing ID
+had no root or targets before or after deletion. The original root stayed
+closed with one action and one target through tick two plus three seconds.
+The earlier red run 52091349406 remains the regression evidence. This
+focused comparison does not exercise a sentinel or concurrent migration.
