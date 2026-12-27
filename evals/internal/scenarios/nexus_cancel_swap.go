@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -117,7 +118,7 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	task, err := env.Client.WorkflowService().PollNexusTaskQueue(poll, &wf.PollNexusTaskQueueRequest{
 		Namespace: env.Namespace, Identity: "cancel-replay-probe", TaskQueue: &tq.TaskQueue{Name: queue},
 	})
-	if ctx.Err() != nil || status.Code(err) != codes.Canceled || poll.Err() != context.Canceled || task.GetRequest() != nil {
+	if ctx.Err() != nil || (!errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled) || poll.Err() != context.Canceled || task.GetRequest() != nil {
 		return fmt.Errorf("expected idle cancellation queue, task=%t err=%v", task.GetRequest() != nil, err)
 	}
 	history := h.NewHistoryServiceClient(fresh)
