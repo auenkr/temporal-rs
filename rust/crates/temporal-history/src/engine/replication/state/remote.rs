@@ -159,6 +159,7 @@ impl WorkflowApi {
                 &execution.run_id,
                 crate::time::time_value(execution.start_time.as_ref()),
             );
+            rebuilt.provide_own_namespace()?;
             rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
             lease.install(rebuilt)?;

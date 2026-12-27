@@ -118,7 +118,7 @@ impl MutableState {
         self.refresh_tasks(events, false).await
     }
 
-    fn provide_own_namespace(&mut self) -> Result<()> {
+    pub(crate) fn provide_own_namespace(&mut self) -> Result<()> {
         let namespace = Arc::clone(&self.namespace);
         let key = NamespaceKey::Id(namespace.id().to_owned());
         self.provide_namespace(key, Ok(namespace))
