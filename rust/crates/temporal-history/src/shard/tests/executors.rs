@@ -588,7 +588,7 @@ fn session_activity() -> Attributes {
 async fn session_activities_follow_the_worker() {
     let run = Run::start(|_| {}).await;
     let task = run.start_task(session_worker("w1")).await.unwrap();
-    run.complete_started(task, vec![session_activity()]).await;
+    Box::pin(run.complete_started(task, vec![session_activity()])).await;
 
     let is_activity = |task: &Task| matches!(task.kind, TaskKind::Activity { .. });
     let last_activity = || {
@@ -613,7 +613,7 @@ async fn session_activities_follow_the_worker() {
     let unbind = async |queue: &str| {
         let execution = Some(run.execution.clone());
         let done = run.api.unbind_from_dead_worker(LOCAL_NS, execution, queue);
-        done.await.unwrap();
+        Box::pin(done).await.unwrap();
     };
     unbind("w2").await;
     let again = run.api.prepare_activity_transfer(&first).await.unwrap();
