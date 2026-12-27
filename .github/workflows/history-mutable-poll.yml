@@ -1,0 +1,12 @@
+name: History mutable long poll
+on:
+  push:
+    branches: [t3/history-mutable-poll-takeover]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      mutable_poll: true
