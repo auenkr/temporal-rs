@@ -14,10 +14,12 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -190,19 +192,31 @@ func historyDelete(ctx context.Context, env *Env) error {
 		fmt.Printf("force delete %s warning=%q\n", execution, warning)
 		return nil
 	}
+	branches := make(map[string]string)
 	branch := func(execution *commonpb.WorkflowExecution, present bool) error {
-		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "run="+execution.RunId)
+		if present {
+			state, err := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution})
+			if err != nil {
+				return err
+			}
+			var token persistencespb.HistoryBranch
+			if err := proto.Unmarshal(state.CurrentBranchToken, &token); err != nil || token.TreeId != execution.RunId || token.BranchId == "" {
+				return fmt.Errorf("bad branch token %v: %v", &token, err)
+			}
+			branches[execution.RunId] = token.BranchId
+		}
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "run="+execution.RunId, "-v", "branch="+branches[execution.RunId])
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-		cmd.Stdin = strings.NewReader(`SELECT EXISTS(SELECT FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
+		cmd.Stdin = strings.NewReader(`SELECT EXISTS(SELECT FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
 		out, err := cmd.CombinedOutput()
 		want := "f|f"
 		if present {
 			want = "t|t"
 		}
-		if err != nil || strings.TrimSpace(string(out)) != want {
+		if err != nil || !strings.HasPrefix(string(out), want+"|") {
 			return fmt.Errorf("history %s got %q want %s: %v", execution, out, want, err)
 		}
-		fmt.Printf("history tree and nodes %s %s\n", execution.RunId, want)
+		fmt.Printf("history tree and nodes %s branch=%s presence and total=%s", execution.RunId, branches[execution.RunId], out)
 		return nil
 	}
 	old, err := start(true)
