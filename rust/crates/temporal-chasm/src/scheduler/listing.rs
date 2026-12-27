@@ -227,7 +227,6 @@ pub fn describe_hourly(
             conflict_token: s.conflict_token.to_le_bytes().to_vec().into(),
             memo: Some(Default::default()),
             search_attributes: Some(Default::default()),
-            ..Default::default()
         },
     )
 }
