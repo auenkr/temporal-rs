@@ -52,7 +52,7 @@ type reactivationBarrier struct {
 func (barrier *reactivationBarrier) SignalWorkflowExecution(ctx context.Context, req *history.SignalWorkflowExecutionRequest) (response *history.SignalWorkflowExecutionResponse, err error) {
 	probe := barrier.probe
 	signal := req.GetSignalRequest()
-	count := barrier.arrived.Add(1)
+	count := int(barrier.arrived.Add(1))
 	if count > concurrentPins {
 		return nil, fmt.Errorf("unexpected reactivation attempt %d", count)
 	}
@@ -206,7 +206,7 @@ func (probe *ConcurrentReactivation) Wave(ctx context.Context, env *Env) error {
 	if err := probe.persisted(ctx, env, client); err != nil {
 		return err
 	}
-	if barrier.arrived.Load() != concurrentPins {
+	if int(barrier.arrived.Load()) != concurrentPins {
 		return fmt.Errorf("unexpected attempt count %d", barrier.arrived.Load())
 	}
 	slices.Sort(barrier.ids[:])
