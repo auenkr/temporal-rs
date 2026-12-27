@@ -32,5 +32,12 @@ unchanged. Corrected baseline `52126330706` passed Go and failed Rust
 (`161182638971`, Unimplemented). Both Go and Rust History passed `52128199725`
 at `1b32d3b12`. On the timeout retry base `d008686d6`, pick `38ad53006`
 for production and its focused test. The workflow trigger is not required.
-This establishes same-owner behavior only; renewal takeover `52128976557`
-and pre-pickup timeout `52129648294` are independent checks.
+This establishes same-owner behavior. Renewal takeover `52128976557` at
+`442e3110d` also passed both directions (Go to Rust and Rust to Go). The
+fixture swaps after Matching pickup, renews with the original token, checks
+the checkpoint beyond the original deadline and requires retry and exhaustion.
+It does not prove a stale physical timer ran. No additional Rust pick: layer
+the `442e3110d` fixture on `f63fc87b3` and `a8c7e71c6` if importing tests,
+preserving other workflow selectors. Passive `import_standalone` timer
+creation belongs to promotion work. Pre-pickup timeout `52129648294` is
+independent.
