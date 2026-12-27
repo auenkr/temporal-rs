@@ -53,3 +53,18 @@ Actions `52162477307` passed all four jobs at `0b6fc31922df8ae37c5ee8f2407168d55
 Each job saw one stamp-2 row before replacement and two with the original reference afterward. Scheduled CHASM rows, dispatch timestamp, root transition 2 and execution version 3 stayed unchanged. Two concurrent public polls used distinct worker identities. The disposable client overlay held both requests before History invocation until the harness observed distinct request IDs, then released them together. Each winning token, worker, Matching PID, request ID, reference and start timestamp matched the durable start at version 4. The competing History request returned typed ObsoleteMatchingTask with `invalid transition from Started`.
 
 The winner used the original worker token to persist one successful Outcome at version 5. Identical and conflicting completions both returned typed NotFound with unchanged storage. The second public poll remained open through completion and returned empty OK around 29 seconds after launch, with no additional write. The observed worker identities are incidental. This bounded check does not establish fairness or behavior after the second poll returns.
+
+## Competing polls with loss of the winning pickup response
+
+Actions `52164007632` at `04799ceb7f6cc5602ac307c65f56cfe259fbbfce` passed four jobs on `wip/m5-queued-race-loss`. This fixture-only delta from `aa3479ada` combines the two-poll barrier with the disposable response-loss overlay. Go Frontend and Matching remain alive. History changes once before polling and again with the successful stamp-2 response held in the Matching client. Each job saw two queue copies bearing the original reference and two distinct requests at the barrier.
+
+| History owners | Job | Held start | Worker receiving attempt 3 | Time between starts |
+| --- | --- | --- | --- | --- |
+| Go → Go → Go | 161303299452 | race-a | race-b | 17.004860490 s |
+| Go → Rust → Go | 161303298955 | race-a | race-a | 17.005404333 s |
+| Rust → Go → Rust | 161303299819 | race-b | race-b | 17.011019594 s |
+| Rust → Rust → Go | 161303299349 | race-a | race-b | 17.004354348 s |
+
+The other original request received typed ObsoleteMatchingTask before the second owner replacement. The overlay suppressed the successful response only after confirming the persisted worker, request ID, timestamp, stamp, reference and version 3 → 4. Each job then saw same-ID Unavailable and a fresh obsolete request distinct from both originally gated IDs. No worker received attempt 2. Following StartToClose and two seconds of retry backoff, attempt 3 started at version 6. These are two durable starts after the setup attempt, one for each stamp. There was one worker token across both polls. The recipient matched the persisted attempt-3 identity and could be either worker.
+
+Completion with the actual token advanced version 6 → 7 and wrote one successful Outcome. Identical and conflicting duplicates both returned typed NotFound without writes. The remaining poll returned empty OK around 29 seconds after launch. No further recorded pickup success or stored change was observed by then. The same-ID successful replay branch was not observed. These are single-partition process replacements on the same active database, with no namespace promotion or claim beyond the two polls.
