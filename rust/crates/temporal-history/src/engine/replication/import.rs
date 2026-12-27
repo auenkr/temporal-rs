@@ -52,28 +52,38 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
     let current = version_history::current(histories)?;
     let branch = parse_history_branch(&current.branch_token)?;
     if !token.exists {
-        match (histories.histories.as_slice(), branch.ancestors.as_slice()) {
-            ([_], []) => {}
-            ([root, fork], [range]) if histories.current_version_history_index == 1 => {
-                let parent = parse_history_branch(&root.branch_token)?;
-                let ancestor = version_history::find_lca_item(&root.items, &fork.items)
-                    .map_err(|_| invalid_token())?;
-                if parent.tree_id != key.run_id
-                    || !parent.ancestors.is_empty()
-                    || parent.branch_id == branch.branch_id
-                    || range.branch_id != parent.branch_id
-                    || range.begin_node_id != 1
-                    || ancestor.event_id < 1
-                    || ancestor.event_id >= version_history::last_item(root)?.event_id
-                    || ancestor.event_id >= row.next_event_id - 1
-                    || range.end_node_id != ancestor.event_id + 1
-                    || version_history::copy_until_lca(root, &ancestor)?.items
-                        != version_history::copy_until_lca(fork, &ancestor)?.items
-                {
-                    return Err(invalid_token());
-                }
+        // A staged tree may contain the root and up to two successive forks.
+        // Each child must extend its parent's physical ancestry by one range.
+        let chain = histories.histories.as_slice();
+        if chain.len() > 3
+            || histories.current_version_history_index as usize != chain.len() - 1
+            || branch.ancestors.len() != chain.len() - 1
+        {
+            return Err(invalid_token());
+        }
+        let mut begin = 1;
+        for (depth, pair) in chain.windows(2).enumerate() {
+            let parent = parse_history_branch(&pair[0].branch_token)?;
+            let range = &branch.ancestors[depth];
+            let id = &parent.branch_id;
+            let ancestor = version_history::find_lca_item(&pair[0].items, &pair[1].items)
+                .map_err(|_| invalid_token())?;
+            if parent.tree_id != key.run_id
+                || parent.ancestors != branch.ancestors[..depth]
+                || parent.branch_id == branch.branch_id
+                || parent.ancestors.iter().any(|a| &a.branch_id == id)
+                || range.branch_id != parent.branch_id
+                || range.begin_node_id != begin
+                || ancestor.event_id < begin
+                || ancestor.event_id >= version_history::last_item(&pair[0])?.event_id
+                || ancestor.event_id >= version_history::last_item(&pair[1])?.event_id
+                || range.end_node_id != ancestor.event_id + 1
+                || version_history::copy_until_lca(&pair[0], &ancestor)?.items
+                    != version_history::copy_until_lca(&pair[1], &ancestor)?.items
+            {
+                return Err(invalid_token());
             }
-            _ => return Err(invalid_token()),
+            begin = range.end_node_id;
         }
     }
     if branch.tree_id != key.run_id
@@ -572,7 +582,12 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }
             let staged_fork = !token.exists
-                && histories.histories.len() == 1
+                && histories.histories.len() <= 2
+                && index == histories.current_version_history_index
+                && parse_history_branch(&local.branch_token)?
+                    .ancestors
+                    .last()
+                    .is_none_or(|range| ancestor.event_id >= range.end_node_id)
                 && ancestor.event_id < version_history::last_item(local)?.event_id;
             if request.token.is_empty() || staged_fork {
                 state = self.rebuild_fork(&state, local, ancestor).await?;

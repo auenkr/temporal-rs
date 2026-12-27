@@ -104,8 +104,8 @@ func TestHistoryImport(t *testing.T) {
 		return historyservice.NewHistoryServiceClient(conn)
 	}
 	host := connect(first)
-	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
-		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}}
+	readThrough := func(execution *commonpb.WorkflowExecution, end, version int64) *adminservice.GetWorkflowExecutionRawHistoryResponse {
+		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, EndEventId: end, EndEventVersion: version, MaximumPageSize: 100}}
 		result, err := host.GetWorkflowExecutionRawHistory(ctx, query)
 		check(err)
 		for len(result.Response.NextPageToken) != 0 {
@@ -117,6 +117,9 @@ func TestHistoryImport(t *testing.T) {
 			result.Response.NextPageToken = page.Response.NextPageToken
 		}
 		return result.Response
+	}
+	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
+		return readThrough(execution, 0, 0)
 	}
 	raw := read(source)
 	if !interrupted && len(raw.HistoryBatches) != 2 {
@@ -557,17 +560,16 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				t.Fatalf("wrong cold branches current=%v old=%v", got.VersionHistory, old.Response)
 			}
 			if nested {
-				middle, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 1, EndEventId: 5, EndEventVersion: 11, MaximumPageSize: 100}})
-				check(err)
-				if !proto.Equal(middle.Response.VersionHistory, histories.Histories[1]) || fmt.Sprint(middle.Response.HistoryNodeIds) != "[1 3 4 5]" || len(middle.Response.HistoryBatches) != 4 || !proto.Equal(middle.Response.HistoryBatches[3], previousClose) || fmt.Sprint(old.Response.HistoryNodeIds) != "[1 3 4]" {
-					t.Fatalf("wrong nested branches %v %v", middle.Response, old.Response)
+				middle := readThrough(target, 5, 11)
+				if !proto.Equal(middle.VersionHistory, histories.Histories[1]) || fmt.Sprint(middle.HistoryNodeIds) != "[1 3 4 5]" || len(middle.HistoryBatches) != 4 || !proto.Equal(middle.HistoryBatches[3], previousClose) || fmt.Sprint(old.Response.HistoryNodeIds) != "[1 3 4]" {
+					t.Fatalf("wrong nested branches %v %v", middle, old.Response)
 				}
 				for i := 0; i < 3; i++ {
-					if !proto.Equal(middle.Response.HistoryBatches[i], raw.HistoryBatches[i]) || (i < 2 && !proto.Equal(old.Response.HistoryBatches[i], raw.HistoryBatches[i])) {
+					if !proto.Equal(middle.HistoryBatches[i], raw.HistoryBatches[i]) || (i < 2 && !proto.Equal(old.Response.HistoryBatches[i], raw.HistoryBatches[i])) {
 						t.Fatalf("wrong ancestor batch %d", i)
 					}
 				}
-				t.Logf("nested cold middle=%v", middle.Response.VersionHistory.Items)
+				t.Logf("nested cold middle=%v", middle.VersionHistory.Items)
 			}
 			t.Logf("divergent cold current=%v old=%v", got.VersionHistory.Items, old.Response.VersionHistory.Items)
 		}
