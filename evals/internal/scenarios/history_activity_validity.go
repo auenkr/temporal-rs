@@ -156,8 +156,10 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 		code               codes.Code
 		message            string
 	}{
-		{"attempt", "LastAttempt", nil, nil, codes.Internal, "component value is not of type Component: *activity.ActivityAttemptState"},
-		{"visibility", "Visibility", nil, nil, codes.Internal, "panic: interface conversion: chasm.Component is *chasm.Visibility, not *activity.Activity"},
+		{"attempt", "LastAttempt", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityAttemptState"},
+		{"request", "RequestData", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityRequestData"},
+		{"outcome", "Outcome", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityOutcome"},
+		{"visibility", "Visibility", nil, nil, codes.Internal, "interface conversion: chasm.Component is *chasm.Visibility, not *activity.Activity"},
 		{"stale-child", "Visibility", nil, vt(0, 999), codes.NotFound, missing},
 		{"root-initial", "", nil, vt(0, 999), codes.OK, ""},
 		{"current", "", vt(0, 1), nil, codes.OK, ""},
