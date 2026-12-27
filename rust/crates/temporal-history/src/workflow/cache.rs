@@ -352,8 +352,13 @@ impl Lease {
                     })
                     .await?;
                 if let Write::Replace(mut lease) = update {
-                    let written = result.new.ok_or_else(|| Error::internal("missing successor write"))?;
-                    lease.state().expect("installed successor").record_write(&written);
+                    let written = result
+                        .new
+                        .ok_or_else(|| Error::internal("missing successor write"))?;
+                    lease
+                        .state()
+                        .expect("installed successor")
+                        .record_write(&written);
                     lease.notify();
                     lease.release()?;
                 }

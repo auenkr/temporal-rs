@@ -320,7 +320,14 @@ impl WorkflowApi {
     ) -> Result<()> {
         let run_id = next.workflow_key().run_id;
         let namespace = next.namespace().clone();
-        self.replace_locked(shard, lease, &namespace, &run_id, Write::ContinueAsNew(Box::new(next))).await
+        self.replace_locked(
+            shard,
+            lease,
+            &namespace,
+            &run_id,
+            Write::ContinueAsNew(Box::new(next)),
+        )
+        .await
     }
 
     pub(super) async fn replace_locked(
