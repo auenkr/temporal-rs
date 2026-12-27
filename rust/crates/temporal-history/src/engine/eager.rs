@@ -1,6 +1,7 @@
 //! Resolve eager activity requests after the last command, before persisting the workflow task.
 use super::*;
 use crate::workflow::mutable_state::ActivityStart;
+pub(super) use matching::matching_service_server::MatchingService;
 use prost::Message;
 use std::collections::BTreeMap;
 use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes as Schedule;
@@ -10,16 +11,19 @@ use temporal_proto::temporal::api::workflowservice::v1::{
     PollActivityTaskQueueResponse, RespondWorkflowTaskCompletedRequest,
 };
 use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
-pub(super) use matching::matching_service_server::MatchingService;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueuePartition;
 use temporal_proto::temporal::server::api::token::v1::Task;
 use temporal_worker_versioning::{capabilities, version};
 
 pub(super) fn eligible(state: &MutableState, command: &Schedule) -> bool {
     let info = state.execution_info();
-    let legacy = info.most_recent_worker_version_stamp.as_ref().is_some_and(|s| s.use_versioning)
+    let legacy = info
+        .most_recent_worker_version_stamp
+        .as_ref()
+        .is_some_and(|s| s.use_versioning)
         && state.effective_versioning_behavior() == VersioningBehavior::Unspecified;
-    command.request_eager_execution && !state.is_paused()
+    command.request_eager_execution
+        && !state.is_paused()
         && (command.use_workflow_build_id || (!legacy && info.assigned_build_id.is_empty()))
 }
 
@@ -42,7 +46,11 @@ pub(super) async fn dispatch(
     if check && let Some(client) = client {
         let mut queues = BTreeMap::<String, Vec<usize>>::new();
         for (index, (_, attr)) in candidates.iter().enumerate() {
-            let queue = attr.task_queue.as_ref().map(|q| q.name.clone()).unwrap_or_default();
+            let queue = attr
+                .task_queue
+                .as_ref()
+                .map(|q| q.name.clone())
+                .unwrap_or_default();
             queues.entry(queue).or_default().push(index);
         }
         for (task_queue, indexes) in queues {
@@ -53,14 +61,20 @@ pub(super) async fn dispatch(
                     task_queue_type: TaskQueueType::Activity as i32,
                     partition_id: None,
                 }),
-                items: indexes.iter().map(|&i| matching::grant_eager_dispatch_request::Item {
-                    count: 1,
-                    priority: candidates[i].1.priority.clone(),
-                    version: deployment.as_ref().map(version::from_deployment),
-                }).collect(),
+                items: indexes
+                    .iter()
+                    .map(|&i| matching::grant_eager_dispatch_request::Item {
+                        count: 1,
+                        priority: candidates[i].1.priority.clone(),
+                        version: deployment.as_ref().map(version::from_deployment),
+                    })
+                    .collect(),
             };
             // On error or a malformed batch, leave the whole queue on normal dispatch.
-            if let Ok(response) = client.grant_eager_dispatch(tonic::Request::new(grant)).await {
+            if let Ok(response) = client
+                .grant_eager_dispatch(tonic::Request::new(grant))
+                .await
+            {
                 let items = response.into_inner().items;
                 if items.len() == indexes.len() {
                     for (index, item) in indexes.into_iter().zip(items) {
@@ -98,7 +112,11 @@ pub(super) async fn dispatch(
             run_id: key.run_id.clone(),
             scheduled_event_id: id,
             activity_id: attr.activity_id.clone(),
-            activity_type: attr.activity_type.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+            activity_type: attr
+                .activity_type
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_default(),
             attempt: ai.attempt,
             clock: Some(clock),
             version: ai.version,
@@ -106,12 +124,14 @@ pub(super) async fn dispatch(
             ..Default::default()
         };
         tasks.push(PollActivityTaskQueueResponse {
-            task_token: token.encode_to_vec(),
+            task_token: token.encode_to_vec().into(),
             workflow_execution: Some(WorkflowExecution {
                 workflow_id: key.workflow_id.clone(),
                 run_id: key.run_id.clone(),
             }),
-            workflow_type: Some(WorkflowType { name: state.execution_info().workflow_type_name.clone() }),
+            workflow_type: Some(WorkflowType {
+                name: state.execution_info().workflow_type_name.clone(),
+            }),
             workflow_namespace: state.namespace().name().to_owned(),
             activity_id: attr.activity_id,
             activity_type: attr.activity_type,

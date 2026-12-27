@@ -279,15 +279,25 @@ impl WorkflowApi {
                 next: None,
                 children: HashSet::new(),
                 worker_commands: Default::default(),
-                eager_enabled: keys::ENABLE_ACTIVITY_EAGER_EXECUTION.get(&self.dynamic).value(&namespace),
+                eager_enabled: keys::ENABLE_ACTIVITY_EAGER_EXECUTION
+                    .get(&self.dynamic)
+                    .value(&namespace),
                 eager: Vec::new(),
             };
             let result = Box::pin(commands.run(&request.commands)).await;
             if result.is_ok() && !commands.eager.is_empty() && commands.state.is_running() {
-                let check = keys::ENABLE_ACTIVITY_EAGER_DISPATCH_CHECK.get(&self.dynamic).value(&namespace);
+                let check = keys::ENABLE_ACTIVITY_EAGER_DISPATCH_CHECK
+                    .get(&self.dynamic)
+                    .value(&namespace);
                 activity_tasks = Box::pin(super::eager::dispatch(
-                    commands.state, shard.as_ref(), &request, std::mem::take(&mut commands.eager), check, matching,
-                )).await?;
+                    commands.state,
+                    shard.as_ref(),
+                    &request,
+                    std::mem::take(&mut commands.eager),
+                    check,
+                    matching,
+                ))
+                .await?;
             }
             buffered = commands.buffered;
             activity_canceled = commands.activity_canceled;

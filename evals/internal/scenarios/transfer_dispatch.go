@@ -79,12 +79,12 @@ func transferActivity(ctx context.Context, e *Env, prefix string, eager bool) er
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
 			ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-                RequestEagerExecution: eager,
-				ActivityId:          "activity",
-				ActivityType:        &commonpb.ActivityType{Name: "transfer"},
-				TaskQueue:           &taskqueuepb.TaskQueue{Name: activityQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-				Input:               input,
-				StartToCloseTimeout: durationpb.New(time.Minute),
+				RequestEagerExecution: eager,
+				ActivityId:            "activity",
+				ActivityType:          &commonpb.ActivityType{Name: "transfer"},
+				TaskQueue:             &taskqueuepb.TaskQueue{Name: activityQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+				Input:                 input,
+				StartToCloseTimeout:   durationpb.New(time.Minute),
 			},
 		},
 	})
