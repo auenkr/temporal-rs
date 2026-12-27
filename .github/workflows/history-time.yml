@@ -50,17 +50,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history -p temporal-server
-          gofmt -w ../evals/internal/scenarios/history_time*.go ../evals/cmd/evals/main.go
-          (cd .. && git diff > "$RUNNER_TEMP/format.patch")
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: formatting
-          path: ${{ runner.temp }}/format.patch
-      - working-directory: rust
-        run: |
+          cargo fmt -p temporal-history -p temporal-server --check
+          test -z "$(gofmt -l ../evals/internal/scenarios/history_time*.go ../evals/internal/scenarios/history_baseline.go ../evals/cmd/evals/main.go)"
           cargo build --locked -p temporal-server
-          cargo test --locked -p temporal-history --lib time_skipping
+          cargo test --locked -p temporal-history --lib
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -103,7 +96,7 @@ jobs:
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
             jq -se 'map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK")) | (map(select(.method|endswith("/StartWorkflowExecution")))|length)==2 and (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")))|length)>=2' "$RESULTS/history-peers/$side/calls.jsonl"
             grep '^TIME_WRITE ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
-            test "$(wc -l < "$RESULTS/$side.txt")" = 4
+            test "$(wc -l < "$RESULTS/$side.txt")" = 6
           done
           ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
           diff -u "$RESULTS/"{go,rust}.txt

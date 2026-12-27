@@ -574,17 +574,24 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if s.Name == "history_time_write" && s.Status == report.Passed {
 			readCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
-			if err := c.SwapHistory(readCtx, cluster.Go); err != nil {
-				return err
+			for _, reader := range []string{impl["history"], cluster.Go} {
+				before := c.PIDs()["history"]
+				if err := c.SwapHistory(readCtx, reader); err != nil {
+					return err
+				}
+				pid := c.PIDs()["history"]
+				if pid == before {
+					return errors.New("history did not restart")
+				}
+				if _, err := verifiedExecutable(pid, reader); err != nil {
+					return err
+				}
+				if err := writes.ReadBack(readCtx, env); err != nil {
+					return fmt.Errorf("%s history readback: %w", reader, err)
+				}
+				fmt.Printf("verified %s History restart %d -> %d\n", reader, before, pid)
 			}
-			pid := c.PIDs()["history"]
-			if pid == result.Services["history"].PID {
-				return errors.New("history did not restart")
-			}
-			if _, err := verifiedExecutable(pid, cluster.Go); err != nil {
-				return err
-			}
-			if err := writes.ReadBack(readCtx, env); err != nil {
+			if err := writes.Finish(readCtx, env); err != nil {
 				return err
 			}
 		}

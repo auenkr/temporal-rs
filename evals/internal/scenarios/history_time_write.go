@@ -61,7 +61,7 @@ func (w *HistoryTimeWrites) check(ctx context.Context, e *Env, id string) error 
 			return err
 		}
 		info = r.GetFastForwardInfo()
-		if (timer && r.GetFailedReason()!="the execution ended before the fast-forward completed") || info == nil || info.HasCompleted == timer || info.FastForwardId != "forward" || info.FastForwardDuration.AsDuration() != 30*time.Minute || (!timer && r.GetFastForwardPollingResult() != enums.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED) || (timer && r.GetFastForwardPollingResult() != enums.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED) {
+		if (timer && r.GetFailedReason() != "the execution ended before the fast-forward completed") || info == nil || info.HasCompleted == timer || info.FastForwardId != "forward" || info.FastForwardDuration.AsDuration() != 30*time.Minute || (!timer && r.GetFastForwardPollingResult() != enums.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED) || (timer && r.GetFastForwardPollingResult() != enums.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED) {
 			return fmt.Errorf("poll %s %v", id, r)
 		}
 		return nil
@@ -85,9 +85,14 @@ func (w *HistoryTimeWrites) check(ctx context.Context, e *Env, id string) error 
 		return err
 	}
 	ts := stored.GetTimeSkippingInfo()
- desc,err:=e.Client.DescribeWorkflowExecution(ctx,id,w.runs[id]);if err!=nil{return err}
- view:=desc.GetWorkflowExtendedInfo().GetTimeSkippingInfo()
- if !proto.Equal(view.GetEffectiveConfig(),ts.Config) || !proto.Equal(view.GetFastForwardInfo(),info) || view.GetCurrentSessionSkipCount()!=1 || view.GetCurrentTime().AsTime().Sub(time.Now().Add(ts.AccumulatedSkippedDuration.AsDuration())).Abs()>5*time.Second {return fmt.Errorf("describe %s %v vs %v",id,view,ts)}
+	desc, err := e.Client.DescribeWorkflowExecution(ctx, id, w.runs[id])
+	if err != nil {
+		return err
+	}
+	view := desc.GetWorkflowExtendedInfo().GetTimeSkippingInfo()
+	if !proto.Equal(view.GetEffectiveConfig(), ts.Config) || !proto.Equal(view.GetFastForwardInfo(), info) || view.GetCurrentSessionSkipCount() != 1 || view.GetCurrentTime().AsTime().Sub(time.Now().Add(ts.AccumulatedSkippedDuration.AsDuration())).Abs() > 5*time.Second {
+		return fmt.Errorf("describe %s %v vs %v", id, view, ts)
+	}
 	h, err := svc.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: e.Namespace, Execution: &common.WorkflowExecution{WorkflowId: id, RunId: w.runs[id]}})
 	if err != nil {
 		return err
@@ -132,6 +137,10 @@ func (w *HistoryTimeWrites) ReadBack(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (w *HistoryTimeWrites) Finish(ctx context.Context, e *Env) error {
 	if err := e.Client.SignalWorkflow(ctx, "waitWorkflow", w.runs["waitWorkflow"], finishSignal, "done"); err != nil {
 		return err
 	}

@@ -435,7 +435,8 @@ impl MutableState {
             ..new
         };
         if !crate::time::is_zero(state.last_transaction_time) {
-            state.last_transaction_time=crate::time::add(state.last_transaction_time,-state.skipped());
+            state.last_transaction_time =
+                crate::time::add(state.last_transaction_time, -state.skipped());
         }
         state.restore_clock();
         state.size_at_last_transaction = state.approximate_persisted_size();
@@ -909,7 +910,16 @@ fn check_ported(
             && record.child_execution_infos.is_empty()
             && record.request_cancel_infos.is_empty()
             && record.signal_infos.is_empty()
-            && ts.session_skip_count>=0 && ts.config.as_ref().is_some_and(|c|ts.session_skip_count<=c.max_session_skip_count && (!c.enabled || (ts.session_skip_count<c.max_session_skip_count && ts.fast_forward_info.as_ref().is_some_and(|f|!f.has_reached))))
+            && ts.session_skip_count >= 0
+            && ts.config.as_ref().is_some_and(|c| {
+                ts.session_skip_count <= c.max_session_skip_count
+                    && (!c.enabled
+                        || (ts.session_skip_count < c.max_session_skip_count
+                            && ts
+                                .fast_forward_info
+                                .as_ref()
+                                .is_some_and(|f| !f.has_reached)))
+            })
         {
             return Ok(());
         }

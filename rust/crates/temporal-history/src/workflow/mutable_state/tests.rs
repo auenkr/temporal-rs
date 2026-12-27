@@ -701,25 +701,53 @@ fn reset_reapplies_only_matching_nexus_outcomes_once() {
 
 #[test]
 fn time_skipping_bounds_and_physical_deadline() {
- use temporal_proto::temporal::api::common::v1::{FastForwardConfig,TimeSkippingConfig};
- use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
- let (mut state,shard)=run_after_first_task();
- let config=TimeSkippingConfig{enabled:true,max_session_skip_count:3,fast_forward_config:Some(FastForwardConfig{id:"ff".to_owned(),duration:Some(to_proto_duration(Duration::from_secs(70))),..Default::default()}),..Default::default()};
- assert!(state.start_skipping(&config).is_err());
- state.settings.time_skipping_enabled=true;
- state.settings.max_skip=Duration::from_secs(60);
- assert!(state.start_skipping(&config).is_err());
- state.settings.max_skip=Duration::from_secs(100);
- state.start_skipping(&config).unwrap();
- state.add_timer_started(4,StartTimerCommandAttributes{timer_id:"timer".to_owned(),start_to_fire_timeout:Some(to_proto_duration(Duration::from_secs(40))),..Default::default()}).unwrap();
- state.advance_time().unwrap();
- assert_eq!(state.now(),NOW+chrono::Duration::seconds(40));
- assert_eq!(shard.now(),NOW);
- assert!(state.create_next_user_timer().unwrap());
- assert!(state.insert_tasks().values().flatten().any(|task|matches!(task.kind,TaskKind::UserTimer{..}) && task.visibility_time==NOW));
- assert!(!state.expire_forward(None));
- assert!(state.fire_due_user_timers(NOW).unwrap());
- state.advance_time().unwrap();
- assert_eq!(state.now(),NOW+chrono::Duration::seconds(70));
- let ts=state.execution_info.time_skipping_info.as_ref().unwrap();assert_eq!(ts.session_skip_count,2);assert!(!ts.config.as_ref().unwrap().enabled);assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
+    use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
+    use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};
+    let (mut state, shard) = run_after_first_task();
+    let config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 3,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "ff".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(70))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(state.start_skipping(&config).is_err());
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(60);
+    assert!(state.start_skipping(&config).is_err());
+    state.settings.max_skip = Duration::from_secs(100);
+    state.start_skipping(&config).unwrap();
+    state
+        .add_timer_started(
+            4,
+            StartTimerCommandAttributes {
+                timer_id: "timer".to_owned(),
+                start_to_fire_timeout: Some(to_proto_duration(Duration::from_secs(40))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state.advance_time().unwrap();
+    assert_eq!(state.now(), NOW + chrono::Duration::seconds(40));
+    assert_eq!(shard.now(), NOW);
+    assert!(state.create_next_user_timer().unwrap());
+    assert!(
+        state
+            .insert_tasks()
+            .values()
+            .flatten()
+            .any(|task| matches!(task.kind, TaskKind::UserTimer { .. })
+                && task.visibility_time == NOW)
+    );
+    assert!(!state.expire_forward(None));
+    assert!(state.fire_due_user_timers(NOW).unwrap());
+    state.advance_time().unwrap();
+    assert_eq!(state.now(), NOW + chrono::Duration::seconds(70));
+    let ts = state.execution_info.time_skipping_info.as_ref().unwrap();
+    assert_eq!(ts.session_skip_count, 2);
+    assert!(!ts.config.as_ref().unwrap().enabled);
+    assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
 }

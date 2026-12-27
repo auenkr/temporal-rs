@@ -86,10 +86,7 @@ impl MutableState {
         if stamp.is_none()
             || stamp != ts.fast_forward_info_last_update_versioned_transition
             || !ts.config.as_ref().is_some_and(|c| c.enabled)
-            || !ts
-                .fast_forward_info
-                .as_ref()
-                .is_some_and(|f| !f.has_reached)
+            || ts.fast_forward_info.as_ref().is_none_or(|f| f.has_reached)
         {
             return false;
         }
@@ -98,7 +95,7 @@ impl MutableState {
     }
 
     fn transition_time(&mut self, target: Option<Time>, reached: bool) {
-        self.base_size -= super::size_of(&self.execution_info,&self.execution_state);
+        self.base_size -= super::size_of(&self.execution_info, &self.execution_state);
         let event = self.history.add_time_skipping_transitioned(target, reached);
         let stamp = self.skip_stamp();
         let offset = self.skipped();
@@ -115,7 +112,7 @@ impl MutableState {
         ts.session_skip_count += 1;
         config.enabled = !reached && ts.session_skip_count < config.max_session_skip_count;
         ts.last_update_versioned_transition = self.transition_history_enabled.then_some(stamp);
-        self.base_size += super::size_of(&self.execution_info,&self.execution_state);
+        self.base_size += super::size_of(&self.execution_info, &self.execution_state);
         self.restore_clock();
     }
 
@@ -167,7 +164,9 @@ impl MutableState {
             return Ok(());
         }
         let target = next.min(budget);
-        if sub(target,now)>self.settings.max_skip-self.skipped(){return Ok(())}
+        if sub(target, now) > self.settings.max_skip - self.skipped() {
+            return Ok(());
+        }
         self.transition_time(Some(target), budget <= next);
         for id in self
             .pending

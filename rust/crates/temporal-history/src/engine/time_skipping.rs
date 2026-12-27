@@ -36,15 +36,17 @@ fn outcome(
     }
 }
 
-pub(super) fn fast_forward_info(ts:Option<&temporal_proto::temporal::server::api::persistence::v1::TimeSkippingInfo>)->Option<Info>{
- let config=ts.and_then(|t|t.config.as_ref());
-            let ff = config.and_then(|c| c.fast_forward_config.as_ref());
-            ts.and_then(|t| t.fast_forward_info.as_ref()).map(|f| Info {
-                target_time: f.target_time,
-                has_completed: f.has_reached,
-                fast_forward_id: ff.map(|c| c.id.clone()).unwrap_or_default(),
-                fast_forward_duration: ff.and_then(|c| c.duration),
-            })
+pub(super) fn fast_forward_info(
+    ts: Option<&temporal_proto::temporal::server::api::persistence::v1::TimeSkippingInfo>,
+) -> Option<Info> {
+    let config = ts.and_then(|t| t.config.as_ref());
+    let ff = config.and_then(|c| c.fast_forward_config.as_ref());
+    ts.and_then(|t| t.fast_forward_info.as_ref()).map(|f| Info {
+        target_time: f.target_time,
+        has_completed: f.has_reached,
+        fast_forward_id: ff.map(|c| c.id.clone()).unwrap_or_default(),
+        fast_forward_duration: ff.and_then(|c| c.duration),
+    })
 }
 
 impl WorkflowApi {
