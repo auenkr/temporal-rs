@@ -1,5 +1,5 @@
 use super::*;
-use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporal_proto::temporal::api::enums::v1::{ContinueAsNewInitiator, RetryState, WorkflowExecutionStatus};
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionTerminatedEventAttributes, WorkflowTaskCompletedEventAttributes,
     WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
@@ -10,6 +10,7 @@ use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RootBatch {
     Start,
+    DelayedSchedule,
     TaskStart,
     TaskCompletion,
     Termination,
@@ -22,9 +23,23 @@ impl RootBatch {
         batch: &[Stored<HistoryEvent>],
         status: WorkflowExecutionStatus,
         last: i64,
+        expected_successor: &str,
     ) -> Result<Self> {
         let invalid = || Error::unavailable("unexpected snapshot task chain");
         match (self, batch) {
+            (Self::Start, [start]) if start.event_type() == EventType::WorkflowExecutionStarted => {
+                let attrs = WorkflowExecutionStartedEventAttributes::of(start)?;
+                if attrs.continued_execution_run_id.is_empty()
+                    || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref()) <= crate::time::Duration::ZERO
+                    || status != WorkflowExecutionStatus::Completed {
+                    return Err(invalid());
+                }
+                Ok(Self::DelayedSchedule)
+            }
+            (Self::DelayedSchedule, [schedule]) if schedule.event_type() == EventType::WorkflowTaskScheduled => {
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                Ok(Self::TaskStart)
+            }
             (Self::Start, [start, schedule])
                 if start.event_type() == EventType::WorkflowExecutionStarted
                     && schedule.event_type() == EventType::WorkflowTaskScheduled =>
@@ -68,7 +83,7 @@ impl RootBatch {
                     return Err(invalid());
                 }
                 let (completion, successor) = match (status, next.event_type()) {
-                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
+                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) if expected_successor.is_empty() => {
                         let close = WorkflowExecutionCompletedEventAttributes::of(next)?;
                         (
                             close.workflow_task_completed_event_id,
@@ -77,6 +92,16 @@ impl RootBatch {
                     }
                     (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
                         let close = WorkflowExecutionFailedEventAttributes::of(next)?;
+                        if (close.retry_state() == RetryState::InProgress) == expected_successor.is_empty() {
+                            return Err(invalid());
+                        }
+                        (
+                            close.workflow_task_completed_event_id,
+                            &close.new_execution_run_id,
+                        )
+                    }
+                    (WorkflowExecutionStatus::ContinuedAsNew, EventType::WorkflowExecutionContinuedAsNew) if !expected_successor.is_empty() => {
+                        let close = WorkflowExecutionContinuedAsNewEventAttributes::of(next)?;
                         (
                             close.workflow_task_completed_event_id,
                             &close.new_execution_run_id,
@@ -84,7 +109,7 @@ impl RootBatch {
                     }
                     _ => return Err(invalid()),
                 };
-                if completion != done.event_id || !successor.is_empty() {
+                if completion != done.event_id || successor != expected_successor {
                     return Err(invalid());
                 }
                 Ok(Self::Closed)
@@ -106,9 +131,22 @@ impl WorkflowApi {
         let execution = snapshot.execution_state.as_ref().expect("validated");
         let history = current(info)?.clone();
         let last = version_history::last_item(&history)?;
+        let successor = info.first_execution_run_id != execution.run_id;
+        let linked = !info.new_execution_run_id.is_empty();
+        let chain = linked || successor || execution.status() == WorkflowExecutionStatus::ContinuedAsNew;
+        if chain && (fork || linked == successor || !info.transition_history.is_empty()
+                || execution.first_execution_run_id != info.first_execution_run_id
+                || info.original_execution_run_id != execution.run_id
+                || uuid::Uuid::parse_str(&info.first_execution_run_id).is_err()
+                || (linked && (uuid::Uuid::parse_str(&info.new_execution_run_id).is_err()
+                    || info.new_execution_run_id == execution.run_id
+                    || !matches!(execution.status(), WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew)))
+                || (successor && execution.status() != WorkflowExecutionStatus::Completed)) {
+                return Err(Error::NotPorted("unsupported snapshot successor chain"));
+        }
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
-            WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed
+            WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
                 if !fork && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             _ => return Err(Error::NotPorted("unsupported remote snapshot close")),
         }
@@ -138,9 +176,7 @@ impl WorkflowApi {
                 != source
             || branch.tree_id != execution.run_id
             || !branch.ancestors.is_empty()
-            || info.first_execution_run_id != execution.run_id
             || !info.parent_workflow_id.is_empty()
-            || !info.new_execution_run_id.is_empty()
             || info.base_execution_info.is_some()
             || info.time_skipping_info.is_some()
             || !info.sub_state_machines_by_type.is_empty()
@@ -225,7 +261,7 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = phase.validate(&batch, execution.status(), last.event_id)?;
+                phase = phase.validate(&batch, execution.status(), last.event_id, &info.new_execution_run_id)?;
                 batches.push(batch);
             }
             request.next_page_token = page.next_page_token;
@@ -239,8 +275,9 @@ impl WorkflowApi {
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
         if start.workflow_id != info.workflow_id
             || start.original_execution_run_id != execution.run_id
-            || start.first_execution_run_id != execution.run_id
-            || !start.continued_execution_run_id.is_empty()
+            || start.first_execution_run_id != info.first_execution_run_id
+            || (successor && start.continued_execution_run_id != info.first_execution_run_id)
+            || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
         }
@@ -249,14 +286,46 @@ impl WorkflowApi {
             let suffix = batches.split_off(1);
             Box::pin(self.resolve_replication_fork(lease, history, suffix, Some(snapshot))).await?;
         } else {
-            let mut rebuilt = MutableState::new(
+            let time = crate::time::time_value(execution.start_time.as_ref());
+            let settings = (self.settings)(&info.namespace_id);
+            let (mut rebuilt, mode, previous_version) = if successor {
+                let mut prior = WorkflowKeyRequest {
+                    shard_id: shard.shard_id(),
+                    namespace_id: info.namespace_id.clone(),
+                    workflow_id: info.workflow_id.clone(),
+                    run_id: String::new(),
+                    archetype_id: workflow_archetype_id(),
+                };
+                prior.run_id = shard.get_current_execution(prior.clone()).await?.run_id;
+                if prior.run_id != start.continued_execution_run_id {
+                    return Err(Error::unavailable("snapshot predecessor is not current"));
+                }
+                let record = shard.get_workflow_execution(prior).await?;
+                let predecessor = MutableState::from_record(shard.clone(), settings, namespace, record.state, record.db_record_version)?;
+                let previous = predecessor.execution_info();
+                let version = predecessor.last_write_version()?;
+                let valid_start = match predecessor.execution_state().status() {
+                    WorkflowExecutionStatus::Failed => start.initiator() == ContinueAsNewInitiator::Retry && start.attempt == 2 && start.continued_failure.is_some(),
+                    WorkflowExecutionStatus::ContinuedAsNew => start.initiator() == ContinueAsNewInitiator::Workflow && start.attempt == 1,
+                    _ => false,
+                };
+                if !valid_start || predecessor.execution_state().state() != State::Completed
+                    || previous.first_execution_run_id != info.first_execution_run_id
+                    || previous.new_execution_run_id != execution.run_id || version != last.version {
+                    return Err(Error::invalid_argument("snapshot predecessor link mismatch"));
+                }
+                (predecessor.next_run_in_chain(&execution.run_id, time), CreateWorkflowMode::UpdateCurrent, version)
+            } else {
+                (MutableState::new(
                 shard.clone(),
-                (self.settings)(&info.namespace_id),
+                settings,
                 namespace,
                 &info.workflow_id,
                 &execution.run_id,
-                crate::time::time_value(execution.start_time.as_ref()),
-            );
+                time,
+            ), CreateWorkflowMode::BrandNew, 0)
+            };
+            let previous_run_id = start.continued_execution_run_id.clone();
             rebuilt.provide_own_namespace()?;
             rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
@@ -264,9 +333,9 @@ impl WorkflowApi {
             Box::pin(lease.persist(
                 shard.as_ref(),
                 Write::Create {
-                    mode: CreateWorkflowMode::BrandNew,
-                    previous_run_id: String::new(),
-                    previous_last_write_version: 0,
+                    mode,
+                    previous_run_id,
+                    previous_last_write_version: previous_version,
                     check_run_already_exists: true,
                 },
                 TransactionPolicy::Passive,
@@ -291,6 +360,28 @@ mod tests {
             attributes: Some(attributes.into_attributes()),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn reject_inconsistent_snapshot_successors() {
+        let done = event(4, WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: 2, started_event_id: 3, ..Default::default()
+        });
+        let check = |id: &str, state: RetryState, expected: &str| {
+            let close = event(5, WorkflowExecutionFailedEventAttributes {
+                workflow_task_completed_event_id: 4, new_execution_run_id: id.into(),
+                retry_state: state as i32, ..Default::default()
+            });
+            RootBatch::TaskCompletion.validate(&[done.clone(), close], WorkflowExecutionStatus::Failed, 5, expected)
+        };
+        assert_eq!(check("next", RetryState::InProgress, "next").unwrap(), RootBatch::Closed);
+        assert!(check("next", RetryState::InProgress, "other").is_err());
+        assert!(check("", RetryState::InProgress, "").is_err());
+        assert!(check("next", RetryState::Unspecified, "next").is_err());
+        let orphan = event(5, WorkflowExecutionContinuedAsNewEventAttributes {
+            workflow_task_completed_event_id: 4, ..Default::default()
+        });
+        assert!(RootBatch::TaskCompletion.validate(&[done, orphan], WorkflowExecutionStatus::ContinuedAsNew, 5, "").is_err());
     }
 
     #[test]
@@ -325,6 +416,7 @@ mod tests {
                 ],
                 status,
                 last,
+                "",
             )
             .unwrap();
         for scheduled in (2..last).step_by(3) {
@@ -332,17 +424,17 @@ mod tests {
             let completed = scheduled + 2;
             assert!(
                 phase
-                    .validate(&[start(started, scheduled - 1)], status, last)
+                    .validate(&[start(started, scheduled - 1)], status, last, "")
                     .is_err()
             );
             phase = phase
-                .validate(&[start(started, scheduled)], status, last)
+                .validate(&[start(started, scheduled)], status, last, "")
                 .unwrap();
             let valid = done(completed, scheduled, started);
-            assert!(phase.validate(&[], status, last).is_err());
+            assert!(phase.validate(&[], status, last, "").is_err());
             assert!(
                 phase
-                    .validate(std::slice::from_ref(&valid), status, last)
+                    .validate(std::slice::from_ref(&valid), status, last, "")
                     .is_err()
             );
             for bad in [
@@ -351,7 +443,7 @@ mod tests {
             ] {
                 assert!(
                     phase
-                        .validate(&[bad, schedule(completed + 1)], status, last)
+                        .validate(&[bad, schedule(completed + 1)], status, last, "")
                         .is_err()
                 );
             }
@@ -371,24 +463,24 @@ mod tests {
                     close(completed - 1, ""),
                     close(completed, "successor"),
                 ] {
-                    assert!(phase.validate(&[valid.clone(), bad], status, last).is_err());
+                    assert!(phase.validate(&[valid.clone(), bad], status, last, "").is_err());
                 }
                 let terminal = [valid, close(completed, "")];
                 assert!(
                     phase
-                        .validate(&terminal, WorkflowExecutionStatus::Failed, last)
+                        .validate(&terminal, WorkflowExecutionStatus::Failed, last, "")
                         .is_err()
                 );
-                phase = phase.validate(&terminal, status, last).unwrap();
-                assert!(phase.validate(&terminal, status, last).is_err());
+                phase = phase.validate(&terminal, status, last, "").unwrap();
+                assert!(phase.validate(&terminal, status, last, "").is_err());
             } else {
                 assert!(
                     phase
-                        .validate(&[valid.clone(), close(completed, "")], status, last)
+                        .validate(&[valid.clone(), close(completed, "")], status, last, "")
                         .is_err()
                 );
                 phase = phase
-                    .validate(&[valid, schedule(completed + 1)], status, last)
+                    .validate(&[valid, schedule(completed + 1)], status, last, "")
                     .unwrap();
             }
         }

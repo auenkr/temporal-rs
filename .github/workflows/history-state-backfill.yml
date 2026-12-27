@@ -66,7 +66,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-history -- --check
-          cargo test --locked -p temporal-history --lib reject_broken_links_and_boundaries_after_many_tasks
+          cargo test --locked -p temporal-history --lib engine::replication::state::remote::tests
           cargo build --locked -p temporal-server
       - working-directory: evals
         run: |
