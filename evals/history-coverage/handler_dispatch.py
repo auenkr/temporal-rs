@@ -182,26 +182,32 @@ def handler_structure(root):
     return {'explicit': explicit, 'macro': entries, 'macro_generic': generic, 'text': text, 'masked': masked}
 
 
+NON_TYPES = {'Option', 'Arc', 'Box', 'Result', 'Send', 'Sync', 'Self', 'Rc', 'Pin', 'Vec', 'Ref', 'RefMut'}
+
+
 def workflow_api(root):
-    hits = []
+    """Find what engine.workflows() returns: a dyn trait, or a concrete type."""
+    all_hits = []
     for rel, text in rust_files(root):
-        if is_test(rel):
-            continue
         masked = mask(text)
         for m in re.finditer(r'\bfn\s+workflows\s*\(', masked):
             stop = [k for k in (masked.find(';', m.start()), masked.find('{', m.start())) if k >= 0]
             sig = ' '.join(masked[m.start():min(stop)].split())
-            ty = re.search(r'dyn\s+(\w+)', sig)
-            if ty:
-                hits.append({'file': rel, 'trait': ty.group(1), 'signature': sig})
-    require(hits, 'no workflows() accessor found')
-    traits = {h['trait'] for h in hits}
-    require(len(traits) == 1, ('workflows() returns more than one trait', traits))
-    return traits.pop(), hits
+            all_hits.append({'file': rel, 'test_path': is_test(rel), 'signature': sig})
+    live = [h for h in all_hits if not h['test_path']]
+    require(live, ('no non-test workflows() accessor found', all_hits))
+    sig = live[0]['signature']
+    ret = sig.split('->', 1)[1] if '->' in sig else ''
+    dyn = re.search(r'dyn\s+(\w+)', ret)
+    if dyn:
+        return 'trait', dyn.group(1), all_hits
+    names = [n for n in re.findall(r'\b([A-Z]\w*)\b', ret) if n not in NON_TYPES]
+    require(names, ('cannot read workflows() return type', sig))
+    return 'type', names[0], all_hits
 
 
-def api_index(root, trait):
-    """Map method name -> list of definitions across non-test impls and the trait itself."""
+def api_index(root, kind, name):
+    """Map method name -> impl definitions, plus trait declarations and defaults when kind is trait."""
     index = {}
     trait_defs = []
     for rel, text in rust_files(root):
@@ -209,13 +215,17 @@ def api_index(root, trait):
             continue
         masked = mask(text)
         depth = depth_prefix(masked)
-        for o, c in block_after(masked, rf'\btrait\s+{trait}\b'):
-            trait_defs.append((rel, members(text, masked, depth, o, c)))
-        for o, c in block_after(masked, rf'\bimpl\b[^;{{]*\b{trait}\s+for\b'):
+        if kind == 'trait':
+            for o, c in block_after(masked, rf'\btrait\s+{name}\b'):
+                trait_defs.append((rel, members(text, masked, depth, o, c)))
+        for o, c in block_after(masked, rf'\bimpl\b[^;{{]*\b{name}\b[^;{{]*'):
             for m in members(text, masked, depth, o, c):
                 index.setdefault(m['name'], []).append(
                     {'file': rel, 'body': m['body'], 'markers': m['markers']})
-    require(trait_defs, ('trait not found', trait))
+    if kind == 'trait':
+        require(trait_defs, ('trait not found', name))
+    else:
+        require(index, ('no impl block for type', name))
     trait_members = {}
     for rel, members_list in trait_defs:
         for m in members_list:
@@ -245,8 +255,8 @@ def status_of(name, index, trait_members):
 def build(root):
     rpcs = proto_rpcs(root)
     handler = handler_structure(root)
-    trait, hits = workflow_api(root)
-    index, trait_members = api_index(root, trait)
+    kind, trait, hits = workflow_api(root)
+    index, trait_members = api_index(root, kind, trait)
 
     explicit = {m['name']: m for m in handler['explicit']}
     macro = set(handler['macro'])
@@ -287,7 +297,7 @@ def build(root):
                      'handler_markers': ' | '.join(handler_markers[:2]), 'verdict': verdict,
                      'api_files': ';'.join(files)[:400],
                      'api_markers': ' | '.join(snippet)[:300]})
-    return rpcs, rows, handler, trait, hits
+    return rpcs, rows, handler, f'{kind}:{trait}', hits
 
 
 def main():
@@ -314,7 +324,7 @@ def main():
         'rpc_count': len(rpcs), 'explicit_count': counts['explicit'], 'macro_count': counts['macro'],
         'claim': CLAIM, 'claim_matches': counts == CLAIM,
         'macro_generic_forwarding_verified': handler['macro_generic'],
-        'workflow_api_trait': trait, 'workflow_api_accessors': hits,
+        'workflow_api': trait, 'workflows_accessors_all_files': hits,
         'verdicts': verdicts,
     }
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
