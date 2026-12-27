@@ -158,7 +158,7 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 	}{
 		{"attempt", "LastAttempt", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityAttemptState"},
 		{"request", "RequestData", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityRequestData"},
-		{"outcome", "Outcome", nil, nil, codes.Internal, "component value is not of type Component: *activitypb.ActivityOutcome"},
+		{"outcome", "Outcome", nil, nil, codes.Internal, "expect chasm node to have ComponentAttributes: actual attributes: &{}"},
 		{"visibility", "Visibility", nil, nil, codes.Internal, "interface conversion: chasm.Component is *chasm.Visibility, not *activity.Activity"},
 		{"stale-child", "Visibility", nil, vt(0, 999), codes.NotFound, missing},
 		{"root-initial", "", nil, vt(0, 999), codes.OK, ""},
@@ -169,6 +169,7 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 		{"future-version", "", vt(999, 1), nil, codes.Unavailable, "stale state, please retry"},
 		{"future-missing", "missing", vt(999, 1), nil, codes.Unavailable, "stale state, please retry"},
 		{"after-reload", "", nil, nil, codes.OK, ""},
+		{"cold-outcome", "Outcome", nil, nil, codes.Internal, "expect chasm node to have ComponentAttributes: actual attributes: &{}"},
 	} {
 		ref.ComponentPath = nil
 		if tc.child != "" {
