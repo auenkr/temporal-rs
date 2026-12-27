@@ -8,4 +8,4 @@ The mixed lane runs Rust → cold Rust → Go → Rust. Each new host's first di
 
 Pinned Go `service/history/api/getworkflowexecutionhistoryreverse/api.go` captures the last version-history item on the first request and retains it while `NextEventId` moves. Check both tip ID and version on every nonterminal page. Also compare each event with the corresponding forward History event via the Go Frontend so a shared reverse-only content omission cannot pass.
 
-These are acceptance criteria, not a recorded pass. Scope is a closed, single-branch PostgreSQL execution and History process restarts, not database restarts, archival or concurrent writes.
+Actions run 52059106924, job 160967735948, passed both lanes at `ba01a3a5`. Mixed logs show History PIDs 23349 → 23430 → 23479 → 23556 and both expected InvalidArgument messages on each host at 127.0.0.1:7234. Scope is a closed, single-branch PostgreSQL execution and History process restarts, not database restarts, archival or concurrent writes.
