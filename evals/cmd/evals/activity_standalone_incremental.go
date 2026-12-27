@@ -70,8 +70,22 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 		fmt.Printf("durable heartbeat run=%s count=%d\n", run, count)
-		if gap && (standby.activityRelay.gapSyncs.Load() != 1 || standby.activityRelay.gapVerified.Load()) {
-			return fmt.Errorf("missing direct gap recovery")
+		if gap {
+			relay := standby.activityRelay
+			node := relay.gapMutation.Load().GetStateMutation().GetUpdatedChasmNodes()["LastHeartbeat"]
+			if relay.gapSyncs.Load() != 1 || relay.gapVerified.Load() || node.GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != 3 {
+				return fmt.Errorf("missing direct gap recovery")
+			}
+			for _, db := range []string{"global_active", "global_standby"} {
+				rows, err := standaloneRows(ctx, db, run)
+				if err != nil {
+					return err
+				}
+				if err := checkOutboundRow(rows, "LastHeartbeat", node); err != nil {
+					return fmt.Errorf("gap repair %s: %w", db, err)
+				}
+			}
+			fmt.Printf("gap repair durable on both clusters run=%s transition=3\n", run)
 		}
 		if active.outbound != nil {
 			if err := active.outbound.acked(ctx, t, count+1); err != nil {

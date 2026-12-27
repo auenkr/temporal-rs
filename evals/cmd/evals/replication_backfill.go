@@ -34,6 +34,7 @@ type gapRelay struct {
 	activityReplay    atomic.Bool
 	missingBase       atomic.Bool
 	gapSyncs          atomic.Int32
+	gapMutation       atomic.Pointer[replicationspb.SyncWorkflowStateMutationAttributes]
 	gapVerified       atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
@@ -115,9 +116,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			m := resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes()
 			base := req.GetVersionedTransition()
 			fmt.Printf("gap sync run=%s target=%d base=%v replyBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, base, m.GetExclusiveStartVersionedTransition(), err)
-			if r.gapSyncs.Add(1) != 1 || req.TargetClusterId != 2 || base.GetTransitionCount() != 1 || !proto.Equal(base, m.GetExclusiveStartVersionedTransition()) {
+			if r.gapSyncs.Add(1) != 1 || req.TargetClusterId != 2 || base.GetNamespaceFailoverVersion() != 1 || base.GetTransitionCount() != 1 || !proto.Equal(base, m.GetExclusiveStartVersionedTransition()) {
 				return status.Error(codes.InvalidArgument, "unexpected gap repair")
 			}
+			r.gapMutation.Store(m)
 		}
 		if r.outbound != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
 			if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" {

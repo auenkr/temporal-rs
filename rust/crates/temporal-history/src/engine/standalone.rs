@@ -74,6 +74,21 @@ impl WorkflowApi {
             Err(Error::Persistence(PersistenceError::NotFound(_))) => None,
             Err(err) => return Err(err),
         };
+        self.repair_standalone(source, remote, target_cluster_id, key, base, expected)
+            .await
+    }
+
+    async fn repair_standalone(
+        &self,
+        source: &str,
+        remote: &dyn temporal_client::AdminClient,
+        target_cluster_id: i32,
+        key: WorkflowKey,
+        base: Option<VersionedTransition>,
+        expected: VersionedTransition,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::check_staleness;
+        let shard = self.shard()?;
         let request = SyncWorkflowStateRequest {
             namespace_id: key.namespace_id.clone(),
             execution: Some(WorkflowExecution {
@@ -98,7 +113,8 @@ impl WorkflowApi {
             archetype_id: archetype(),
             versioned_transition_artifact: artifact,
         };
-        Box::pin(self.apply_standalone_snapshot(source, sync)).await?;
+        // A repair response must be applicable as-is. Never recurse on a second gap.
+        Box::pin(self.apply_standalone_snapshot(source, sync, None)).await?;
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
         check_staleness(
             &lease
@@ -108,7 +124,7 @@ impl WorkflowApi {
                 .transition_history,
             &expected,
         )
-        .map_err(|_| Error::unavailable("activity repair did not cover verification"))?;
+        .map_err(|_| Error::unavailable("activity repair did not cover requested transition"))?;
         tracing::info!(run_id=%key.run_id, count=expected.transition_count,"repaired standalone transition");
         lease.release()
     }
@@ -117,7 +133,8 @@ impl WorkflowApi {
     pub async fn apply_standalone_snapshot(
         &self,
         source: &str,
-        sync:temporal_proto::temporal::server::api::replication::v1::SyncVersionedTransitionTaskAttributes,
+        sync: rep::SyncVersionedTransitionTaskAttributes,
+        repair: Option<(&dyn temporal_client::AdminClient, i32)>,
     ) -> Result<()> {
         use temporal_proto::temporal::server::api::replication::v1::versioned_transition_artifact::StateAttributes;
         if sync.archetype_id != archetype() {
@@ -252,13 +269,31 @@ impl WorkflowApi {
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
                     || history.is_empty()
-                    || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || history
                         .iter()
                         .any(|t| check_staleness(&info.transition_history, t).is_err())
                     || !state.is_running()
                 {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
+                }
+                if let Some(base) = incremental
+                    && let Err(error) = check_staleness(history, &base)
+                {
+                    use temporal_chasm::transition_history::StalenessError;
+                    let Some((remote, target)) = repair else {
+                        return Err(Error::unavailable("standalone repair still has a gap"));
+                    };
+                    if !matches!(error, StalenessError::StaleState(_)) {
+                        return Err(Error::NotPorted("incompatible standalone mutation base"));
+                    }
+                    // Only the owner can supply the omitted updates. Release both locks
+                    // before the RPC, then revalidate against current state on apply.
+                    let local_base = history.last().copied();
+                    lease.release()?;
+                    pointer.release()?;
+                    return self
+                        .repair_standalone(source, remote, target, key, local_base, transition)
+                        .await;
                 }
                 let mode = if incremental.is_some() {
                     Import::Mutation
