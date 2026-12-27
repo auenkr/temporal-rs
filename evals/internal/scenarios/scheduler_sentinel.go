@@ -81,6 +81,15 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
+		if name == "scheduler_to_workflow_cross" {
+			next := cluster.Rust
+			if original == cluster.Rust {
+				next = cluster.Go
+			}
+			return run(original, func(c schedulerpb.SchedulerServiceClient) error {
+				return crashReverse(ctx, env, c, migrate(real), next)
+			})
+		}
 		if name == "scheduler_to_workflow" {
 			return checkToWorkflow(ctx, env, original, run, migrate(real), migrate(reserved))
 		}

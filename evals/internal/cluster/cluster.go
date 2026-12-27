@@ -507,6 +507,14 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	}); err != nil {
 		return err
 	}
+	return c.RecoverHistory(ctx, impl)
+}
+
+// RecoverHistory launches and verifies the chosen binary after the old process has exited.
+func (c *Cluster) RecoverHistory(ctx context.Context, impl string) error {
+	if c.processes["history"] != nil || (impl != Go && impl != Rust) {
+		return fmt.Errorf("cannot recover History as %q", impl)
+	}
 	c.cfg.Impl["history"] = impl
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
 		fmt.Printf("peer-timing %d launch %s\n", time.Now().UnixNano(), impl)

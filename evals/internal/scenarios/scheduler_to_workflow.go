@@ -20,6 +20,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func SchedulerToWorkflowCross(owner string) Scenario {
+	return schedulerScenario(owner, "scheduler_to_workflow_cross")
+}
+
 func SchedulerToWorkflow(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_to_workflow")
 }
@@ -113,7 +117,7 @@ func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(strin
 				return fmt.Errorf("legacy changed %s %v", current, err)
 			}
 			if phase == 1 {
-				if err := crashReverse(ctx, env, c, crash); err != nil {
+				if err := crashReverse(ctx, env, c, crash, ""); err != nil {
 					return err
 				}
 			}
@@ -128,9 +132,10 @@ func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(strin
 
 // Stop only the closing transaction. The legacy workflow must already be visible
 // to another connection, while the source still owns a durable pending transfer.
-func crashReverse(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest) (result error) {
+func crashReverse(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest, takeover string) (result error) {
 	db := os.Getenv("DBNAME")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "scheduler_to_workflow" || (db != "temporal_baseline" && db != "temporal_rust_history") || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("SQL_USER") != "temporal" {
+	scenario := os.Getenv("EVALS_SCENARIO")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "scheduler_to_workflow" && scenario != "scheduler_to_workflow_cross") || (db != "temporal_baseline" && db != "temporal_rust_history") || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("SQL_USER") != "temporal" {
 		return errors.New("reverse crash requires disposable Actions PostgreSQL")
 	}
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
@@ -226,7 +231,12 @@ EXECUTE FUNCTION eval_reverse_pause(); COMMIT;`); err != nil {
 	if rid, s, err := migrationRows(ctx, ns, id); err != nil || rid != old || !proto.Equal(s, pending) {
 		return fmt.Errorf("pending transfer changed on crash %v %v", s, err)
 	}
-	if err = env.Cluster.StartService(ctx, "history"); err != nil {
+	if takeover == "" {
+		err = env.Cluster.StartService(ctx, "history")
+	} else {
+		err = env.Cluster.RecoverHistory(ctx, takeover)
+	}
+	if err != nil {
 		return err
 	}
 	next := env.Cluster.PIDs()["history"]
