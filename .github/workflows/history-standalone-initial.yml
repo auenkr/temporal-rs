@@ -1,0 +1,11 @@
+name: Standalone activity initial dispatch
+on:
+  push:
+    branches: [t3/history-standalone-initial]
+permissions:
+  contents: read
+jobs:
+  initial:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_initial
