@@ -12,12 +12,19 @@ impl HistoryHandler {
             .request
             .and_then(|request| request.execution)
             .ok_or_else(|| Error::invalid_argument("Missing workflow execution."))?;
-        let engine = self.engine(&input.namespace_id, &execution.workflow_id).await?;
+        let engine = self
+            .engine(&input.namespace_id, &execution.workflow_id)
+            .await?;
         let api = engine
             .workflows()
             .ok_or(Error::NotPorted("workflow engine not configured"))?;
         let warnings = api
-            .force_delete_execution(input.namespace_id, execution, input.archetype_id, self.visibility.as_ref())
+            .force_delete_execution(
+                input.namespace_id,
+                execution,
+                input.archetype_id,
+                self.visibility.as_ref(),
+            )
             .await?;
         Ok(ForceDeleteWorkflowExecutionResponse {
             response: Some(temporal_proto::temporal::server::api::adminservice::v1::DeleteWorkflowExecutionResponse { warnings }),

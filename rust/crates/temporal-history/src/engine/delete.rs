@@ -76,8 +76,15 @@ impl WorkflowApi {
         if run.run_id.is_empty() {
             run.run_id = manager.get_current_execution(&run).await?.run_id;
         }
-        let target = WorkflowKey::new(run.namespace_id.clone(), run.workflow_id.clone(), run.run_id.clone());
-        let mut lease = self.cache.acquire_run(shard.as_ref(), target, run.archetype_id, Priority::High).await?;
+        let target = WorkflowKey::new(
+            run.namespace_id.clone(),
+            run.workflow_id.clone(),
+            run.run_id.clone(),
+        );
+        let mut lease = self
+            .cache
+            .acquire_run(shard.as_ref(), target, run.archetype_id, Priority::High)
+            .await?;
         lease.clear();
         let mut warnings = Vec::new();
         let mut branches = Vec::new();
@@ -102,21 +109,37 @@ impl WorkflowApi {
                     }
                 }
                 let start = from_proto_timestamp(record.state.execution_state.start_time.as_ref());
-                let skipped = info.time_skipping_info.as_ref().and_then(|info| info.initial_skipped_duration.as_ref());
+                let skipped = info
+                    .time_skipping_info
+                    .as_ref()
+                    .and_then(|info| info.initial_skipped_duration.as_ref());
                 deletion.start_time = start;
-                deletion.create_time = (start != ZERO).then(|| add(start, -from_proto_duration(skipped)));
+                deletion.create_time =
+                    (start != ZERO).then(|| add(start, -from_proto_duration(skipped)));
                 let close = time_value(info.close_time.as_ref());
                 deletion.close_time = (close > EPOCH).then_some(close);
             }
-            Err(error) => warnings.push(format!("Unable to load mutable state. Skipping workflow history deletion.. Error: {error}")),
+            Err(error) => warnings.push(format!(
+                "Unable to load mutable state. Skipping workflow history deletion.. Error: {error}"
+            )),
         }
         manager.delete_current_workflow_execution(&run).await?;
         manager.delete_workflow_execution(&run).await?;
         for branch_token in branches {
-            let request = DeleteHistoryBranchRequest { shard_id: run.shard_id, branch_token };
+            let request = DeleteHistoryBranchRequest {
+                shard_id: run.shard_id,
+                branch_token,
+            };
             if let Err(error) = manager.delete_history_branch(&request).await {
-                let token = request.branch_token.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
-                warnings.push(format!("Failed to delete history branch, skip. BranchToken: [{token}], Error: {error}"));
+                let token = request
+                    .branch_token
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                warnings.push(format!(
+                    "Failed to delete history branch, skip. BranchToken: [{token}], Error: {error}"
+                ));
             }
         }
         visibility.delete_workflow_execution(&deletion).await?;
