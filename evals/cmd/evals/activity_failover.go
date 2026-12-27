@@ -6,9 +6,12 @@ import (
 	"os"
 	"time"
 
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 	cmd "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -46,7 +49,11 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		d, err := clients[i].DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: ex})
 		return d.GetDatabaseMutableState(), err
 	}
+	if os.Getenv("ACTIVITY_FAILBACK") == "true" {
+		return activityFailback(ctx, active, standby, name, ns, clients, read)
+	}
 	var due time.Time
+	mode := os.Getenv("ACTIVITY_PROMOTION")
 	check := func(probe *failoverActivity, attempt int32) error {
 		return awaitRestore(ctx, fmt.Sprintf("both databases persisted heartbeat attempt=%d next=6", attempt), func(ctx context.Context) error {
 			var source *pb.ActivityInfo
@@ -62,9 +69,22 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 				if i == 1 && (!proto.Equal(ai.ScheduledTime, source.ScheduledTime) || !proto.Equal(ai.LastHeartbeatUpdateTime, source.LastHeartbeatUpdateTime) || ai.Stamp != source.Stamp || ai.Version != source.Version) {
 					return fmt.Errorf("source=%v receiver=%v", source, ai)
 				}
+				if i == 0 && attempt == 1 {
+					probe.initialStamp = ai.Stamp
+				}
 				if attempt == 2 {
+					want := probe.initialStamp
+					if mode == "stamped" || mode == "stamped-repeat" {
+						want++
+					}
+					if ai.Stamp != want {
+						return fmt.Errorf("cell=%d retry stamp=%d want=%d", i, ai.Stamp, want)
+					}
 					if ai.ScheduledTime == nil {
 						return fmt.Errorf("missing persisted retry time")
+					}
+					if !due.IsZero() && !due.Equal(ai.ScheduledTime.AsTime()) {
+						return fmt.Errorf("retry deadline changed from %v to %v", due, ai.ScheduledTime)
 					}
 					due = ai.ScheduledTime.AsTime()
 				}
@@ -89,12 +109,27 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	}
 	first, poll, ex, beat := retry.first, retry.poll, retry.execution, retry.beat
 	failed := &failure.Failure{Message: "retry-once", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}}
+	before := time.Now()
 	if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Failure: failed, Identity: poll.Identity}); err != nil {
 		return err
 	}
+	after := time.Now()
 	if err := check(retry, 2); err != nil {
 		return err
 	}
+	scheduled := due.Add(-35 * time.Second)
+	fmt.Printf("retry mode=%s source_due=%s inferred_failure_from_send=%v ack_from_inferred_failure=%v replicated_offset=%v\n", mode, due.UTC().Format(time.RFC3339Nano), scheduled.Sub(before), after.Sub(scheduled), time.Since(due))
+	if scheduled.Before(before) || scheduled.After(after) {
+		return fmt.Errorf("source backoff outside failure RPC window [%v, %v]", before, after)
+	}
+	if mode == "delayed" || mode == "delayed-repeat" {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(12 * time.Second):
+		}
+	}
+	fmt.Printf("promotion requested offset=%v\n", time.Since(due))
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
 		return err
 	}
@@ -108,6 +143,47 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		}); err != nil {
 			return err
 		}
+	}
+	// DescribeNamespace reads persistence. Check each affected History shard's
+	// independent ownership view before spending the original activity token.
+	seen := map[uint32]bool{}
+	shard := func(id string) uint32 { return farm.Fingerprint32([]byte(ns+"_"+id))%4 + 1 }
+	for _, activity := range []*failoverActivity{held, retry} {
+		if os.Getenv("ACTIVITY_OWNER_TRACE") != "true" {
+			break
+		}
+		id := shard(activity.execution.WorkflowId)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		missing := uuid.NewString()
+		for shard(missing) != id {
+			missing = uuid.NewString()
+		}
+		probe := &hs.SignalWorkflowExecutionRequest{NamespaceId: ns, SignalRequest: &wf.SignalWorkflowExecutionRequest{
+			Namespace: name, WorkflowExecution: &common.WorkflowExecution{WorkflowId: missing},
+			SignalName: "promotion-probe", RequestId: uuid.NewString(),
+		}}
+		if err := awaitRestore(ctx, fmt.Sprintf("activity History ownership shard=%d", id), func(ctx context.Context) error {
+			_, old := clients[0].SignalWorkflowExecution(ctx, probe)
+			_, current := clients[1].SignalWorkflowExecution(ctx, probe)
+			fmt.Printf("activity ownership shard=%d old=%v new=%v\n", id, old, current)
+			if old == nil {
+				return fmt.Errorf("shard %d old owner accepted missing execution", id)
+			}
+			for _, detail := range status.Convert(old).Details() {
+				if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.CurrentCluster == active.name && d.ActiveCluster == standby.name && status.Code(current) == codes.NotFound {
+					return nil
+				}
+			}
+			return fmt.Errorf("shard %d promotion pending: old=%v new=%v", id, old, current)
+		}); err != nil {
+			return err
+		}
+	}
+	if len(seen) > 0 {
+		fmt.Printf("activity ownership ready shards=%d offset=%v\n", len(seen), time.Since(due))
 	}
 	verify := func(ex *common.WorkflowExecution, beat *common.Payloads, attempt int32) error {
 		s, err := read(ctx, 1, ex)
@@ -139,7 +215,9 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	}
 	fmt.Println("in-flight token completed once after promotion and replay rejected")
 	for n := 1; n <= 3; n++ {
+		pollStart := time.Now()
 		second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
+		delivered := time.Now()
 		fmt.Printf("promoted poll %d status=%v attempt=%d offset_from_persisted_retry=%v\n", n, status.Code(err), second.GetAttempt(), time.Since(due))
 		if n < 3 && (status.Code(err) == codes.Canceled || (err == nil && len(second.GetTaskToken()) == 0)) {
 			continue
@@ -147,6 +225,11 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		if err != nil || second.GetAttempt() != 2 || !proto.Equal(second.GetWorkflowExecution(), ex) || !proto.Equal(second.GetHeartbeatDetails(), beat) || second.ActivityId != "a" {
 			return fmt.Errorf("retry delivery: %v %v", second, err)
 		}
+		if second.StartedTime == nil || second.CurrentAttemptScheduledTime == nil || !second.CurrentAttemptScheduledTime.AsTime().Equal(due) {
+			return fmt.Errorf("invalid retry timestamps: started=%v scheduled=%v due=%v", second.StartedTime, second.CurrentAttemptScheduledTime, due)
+		}
+		started := second.StartedTime.AsTime()
+		fmt.Printf("retry eligibility poll_offset=%v history_start_offset=%v delivery_offset=%v early=%t\n", pollStart.Sub(due), started.Sub(due), delivered.Sub(due), started.Before(due))
 		if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: first.TaskToken, Identity: poll.Identity}); status.Code(err) != codes.NotFound {
 			return fmt.Errorf("superseded attempt while retry running: %v", err)
 		}
@@ -190,10 +273,11 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 }
 
 type failoverActivity struct {
-	execution *common.WorkflowExecution
-	poll      *wf.PollActivityTaskQueueRequest
-	first     *wf.PollActivityTaskQueueResponse
-	beat      *common.Payloads
+	execution    *common.WorkflowExecution
+	poll         *wf.PollActivityTaskQueueRequest
+	first        *wf.PollActivityTaskQueueResponse
+	beat         *common.Payloads
+	initialStamp int32
 }
 
 func beginFailoverActivity(ctx context.Context, active *restoreCluster, name string) (*failoverActivity, error) {
@@ -226,5 +310,5 @@ func beginFailoverActivity(ctx context.Context, active *restoreCluster, name str
 	if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: first.TaskToken, Details: beat, Identity: r.Identity}); err != nil {
 		return nil, err
 	}
-	return &failoverActivity{ex, poll, first, beat}, nil
+	return &failoverActivity{execution: ex, poll: poll, first: first, beat: beat}, nil
 }

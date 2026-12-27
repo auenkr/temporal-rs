@@ -456,7 +456,11 @@ func globalRestore() (err error) {
 		return matchingXDC(ctx, active, standby, name)
 	}
 	if os.Getenv("ACTIVITY_FAILOVER") == "true" {
-		if err := waitForReplicationAcks(ctx, "standby", streamEpoch, time.Time{}); err != nil {
+		remote := standby.name
+		if os.Getenv("ACTIVITY_FAILBACK") == "true" {
+			remote = active.name
+		}
+		if err := waitForReplicationAcks(ctx, remote, streamEpoch, time.Time{}); err != nil {
 			return err
 		}
 		return activityFailover(ctx, active, standby, name)
