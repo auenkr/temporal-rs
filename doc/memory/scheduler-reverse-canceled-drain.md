@@ -15,5 +15,16 @@ Require matching history details, exact retained failure before and after
 drain, full invoker status and close time, callback success on attempt one,
 and SQL target counts 0 → 1 → 1 across handback → 2 in enqueue order.
 Keep the closed source and V1 owner stable. Go control restarts Go; mixed
-changes only History Go → Rust → Go. Baseline `52138847462` at `f417755c2`
-queued; candidate separate, no runtime results claimed yet.
+changes only History Go → Rust → Go.
+
+Candidate `52139006948`, job `161223278124`, passed at `77f307a38`.
+`scheduler_to_workflow_drain` passed once per lane: pinned Go 69236.4 ms,
+mixed History 74289.4 ms. Each iteration includes completed, failed and
+canceled schedules with the checks above. The independent pre-fix run
+`52138847462` at `f417755c2` was still running at handoff; this is paired
+candidate evidence, not a claim of an observed pre-fix failure.
+
+M2: after failed-blocker eval `f2a7907ec` and Rust `8b82591fc`, take
+`8ac6355bc` (eval) then `493b82494` (Rust). Omit branch triggers `f417755c2`
+and `77f307a38`. The separate natural timeout run `52140907133` is pending
+and excluded, as are external cancellation requests and callback retries.
