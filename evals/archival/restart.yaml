@@ -1,0 +1,10 @@
+system.namespaceMinRetentionLocal:
+  - value: 1s
+history.retentionTimerJitterDuration:
+  - value: 1s
+history.archivalProcessorArchiveDelay:
+  - value: 1s
+history.archivalProcessorMaxPollInterval:
+  - value: 2s
+history.transferProcessorUpdateAckInterval:
+  - value: 2s
