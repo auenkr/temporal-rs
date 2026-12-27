@@ -1,22 +1,16 @@
 name: Matching delivery after lost pickup
 on:
   push:
-    branches: [wip/m5-validity-delivery]
+    branches: [wip/m5-queued-takeover]
 permissions:
   contents: read
   actions: read
 jobs:
-  control:
-    uses: ./.github/workflows/namespace-smoke.yml
-    with:
-      global_restore: true
-      history_case: activity_failback_incremental
-      fixture: delivery-go
   takeover:
     strategy:
       fail-fast: false
       matrix:
-        direction: [go-rust, rust-go]
+        direction: [queued-go, queued-rust]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
