@@ -586,11 +586,17 @@ impl MutableState {
     }
 
     pub(crate) fn first_heartbeat_input(&self) -> Option<usize> {
-        self.history.buffered_events().position(|event| Self::heartbeat_eligible(event.event_type()))
+        self.history
+            .buffered_events()
+            .position(|event| Self::heartbeat_eligible(event.event_type()))
     }
 
-    pub(crate) fn new_heartbeat_inputs(&self, added: usize) -> impl Iterator<Item = EventType> + '_ {
-        self.history.buffered_events()
+    pub(crate) fn new_heartbeat_inputs(
+        &self,
+        added: usize,
+    ) -> impl Iterator<Item = EventType> + '_ {
+        self.history
+            .buffered_events()
             .skip(self.history.num_buffered_events().saturating_sub(added))
             .map(|event| event.event_type())
             .filter(|kind| Self::heartbeat_eligible(*kind))
@@ -599,33 +605,33 @@ impl MutableState {
     fn heartbeat_eligible(kind: EventType) -> bool {
         use EventType::*;
         matches!(
-                kind,
-                WorkflowExecutionSignaled
-                    | ExternalWorkflowExecutionSignaled
-                    | SignalExternalWorkflowExecutionFailed
-                    | WorkflowExecutionCancelRequested
-                    | ExternalWorkflowExecutionCancelRequested
-                    | RequestCancelExternalWorkflowExecutionFailed
-                    | TimerFired
-                    | ChildWorkflowExecutionCompleted
-                    | ChildWorkflowExecutionFailed
-                    | ChildWorkflowExecutionTimedOut
-                    | ChildWorkflowExecutionCanceled
-                    | ChildWorkflowExecutionTerminated
-                    | ChildWorkflowExecutionStarted
-                    | StartChildWorkflowExecutionFailed
-                    | NexusOperationCompleted
-                    | NexusOperationFailed
-                    | NexusOperationTimedOut
-                    | NexusOperationCanceled
-                    | NexusOperationStarted
-                    | NexusOperationCancelRequestCompleted
-                    | NexusOperationCancelRequestFailed
-                    | ActivityTaskCompleted
-                    | ActivityTaskFailed
-                    | ActivityTaskTimedOut
-                    | ActivityTaskCanceled
-            )
+            kind,
+            WorkflowExecutionSignaled
+                | ExternalWorkflowExecutionSignaled
+                | SignalExternalWorkflowExecutionFailed
+                | WorkflowExecutionCancelRequested
+                | ExternalWorkflowExecutionCancelRequested
+                | RequestCancelExternalWorkflowExecutionFailed
+                | TimerFired
+                | ChildWorkflowExecutionCompleted
+                | ChildWorkflowExecutionFailed
+                | ChildWorkflowExecutionTimedOut
+                | ChildWorkflowExecutionCanceled
+                | ChildWorkflowExecutionTerminated
+                | ChildWorkflowExecutionStarted
+                | StartChildWorkflowExecutionFailed
+                | NexusOperationCompleted
+                | NexusOperationFailed
+                | NexusOperationTimedOut
+                | NexusOperationCanceled
+                | NexusOperationStarted
+                | NexusOperationCancelRequestCompleted
+                | NexusOperationCancelRequestFailed
+                | ActivityTaskCompleted
+                | ActivityTaskFailed
+                | ActivityTaskTimedOut
+                | ActivityTaskCanceled
+        )
     }
 
     pub(crate) fn first_heartbeat_input_is_new(&self, added: usize) -> bool {

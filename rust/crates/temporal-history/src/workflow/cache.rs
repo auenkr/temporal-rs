@@ -8,8 +8,8 @@ use temporal_common::cache::{Lru, Options};
 use temporal_common::clock::{RealTimeSource, TimeSource};
 
 use crate::shard::ShardContext;
-use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
 use temporal_common::enums::GoEnum;
+use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
 use temporal_common::metrics::{Handler, defs, tags};
 use temporal_persistence::manager::execution::{
     CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
@@ -420,7 +420,12 @@ impl Lease {
             let mut trigger = None;
             for (index, kind) in state.new_heartbeat_inputs(added).enumerate() {
                 let event = kind.go_name();
-                record_input(&shard.services().metrics, state, &event, first && index == 0);
+                record_input(
+                    &shard.services().metrics,
+                    state,
+                    &event,
+                    first && index == 0,
+                );
                 if first && index == 0 {
                     trigger = Some(event);
                 }
@@ -591,7 +596,9 @@ impl Lease {
             && state.has_started_workflow_task()
         {
             record_input(metrics, state, "UpdateAdmitted", self.notify_update);
-            if self.notify_update && let Some(notify) = &self.heartbeat {
+            if self.notify_update
+                && let Some(notify) = &self.heartbeat
+            {
                 notify(state, "UpdateAdmitted");
             }
         }

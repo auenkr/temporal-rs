@@ -289,7 +289,8 @@ impl Sender {
                 scheduled_event_id,
                 ..Default::default()
             };
-            return super::replication_sync::convert(&*self.shard, info, task.visibility_time).await;
+            return super::replication_sync::convert(&*self.shard, info, task.visibility_time)
+                .await;
         }
         let TaskKind::HistoryReplication(history) = task.kind else {
             return Err(Error::NotPorted("outbound non-HistoryV2 replication"));

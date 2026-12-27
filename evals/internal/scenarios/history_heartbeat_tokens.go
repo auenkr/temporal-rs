@@ -64,7 +64,7 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 	poll := func(identity string) (*ws.PollWorkflowTaskQueueResponse, error) {
 		return api.PollWorkflowTaskQueue(ctx, &ws.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace, Identity: identity, WorkerControlTaskQueue: control,
-			TaskQueue: &queuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			TaskQueue:    &queuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Capabilities: &ws.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: true},
 		})
 	}

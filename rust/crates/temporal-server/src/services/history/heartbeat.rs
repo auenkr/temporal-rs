@@ -226,7 +226,9 @@ mod tests {
     use start_operation_response::Variant;
     use temporal_common::metrics::{Capture, RecordedValue};
     use temporal_proto::temporal::api::nexus::v1::{Response, StartOperationResponse};
-    use temporal_proto::temporal::api::worker::v1::{WorkerCommandResult, WorkflowHeartbeatNotificationResult};
+    use temporal_proto::temporal::api::worker::v1::{
+        WorkerCommandResult, WorkflowHeartbeatNotificationResult,
+    };
 
     fn started(variant: Variant) -> Outcome {
         Outcome::Response(Response {
@@ -244,7 +246,9 @@ mod tests {
         };
         let payload = temporal_nexus::encode_system_payload(&ExecuteCommandsResponse {
             results: vec![WorkerCommandResult {
-                r#type: Some(worker_command_result::Type::WorkflowHeartbeatNotification(result)),
+                r#type: Some(worker_command_result::Type::WorkflowHeartbeatNotification(
+                    result,
+                )),
             }],
         });
         let accepted = started(Variant::SyncSuccess(start_operation_response::Sync {
@@ -253,16 +257,26 @@ mod tests {
         }));
         for (answer, expected) in [
             (Ok(accepted), "outcome_accepted"),
-            (Ok(Outcome::RequestTimeout(Default::default())), "dispatch_timeout"),
-            (Err(tonic::Status::deadline_exceeded("late")), "dispatch_timeout"),
+            (
+                Ok(Outcome::RequestTimeout(Default::default())),
+                "dispatch_timeout",
+            ),
+            (
+                Err(tonic::Status::deadline_exceeded("late")),
+                "dispatch_timeout",
+            ),
             (Err(tonic::Status::unavailable("offline")), "dispatch_error"),
         ] {
             let capture = Arc::new(Capture::default());
             let metrics = capture.handler();
-            let handler = metrics.with_tags(&[tags::namespace("test"), tags::event_type("TimerFired")]);
+            let handler =
+                metrics.with_tags(&[tags::namespace("test"), tags::event_type("TimerFired")]);
             dispatch(&metrics, &handler, Duration::from_secs(1), async move {
-                Ok(tonic::Response::new(DispatchNexusTaskResponse { outcome: Some(answer?) }))
-            }).await;
+                Ok(tonic::Response::new(DispatchNexusTaskResponse {
+                    outcome: Some(answer?),
+                }))
+            })
+            .await;
             let stages = capture.named("workflow_heartbeat_notification_dispatch_inflight");
             assert_eq!(stages.len(), 2);
             for (sample, stage) in stages.iter().zip(["start", "complete"]) {
@@ -287,7 +301,9 @@ mod tests {
     #[test]
     fn suppressed_dispatch_metrics() {
         let capture = Arc::new(Capture::default());
-        let handler = capture.handler().with_tags(&[tags::event_type("UpdateAdmitted")]);
+        let handler = capture
+            .handler()
+            .with_tags(&[tags::event_type("UpdateAdmitted")]);
         assert!(!can_dispatch(&handler, "", false));
         assert!(!can_dispatch(&handler, "queue", false));
         assert!(can_dispatch(&handler, "queue", true));
@@ -301,15 +317,27 @@ mod tests {
     #[test]
     #[allow(deprecated, reason = "cover legacy Nexus responses")]
     fn bounded_result_labels() {
-        assert_eq!(handler_error("NOT_IMPLEMENTED"), "handler_error:NOT_IMPLEMENTED");
-        assert_eq!(handler_error("custom-worker-value"), "handler_error:UNKNOWN");
+        assert_eq!(
+            handler_error("NOT_IMPLEMENTED"),
+            "handler_error:NOT_IMPLEMENTED"
+        );
+        assert_eq!(
+            handler_error("custom-worker-value"),
+            "handler_error:UNKNOWN"
+        );
         assert_eq!(outcome(None), "handler_error:EMPTY_OUTCOME");
-        assert_eq!(outcome(Some(Outcome::Failure(Default::default()))), "handler_error:UNKNOWN");
+        assert_eq!(
+            outcome(Some(Outcome::Failure(Default::default()))),
+            "handler_error:UNKNOWN"
+        );
         for (variant, expected) in [
             (Variant::SyncSuccess(Default::default()), "invalid_response"),
             (Variant::AsyncSuccess(Default::default()), "async_success"),
             (Variant::Failure(Default::default()), "failure"),
-            (Variant::OperationError(Default::default()), "operation_error"),
+            (
+                Variant::OperationError(Default::default()),
+                "operation_error",
+            ),
         ] {
             assert_eq!(outcome(Some(started(variant))), expected);
         }

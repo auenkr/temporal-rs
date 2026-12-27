@@ -320,16 +320,17 @@ impl WorkflowApi {
         let first_input = state.has_started_workflow_task()
             && !registry.has_outgoing_messages(false)
             && state.first_heartbeat_input().is_none();
-        let (update, task, written, buffered) = match admit(state, registry, &events, id, request).await {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                // Any other error drops the workflow from the cache, and its updates with it.
-                if is_concurrent_limit(&error) {
-                    lease.release()?;
+        let (update, task, written, buffered) =
+            match admit(state, registry, &events, id, request).await {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    // Any other error drops the workflow from the cache, and its updates with it.
+                    if is_concurrent_limit(&error) {
+                        lease.release()?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let notify = first_input && registry.has_outgoing_messages(false);
         if buffered || notify {
             lease.admitted_update(shard.services().metrics.clone(), notify);
