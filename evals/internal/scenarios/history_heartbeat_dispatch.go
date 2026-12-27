@@ -80,7 +80,21 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			}
 		}
 	}
-	return verifyHeartbeatMetrics(ctx)
+	recheck := os.Getenv("WHN_RECHECK") == "1"
+	if recheck {
+		if err := verifyHeartbeatMetrics(ctx, false, false); err != nil {
+			return err
+		}
+		peer, err := setupNamespace(ctx, env.Cluster, "whn-recheck", false)
+		if err != nil {
+			return err
+		}
+		defer peer.Close()
+		if err := probeHeartbeatDelivery(ctx, peer, logs[0], true, ""); err != nil {
+			return err
+		}
+	}
+	return verifyHeartbeatMetrics(ctx, recheck, true)
 }
 
 func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool, fault string) error {
@@ -156,6 +170,38 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		case <-time.After(5 * time.Second):
 			return fmt.Errorf("missing eligible heartbeat notification")
 		}
+	}
+	if env.Namespace == "whn-recheck" {
+		logs, err := filepath.Glob(filepath.Join(filepath.Dir(logPath), "*-history-"+os.Getenv("HISTORY_IMPL")+".log"))
+		if err != nil || len(logs) != 1 {
+			return fmt.Errorf("expected one History log: %v %v", logs, err)
+		}
+		log, err := os.ReadFile(logs[0])
+		if err != nil {
+			return err
+		}
+		var reads []string
+		for _, line := range strings.Split(string(log), "\n") {
+			if percent, ok := strings.CutPrefix(line, "WHN_RECHECK "); ok {
+				reads = append(reads, percent)
+			}
+		}
+		if strings.Join(reads, ",") != "100,0" {
+			select {
+			case err := <-received:
+				fmt.Printf("recheck control poll returned: %v\n", err)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2500 * time.Millisecond):
+			}
+			matching, err := os.ReadFile(logPath)
+			if err != nil {
+				return err
+			}
+			sends := bytes.Count(matching, []byte("WHN_SEND "+control+" "))
+			return fmt.Errorf("before second signal: rollout reads=%v sends=%d, want [100 0] and zero sends", reads, sends)
+		}
+		fmt.Println("recheck=100,0 before_second_signal=true")
 	}
 	if err := probe.signal(ctx, run.GetRunID(), "second"); err != nil {
 		return err

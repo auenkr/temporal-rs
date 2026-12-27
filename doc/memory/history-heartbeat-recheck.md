@@ -43,3 +43,20 @@ not a deterministic timeout configuration change between spawn and poll.
 Keep the sender pick separate from the branch-only trigger. When combining
 with the metrics sender, put the veto before inflight and result accounting
 for dispatch; preserve the pre-build eligibility and capability checks.
+
+## Combined metrics candidate
+
+52078673490 queued for the isolated fix. On f940f2a4, d6225ec5 adapts
+51ea0439 to the metrics sender. Use this adaptation instead of applying both.
+The following fixture commit folds in f0134e508 without either push trigger.
+Select heartbeat_recheck=true on the manual caller. The two scripts extend
+the same Matching overlay; they instrument disjoint Rust files.
+
+Pinned Go SendWorkflowHeartbeatNotification returns before obtaining a metrics
+handler when rollout is withdrawn. TestSendWorkflowHeartbeatNotificationDisabled
+expects only GetConfig. Do not invent a disabled result or count unsupported.
+Require 14 starts and 14 completions both before and after withdrawal, rejecting
+even a balanced extra dispatch. Require two recheck signals and one first input
+but no recheck result or latency series. Report after the final scrape only;
+the three additional markers are independent of the 21-case output. No combined
+run yet. This checks exported counts, not transient gauge state.
