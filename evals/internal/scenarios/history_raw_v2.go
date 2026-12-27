@@ -179,7 +179,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		saved      []byte
 	}
 	probes := []probe{{version: "V1", start: 1, end: 5}, {version: "V2", start: 0, end: 6}}
-	read := func(test probe, histories *historyspb.VersionHistories, saved []byte, next int64, stopAtFirst bool) ([]byte, error) {
+	read := func(test probe, histories *historyspb.VersionHistories, saved []byte, next, stopBefore int64) ([]byte, error) {
 		conn, err := historyConn(ctx)
 		if err != nil {
 			return nil, err
@@ -221,7 +221,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			}
 			token := response.GetNextPageToken()
 			if len(token) == 0 {
-				if stopAtFirst || next != 6 {
+				if stopBefore != 0 || next != 6 {
 					return nil, fmt.Errorf("switch unexpected terminal at %d", next)
 				}
 				return nil, nil
@@ -230,10 +230,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			if proto.Unmarshal(token, cursor) != nil || !proto.Equal(cursor.VersionHistories, histories) || cursor.NamespaceId != ns || cursor.WorkflowId != execution.WorkflowId || cursor.RunId != execution.RunId || cursor.StartEventId != test.start || cursor.StartEventVersion != 0 || cursor.EndEventId != test.end || cursor.EndEventVersion != int64(index)*10 || len(cursor.PersistenceToken) == 0 || bytes.Equal(saved, token) {
 				return nil, fmt.Errorf("switch lost branch %d snapshot at %d", index, next)
 			}
-			if stopAtFirst {
-				if next != 3 {
-					return nil, fmt.Errorf("switch expected first batch [1,2], next %d", next)
-				}
+			if stopBefore != 0 && next == stopBefore {
 				return token, nil
 			}
 			saved = token
@@ -242,7 +239,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 	}
 	before := fixture.histories
 	for index, test := range probes {
-		saved, err := read(test, before, nil, 1, true)
+		saved, err := read(test, before, nil, 1, 3)
 		if err != nil {
 			return fmt.Errorf("%s first page: %w", test.version, err)
 		}
@@ -255,7 +252,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		return err
 	}
 	for _, test := range probes {
-		if _, err := read(test, fixture.histories, nil, 1, false); err != nil {
+		if _, err := read(test, fixture.histories, nil, 1, 0); err != nil {
 			return fmt.Errorf("%s fresh default on %s: %w", test.version, target, err)
 		}
 		if err := rejectRawSwitchCursors(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
@@ -264,11 +261,62 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		if err := rawTokenPrecedence(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
 			return fmt.Errorf("%s validation on %s: %w", test.version, target, err)
 		}
-		if _, err := read(test, before, test.saved, 3, false); err != nil {
+		if _, err := read(test, before, test.saved, 3, 0); err != nil {
 			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)
 		}
 		fmt.Printf("%s switch on %s: fresh branch %d events 1..5, saved branch %d events 3..5 exactly once\n", test.version, target, fixture.histories.CurrentVersionHistoryIndex, before.CurrentVersionHistoryIndex)
 	}
+	after := fixture.histories
+	type reader struct {
+		probe
+		snapshot *historyspb.VersionHistories
+	}
+	var readers []reader
+	for _, test := range probes {
+		readers = append(readers, reader{test, before})
+		fresh, err := read(test, after, nil, 1, 3)
+		if err != nil {
+			return fmt.Errorf("%s concurrent first page: %w", test.version, err)
+		}
+		test.saved = fresh
+		readers = append(readers, reader{test, after})
+	}
+	advance := func(next, stopBefore int64, restore bool) error {
+		start := make(chan struct{})
+		results := make(chan error, len(readers))
+		for index := range readers {
+			go func(stream *reader) {
+				<-start
+				token, err := read(stream.probe, stream.snapshot, stream.saved, next, stopBefore)
+				if err != nil {
+					err = fmt.Errorf("%s concurrent %s branch %d event %d: %w", target, stream.version, stream.snapshot.CurrentVersionHistoryIndex, next, err)
+				}
+				stream.saved = token
+				results <- err
+			}(&readers[index])
+		}
+		close(start)
+		var failure error
+		if restore {
+			failure = fixture.switchTo(after.CurrentVersionHistoryIndex)
+		}
+		for range readers {
+			if err := <-results; err != nil && failure == nil {
+				failure = err
+			}
+		}
+		return failure
+	}
+	if err := advance(3, 4, false); err != nil {
+		return err
+	}
+	if err := fixture.switchTo(before.CurrentVersionHistoryIndex); err != nil {
+		return err
+	}
+	if err := advance(4, 0, true); err != nil {
+		return err
+	}
+	fmt.Printf("concurrent raw on %s: V1/V2 branches %d and %d pinned across fork boundary and restore, four terminal streams\n", target, before.CurrentVersionHistoryIndex, after.CurrentVersionHistoryIndex)
 	return nil
 }
 
