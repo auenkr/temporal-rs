@@ -1420,3 +1420,45 @@ Rust serializes start acknowledgements without waiting for target completion.
 Deletion supports settled fixed-interval schedules only. This run does not
 test deletion during dispatch, large buffer overruns, missed actions outside
 the default catch-up window, or lost start replies.
+
+### M2 immediate replay and the Go Frontend channel
+
+At 32e22be08, run 52063446976 artifact 17958472669 shows Rust History
+rejoined at 05:59:46.351 UTC on December 27, 2026. Health and membership
+passed at 05:59:51.415. Go Frontend still logged refusals at 51.458 and
+51.507. Three peerless CreateSchedule attempts preceded one connected OK.
+Run 52060784186 had two. Both fail strict acceptance. The same symptom
+occurred on the Go baseline in 52062866629. Short restart control 52060628766
+passed all twelve first attempts. Health alone cannot establish that a
+separate process's cached gRPC channel has reconnected.
+
+Pinned Go caches internode connections by address. Its History pools delay
+close by 60s, sweep every 30s and cancel pending eviction on rejoin. The
+31s outage can therefore preserve the original channel through restart.
+The Go dialer uses exponential backoff with a 10s cap before jitter. The
+server's five-second stabilization period can end before the next dial.
+Peerless RPC errors alone do not count actual network dials.
+
+On 4ee668cd67e086aa134afb9e886001ee4823fa02 use history_trace=true,
+history=rust and all other services Go. The passive overlay logs Unix ns
+for TCP dial results, pool evictions, scheduler channel addresses and state.
+Compare launch and health timestamps with Frontend logs on the same runner.
+
+* [Default control](https://github.com/auenkr/temporal-rs/actions/runs/52068778786)
+  retained each channel through seven failed dials. The first successful
+  post-launch dial was +3.162s Go and +1.097s Rust. [Repeat](https://github.com/auenkr/temporal-rs/actions/runs/52071963661)
+  saw +3.252s and +4.235s. Both passed strict scheduler_unlimited. Neither
+  instrumented control reproduced a late dial, so the precise TCP timing
+  of earlier failures remains inferred.
+* [scheduler_reconnect](https://github.com/auenkr/temporal-rs/actions/runs/52068775866)
+  changes only history.connectionCloseDelay to 0s in the disposable config.
+  Go Frontend evicted the departed address on each side. New channels dialed
+  at +289ms Go and +131ms Rust. Health and membership passed at +5.298s and
+  +5.302s. Immediate CreateSchedule arrived on READY channels at +5.331s and
+  +5.337s respectively. Each public call had exactly one connected OK.
+  Both sides completed four targets and deletion held across tick five.
+
+Keep scheduler_unlimited as the default control. No extra sleep, retry,
+backoff reset or health change is used. Zero delay is for this single-host
+fixture with ownership caching disabled and no in-flight calls to drain.
+It relies on a pool sweep during absence and is not a production default.
