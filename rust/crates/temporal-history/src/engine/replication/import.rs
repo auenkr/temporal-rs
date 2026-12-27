@@ -2,7 +2,9 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use temporal_persistence::manager::execution::{UpdateWorkflowExecutionRequest, WorkflowMutableState};
+use temporal_persistence::manager::execution::{
+    UpdateWorkflowExecutionRequest, WorkflowMutableState,
+};
 use temporal_persistence::manager::history::AppendHistoryNodesRequest;
 use temporal_persistence::manager::history_branch::parse_history_branch;
 use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
@@ -78,7 +80,11 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
 }
 
 impl WorkflowApi {
-    fn suppress_import(&self, loser: &mut MutableState, winner: &MutableState) -> Result<TransactionPolicy> {
+    fn suppress_import(
+        &self,
+        loser: &mut MutableState,
+        winner: &MutableState,
+    ) -> Result<TransactionPolicy> {
         if !loser.is_running() {
             return Ok(TransactionPolicy::Passive);
         }
@@ -96,7 +102,9 @@ impl WorkflowApi {
         let details = Payloads {
             payloads: vec![Payload {
                 metadata: [("encoding".to_owned(), b"json/plain".to_vec().into())].into(),
-                data: format!(r#""terminated by version: {winner_version}""#).into_bytes().into(),
+                data: format!(r#""terminated by version: {winner_version}""#)
+                    .into_bytes()
+                    .into(),
                 ..Default::default()
             }],
         };
@@ -326,7 +334,8 @@ impl WorkflowApi {
                             let old = prior.state().expect("loaded");
                             if wins(&state, old)? {
                                 let old_policy = self.suppress_import(old, &state)?;
-                                let (change, events) = old.close_transaction_as_mutation(old_policy, None)?;
+                                let (change, events) =
+                                    old.close_transaction_as_mutation(old_policy, None)?;
                                 previous = events;
                                 mutation = Some(change);
                             } else {
@@ -336,7 +345,8 @@ impl WorkflowApi {
                         } else if !is_current {
                             return Err(Error::unavailable("import current run missing"));
                         }
-                        let (snapshot, events) = state.close_transaction_as_snapshot(policy, None)?;
+                        let (snapshot, events) =
+                            state.close_transaction_as_snapshot(policy, None)?;
                         shard
                             .conflict_resolve_workflow_execution(
                                 ConflictResolveWorkflowExecutionRequest {
@@ -373,19 +383,23 @@ impl WorkflowApi {
                     if wins(&state, old)? {
                         if old.is_running() {
                             let old_policy = self.suppress_import(old, &state)?;
-                            let (mutation, previous) = old.close_transaction_as_mutation(old_policy, None)?;
-                            let (snapshot, events) = state.close_transaction_as_snapshot(policy, None)?;
-                            shard.update_workflow_execution(UpdateWorkflowExecutionRequest {
-                                shard_id: shard.shard_id(),
-                                range_id: 0,
-                                archetype_id: workflow_archetype_id(),
-                                mode: UpdateWorkflowMode::UpdateCurrent,
-                                check_run_already_exists: true,
-                                update_workflow_mutation: mutation,
-                                update_workflow_events: previous,
-                                new_workflow_snapshot: Some(snapshot),
-                                new_workflow_events: events,
-                            }).await?;
+                            let (mutation, previous) =
+                                old.close_transaction_as_mutation(old_policy, None)?;
+                            let (snapshot, events) =
+                                state.close_transaction_as_snapshot(policy, None)?;
+                            shard
+                                .update_workflow_execution(UpdateWorkflowExecutionRequest {
+                                    shard_id: shard.shard_id(),
+                                    range_id: 0,
+                                    archetype_id: workflow_archetype_id(),
+                                    mode: UpdateWorkflowMode::UpdateCurrent,
+                                    check_run_already_exists: true,
+                                    update_workflow_mutation: mutation,
+                                    update_workflow_events: previous,
+                                    new_workflow_snapshot: Some(snapshot),
+                                    new_workflow_events: events,
+                                })
+                                .await?;
                             prior.notify();
                             lease.install(state)?;
                             lease.notify();
@@ -411,13 +425,7 @@ impl WorkflowApi {
                 check_run_already_exists: true,
             };
             lease
-                .persist(
-                    shard.as_ref(),
-                    write,
-                    policy,
-                    None,
-                    WriteEffects::default(),
-                )
+                .persist(shard.as_ref(), write, policy, None, WriteEffects::default())
                 .await?
                 .release()?;
             return Ok(Default::default());
