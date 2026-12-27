@@ -80,10 +80,19 @@ fn is_open(state: &MutableState, task: &Task) -> bool {
 }
 
 impl WorkflowApi {
+    pub fn is_standalone_pure_timer(task: &Task) -> bool {
+        matches!(task.kind, TaskKind::ChasmPure { archetype_id }
+            if archetype_id == crate::workflow::mutable_state::standalone::archetype())
+    }
+
     /// Whether the active cluster still has to do the work of the task, as far as this one knows.
     pub async fn waits_for_active_cluster(&self, task: &Task) -> Result<bool> {
         let shard = self.shard()?;
-        let archetype = workflow_archetype_id();
+        let archetype = if Self::is_standalone_pure_timer(task) {
+            crate::workflow::mutable_state::standalone::archetype()
+        } else {
+            workflow_archetype_id()
+        };
         let mut lease = match self.any_run(&shard, &task.workflow_key, archetype).await {
             Ok(lease) => lease,
             Err(error) if is_not_found(&error) => return Ok(false),

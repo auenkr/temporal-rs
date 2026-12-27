@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_dynamicconfig::{Collection, Global, Property, keys};
+use temporal_history::engine::WorkflowApi;
 use temporal_history::error::Error;
 use temporal_history::queues::{
     ActiveCluster, ActiveStandbyExecutor, DlqErrorRules, DlqOptions, DlqWriter, Executable,
@@ -269,6 +270,7 @@ impl Standby {
             TaskKind::ResetWorkflow { .. }
             | TaskKind::ReleaseLimiter { .. }
             | TaskKind::WorkerCommands { .. } => return Ok(()),
+            TaskKind::ChasmPure { .. } if WorkflowApi::is_standalone_pure_timer(task) => {}
             TaskKind::Chasm(_)
             | TaskKind::ChasmPure { .. }
             | TaskKind::StateMachineTimer { .. }
