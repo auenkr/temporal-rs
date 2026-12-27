@@ -257,7 +257,7 @@ jobs:
           test -z "$(gofmt -l ../evals/internal/scenarios/{legacy_dlq,replication_poll}.go)"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_poll}.rs
           test -z "$(gofmt -l ../evals/internal/scenarios/legacy_{dlq,sync}.go ../evals/cmd/evals/history_dlq_xdc.go)"
-          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_sync}.rs
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_sync}.rs crates/temporal-history/src/engine/replication/{activity_sync,state}.rs
       - name: Check HTTP gateway comparison formatting
         if: env.EVALS_SCENARIO == 'frontend_gateway'
         working-directory: rust
