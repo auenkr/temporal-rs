@@ -23,6 +23,9 @@ on:
       task_refresh:
         type: boolean
         default: false
+      delayed_rebuild:
+        type: boolean
+        default: false
       verify_child:
         type: boolean
         default: false
@@ -62,6 +65,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
+      VERIFY_DELAYED_REBUILD: ${{ inputs.delayed_rebuild }}
       EVALS_SCENARIO: ${{ inputs.task_validity && 'history_task_validity' || inputs.completion_order && 'history_completion_order' || inputs.record_child && 'history_record_child' || inputs.verify_child && 'history_verify_child' || inputs.task_refresh && 'history_task_refresh' || inputs.sticky_roundtrip && 'history_sticky_roundtrip' || inputs.sticky_loss && 'history_sticky_loss' || inputs.sticky_reset && 'history_sticky_reset' || inputs.mutable_poll && 'history_mutable_poll' || inputs.inspection && 'history_inspection' || inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
       DYNAMIC_CONFIG: ${{ inputs.mutable_poll && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
@@ -81,6 +85,9 @@ jobs:
         working-directory: evals
         run: |
           mkdir -p ../bin ../results
+          if [[ "$VERIFY_DELAYED_REBUILD" == true ]]; then
+            test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          fi
           go build -o ../bin/evals ./cmd/evals
       - name: Build pinned Go server and SQL tool
         working-directory: go

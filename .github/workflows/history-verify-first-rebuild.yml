@@ -1,0 +1,13 @@
+name: History delayed first task after rebuild and takeover
+on:
+  push:
+    branches: [t3/history-verify-first-rebuild]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      task_refresh: true
+      delayed_rebuild: true

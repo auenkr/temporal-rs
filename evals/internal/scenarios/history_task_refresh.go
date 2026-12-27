@@ -35,6 +35,9 @@ func historyTaskRefresh(ctx context.Context, env *Env) error {
 		return err
 	}
 	ns := namespace.GetNamespaceInfo().GetId()
+	if os.Getenv("VERIFY_DELAYED_REBUILD") == "true" {
+		return verifyDelayedRebuild(ctx, env, ns)
+	}
 	id := "refresh-" + uuid.NewString()
 	if _, err := chainSQL(ctx, id, `CREATE TABLE eval_refresh_tasks (data bytea NOT NULL);
 CREATE FUNCTION eval_capture_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
