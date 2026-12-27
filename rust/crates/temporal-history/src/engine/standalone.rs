@@ -403,7 +403,9 @@ impl WorkflowApi {
                     if prior.execution_state().state() != WorkflowExecutionState::Zombie
                         || !matches!(
                             snapshot.execution_state.as_ref().map(|s| s.state()),
-                            Some(WorkflowExecutionState::Running | WorkflowExecutionState::Completed)
+                            Some(
+                                WorkflowExecutionState::Running | WorkflowExecutionState::Completed
+                            )
                         )
                         || local.is_empty()
                         || local.iter().any(|v| check_staleness(history, v).is_err())
