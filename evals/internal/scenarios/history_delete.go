@@ -12,11 +12,14 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -175,5 +178,121 @@ func historyDelete(ctx context.Context, env *Env) error {
 	if err != nil {
 		return err
 	}
-	return deleteTyped(chasm.GenerateTypeID("scheduler.scheduler"), "scheduler")
+	if err := deleteTyped(chasm.GenerateTypeID("scheduler.scheduler"), "scheduler"); err != nil {
+		return err
+	}
+	force := func(execution *commonpb.WorkflowExecution, archetype uint32, warning string) error {
+		response, err := history.ForceDeleteWorkflowExecution(ctx, &historyservice.ForceDeleteWorkflowExecutionRequest{NamespaceId: ns, ArchetypeId: archetype, Request: &adminservice.DeleteWorkflowExecutionRequest{Execution: execution}})
+		if err != nil {
+			return err
+		}
+		if response.Response == nil || (warning == "" && len(response.Response.Warnings) != 0) || (warning != "" && (len(response.Response.Warnings) != 1 || response.Response.Warnings[0] != warning)) {
+			return fmt.Errorf("force delete: got %v want warning %q", response, warning)
+		}
+		fmt.Printf("force delete %s warning=%q\n", execution, warning)
+		return nil
+	}
+	branches := make(map[string]string)
+	branch := func(execution *commonpb.WorkflowExecution, present bool) error {
+		if present {
+			state, err := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution})
+			if err != nil {
+				return err
+			}
+			var token persistencespb.HistoryBranch
+			if err := proto.Unmarshal(state.CurrentBranchToken, &token); err != nil || token.TreeId != execution.RunId || token.BranchId == "" {
+				return fmt.Errorf("bad branch token %v: %v", &token, err)
+			}
+			branches[execution.RunId] = token.BranchId
+		}
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "run="+execution.RunId, "-v", "branch="+branches[execution.RunId])
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT EXISTS(SELECT FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') AND branch_id=decode(replace(:'branch','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex')),EXISTS(SELECT FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
+		out, err := cmd.CombinedOutput()
+		want := "f|f|0|f"
+		if present {
+			want = "t|t|1|t"
+		}
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			return fmt.Errorf("history %s got %q want %s: %v", execution, out, want, err)
+		}
+		fmt.Printf("history tree and nodes %s branch=%s presence and total=%s", execution.RunId, branches[execution.RunId], out)
+		return nil
+	}
+	old, err := start(true)
+	if err != nil {
+		return err
+	}
+	successor, err := env.startID(ctx, old.WorkflowId, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	active := &commonpb.WorkflowExecution{WorkflowId: old.WorkflowId, RunId: successor.GetRunID()}
+	if err := eventually(ctx, 30*time.Second, func() error { return rows(active, "1|1", "1") }); err != nil {
+		return err
+	}
+	if err := rows(old, "1|0", "1"); err != nil {
+		return err
+	}
+	current := &commonpb.WorkflowExecution{WorkflowId: old.WorkflowId}
+	for _, execution := range []*commonpb.WorkflowExecution{old, active} {
+		if err := branch(execution, true); err != nil {
+			return err
+		}
+		read := &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution}
+		if _, err := history.GetMutableState(ctx, read); err != nil {
+			return err
+		}
+		selected := execution
+		if execution == active {
+			selected = current
+		}
+		if err := force(selected, 0, ""); err != nil {
+			return err
+		}
+		if err := rows(execution, "0|0", "0"); err != nil {
+			return err
+		}
+		if err := branch(execution, false); err != nil {
+			return err
+		}
+		if _, err := history.GetMutableState(ctx, read); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("cached after force delete: %v", err)
+		}
+		warning := fmt.Sprintf("Unable to load mutable state. Skipping workflow history deletion.. Error: workflow execution not found for workflow ID %q and run ID %q", execution.WorkflowId, execution.RunId)
+		if err := force(execution, arch, warning); err != nil {
+			return err
+		}
+		if execution == old {
+			if err := rows(active, "1|1", "1"); err != nil {
+				return err
+			}
+		}
+	}
+	if err := force(current, 0, ""); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("current retry: %v", err)
+	}
+	if err := ReserveAndCommitSlot(ctx, ns, keep.WorkflowId, uuid.NewString(), nil); err != nil {
+		return err
+	}
+	if err := typedRows(limiter, "1|2"); err != nil {
+		return err
+	}
+	typed := &commonpb.WorkflowExecution{WorkflowId: keep.WorkflowId}
+	if err := force(typed, limiter, ""); err != nil {
+		return err
+	}
+	if err := typedRows(limiter, "0|1"); err != nil {
+		return err
+	}
+	if err := force(typed, limiter, ""); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("limiter retry: %v", err)
+	}
+	if _, err := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: keep}); err != nil {
+		return err
+	}
+	if err := branch(keep, true); err != nil {
+		return err
+	}
+	return rows(keep, "1|1", "1")
 }

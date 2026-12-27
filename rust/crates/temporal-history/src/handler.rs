@@ -194,6 +194,10 @@ macro_rules! workflow_methods {
                 self.remove_visibility(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
             }
 
+            async fn force_delete_workflow_execution(&self, request: Request<ForceDeleteWorkflowExecutionRequest>) -> std::result::Result<Response<ForceDeleteWorkflowExecutionResponse>, Status> {
+                self.force_delete(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
+            }
+
             async fn delete_execution(&self, request: Request<DeleteExecutionRequest>) -> std::result::Result<Response<DeleteExecutionResponse>, Status> {
                 self.deep.observe("DeleteExecutionRequest", false, async {
                     self.remove_execution(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))

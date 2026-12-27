@@ -57,6 +57,99 @@ fn with_id(task: &Task, id: i64, kind: TaskKind) -> Task {
 }
 
 impl WorkflowApi {
+    pub(crate) async fn force_delete_execution(
+        &self,
+        namespace_id: String,
+        execution: WorkflowExecution,
+        archetype_id: u32,
+        visibility: &dyn VisibilityManager,
+    ) -> Result<Vec<String>> {
+        use crate::time::{add, from_proto_duration, from_proto_timestamp};
+        use temporal_persistence::types::WorkflowKeyRequest;
+
+        let shard = self.shard()?;
+        let manager = &shard.services().execution_manager;
+        let mut run = WorkflowKeyRequest {
+            shard_id: shard.shard_id(),
+            namespace_id,
+            workflow_id: execution.workflow_id,
+            run_id: execution.run_id,
+            archetype_id: archetype(archetype_id),
+        };
+        if run.run_id.is_empty() {
+            run.run_id = manager.get_current_execution(&run).await?.run_id;
+        }
+        let target = WorkflowKey::new(
+            run.namespace_id.clone(),
+            run.workflow_id.clone(),
+            run.run_id.clone(),
+        );
+        let mut lease = self
+            .cache
+            .acquire_run(shard.as_ref(), target, run.archetype_id, Priority::High)
+            .await?;
+        lease.clear();
+        let mut warnings = Vec::new();
+        let mut branches = Vec::new();
+        let mut deletion = DeleteWorkflowExecutionRequest {
+            namespace_id: run.namespace_id.clone(),
+            workflow_id: run.workflow_id.clone(),
+            run_id: run.run_id.clone(),
+            task_id: i64::MAX,
+            start_time: ZERO,
+            create_time: None,
+            close_time: None,
+            is_retention_delete: false,
+        };
+        match manager.get_workflow_execution(&run).await {
+            Ok(record) => {
+                let info = &record.state.execution_info;
+                if let Some(histories) = &info.version_histories {
+                    for history in &histories.histories {
+                        if !history.branch_token.is_empty() {
+                            branches.push(history.branch_token.to_vec());
+                        }
+                    }
+                }
+                let start = from_proto_timestamp(record.state.execution_state.start_time.as_ref());
+                let skipped = info
+                    .time_skipping_info
+                    .as_ref()
+                    .and_then(|info| info.initial_skipped_duration.as_ref());
+                deletion.start_time = start;
+                deletion.create_time =
+                    (start != ZERO).then(|| add(start, -from_proto_duration(skipped)));
+                let close = time_value(info.close_time.as_ref());
+                deletion.close_time = (close > EPOCH).then_some(close);
+            }
+            Err(error) => warnings.push(format!(
+                "Unable to load mutable state. Skipping workflow history deletion.. Error: {error}"
+            )),
+        }
+        manager.delete_current_workflow_execution(&run).await?;
+        manager.delete_workflow_execution(&run).await?;
+        for branch_token in branches {
+            let request = DeleteHistoryBranchRequest {
+                shard_id: run.shard_id,
+                branch_token,
+            };
+            if let Err(error) = manager.delete_history_branch(&request).await {
+                let token = request
+                    .branch_token
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                warnings.push(format!(
+                    "Failed to delete history branch, skip. BranchToken: [{token}], Error: {error}"
+                ));
+            }
+        }
+        visibility.delete_workflow_execution(&deletion).await?;
+        lease.release()?;
+        Ok(warnings)
+    }
+
     pub(super) async fn any_run(
         &self,
         shard: &Arc<dyn ShardContext>,
