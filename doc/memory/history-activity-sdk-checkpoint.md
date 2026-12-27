@@ -6,4 +6,4 @@ Two separate activity-only SDK workers use `activity.RecordHeartbeat`. Observe e
 
 Reset with pause retained and no heartbeat reset. The replacement must receive `original` via SDK heartbeat details as attempt one before writing `replacement`. After that worker stops, swap History to Go, check the paused checkpoint again, unpause without reset and require a third SDK worker's completed result to decode to `2:replacement`. The explicit second pause holds the retry through takeover. The all-Go and Rust History legs compare four invariant observations. Both final reads are under Go, not a claim about a Rust-owned final retry or concurrent shutdown safety.
 
-Prepared on `233a1174` with CI skipped. No execution result yet.
+Submitted once from `d18c2584310fda3401508ff48d4a5654b821b1f7` on `233a1174`. The two `stopped=` records are printed by the caller only after the writer helper returns through its deferred SDK Stop call. The last record follows decoding the stored activity completion result, not just a mutable-state read. Actions results pending on both legs.
