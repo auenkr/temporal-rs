@@ -4,7 +4,10 @@ set -euo pipefail
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=history_activity_failure_limits
 records=28
-if [[ ${1:-} == expiration ]]; then
+if [[ ${1:-} == overdue ]]; then
+  export EVALS_SCENARIO=history_activity_overdue
+  records=4
+elif [[ ${1:-} == expiration ]]; then
   export EVALS_SCENARIO=history_activity_expiration
   records=14
 elif [[ ${1:-} == final ]]; then
@@ -50,6 +53,9 @@ for side in go rust; do
       .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
   ' "$dir/$side.json"
   expected=go
+  if [[ ${1:-} == overdue ]]; then
+    expected="$side go"
+  fi
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
   if [[ $actual != "$expected" ]]; then
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
