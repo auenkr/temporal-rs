@@ -38,7 +38,8 @@ impl SchedulerService for HistoryHandler {
         request: Request<pb::MigrateToWorkflowRequest>,
     ) -> Result<Response<pb::MigrateToWorkflowResponse>, Status> {
         let req = request.into_inner();
-        self.scheduler_reservation(&req.namespace_id, &req.schedule_id, Operation::Reverse).await?;
+        self.scheduler_reservation(&req.namespace_id, &req.schedule_id, Operation::Reverse)
+            .await?;
         Ok(Response::new(pb::MigrateToWorkflowResponse {}))
     }
 

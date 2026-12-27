@@ -45,7 +45,10 @@ pub fn library() -> Library {
         buffer::Process,
     ));
     library
-        .task(crate::task::TaskType::side_effect("migrateToWorkflow", reverse::Export))
+        .task(crate::task::TaskType::side_effect(
+            "migrateToWorkflow",
+            reverse::Export,
+        ))
         .task(crate::task::TaskType::side_effect(
             "execute",
             active::Execute,
