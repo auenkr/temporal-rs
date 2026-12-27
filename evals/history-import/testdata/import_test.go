@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,7 +77,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	interrupted := os.Getenv("INTERRUPTED_IMPORT") == "true"
+	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
+	interrupted := lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -170,6 +172,89 @@ func TestHistoryImport(t *testing.T) {
 			request.Token = resp.Token
 		}
 		stage(0, 2, true, 4, "0|2")
+		if lost {
+			drop := func(rows string, applied bool) {
+				t.Helper()
+				old := bytes.Clone(request.Token)
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				check(err)
+				relay := &importRelay{incoming: make(chan *historyservice.ImportWorkflowExecutionRequest)}
+				server := grpc.NewServer()
+				historyservice.RegisterHistoryServiceServer(server, relay)
+				defer server.Stop()
+				go server.Serve(listener)
+				conn, err := grpc.NewClient("passthrough:///"+listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+				check(err)
+				defer conn.Close()
+				attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					resp, err := historyservice.NewHistoryServiceClient(conn).ImportWorkflowExecution(attempt, request)
+					if resp != nil {
+						err = fmt.Errorf("unexpected downstream reply %v", resp)
+					}
+					done <- err
+				}()
+				select {
+				case incoming := <-relay.incoming:
+					if !proto.Equal(incoming, request) {
+						t.Fatal("relay changed request")
+					}
+					resp, err := host.ImportWorkflowExecution(attempt, incoming)
+					check(err)
+					if resp.EventsApplied != applied || (len(resp.Token) > 0) != applied {
+						t.Fatalf("unexpected upstream response %v", resp)
+					}
+				case err := <-done:
+					t.Fatalf("premature client exit %v", err)
+				}
+				verify(rows)
+				t.Logf("upstream OK, SQL %s visible before relay shutdown", rows)
+				server.Stop()
+				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(old, request.Token) {
+					t.Fatalf("expected lost reply and unchanged token: %v", err)
+				}
+				t.Log("downstream Unavailable with original token")
+			}
+			snapshot := func() string {
+				cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+				cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+				cmd.Stdin = strings.NewReader(`SELECT db_record_version,next_event_id,e.last_write_version,md5(e.data),md5(e.state) FROM executions e JOIN current_executions c ON e.run_id=c.run_id WHERE c.workflow_id=:'wid' AND c.last_write_version=1 AND e.run_id=uuid_send(:'rid'::uuid);
+SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("snapshot %v %s", err, out)
+				}
+				t.Logf("stored %s", out)
+				return string(out)
+			}
+			request.HistoryBatches = raw.HistoryBatches[2:]
+			drop("0|4", true)
+			crash(second)
+			stage(2, 4, true, 6, "0|6")
+			request.HistoryBatches = nil
+			drop("1|6", false)
+			before := snapshot()
+			crash(first)
+			_, err := host.ImportWorkflowExecution(ctx, request)
+			if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
+				t.Fatalf("cold commit replay %v", err)
+			}
+			crash(second)
+			got := read(target)
+			if !strings.HasPrefix(before, "1|6|1|") || !strings.Contains(before, "\n1,3,4,4,5,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+				t.Fatalf("unexpected durable state %s logical nodes %v", before, got.HistoryNodeIds)
+			}
+			for i, batch := range got.HistoryBatches {
+				if !proto.Equal(batch, raw.HistoryBatches[i]) {
+					t.Fatalf("cold batch %d changed", i)
+				}
+			}
+			verify("1|6")
+			t.Logf("lost responses %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
+			return
+		}
 		crash(second)
 		stage(1, 2, false, 4, "0|2")
 		request.HistoryBatches = raw.HistoryBatches[3:]
@@ -1099,4 +1184,20 @@ func TestHistoryImport(t *testing.T) {
 		}
 	}
 	t.Logf("%s retries -> %s passive retained original events", first, second)
+}
+
+// The test forwards the received request to History and stops the relay
+// after observing the SQL commit. Never send the upstream reply downstream.
+type importRelay struct {
+	historyservice.UnimplementedHistoryServiceServer
+	incoming chan *historyservice.ImportWorkflowExecutionRequest
+}
+
+func (r *importRelay) ImportWorkflowExecution(ctx context.Context, req *historyservice.ImportWorkflowExecutionRequest) (*historyservice.ImportWorkflowExecutionResponse, error) {
+	select {
+	case r.incoming <- req:
+	case <-ctx.Done():
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
 }

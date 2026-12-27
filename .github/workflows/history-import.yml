@@ -78,6 +78,8 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          LOST_IMPORT_RESPONSE=true RESULTS="$RESULTS/lost" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/lost.log"
+          grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/lost.log"
           INTERRUPTED_IMPORT=true RESULTS="$RESULTS/interrupted" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/interrupted.log"
           grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/interrupted.log"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
