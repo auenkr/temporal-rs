@@ -100,7 +100,7 @@ func TestFirstReverseRead(t *testing.T) {
 		Code, Message       string
 		StartUS, EndUS      int64
 		Exact               bool
-	ReadyUTC            string
+		ReadyUTC            string
 	}
 	from := first
 	for round, to := range []string{second, first, second} {
