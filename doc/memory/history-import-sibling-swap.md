@@ -5,7 +5,7 @@ Base `8e12fb2f8`, pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
 breaks equal event-ID ties by shorter version history. With the root ending
 at (4,1) and the first fork [(3,1),(5,11)], incoming [(3,1),(5,21)] shares
 event 3 with both. The shorter root should supply the second fork, not the
-active v11 child. This is a source expectation pending paired results.
+active v11 child. The pinned Go control confirmed this layout.
 
 A stages through 3; B extends through 4; A replaces 4–5 at v11. B replays
 that suffix and replaces 4–5 at v21. Require three distinct branches with
@@ -16,3 +16,14 @@ restarts and reads the root and both children, including exact raw batches,
 tokens, node IDs and SQL next/write versions 6/21/21. All four owner pairs
 use direct History calls and Go peers. No concurrent writers or published
 execution divergence are exercised.
+
+Baseline `f0bae2368`, Actions `52152580503`: Go→Go passed (`161266722249`).
+Rust→Rust (`161266721858`) and Go→Rust (`161266722310`) failed at line 536
+with `Unimplemented: divergent import continuation`. Rust→Go (`161266722658`)
+failed on replay at line 563 with `InvalidArgument: Invalid import token`.
+The former required the current branch for a staged fork; the latter assumed
+every child descended from the immediately preceding branch. The candidate
+uses the selected parent for forks and recomputes it from earlier histories
+for each staged child, checking distinct IDs, physical ranges and version
+prefixes. Ordinary continuation still requires the current branch. The
+three-history bound is unchanged. Candidate verification pending.
