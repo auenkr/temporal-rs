@@ -24,7 +24,11 @@ import (
 
 // Only the disposable PostgreSQL handoff fixture uses this independent read path.
 func repairRows(ctx context.Context, ns string, run client.WorkflowRun, sql string) (string, error) {
-	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
+	return executionRows(ctx, ns, run.GetID(), run.GetRunID(), sql)
+}
+
+func executionRows(ctx context.Context, ns, wid, rid, sql string) (string, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+wid, "-v", "rid="+rid)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(sql)
 	out, err := cmd.CombinedOutput()
@@ -69,6 +73,9 @@ func historyRepair(ctx context.Context, env *Env, svc h.HistoryServiceClient, ns
 		if status.Code(err) != codes.InvalidArgument {
 			return fmt.Errorf("invalid migration: %v", err)
 		}
+	}
+	if err := syncLimiter(ctx, svc, ns, closed); err != nil {
+		return fmt.Errorf("limiter sync: %w", err)
 	}
 	if err := exerciseRepair(ctx, svc, ns, closed, true); err != nil {
 		return fmt.Errorf("completed repair: %w", err)

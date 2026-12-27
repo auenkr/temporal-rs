@@ -16,12 +16,13 @@ impl WorkflowApi {
         &self,
         req: api::SyncWorkflowStateRequest,
     ) -> Result<api::SyncWorkflowStateResponse> {
-        if ![0, workflow_archetype_id()].contains(&req.archetype_id) {
-            return Err(Error::NotPorted("sync standalone components"));
-        }
         let key = key(req.namespace_id, req.execution)?;
         let shard = self.shard()?;
-        let mut lease = self.located(&shard, key.clone(), None).await?;
+        let mut lease = if [0, workflow_archetype_id()].contains(&req.archetype_id) {
+            self.located(&shard, key.clone(), None).await?
+        } else {
+            self.any_run(&shard, &key, req.archetype_id).await?
+        };
         if lease.state().expect("loaded").has_buffered_events() {
             return Err(ServiceError::workflow_not_ready("workflow has buffered events").into());
         }
