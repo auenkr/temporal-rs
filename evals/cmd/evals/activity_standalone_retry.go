@@ -148,13 +148,18 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := stale(second.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 		return err
 	}
-	quiet, stop := context.WithTimeout(ctx, 4*time.Second)
+	quiet, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
+	window := time.AfterFunc(5*time.Second, stop)
+	defer window.Stop()
 	for quiet.Err() == nil {
 		extra, err := client.PollActivityTaskQueue(quiet, poll)
-		if len(extra.GetTaskToken()) != 0 || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
+		if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
 			return fmt.Errorf("duplicate poll: %v %v", extra, err)
 		}
+	}
+	if ctx.Err() != nil || quiet.Err() != context.Canceled {
+		return fmt.Errorf("duplicate observation interrupted: %v", quiet.Err())
 	}
 	after, err := standaloneRows(ctx, "global_active", run)
 	if err != nil || rows != after {

@@ -44,9 +44,7 @@ impl MutableState {
             },
             archetype(),
         );
-        let metadata = &self.chasm_nodes[""].metadata;
-        reference.execution_last_update = metadata.last_update_versioned_transition;
-        reference.component_initial = metadata.initial_versioned_transition;
+        reference.execution_last_update = self.current_versioned_transition().copied();
         Ok(Some(AddActivityTaskRequest {
             namespace_id: key.namespace_id,
             schedule_to_start_timeout: root.schedule_to_start_timeout,
@@ -169,7 +167,7 @@ impl MutableState {
                 } else {
                     a::DispatchReason::Immediate
                 } as i32,
-                ..Default::default()
+                start_delay_bucket: a::StartDelayBucket::None as i32,
             })
             .into(),
         );
