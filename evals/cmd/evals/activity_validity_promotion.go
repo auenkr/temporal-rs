@@ -81,7 +81,7 @@ func rejectFormerPickup(ctx context.Context, former hs.HistoryServiceClient, req
 	return nil
 }
 
-func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID) error {
+func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID, beforeReplay func(string) error) error {
 	other := proto.Clone(req).(*hs.RecordActivityTaskStartedRequest)
 	other.RequestId = uuid.NewString()
 	other.PollRequest.Identity = "competing-worker"
@@ -148,6 +148,9 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	fmt.Printf("pickup race execution version=%d to %d\n", base, committed)
 	if err != nil || committed != base+1 {
 		return fmt.Errorf("expected exactly one persisted start: %v", err)
+	}
+	if err := beforeReplay(before); err != nil {
+		return err
 	}
 	replay, err := client.RecordActivityTaskStarted(ctx, req)
 	fmt.Printf("promoted replay run=%s attempt=%d start=%v err=%v\n", replay.GetActivityRunId(), replay.GetAttempt(), replay.GetStartedTime(), err)

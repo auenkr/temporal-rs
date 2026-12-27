@@ -258,7 +258,26 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 			return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
 		}
 		if pickup != nil {
-			if err := promotedPickup(ctx, clients[1], pickup, run); err != nil {
+			beforeReplay := func(committed string) error {
+				if os.Getenv("VALIDITY_SWAP") != "true" {
+					return nil
+				}
+				if err := swapPickupHistory(ctx, standby); err != nil {
+					return err
+				}
+				rows, err := read(attempt, enums.PENDING_ACTIVITY_STATE_STARTED)
+				if err != nil || rows != committed {
+					return fmt.Errorf("History replacement changed stored start: %v", err)
+				}
+				if err := check(1, "replacement-before-replay", codes.OK, false, ""); err != nil {
+					return err
+				}
+				if rows, err := standaloneRows(ctx, "global_standby", run); err != nil || rows != committed {
+					return fmt.Errorf("replacement validation changed stored start: %v", err)
+				}
+				return nil
+			}
+			if err := promotedPickup(ctx, clients[1], pickup, run, beforeReplay); err != nil {
 				return err
 			}
 			if _, err := read(attempt, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
