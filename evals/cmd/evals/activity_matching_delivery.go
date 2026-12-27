@@ -77,8 +77,11 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	from, to := "go", "go"
 	switch os.Getenv("PICKUP_DELIVERY") {
-	case "delivery-queued-go", "delivery-queued-rust":
+	case "delivery-queued-go", "delivery-queued-rust", "delivery-queued-go-rust":
 		from = strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-queued-")
+		if from == "go-rust" {
+			from, to = "go", "rust"
+		}
 		if err := deliveryOwner(ctx, cell, "go", from, "delivery-queued"); err != nil {
 			return err
 		}
@@ -116,9 +119,9 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 				fmt.Printf("queued version=%d transition=%v dispatch=%v\n", version, meta.GetLastUpdateVersionedTransition(), meta.GetComponentAttributes().GetSideEffectTasks())
 			}
 		}
-		pending, err := validityTask(ctx, q.Name, 2)
-		if after != before || err != nil || !proto.Equal(pending, queued) {
-			return fmt.Errorf("queued takeover changed state rowsEqual=%t queueEqual=%t err=%v", after == before, proto.Equal(pending, queued), err)
+		pending, err := queuedValidityTask(ctx, q.Name, 2, queued)
+		if after != before || err != nil || pending == nil {
+			return fmt.Errorf("queued takeover changed state rowsEqual=%t queueEqual=%t err=%v", after == before, pending != nil, err)
 		}
 	case "delivery-go":
 	case "delivery-go-rust":
@@ -199,6 +202,12 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	if t.Attempt != 3 {
 		return fmt.Errorf("unexpected delivered attempt %d", t.Attempt)
+	}
+	if strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-queued-") {
+		// One timeout and one start, with no intervening dispatch write.
+		if delivered, err := pickupVersion(rows); err != nil || delivered != v+2 {
+			return fmt.Errorf("timeout delivery version %d to %d: %v", v, delivered, err)
+		}
 	}
 	var current activity.ActivityAttemptState
 	for _, row := range strings.Fields(rows) {

@@ -202,7 +202,9 @@ impl Background {
                 if chasm.category == Category::TIMER
                     && WorkflowApi::is_standalone_dispatch(task) =>
             {
-                api.process_standalone_timer(task).await?
+                if let Some(request) = api.prepare_standalone_dispatch(task).await? {
+                    dispatch::activity_task(api, self.matching.as_ref(), request).await?;
+                }
             }
             TaskKind::ChasmPure { .. } => api.process_chasm_timer(task).await?,
             TaskKind::WorkflowRunTimeout { .. } => api.time_out_run(task).await?,

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [queued-go, queued-rust]
+        direction: [queued-go, queued-rust, queued-go-rust]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

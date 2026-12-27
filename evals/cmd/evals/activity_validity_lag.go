@@ -40,6 +40,10 @@ type validityGate struct {
 
 // Read the exact queued retry, without polling it or synthesizing a transition.
 func validityTask(ctx context.Context, queue string, stamp int32) (*pb.TaskInfo, error) {
+	return queuedValidityTask(ctx, queue, stamp, nil)
+}
+
+func queuedValidityTask(ctx context.Context, queue string, stamp int32, original *pb.TaskInfo) (*pb.TaskInfo, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-At", "-v", "queue="+queue)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data,task_id FROM tasks UNION ALL SELECT task_queue_id,data,task_id FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0;`)
@@ -58,7 +62,10 @@ func validityTask(ctx context.Context, queue string, stamp int32) (*pb.TaskInfo,
 		}
 		stamps = append(stamps, task.Data.Stamp)
 		if task.Data.Stamp == stamp {
-			if match != nil {
+			if original != nil && !bytes.Equal(original.ComponentRef, task.Data.ComponentRef) {
+				return nil, fmt.Errorf("replayed retry changed reference")
+			}
+			if match != nil && original == nil {
 				return nil, fmt.Errorf("duplicate queued retry stamp %d", stamp)
 			}
 			match = task.Data
