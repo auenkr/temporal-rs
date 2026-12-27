@@ -1,7 +1,7 @@
-name: History activity failure namespace limits
+name: History activity timeout retention and explicit cause
 on:
   push:
-    branches: [t3/history-activity-enabled-final-limits]
+    branches: [t3/history-activity-timeout-retention]
 permissions:
   contents: read
 jobs:
@@ -51,22 +51,17 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
-      - name: Compare stored failures across namespaces and Go takeover
-        working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh
-      - name: Compare final failures before and after Go takeover
+      - name: Compare explicit worker causes before and after Go takeover
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh final
-      - name: Compare paused maximum attempts and unpause across Go takeover
+      - name: Compare terminal heartbeat timeouts and retained prior causes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh paused
-      - name: Compare enabled retry stamps against default paused controls
-        working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh enabled
+        run: bash scripts/history-activity-failure-limits.sh timeout
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failure-limits
+          name: history-activity-timeout-retention
           path: |
             results/revision.txt
             results/*/config.yaml

@@ -60,3 +60,40 @@ paired Actions coverage should check:
 3. Finish on the original owner and reread on Go; separately swap before
    starting the final attempt to avoid racing the ownership change against
    a live heartbeat deadline. Check empty pending state and one workflow task.
+
+## Prepared comparison, not executed
+
+`t3/history-activity-timeout-retention` prepares items 1 and 3 above in one
+build with two isolated pairs. `history_activity_final_failure` now submits a
+distinct worker cause. `history_activity_timeout_retention` schedules a five
+second heartbeat deadline, fails attempt 1 explicitly, then heartbeats on
+attempt 2 and lets the timer fire. Compare the full two-payload heartbeat
+(4608 data bytes plus a tail and metadata), server timeout, retained cause,
+deferred start, retry state, event links and database state. Both selectors
+require 12 observations per leg: four pending, two pending rereads on Go and
+six terminal reads. The second pair runs even if the first comparison fails
+after a successful build. Artifact `history-activity-timeout-retention`.
+The reverse direction in item 2 remains untested. No new production edits.
+CI skipped pending the separate four-pair run; no pass inferred.
+
+## Reachability of the retry-error discrepancy
+
+Source inspection of the pinned production Go implementations found no
+supported request that directly induces this error with consistent state:
+
+- `executeActivityTimeoutTask` rejects non-running executions before the loop,
+  then looks up each pending activity under the workflow lock. The single-timer
+  helper skips stale attempts. `checkMutability` only rejects a non-running run.
+- `MutableStateImpl.UpdateActivity` can reject a missing ID, a failing updater
+  or a pause change requiring a search-attribute update. Both retry updaters
+  operate on the just-looked-up ID, return nil and do not toggle pause.
+  `ActivityMatchWorkflowRules` logs match/pause errors separately, not as
+  `RetryActivity` errors. The concrete `TaskGeneratorImpl.GenerateActivityRetryTasks`
+  enqueues a task and returns nil.
+- Backoff exhaustion, cancellation, nonretryable failures and deadline expiry
+  return retry states, not errors. Byte-limit overflow chooses a failure value.
+  Persistence errors after timer processing are outside this suppression site.
+
+This is not proof for corrupt state, alternate implementations or injected
+faults. Keep error-path tests separate from byte-limit comparisons. No basis
+to change Rust error propagation without a demonstrated runtime difference.

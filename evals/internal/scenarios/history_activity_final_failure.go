@@ -15,6 +15,8 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	history "go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/failure"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -23,9 +25,15 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-var HistoryActivityFinalFailure = Scenario{Name: "history_activity_final_failure", Once: true, Run: runFinalFailures}
+var HistoryActivityFinalFailure = Scenario{Name: "history_activity_final_failure", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return runFinalFailures(ctx, env, nil)
+}}
 
-func runFinalFailures(ctx context.Context, env *Env) error {
+var HistoryActivityTimeoutRetention = Scenario{Name: "history_activity_timeout_retention", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return runFinalFailures(ctx, env, durationpb.New(5*time.Second))
+}}
+
+func runFinalFailures(ctx context.Context, env *Env, heartbeat *durationpb.Duration) error {
 	limited, err := setupNamespace(ctx, env.Cluster, "failure-limited", false)
 	if err != nil {
 		return err
@@ -45,7 +53,7 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 			}
 			probe := failureLimitProbe{pausedWorkflow{workflow, run.GetRunID()}, fmt.Sprintf("%s-%d", owner, size), make(map[string]*failurepb.Failure)}
 			policy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
-			if err := probe.failAttempts(ctx, []int{size}, 512, size > 768, policy); err != nil {
+			if err := probe.failAttemptsWithHeartbeat(ctx, []int{size}, 512, size > 768, policy, heartbeat); err != nil {
 				return fmt.Errorf("%s: %w", probe.label, err)
 			}
 			probes = append(probes, probe)
@@ -54,9 +62,17 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 	if err := checkFailureLimits(ctx, probes, false); err != nil {
 		return err
 	}
-	terminal := &failurepb.Failure{Message: strings.Repeat("final", 200), Source: "worker", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+	terminal := &failurepb.Failure{Message: strings.Repeat("final", 200), Source: "worker", Cause: &failurepb.Failure{Message: "worker-supplied cause"}, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
 		ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retry"},
 	}}
+	if heartbeat != nil {
+		kind := enumspb.TIMEOUT_TYPE_HEARTBEAT
+		terminal = failure.NewTimeoutFailure(fmt.Sprintf(common.FailureReasonActivityTimeout, kind.String()), kind)
+		terminal.GetTimeoutFailureInfo().LastHeartbeatDetails = &commonpb.Payloads{Payloads: []*commonpb.Payload{
+			{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(strings.Repeat("heartbeat", 512))},
+			{Data: []byte("tail")},
+		}}
+	}
 	for _, takeover := range []bool{false, true} {
 		pending := probes[:2]
 		if takeover {
@@ -78,7 +94,11 @@ func runFinalFailures(ctx context.Context, env *Env) error {
 			completed = probes
 		}
 		for _, probe := range completed {
-			if err := probe.checkFinalFailure(ctx, terminal, takeover, 2, probe.want["activity-0"]); err != nil {
+			want := proto.Clone(terminal).(*failurepb.Failure)
+			if heartbeat != nil {
+				want.Cause = probe.want["activity-0"]
+			}
+			if err := probe.checkFinalFailure(ctx, want, takeover, 2, probe.want["activity-0"]); err != nil {
 				return fmt.Errorf("%s: %w", probe.label, err)
 			}
 		}
@@ -100,6 +120,24 @@ func (probe failureLimitProbe) failRetryAttempt(ctx context.Context, terminal *f
 		}
 		if task.GetAttempt() != attempt || task.GetActivityId() != "activity-0" || task.GetWorkflowExecution().GetRunId() != probe.runID {
 			return fmt.Errorf("unexpected retry: %v", task)
+		}
+		if timeout := terminal.GetTimeoutFailureInfo(); timeout != nil {
+			response, err := service.RecordActivityTaskHeartbeat(ctx, &ws.RecordActivityTaskHeartbeatRequest{
+				Namespace: probe.env.Namespace, TaskToken: task.GetTaskToken(), Identity: "final-worker", Details: timeout.LastHeartbeatDetails,
+			})
+			if err != nil || response.GetCancelRequested() || response.GetActivityPaused() || response.GetActivityReset() {
+				return fmt.Errorf("unexpected heartbeat response %v: %v", response, err)
+			}
+			return eventually(ctx, 30*time.Second, func() error {
+				events, err := probe.history(ctx, probe.runID)
+				if err != nil {
+					return err
+				}
+				if len(events) < 8 {
+					return fmt.Errorf("waiting for heartbeat timeout, events=%d", len(events))
+				}
+				return nil
+			})
 		}
 		if pause {
 			_, err := service.PauseActivity(ctx, &ws.PauseActivityRequest{
@@ -138,9 +176,19 @@ func (probe failureLimitProbe) checkFinalFailure(ctx context.Context, terminal *
 		return fmt.Errorf("pending=%d next=%d events=%v", len(state.GetActivityInfos()), state.GetNextEventId(), events)
 	}
 	started := events[5].GetActivityTaskStartedEventAttributes()
-	want := &historypb.ActivityTaskFailedEventAttributes{ScheduledEventId: 5, StartedEventId: 6, Identity: "final-worker", Failure: terminal, RetryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
-	if started.GetScheduledEventId() != 5 || started.GetAttempt() != attempt || !proto.Equal(started.GetLastFailure(), prior) || !proto.Equal(events[6].GetActivityTaskFailedEventAttributes(), want) {
-		return fmt.Errorf("unexpected prior or terminal failure: %v %v", events[5], events[6])
+	if started.GetScheduledEventId() != 5 || started.GetAttempt() != attempt || !proto.Equal(started.GetLastFailure(), prior) {
+		return fmt.Errorf("unexpected prior failure: %v", events[5])
+	}
+	if terminal.GetTimeoutFailureInfo() != nil {
+		want := &historypb.ActivityTaskTimedOutEventAttributes{ScheduledEventId: 5, StartedEventId: 6, Failure: terminal, RetryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
+		if !proto.Equal(events[6].GetActivityTaskTimedOutEventAttributes(), want) {
+			return fmt.Errorf("unexpected timeout: got %v want %v", events[6], want)
+		}
+	} else {
+		want := &historypb.ActivityTaskFailedEventAttributes{ScheduledEventId: 5, StartedEventId: 6, Identity: "final-worker", Failure: terminal, RetryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
+		if !proto.Equal(events[6].GetActivityTaskFailedEventAttributes(), want) {
+			return fmt.Errorf("unexpected terminal failure: %v", events[6])
+		}
 	}
 	fmt.Printf("failure limit terminal=%s takeover=%t prior=%d final=%d\n", probe.label, takeover, proto.Size(started.GetLastFailure()), proto.Size(terminal))
 	return nil
