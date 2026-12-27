@@ -96,11 +96,15 @@ func runFailureLimits(ctx context.Context, env *Env) error {
 }
 
 func (probe failureLimitProbe) failAttempts(ctx context.Context, sizes []int, wrap int, total bool, policy *commonpb.RetryPolicy) error {
+	return probe.failAttemptsWithHeartbeat(ctx, sizes, wrap, total, policy, nil)
+}
+
+func (probe failureLimitProbe) failAttemptsWithHeartbeat(ctx context.Context, sizes []int, wrap int, total bool, policy *commonpb.RetryPolicy, heartbeat *durationpb.Duration) error {
 	var commands []*commandpb.Command
 	for index := range sizes {
 		schedule := &commandpb.ScheduleActivityTaskCommandAttributes{
 			ActivityId: fmt.Sprintf("activity-%d", index), ActivityType: &commonpb.ActivityType{Name: "retry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: probe.queue},
-			StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: policy,
+			StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: policy, HeartbeatTimeout: heartbeat,
 		}
 		commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule}})

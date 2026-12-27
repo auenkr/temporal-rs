@@ -1,7 +1,7 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-enabled-final-limits, wip/m2-history-settings]
+    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings]
 permissions:
   contents: read
 jobs:
@@ -63,6 +63,14 @@ jobs:
       - name: Compare enabled retry stamps against default paused controls
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh enabled
+      - name: Compare terminal heartbeat timeouts and retained prior causes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh timeout
+      - name: Compare timeout-first retry retention and heartbeat delivery
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh timeout_first
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
