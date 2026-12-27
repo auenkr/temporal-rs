@@ -153,6 +153,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
     let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
     let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
+    let failure_warn = keys::MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_WARN.get(dynamic);
+    let failure_error = keys::MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_ERROR.get(dynamic);
+    let total_warn = keys::MUTABLE_STATE_ACTIVITY_FAILURE_TOTAL_SIZE_LIMIT_WARN.get(dynamic);
+    let total_error = keys::MUTABLE_STATE_ACTIVITY_FAILURE_TOTAL_SIZE_LIMIT_ERROR.get(dynamic);
     let skip = keys::WORKFLOW_TIME_SKIPPING_ENABLED.get(dynamic);
     let max_skip = keys::TIME_SKIPPING_MAX_ACCUMULATED_DURATION.get(dynamic);
     let transitions = keys::ENABLE_TRANSITION_HISTORY.get(dynamic);
@@ -205,6 +209,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let archive_delay = archive_delay.clone();
             let retention_jitter = retention_jitter.clone();
             let execution_timer = execution_timer.clone();
+            let failure_warn = failure_warn.clone();
+            let failure_error = failure_error.clone();
+            let total_warn = total_warn.clone();
+            let total_error = total_error.clone();
             let skip = skip.clone();
             let max_skip = max_skip.clone();
             let transitions = transitions.clone();
@@ -227,6 +235,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     archival_processor_archive_delay: archive_delay.get(),
                     retention_timer_jitter_duration: retention_jitter.get(),
                     enable_workflow_execution_timeout_timer: execution_timer.get(),
+                    activity_failure_size_limit_warn: failure_warn.value(name).max(0) as usize,
+                    activity_failure_size_limit_error: failure_error.value(name).max(0) as usize,
+                    activity_failure_total_size_limit_warn: total_warn.value(name).max(0) as usize,
+                    activity_failure_total_size_limit_error: total_error.value(name).max(0) as usize,
                     time_skipping_enabled: skip.value(name),
                     max_skip: max_skip.get(),
                     enable_transition_history: transitions.value(name),
