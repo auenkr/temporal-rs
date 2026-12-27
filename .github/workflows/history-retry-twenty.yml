@@ -1,5 +1,8 @@
 name: Standalone retry twenty-case comparison
 on:
+  push:
+    branches: [t3/history-retry-twenty]
+    paths: ['.github/workflows/history-retry-twenty.yml']
   workflow_dispatch:
 permissions:
   contents: read
