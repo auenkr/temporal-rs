@@ -38,7 +38,8 @@ impl RootBatch {
                 })
             }
             (Self::Termination, [close])
-                if close.event_id == last && close.event_type() == EventType::WorkflowExecutionTerminated =>
+                if close.event_id == last
+                    && close.event_type() == EventType::WorkflowExecutionTerminated =>
             {
                 WorkflowExecutionTerminatedEventAttributes::of(close)?;
                 Ok(Self::Closed)
@@ -50,9 +51,13 @@ impl RootBatch {
                 }
                 Ok(Self::TaskCompletion)
             }
-            (Self::TaskCompletion, [done, next]) if done.event_type() == EventType::WorkflowTaskCompleted => {
+            (Self::TaskCompletion, [done, next])
+                if done.event_type() == EventType::WorkflowTaskCompleted =>
+            {
                 let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                if task.scheduled_event_id != done.event_id - 2 || task.started_event_id != done.event_id - 1 {
+                if task.scheduled_event_id != done.event_id - 2
+                    || task.started_event_id != done.event_id - 1
+                {
                     return Err(invalid());
                 }
                 if next.event_id < last && next.event_type() == EventType::WorkflowTaskScheduled {
@@ -65,11 +70,17 @@ impl RootBatch {
                 let (completion, successor) = match (status, next.event_type()) {
                     (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
                         let close = WorkflowExecutionCompletedEventAttributes::of(next)?;
-                        (close.workflow_task_completed_event_id, &close.new_execution_run_id)
+                        (
+                            close.workflow_task_completed_event_id,
+                            &close.new_execution_run_id,
+                        )
                     }
                     (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
                         let close = WorkflowExecutionFailedEventAttributes::of(next)?;
-                        (close.workflow_task_completed_event_id, &close.new_execution_run_id)
+                        (
+                            close.workflow_task_completed_event_id,
+                            &close.new_execution_run_id,
+                        )
                     }
                     _ => return Err(invalid()),
                 };
@@ -286,46 +297,99 @@ mod tests {
     fn reject_broken_links_and_boundaries_after_many_tasks() {
         let status = WorkflowExecutionStatus::Completed;
         let schedule = |id| event(id, WorkflowTaskScheduledEventAttributes::default());
-        let start = |id, scheduled| event(id, WorkflowTaskStartedEventAttributes {
-            scheduled_event_id: scheduled,
-            ..Default::default()
-        });
-        let done = |id, scheduled, started| event(id, WorkflowTaskCompletedEventAttributes {
-            scheduled_event_id: scheduled,
-            started_event_id: started,
-            ..Default::default()
-        });
+        let start = |id, scheduled| {
+            event(
+                id,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: scheduled,
+                    ..Default::default()
+                },
+            )
+        };
+        let done = |id, scheduled, started| {
+            event(
+                id,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: scheduled,
+                    started_event_id: started,
+                    ..Default::default()
+                },
+            )
+        };
         let last = 3 * 64 + 2;
-        let mut phase = RootBatch::Start.validate(&[
-            event(1, WorkflowExecutionStartedEventAttributes::default()), schedule(2)
-        ], status, last).unwrap();
+        let mut phase = RootBatch::Start
+            .validate(
+                &[
+                    event(1, WorkflowExecutionStartedEventAttributes::default()),
+                    schedule(2),
+                ],
+                status,
+                last,
+            )
+            .unwrap();
         for scheduled in (2..last).step_by(3) {
             let started = scheduled + 1;
             let completed = scheduled + 2;
-            assert!(phase.validate(&[start(started, scheduled - 1)], status, last).is_err());
-            phase = phase.validate(&[start(started, scheduled)], status, last).unwrap();
+            assert!(
+                phase
+                    .validate(&[start(started, scheduled - 1)], status, last)
+                    .is_err()
+            );
+            phase = phase
+                .validate(&[start(started, scheduled)], status, last)
+                .unwrap();
             let valid = done(completed, scheduled, started);
             assert!(phase.validate(&[], status, last).is_err());
-            assert!(phase.validate(std::slice::from_ref(&valid), status, last).is_err());
-            for bad in [done(completed, scheduled - 1, started), done(completed, scheduled, started - 1)] {
-                assert!(phase.validate(&[bad, schedule(completed + 1)], status, last).is_err());
+            assert!(
+                phase
+                    .validate(std::slice::from_ref(&valid), status, last)
+                    .is_err()
+            );
+            for bad in [
+                done(completed, scheduled - 1, started),
+                done(completed, scheduled, started - 1),
+            ] {
+                assert!(
+                    phase
+                        .validate(&[bad, schedule(completed + 1)], status, last)
+                        .is_err()
+                );
             }
-            let close = |link, successor: &str| event(completed + 1, WorkflowExecutionCompletedEventAttributes {
-                workflow_task_completed_event_id: link,
-                new_execution_run_id: successor.into(),
-                ..Default::default()
-            });
+            let close = |link, successor: &str| {
+                event(
+                    completed + 1,
+                    WorkflowExecutionCompletedEventAttributes {
+                        workflow_task_completed_event_id: link,
+                        new_execution_run_id: successor.into(),
+                        ..Default::default()
+                    },
+                )
+            };
             if completed + 1 == last {
-                for bad in [schedule(last), close(completed - 1, ""), close(completed, "successor")] {
+                for bad in [
+                    schedule(last),
+                    close(completed - 1, ""),
+                    close(completed, "successor"),
+                ] {
                     assert!(phase.validate(&[valid.clone(), bad], status, last).is_err());
                 }
                 let terminal = [valid, close(completed, "")];
-                assert!(phase.validate(&terminal, WorkflowExecutionStatus::Failed, last).is_err());
+                assert!(
+                    phase
+                        .validate(&terminal, WorkflowExecutionStatus::Failed, last)
+                        .is_err()
+                );
                 phase = phase.validate(&terminal, status, last).unwrap();
                 assert!(phase.validate(&terminal, status, last).is_err());
             } else {
-                assert!(phase.validate(&[valid.clone(), close(completed, "")], status, last).is_err());
-                phase = phase.validate(&[valid, schedule(completed + 1)], status, last).unwrap();
+                assert!(
+                    phase
+                        .validate(&[valid.clone(), close(completed, "")], status, last)
+                        .is_err()
+                );
+                phase = phase
+                    .validate(&[valid, schedule(completed + 1)], status, last)
+                    .unwrap();
             }
         }
         assert_eq!(phase, RootBatch::Closed);
