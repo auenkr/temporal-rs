@@ -34,6 +34,10 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	vt := task.GetVersionedTransition()
 	art := a.GetVersionedTransitionArtifact()
 	hold := vt.GetNamespaceFailoverVersion() == g.version && vt.GetTransitionCount() == g.count
+	if strings.HasPrefix(a.GetWorkflowId(), "split-runs-") {
+		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-runs-%d-", g.version)) && vt.GetTransitionCount() == 1 && vt.GetNamespaceFailoverVersion() == g.version
+		fmt.Printf("run conflict id=%s run=%s\n",a.WorkflowId,a.RunId)
+	}
 	if strings.HasPrefix(a.GetWorkflowId(), "split-close-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", g.version)) && vt.GetTransitionCount() == 2 && vt.GetNamespaceFailoverVersion() == g.version
 	}
