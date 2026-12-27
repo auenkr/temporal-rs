@@ -153,6 +153,18 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 	if err := check("standalone/missing", r, false, codes.NotFound, "activity not found for ID: "+id); err != nil {
 		return err
 	}
+	r.ComponentRef = []byte{0xff}
+	if err := check("standalone/malformed", r, false, codes.InvalidArgument, "malformed component ref"); err != nil {
+		return err
+	}
+	ref.BusinessId = ""
+	r.ComponentRef, err = proto.Marshal(ref)
+	if err != nil {
+		return err
+	}
+	if err := check("standalone/invalid", r, false, codes.InvalidArgument, "invalid component ref"); err != nil {
+		return err
+	}
 	current, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || !proto.Equal(saved, current) {
 		return fmt.Errorf("standalone changed during validation: %v", err)
