@@ -17,3 +17,17 @@ Reject late completion, poll the unique queue from before the rejected due
 time until five seconds past it, then compare the terminal projection and
 persisted CHASM rows. This is a bounded delivery observation, not proof of
 permanent absence. No ownership swap or failure-driven retry is exercised.
+
+## Terminal stability diagnostics
+
+`52123298021` on `d008686d6`: both Rust jobs passed. Go jobs `161172919766`
+and `161172920025` reached the post-poll response comparison and failed
+before the original SQL comparison. This establishes no SQL difference yet.
+Go `chasm/lib/activity/responses.go` projects `StateSizeBytes` from
+`chasm/context.go`'s `GetApproximatePersistedSize`, not a stored counter.
+The isolated comparison logs changed fields and SQL column names immediately
+after stale completion and after polling, including before/after sizes and
+record versions, without printing payloads. Only positive-to-positive size
+drift is tolerated, conditional on exact equality of the outcome, all other
+Info fields, every execution column and every CHASM node column. The size
+hypothesis is unconfirmed until the comparison reports its actual deltas.

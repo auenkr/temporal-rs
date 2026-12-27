@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func timeoutBudget(ctx context.Context, cell *restoreCluster, req *wf.StartActivityExecutionRequest, desc *wf.DescribeActivityExecutionRequest, first *wf.PollActivityTaskQueueResponse, last *failure.Failure, earliest time.Time) error {
@@ -44,7 +48,7 @@ func timeoutBudget(ctx context.Context, cell *restoreCluster, req *wf.StartActiv
 		return err
 	}
 	run := uuid.MustParse(desc.RunId)
-	before, err := standaloneRows(ctx, "global_active", run)
+	before, err := budgetRows(ctx, cell, run)
 	if err != nil {
 		return err
 	}
@@ -52,6 +56,7 @@ func timeoutBudget(ctx context.Context, cell *restoreCluster, req *wf.StartActiv
 	if status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 		return fmt.Errorf("late completion: %v", err)
 	}
+	staleErr := compareBudget(ctx, cell, desc, terminal, before, "after-stale")
 	if !time.Now().Before(rejected) {
 		return fmt.Errorf("missed rejected retry window")
 	}
@@ -70,14 +75,86 @@ func timeoutBudget(ctx context.Context, cell *restoreCluster, req *wf.StartActiv
 	if ctx.Err() != nil || quiet.Err() != context.Canceled || time.Now().Before(until) {
 		return fmt.Errorf("interrupted before rejected retry observation ended")
 	}
-	again, err := client.DescribeActivityExecution(ctx, desc)
-	if err != nil || !proto.Equal(again.GetOutcome(), terminal.GetOutcome()) || !proto.Equal(again.GetInfo(), terminal.GetInfo()) {
-		return fmt.Errorf("terminal state changed after rejected retry: %v", err)
-	}
-	after, err := standaloneRows(ctx, "global_active", run)
-	if err != nil || after != before {
-		return fmt.Errorf("persisted terminal rows changed: %v", err)
+	finalErr := compareBudget(ctx, cell, desc, terminal, before, "after-poll")
+	if staleErr != nil || finalErr != nil {
+		return fmt.Errorf("terminal stability after stale=%v after poll=%v", staleErr, finalErr)
 	}
 	fmt.Printf("timeout-budget=%s attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0\n", kind)
+	return nil
+}
+
+func budgetRows(ctx context.Context, cell *restoreCluster, run uuid.UUID) (map[string]string, error) {
+	db := &workerCluster{restoreCluster: cell}
+	raw, err := db.sql(ctx, fmt.Sprintf(`WITH fields AS (
+SELECT 'execution.' || field.key AS name, field.value::text FROM executions e,
+LATERAL jsonb_each(to_jsonb(e)) field WHERE e.run_id=decode('%[1]x','hex')
+UNION ALL
+SELECT 'node.' || encode(n.chasm_path,'escape') || '.' || field.key, field.value::text
+FROM chasm_node_maps n, LATERAL jsonb_each(to_jsonb(n)) field
+WHERE n.run_id=decode('%[1]x','hex')) SELECT json_object_agg(name,value) FROM fields`, run[:]))
+	if err != nil {
+		return nil, err
+	}
+	var rows map[string]string
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil || rows["execution.db_record_version"] == "" || rows["node.LastAttempt.data"] == "" || rows["node.Outcome.data"] == "" {
+		return nil, fmt.Errorf("incomplete terminal SQL snapshot: %v", err)
+	}
+	return rows, nil
+}
+
+func budgetFields(before, after proto.Message) []string {
+	var changed []string
+	fields := before.ProtoReflect().Descriptor().Fields()
+	for index := 0; index < fields.Len(); index++ {
+		field := fields.Get(index)
+		only := func(msg proto.Message) proto.Message {
+			copy := msg.ProtoReflect().New()
+			if msg.ProtoReflect().Has(field) {
+				copy.Set(field, msg.ProtoReflect().Get(field))
+			}
+			return copy.Interface()
+		}
+		if !proto.Equal(only(before), only(after)) {
+			name := string(field.Name())
+			if field.Kind() == protoreflect.Int64Kind {
+				name += fmt.Sprintf(":%d->%d", before.ProtoReflect().Get(field).Int(), after.ProtoReflect().Get(field).Int())
+			}
+			changed = append(changed, name)
+		}
+	}
+	return changed
+}
+
+func compareBudget(ctx context.Context, cell *restoreCluster, desc *wf.DescribeActivityExecutionRequest, terminal *wf.DescribeActivityExecutionResponse, before map[string]string, stage string) error {
+	again, err := cell.workflow.DescribeActivityExecution(ctx, desc)
+	if err != nil || again.GetInfo() == nil || again.GetOutcome() == nil {
+		return fmt.Errorf("terminal describe: %v", err)
+	}
+	after, err := budgetRows(ctx, cell, uuid.MustParse(desc.RunId))
+	if err != nil {
+		return err
+	}
+	var changed []string
+	for key, value := range before {
+		if current, ok := after[key]; !ok || current != value {
+			changed = append(changed, key)
+		}
+	}
+	for key := range after {
+		if _, ok := before[key]; !ok {
+			changed = append(changed, key)
+		}
+	}
+	slices.Sort(changed)
+	fmt.Printf("budget-diff stage=%s info=%v outcome=%v sql=[%s] version=%s->%s\n", stage, budgetFields(terminal.Info, again.Info), budgetFields(terminal.Outcome, again.Outcome), strings.Join(changed, ","), before["execution.db_record_version"], after["execution.db_record_version"])
+	if len(changed) != 0 || !proto.Equal(terminal.Outcome, again.Outcome) {
+		return fmt.Errorf("persisted state or outcome changed")
+	}
+	if terminal.Info.StateSizeBytes > 0 && again.Info.StateSizeBytes > 0 {
+		again.Info.StateSizeBytes = terminal.Info.StateSizeBytes
+	}
+	if !proto.Equal(terminal.Info, again.Info) {
+		return fmt.Errorf("terminal info changed")
+	}
 	return nil
 }
