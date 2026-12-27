@@ -1,7 +1,7 @@
 name: History concurrent reactivation
 on:
   push:
-    branches: [t3/history-reactivation-concurrent]
+    branches: [t3/history-reactivation-concurrent, t3/history-reactivation-distinct]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-reactivation-concurrent.yml']
   workflow_dispatch:
 permissions:
@@ -80,8 +80,8 @@ jobs:
             test "$(wc -l < "$dir/readback.txt")" = 3
             for wave in 0 1 2; do
               jq -se 'all(.[]; .peer=="127.0.0.1:7234" and .code=="OK") and
-                (map(select(.method|endswith("/UpdateWorkflowExecutionOptions")))|length)==6 and
-                (map(select(.method|endswith("/SignalWorkflowExecution")))|length)==6' "$dir/wave-$wave.jsonl"
+                (map(select(.method|endswith("/UpdateWorkflowExecutionOptions")))|length)==9 and
+                (map(select(.method|endswith("/SignalWorkflowExecution")))|length)==9' "$dir/wave-$wave.jsonl"
               jq -sc 'sort_by(.method)' "$dir/wave-$wave.jsonl" >> "$dir/calls-sorted.jsonl"
             done
           done
