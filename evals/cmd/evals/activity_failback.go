@@ -55,10 +55,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
 			return err
 		}
-		if during != nil {
+		if during != nil && os.Getenv("BEFORE_DEMOTION") == "true" {
 			if err := during.completeOnce(ctx, clients[1], ns, rejected, sent, time.Now()); err != nil {
 				return err
 			}
+		}
+		if during != nil {
 			if err := during.first(ctx); err != nil {
 				return err
 			}

@@ -157,6 +157,17 @@ func (j *promotionJoin) stale(ctx context.Context, old hs.HistoryServiceClient, 
 	}); err != nil {
 		return err
 	}
+	if j.race.ack.IsZero() {
+		_, err := old.RespondActivityTaskCompleted(ctx, &hs.RespondActivityTaskCompletedRequest{NamespaceId: ns, CompleteRequest: &wf.RespondActivityTaskCompletedRequest{Namespace: j.req.Namespace, TaskToken: j.held.first.TaskToken, Identity: "stale-during-join"}})
+		if !rejected(err, 0) {
+			return fmt.Errorf("stale completion during join: %v", err)
+		}
+		if err := j.joining(ctx); err != nil {
+			return err
+		}
+		fmt.Printf("stale completion rejected during join code=%s elapsed=%s\n", status.Code(err), time.Since(j.launch))
+		return nil
+	}
 	fmt.Printf("demotion confirmed at %s after update ack\n", time.Since(j.race.ack))
 	return j.joining(ctx)
 }

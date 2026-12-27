@@ -432,6 +432,7 @@ jobs:
           REMOTE_NAMESPACE: ${{ inputs.remote_namespace }}
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
+          BEFORE_DEMOTION: ${{ endsWith(inputs.fixture, '-before') }}
           PROMOTION_DURING_JOIN: ${{ inputs.promotion_during_join }}
           MATCHING_XDC_CASSANDRA: ${{ inputs.matching_cassandra || inputs.matching_rf3 }}
           MATCHING_DEST_QUORUM: ${{ inputs.matching_quorum }}
