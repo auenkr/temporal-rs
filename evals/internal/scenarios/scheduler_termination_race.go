@@ -12,9 +12,11 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common/headers"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
@@ -63,6 +65,7 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 	host := historyservice.NewHistoryServiceClient(conn)
 	attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	api := metadata.AppendToOutgoingContext(attempt, headers.CallerTypeHeaderName, headers.CallerTypeAPI, headers.CallerNameHeaderName, namespace, headers.CallOriginHeaderName, "TerminateWorkflowExecution")
 	type reply struct {
 		identity string
 		response *historyservice.TerminateWorkflowExecutionResponse
@@ -81,7 +84,7 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 		}}
 		go func() {
 			<-start
-			response, err := host.TerminateWorkflowExecution(attempt, request)
+			response, err := host.TerminateWorkflowExecution(api, request)
 			replies <- reply{identity, response, err}
 		}()
 	}
