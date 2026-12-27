@@ -29,6 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, history]
+        restart: ${{ fromJSON(inputs.non_eager_heartbeat && inputs.timeout_takeover && '["go","history"]' || '["opposite"]') }}
         kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -56,6 +57,7 @@ jobs:
       NON_EAGER_HEARTBEAT: ${{ inputs.non_eager_heartbeat }}
       RENEWAL_SWAP: ${{ inputs.renewal_swap }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
+      TIMEOUT_RESTART: ${{ matrix.restart }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -105,6 +107,10 @@ jobs:
         run: |
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
+          if test "$TIMEOUT_RESTART" != opposite; then
+            to=$TIMEOUT_RESTART
+            test "$(grep -Fxc 'non-eager backoff checkpoint=2 prior=clean terminal=renewed' results/retry.trace)" = 1
+          fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
       - if: inputs.timeout_budget
