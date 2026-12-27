@@ -195,6 +195,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{0, 1}}, {"continue", []int{0, 1}},
 		{"retry", []int{1, 0}}, {"continue", []int{1, 0}},
 		{"retry", []int{0, 1, 2}}, {"continue", []int{0, 1, 2}},
+		{"retry", []int{0, 2, 1}}, {"continue", []int{0, 2, 1}},
+		{"retry", []int{1, 0, 2}}, {"continue", []int{1, 0, 2}},
+		{"retry", []int{1, 2, 0}}, {"continue", []int{1, 2, 0}},
+		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	} {
 		kind := scenario.kind
@@ -283,8 +287,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		takeover = append(takeover, check)
 	}
-	if relay.stateReads.Load() != baseReads+20 {
-		return fmt.Errorf("expected twenty successor-chain reads")
+	const chainReads = 2 * (2*2 + 6*3)
+	if relay.stateReads.Load() != baseReads+chainReads {
+		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
 	fork, err := start()
 	if err != nil {
@@ -357,7 +362,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	if relay.stateReads.Load() != baseReads+21 {
+	if relay.stateReads.Load() != baseReads+chainReads+1 {
 		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
 	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
