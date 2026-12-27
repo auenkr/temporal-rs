@@ -36,7 +36,9 @@ func nativeCrash(ctx context.Context, active, standby *restoreCluster, name, gat
 		return err
 	}
 	db := &workerCluster{restoreCluster: standby}
-	if _, err := db.sql(ctx, `CREATE FUNCTION pause_native() RETURNS trigger LANGUAGE plpgsql AS $$
+	swap := os.Getenv("NATIVE_SOURCE_SWAP")
+	if swap == "" {
+		if _, err := db.sql(ctx, `CREATE FUNCTION pause_native() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(92107, 4412);
   PERFORM pg_sleep(120);
@@ -44,7 +46,8 @@ BEGIN
 END $$;
 CREATE TRIGGER pause_native AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION pause_native()`); err != nil {
-		return err
+			return err
+		}
 	}
 	if err := os.WriteFile(gate, nil, 0600); err != nil {
 		return err
@@ -85,7 +88,63 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 	}
 	var checkpoints []int64
 	var rowsAfterKill []string
-	for attempt := 1; attempt <= 2; attempt++ {
+	deliveries := 3
+	if swap != "" {
+		deliveries = 2
+		for index, phase := range []string{"original", "replacement"} {
+			var epoch, next int64
+			if err := awaitRestore(ctx, phase+" source delivered without acknowledgement", func(ctx context.Context) error {
+				if err := frames(index + 1); err != nil {
+					return err
+				}
+				data, err := os.ReadFile(gate + ".held")
+				if err != nil {
+					return err
+				}
+				held, err = strconv.ParseInt(string(data), 10, 64)
+				if err != nil || held <= task {
+					return fmt.Errorf("waiting for held ack past %d: %d", task, held)
+				}
+				visible, err := db.sql(ctx, rows)
+				if err != nil || visible != "3" {
+					return fmt.Errorf("expected committed execution, got %s: %v", visible, err)
+				}
+				epoch, next, err = pollCheckpoint(ctx)
+				return err
+			}); err != nil {
+				return err
+			}
+			if next != initial {
+				return fmt.Errorf("advanced checkpoint %d before ack", next)
+			}
+			checkpoints = append(checkpoints, next)
+			proof := map[string]any{"run": run.RunId, "task": task, "digest": digest, "held": held, "epoch": epoch, "next": next}
+			if err := streamProof(ctx, phase, active, standby, proof); err != nil {
+				return err
+			}
+			if index == 0 {
+				if err := stopRestoreServer(active.peers[0]); err != nil {
+					return err
+				}
+				active.peers[0] = nil
+				if err := os.Remove(gate + ".held"); err != nil {
+					return err
+				}
+				binary := os.Getenv("GO_SERVER")
+				if swap == "go" {
+					binary = os.Getenv("RUST_SERVER")
+				}
+				active.peers[0], err = active.launch(ctx, binary, "source-replacement", "history")
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if err := os.Remove(gate); err != nil {
+			return err
+		}
+	}
+	for attempt := 1; swap == "" && attempt <= 2; attempt++ {
 		if err := awaitRestore(ctx, fmt.Sprintf("native cut %d ready", attempt), func(ctx context.Context) error {
 			if err := frames(attempt); err != nil {
 				return err
@@ -163,8 +222,8 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 		}
 	}
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
-	if err := awaitRestore(local, "native third delivery acknowledged", func(ctx context.Context) error {
-		if err := frames(3); err != nil {
+	if err := awaitRestore(local, "native replay acknowledged", func(ctx context.Context) error {
+		if err := frames(deliveries); err != nil {
 			return err
 		}
 		_, next, err := pollCheckpoint(ctx)
@@ -172,7 +231,7 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 			return fmt.Errorf("replay checkpoint %d: %v", next, err)
 		}
 		durable = next
-		fmt.Printf("deliveries=3 task=%d durable_next=%d\n", task, next)
+		fmt.Printf("deliveries=%d task=%d durable_next=%d\n", deliveries, task, next)
 		return nil
 	}); err != nil {
 		return err
