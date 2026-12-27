@@ -51,6 +51,9 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			}
 		}
 		if namespace == "whn-enabled" {
+			if err := heartbeatTaskTokens(ctx, peer, logs[0]); err != nil {
+				return err
+			}
 			for _, input := range []string{"activity", "child", "timer"} {
 				for _, capable := range []bool{true, false} {
 					if err := probeBufferedHeartbeat(ctx, peer, logs[0], input, capable); err != nil {

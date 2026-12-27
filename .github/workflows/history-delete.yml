@@ -70,9 +70,10 @@ jobs:
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if name := request.GetTaskQueue().GetName(); strings.HasPrefix(name, "temporal-sys/worker-commands/whn-enabled/recover-") { if _, seen := whnDropped.LoadOrStore(name, true); !seen { println("WHN_DROP", name); return nil, status.Error(codes.Unavailable, "one-shot WHN outage") }; println("WHN_RESTORED", name) }' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ queue := request.GetTaskQueue().GetName(); if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/stall-") { started := time.Now(); <-ctx.Done(); println("WHN_STALL", queue, time.Since(started).Milliseconds()); return nil, ctx.Err() }; if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/unavailable-") { println("WHN_UNAVAILABLE", queue); return nil, status.Error(codes.Unavailable, "injected WHN failure") }' \
+              -e '/return h.engine.PollWorkflowTaskQueue(ctx, request, opMetrics)/i\ if identity := request.GetPollRequest().GetIdentity(); strings.HasPrefix(identity, "spec-") { println("WHN_TASK_POLL", identity) }' \
               -e '/^func (h \*Handler) PollNexusTaskQueue(/a\ println("WHN_POLL", request.GetRequest().GetTaskQueue().GetName())' \
               go/service/matching/handler.go > "$RUNNER_TEMP/whn-handler.go"
-          for marker in WHN_SEND WHN_DROP WHN_RESTORED WHN_STALL WHN_UNAVAILABLE WHN_POLL; do
+          for marker in WHN_SEND WHN_DROP WHN_RESTORED WHN_STALL WHN_UNAVAILABLE WHN_POLL WHN_TASK_POLL; do
             grep -q "$marker" "$RUNNER_TEMP/whn-handler.go"
           done
           printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
@@ -147,6 +148,11 @@ jobs:
             once 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0'
             once 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0'
             once 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0'
+            for kind in inline speculative; do
+              for first in update signal; do
+                once "token=$kind first=$first sends=1 duplicate=0 updates=2 signals=1 outbound=0"
+              done
+            done
             for input in activity child timer; do
               once "input=$input capable=true sends=1 later_signal=0 outbound=0"
               once "input=$input capable=false sends=0 later_signal=0 outbound=0"
