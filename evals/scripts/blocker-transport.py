@@ -64,6 +64,17 @@ engine = engine.replace(add, r'''received := time.Now().UnixNano()
     return response, recordErr''')
 engine_path = out / 'watcher-matching.go'
 engine_path.write_text(engine)
+keys = Path('service/history/shard/task_key_generator.go').resolve()
+generator = keys.read_text()
+assign = 'task.SetVisibilityTime(taskScheduledTime)'
+assert generator.count(assign) == 1
+key_path = out / 'watcher-keys.go'
+key_path.write_text(generator.replace(assign, r'''if timer, ok := task.(*tasks.ActivityTimeoutTask); ok {
+                    fmt.Printf("watcher-key run=%s event=%d attempt=%d type=%v now=%d requested=%d cursor=%d assigned=%d id=%d\n",
+                        timer.GetRunID(), timer.EventID, timer.Attempt, timer.TimeoutType, now.UnixNano(),
+                        timer.GetVisibilityTime().UnixNano(), a.taskMinScheduledTime.UnixNano(), taskScheduledTime.UnixNano(), id)
+                }
+                ''' + assign))
 (out / 'blocker.json').write_text(json.dumps({'Replace': {
-    str(source): str(dest), str(matching): str(engine_path),
+    str(source): str(dest), str(matching): str(engine_path), str(keys): str(key_path),
 }}))

@@ -106,6 +106,8 @@ impl Generator {
                         // early.
                         let time =
                             truncate(add(task.visibility_time, SCHEDULED_TASK_MIN_PRECISION));
+                        #[cfg(feature = "eval-watcher-timers")]
+                        let requested = task.visibility_time;
                         task.visibility_time = if time < self.min_scheduled_time {
                             tracing::debug!(
                                 %category,
@@ -117,6 +119,24 @@ impl Generator {
                         } else {
                             time
                         };
+                        #[cfg(feature = "eval-watcher-timers")]
+                        if let crate::tasks::TaskKind::ActivityTimeout {
+                            event_id,
+                            attempt,
+                            timeout_type,
+                            ..
+                        } = &task.kind
+                        {
+                            eprintln!(
+                                "watcher-key run={} event={event_id} attempt={attempt} type={timeout_type:?} now={} requested={} cursor={} assigned={} id={}",
+                                task.workflow_key.run_id,
+                                now.timestamp_nanos_opt().unwrap_or_default(),
+                                requested.timestamp_nanos_opt().unwrap_or_default(),
+                                self.min_scheduled_time.timestamp_nanos_opt().unwrap_or_default(),
+                                task.visibility_time.timestamp_nanos_opt().unwrap_or_default(),
+                                task.task_id,
+                            );
+                        }
                     }
                 }
             }
