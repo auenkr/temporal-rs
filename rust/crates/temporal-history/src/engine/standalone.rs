@@ -359,10 +359,13 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
-        let info = lease
+        let mut info = lease
             .state()
             .expect("loaded")
             .standalone_info(query.include_heartbeat_details)?;
+        if !query.include_last_failure {
+            info.last_failure = None;
+        }
         let outcome = if query.include_outcome {
             lease.state().expect("loaded").standalone_outcome()?
         } else {
