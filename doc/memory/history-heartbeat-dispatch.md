@@ -145,7 +145,10 @@ caches it for the service lifetime. Neither path adds a WHN startup dependency.
   recovery, isolate WHN routing after a task starts, restore it, then require
   delivery for a newly started task without replaying the first notification.
 
-## One-shot Matching RPC recovery (prepared, not dispatched)
+## One-shot Matching RPC recovery (verification pending)
+
+`t3/history-heartbeat-recovery-run` triggers the unchanged 82f2a753 fixture
+independently of the earlier dispatch and failure-control runs.
 
 `t3/history-heartbeat-recovery` extends the paired fault fixture without
 changing the pending runs. For a unique `recover-` queue the runner overlay
