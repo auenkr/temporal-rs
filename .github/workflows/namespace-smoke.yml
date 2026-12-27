@@ -511,6 +511,10 @@ jobs:
               export FAILBACK_IMPLICIT="${{ inputs.history_case == 'activity_failback_implicit' }}"
               export FAILBACK_TERMINAL="${{ inputs.history_case == 'activity_failback_terminal' || inputs.history_case == 'activity_failback_incremental' }}"
               export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
+              if [[ '${{ inputs.history_case }}' == activity_failback_promoted_timeout ]]; then
+                export FAILBACK_TERMINAL=true FAILBACK_PROMOTED_TIMEOUT=true
+                test -z "$(gofmt -l cmd/evals/activity_promoted_timeout.go)"
+              fi
               if [[ '${{ inputs.history_case }}' == activity_failback && "$RESTORE_RUST_PEERS" == receiver ]]; then
                 export RESTORE_RUST_PEERS=receiver-reverse
               fi
