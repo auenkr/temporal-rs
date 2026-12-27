@@ -32,6 +32,7 @@ import (
 type gapRelay struct {
 	stateReads        atomic.Int32
 	alterStart        atomic.Pointer[snapshotStartOverride]
+	snapshotBarrier   atomic.Pointer[snapshotBarrier]
 	rejectSnapshot    atomic.Bool
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
@@ -119,6 +120,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			if gate := r.snapshotBarrier.Load(); gate != nil && req.Execution.RunId == gate.runID && len(req.NextPageToken) == 0 && err == nil && r.snapshotBarrier.CompareAndSwap(gate, nil) {
+				close(gate.ready)
+				select {
+				case <-gate.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			if change := r.alterStart.Load(); change != nil && req.Execution.RunId == change.runID && len(req.NextPageToken) == 0 && err == nil {
 				var batch historypb.History
 				if len(page.HistoryBatches) != 1 || proto.Unmarshal(page.HistoryBatches[0].Data, &batch) != nil || len(batch.Events) == 0 || batch.Events[0].GetWorkflowExecutionStartedEventAttributes() == nil {
