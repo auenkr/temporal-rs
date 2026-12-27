@@ -104,7 +104,7 @@ func historyVerifyChild(ctx context.Context, env *Env) error {
 	history := h.NewHistoryServiceClient(conn)
 	request := &h.VerifyChildExecutionCompletionRecordedRequest{
 		NamespaceId: ns, ParentExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: parent.GetRunID()},
-		ChildExecution: &commonpb.WorkflowExecution{WorkflowId: childID, RunId: pending.StartedRunId},
+		ChildExecution:    &commonpb.WorkflowExecution{WorkflowId: childID, RunId: pending.StartedRunId},
 		ParentInitiatedId: pending.InitiatedEventId, ParentInitiatedVersion: pending.Version,
 	}
 	check := func(change func(*h.VerifyChildExecutionCompletionRecordedRequest), code codes.Code, message string) error {

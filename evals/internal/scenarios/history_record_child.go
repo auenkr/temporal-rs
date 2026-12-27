@@ -25,7 +25,7 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 	type request = h.RecordChildExecutionCompletedRequest
 	base := &request{
 		NamespaceId: ns, ParentExecution: &commonpb.WorkflowExecution{WorkflowId: parent.GetID(), RunId: parent.GetRunID()},
-		ChildExecution: &commonpb.WorkflowExecution{WorkflowId: child.GetID(), RunId: child.GetRunID()},
+		ChildExecution:    &commonpb.WorkflowExecution{WorkflowId: child.GetID(), RunId: child.GetRunID()},
 		ParentInitiatedId: info.ParentInitiatedId, ParentInitiatedVersion: info.ParentInitiatedVersion,
 		ChildFirstExecutionRunId: child.GetRunID(), Clock: info.ParentClock,
 	}

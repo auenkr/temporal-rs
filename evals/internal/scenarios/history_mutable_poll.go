@@ -122,7 +122,7 @@ func mutableWait(ctx context.Context, ns string, execution *commonpb.WorkflowExe
 	}
 	type outcome struct {
 		method string
-		state interface {
+		state  interface {
 			GetExecution() *commonpb.WorkflowExecution
 			GetNextEventId() int64
 			GetCurrentBranchToken() []byte

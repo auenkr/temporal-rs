@@ -425,16 +425,18 @@ impl WorkflowApi {
                 "Invalid FirstEventId and NextEventId combination.",
             ));
         }
-        let branch = if end == version_history::item(last.event_id.saturating_add(1), last.version) {
+        let branch = if end == version_history::item(last.event_id.saturating_add(1), last.version)
+        {
             current
         } else {
-            let index = version_history::find_first_index_with_item(histories, &end).or_else(|err| {
-                if end.event_id <= 1 {
-                    return Err(err);
-                }
-                let previous = version_history::item(end.event_id - 1, end.version);
-                version_history::find_first_index_with_item(histories, &previous)
-            })?;
+            let index =
+                version_history::find_first_index_with_item(histories, &end).or_else(|err| {
+                    if end.event_id <= 1 {
+                        return Err(err);
+                    }
+                    let previous = version_history::item(end.event_id - 1, end.version);
+                    version_history::find_first_index_with_item(histories, &previous)
+                })?;
             version_history::get(histories, index)?
         };
         if !persisted
@@ -452,7 +454,9 @@ impl WorkflowApi {
             start = version_history::find_lca_item(&branch.items, &source.items)?;
         }
         if start.event_id >= end.event_id {
-            return Err(Error::invalid_argument("invalid raw history range or branch"));
+            return Err(Error::invalid_argument(
+                "invalid raw history range or branch",
+            ));
         }
         let mut token = RawHistoryContinuation {
             namespace_id: input.namespace_id,
@@ -494,7 +498,9 @@ impl WorkflowApi {
                 .await;
             let page = match page {
                 Ok(page) => page,
-                Err(temporal_persistence::error::PersistenceError::NotFound(_)) => Default::default(),
+                Err(temporal_persistence::error::PersistenceError::NotFound(_)) => {
+                    Default::default()
+                }
                 Err(error) => return Err(error.into()),
             };
             response.history_batches = page
