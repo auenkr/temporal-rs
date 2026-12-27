@@ -125,7 +125,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	ctx := context.Background()
 	if os.Getenv("HISTORY_TRACE") == "true" {
 		peerDir := impl["history"]
-		if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" {
+		if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" || os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial" {
 			peerDir = result.Label
 		}
 		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", peerDir)); err != nil {
@@ -267,8 +267,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	selected := scenarios.All
 	var mixed scenarios.MixedSwap
-	if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" {
-		selected = mixed.Scenarios()
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" || os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial" {
+		selected = mixed.Scenarios(os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial")
 		defer mixed.Close()
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_peers" {
@@ -795,7 +795,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				return errors.New("mixed delivery phase failed")
 			}
 			target := cluster.Go
-			if result.Label == "go_to_rust" {
+			if result.Label == "go_to_rust" || result.Label == "rust_to_rust" {
 				target = cluster.Rust
 			}
 			if err := mixed.Replace(ctx, target); err != nil {
