@@ -84,6 +84,7 @@ impl WorkflowApi {
         if token.namespace_id != namespace_id {
             return Err(Error::invalid_argument("invalid task token"));
         }
+        Self::active_namespace(shard, namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
         self.running(shard, key, token.clock.take()).await
     }
