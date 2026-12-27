@@ -1,0 +1,52 @@
+name: HistoryService handler dispatch audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [audit/handler-dispatch-68ee3ba3c]
+    paths: ['.github/workflows/handler-dispatch-audit.yml', 'evals/history-coverage/**']
+permissions:
+  contents: read
+concurrency:
+  group: handler-dispatch-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Guard pinned sources
+        run: |
+          set -euo pipefail
+          pin=68ee3ba3cefa0f70068e454047a03b6a1b0c14d7
+          go_pin=6f1263af4e13f70502187053004d4680d582e043
+          test "$(git rev-parse "$pin^{commit}")" = "$pin"
+          git merge-base --is-ancestor "$pin" HEAD
+          git diff --quiet "$pin" HEAD -- go rust
+          test "$(git ls-tree "$pin" go | awk '{print $3}')" = "$go_pin"
+          test "$(git -C go rev-parse HEAD)" = "$go_pin"
+      - name: Unit checks
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s evals/history-coverage -p 'test_*.py' -v
+      - name: Map RPCs to handler dispatch
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/handler-dispatch"
+          python3 -I evals/history-coverage/handler_dispatch.py --repo "$GITHUB_WORKSPACE" --out "$OUT"
+          {
+            echo '## Handler dispatch'
+            echo '```'
+            cat "$OUT/handler_dispatch.tsv"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: handler-dispatch
+          path: ${{ runner.temp }}/handler-dispatch
+          if-no-files-found: error
+          retention-days: 30
