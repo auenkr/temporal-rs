@@ -63,6 +63,13 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 
 func differentActivityRuns(ctx context.Context, active, standby *restoreCluster, name, ns string, held *failoverActivity, move func(int, int64) error) error {
 	worker := held.poll.Identity
+	sourcePID := 0
+	if os.Getenv("DISPLACED_SOURCE") == "true" {
+		sourcePID = standby.peers[0].Process.Pid
+		if _, err := verifiedExecutable(sourcePID, "rust"); err != nil {
+			return err
+		}
+	}
 	ack := func(target *restoreCluster) error {
 		return waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{})
 	}
@@ -305,6 +312,12 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				return fmt.Errorf("repair count changed after winner completion: %d", cold.syncs.Load())
 			}
 			fmt.Printf("cold displaced winner completed run=%s repairs=1\n", win.ActivityRunId)
+			if sourcePID != 0 {
+				if _, err := verifiedExecutable(sourcePID, "rust"); err != nil || standby.peers[0].Process.Pid != sourcePID {
+					return fmt.Errorf("displaced source changed: %v", err)
+				}
+				fmt.Printf("live displaced Rust source pid=%d\n", sourcePID)
+			}
 		}
 	}
 	return nil
