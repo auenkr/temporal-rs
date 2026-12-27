@@ -27,19 +27,20 @@ import (
 )
 
 func HistoryEagerOwner(initial, name string) Scenario {
-	cancelActivity := name == "history_eager_heartbeat_cancel"
 	return Scenario{Name: name, Run: func(ctx context.Context, env *Env) error {
-		if err := eagerOwnerSwap(ctx, env, initial, cluster.Go, cancelActivity); err != nil {
+		if err := eagerOwnerSwap(ctx, env, initial, cluster.Go, name); err != nil {
 			return err
 		}
 		if initial == cluster.Rust {
-			return eagerOwnerSwap(ctx, env, cluster.Go, cluster.Rust, cancelActivity)
+			return eagerOwnerSwap(ctx, env, cluster.Go, cluster.Rust, name)
 		}
 		return nil
 	}}
 }
 
-func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelActivity bool) error {
+func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) error {
+	cancelActivity := name == "history_eager_heartbeat_cancel"
+	retryHeartbeat := name == "history_eager_heartbeat_retry"
 	id := uuid.NewString()
 	queue, activityQueue := "owner-wf-"+id, "owner-act-"+id
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, "eager-owner")
@@ -61,8 +62,12 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 		})
 	}
 	var heartbeatTimeout *durationpb.Duration
+	var retryPolicy *commonpb.RetryPolicy
 	if cancelActivity {
 		heartbeatTimeout = durationpb.New(90 * time.Second)
+	} else if retryHeartbeat {
+		heartbeatTimeout = durationpb.New(30 * time.Second)
+		retryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
 	}
 	grant, err := complete(task.TaskToken, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
@@ -75,6 +80,7 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 				Input:                 input,
 				StartToCloseTimeout:   durationpb.New(2 * time.Minute),
 				HeartbeatTimeout:      heartbeatTimeout,
+				RetryPolicy:           retryPolicy,
 			},
 		},
 	})
@@ -108,7 +114,7 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 		}
 		return nil
 	}
-	if cancelActivity {
+	if heartbeatTimeout != nil {
 		if err := beat(false); err != nil {
 			return err
 		}
@@ -133,7 +139,7 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 	if info.ActivityId != id || info.Attempt != 1 || info.StartedTime == nil || info.StartedEventId == 0 || info.ScheduledEventId != token.ScheduledEventId || !proto.Equal(info.StartedClock, token.Clock) {
 		return fmt.Errorf("persisted grant mismatch: attempt=%d scheduled=%d started=%d clockMatch=%t", info.Attempt, info.ScheduledEventId, info.StartedEventId, proto.Equal(info.StartedClock, token.Clock))
 	}
-	if cancelActivity && (info.CancelRequested || info.LastHeartbeatUpdateTime == nil || !proto.Equal(info.LastHeartbeatDetails, checkpoint)) {
+	if heartbeatTimeout != nil && (info.CancelRequested || info.LastHeartbeatUpdateTime == nil || !proto.Equal(info.LastHeartbeatDetails, checkpoint)) {
 		return fmt.Errorf("missing pre-crash checkpoint or premature cancellation")
 	}
 	if err := env.Cluster.StartStoppedHistory(ctx, second); err != nil {
@@ -167,10 +173,43 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 		_, err := service.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: "transfer-eval", TaskToken: activity.TaskToken, Result: input})
 		return err
 	}
-	if cancelActivity {
-		if !proto.Equal(desc.PendingActivities[0].HeartbeatDetails, checkpoint) {
-			return fmt.Errorf("replacement lost heartbeat details")
+	if heartbeatTimeout != nil && !proto.Equal(desc.PendingActivities[0].HeartbeatDetails, checkpoint) {
+		return fmt.Errorf("replacement lost heartbeat details")
+	}
+	const duplicate = "invalid activityID or activity already timed out or invoking workflow is completed"
+	wantAttempt := int32(1)
+	if retryHeartbeat {
+		deadline := info.LastHeartbeatUpdateTime.AsTime().Add(heartbeatTimeout.AsDuration())
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("replacement recovered after heartbeat deadline")
 		}
+		retry, err := service.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace, Identity: "retry-worker", TaskQueue: &taskqueuepb.TaskQueue{Name: activityQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		})
+		if err != nil {
+			return err
+		}
+		if time.Now().Before(deadline) || retry.Attempt != 2 || retry.ActivityId != id || !proto.Equal(retry.WorkflowExecution, activity.WorkflowExecution) || !proto.Equal(retry.HeartbeatDetails, checkpoint) || !proto.Equal(retry.Input, input) {
+			return fmt.Errorf("retry attempt=%d checkpoint=%t elapsed=%s", retry.Attempt, proto.Equal(retry.HeartbeatDetails, checkpoint), time.Since(info.LastHeartbeatUpdateTime.AsTime()))
+		}
+		var next tokenpb.Task
+		if err := proto.Unmarshal(retry.TaskToken, &next); err != nil {
+			return err
+		}
+		if next.Attempt != 2 || next.ScheduledEventId != token.ScheduledEventId || next.RunId != token.RunId || next.ActivityId != token.ActivityId {
+			return fmt.Errorf("retry token does not identify original schedule")
+		}
+		var stale *serviceerror.NotFound
+		if err := finish(); !errors.As(err, &stale) || stale.Error() != duplicate {
+			return fmt.Errorf("stale eager token: %T %v", err, err)
+		}
+		wantAttempt = 2
+		finish = func() error {
+			_, err := service.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: "retry-worker", TaskToken: retry.TaskToken, Result: input})
+			return err
+		}
+	}
+	if cancelActivity {
 		if err := beat(false); err != nil {
 			return err
 		}
@@ -200,7 +239,6 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 	}
 	err = finish()
 	var missing *serviceerror.NotFound
-	const duplicate = "invalid activityID or activity already timed out or invoking workflow is completed"
 	if !errors.As(err, &missing) || serviceerror.ToStatus(missing).Code() != codes.NotFound || missing.Error() != duplicate {
 		return fmt.Errorf("duplicate completion: %T %v", err, err)
 	}
@@ -211,7 +249,10 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 	var started, requested int64
 	var linked bool
 	for _, event := range last.GetHistory().GetEvents() {
-		if start := event.GetActivityTaskStartedEventAttributes(); start != nil && start.ScheduledEventId == token.ScheduledEventId && start.Attempt == 1 {
+		if start := event.GetActivityTaskStartedEventAttributes(); start != nil && start.ScheduledEventId == token.ScheduledEventId && start.Attempt == wantAttempt {
+			if retryHeartbeat && start.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT {
+				return fmt.Errorf("retry missing heartbeat timeout failure: %v", start.GetLastFailure())
+			}
 			started = event.EventId
 		}
 		if request := event.GetActivityTaskCancelRequestedEventAttributes(); request != nil {
@@ -262,6 +303,15 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string, cancelA
 	}
 	if current, err := chainSQL(ctx, id, pending); err != nil || current != "" {
 		return fmt.Errorf("activity row not cleared: %v", err)
+	}
+	if retryHeartbeat {
+		for _, kind := range []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED} {
+			if err := env.wantEvents(ctx, run, kind, 0); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("eager retry %s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second)
+		return nil
 	}
 	rows, err := chainSQL(ctx, activityQueue, `SELECT (SELECT count(*) FROM tasks WHERE position(convert_to(:'wid', 'UTF8') IN task_queue_id)>0) + (SELECT count(*) FROM tasks_v2 WHERE position(convert_to(:'wid', 'UTF8') IN task_queue_id)>0);`)
 	if err != nil || rows != "0" {
