@@ -101,3 +101,34 @@ Times are UTC on December 27, 2026. No Rust History task failure or DLQ
 entry appeared in the final retry logs. Scope is one internal callback whose
 scheduler key equals the workflow ID. No coverage for cron, external or
 multiple callbacks, workflow-task failure retries, or callback delivery faults.
+
+## Successful retry before its run timeout
+
+M2 delta on `0e673b380` from `wip/m2-scheduler-retry-success`. Take the
+`evals/` changes in `839d48d8fbff19a7cde3e98f2485432707503dd8`. Omit the
+branch-specific caller change. Reuse `scheduler_to_workflow_drain` with
+`scheduler_retry_blocker: true` and `scheduler_timeout_blocker: false`.
+Both true still selects the double-timeout case. Prior success coverage had
+no predecessor timeout. No production or integration branch changes.
+
+[Actions 52156647668](https://github.com/auenkr/temporal-rs/actions/runs/52156647668)
+job 161279757121 passed one iteration per lane on PostgreSQL with the same
+pinned Go `6f1263af4` and only History swapped. After the first natural
+timeout both callbacks stayed in standby with zero targets, unchanged invoker
+and unchanged prior result at successor start and again 5s later. Poll only
+attempt two and complete with a payload containing its run ID. Require the
+same payload in the completed event and scheduler LastCompletionResult, no
+failure or further successor, and one successful terminal callback attempt.
+
+| History | Retry closed | Target one | Target two | Unused retry deadline |
+| --- | --- | --- | --- | --- |
+| Go | 19:18:50.296 | 19:18:50.599 | 19:18:56.225 | 19:19:45.928 |
+| Go→Rust→Go | 19:21:09.571 | 19:21:09.594 | 19:21:17.141 | 19:22:05.284 |
+
+Times are UTC on December 27, 2026. Both targets started after completion
+and drained in enqueue order with the first open across handback. Five
+seconds after the successor deadline, both lanes retained the exact original
+standby and delivered callback states, successful result, expected invoker,
+source and legacy ownership, and exactly two target executions. Rust History
+logs showed no failed task or DLQ entry. The stale deadline passes under Go
+after handback. This case does not trace its dequeue or inject delivery faults.
