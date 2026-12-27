@@ -50,7 +50,7 @@ fn messages<K: Ord, T>(stored: BTreeMap<K, Stored<T>>) -> BTreeMap<K, T> {
         .collect()
 }
 
-fn record_to_proto(record: WorkflowMutableState) -> pb::WorkflowMutableState {
+pub(crate) fn record_to_proto(record: WorkflowMutableState) -> pb::WorkflowMutableState {
     let nodes = record.chasm_nodes.into_iter().map(|(path, node)| {
         let node = pb::ChasmNode {
             metadata: Some(node.metadata.into_message()),

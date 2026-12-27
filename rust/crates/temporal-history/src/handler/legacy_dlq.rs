@@ -300,7 +300,9 @@ impl HistoryHandler {
         let mut tasks = Vec::new();
         for info in infos {
             if info.task_type != TaskType::ReplicationHistory as i32 {
-                return Err(Error::NotPorted("non-history replication task"));
+                let sync = super::replication_sync::convert(&*shard, info, crate::time::EPOCH).await?;
+                tasks.push(sync.unwrap_or_default());
+                continue;
             }
             let key = WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id);
             let history = HistoryReplication {

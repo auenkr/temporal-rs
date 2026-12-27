@@ -5,6 +5,7 @@ pub(crate) mod dlq;
 mod legacy_dlq;
 mod nexus;
 mod replication;
+mod replication_sync;
 mod scheduler;
 use std::sync::Arc;
 
