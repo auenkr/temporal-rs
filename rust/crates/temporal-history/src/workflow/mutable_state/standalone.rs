@@ -456,7 +456,10 @@ impl MutableState {
             Default::default()
         };
         let (status, run_state) = match root.status() {
-            Phase::Paused => (ActivityExecutionStatus::Paused, PendingActivityState::Paused),
+            Phase::Paused => (
+                ActivityExecutionStatus::Paused,
+                PendingActivityState::Paused,
+            ),
             Phase::Scheduled => (
                 ActivityExecutionStatus::Running,
                 PendingActivityState::Scheduled,
@@ -646,7 +649,9 @@ impl MutableState {
             Update::Unpause(req) => {
                 if root.status() != Phase::Paused
                     || attempt.current_retry_interval.is_none()
-                    || req.jitter.is_some_and(|jitter| jitter != Default::default())
+                    || req
+                        .jitter
+                        .is_some_and(|jitter| jitter != Default::default())
                 {
                     return Err(Error::NotPorted("expected paused retry without jitter"));
                 }
