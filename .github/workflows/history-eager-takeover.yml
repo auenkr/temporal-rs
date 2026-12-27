@@ -1,0 +1,12 @@
+name: Eager heartbeat timer takeover
+on:
+  push:
+    branches: [t3/history-eager-timeouts-takeover]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_takeover
