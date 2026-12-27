@@ -1,0 +1,11 @@
+name: Lost acknowledgement partition delivery checks
+on:
+  push:
+    branches: [t3/history-standalone-lost-ack-partitions]
+permissions:
+  contents: read
+jobs:
+  partitions:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_lost_ack_partitions
