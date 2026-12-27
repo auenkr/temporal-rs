@@ -14,6 +14,14 @@ backoff and one live-return marker. Both retain exhaustion and stale gates.
 
 `52185486902` and `52187515014` each passed four isolated jobs on the source
 branches. Neither is an integrated M2 run; the original twenty-case caller
-is unchanged. No CI requested. If later merging `550cdf740`, retain its
+is unchanged. If later merging `550cdf740`, retain its
 pre-expiry budget path and pass nil for the new final parameter on both
 backoff calls. Keep `555b80da9` cancellation separate from exhaustion.
+
+## Reconciled candidate
+
+Manual Actions runs on `ad3e6517009e708669764540754e230eb098ebf7` atop
+`666fac346`: `52189778662` (both replacements during backoff) and
+`52189780954` (return after pickup). Each matrix covers Heartbeat and
+StartToClose from both initial owners. Both were queued at first inspection;
+the source-branch passes above do not establish these results.
