@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == history_activity_start || ${EVALS_SCENARIO:-} == history_activity_force ]]; then
+if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == history_activity_start || ${EVALS_SCENARIO:-} == history_activity_force || ${EVALS_SCENARIO:-} == history_activity_force_public ]]; then
   run_candidate rust_history history
   for label in baseline rust_history; do
     jq -e --arg scenario "$EVALS_SCENARIO" '.status == "passed" and (.scenarios | map(.name)) == [$scenario]' "$RESULTS/$label.json"

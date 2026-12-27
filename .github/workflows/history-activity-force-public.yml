@@ -1,0 +1,16 @@
+name: Public activity completion before poll
+on:
+  workflow_call:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_activity_force_public
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'
