@@ -13,7 +13,6 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -84,7 +83,7 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 					message, want.text = rawDiagnosticText(message), rawDiagnosticText(want.text)
 				}
 			} else if want.code == codes.Internal {
-				want.text = "something went wrong, please retry (" + common.ErrorHash(serviceerrors.FromStatus(directStatus)) + ")"
+				want.text = "something went wrong, please retry (" + common.ErrorHash(directStatus.Err()) + ")"
 			}
 			surface := []string{"History", "Admin"}[index]
 			fmt.Printf("%s %s %s: %s %q\n", version, surface, name, actual.Code(), actual.Message())
