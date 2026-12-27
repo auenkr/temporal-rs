@@ -23,7 +23,15 @@ import (
 )
 
 func HistoryStandaloneReuseToken(original string) Scenario {
-	return Scenario{Name: "history_standalone_reuse_token", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return reuseTokenScenario(original, "history_standalone_reuse_token")
+}
+
+func HistoryStandaloneReuseRace(original string) Scenario {
+	return reuseTokenScenario(original, "history_standalone_reuse_race")
+}
+
+func reuseTokenScenario(original, name string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 		if err != nil {
 			return err
@@ -32,7 +40,7 @@ func HistoryStandaloneReuseToken(original string) Scenario {
 		api := wf.NewWorkflowServiceClient(conn)
 		from := original
 		for _, to := range []string{original, cluster.Go, original} {
-			if err := reuseTokenCase(ctx, env, api, to); err != nil {
+			if err := reuseTokenCase(ctx, env, api, to, name == "history_standalone_reuse_race"); err != nil {
 				return fmt.Errorf("reuse token %s -> %s: %w", from, to, err)
 			}
 			from = to
@@ -41,15 +49,21 @@ func HistoryStandaloneReuseToken(original string) Scenario {
 	}}
 }
 
-func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, to string) error {
+func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, to string, race bool) error {
 	id := "token-reuse-" + uuid.NewString()
 	request := &wf.StartActivityExecutionRequest{
 		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "reuse-worker", RequestEagerExecution: true,
 		TaskQueue: &tq.TaskQueue{Name: id}, ActivityType: &common.ActivityType{Name: "reuse"}, StartToCloseTimeout: durationpb.New(time.Minute),
 		IdReusePolicy: enums.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE, RetryPolicy: &common.RetryPolicy{MaximumAttempts: 1},
 	}
-	start := func() (*wf.PollActivityTaskQueueResponse, error) {
-		response, err := api.StartActivityExecution(ctx, request)
+	start := func(concurrent bool) (*wf.PollActivityTaskQueueResponse, error) {
+		var response *wf.StartActivityExecutionResponse
+		var err error
+		if concurrent {
+			response, err = raceClosedActivity(ctx, api, request)
+		} else {
+			response, err = api.StartActivityExecution(ctx, request)
+		}
 		task := response.GetEagerActivityTask()
 		var token tokenpb.Task
 		var ref persistence.ChasmComponentRef
@@ -79,7 +93,7 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 		}
 		return nil
 	}
-	old, err := start()
+	old, err := start(false)
 	if err != nil {
 		return err
 	}
@@ -105,7 +119,7 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 	}
 	fmt.Printf("reuse-token old=%s replay-started=false pointer=unchanged\n", old.ActivityRunId)
 	request.RequestId = uuid.NewString()
-	fresh, err := start()
+	fresh, err := start(race)
 	if err != nil || fresh.GetActivityRunId() == old.ActivityRunId {
 		return fmt.Errorf("distinct ALLOW_DUPLICATE: %v", err)
 	}

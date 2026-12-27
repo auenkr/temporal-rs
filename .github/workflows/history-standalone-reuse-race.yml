@@ -1,0 +1,11 @@
+name: Concurrent standalone ID reuse after closure
+on:
+  push:
+    branches: [t3/history-standalone-reuse-race]
+permissions:
+  contents: read
+jobs:
+  race:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_reuse_race
