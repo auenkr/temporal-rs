@@ -1,7 +1,7 @@
 name: History remove signal mutable state
 on:
   push:
-    branches: [t3/history-remove-signal, t3/history-signal-with-start]
+    branches: [t3/history-remove-signal, t3/history-signal-with-start, t3/history-schedule-task]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
       FRONTEND_IMPL: go
       MATCHING_IMPL: go
       WORKER_IMPL: go
-      EVALS_SCENARIO: ${{ github.ref_name == 't3/history-signal-with-start' && 'history_signal_with_start' || 'history_remove_signal' }}
+      EVALS_SCENARIO: ${{ github.ref_name == 't3/history-schedule-task' && 'history_schedule_task' || github.ref_name == 't3/history-signal-with-start' && 'history_signal_with_start' || 'history_remove_signal' }}
       DYNAMIC_CONFIG: config/matrix.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,7 +55,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
-      - name: Compare direct signal requests and takeover
+      - name: Compare direct History requests and takeover
         working-directory: evals
         run: |
           set -euo pipefail
@@ -75,7 +75,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ github.ref_name == 't3/history-signal-with-start' && 'history-signal-with-start' || 'history-remove-signal' }}
+          name: ${{ github.ref_name == 't3/history-schedule-task' && 'history-schedule-task' || github.ref_name == 't3/history-signal-with-start' && 'history-signal-with-start' || 'history-remove-signal' }}
           path: |
             results/*.json
             results/*.trace
