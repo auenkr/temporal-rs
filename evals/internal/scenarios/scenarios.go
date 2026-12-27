@@ -48,7 +48,7 @@ type Scenario struct {
 	// Pause follows each iteration and is not part of its latency.
 	Pause          time.Duration
 	Run            func(context.Context, *Env) error
-tObserveFailure func()
+	ObserveFailure func()
 }
 
 var All = []Scenario{
