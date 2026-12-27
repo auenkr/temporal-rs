@@ -21,7 +21,7 @@ impl WorkflowApi {
         }
         let key = key(req.namespace_id, req.execution)?;
         let shard = self.shard()?;
-        let lease = self.located(&shard, key.clone(), None).await?;
+        let mut lease = self.located(&shard, key.clone(), None).await?;
         if lease.state().expect("loaded").has_buffered_events() {
             return Err(ServiceError::workflow_not_ready("workflow has buffered events").into());
         }
@@ -87,7 +87,7 @@ impl WorkflowApi {
         shard: &Arc<dyn ShardContext>,
         key: WorkflowKey,
     ) -> Result<Option<rep::NewRunInfo>> {
-        let lease = self.located(shard, key, None).await?;
+        let mut lease = self.located(shard, key, None).await?;
         let state = lease.state().expect("loaded");
         let branch = version_history::current(
             state
@@ -166,7 +166,7 @@ fn state_attributes(
     info.parent_clock = None;
     info.state_machine_timers.clear();
     info.task_generation_shard_clock_timestamp = 0;
-    info.persistence_metadata = None;
+    info.persistence_metadata = Default::default();
     if let Some(stats) = info.execution_stats.as_mut() {
         stats.storage_usage = None;
     }
