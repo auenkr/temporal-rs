@@ -28,6 +28,7 @@ type cursorFork struct {
 	histories *historyspb.VersionHistories
 	nodes     map[int64][]byte
 	fork      []byte
+	switchTo  func(int32) error
 }
 
 func seedCursorFork(ctx context.Context, ns string, run client.WorkflowRun) (*cursorFork, error) {
@@ -108,6 +109,31 @@ UPDATE executions SET data=decode(:'updated','hex')`+key+` AND data=decode(:'old
 COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", "tree="+hex.EncodeToString(tree), "-v", "batch="+hex.EncodeToString(fixture.fork), "-v", "old="+old, "-v", "updated="+hex.EncodeToString(updated))
 	if err != nil || rows != "1\n1\n1" {
 		return nil, fmt.Errorf("seed fork: %q %v", rows, err)
+	}
+	fixture.switchTo = func(index int32) error {
+		previous, err := query(`SELECT encode(data,'hex') FROM executions` + key)
+		if err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(previous)
+		if err != nil {
+			return err
+		}
+		current := &persistencepb.WorkflowExecutionInfo{}
+		if err := proto.Unmarshal(data, current); err != nil || !proto.Equal(current.VersionHistories, fixture.histories) || index == fixture.histories.CurrentVersionHistoryIndex {
+			return fmt.Errorf("unexpected pre-switch histories: %v, %v", current.VersionHistories, err)
+		}
+		current.VersionHistories.CurrentVersionHistoryIndex = index
+		data, err = proto.Marshal(current)
+		if err != nil {
+			return err
+		}
+		rows, err := query(`UPDATE executions SET data=decode(:'updated','hex')`+key+` AND data=decode(:'old','hex') RETURNING 1`, "-v", "updated="+hex.EncodeToString(data), "-v", "old="+previous)
+		if err != nil || rows != "1" {
+			return fmt.Errorf("switch current branch to %d: %q %v", index, rows, err)
+		}
+		fixture.histories = current.VersionHistories
+		return nil
 	}
 	return fixture, nil
 }
