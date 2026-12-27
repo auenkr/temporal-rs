@@ -42,17 +42,33 @@ type validityGate struct {
 func validityTask(ctx context.Context, queue string, stamp int32) (*pb.TaskInfo, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-At", "-v", "queue="+queue)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data,task_id FROM tasks UNION ALL SELECT task_queue_id,data,task_id FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0 ORDER BY task_id DESC LIMIT 1;`)
+	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data,task_id FROM tasks UNION ALL SELECT task_queue_id,data,task_id FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0;`)
 	out, err := cmd.Output()
-	if err != nil || len(strings.Fields(string(out))) != 1 {
-		return nil, fmt.Errorf("expected one Matching retry row: %v", err)
+	if err != nil {
+		return nil, err
 	}
-	data, err := hex.DecodeString(strings.TrimSpace(string(out)))
-	var task pb.AllocatedTaskInfo
-	if err != nil || proto.Unmarshal(data, &task) != nil || len(task.GetData().GetComponentRef()) == 0 || task.GetData().GetStamp() != stamp {
-		return nil, fmt.Errorf("invalid queued retry")
+	// Task IDs are partition-local. A previous pickup can still have a persisted row.
+	var match *pb.TaskInfo
+	var stamps []int32
+	for _, row := range strings.Fields(string(out)) {
+		data, err := hex.DecodeString(row)
+		var task pb.AllocatedTaskInfo
+		if err != nil || proto.Unmarshal(data, &task) != nil || len(task.GetData().GetComponentRef()) == 0 {
+			return nil, fmt.Errorf("invalid queued retry row")
+		}
+		stamps = append(stamps, task.Data.Stamp)
+		if task.Data.Stamp == stamp {
+			if match != nil {
+				return nil, fmt.Errorf("duplicate queued retry stamp %d", stamp)
+			}
+			match = task.Data
+		}
 	}
-	return task.Data, nil
+	if match == nil {
+		return nil, fmt.Errorf("missing retry stamp %d among %v", stamp, stamps)
+	}
+	fmt.Printf("Matching retry stamp=%d stored stamps=%v\n", stamp, stamps)
+	return match, nil
 }
 
 func activityValidityLag(ctx context.Context, active, standby *restoreCluster, clients []hs.HistoryServiceClient) error {
