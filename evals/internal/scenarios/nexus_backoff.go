@@ -14,23 +14,26 @@ import (
 	h "go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	nexuspb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-func NexusBackoff(owner string) Scenario {
-	return Scenario{Name: "nexus_backoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+func NexusBackoff(owner, scenario string) Scenario {
+	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
 			return fmt.Errorf("requires disposable History databases")
 		}
-		if err := backoffRound(ctx, env, owner, cluster.Go); err != nil {
+		if err := backoffRound(ctx, env, owner, cluster.Go, scenario == "nexus_overdue"); err != nil {
 			return fmt.Errorf("%s to Go: %w", owner, err)
 		}
 		if owner != cluster.Go {
-			return backoffRound(ctx, env, cluster.Go, owner)
+			return backoffRound(ctx, env, cluster.Go, owner, scenario == "nexus_overdue")
 		}
 		return nil
 	}}
@@ -104,7 +107,7 @@ func awaitBackoff(ctx context.Context, q *nexusSyncProbe) (nexusSyncRow, time.Ti
 	}
 }
 
-func backoffRound(ctx context.Context, env *Env, from, to string) error {
+func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -148,8 +151,39 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 		return fmt.Errorf("expected one HTTP request before takeover")
 	}
 	old := env.Cluster.PIDs()["history"]
-	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
-		return err
+	if overdue {
+		if err := env.Cluster.StopService("history"); err != nil {
+			return err
+		}
+		stopped := time.Now().UTC()
+		if !stopped.Before(due) || env.Cluster.PIDs()["history"] != 0 {
+			return fmt.Errorf("owner did not stop before %s", due)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(2 * time.Second))):
+		}
+		offline, err := q.key.read(ctx)
+		if err != nil {
+			return err
+		}
+		physical, err := retryTimer(ctx, q.key, due)
+		if err != nil {
+			return err
+		}
+		if env.Cluster.PIDs()["history"] != 0 || offline.raw != row.raw || physical != timer || len(receiver.received) != 1 {
+			return fmt.Errorf("pending retry changed during downtime")
+		}
+		receiver.restartAfter = time.Now().UTC()
+		fmt.Printf("Nexus offline %s->%s stopped=%s due=%s restartAfter=%s overdue=%s timer=identical requests=1\n", from, to, stopped, due, receiver.restartAfter, receiver.restartAfter.Sub(due))
+		if err := env.Cluster.StartStoppedHistory(ctx, to); err != nil {
+			return err
+		}
+	} else {
+		if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+			return err
+		}
 	}
 	next := env.Cluster.PIDs()["history"]
 	if old == next || next <= 0 {
@@ -161,19 +195,21 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 	}
 	defer fresh.Close()
 	svc = h.NewHistoryServiceClient(fresh)
-	if err := q.key.snapshots(ctx, svc, row); err != nil {
-		return err
-	}
-	resumed, err := q.key.read(ctx)
-	if err != nil {
-		return err
-	}
-	physical, err := retryTimer(ctx, q.key, due)
-	if err != nil {
-		return err
-	}
-	if !time.Now().Before(due) || physical != timer || resumed.raw != row.raw || len(receiver.received) != 1 {
-		return fmt.Errorf("backoff changed or elapsed during takeover due=%s", due)
+	if !overdue {
+		if err := q.key.snapshots(ctx, svc, row); err != nil {
+			return err
+		}
+		resumed, err := q.key.read(ctx)
+		if err != nil {
+			return err
+		}
+		physical, err := retryTimer(ctx, q.key, due)
+		if err != nil {
+			return err
+		}
+		if !time.Now().Before(due) || physical != timer || resumed.raw != row.raw || len(receiver.received) != 1 {
+			return fmt.Errorf("backoff changed or elapsed during takeover due=%s", due)
+		}
 	}
 	fmt.Printf("Nexus retry owner=%s->%s pid=%d->%d db=%d transition=%d timer=identical due=%s\n", from, to, old, next, row.Version, row.transition.TransitionCount, due)
 	receiver.retryDue = due
@@ -190,7 +226,11 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 	if end.transition.TransitionCount != row.transition.TransitionCount+2 {
 		return fmt.Errorf("unexpected final transition")
 	}
-	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := env.Cluster.StopService("history"); err != nil {
+		return err
+	}
+	stopped := time.Now()
+	if err := env.Cluster.StartStoppedHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	goConn, err := historyConn(ctx)
@@ -201,10 +241,31 @@ func backoffRound(ctx context.Context, env *Env, from, to string) error {
 	if _, err := h.NewHistoryServiceClient(goConn).CompleteNexusOperationChasm(ctx, req); status.Code(err) != codes.FailedPrecondition {
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
-	for _, rid := range []string{q.key.run, ""} {
-		desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: q.key.id, RunId: rid, IncludeOutcome: true})
-		if err != nil {
+	fmt.Printf("Nexus reload %d direct duplicate=FailedPrecondition\n", time.Now().UnixNano())
+	if overdue {
+		if err := env.Cluster.WaitForHistoryDial(ctx, stopped); err != nil {
 			return err
+		}
+	}
+	public, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer public.Close()
+	frontend := workflowservice.NewWorkflowServiceClient(public)
+	for _, rid := range []string{q.key.run, ""} {
+		read := &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: q.key.id, RunId: rid, IncludeOutcome: true}
+		fmt.Printf("Nexus reload %d public explicit=%t\n", time.Now().UnixNano(), rid != "")
+		desc, err := frontend.DescribeNexusOperationExecution(ctx, read)
+		fmt.Printf("Nexus reload %d public result=%s\n", time.Now().UnixNano(), status.Code(err))
+		if err != nil {
+			// Diagnose the listener independently. A successful diagnostic never replaces the failed public call.
+			direct, dialErr := historyConn(ctx)
+			if dialErr == nil {
+				defer direct.Close()
+				_, dialErr = nexuspb.NewNexusOperationServiceClient(direct).DescribeNexusOperation(ctx, &nexuspb.DescribeNexusOperationRequest{NamespaceId: q.key.ns, FrontendRequest: read})
+			}
+			return fmt.Errorf("public Describe failed (fresh 7234 result %v): %w", dialErr, err)
 		}
 		cbs := desc.GetCompletionCallbacks()
 		if desc.RunId != q.key.run || desc.GetInfo().GetStatus() != completed || !proto.Equal(desc.GetResult(), req.GetSuccess()) || len(cbs) != 1 || cbs[0].GetInfo().GetState() != enums.CALLBACK_STATE_SUCCEEDED || cbs[0].GetInfo().GetAttempt() != 2 {
