@@ -1,11 +1,16 @@
 name: Lost standalone Matching acknowledgement across History replacement
 on:
   push:
-    branches: [t3/history-standalone-lost-ack, wip/m2-lost-ack]
+    branches: [wip/m2-standalone-physical-drain]
 permissions:
   contents: read
 jobs:
   replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        drain: [observe, spaced]
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_standalone_lost_ack
+      matching_drain: ${{ matrix.drain }}
