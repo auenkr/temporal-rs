@@ -77,7 +77,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
+	natural := os.Getenv("IMPORT_NATURAL_ROLLBACK") == "true"
+	handlerCrash := natural || os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
 	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
@@ -251,13 +252,14 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				if !strings.HasPrefix(staged, "0|") {
 					t.Fatal(staged)
 				}
-				// A transaction-scoped marker proves entry into this run's AFTER INSERT.
-				// Even if the observer disappears, the blocked insert can never commit.
+				pause := `PERFORM pg_sleep(120); RAISE EXCEPTION 'import pause expired';`
+				if natural {
+					pause = `PERFORM pg_sleep(4); RETURN NEW;`
+				}
 				sql(`CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(827361, 492153);
-  PERFORM pg_sleep(120);
-  RAISE EXCEPTION 'import pause expired';
+  ` + pause + `
 END $$;
 CREATE TRIGGER import_pause AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
@@ -289,18 +291,51 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				}
 				pid := servers.PIDs()["history"]
 				t.Logf("%s pid=%d AFTER INSERT blocked, SQL 0|4 staged=%s", first, pid, staged)
+				var backend string
+				if natural {
+					backend = sql("SELECT pid " + marker + " AND pid IN (SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep')")
+					if backend == "" {
+						t.Fatal("missing sleeping import backend")
+					}
+				}
+				killed := time.Now()
 				check(servers.CrashService("history"))
 				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(original, request.Token) {
 					t.Fatalf("interrupted commit: %v", err)
 				}
-				// PostgreSQL may still be sleeping after its client died. Abort only
-				// the backend holding this fixture's marker before removing the gate.
-				terminated := sql("SELECT pg_terminate_backend(pid,5000) " + marker)
-				if (terminated != "" && terminated != "t") || sql("SELECT count(*) "+marker) != "0" || sql(state) != staged {
-					t.Fatalf("transaction did not roll back: %q", terminated)
+				if natural {
+					interruptedAt := time.Since(killed)
+					observe := "SELECT (SELECT count(*) " + marker + "),(SELECT count(*) FROM pg_stat_activity WHERE pid=" + backend + ")"
+					var lastHeld time.Duration
+					for {
+						probe := time.Since(killed)
+						observed := sql(observe)
+						if observed == "0|0" {
+							break
+						}
+						if observed == "1|1" {
+							lastHeld = probe
+						}
+						if time.Since(killed) > 15*time.Second {
+							t.Fatalf("backend %s still present or locked: %s", backend, observed)
+						}
+						time.Sleep(75 * time.Millisecond)
+					}
+					gone := time.Since(killed)
+					verify("0|4")
+					if sql(state) != staged {
+						t.Fatal("natural rollback changed staged history or current owner")
+					}
+					t.Logf("natural rollback %s -> %s backend=%s unavailable=%v last-held=%v gone=%v SQL 0|4", first, second, backend, interruptedAt, lastHeld, gone)
+				} else {
+					terminated := sql("SELECT pg_terminate_backend(pid,5000) " + marker)
+					if (terminated != "" && terminated != "t") || sql("SELECT count(*) "+marker) != "0" || sql(state) != staged {
+						t.Fatalf("transaction did not roll back: %q", terminated)
+					}
 				}
 				cleanup()
 				verify("0|4")
+				restarting := time.Now()
 				check(servers.StartStoppedHistory(ctx, second))
 				if servers.PIDs()["history"] == pid {
 					t.Fatal("unchanged History PID")
@@ -312,6 +347,9 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 					t.Fatalf("unexpected resumed commit %v", commit)
 				}
 				verify("1|4")
+				if natural {
+					t.Logf("natural recovery %s -> %s restart-to-verified=%v kill-to-verified=%v", first, second, time.Since(restarting), time.Since(killed))
+				}
 				before := snapshot()
 				crash(first)
 				_, err = host.ImportWorkflowExecution(ctx, request)
