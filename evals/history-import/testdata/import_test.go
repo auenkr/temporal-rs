@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -658,12 +660,105 @@ func TestHistoryImport(t *testing.T) {
 			t.Fatal("cursor skipped node 4 or failed to terminate")
 		}
 	}
-	var tied *commonpb.WorkflowExecution
+	// An omitted run ID resolves current only when opening a traversal.
+	// Keep the original wire bytes so a restart cannot refresh the cursor.
+	public := service
+	publicLabel := "go"
+	withRustFrontend := func(phase string, compare func()) {
+		t.Helper()
+		if first == cluster.Go && second == cluster.Go {
+			return
+		}
+		// Keep the original Go Frontend alive for History membership checks.
+		// Stop the extra listener before the next membership convergence check.
+		check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
+		extra := &restoreCluster{name: "active", config: config, env: append(environment[:len(environment):len(environment)],
+			"FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")}
+		process, err := extra.launch(ctx, binaries[cluster.Rust], "reverse-"+phase, "frontend")
+		check(err)
+		defer func() { check(stopRestoreServer(process)) }()
+		conn, err := grpc.NewClient("passthrough:///127.0.0.1:9233", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		check(err)
+		defer conn.Close()
+		public, publicLabel = wf.NewWorkflowServiceClient(conn), "rust"
+		defer func() { public, publicLabel = service, "go" }()
+		compare()
+	}
+	implicitPage := func(run *commonpb.WorkflowExecution, token []byte) (*wf.GetWorkflowExecutionHistoryReverseResponse, error) {
+		t.Helper()
+		req := &wf.GetWorkflowExecutionHistoryReverseRequest{Namespace: name, Execution: run, MaximumPageSize: 1, NextPageToken: token}
+		out, directErr := host.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: ns, Request: req,
+		})
+		// A live Frontend may still be reconnecting to the replaced History.
+		wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		var remote peer.Peer
+		page, err := public.GetWorkflowExecutionHistoryReverse(wait, req, grpc.Peer(&remote))
+		for status.Code(err) == codes.Unavailable && wait.Err() == nil {
+			time.Sleep(250 * time.Millisecond)
+			page, err = public.GetWorkflowExecutionHistoryReverse(wait, req, grpc.Peer(&remote))
+		}
+		address := cluster.FrontendAddress
+		if publicLabel == "rust" {
+			address = "127.0.0.1:9233"
+		}
+		if remote.Addr == nil || remote.Addr.String() != address || status.Code(err) != status.Code(directErr) || status.Convert(err).Message() != status.Convert(directErr).Message() || !proto.Equal(page, out.GetResponse()) {
+			t.Fatalf("%s Frontend peer=%v page=%v err=%v, direct page=%v err=%v", publicLabel, remote.Addr, page, err, out.GetResponse(), directErr)
+		}
+		t.Logf("paired %s Frontend %s implicit=%t continuation=%t status=%s", publicLabel, address, run.RunId == "", len(token) != 0, status.Code(err))
+		return page, err
+	}
+	openCurrent := func(owner *commonpb.WorkflowExecution, version int64) []byte {
+		t.Helper()
+		currentRun(owner, version)
+		page, err := implicitPage(&commonpb.WorkflowExecution{WorkflowId: owner.WorkflowId}, nil)
+		check(err)
+		branch := read(owner)
+		want := &historypb.History{}
+		check(proto.Unmarshal(branch.HistoryBatches[1].Data, want))
+		token := &tokenspb.HistoryContinuation{}
+		check(proto.Unmarshal(page.NextPageToken, token))
+		if !proto.Equal(page.History, want) || token.RunId != owner.RunId || token.FirstEventId != 1 || token.NextEventId != 2 || len(token.PersistenceToken) == 0 || !bytes.Equal(token.BranchToken, branch.VersionHistory.BranchToken) || !proto.Equal(token.VersionHistoryItem, &historyspb.VersionHistoryItem{EventId: 3, Version: version}) {
+			t.Fatalf("implicit reverse owner=%s version=%d page=%v token=%v", owner.RunId, version, page.History, token)
+		}
+		return bytes.Clone(page.NextPageToken)
+	}
+	resumeCurrent := func(owner *commonpb.WorkflowExecution, token []byte) {
+		t.Helper()
+		page, err := implicitPage(&commonpb.WorkflowExecution{WorkflowId: owner.WorkflowId}, token)
+		check(err)
+		want := &historypb.History{}
+		check(proto.Unmarshal(read(owner).HistoryBatches[0].Data, want))
+		want.Events[0], want.Events[1] = want.Events[1], want.Events[0]
+		if !proto.Equal(page.History, want) || len(page.NextPageToken) != 0 {
+			t.Fatalf("implicit reverse suffix for %s got %v want %v", owner.RunId, page, want)
+		}
+	}
+	var tied, incumbent *commonpb.WorkflowExecution
+	var oldCursor, newCursor []byte
+	checkTakeover := func(winner *commonpb.WorkflowExecution) {
+		t.Helper()
+		resumeCurrent(incumbent, oldCursor)
+		if _, err := implicitPage(winner, oldCursor); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "RunId in the request does not match the NextPageToken." {
+			t.Fatalf("old cursor with new run ID: %v", err)
+		}
+		fresh := openCurrent(winner, 11)
+		resumeCurrent(winner, fresh)
+		if newCursor == nil {
+			newCursor = fresh
+		} else {
+			resumeCurrent(winner, newCursor)
+		}
+		t.Logf("implicit reverse retained run %s version 1 and opened run %s version 11", incumbent.RunId, winner.RunId)
+	}
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
 		if version == 11 && tied != nil {
+			checkTakeover(target)
+			withRustFrontend("commit", func() { checkTakeover(target) })
 			// Exercise the committing reader too, especially Rust reading
 			// the three physical copies of node 4 left by Go.
 			currentRun(target, version)
@@ -713,6 +808,7 @@ func TestHistoryImport(t *testing.T) {
 				verify("1|3")
 			}
 			checkStarted(target, version, 1, nil)
+			resumeCurrent(incumbent, oldCursor)
 			page := read(target)
 			if !proto.Equal(page.VersionHistory, loser.VersionHistory) || !proto.Equal(page.HistoryBatches[0], loser.HistoryBatches[0]) || !proto.Equal(page.HistoryBatches[1], loser.HistoryBatches[1]) {
 				t.Fatal("retry changed branch or prefix")
@@ -770,7 +866,13 @@ func TestHistoryImport(t *testing.T) {
 		}
 		return events
 	}
-	incumbent := create(1, true)
+	incumbent = create(1, true)
+	oldCursor = openCurrent(incumbent, 1)
+	withRustFrontend("initial", func() {
+		if !bytes.Equal(oldCursor, openCurrent(incumbent, 1)) {
+			t.Fatal("public Frontends returned different original cursors")
+		}
+	})
 	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
 	tied = create(1, false)
@@ -780,6 +882,8 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatal("losing import modified incumbent buffer")
 	}
 	winner := create(11, true)
+	checkTakeover(winner)
+	withRustFrontend("restart", func() { checkTakeover(winner) })
 	reverse(tied, beforeRetry)
 	reverse(tied, beforeTakeover)
 	reverse(tied, reverseCursor{})

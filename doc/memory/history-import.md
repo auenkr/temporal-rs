@@ -234,3 +234,55 @@ for node 4. The logical traversal is exactly 5, 4, 3, 2, 1 and the saved
 suffix is 3, 2, 1. Compare entire event protos including the original
 task IDs and timestamps. Require termination and reject extra events.
 This fixture exercises direct History RPCs for an explicit PostgreSQL run.
+
+## Reverse pagination with an omitted run ID
+
+[Pinned Go control](https://github.com/auenkr/temporal-rs/actions/runs/52075267643)
+at `a1e30bd4665d9271b646e91b0f67a9aaf6630280` used Go
+`6f1263af4e13f70502187053004d4680d582e043` before running mixed swaps.
+[Actions matrix](https://github.com/auenkr/temporal-rs/actions/runs/52077377584)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`5d5bc5ac02d6d79ba7b9f52d8be02ace062f048e` using the same assertions.
+
+* With just a workflow ID and maximum page size 1, the first page returns
+  the current run's started task (event 3). Decode HistoryContinuation and
+  verify the SQL owner's run ID, branch token from raw history, version
+  history tip (3, 1), first ID 1, next ID 2 and nonempty persistence token.
+* Save the wire bytes before signaling. Resume with no run ID after each
+  cold loser retry, on the History process committing version 11, and
+  again after switching back. Each resume returns the original version 1
+  events 2 and 1, then ends. The displaced run's newly appended failure,
+  signals and termination do not enter the saved traversal.
+* The same cursor paired with the new explicit run ID fails InvalidArgument
+  with `RunId in the request does not match the NextPageToken.` A fresh
+  omitted-run read selects the new owner at (3, 11). Its cursor also works
+  after swapping back. Both suffixes are compared to fully decoded events
+  from the corresponding explicit run. These are direct History RPCs on
+  PostgreSQL with client-held tokens across History process restarts.
+
+## Public Frontend and direct reverse history during takeover
+
+[Actions run 52080542079](https://github.com/auenkr/temporal-rs/actions/runs/52080542079)
+passed all four History swaps on `fc8159e865a80fd020154ba3864d01164e0ed590`
+on `t3/history-import-public-reverse`. The direct-only branch remains at
+`8785e8c6c361961f0262d95898bd358c06f69f0a`.
+
+The public WorkflowService and direct History RPC receive the same request.
+Compare complete response protos including opaque continuation bytes, plus
+gRPC codes and messages. Save the public token for subsequent reads. The
+fixture asserts peer addresses for History (7234), Go Frontend (7233) and
+Rust Frontend (9233). Only public Unavailable responses are retried during
+reconnection, with a 20-second deadline per paired read.
+
+Go Frontend stays live throughout every swap. Jobs that build Rust also
+start a separate Rust Frontend before signaling, immediately after takeover
+and after the cold restart. Stop it between phases because the cluster
+helper requires one Frontend member during History replacement. The
+Go→Go control uses only Go Frontend.
+
+Both public implementations preserve the original version 1 cursor and
+its terminal suffix (2, 1). A fresh omitted-run read selects version 11.
+Its cursor survives the swap back. An explicit winner ID paired with the
+old cursor returns the same InvalidArgument message as direct History.
+The test covers PostgreSQL and public gRPC. It does not measure uninterrupted
+availability or keep one Rust Frontend process alive across the swaps.
