@@ -35,18 +35,9 @@ impl MutableState {
             return Ok(None);
         }
         let root: a::ActivityState = self.activity_data("")?;
-        let key = self.workflow_key();
-        let mut reference = ComponentRef::root(
-            ExecutionKey {
-                namespace_id: key.namespace_id.clone(),
-                business_id: key.workflow_id,
-                run_id: key.run_id,
-            },
-            archetype(),
-        );
-        reference.execution_last_update = self.current_versioned_transition().copied();
+        let reference = self.standalone_reference();
         Ok(Some(AddActivityTaskRequest {
-            namespace_id: key.namespace_id,
+            namespace_id: reference.key.namespace_id.clone(),
             schedule_to_start_timeout: root.schedule_to_start_timeout,
             task_queue: root.task_queue,
             priority: root.priority,
@@ -54,6 +45,20 @@ impl MutableState {
             stamp: dispatch.stamp,
             ..Default::default()
         }))
+    }
+
+    pub(crate) fn standalone_reference(&self) -> ComponentRef {
+        let key = self.workflow_key();
+        let mut reference = ComponentRef::root(
+            ExecutionKey {
+                namespace_id: key.namespace_id,
+                business_id: key.workflow_id,
+                run_id: key.run_id,
+            },
+            archetype(),
+        );
+        reference.execution_last_update = self.current_versioned_transition().copied();
+        reference
     }
 
     pub(crate) fn start_standalone_attempt(
