@@ -36,5 +36,7 @@ on paused retry. Rust already checks the mutable-state setting for paused and
 ordinary retries, but the History server factory left it at the false default.
 `t3/history-activity-retry-stamp-fix` binds the existing global dynamic key
 when building mutable-state settings. Default remains false. No retry math,
-probe blobs, config files or assertions changed. The same four-pair job runs
-on push; its result is pending. This does not test hot reload on cached runs.
+probe blobs, config files or assertions changed. The coordinator confirmed
+Actions run `52067240680` passed at `2f4296fd06fca86c7d5cbf29b8d4e8bbb45e8d13`:
+public, validity, default retry and enabled retry all passed the paired job.
+This does not test hot reload on cached runs or validate another integration SHA.
