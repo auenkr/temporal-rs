@@ -468,10 +468,11 @@ impl WorkflowApi {
                 .await?
                 .release();
         }
+        let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
         if incoming != ns.failover_version()
             || base.is_some()
             || tip.transition_count != 1
-            || !old.is_running()
+            || (!completed && !old.is_running())
             || shard.cluster_name_for_failover_version(true, version)
                 != shard.current_cluster_name()
         {
@@ -488,6 +489,24 @@ impl WorkflowApi {
         state.import_standalone(snapshot, Import::Create)?;
         let mut next = self.cache.acquire(key, archetype(), Priority::High).await?;
         next.install(state)?;
+        if completed {
+            let write = Write::Create {
+                mode: CreateWorkflowMode::UpdateCurrent,
+                previous_run_id: current_key.run_id,
+                previous_last_write_version: version,
+                check_run_already_exists: true,
+            };
+            next.persist(
+                shard.as_ref(),
+                write,
+                TransactionPolicy::Passive,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
+            return current.release();
+        }
         old.terminate_standalone_conflict(version)?;
         current
             .persist(
