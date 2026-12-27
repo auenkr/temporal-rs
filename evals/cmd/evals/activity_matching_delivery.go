@@ -38,6 +38,8 @@ func deliveryOwner(ctx context.Context, cell *restoreCluster, from, to, label st
 		return err
 	}
 	cell.peers[0] = next
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	if _, err := verifiedExecutable(next.Process.Pid, to); err != nil {
 		return err
 	}
@@ -115,7 +117,7 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != worker || !bytes.Equal(attempt.ComponentRef, queued.ComponentRef) || read("calls") != line {
 		return fmt.Errorf("unexpected committed pickup")
 	}
-	if err := deliveryOwner(pollCtx, cell, "go", "go", "delivery-replacement"); err != nil {
+	if err := deliveryOwner(ctx, cell, "go", "go", "delivery-replacement"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
@@ -123,7 +125,6 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	<-done
 	fmt.Printf("Matching poll attempt=%d err=%v lost=%s calls=%q\n", task.GetAttempt(), pollErr, read("lost"), read("calls"))
-	fmt.Printf("Matching rejected=%q\n", read("reject"))
 	var t tokens.Task
 	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || task.GetAttempt() != 3 || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != 3 || t.ActivityAttemptStamp != 3 || len(t.ComponentRef) == 0 || read("lost") != attempt.StartRequestId {
 		return fmt.Errorf("Matching did not deliver timeout retry")
@@ -152,8 +153,9 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	obsolete := false
 	for _, row := range strings.Split(read("reject"), "\n") {
 		fields := strings.Fields(row)
-		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[1] == "2" && strings.Contains(row, "invalid transition from Started") {
+		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[1] == "2" && strings.Contains(row, "*serviceerror.ObsoleteMatchingTask invalid transition from Started") {
 			obsolete = true
+			fmt.Printf("Matching rejected=%s\n", row)
 		}
 	}
 	if !obsolete {
