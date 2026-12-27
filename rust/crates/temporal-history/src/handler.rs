@@ -7,6 +7,7 @@ pub mod health;
 mod nexus;
 mod replication;
 mod scheduler;
+mod system_nexus;
 mod task_admin;
 use std::sync::Arc;
 
@@ -86,6 +87,7 @@ pub struct HistoryHandler {
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
+    pub nexus_endpoints: temporal_persistence::manager::NexusEndpointManager,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -310,6 +312,21 @@ macro_rules! workflow_methods {
                     workflow_status: response.workflow_status,
                     first_execution_run_id: response.first_execution_run_id,
                 }))
+            }
+
+            async fn start_nexus_operation(&self, request: Request<StartNexusOperationRequest>) -> std::result::Result<Response<StartNexusOperationResponse>, Status> {
+                self.deep.observe("StartNexusOperationRequest", false, async {
+                    let (headers, _, input) = request.into_parts();
+                    temporal_common::headers::scope::scope(headers, self.start_system_operation(input)).await.map(Response::new)
+                }).await
+            }
+
+            async fn cancel_nexus_operation(&self, request: Request<CancelNexusOperationRequest>) -> std::result::Result<Response<CancelNexusOperationResponse>, Status> {
+                self.deep.observe("CancelNexusOperationRequest", false, async {
+                    let cancel = request.into_inner().request.unwrap_or_default();
+                    system_nexus::validate_operation(&cancel.service, &cancel.operation)?;
+                    Err(Status::unknown("handler error (NOT_IMPLEMENTED): not implemented"))
+                }).await
             }
 
             async fn complete_nexus_operation_chasm(&self, request: Request<CompleteNexusOperationChasmRequest>) -> std::result::Result<Response<CompleteNexusOperationChasmResponse>, Status> {

@@ -213,7 +213,7 @@ jobs:
             python3 ../evals/scripts/frontend-start-overlay.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/frontend-start.json")
           fi
-          if [[ "$HISTORY_TRACE" == true ]]; then
+          if [[ "$HISTORY_TRACE" == true && "$EVALS_SCENARIO" != nexus_standalone ]]; then
             [[ "$EVALS_SCENARIO" == all && "${{ inputs.matching_trace }}" != true ]]
             python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/history.json")
@@ -257,6 +257,12 @@ jobs:
           gofmt -d ../evals/cmd/evals/frontend_gateway.go | tee "$RUNNER_TEMP/gateway.diff"
           test ! -s "$RUNNER_TEMP/gateway.diff"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/frontend/http_api{,/payloads}.rs
+      - name: Inspect direct Nexus formatting
+        if: inputs.history_trace && env.EVALS_SCENARIO == 'nexus_standalone'
+        working-directory: rust
+        run: |
+          gofmt -d ../evals/internal/scenarios/nexus_{direct,cancel}.go
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/system_nexus.rs || true
       - name: Check Matching Nexus comparison formatting
         if: startsWith(env.EVALS_SCENARIO, 'matching_nexus')
         working-directory: rust

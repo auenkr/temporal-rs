@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -28,11 +30,11 @@ import (
 // the expected result used by the direct History comparison.
 func StartStandaloneHTTP(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus) (string, *historyservice.CompleteNexusOperationChasmRequest, error) {
 	var raw string
-	req, err := standaloneRequest(ctx, env, state, &raw, nil)
+	req, err := standaloneRequest(ctx, env, state, &raw, nil, false)
 	return raw, req, err
 }
 
-func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback, checkStart bool) (*historyservice.CompleteNexusOperationChasmRequest, error) {
 	id := uuid.NewString()
 	queue := "standalone-" + id
 	w, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
@@ -47,23 +49,34 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	}
 	request := &workflowservice.StartNexusOperationExecutionRequest{
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
-		CompletionCallbacks: callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+		CompletionCallbacks: callbacks, Input: input, RequestId: "start-" + id, ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
 	}
+	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TIMED_OUT {
+		request.StartToCloseTimeout = durationpb.New(40 * time.Second)
+	}
+	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED {
+		request.NexusHeader = map[string]string{"x-cancel-control": id}
+	}
+	deadline := time.Now().Add(30 * time.Second)
 	start, err := wf.StartNexusOperationExecution(ctx, request)
-	if callback != nil && err != nil {
-		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		for err != nil && strings.Contains(err.Error(), "could not find Nexus endpoint by name: "+queue) {
-			select {
-			case <-wait.Done():
-				return nil, err
-			case <-time.After(250 * time.Millisecond):
-				start, err = wf.StartNexusOperationExecution(wait, request)
-			}
+	for err != nil && (strings.Contains(err.Error(), "could not find Nexus endpoint by name: "+queue) || strings.Contains(err.Error(), "connect: connection refused")) && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
 		}
+		start, err = wf.StartNexusOperationExecution(ctx, request)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if checkStart {
+		if !start.Started || start.RunId == "" {
+			return nil, fmt.Errorf("invalid initial start: %v", start)
+		}
+		if err := checkStandaloneStart(ctx, env, request, start.RunId); err != nil {
+			return nil, err
+		}
 	}
 	var raw string
 	select {
@@ -85,11 +98,11 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	if err != nil || business != id || run != start.RunId {
 		return nil, fmt.Errorf("wrong standalone completion target: %s %s %v", business, run, err)
 	}
-	_, err = wf.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{
+	started, err := wf.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{
 		Namespace: env.Namespace, OperationId: id, RunId: run, WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
 	})
-	if err != nil {
-		return nil, err
+	if err != nil || started.GetRunId() != run || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != "async-token" {
+		return nil, fmt.Errorf("waiting for durable start: %v %v", started, err)
 	}
 	req := &historyservice.CompleteNexusOperationChasmRequest{Completion: completion}
 	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED {
@@ -109,6 +122,27 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 		*callback = raw
 	}
 	return req, nil
+}
+
+func checkStandaloneStart(ctx context.Context, env *Env, request *workflowservice.StartNexusOperationExecutionRequest, run string) error {
+	wf := env.Client.WorkflowService()
+	replay, err := wf.StartNexusOperationExecution(ctx, request)
+	if err != nil || replay.GetStarted() || replay.GetRunId() != run {
+		return fmt.Errorf("start replay: %v %v", replay, err)
+	}
+	conflict := proto.Clone(request).(*workflowservice.StartNexusOperationExecutionRequest)
+	conflict.RequestId = uuid.NewString()
+	_, err = wf.StartNexusOperationExecution(ctx, conflict)
+	var existing *serviceerror.NexusOperationExecutionAlreadyStarted
+	if !errors.As(err, &existing) || existing.RunId != run || existing.StartRequestId != request.RequestId {
+		return fmt.Errorf("start conflict: %T %v", err, err)
+	}
+	conflict.IdConflictPolicy = enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING
+	replay, err = wf.StartNexusOperationExecution(ctx, conflict)
+	if err != nil || replay.GetStarted() || replay.GetRunId() != run {
+		return fmt.Errorf("use existing: %v %v", replay, err)
+	}
+	return nil
 }
 
 func NexusStandalone(frontend, history string) Scenario {
@@ -152,14 +186,78 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			if receiver != nil {
 				callbacks = receiver.callbacks(state)
 			}
-			req, err := standaloneRequest(ctx, env, state, nil, callbacks)
+			if name == "nexus_standalone" && state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED {
+				continue
+			}
+			req, err := standaloneRequest(ctx, env, state, nil, callbacks, false)
 			if err != nil {
 				return fmt.Errorf("standalone setup: %w", err)
 			}
 			cases[state] = req
 		}
+		const timedOut = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TIMED_OUT
+		const canceled = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED
+		var retryAt time.Time
+		var reverse *historyservice.CompleteNexusOperationChasmRequest
+		var earliestDeadline time.Time
+		if name == "nexus_standalone" {
+			if err := env.Cluster.SwapHistory(ctx, history); err != nil {
+				return err
+			}
+			const completed = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED
+			var err error
+			cases[completed], err = standaloneRequest(ctx, env, completed, nil, nil, true)
+			if err != nil {
+				return fmt.Errorf("completion start: %w", err)
+			}
+			reverse, err = standaloneRequest(ctx, env, canceled, nil, nil, true)
+			if err != nil {
+				return fmt.Errorf("reverse cancellation setup: %w", err)
+			}
+			earliestDeadline = time.Now().Add(40 * time.Second)
+			req, err := standaloneRequest(ctx, env, timedOut, nil, nil, true)
+			if err != nil {
+				return fmt.Errorf("timeout setup: %w", err)
+			}
+			cases[timedOut] = req
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			for _, created := range []*historyservice.CompleteNexusOperationChasmRequest{cases[completed], reverse, req} {
+				_, id, run, err := commonnexus.CompletionTarget(created.Completion)
+				if err != nil {
+					return err
+				}
+				start := &workflowservice.StartNexusOperationExecutionRequest{
+					Namespace: env.Namespace, OperationId: id, Endpoint: "standalone-" + id, Service: "completion", Operation: "capture",
+					RequestId: "start-" + id, ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+				}
+				if err := checkStandaloneStart(ctx, env, start, run); err != nil {
+					return fmt.Errorf("Go handoff: %w", err)
+				}
+				desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
+					Namespace: env.Namespace, OperationId: id, RunId: run,
+				})
+				info := desc.GetInfo()
+				if err != nil || info.GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING || info.GetState() != enumspb.PENDING_NEXUS_OPERATION_STATE_STARTED || info.GetOperationToken() != "async-token" || info.GetAttempt() != 1 {
+					return fmt.Errorf("Go readback of started operation: %v %v", desc, err)
+				}
+			}
+			retryAt, err = seedCancellation(ctx, env, cases[canceled])
+			if err != nil {
+				return fmt.Errorf("Go cancellation setup: %w", err)
+			}
+		}
 		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
 			return err
+		}
+		if !earliestDeadline.IsZero() && !time.Now().Before(earliestDeadline) {
+			return fmt.Errorf("handoff missed the operation deadline")
+		}
+		if !retryAt.IsZero() {
+			if err := resumeCancellation(ctx, env, cases[canceled], retryAt); err != nil {
+				return err
+			}
 		}
 		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
@@ -167,7 +265,37 @@ func standaloneScenario(name, frontend, history string) Scenario {
 		}
 		defer conn.Close()
 		h := historyservice.NewHistoryServiceClient(conn)
-		for state, req := range cases {
+		for _, state := range []enumspb.NexusOperationExecutionStatus{timedOut, enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED, enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED, canceled} {
+			req := cases[state]
+			if req == nil {
+				continue
+			}
+			if state == timedOut {
+				_, id, run, err := commonnexus.CompletionTarget(req.Completion)
+				if err != nil {
+					return err
+				}
+				deadline := time.Now().Add(70 * time.Second)
+				for {
+					list, err := env.Client.WorkflowService().ListNexusOperationExecutions(ctx, &workflowservice.ListNexusOperationExecutionsRequest{
+						Namespace: env.Namespace, Query: "OperationId = '" + id + "'",
+					})
+					if err != nil {
+						return err
+					}
+					if len(list.Operations) == 1 && list.Operations[0].RunId == run && list.Operations[0].GetStatus() == timedOut && list.Operations[0].CloseTime != nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						return fmt.Errorf("standalone timeout not indexed: %v", list)
+					}
+					time.Sleep(time.Second)
+				}
+				if _, err := h.CompleteNexusOperationChasm(ctx, req); status.Code(err) != codes.FailedPrecondition {
+					return fmt.Errorf("late completion after timeout: %v", err)
+				}
+				continue
+			}
 			bad := proto.Clone(req).(*historyservice.CompleteNexusOperationChasmRequest)
 			bad.Completion.RequestId = "wrong-request"
 			if _, err := h.CompleteNexusOperationChasm(ctx, bad); status.Code(err) != codes.NotFound {
@@ -216,8 +344,29 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				}
 			}
 		}
+		if reverse != nil {
+			if err := requestCancellation(ctx, env, cases[canceled], true); err != nil {
+				return err
+			}
+			if err := requestCancellation(ctx, env, reverse, false); err != nil {
+				return err
+			}
+			_, id, _, err := commonnexus.CompletionTarget(reverse.Completion)
+			if err != nil {
+				return err
+			}
+			if err := cancelAttempt(ctx, env, id, 1); err != nil {
+				return err
+			}
+			time.Sleep(time.Second)
+		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
+		}
+		if reverse != nil {
+			if err := finishReverseCancellation(ctx, env, h, reverse); err != nil {
+				return fmt.Errorf("reverse cancellation: %w", err)
+			}
 		}
 		for state, req := range cases {
 			_, id, run, err := commonnexus.CompletionTarget(req.Completion)
@@ -236,6 +385,17 @@ func standaloneScenario(name, frontend, history string) Scenario {
 					if len(cbs) != 1 || cbs[0].GetInfo().GetState() != enumspb.CALLBACK_STATE_SUCCEEDED || cbs[0].GetInfo().GetAttempt() != deliveryAttempts(state) {
 						return fmt.Errorf("callback state after handoff for %v: %v", state, cbs)
 					}
+				}
+				if name == "nexus_standalone" && state == canceled {
+					if err := checkCancellation(desc.GetInfo().GetCancellationInfo()); err != nil {
+						return err
+					}
+				}
+				if state == timedOut {
+					if desc.RunId != run || desc.GetInfo().GetStatus() != timedOut || desc.GetFailure().GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_START_TO_CLOSE || desc.GetFailure().GetMessage() != "operation timed out" {
+						return fmt.Errorf("timeout after handoff: %v", desc)
+					}
+					continue
 				}
 				if desc.RunId != run || desc.GetInfo().GetStatus() != state || !proto.Equal(desc.GetResult(), req.GetSuccess()) || !proto.Equal(desc.GetFailure(), req.GetFailure()) {
 					return fmt.Errorf("%s standalone mismatch: %v", state, desc)

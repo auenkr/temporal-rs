@@ -98,6 +98,14 @@ fi
 verify_processes baseline
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   run_candidate rust_history history
+  if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
+    for owner in go rust; do
+      trace="$RESULTS/history-peers/$owner/nexus.jsonl"
+      jq -c 'if .code == "AlreadyExists" then .message |= sub("run_id=[0-9a-f-]+$"; "run_id=<verified>") else . end' "$trace" > "$trace.comparable"
+    done
+    diff -u "$RESULTS/history-peers/"{go,rust}/nexus.jsonl.comparable
+    exit 0
+  fi
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi
