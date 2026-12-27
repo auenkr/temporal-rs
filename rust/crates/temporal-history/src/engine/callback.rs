@@ -173,6 +173,16 @@ impl WorkflowApi {
                 };
                 (None, Some((true, cause)))
             }
+            Some(Attributes::WorkflowExecutionTimedOutEventAttributes(timed_out))
+                if scheduler && update.is_none() && timed_out.new_execution_run_id.is_empty() =>
+            {
+                let cause = Failure {
+                    message: "operation exceeded internal timeout".into(),
+                    failure_info: Some(FailureInfo::TimeoutFailureInfo(Default::default())),
+                    ..Default::default()
+                };
+                (None, Some((false, cause)))
+            }
             Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed))
                 if update.is_some() =>
             {
