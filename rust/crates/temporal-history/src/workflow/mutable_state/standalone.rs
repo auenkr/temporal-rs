@@ -635,6 +635,12 @@ impl MutableState {
         };
         let (phase, identity) = match update {
             Update::Reset(req) => {
+                if root.status() == Phase::CancelRequested {
+                    return Err(ServiceError::failed_precondition(
+                        "cannot reset an activity with a pending cancellation",
+                    )
+                    .into());
+                }
                 if root.status() == Phase::ResetRequested {
                     return Err(ServiceError::failed_precondition(
                         "cannot reset an activity with a pending reset",

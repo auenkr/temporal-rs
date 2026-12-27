@@ -133,8 +133,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
 	outcome := os.Getenv("RETRY_OUTCOME")
 	switch outcome {
-	case "reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear":
-		return runningReset(ctx, cell, req, first, desc, strings.HasSuffix(outcome, "-clear"), strings.HasPrefix(outcome, "reset-success-"))
+	case "reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear":
+		return runningReset(ctx, cell, req, first, desc, outcome)
 	}
 	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 	fail := func(token []byte) error {
