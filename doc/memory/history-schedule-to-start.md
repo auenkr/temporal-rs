@@ -54,7 +54,8 @@ persists the create and loads via `any_run` for timer processing. The timer
 serializer preserves the archetype. Neither the same-owner public comparison
 nor the direct mutable-state controls prove a cold owner can consume it.
 
-Separate `t3/history-schedule-to-start-swap` fixture, not yet run: keep Go
+Separate `t3/history-schedule-to-start-swap` fixture, run `52132288405`
+queued at `4b46fc9e4` (empty trigger over `be282aa64`): keep Go
 peers alive, stop only History while Scheduled, and decode the root logical
 timer and the matching physical `TimerTaskInfo` from PostgreSQL while stopped.
 Require exactly one stamp-one pickup timer and one corresponding activity
@@ -63,3 +64,32 @@ before the 40-second deadline, verifying both executable identities and
 the same unstarted run. Keep the terminal payload, late poll, fresh pickup
 and post-close stability checks. Both directions require an exact swap marker.
 This is same-database restart, not passive replication or promotion.
+
+## M2 staging order (hold pending both runs)
+
+1. Common timeout retry base `d008686d6`. Apply heartbeat `38ad53006`
+   once if absent. Pickup alone is `4b01af400..70082286e` (one commit,
+   `70082286ea098ca83d60915772d9f9869b0dedf0`, including direct tests).
+   Equivalent path delta: `git diff d008686d6 4b46fc9e4 -- rust`. Do not
+   replace the heartbeat files wholesale or merge the entire branch.
+2. In `expire_standalone`, keep `waiting` for Scheduled, `running` for
+   Started or CancelRequested, and return early only for `!waiting && !running`
+   after the existing closed-run check. Do not restore the eager-origin
+   restriction. Keep the stamped pickup path separate from running timers.
+   In `start_standalone_attempt`, retain both running timer arms from actual
+   pickup and remove only the logical pickup timer plus dispatch side effect
+   in the nonduplicate block. Preserve heartbeat renewal, admission and both
+   test modules. No change to passive import or retry dispatch.
+3. Optional fixture delta: `git diff d008686d6 4b46fc9e4 -- evals`
+   (initial `16345b364`, then swap `be282aa64`). Merge the shared workflow
+   inputs and final marker steps rather than replacing the heartbeat matrix,
+   renewal gates or Rust build conditions. Use `schedule_to_start: true`
+   alone for same-owner, additionally `timeout_takeover: true` for swap;
+   leave `timeout_retries`, `non_eager_heartbeat` and `renewal_swap` false.
+   Gate the backoff marker on takeover without schedule-to-start and the
+   pickup swap marker on both flags. Keep the terminal marker for both.
+   Omit branch triggers `5a2a1d1f2` and `4b46fc9e4` from integration.
+
+Candidate `52131657233` running and swap `52132288405` queued at handoff
+preparation. Neither is evidence for the merged heartbeat + pickup tree;
+recheck the combined tree separately before claiming integration parity.
