@@ -204,6 +204,15 @@ macro_rules! workflow_methods {
                 }).await
             }
 
+            async fn replicate_workflow_state(&self, request: Request<ReplicateWorkflowStateRequest>) -> std::result::Result<Response<ReplicateWorkflowStateResponse>, Status> {
+                let input = request.into_inner();
+                let info = input.workflow_state.as_ref().and_then(|state| state.execution_info.as_ref())
+                    .ok_or_else(|| Status::invalid_argument("Missing workflow execution info."))?;
+                let engine = self.engine(&info.namespace_id, &info.workflow_id).await.map_err(|error| self.status(error))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.replicate_workflow_state(input).await.map(Response::new).map_err(|error| self.status(error))
+            }
+
             async fn stream_workflow_replication_messages(
                 &self,
                 request: Request<tonic::Streaming<StreamWorkflowReplicationMessagesRequest>>,

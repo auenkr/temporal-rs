@@ -139,6 +139,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
+		config := filepath.Join(os.Getenv("RUNNER_TEMP"), "state.yaml")
+		if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(config) || os.Getenv("SQL_HOST") != "127.0.0.1" || impl["frontend"] != cluster.Go || impl["worker"] != cluster.Go || impl["matching"] != cluster.Go {
+			return errors.New("history replication requires disposable Actions storage and Go peers")
+		}
+		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
+	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "frontend_s3" || focus == "frontend_gcs" {
 		config := os.Getenv("ARCHIVE_S3_CONFIG")
 		if focus == "frontend_gcs" {
@@ -244,6 +251,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if historyTime.Name != "" {
 		selected = []scenarios.Scenario{historyTime}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
+		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
