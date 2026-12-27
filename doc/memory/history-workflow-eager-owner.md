@@ -14,4 +14,12 @@ Complete with the original token, reject its duplicate, verify event links,
 payload, workflow result, one schedule/start/completion, no remaining activity
 row and zero Matching backlog at the final observation. No partial grant,
 same-task cancellation, standalone activity or strict PEERS credit.
-Actions verification pending.
+
+Run `52174545112`, job `161337296001`, artifact `18000929415` stopped on
+the Go→Go duplicate assertion after original completion. Pinned Go
+`service/history/api/respondactivitytaskcompleted/api.go:87` returns
+`consts.ErrActivityTaskNotFound`, a `serviceerror.NewNotFound` defined in
+`service/history/consts/const.go:45`. The SDK exposes a typed service error,
+not the raw gRPC status expected by the first fixture. Require the concrete
+NotFound type, converted NotFound code and exact pinned message. This is
+a fixture correction, not evidence of Rust divergence. Rerun pending.

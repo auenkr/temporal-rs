@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -20,7 +22,6 @@ import (
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	tokenpb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -139,8 +140,11 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second string) error {
 	if _, err := service.RespondActivityTaskCompleted(ctx, finish); err != nil {
 		return err
 	}
-	if _, err := service.RespondActivityTaskCompleted(ctx, finish); status.Code(err) != codes.NotFound {
-		return fmt.Errorf("duplicate completion: %v", err)
+	_, err = service.RespondActivityTaskCompleted(ctx, finish)
+	var missing *serviceerror.NotFound
+	const duplicate = "invalid activityID or activity already timed out or invoking workflow is completed"
+	if !errors.As(err, &missing) || serviceerror.ToStatus(missing).Code() != codes.NotFound || missing.Error() != duplicate {
+		return fmt.Errorf("duplicate completion: %T %v", err, err)
 	}
 	last, err := env.pollWorkflow(ctx, queue)
 	if err != nil {
