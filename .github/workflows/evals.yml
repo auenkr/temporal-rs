@@ -218,6 +218,10 @@ jobs:
             python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/history.json")
           fi
+          if [[ "$EVALS_SCENARIO" == nexus_overdue ]]; then
+            python3 ../evals/scripts/nexus-overdue-overlay.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/nexus-overdue.json")
+          fi
           go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Check exact Matching descriptor comparison
@@ -364,6 +368,17 @@ jobs:
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
+      - name: Record Nexus Frontend channel timing
+        if: always() && env.EVALS_SCENARIO == 'nexus_overdue'
+        run: |
+          for side in baseline rust_history; do
+            logs=("$RESULTS/$side-logs/"*frontend-go.log)
+            grep -H "nexus-wire " "${logs[@]}"
+            want=2
+            if [[ "$side" == rust_history ]]; then want=4; fi
+            test "$(grep -h -c "nexus-wire .* invoke " "${logs[@]}")" = "$want"
+            test "$(grep -h -c "nexus-wire .* result OK" "${logs[@]}")" = "$want"
+          done
       - name: Compare Frontend Nexus calls and listener proofs
         if: env.EVALS_SCENARIO == 'frontend_nexus'
         run: |

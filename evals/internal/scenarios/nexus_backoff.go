@@ -14,7 +14,10 @@ import (
 	h "go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	nexuspb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -234,24 +237,26 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	if _, err := h.NewHistoryServiceClient(goConn).CompleteNexusOperationChasm(ctx, req); status.Code(err) != codes.FailedPrecondition {
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
+	fmt.Printf("Nexus reload %d direct duplicate=FailedPrecondition\n", time.Now().UnixNano())
+	public, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer public.Close()
+	frontend := workflowservice.NewWorkflowServiceClient(public)
 	for _, rid := range []string{q.key.run, ""} {
-		// Go Frontend can briefly retain a refused History connection after the swap.
 		read := &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: q.key.id, RunId: rid, IncludeOutcome: true}
-		wait, cancel := context.WithTimeout(ctx, 8*time.Second)
-		desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(wait, read)
-		for err != nil && strings.Contains(err.Error(), "127.0.0.1:7234: connect: connection refused") && wait.Err() == nil {
-			fmt.Println("Retrying Go Describe after refused History connection")
-			select {
-			case <-wait.Done():
-				cancel()
-				return wait.Err()
-			case <-time.After(200 * time.Millisecond):
-			}
-			desc, err = env.Client.WorkflowService().DescribeNexusOperationExecution(wait, read)
-		}
-		cancel()
+		fmt.Printf("Nexus reload %d public explicit=%t\n", time.Now().UnixNano(), rid != "")
+		desc, err := frontend.DescribeNexusOperationExecution(ctx, read)
+		fmt.Printf("Nexus reload %d public result=%s\n", time.Now().UnixNano(), status.Code(err))
 		if err != nil {
-			return err
+			// Diagnose the listener independently. A successful diagnostic never replaces the failed public call.
+			direct, dialErr := historyConn(ctx)
+			if dialErr == nil {
+				defer direct.Close()
+				_, dialErr = nexuspb.NewNexusOperationServiceClient(direct).DescribeNexusOperation(ctx, &nexuspb.DescribeNexusOperationRequest{NamespaceId: q.key.ns, FrontendRequest: read})
+			}
+			return fmt.Errorf("public Describe failed (fresh 7234 result %v): %w", dialErr, err)
 		}
 		cbs := desc.GetCompletionCallbacks()
 		if desc.RunId != q.key.run || desc.GetInfo().GetStatus() != completed || !proto.Equal(desc.GetResult(), req.GetSuccess()) || len(cbs) != 1 || cbs[0].GetInfo().GetState() != enums.CALLBACK_STATE_SUCCEEDED || cbs[0].GetInfo().GetAttempt() != 2 {
