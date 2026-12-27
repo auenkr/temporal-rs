@@ -1,0 +1,14 @@
+name: History ReplicateEventsV2 enabled standby
+on:
+  push:
+    branches: [t3/history-replicate-v2-enabled]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  direct:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: replicate-v2-enabled
+      global_restore: true
+      history_case: replication_poll

@@ -9,15 +9,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	replication "go.temporal.io/server/api/replication/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -39,6 +43,61 @@ func pollCheckpoint(ctx context.Context) (int64, int64, error) {
 		return 0, 0, fmt.Errorf("standby reader has %d scopes", len(scopes))
 	}
 	return shard.RangeId, scopes[0].GetRange().GetInclusiveMin().GetTaskId(), nil
+}
+
+func checkDirectReplication(ctx context.Context, destination history.HistoryServiceClient, request *history.ReplicateEventsV2Request) error {
+	var expected historypb.History
+	if err := proto.Unmarshal(request.Events.Data, &expected); err != nil || len(expected.Events) != 2 {
+		return fmt.Errorf("invalid source batch: %v", err)
+	}
+	var first *persistence.WorkflowMutableState
+	var originalRows string
+	for pass := 1; pass <= 2; pass++ {
+		response, err := destination.ReplicateEventsV2(ctx, request)
+		if err != nil || !proto.Equal(response, &history.ReplicateEventsV2Response{}) {
+			return fmt.Errorf("standby delivery %d expected OK with empty response: %v %v", pass, response, err)
+		}
+		state, err := destination.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: request.NamespaceId, Execution: request.WorkflowExecution})
+		db := state.GetDatabaseMutableState()
+		histories := db.GetExecutionInfo().GetVersionHistories().GetHistories()
+		if err != nil || db.GetNextEventId() != 3 || len(histories) != 1 {
+			return fmt.Errorf("standby delivery %d next=%d branches=%d: %v", pass, db.GetNextEventId(), len(histories), err)
+		}
+		var branch persistence.HistoryBranch
+		if err := proto.Unmarshal(histories[0].BranchToken, &branch); err != nil {
+			return err
+		}
+		tree, err := uuid.Parse(branch.TreeId)
+		if err != nil {
+			return err
+		}
+		query := fmt.Sprintf("SELECT encode(branch_id,'hex'),node_id,txn_id,encode(data,'hex') FROM history_node WHERE shard_id=1 AND tree_id=decode('%x','hex') ORDER BY branch_id,node_id,txn_id", tree[:])
+		cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-F", " ", "-h", "127.0.0.1", "-U", os.Getenv("SQL_USER"), "-d", "global_standby", "-c", query)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		rows, err := cmd.Output()
+		if err != nil {
+			return err
+		}
+		stored := &historypb.History{}
+		for _, row := range strings.Split(strings.TrimSpace(string(rows)), "\n") {
+			fields := strings.Fields(row)
+			if len(fields) != 4 || fields[0] != strings.ReplaceAll(branch.BranchId, "-", "") {
+				return fmt.Errorf("missing or unexpected standby branch %s", branch.BranchId)
+			}
+			data, err := hex.DecodeString(fields[3])
+			var batch historypb.History
+			if err != nil || proto.Unmarshal(data, &batch) != nil {
+				return fmt.Errorf("invalid persisted history node %s", fields[1])
+			}
+			stored.Events = append(stored.Events, batch.Events...)
+		}
+		if !proto.Equal(stored, &expected) || (pass == 2 && (originalRows != string(rows) || !proto.Equal(first, db))) {
+			return fmt.Errorf("standby delivery %d changed history or mutable state for %s", pass, request.WorkflowExecution.RunId)
+		}
+		first, originalRows = db, string(rows)
+		fmt.Printf("standby 8234 ReplicateEventsV2 run=%s pass=%d status=OK persisted=2 next=3\n", request.WorkflowExecution.RunId, pass)
+	}
+	return nil
 }
 
 func liveReplicationPoll(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
@@ -72,6 +131,14 @@ func liveReplicationPoll(ctx context.Context, active, standby *restoreCluster, n
 		clients[index] = history.NewHistoryServiceClient(conn)
 	}
 	source, destination := clients[0], clients[1]
+	direct := os.Getenv("DIRECT_REPLICATE_V2") == "true"
+	if direct {
+		_, err := destination.ReplicateEventsV2(ctx, &history.ReplicateEventsV2Request{})
+		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "Namespace not set on request." {
+			return fmt.Errorf("enabled standby missing namespace: %v", err)
+		}
+		fmt.Printf("standby 8234 ReplicateEventsV2 empty: %v\n", err)
+	}
 	desc, err := active.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
 	if err != nil {
 		return err
@@ -159,7 +226,12 @@ func liveReplicationPoll(ctx context.Context, active, standby *restoreCluster, n
 				}
 			}
 			run := &commonpb.WorkflowExecution{WorkflowId: attrs.WorkflowId, RunId: attrs.RunId}
-			_, err = destination.ReplicateEventsV2(localCtx, &history.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run, VersionHistoryItems: attrs.VersionHistoryItems, Events: attrs.Events})
+			request := &history.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run, VersionHistoryItems: attrs.VersionHistoryItems, Events: attrs.Events}
+			if direct {
+				err = checkDirectReplication(localCtx, destination, request)
+			} else {
+				_, err = destination.ReplicateEventsV2(localCtx, request)
+			}
 			if err != nil {
 				return fmt.Errorf("apply task %d: %w", task.SourceTaskId, err)
 			}

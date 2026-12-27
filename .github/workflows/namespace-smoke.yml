@@ -5,6 +5,8 @@ on:
       fixture:
         type: string
         required: true
+      history_case:
+        type: string
       global_restore:
         type: boolean
       remote_namespace:
@@ -456,6 +458,16 @@ jobs:
           if [[ "$RESTORE_RUST_PEERS" == poll-* ]]; then
             export REPLICATION_POLL_LIVE=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#poll-}"
+            if [[ "${{ inputs.fixture == 'replicate-v2-enabled' }}" == true ]]; then
+              test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+              export DIRECT_REPLICATE_V2=true
+              case "$RESTORE_RUST_PEERS" in
+                go) ;;
+                sender) export RESTORE_RUST_PEERS=receiver ;;
+                *) exit 1 ;;
+              esac
+              echo "Direct ReplicateEventsV2 standby mode=$RESTORE_RUST_PEERS"
+            fi
             cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
             printf '\nhistory.replicatorProcessorMaxPollInterval:\n  - value: 5m\nhistory.replicatorProcessorMaxPollIntervalJitterCoefficient:\n  - value: 0.0\n' >> "$DYNAMIC_CONFIG"
             if [[ "$RESTORE_RUST_PEERS" == go ]]; then
