@@ -280,7 +280,7 @@ fn item_text(item: &VersionHistoryItem) -> String {
     if item.version != 0 {
         fields.push(format!("version:{}", item.version));
     }
-    fields.join(" ")
+    fields.join("  ")
 }
 
 fn histories_text(histories: &VersionHistories) -> String {
@@ -310,9 +310,9 @@ fn histories_text(histories: &VersionHistories) -> String {
         for item in &history.items {
             branch.push(format!("items:{{{}}}", item_text(item)));
         }
-        fields.push(format!("histories:{{{}}}", branch.join(" ")));
+        fields.push(format!("histories:{{{}}}", branch.join("  ")));
     }
-    fields.join(" ")
+    fields.join("  ")
 }
 
 pub fn find_first_index_with_item(h: &VersionHistories, item: &VersionHistoryItem) -> Result<i32> {
