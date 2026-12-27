@@ -194,7 +194,7 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		}
 	}
 	if os.Getenv("FAILBACK_RECONNECT") == "true" {
-		check, err := reconnectActivity(ctx, standby, name, ns, held)
+		check, err := reconnectActivity(ctx, standby, active, name, ns, held)
 		if err != nil {
 			return err
 		}

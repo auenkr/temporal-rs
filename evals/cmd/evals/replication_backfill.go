@@ -278,6 +278,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
 				r.outbound.observe(task)
 				r.outbound.record(connection, task)
+				if r.outbound.lose(ctx, connection, task) {
+					return fmt.Errorf("injected loss before downstream SendMsg")
+				}
 			}
 		}
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" && resp.GetMessages() != nil {
