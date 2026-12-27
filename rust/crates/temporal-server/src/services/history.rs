@@ -161,6 +161,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let failure_error = keys::MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_ERROR.get(dynamic);
     let total_warn = keys::MUTABLE_STATE_ACTIVITY_FAILURE_TOTAL_SIZE_LIMIT_WARN.get(dynamic);
     let total_error = keys::MUTABLE_STATE_ACTIVITY_FAILURE_TOTAL_SIZE_LIMIT_ERROR.get(dynamic);
+    let cancel_worker_command = keys::ENABLE_CANCEL_ACTIVITY_WORKER_COMMAND.get(dynamic);
     let skip = keys::WORKFLOW_TIME_SKIPPING_ENABLED.get(dynamic);
     let max_skip = keys::TIME_SKIPPING_MAX_ACCUMULATED_DURATION.get(dynamic);
     let transitions = keys::ENABLE_TRANSITION_HISTORY.get(dynamic);
@@ -224,6 +225,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let failure_error = failure_error.clone();
             let total_warn = total_warn.clone();
             let total_error = total_error.clone();
+            let cancel_worker_command = cancel_worker_command.clone();
             let skip = skip.clone();
             let max_skip = max_skip.clone();
             let transitions = transitions.clone();
@@ -251,6 +253,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     activity_failure_size_limit_error: failure_error.value(name).max(0) as usize,
                     activity_failure_total_size_limit_warn: total_warn.value(name).max(0) as usize,
                     activity_failure_total_size_limit_error: total_error.value(name).max(0) as usize,
+                    enable_cancel_activity_worker_command: cancel_worker_command.value(name),
                     time_skipping_enabled: skip.value(name),
                     max_skip: max_skip.get(),
                     enable_transition_history: transitions.value(name),
