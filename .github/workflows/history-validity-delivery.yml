@@ -1,7 +1,7 @@
-name: Unsent standalone History transfer takeover
+name: History crash during Matching enqueue response
 on:
   push:
-    branches: [wip/m5-unsent-transfer]
+    branches: [wip/m5-transfer-reply-crash]
 permissions:
   contents: read
   actions: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [unsent-go-go, unsent-go-rust, unsent-rust-go, unsent-rust-rust]
+        direction: [unsent-go-go-reply, unsent-go-rust-reply, unsent-rust-go-reply, unsent-rust-rust-reply]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

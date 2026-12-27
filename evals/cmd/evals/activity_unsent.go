@@ -25,7 +25,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func verifyUnsent(ctx context.Context, ns, id string, run uuid.UUID, rows string) error {
+func verifyPendingTransfer(ctx context.Context, ns, id string, run uuid.UUID, rows string, count int) error {
+	want := fmt.Sprintf("matching=%d", count)
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-v", "id="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM transfer_tasks WHERE position(convert_to(:'id','UTF8') IN data)>0;
@@ -45,13 +46,13 @@ SELECT 'matching='||count(*) FROM (SELECT task_queue_id FROM tasks UNION ALL SEL
 	}
 	found := 0
 	for _, line := range strings.Fields(string(out)) {
-		if line == "matching=0" {
+		if line == want {
 			continue
 		}
 		var task pb.TransferTaskInfo
 		data, err := hex.DecodeString(line)
 		if err != nil || proto.Unmarshal(data, &task) != nil {
-			return fmt.Errorf("unexpected pre-send row %.60s", line)
+			return fmt.Errorf("unexpected pending transfer row %.60s", line)
 		}
 		info := task.GetChasmTaskInfo()
 		if task.TaskType != server.TASK_TYPE_CHASM || info.GetTypeId() != chasm.GenerateTypeID("activity.dispatch") {
@@ -66,12 +67,12 @@ SELECT 'matching='||count(*) FROM (SELECT task_queue_id FROM tasks UNION ALL SEL
 		for _, logical := range root.GetComponentAttributes().GetSideEffectTasks() {
 			if logical.TypeId == info.TypeId && proto.Equal(logical.Data, info.Data) && proto.Equal(logical.VersionedTransition, info.TaskVersionedTransition) && logical.VersionedTransitionOffset == info.TaskVersionedTransitionOffset {
 				found++
-				fmt.Printf("unsent transfer task=%d run=%s stamp=1 transition=%v\n", task.TaskId, run, info.TaskVersionedTransition)
+				fmt.Printf("pending transfer task=%d run=%s stamp=1 transition=%v\n", task.TaskId, run, info.TaskVersionedTransition)
 			}
 		}
 	}
-	if found != 1 || !strings.HasSuffix(strings.TrimSpace(string(out)), "matching=0") {
-		return fmt.Errorf("expected one unsent dispatch, got %d", found)
+	if found != 1 || !strings.HasSuffix(strings.TrimSpace(string(out)), want) {
+		return fmt.Errorf("expected one pending dispatch, got %d", found)
 	}
 	return nil
 }
@@ -80,7 +81,9 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	if os.Getenv("GITHUB_ACTIONS") != "true" || cell.name != "active" || len(cell.peers) != 2 {
 		return fmt.Errorf("expected isolated History in Actions")
 	}
-	from, to, ok := strings.Cut(strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-"), "-")
+	selector := strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-")
+	holdReply := strings.HasSuffix(selector, "-reply")
+	from, to, ok := strings.Cut(strings.TrimSuffix(selector, "-reply"), "-")
 	if !ok || (from != "go" && from != "rust") || (to != "go" && to != "rust") {
 		return fmt.Errorf("invalid takeover selector")
 	}
@@ -100,7 +103,11 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	}
 	query := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: run.String()}
 	marker := func(label string) error {
-		want := fmt.Sprintf("%d %s 1", cell.peers[0].Process.Pid, id)
+		pid := cell.peers[0].Process.Pid
+		if label == "accepted" || label == "disconnected" || label == "replayed" {
+			pid = cell.peers[1].Process.Pid
+		}
+		want := fmt.Sprintf("%d %s 1", pid, id)
 		return awaitRestoreFor(ctx, 30*time.Second, "transfer boundary "+label+" "+want, func(context.Context) error {
 			data, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "transfer-"+label))
 			if err != nil || string(data) != want {
@@ -112,6 +119,18 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	if err := marker("history-" + from); err != nil {
 		return err
 	}
+	var original *pb.TaskInfo
+	count := 0
+	if holdReply {
+		if err := marker("accepted"); err != nil {
+			return err
+		}
+		original, err = validityTask(ctx, id, 1)
+		if err != nil {
+			return err
+		}
+		count = 1
+	}
 	before, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
@@ -120,8 +139,13 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	if err != nil || base != 2 {
 		return fmt.Errorf("initial version=%d: %v", base, err)
 	}
-	if err := verifyUnsent(ctx, ns, id, run, before); err != nil {
+	if err := verifyPendingTransfer(ctx, ns, id, run, before, count); err != nil {
 		return err
+	}
+	if holdReply {
+		if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "transfer-disconnected")); !os.IsNotExist(err) {
+			return fmt.Errorf("first send disconnected before owner loss")
+		}
 	}
 	if err := deliveryOwner(ctx, cell, from, to, "replacement"); err != nil {
 		return err
@@ -129,9 +153,19 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	if err := marker("replacement"); err != nil {
 		return err
 	}
+	if holdReply {
+		for _, label := range []string{"disconnected", "replayed"} {
+			if err := marker(label); err != nil {
+				return err
+			}
+		}
+		if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "transfer-early")); !os.IsNotExist(err) {
+			return fmt.Errorf("original History retried before replacement")
+		}
+	}
 	var queued *pb.TaskInfo
 	if err := awaitRestore(ctx, "replacement queued stamp 1", func(ctx context.Context) error {
-		queued, err = validityTask(ctx, id, 1)
+		queued, err = inspectQueuedTasks(ctx, id, 1, original, count+1)
 		return err
 	}); err != nil {
 		return err
@@ -189,6 +223,6 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 	if rows, err := standaloneRows(ctx, "global_active", run); err != nil || rows != started {
 		return fmt.Errorf("second poll changed execution: %v", err)
 	}
-	fmt.Printf("unsent pickup version=%d to %d second poll empty\n", base, v)
+	fmt.Printf("initial pickup version=%d to %d second poll empty\n", base, v)
 	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, a.StartRequestId, 1, 1)
 }

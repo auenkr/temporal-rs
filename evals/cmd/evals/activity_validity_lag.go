@@ -44,6 +44,10 @@ func validityTask(ctx context.Context, queue string, stamp int32) (*pb.TaskInfo,
 }
 
 func queuedValidityTask(ctx context.Context, queue string, stamp int32, original *pb.TaskInfo) (*pb.TaskInfo, error) {
+	return inspectQueuedTasks(ctx, queue, stamp, original, 0)
+}
+
+func inspectQueuedTasks(ctx context.Context, queue string, stamp int32, original *pb.TaskInfo, expected int) (*pb.TaskInfo, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-At", "-v", "queue="+queue)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data,task_id FROM tasks UNION ALL SELECT task_queue_id,data,task_id FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0;`)
@@ -61,6 +65,9 @@ func queuedValidityTask(ctx context.Context, queue string, stamp int32, original
 			return nil, fmt.Errorf("invalid queued retry row")
 		}
 		stamps = append(stamps, task.Data.Stamp)
+		if expected > 0 && task.Data.Stamp != stamp {
+			return nil, fmt.Errorf("unexpected task stamp %d", task.Data.Stamp)
+		}
 		if task.Data.Stamp == stamp {
 			if original != nil && !bytes.Equal(original.ComponentRef, task.Data.ComponentRef) {
 				return nil, fmt.Errorf("replayed retry changed reference")
@@ -70,6 +77,9 @@ func queuedValidityTask(ctx context.Context, queue string, stamp int32, original
 			}
 			match = task.Data
 		}
+	}
+	if expected > 0 && len(stamps) != expected {
+		return nil, fmt.Errorf("expected %d queued tasks, got %v", expected, stamps)
 	}
 	if match == nil {
 		return nil, fmt.Errorf("missing retry stamp %d among %v", stamp, stamps)
