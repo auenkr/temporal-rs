@@ -91,20 +91,30 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	original := due
 	var details *common.Payloads
 	var recorded time.Time
-	if renew {
+	var offsets []time.Duration
+	if os.Getenv("FAILBACK_REPEATED_HEARTBEAT") == "true" {
+		offsets = []time.Duration{9 * time.Second, 18 * time.Second}
+	} else if renew {
+		offsets = []time.Duration{12 * time.Second}
+	}
+	var superseded []time.Time
+	var staleTimers []string
+	for index, offset := range offsets {
+		superseded = append(superseded, due)
+		staleTimers = append(staleTimers, timerHex)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Until(original.Add(-18 * time.Second))):
+		case <-time.After(time.Until(task.StartedTime.AsTime().Add(offset))):
 		}
-		details = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("renew-" + start.RunId)}}}
+		details = &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("renew-%d-%s", index+1, start.RunId))}}}
 		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: task.TaskToken, Identity: held.poll.Identity, Details: details}); err != nil {
 			return err
 		}
 		query.IncludeHeartbeatDetails = true
 		source, err := active.workflow.DescribeActivityExecution(ctx, query)
 		beat := source.GetInfo().GetLastHeartbeatTime()
-		if err != nil || beat == nil || !beat.AsTime().Before(original) || !proto.Equal(source.GetInfo().GetHeartbeatDetails(), details) {
+		if err != nil || beat == nil || !beat.AsTime().After(recorded) || !beat.AsTime().Before(original) || int(source.GetInfo().GetTotalHeartbeatCount()) != index+1 || !proto.Equal(source.GetInfo().GetHeartbeatDetails(), details) {
 			return fmt.Errorf("invalid renewal %v: %v", source, err)
 		}
 		recorded = beat.AsTime()
@@ -112,15 +122,17 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if err := awaitRestore(ctx, "replicated heartbeat before promotion", func(ctx context.Context) error {
 			desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 			i := desc.GetInfo()
-			if err != nil || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetLastHeartbeatTime(), beat) || !proto.Equal(i.GetHeartbeatDetails(), details) || desc.GetOutcome() != nil {
+			if err != nil || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || int(i.GetTotalHeartbeatCount()) != index+1 || !proto.Equal(i.GetLastHeartbeatTime(), beat) || !proto.Equal(i.GetHeartbeatDetails(), details) || desc.GetOutcome() != nil {
 				return fmt.Errorf("invalid replicated renewal %v: %v", desc, err)
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		if count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, timerHex)); err != nil || count != "1" {
-			return fmt.Errorf("original heartbeat timer count %q: %v", count, err)
+		for n, stale := range staleTimers {
+			if count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, stale)); err != nil || count != "1" {
+				return fmt.Errorf("superseded timer %d count %q: %v", n, count, err)
+			}
 		}
 		root, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=''::bytea`, run[:]))
 		if err != nil {
@@ -140,10 +152,11 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		due = timers[0].ScheduledTime.AsTime()
 		visibility = due.Add(time.Millisecond).Truncate(time.Millisecond)
-		if _, err := pendingTimer(); err != nil {
+		timerHex, err = pendingTimer()
+		if err != nil {
 			return err
 		}
-		fmt.Printf("renewed run=%s original=%s recorded=%s due=%s\n", run, original, beat.AsTime(), due)
+		fmt.Printf("renewed run=%s count=%d original=%s recorded=%s due=%s\n", run, index+1, original, beat.AsTime(), due)
 	}
 	if overdue {
 		before := map[*restoreCluster]string{}
@@ -201,21 +214,27 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	want := &failure.Failure{Message: "activity StartToClose timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_START_TO_CLOSE}}}
 	transition := int64(2)
 	if renew {
-		transition = 3
+		transition += int64(len(offsets))
 		want.Message = "activity Heartbeat timeout"
 		want.GetTimeoutFailureInfo().TimeoutType = enums.TIMEOUT_TYPE_HEARTBEAT
 		want.GetTimeoutFailureInfo().LastHeartbeatDetails = details
+	}
+	for n, stale := range superseded {
+		next := due
+		if n+1 < len(superseded) {
+			next = superseded[n+1]
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Until(original.Add(5 * time.Second))):
+		case <-time.After(time.Until(stale.Add(5 * time.Second))):
 		}
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 		i := desc.GetInfo()
-		if err != nil || !time.Now().Before(due) || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetHeartbeatDetails(), details) || !i.GetLastHeartbeatTime().AsTime().Equal(recorded) || i.GetCloseTime() != nil || desc.GetOutcome() != nil {
+		if err != nil || !time.Now().Before(next) || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || int(i.GetTotalHeartbeatCount()) != len(offsets) || !proto.Equal(i.GetHeartbeatDetails(), details) || !i.GetLastHeartbeatTime().AsTime().Equal(recorded) || i.GetCloseTime() != nil || desc.GetOutcome() != nil {
 			return fmt.Errorf("renewed attempt after stale wake %v: %v", desc, err)
 		}
-		fmt.Printf("renewed attempt still running run=%s after original deadline by %s\n", run, time.Since(original))
+		fmt.Printf("renewed attempt still running run=%s after deadline %d by %s count=%d\n", run, n, time.Since(stale), len(offsets))
 	}
 	check := func(ctx context.Context) error {
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
