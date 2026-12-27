@@ -3,18 +3,20 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common/tqid"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -36,18 +38,23 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 		var request matching.AddActivityTaskRequest
 		var ref persistence.ChasmComponentRef
 		if proto.Unmarshal(data, &request) != nil || proto.Unmarshal(request.GetComponentRef(), &ref) != nil ||
-			request.GetStamp() != 1 || request.GetTaskQueue().GetName() != query.ActivityId || ref.GetBusinessId() != query.ActivityId ||
+			request.GetStamp() != 1 || ref.GetBusinessId() != query.ActivityId ||
 			ref.GetNamespaceId() == "" || ref.GetNamespaceId() != request.GetNamespaceId() || ref.GetRunId() != query.RunId ||
 			ref.GetArchetypeId() != chasm.GenerateTypeID("activity.activity") || len(ref.GetComponentPath()) != 0 {
 			return nil, fmt.Errorf("invalid %s dispatch %v", phase, &request)
 		}
+		partition, err := tqid.NormalPartitionFromRpcName(request.GetTaskQueue().GetName(), request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		if err != nil || partition.TaskQueue().Name() != query.ActivityId {
+			return nil, fmt.Errorf("wrong %s queue %q: %v", phase, request.GetTaskQueue().GetName(), err)
+		}
+		fmt.Printf("unsent run=%s phase=%s rejected-rpc-queue=%q partition=%d\n", query.RunId, phase, request.GetTaskQueue().GetName(), partition.PartitionId())
 		return &request, nil
 	}
 	original, err := blocked(".original")
 	if err != nil {
 		return err
 	}
-	transfer, err := unsentTransfer(ctx, query, original.GetNamespaceId())
+	transfer, err := unsentTransfer(ctx, query, original.GetNamespaceId(), "original")
 	if err != nil {
 		return err
 	}
@@ -70,7 +77,7 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 	if replacement.GetNamespaceId() != original.GetNamespaceId() {
 		return fmt.Errorf("replacement changed namespace")
 	}
-	again, err := unsentTransfer(ctx, query, original.GetNamespaceId())
+	again, err := unsentTransfer(ctx, query, original.GetNamespaceId(), "replacement")
 	if err != nil {
 		return err
 	}
@@ -101,36 +108,56 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 	return nil
 }
 
-func unsentTransfer(ctx context.Context, query *wf.DescribeActivityExecutionRequest, namespace string) (*persistence.TransferTaskInfo, error) {
-	rows, err := executionRows(ctx, namespace, query.ActivityId, query.RunId, `SELECT encode(t.data,'hex'),encode(c.metadata,'hex'),
- (SELECT count(*) FROM tasks WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0)
- + (SELECT count(*) FROM tasks_v2 WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0)
- FROM transfer_tasks t JOIN chasm_node_maps c USING(shard_id)
- WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.run_id=uuid_send(:'rid'::uuid)
- AND octet_length(c.chasm_path)=0 AND position(convert_to(:'wid','UTF8') IN t.data)>0;`)
+func unsentTransfer(ctx context.Context, query *wf.DescribeActivityExecutionRequest, namespace, phase string) (*persistence.TransferTaskInfo, error) {
+	rows, err := executionRows(ctx, namespace, query.ActivityId, query.RunId, `WITH nodes AS (
+ SELECT shard_id,chasm_path,metadata FROM chasm_node_maps
+ WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid)
+), root AS (SELECT * FROM nodes WHERE octet_length(chasm_path)=0)
+SELECT json_build_object(
+ 'Priority',(SELECT count(*) FROM tasks WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0),
+ 'Fair',(SELECT count(*) FROM tasks_v2 WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0),
+ 'Nodes',(SELECT count(*) FROM nodes),
+ 'Root',(SELECT encode(metadata,'hex') FROM root),
+ 'Transfers',(SELECT json_agg(encode(data,'hex')) FROM transfer_tasks WHERE shard_id IN (SELECT shard_id FROM root)),
+ 'Timers',(SELECT count(*) FROM timer_tasks WHERE position(convert_to(:'wid','UTF8') IN data)>0));`)
 	if err != nil {
 		return nil, err
 	}
+	var snapshot struct {
+		Priority, Fair, Nodes, Timers int
+		Root                          string
+		Transfers                     []string
+	}
+	if err := json.Unmarshal([]byte(rows), &snapshot); err != nil {
+		return nil, fmt.Errorf("decode %s transfer observation: %w", phase, err)
+	}
+	fmt.Printf("unsent phase=%s run=%s matching-priority=%d matching-fair=%d nodes=%d root=%t shard-transfers=%d timers=%d\n",
+		phase, query.RunId, snapshot.Priority, snapshot.Fair, snapshot.Nodes, snapshot.Root != "", len(snapshot.Transfers), snapshot.Timers)
+	if snapshot.Priority != 0 || snapshot.Fair != 0 {
+		return nil, fmt.Errorf("%s accepted before release: priority=%d fair=%d", phase, snapshot.Priority, snapshot.Fair)
+	}
+	var root persistence.ChasmNodeMetadata
+	metadata, err := hex.DecodeString(snapshot.Root)
+	if err != nil || len(metadata) == 0 || proto.Unmarshal(metadata, &root) != nil {
+		return nil, fmt.Errorf("%s missing or invalid root for %s, nodes=%d", phase, query.RunId, snapshot.Nodes)
+	}
 	var found *persistence.TransferTaskInfo
-	for _, line := range strings.Split(rows, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 3 || fields[2] != "0" {
-			return nil, fmt.Errorf("missing transfer or nonempty Matching backlog for %s", query.RunId)
-		}
+	for _, encoded := range snapshot.Transfers {
 		var task persistence.TransferTaskInfo
-		var root persistence.ChasmNodeMetadata
-		for index, message := range []proto.Message{&task, &root} {
-			data, err := hex.DecodeString(fields[index])
-			if err != nil || proto.Unmarshal(data, message) != nil {
-				return nil, fmt.Errorf("invalid transfer metadata at %d", index)
-			}
+		data, err := hex.DecodeString(encoded)
+		if err != nil || proto.Unmarshal(data, &task) != nil {
+			return nil, fmt.Errorf("invalid %s transfer record", phase)
+		}
+		if task.GetNamespaceId() != namespace || task.GetWorkflowId() != query.ActivityId || task.GetRunId() != query.RunId {
+			continue
 		}
 		info := task.GetChasmTaskInfo()
+		fmt.Printf("unsent phase=%s transfer=%d type=%v chasm=%d\n", phase, task.GetTaskId(), task.GetTaskType(), info.GetTypeId())
 		if task.GetTaskType() != enums.TASK_TYPE_CHASM || info.GetTypeId() != chasm.GenerateTypeID("activity.dispatch") {
 			continue
 		}
 		var payload activitypb.ActivityDispatchTask
-		if found != nil || task.GetTaskId() <= 0 || task.GetNamespaceId() != namespace || task.GetWorkflowId() != query.ActivityId || task.GetRunId() != query.RunId ||
+		if found != nil || task.GetTaskId() <= 0 ||
 			info.GetArchetypeId() != chasm.GenerateTypeID("activity.activity") || len(info.GetPath()) != 0 || info.GetTaskVersionedTransition() == nil ||
 			!proto.Equal(info.GetComponentInitialVersionedTransition(), root.GetInitialVersionedTransition()) ||
 			proto.Unmarshal(info.GetData().GetData(), &payload) != nil || payload.GetStamp() != 1 {
@@ -147,7 +174,7 @@ func unsentTransfer(ctx context.Context, query *wf.DescribeActivityExecutionRequ
 		}
 	}
 	if found == nil {
-		return nil, fmt.Errorf("no paired physical and logical activity.dispatch for %s", query.RunId)
+		return nil, fmt.Errorf("%s no paired physical and logical activity.dispatch for %s: shard transfers=%d logical tasks=%d timers=%d", phase, query.RunId, len(snapshot.Transfers), len(root.GetComponentAttributes().GetSideEffectTasks()), snapshot.Timers)
 	}
 	return found, nil
 }
