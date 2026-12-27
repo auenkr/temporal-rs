@@ -10,16 +10,17 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	history "go.temporal.io/server/api/historyservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/service/history/consts"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -56,14 +57,16 @@ func runActivityBulk(ctx context.Context, env *Env) error {
 		if err != nil {
 			return err
 		}
-		if err := probe.pauseType(ctx, "pair", uuid.NewString()); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "activity is already paused" {
-			return fmt.Errorf("expected type conflict: %v", err)
+		conflict := serviceerror.ToStatus(probe.pauseType(ctx, "pair", uuid.NewString()))
+		if conflict.Code() != codes.FailedPrecondition || conflict.Message() != "activity is already paused" {
+			return fmt.Errorf("expected type conflict, got %s: %q", conflict.Code(), conflict.Message())
 		}
 		if err := probe.verify(ctx, before, "a", [3]int32{2, 2, 2}); err != nil {
 			return fmt.Errorf("conflict rollback: %w", err)
 		}
-		if err := probe.pauseType(ctx, "absent", uuid.NewString()); status.Code(err) != codes.NotFound {
-			return fmt.Errorf("expected missing type: %v", err)
+		missing := serviceerror.ToStatus(probe.pauseType(ctx, "absent", uuid.NewString()))
+		if missing.Code() != codes.NotFound || missing.Message() != consts.ErrActivityNotFound.Error() {
+			return fmt.Errorf("expected missing type, got %s: %q", missing.Code(), missing.Message())
 		}
 		if err := probe.verify(ctx, before, "a", [3]int32{2, 2, 2}); err != nil {
 			return fmt.Errorf("unmatched type: %w", err)
