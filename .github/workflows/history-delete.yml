@@ -154,7 +154,7 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - name: Require heartbeat delivery, suppression, faults and recovery on both owners
+      - name: Require 21 distinct heartbeat markers on each owner
         id: heartbeat_traces
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: |
@@ -162,8 +162,10 @@ jobs:
           test "$WHN_FAILURE_CONTROLS" = 1
           once() {
             test "$(grep -Fxc -- "$1" "$trace")" = 1 || { echo "Missing or repeated in $trace: $1"; exit 1; }
+            markers["$1"]=1
           }
           for side in go rust; do
+            declare -A markers=()
             trace="results/$side.trace"
             jq -e --arg side "$side" '.status == "passed" and .services.history.impl == $side and (.scenarios | map(.name)) == ["history_heartbeat_dispatch"]' "results/$side.json"
             once 'namespace=whn-disabled capable=false sends=0 signals=2 outbound=0'
@@ -182,6 +184,14 @@ jobs:
             once 'fault=stall sends=1 signals=2 outbound=0'
             once 'fault=unavailable sends=1 signals=2 outbound=0'
             once 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0'
+            for reason in failure timeout; do
+              once "retry=$reason support=true stale=NotFound old=0 new=1 signals=2 outbound=0"
+            done
+            for support in false absent; do
+              once "retry=failure support=$support stale=NotFound old=0 new=0 signals=2 outbound=0"
+            done
+            test "${#markers[@]}" = 21
+            echo "$side: 21 distinct heartbeat markers verified"
           done
       - name: Verify heartbeat suppression across reload and rollback
         id: heartbeat_regressions
