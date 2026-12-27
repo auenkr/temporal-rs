@@ -272,6 +272,44 @@ pub fn add_and_switch(h: &mut VersionHistories, v: VersionHistory) -> Result<(bo
     Ok((switch, index))
 }
 
+fn item_text(item: &VersionHistoryItem) -> String {
+    let mut fields = Vec::new();
+    if item.event_id != 0 {
+        fields.push(format!("event_id:{}", item.event_id));
+    }
+    if item.version != 0 {
+        fields.push(format!("version:{}", item.version));
+    }
+    fields.join(" ")
+}
+
+fn histories_text(histories: &VersionHistories) -> String {
+    let mut fields = Vec::new();
+    let index = histories.current_version_history_index;
+    if index != 0 {
+        fields.push(format!("current_version_history_index:{index}"));
+    }
+    for history in &histories.histories {
+        let mut branch = Vec::new();
+        if !history.branch_token.is_empty() {
+            let mut token = String::new();
+            for &byte in history.branch_token.iter() {
+                if byte == b'\'' {
+                    token.push('\'');
+                } else {
+                    token.extend(std::ascii::escape_default(byte).map(char::from));
+                }
+            }
+            branch.push(format!("branch_token:\"{token}\""));
+        }
+        for item in &history.items {
+            branch.push(format!("items:{{{}}}", item_text(item)));
+        }
+        fields.push(format!("histories:{{{}}}", branch.join(" ")));
+    }
+    fields.join(" ")
+}
+
 pub fn find_first_index_with_item(h: &VersionHistories, item: &VersionHistoryItem) -> Result<i32> {
     h.histories
         .iter()
@@ -279,7 +317,9 @@ pub fn find_first_index_with_item(h: &VersionHistories, item: &VersionHistoryIte
         .map_or_else(
             || {
                 internal(format!(
-                    "version histories does not contains given item: {item:?}, {h:?}"
+                    "version histories does not contains given item: {}, {}",
+                    item_text(item),
+                    histories_text(h)
                 ))
             },
             |i| Ok(i as i32),

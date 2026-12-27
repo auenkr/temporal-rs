@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -268,6 +269,17 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 	return nil
 }
 
+var rawDiagnosticFields = regexp.MustCompile(`"([^"\\]|\\.)*"|  (histories|items|version):`)
+
+func rawDiagnosticText(message string) string {
+	return rawDiagnosticFields.ReplaceAllStringFunc(message, func(field string) string {
+		if field[0] == ' ' {
+			return field[1:]
+		}
+		return field
+	})
+}
+
 func rejectRawSwitchCursors(ctx context.Context, ns string, execution, alternate *commonpb.WorkflowExecution, version string, saved []byte, before *historyspb.VersionHistories) error {
 	conn, err := historyConn(ctx)
 	if err != nil {
@@ -310,7 +322,11 @@ func rejectRawSwitchCursors(ctx context.Context, ns string, execution, alternate
 			reply, callErr := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
 			response, err = reply.GetResponse(), callErr
 		}
-		if status.Code(err) != check.code || status.Convert(err).Message() != check.message || len(response.GetHistoryBatches())+len(response.GetHistoryNodeIds())+len(response.GetNextPageToken()) != 0 || response.GetVersionHistory() != nil {
+		actual, expected := status.Convert(err).Message(), check.message
+		if check.code == codes.Internal {
+			actual, expected = rawDiagnosticText(actual), rawDiagnosticText(expected)
+		}
+		if status.Code(err) != check.code || actual != expected || len(response.GetHistoryBatches())+len(response.GetHistoryNodeIds())+len(response.GetNextPageToken()) != 0 || response.GetVersionHistory() != nil {
 			return fmt.Errorf("%s: expected %s %q without data, got %v, %v", check.name, check.code, check.message, response, err)
 		}
 	}

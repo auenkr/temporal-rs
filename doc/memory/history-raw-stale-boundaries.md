@@ -1,0 +1,5 @@
+# Raw History invalid boundaries and execution identity
+
+Actions run 52070533719, job 161004102476, passed pinned Go but exposed Rust Debug formatting in V1's unknown-start Internal error. Both versions use `find_first_index_with_item`. Format that lookup failure as compact protobuf text including the failed item and the complete saved version histories. Go protobuf field separators may have one or two spaces. The oracle normalizes only doubled spaces before known field names outside quoted values; quoted branch bytes, omission of zero fields, ordering, punctuation, status and lookup IDs are still checked. V2 unknown end `(4,9)` reports `(3,9)` after its exclusive-end fallback; V1 reports `(4,9)`.
+
+After each current-index switch, verify rejection for another completed execution, just another workflow ID, just another run ID, changed start or end, negative start and unknown start or end version. Reject any returned batches, IDs, branch or cursor. Reuse the unmodified valid cursor afterward and require the original suffix exactly once. This checks cross-execution reuse, not arbitrary token editing.
