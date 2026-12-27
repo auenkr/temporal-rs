@@ -104,9 +104,33 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 			WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{Result: result},
 		},
 	}
-	response, err := history.RecordChildExecutionCompleted(ctx, direct)
-	if err != nil || !proto.Equal(response, &h.RecordChildExecutionCompletedResponse{}) {
-		return fmt.Errorf("direct child completion: %v, %v", response, err)
+	type receipt struct {
+		response *h.RecordChildExecutionCompletedResponse
+		err      error
+	}
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	receipts := make(chan receipt, 2)
+	for range 2 {
+		go func(input *request) {
+			ready <- struct{}{}
+			<-start
+			response, err := history.RecordChildExecutionCompleted(ctx, input)
+			receipts <- receipt{response, err}
+		}(proto.Clone(direct).(*request))
+	}
+	<-ready
+	<-ready
+	close(start)
+	first, second := <-receipts, <-receipts
+	if first.err != nil {
+		first, second = second, first
+	}
+	if first.err != nil || !proto.Equal(first.response, &h.RecordChildExecutionCompletedResponse{}) || second.response != nil || status.Code(second.err) != codes.NotFound || status.Convert(second.err).Message() != absent {
+		return fmt.Errorf("concurrent child completion expected OK and NotFound: %+v, %+v", first, second)
+	}
+	if _, ok := serviceerror.FromStatus(status.Convert(second.err)).(*serviceerror.NotFound); !ok {
+		return fmt.Errorf("duplicate completion expected typed NotFound: %v", second.err)
 	}
 	if err := env.waitForState(ctx, parent, "recorded"); err != nil {
 		return err
@@ -117,7 +141,40 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 	if err := env.waitForState(ctx, child, waiting); err != nil {
 		return err
 	}
-	fmt.Printf("owner=%s direct RecordChildExecutionCompleted OK parent=%s child=%s initiated=%d started=%d pending removed before child close\n", os.Getenv("HISTORY_IMPL"), parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId)
+	var completionID int64
+	checkCompletion := func() error {
+		events := env.Client.GetWorkflowHistory(ctx, parent.GetID(), parent.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var found int64
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				return err
+			}
+			if event.EventType != enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED {
+				continue
+			}
+			attrs := event.GetChildWorkflowExecutionCompletedEventAttributes()
+			if found != 0 || event.EventId <= pending.StartedEventId || attrs.GetInitiatedEventId() != pending.InitiatedEventId || attrs.GetStartedEventId() != pending.StartedEventId || !proto.Equal(attrs.GetWorkflowExecution(), direct.ChildExecution) || !proto.Equal(attrs.GetResult(), result) {
+				return fmt.Errorf("unexpected parent completion at %d after %d: %v", event.EventId, found, attrs)
+			}
+			found = event.EventId
+		}
+		if found == 0 || (completionID != 0 && found != completionID) {
+			return fmt.Errorf("parent completion changed: %d -> %d", completionID, found)
+		}
+		completionID = found
+		return nil
+	}
+	if err := checkCompletion(); err != nil {
+		return err
+	}
+	if err := reject(func(req *request) { req.CompletionEvent = direct.CompletionEvent }, codes.NotFound, absent); err != nil {
+		return err
+	}
+	if err := checkCompletion(); err != nil {
+		return err
+	}
+	fmt.Printf("owner=%s concurrent RecordChildExecutionCompleted OK+NotFound parent=%s child=%s initiated=%d started=%d completed=%d exact replay before child close\n", os.Getenv("HISTORY_IMPL"), parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId, completionID)
 	if err := env.Client.SignalWorkflow(ctx, child.GetID(), child.GetRunID(), finishSignal, "hello"); err != nil {
 		return err
 	}
@@ -167,6 +224,9 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 		if err := unchanged(before, ""); err != nil {
 			return err
 		}
+		if err := checkCompletion(); err != nil {
+			return err
+		}
 		if err := verifyChildHistory(ctx, env, parent); err != nil {
 			return err
 		}
@@ -179,6 +239,9 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 		return err
 	}
 	if err := reject(nil, codes.NotFound, "workflow execution already completed"); err != nil {
+		return err
+	}
+	if err := checkCompletion(); err != nil {
 		return err
 	}
 	return verifyChildHistory(ctx, env, parent)
