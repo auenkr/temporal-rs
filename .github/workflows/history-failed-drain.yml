@@ -1,7 +1,7 @@
 name: Reverse drain blocker outcomes
 on:
   push:
-    branches: [t3/history-scheduler-canceled-drain]
+    branches: [t3/history-scheduler-canceled-candidate]
 permissions:
   contents: read
   actions: read
