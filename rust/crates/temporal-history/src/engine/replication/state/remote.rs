@@ -92,7 +92,7 @@ impl WorkflowApi {
             }),
             end_event_id: snapshot.next_event_id,
             end_event_version: last.version,
-            maximum_page_size: 1,
+            maximum_page_size: 32,
             ..Default::default()
         };
         let mut batches = Vec::new();
@@ -101,9 +101,11 @@ impl WorkflowApi {
             let page = remote
                 .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
                 .await
-                .map_err(|status| Error::unavailable(status.to_string()))?
+                .map_err(ServiceError::from)?
                 .into_inner();
-            if page.version_history.as_ref() != Some(&history) || page.history_batches.is_empty() {
+            if page.version_history.as_ref() != Some(&history)
+                || (page.history_batches.is_empty() && !page.next_page_token.is_empty())
+            {
                 return Err(Error::unavailable("snapshot history changed or incomplete"));
             }
             for blob in page.history_batches {

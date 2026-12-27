@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
+	"strings"
 	"time"
 
 	common "go.temporal.io/api/common/v1"
@@ -87,6 +90,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		fmt.Printf("direct snapshot %s status=%v\n", state.ExecutionState.RunId, err)
 		return err
 	}
+	var prior *history.History
 	verify := func(run *common.WorkflowExecution, want *history.History, count int) error {
 		state, err := read(ctx, target, run)
 		if err != nil {
@@ -101,7 +105,14 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err != nil || !proto.Equal(got, want) {
 			return fmt.Errorf("standby events %v want %v: %v", got, want, err)
 		}
-		return nil
+		return snapshotRows(ctx, ns, run, histories, want, prior)
+	}
+	relay.rejectSnapshot.Store(true)
+	if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
+		return fmt.Errorf("missing remote rejection: %v", err)
+	}
+	if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("failed fetch published state: %v", err)
 	}
 	for range 2 {
 		if err := send(firstState); err != nil {
@@ -111,8 +122,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	if relay.stateReads.Load() == 0 {
-		return fmt.Errorf("no remote Admin reads")
+	if relay.stateReads.Load() != 1 {
+		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
 	}
 	fork, err := start()
 	if err != nil {
@@ -134,7 +145,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return fmt.Errorf("seed branch: %w", err)
 		}
 	}
-	prior := &history.History{Events: append(prefix.Events, loser)}
+	prior = &history.History{Events: append(prefix.Events, loser)}
 	if err := verify(fork, prior, 1); err != nil {
 		return err
 	}
@@ -175,6 +186,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
+	if relay.stateReads.Load() != 2 {
+		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
+	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
 		return err
 	}
@@ -192,4 +206,59 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return err
 	}
 	return verify(first, firstHistory, 1)
+}
+
+func snapshotRows(ctx context.Context, ns string, run *common.WorkflowExecution, histories *versions.VersionHistories, winner, prior *history.History) error {
+	query := func(sql string) (string, error) {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "global_standby", "-v", "ns="+ns, "-v", "wf="+run.WorkflowId, "-v", "run="+run.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(sql)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	rows, err := query(`SELECT (SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM current_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
+	if err != nil || rows != fmt.Sprintf("1|1|%d", len(histories.Histories)) {
+		return fmt.Errorf("persisted owner and tree count %s: %v", rows, err)
+	}
+	encoded, err := query(`SELECT encode(branch_id,'hex') || ':' || encode(data,'hex') FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') ORDER BY branch_id,node_id,txn_id;`)
+	if err != nil {
+		return fmt.Errorf("read history nodes %s: %v", encoded, err)
+	}
+	nodes := make(map[string][]*history.HistoryEvent)
+	for _, row := range strings.Fields(encoded) {
+		id, data, _ := strings.Cut(row, ":")
+		raw, err := hex.DecodeString(data)
+		if err != nil {
+			return err
+		}
+		var batch history.History
+		if err := proto.Unmarshal(raw, &batch); err != nil {
+			return err
+		}
+		nodes[id] = append(nodes[id], batch.Events...)
+	}
+	for index, version := range histories.Histories {
+		var token pb.HistoryBranch
+		if err := proto.Unmarshal(version.BranchToken, &token); err != nil || token.TreeId != run.RunId {
+			return fmt.Errorf("branch identity: %v", err)
+		}
+		want := winner
+		if int32(index) != histories.CurrentVersionHistoryIndex {
+			want = prior
+		}
+		got := &history.History{}
+		for _, ancestor := range token.Ancestors {
+			for _, event := range nodes[strings.ReplaceAll(ancestor.BranchId, "-", "")] {
+				if event.EventId >= ancestor.BeginNodeId && event.EventId < ancestor.EndNodeId {
+					got.Events = append(got.Events, event)
+				}
+			}
+		}
+		got.Events = append(got.Events, nodes[strings.ReplaceAll(token.BranchId, "-", "")]...)
+		if !proto.Equal(got, want) {
+			return fmt.Errorf("persisted branch %s got %v want %v", token.BranchId, got, want)
+		}
+		fmt.Printf("verified SQL owner=%s branch=%s current=%t events=%d\n", rows, token.BranchId, int32(index) == histories.CurrentVersionHistoryIndex, len(got.Events))
+	}
+	return nil
 }

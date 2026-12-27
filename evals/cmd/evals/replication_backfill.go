@@ -31,6 +31,7 @@ import (
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
 	stateReads        atomic.Int32
+	rejectSnapshot    atomic.Bool
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64
@@ -108,6 +109,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		req := new(adminservice.GetWorkflowExecutionRawHistoryV2Request)
 		if err := down.RecvMsg(req); err != nil {
 			return err
+		}
+		if r.rejectSnapshot.Swap(false) {
+			return status.Error(codes.InvalidArgument, "snapshot fixture interrupted")
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
