@@ -1,7 +1,7 @@
 name: Standalone pending dispatch across History replacement
 on:
   push:
-    branches: [t3/history-standalone-pending-swap]
+    branches: [t3/history-standalone-pending-swap, wip/m2-pending-swap]
 permissions:
   contents: read
 jobs:
