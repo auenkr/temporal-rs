@@ -39,16 +39,28 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 		return nil
 	}
 	for _, id := range []int32{-1, 0, 2147483647} {
+		var first *persistencepb.ShardInfo
 		for attempt := 0; attempt < 2; attempt++ {
-			_, err := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: id})
-			want := fmt.Sprintf("GetOrCreateShard: ShardID %d not found. Error: sql: no rows in result set", id)
-			if status.Code(err) != codes.NotFound || status.Convert(err).Message() != want {
-				return fmt.Errorf("missing shard %d: %v", id, err)
+			response, err := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: id})
+			info := response.GetShardInfo()
+			if err != nil || info == nil || info.ShardId != id || info.Owner != "" || info.RangeId != 0 || info.UpdateTime == nil {
+				return fmt.Errorf("unowned shard %d: %v, %v", id, info, err)
+			}
+			if first != nil && !proto.Equal(first, info) {
+				return fmt.Errorf("unowned shard changed on close: %v -> %v", first, info)
+			}
+			first = info
+			if err := checkShardRow(ctx, info); err != nil {
+				return err
 			}
 			if err := closeShard(id); err != nil {
 				return err
 			}
 		}
+	}
+	_, err = history.DescribeHistoryHost(ctx, &historyservice.DescribeHistoryHostRequest{ShardId: 2147483647})
+	if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "shard Id cannot be larger than max shard count" {
+		return fmt.Errorf("out-of-range ownership lookup: %v", err)
 	}
 	acquire := func(previous *persistencepb.ShardInfo) (*persistencepb.ShardInfo, error) {
 		host, err := history.DescribeHistoryHost(ctx, &historyservice.DescribeHistoryHostRequest{ShardId: 1})
@@ -92,7 +104,8 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 }
 
 func checkShardRow(ctx context.Context, info *persistencepb.ShardInfo) error {
-	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-c", `SELECT range_id,encode(data,'hex') FROM shards WHERE shard_id=1`)
+	query := fmt.Sprintf(`SELECT range_id,encode(data,'hex') FROM shards WHERE shard_id=%d`, info.ShardId)
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-c", query)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
