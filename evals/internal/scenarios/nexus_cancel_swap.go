@@ -2,7 +2,6 @@ package scenarios
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -16,6 +15,7 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -111,15 +111,20 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if err := checkCancelReplay(accepted, replayed); err != nil {
 		return err
 	}
+	frontend, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer frontend.Close()
 	poll, stop := context.WithTimeout(ctx, 30*time.Second)
 	window := time.AfterFunc(3*time.Second, stop)
 	defer window.Stop()
 	defer stop()
-	task, err := env.Client.WorkflowService().PollNexusTaskQueue(poll, &wf.PollNexusTaskQueueRequest{
+	task, err := wf.NewWorkflowServiceClient(frontend).PollNexusTaskQueue(poll, &wf.PollNexusTaskQueueRequest{
 		Namespace: env.Namespace, Identity: "cancel-replay-probe", TaskQueue: &tq.TaskQueue{Name: queue},
 	})
-	if ctx.Err() != nil || (!errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled) || poll.Err() != context.Canceled || task.GetRequest() != nil {
-		return fmt.Errorf("expected idle cancellation queue, task=%t err=%v", task.GetRequest() != nil, err)
+	if ctx.Err() != nil || status.Code(err) != codes.Canceled || poll.Err() != context.Canceled || task.GetRequest() != nil {
+		return fmt.Errorf("expected idle cancellation queue, task=%t err=%T %v poll=%v parent=%v", task.GetRequest() != nil, err, err, poll.Err(), ctx.Err())
 	}
 	history := h.NewHistoryServiceClient(fresh)
 	if _, err := history.CompleteNexusOperationChasm(ctx, completion); err != nil {
