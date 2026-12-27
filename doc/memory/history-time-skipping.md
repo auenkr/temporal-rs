@@ -1,0 +1,19 @@
+# History time-skipping poll
+
+`wip/m3-history-time` starts at `984748389`. Go `6f1263af4e13f70502187053004d4680d582e043` defines the handler in `service/history/api/polltimeskipping/api.go` and projects persisted fields in `service/history/workflow/timeskipping.go` (`ToFastForwardInfo`). Actions `52036126754`, job `160893887001`, passed on `6789b1cc572a2dc3a868cc4c97b10cdd201a2c69` with formatting, the Rust precedence test and `EVALS_SCENARIO=history_time`.
+
+## Test boundary
+
+Run `history-time.yml` on Actions. Each side uses a separate disposable PostgreSQL database. Pinned Go starts and persists three workflows in `frontend-pause-enabled` before the observation window. One finishes a 30-minute virtual fast-forward and then completes by signal. Two have unpolled workflow tasks, one terminated and one still pending. A fourth ordinary workflow exercises absence of fast-forward info. History restarts on the same store, using Go in the control and Rust in the candidate. Frontend, Matching and Worker stay Go. The Go client overlay records the peer of completed RPCs. `history-baseline.py` checks process identity and ownership of 127.0.0.1:7234 before and after the window.
+
+Run `52035291080` showed that ring membership and a successful direct History call can precede Go Frontend reconnecting. Check DescribeWorkflowExecution on the ordinary run through 127.0.0.1:7233 before opening the window. Keep the exact measured counts.
+
+- Eleven direct History calls per side include seven OK responses and four full InvalidArgument status comparisons. Cases include missing and malformed namespace UUIDs, a missing workflow ID and an invalid run UUID.
+- Six Go Frontend calls reached History per side. The matching ID returned completed, execution ended or poll timeout under a one-second namespace budget. A different ID took precedence in each case. The disabled namespace returned PermissionDenied without forwarding an extra poll.
+- Each response was compared as a protobuf against its own Go seed, retaining the exact target timestamp. Decoded SQL execution info agreed on target, duration, ID and completion. Execution data bytes, next event ID and CHASM metadata stayed unchanged across takeover and polls. Shard range increased.
+
+## Implementation limits
+
+The read uses a low-priority workflow lease, rechecks the current pointer on closed runs, subscribes before reading persistence and releases the lease before waiting. Rust uses the per-run event notifier with a one-second fallback for current-pointer changes and shard shutdown. Go has a dedicated workflow-wide fast-forward notification stream. Reset and disabled-state precedence are unit tested. The paired fixture does not induce an in-flight reset, continuation or ownership loss during a pending poll. Existing mutation guards for time-skipping runs remain in force. The verified scope is polling Go-created state. Rust creation, virtual timer advancement and mutation of these runs remain separate work.
+
+The standard `history_handoff` run `52036166506`, job `160894011542`, also passed at the same code SHA. Its direct inventory reports 56 overrides and nine observed methods. PollWorkflowExecutionTimeSkipping was an OK pair for the ordinary execution with a missing fast-forward.
