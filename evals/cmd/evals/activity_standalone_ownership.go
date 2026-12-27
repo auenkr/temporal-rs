@@ -28,7 +28,7 @@ FROM chasm_node_maps WHERE run_id=decode('%x','hex') ORDER BY chasm_path`, run[:
 	return string(out), nil
 }
 
-func prepareStandaloneHeartbeat(ctx context.Context, cell *restoreCluster, name string, held *failoverActivity, rejected func(error, int) bool) (func() error, error) {
+func prepareStandaloneHeartbeat(ctx context.Context, cell, returning *restoreCluster, name string, held *failoverActivity, rejected func(error, int) bool) (func() error, error) {
 	id := uuid.NewString()
 	client := cell.workflow
 	start, err := client.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
@@ -59,8 +59,14 @@ func prepareStandaloneHeartbeat(ctx context.Context, cell *restoreCluster, name 
 	if err != nil || !proto.Equal(desc.GetInfo().GetHeartbeatDetails(), held.beat) || desc.GetInfo().GetLastHeartbeatTime() == nil {
 		return nil, fmt.Errorf("standalone checkpoint mismatch: %v", err)
 	}
+	fmt.Printf("standalone checkpoint run=%s attempt=%d eager=%t count=%d\n", start.RunId, task.GetAttempt(), start.GetEagerActivityTask() != nil, desc.GetInfo().GetTotalHeartbeatCount())
 	if err := awaitRestore(ctx, "standalone checkpoint replicated", func(ctx context.Context) error {
-		_, err := standaloneRows(ctx, "global_active", run)
+		copy, err := returning.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: start.RunId, IncludeHeartbeatDetails: true})
+		i := copy.GetInfo()
+		if err != nil || i.GetRunId() != start.RunId || i.GetActivityId() != id || i.GetAttempt() != 1 || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetHeartbeatDetails(), held.beat) || !proto.Equal(i.GetLastHeartbeatTime(), desc.GetInfo().GetLastHeartbeatTime()) {
+			return fmt.Errorf("returning Go checkpoint mismatch: %v %v", i, err)
+		}
+		_, err = standaloneRows(ctx, "global_active", run)
 		return err
 	}); err != nil {
 		return nil, err

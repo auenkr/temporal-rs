@@ -233,8 +233,8 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := move(standalone, id, 1, 2); err != nil {
 		return err
 	}
-	check, err := prepareStandaloneHeartbeat(ctx, standby, standalone, held, func(err error, owner int) bool { return rejectedFor(standalone, err, owner) })
-	if err != nil || check == nil {
+	check, err := prepareStandaloneHeartbeat(ctx, standby, active, standalone, held, func(err error, owner int) bool { return rejectedFor(standalone, err, owner) })
+	if err != nil {
 		return err
 	}
 	if err := move(standalone, id, 0, 11); err != nil {

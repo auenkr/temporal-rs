@@ -47,7 +47,7 @@ impl MutableState {
         let token = Token {
             namespace_id: key.namespace_id, run_id: key.run_id.clone(), activity_id: key.workflow_id.clone(),
             activity_type: start.activity_type.as_ref().map_or_else(String::new, |t| t.name.clone()),
-            attempt: 1, component_ref: reference.serialize(), ..Default::default()
+            attempt: 1, activity_attempt_stamp: 1, component_ref: reference.serialize().into(), ..Default::default()
         };
         let options = ActivityOptions {
             task_queue: start.task_queue.clone(), schedule_to_close_timeout: start.schedule_to_close_timeout,
@@ -63,7 +63,7 @@ impl MutableState {
             retry_policy: start.retry_policy.clone(), priority: start.priority.clone(), original_options: Some(options), ..Default::default()
         });
         self.activity_node("LastAttempt", None, &a::ActivityAttemptState {
-            count: 1, started_time: now, dispatch_time: now, last_worker_identity: start.identity, start_request_id: start.request_id, ..Default::default()
+            count: 1, stamp: 1, started_stamp: 1, started_time: now, dispatch_time: now, start_request_id: start.request_id, ..Default::default()
         });
         self.activity_node("RequestData", None, &a::ActivityRequestData {
             input: start.input.clone(), header: start.header.clone(), user_metadata: start.user_metadata,
@@ -75,7 +75,7 @@ impl MutableState {
             self.activity_node(&temporal_chasm::path::encode(&["Visibility", "SA"], false)?, None, &sa);
         }
         Ok(wf::PollActivityTaskQueueResponse {
-            task_token: token.encode_to_vec(), activity_id: key.workflow_id, activity_run_id: key.run_id,
+            task_token: token.encode_to_vec().into(), activity_id: key.workflow_id, activity_run_id: key.run_id,
             workflow_namespace: start.namespace, activity_type: start.activity_type, attempt: 1,
             scheduled_time: now, current_attempt_scheduled_time: now, started_time: now,
             input: start.input, header: start.header, retry_policy: start.retry_policy, priority: start.priority,

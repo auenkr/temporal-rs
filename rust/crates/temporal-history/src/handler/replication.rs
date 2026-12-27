@@ -279,7 +279,7 @@ impl Sender {
                     shard_id: self.shard.shard_id(), namespace_id: key.namespace_id.clone(),
                     workflow_id: key.workflow_id.clone(), run_id: key.run_id.clone(), archetype_id: sync.archetype_id,
                 }).await?;
-                let snapshot = crate::engine::describe::record_to_proto(record);
+                let snapshot = crate::engine::describe::record_to_proto(record.state);
                 let transition = snapshot.execution_info.as_ref().and_then(|info| info.transition_history.last()).copied()
                     .ok_or_else(|| Error::internal("missing standalone activity transition"))?;
                 let artifact = rep::VersionedTransitionArtifact {
