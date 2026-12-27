@@ -257,6 +257,9 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		if lagErr != nil || caughtErr != nil {
 			return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
 		}
+		if os.Getenv("PICKUP_DELIVERY") != "" {
+			return matchingDelivery(ctx, active, query, queued, run, q)
+		}
 		if pickup != nil {
 			beforeReplay := func(committed string) error {
 				if os.Getenv("VALIDITY_SWAP") != "true" {

@@ -1,0 +1,125 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	tq "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	tokens "go.temporal.io/server/api/token/v1"
+	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func deliveryOwner(ctx context.Context, cell *restoreCluster, from, to, label string) error {
+	old := cell.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, from); err != nil {
+		return err
+	}
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	cell.peers[0] = nil
+	if old.Wait() == nil || old.ProcessState.Success() {
+		return fmt.Errorf("expected History process loss")
+	}
+	next, err := cell.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), label, "history")
+	if err != nil {
+		return err
+	}
+	cell.peers[0] = next
+	return awaitRestore(ctx, fmt.Sprintf("delivery History %s pid=%d to %s pid=%d", from, old.Process.Pid, to, next.Process.Pid), func(ctx context.Context) error {
+		if _, err := verifiedExecutable(next.Process.Pid, to); err != nil {
+			return err
+		}
+		out, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :7234").CombinedOutput()
+		if err != nil || bytes.Count(out, []byte("pid=")) != 1 || !bytes.Contains(out, []byte(fmt.Sprintf("pid=%d,", next.Process.Pid))) {
+			return fmt.Errorf("replacement listener: %s %v", out, err)
+		}
+		return nil
+	})
+}
+
+func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, q *tq.TaskQueue) error {
+	if cell.name != "active" || len(cell.peers) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" {
+		return fmt.Errorf("expected isolated active History and Go Matching")
+	}
+	const worker = "delivery-worker"
+	dir := os.Getenv("RESULTS")
+	read := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(data)
+	}
+	before, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	base, err := pickupVersion(before)
+	if err != nil {
+		return err
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	poll := &wf.PollActivityTaskQueueRequest{Namespace: query.Namespace, TaskQueue: q, Identity: worker}
+	var task *wf.PollActivityTaskQueueResponse
+	var pollErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		task, pollErr = cell.workflow.PollActivityTaskQueue(pollCtx, poll)
+	}()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "held")); err == nil {
+			break
+		}
+		select {
+		case <-done:
+			return fmt.Errorf("poll ended before gate attempt=%d err=%v", task.GetAttempt(), pollErr)
+		case <-pollCtx.Done():
+			return pollCtx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	committed, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	v, err := pickupVersion(committed)
+	var attempt activity.ActivityAttemptState
+	for _, row := range strings.Fields(committed) {
+		cols := strings.Split(row, "|")
+		if len(cols) == 3 && cols[0] == hex.EncodeToString([]byte("LastAttempt")) {
+			data, err := hex.DecodeString(cols[2])
+			if err != nil || proto.Unmarshal(data, &attempt) != nil {
+				return fmt.Errorf("invalid durable attempt")
+			}
+		}
+	}
+	line := fmt.Sprintf("%s %s 2 %d %d\n", attempt.StartRequestId, run, attempt.StartedTime.AsTime().UnixNano(), cell.peers[1].Process.Pid)
+	fmt.Printf("Matching commit version=%d to %d calls=%q\n", base, v, read("calls"))
+	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != worker || !bytes.Equal(attempt.ComponentRef, queued.ComponentRef) || read("calls") != line {
+		return fmt.Errorf("unexpected committed pickup")
+	}
+	if err := deliveryOwner(ctx, cell, "go", "go", "delivery-replacement"); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+		return err
+	}
+	<-done
+	fmt.Printf("Matching poll attempt=%d err=%v lost=%s calls=%q\n", task.GetAttempt(), pollErr, read("lost"), read("calls"))
+	var t tokens.Task
+	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || task.GetAttempt() != 2 || !proto.Equal(task.GetStartedTime(), attempt.StartedTime) || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != 2 || t.ActivityAttemptStamp != queued.Stamp || !bytes.Equal(t.ComponentRef, queued.ComponentRef) || read("lost") != attempt.StartRequestId || read("calls") != line+line {
+		return fmt.Errorf("Matching did not recover the original pickup")
+	}
+	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, attempt.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
+}
