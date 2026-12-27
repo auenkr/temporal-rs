@@ -202,21 +202,43 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 			return fmt.Errorf("replacement checkpoint %v: %v", info, err)
 		}
 		secondBase = info.LastHeartbeatTime.AsTime()
-		if os.Getenv("RETRY_SUCCESS") == "true" {
+		nonRetryable := os.Getenv("RETRY_FAILURE") == "true"
+		if nonRetryable || os.Getenv("RETRY_SUCCESS") == "true" {
 			result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("attempt two succeeded")}}}
 			expiry := secondBase.Add(window)
-			if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: req.Identity, Result: result}); err != nil {
+			wantStatus := enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
+			lastFailure := prior
+			marker := "result=preserved"
+			if nonRetryable {
+				wantStatus = enums.ACTIVITY_EXECUTION_STATUS_FAILED
+				marker = "failure=NonRetryableFailure"
+				lastFailure = &failure.Failure{
+					Message: "worker rejected attempt two",
+					FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{
+						Type: "Permanent", NonRetryable: true,
+					}},
+					Cause: &failure.Failure{Message: "invalid input", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Validation"}}},
+				}
+				if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: req.Identity, Failure: lastFailure}); err != nil {
+					return fmt.Errorf("replacement failure: %w", err)
+				}
+			} else if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: req.Identity, Result: result}); err != nil {
 				return fmt.Errorf("replacement completion: %w", err)
 			}
-			completed := func() error {
+			terminal := func() error {
 				resp, err := client.DescribeActivityExecution(ctx, desc)
 				info := resp.GetInfo()
-				if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetAttempt() != 2 || !info.GetCloseTime().AsTime().Before(expiry) || info.GetCloseTime().AsTime().Before(secondBase) || !proto.Equal(resp.GetOutcome().GetResult(), result) || !proto.Equal(info.GetLastFailure(), prior) || info.GetTotalHeartbeatCount() != 2 || !info.GetLastHeartbeatTime().AsTime().Equal(secondBase) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) {
-					return fmt.Errorf("completed replacement %v: %v", resp, err)
+				outcome := resp.GetOutcome()
+				matches := proto.Equal(outcome.GetResult(), result)
+				if nonRetryable {
+					matches = outcome.GetRetryState() == enums.RETRY_STATE_NON_RETRYABLE_FAILURE && proto.Equal(outcome.GetFailure(), lastFailure)
+				}
+				if err != nil || info.GetStatus() != wantStatus || info.GetAttempt() != 2 || !info.GetCloseTime().AsTime().Before(expiry) || info.GetCloseTime().AsTime().Before(secondBase) || !matches || !proto.Equal(info.GetLastFailure(), lastFailure) || info.GetTotalHeartbeatCount() != 2 || !info.GetLastHeartbeatTime().AsTime().Equal(secondBase) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) {
+					return fmt.Errorf("terminal replacement %v: %v", resp, err)
 				}
 				return nil
 			}
-			if err := completed(); err != nil {
+			if err := terminal(); err != nil {
 				return err
 			}
 			rows, err := standaloneRows(ctx, "global_active", run)
@@ -231,15 +253,15 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 					return err
 				}
 			}
-			if err := completed(); err != nil {
+			if err := terminal(); err != nil {
 				return err
 			}
 			after, err := standaloneRows(ctx, "global_active", run)
 			if err != nil || rows != after {
-				return fmt.Errorf("completed rows changed after heartbeat deadline: %v", err)
+				return fmt.Errorf("terminal rows changed after heartbeat deadline: %v", err)
 			}
 			fmt.Printf("replacement expiry=%s observed=%s\n", expiry, time.Now())
-			fmt.Println("non-eager backoff checkpoint=2 result=preserved stale=NotFound duplicate=0")
+			fmt.Printf("non-eager backoff checkpoint=2 %s stale=NotFound duplicate=0\n", marker)
 			return nil
 		}
 	}
