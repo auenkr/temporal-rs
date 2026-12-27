@@ -444,6 +444,7 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    sync_workflow_state SyncWorkflowStateRequest SyncWorkflowStateResponse execution,
     rebuild_mutable_state RebuildMutableStateRequest RebuildMutableStateResponse execution,
     generate_last_history_replication_tasks GenerateLastHistoryReplicationTasksRequest GenerateLastHistoryReplicationTasksResponse execution,
     reapply_events ReapplyEventsRequest ReapplyEventsResponse request.workflow_execution,

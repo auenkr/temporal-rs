@@ -31,6 +31,7 @@ mod signal;
 mod signal_with_start;
 mod standby;
 mod start;
+mod sync_source;
 mod tasks;
 mod timers;
 mod updates;
