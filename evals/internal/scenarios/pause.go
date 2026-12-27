@@ -70,9 +70,7 @@ func (w pausedWorkflow) swapHistory(ctx context.Context, impl string) error {
 	})
 }
 
-func (w pausedWorkflow) activityRequests(ctx context.Context, original string) error {
-	service := w.env.Client.WorkflowService()
-	execution := w.execution(w.runID)
+func (w pausedWorkflow) scheduleRetry(ctx context.Context) error {
 	schedule := &commandpb.ScheduleActivityTaskCommandAttributes{
 		ActivityId: "a", ActivityType: &commonpb.ActivityType{Name: "activity"},
 		TaskQueue:           &taskqueuepb.TaskQueue{Name: w.queue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -85,7 +83,13 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	}); err != nil {
 		return err
 	}
-	if err := w.failActivity(ctx); err != nil {
+	return w.failActivity(ctx)
+}
+
+func (w pausedWorkflow) activityRequests(ctx context.Context, original string) error {
+	service := w.env.Client.WorkflowService()
+	execution := w.execution(w.runID)
+	if err := w.scheduleRetry(ctx); err != nil {
 		return err
 	}
 	pause := func(request string) error {

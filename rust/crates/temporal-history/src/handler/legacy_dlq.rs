@@ -300,7 +300,8 @@ impl HistoryHandler {
         let mut tasks = Vec::new();
         for info in infos {
             if info.task_type != TaskType::ReplicationHistory as i32 {
-                let sync = super::replication_sync::convert(&*shard, info, crate::time::EPOCH).await?;
+                let sync =
+                    super::replication_sync::convert(&*shard, info, crate::time::EPOCH).await?;
                 tasks.push(sync.unwrap_or_default());
                 continue;
             }

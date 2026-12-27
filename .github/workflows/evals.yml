@@ -249,10 +249,8 @@ jobs:
         if: env.EVALS_SCENARIO == 'history_handoff'
         working-directory: rust
         run: |
-          gofmt -w ../evals/internal/scenarios/legacy_{dlq,sync}.go
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_sync}.rs
-          git diff | sed -e '/^diff --git/d' -e '/^index /d' -e '/^--- /d' -e 's|^+++ b/|*** Update File: |' -e 's/^@@ .*/@@/' | base64 -w0
-          echo
+          test -z "$(gofmt -l ../evals/internal/scenarios/legacy_{dlq,sync}.go ../evals/cmd/evals/history_dlq_xdc.go)"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_sync}.rs
       - name: Check HTTP gateway comparison formatting
         if: env.EVALS_SCENARIO == 'frontend_gateway'
         working-directory: rust

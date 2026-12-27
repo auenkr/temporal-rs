@@ -117,7 +117,9 @@ pub(super) async fn convert(
                 scheduled_time: activity.scheduled_time,
                 started_event_id: activity.started_event_id,
                 start_version: activity.start_version,
-                started_time: activity.started_time.filter(|_| activity.started_event_id != 0),
+                started_time: activity
+                    .started_time
+                    .filter(|_| activity.started_event_id != 0),
                 last_heartbeat_time: activity.last_heartbeat_update_time,
                 details: activity.last_heartbeat_details,
                 attempt: activity.attempt,

@@ -98,6 +98,11 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
 		return err
 	}
+	if os.Getenv("LEGACY_DLQ_CONFIG") != "" {
+		if err := legacyActivity(ctx, h, env, ns); err != nil {
+			return err
+		}
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}
