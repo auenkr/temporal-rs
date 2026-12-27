@@ -1,7 +1,7 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration]
+    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration, wip/m2-history-nexus]
 permissions:
   contents: read
 jobs:
@@ -33,6 +33,19 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Reject unknown, empty and extra activity modes before setup
+        working-directory: evals
+        env:
+          DYNAMIC_CONFIG: invalid-mode-must-not-reach-setup
+        run: |
+          reject() {
+            local code=0
+            bash scripts/history-activity-failure-limits.sh "$@" || code=$?
+            test "$code" -eq 2
+          }
+          reject expiraton
+          reject ''
+          reject expiration extra
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -74,7 +87,14 @@ jobs:
       - name: Compare original expiration precedence across History takeover
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh expiration
+        run: |
+          bash scripts/history-activity-failure-limits.sh expiration
+          for side in go rust; do
+            probes="../results/history_activity_expiration/$side-probes.log"
+            test "$(wc -l < "$probes")" -eq 14
+            test "$(grep -c '^failure limit pending=' "$probes")" -eq 3
+            test "$(grep -c '^failure limit terminal=' "$probes")" -eq 11
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
