@@ -1,12 +1,17 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy, wip/m2-history-next]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, wip/m2-history-next, wip/m2-history-thirteen]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [normal, faults]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -28,6 +33,7 @@ jobs:
       DYNAMIC_CONFIG: config/matrix.yaml
       RESULTS: ${{ github.workspace }}/logs
       HISTORY_TRACE: 'true'
+      OPTIONS_TRANSPORT: ${{ matrix.transport == 'faults' && 'true' || 'false' }}
       EVALS_SCENARIO: history_options
       FRONTEND_IMPL: go
       MATCHING_IMPL: go
@@ -52,6 +58,9 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
+          if [ "$OPTIONS_TRANSPORT" = true ]; then
+            python3 ../evals/scripts/history-options-transport.py "$RUNNER_TEMP"
+          fi
           go build -overlay "$RUNNER_TEMP/history.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
@@ -60,6 +69,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
+          if [ "$OPTIONS_TRANSPORT" = true ]; then
+            git restore -- crates/temporal-history/src/engine/reset_versions.rs
+          fi
       - working-directory: evals
         shell: bash
         run: |
@@ -69,21 +81,32 @@ jobs:
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_options"]' "$RESULTS/$side.json"
             dir="$RESULTS/history-peers/$side"
-            jq -se 'map(.code)==["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
-            grep '^OPTIONS ' "$RESULTS/$side.log" > "$dir/readback.txt"
-            test "$(wc -l < "$dir/readback.txt")" = 3
+            extra=8
+            if [ "$OPTIONS_TRANSPORT" = true ]; then
+              extra=12
+              grep '^TRANSPORT ' "$RESULTS/$side.log" > "$dir/transport.txt"
+              test "$(wc -l < "$dir/transport.txt")" = 4
+              diff -u <(printf '17 error\n17 error\n17 ok\n18 ok\n') "$dir/sender.txt"
+            fi
+            jq -se --argjson extra "$extra" 'map(.code)==(["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] + [range($extra) | "OK"]) and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
+            grep -E '^(OPTIONS|REACTIVATION) ' "$RESULTS/$side.log" > "$dir/readback.txt"
+            test "$(grep -c '^OPTIONS ' "$dir/readback.txt")" = 3
+            test "$(grep -c '^REACTIVATION ' "$dir/readback.txt")" = 3
           done
           ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          if [ "$OPTIONS_TRANSPORT" = true ]; then
+            diff -u "$RESULTS/history-peers/"{go,rust}/transport.txt
+          fi
           for file in direct.jsonl readback.txt; do
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
       - working-directory: rust
         run: |
           cargo fmt -p temporal-history --check
-          test -z "$(gofmt -l ../evals/internal/scenarios/history_options.go ../evals/cmd/evals/main.go)"
+          test -z "$(gofmt -l ../evals/internal/scenarios/history_options*.go ../evals/internal/cluster/cluster.go ../evals/cmd/evals/main.go)"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-options
+          name: history-options-${{ matrix.transport }}
           path: logs
           retention-days: 3
