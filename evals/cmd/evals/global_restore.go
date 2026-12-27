@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+    outbound *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
 	mysqlFixture          bool
@@ -412,9 +413,17 @@ func globalRestore() (err error) {
 			}
 		}()
 	}
+	var outboundAddress string
+	if os.Getenv("FAILBACK_OUTBOUND")=="true" {
+		standby.outbound=&outboundActivityTrace{}
+		observer:=&gapRelay{source:standby.conn,outbound:standby.outbound}
+		address,stop,e:=observer.listen();if e!=nil{return e};defer stop();outboundAddress=address
+	}
 	for _, pair := range [][2]*restoreCluster{{active, standby}, {standby, active}} {
+		address:=pair[1].address
+		if pair[1]==standby && outboundAddress!=""{address=outboundAddress}
 		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{
-			FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true,
+			FrontendAddress: address, EnableRemoteClusterConnection: true, EnableReplication: true,
 		})
 		if err != nil {
 			return fmt.Errorf("connect %s: %w", pair[0].name, err)

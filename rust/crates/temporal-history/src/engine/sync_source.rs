@@ -134,7 +134,7 @@ async fn read_batches(
         .collect())
 }
 
-fn can_mutate(info: &pb::WorkflowExecutionInfo, target: &Transition) -> bool {
+pub(crate) fn can_mutate(info: &pb::WorkflowExecutionInfo, target: &Transition) -> bool {
     let Some(first) = info
         .sub_state_machine_tombstone_batches
         .first()
