@@ -183,6 +183,18 @@ impl WorkflowApi {
         req: api::RecordActivityTaskStartedRequest,
     ) -> Result<api::RecordActivityTaskStartedResponse> {
         let shard = self.shard()?;
+        if !req.component_ref.is_empty() {
+            let mut lease = self.standalone_lease(&req.component_ref).await?;
+            let (reply, changed) = lease
+                .state()
+                .expect("loaded")
+                .start_standalone_attempt(req)?;
+            if changed {
+                lease = persist_active(lease, shard.as_ref()).await?;
+            }
+            lease.release()?;
+            return Ok(reply);
+        }
         let poll = req
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;

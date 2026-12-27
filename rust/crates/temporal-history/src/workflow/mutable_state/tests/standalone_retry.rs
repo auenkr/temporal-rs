@@ -1,0 +1,92 @@
+use super::*;
+use crate::workflow::mutable_state::standalone::Update;
+use temporal_proto::temporal::api::common::v1::RetryPolicy;
+use temporal_proto::temporal::api::enums::v1::RetryState;
+use temporal_proto::temporal::api::failure::v1::{
+    ApplicationFailureInfo, Failure, failure::FailureInfo,
+};
+use temporal_proto::temporal::api::workflowservice::v1::StartActivityExecutionRequest;
+use temporal_proto::temporal::server::api::token::v1::Task as Token;
+
+fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+    let shard = Arc::new(TestShard::default());
+    let mut state = MutableState::new(
+        shard.clone(),
+        Settings::default(),
+        Arc::new(Namespace::new(namespace_detail(), false, 0)),
+        "activity",
+        "run",
+        NOW,
+    );
+    state
+        .create_standalone(StartActivityExecutionRequest {
+            request_id: "start".into(),
+            request_eager_execution: true,
+            schedule_to_close_timeout: Some(to_proto_duration(timeout)),
+            retry_policy: Some(RetryPolicy {
+                initial_interval: Some(to_proto_duration(Duration::SECOND)),
+                maximum_interval: Some(to_proto_duration(Duration::SECOND)),
+                maximum_attempts: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let failure = Failure {
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                next_retry_delay: Some(to_proto_duration(Duration::MINUTE)),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    state
+        .apply_standalone(
+            &Token {
+                attempt: 1,
+                activity_attempt_stamp: 1,
+                ..Default::default()
+            },
+            Update::Fail(Some(Box::new(failure)), "worker".into()),
+        )
+        .unwrap();
+    (state, shard)
+}
+
+#[test]
+fn override_survives_policy_cap_and_due_replay() {
+    let (mut state, shard) = after_failure(Duration::HOUR);
+    let due = NOW + chrono::Duration::minutes(1);
+    let info = state.standalone_info(false).unwrap();
+    assert_eq!(info.attempt, 2);
+    assert_eq!(
+        info.next_attempt_schedule_time,
+        Some(to_proto_timestamp(due))
+    );
+    assert!(!state.standalone_valid(1).unwrap());
+    assert!(!state.dispatch_standalone_retry(NOW).unwrap());
+    assert!(state.dispatch_standalone_retry(due).is_err());
+    assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+    shard.seconds.store(60, Ordering::SeqCst);
+    assert!(state.dispatch_standalone_retry(due).unwrap());
+    assert!(!state.dispatch_standalone_retry(due).unwrap());
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+    assert!(state.standalone_valid(2).unwrap());
+    assert!(
+        state
+            .standalone_info(false)
+            .unwrap()
+            .current_retry_interval
+            .is_none()
+    );
+}
+
+#[test]
+fn retry_at_schedule_to_close_deadline_is_terminal() {
+    let (mut state, _) = after_failure(Duration::MINUTE);
+    let outcome = state.standalone_outcome().unwrap().unwrap();
+    assert_eq!(outcome.retry_state(), RetryState::Timeout);
+    assert!(!state.dispatch_standalone_retry(NOW).unwrap());
+    assert!(!state.insert_tasks().contains_key(&Category::TIMER));
+}

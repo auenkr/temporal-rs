@@ -246,7 +246,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
-	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" {
+	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" {
 		isolateHistory = true
 	}
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
@@ -345,6 +345,9 @@ func globalRestore() (err error) {
 	streamEpoch := time.Now()
 	if err := active.start(ctx, 0); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "standalone_retry" {
+		return standaloneRetry(ctx, active)
 	}
 	var relay *gapRelay
 	if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {

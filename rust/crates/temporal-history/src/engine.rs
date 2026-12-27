@@ -248,7 +248,10 @@ impl WorkflowApi {
         req: api::IsActivityTaskValidRequest,
     ) -> Result<api::IsActivityTaskValidResponse> {
         if !req.component_ref.is_empty() {
-            return Err(Error::NotPorted("standalone activity component validation"));
+            let mut lease = self.standalone_lease(&req.component_ref).await?;
+            let is_valid = lease.state().expect("loaded").standalone_valid(req.stamp)?;
+            lease.release()?;
+            return Ok(api::IsActivityTaskValidResponse { is_valid });
         }
         let shard = self.shard()?;
         let mut lease = self

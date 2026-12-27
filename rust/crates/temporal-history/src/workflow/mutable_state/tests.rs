@@ -3,6 +3,7 @@ mod changes;
 mod close;
 mod pending;
 mod rebuild;
+mod standalone_retry;
 mod state_sync;
 mod transaction;
 

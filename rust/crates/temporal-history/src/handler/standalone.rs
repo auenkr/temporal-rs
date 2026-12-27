@@ -38,7 +38,7 @@ impl HistoryHandler {
 
     async fn apply_worker_update(
         &self,
-        token: Task,
+        mut token: Task,
         namespace: &str,
         update: Update,
     ) -> std::result::Result<bool, Status> {
@@ -49,12 +49,14 @@ impl HistoryHandler {
             || token.namespace_id != namespace
             || !token.workflow_id.is_empty()
             || token.activity_id != reference.key.business_id
-            || token.run_id != reference.key.run_id
+            || reference.key.run_id.is_empty()
+            || (!token.run_id.is_empty() && token.run_id != reference.key.run_id)
         {
             return Err(Status::invalid_argument(
                 "invalid standalone activity token",
             ));
         }
+        token.run_id = reference.key.run_id;
         let engine = self
             .engine(namespace, &token.activity_id)
             .await

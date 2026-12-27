@@ -8,6 +8,43 @@ use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
+    pub(super) async fn standalone_lease(&self, data: &[u8]) -> Result<Lease> {
+        let reference = temporal_chasm::component_ref::ComponentRef::deserialize(data)?;
+        let shard = self.shard()?;
+        let key = reference.key;
+        Self::active_namespace(&shard, &key.namespace_id).await?;
+        let workflow = WorkflowKey::new(&key.namespace_id, &key.business_id, &key.run_id);
+        self.any_run(&shard, &workflow, archetype()).await
+    }
+
+    pub fn is_standalone_dispatch(task: &crate::tasks::Task) -> bool {
+        matches!(&task.kind, crate::tasks::TaskKind::Chasm(chasm)
+            if chasm.info.archetype_id == archetype() && chasm.info.path.is_empty()
+                && chasm.info.type_id == temporal_chasm::type_id::generate_type_id("activity.dispatch"))
+    }
+
+    pub async fn prepare_standalone_dispatch(
+        &self,
+        task: &crate::tasks::Task,
+    ) -> Result<
+        Option<temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest>,
+    > {
+        let crate::tasks::TaskKind::Chasm(chasm) = &task.kind else {
+            return Err(Error::internal("expected activity dispatch"));
+        };
+        let shard = self.shard()?;
+        Self::active_namespace(&shard, &task.workflow_key.namespace_id).await?;
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
+        let request = lease
+            .state()
+            .expect("loaded")
+            .standalone_dispatch(&chasm.info)?;
+        lease.release()?;
+        Ok(request)
+    }
+
     /// Apply eventless eager state only along a verified transition history.
     pub async fn apply_standalone_snapshot(
         &self,
@@ -228,18 +265,21 @@ impl WorkflowApi {
                 "missing standalone activity start fields",
             ));
         }
-        if !start.request_eager_execution
-            || !start.completion_callbacks.is_empty()
+        if !start.completion_callbacks.is_empty()
             || !start.links.is_empty()
             || start
                 .start_delay
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-            || start
+            || (start
                 .heartbeat_timeout
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
+                && !start
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.maximum_attempts == 1))
         {
             return Err(Error::NotPorted(
-                "standalone activity requires immediate eager dispatch without callbacks, links or heartbeat timer",
+                "standalone activity requires immediate dispatch without callbacks, links or retryable heartbeat timers",
             ));
         }
         let pointer = self
@@ -318,7 +358,7 @@ impl WorkflowApi {
         Ok(wf::StartActivityExecutionResponse {
             run_id,
             started: true,
-            eager_activity_task: Some(task),
+            eager_activity_task: task,
             ..Default::default()
         })
     }
@@ -331,10 +371,13 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
-        let info = lease
+        let mut info = lease
             .state()
             .expect("loaded")
             .standalone_info(query.include_heartbeat_details)?;
+        if !query.include_last_failure {
+            info.last_failure = None;
+        }
         let outcome = if query.include_outcome {
             lease.state().expect("loaded").standalone_outcome()?
         } else {
@@ -346,6 +389,46 @@ impl WorkflowApi {
             outcome,
             ..Default::default()
         })
+    }
+
+    pub async fn process_standalone_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+        let shard = self.shard()?;
+        let key = &task.workflow_key;
+        let mut lease = self.any_run(&shard, key, archetype()).await?;
+        let ns = Self::active_namespace(&shard, &key.namespace_id).await?;
+        let state = lease.state().expect("loaded");
+        if state.last_write_version()? > ns.failover_version() {
+            return Err(Error::unavailable(
+                "standalone timer ahead of namespace ownership",
+            ));
+        }
+        let changed = match &task.kind {
+            crate::tasks::TaskKind::Chasm(timer) => {
+                if !Self::is_standalone_dispatch(task)
+                    || state.standalone_dispatch(&timer.info)?.is_none()
+                {
+                    return lease.release();
+                }
+                state.dispatch_standalone_retry(task.visibility_time)?
+            }
+            _ => {
+                state.dispatch_standalone_retry(task.visibility_time)?
+                    || state.expire_standalone(task.visibility_time)?
+            }
+        };
+        if !changed {
+            return lease.release();
+        }
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 
     pub(crate) async fn update_standalone(

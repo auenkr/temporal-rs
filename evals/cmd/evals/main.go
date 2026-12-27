@@ -284,6 +284,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_standalone_initial" {
+		selected = []scenarios.Scenario{scenarios.HistoryStandaloneInitial}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
 	}
@@ -349,6 +352,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_failure_limits" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityFailureLimits}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_timeouts" {
+		selected = []scenarios.Scenario{scenarios.HistoryEagerTimeouts}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
