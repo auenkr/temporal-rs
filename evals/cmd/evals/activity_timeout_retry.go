@@ -56,6 +56,13 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		req.HeartbeatTimeout = durationpb.New(window)
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
+	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
+	if budget {
+		req.ScheduleToCloseTimeout = durationpb.New(14 * time.Second)
+		if checkpoint != nil {
+			req.StartToCloseTimeout = durationpb.New(12 * time.Second)
+		}
+	}
 	var first *wf.PollActivityTaskQueueResponse
 	if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
 		start, err := client.StartActivityExecution(call, req)
@@ -82,6 +89,10 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		base = beat.Info.LastHeartbeatTime.AsTime()
 	}
 	prior := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
+	if budget {
+		prior.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
+		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
+	}
 	var due time.Time
 	if err := awaitRestoreFor(ctx, 24*time.Second, "timeout backoff", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)

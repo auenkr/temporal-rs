@@ -5,6 +5,9 @@ on:
       timeout_retries:
         type: boolean
         default: false
+      timeout_budget:
+        type: boolean
+        default: false
   push:
     branches: [t3/history-standalone-retry]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-standalone-retry.yml']
@@ -39,6 +42,7 @@ jobs:
       EVALS_SCENARIO: ${{ inputs.timeout_retries && 'standalone_timeout_retry' || 'standalone_retry' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
+      TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -79,10 +83,17 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           set -o pipefail
           ../bin/evals global-restore | tee ../results/retry.trace
-      - if: inputs.timeout_retries
+      - if: inputs.timeout_retries && !inputs.timeout_budget
         run: |
           for kind in Heartbeat StartToClose; do
             test "$(grep -Fxc "timeout-retry=$kind stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           done
+      - if: inputs.timeout_budget
+        run: |
+          for kind in Heartbeat StartToClose; do
+            test "$(grep -Fxc "timeout-budget=$kind attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
+          done
+          test "$(grep -c '^timeout-budget=' results/retry.trace)" = 2
+          ! grep -q '^timeout-retry=' results/retry.trace
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true
