@@ -13,10 +13,15 @@ import (
 	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
+	ms "go.temporal.io/server/api/matchingservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	partition "go.temporal.io/server/api/taskqueue/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -72,7 +77,33 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return nil
 	}
+	// Go Matching unloads existing partitions asynchronously on namespace
+	// promotion. Observe a disposable root disappear before opening the real
+	// poll, which would otherwise return an empty successful response on unload.
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:8235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	matching := ms.NewMatchingServiceClient(conn)
+	probe := &ms.DescribeTaskQueuePartitionRequest{
+		NamespaceId: ns, TaskQueuePartition: &partition.TaskQueuePartition{TaskQueue: "promotion-" + uuid.NewString(), TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW},
+		Versions: &tq.TaskQueueVersionSelection{Unversioned: true}, ReportStats: true,
+	}
+	if _, err := matching.DescribeTaskQueuePartition(ctx, probe); err != nil {
+		return fmt.Errorf("load matching promotion probe: %w", err)
+	}
+	probe.OnlyIfLoaded = true
 	if err := move(name, ns, 1, 2); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "Matching unloaded pre-promotion partition", func(ctx context.Context) error {
+		_, err := matching.DescribeTaskQueuePartition(ctx, probe)
+		if status.Code(err) == codes.FailedPrecondition && status.Convert(err).Message() == "partition was not loaded" {
+			return nil
+		}
+		return fmt.Errorf("waiting for Matching promotion: %v", err)
+	}); err != nil {
 		return err
 	}
 	held, err := beginFailoverActivity(ctx, standby, name)
