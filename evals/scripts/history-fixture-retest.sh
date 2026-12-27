@@ -19,7 +19,7 @@ run_side() {
 }
 
 failed=0
-for scenario in task_validity completion_order verify_child record_child sticky_loss sticky_roundtrip task_refresh sticky_reset mutable_poll remove_signal; do
+for scenario in task_validity completion_order verify_child record_child sticky_loss sticky_roundtrip task_refresh sticky_reset mutable_poll remove_signal signal_with_start schedule_task update_close; do
   export EVALS_SCENARIO="history_$scenario"
   export DYNAMIC_CONFIG=config/matrix.yaml
   if [[ $scenario == mutable_poll ]]; then

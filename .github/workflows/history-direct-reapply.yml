@@ -1,7 +1,7 @@
 name: History direct ReapplyEvents
 on:
   push:
-    branches: [t3/history-direct-reapply]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
 permissions:
   contents: read
