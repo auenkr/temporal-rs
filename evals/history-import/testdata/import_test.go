@@ -34,7 +34,7 @@ func TestHistoryImport(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "history_import" || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
@@ -314,12 +314,17 @@ func TestHistoryImport(t *testing.T) {
 	currentRun(target, 51)
 	verify("1|8")
 	primary := target
-	compete := func(version int64) *commonpb.WorkflowExecution {
+	stageRun := func(version int64, running bool) {
 		target = &commonpb.WorkflowExecution{WorkflowId: primary.WorkflowId, RunId: uuid.NewString()}
 		request.Execution = target
 		request.Token = nil
 		request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: version}}}
-		for _, blob := range raw.HistoryBatches {
+		batches := raw.HistoryBatches
+		if running {
+			batches = batches[:1]
+			request.VersionHistory.Items[0].EventId = 2
+		}
+		for _, blob := range batches {
 			batch := &historypb.History{}
 			check(proto.Unmarshal(blob.Data, batch))
 			for _, event := range batch.Events {
@@ -332,7 +337,10 @@ func TestHistoryImport(t *testing.T) {
 			check(err)
 			request.Token = resp.Token
 		}
-		verify("0|2")
+		verify(fmt.Sprintf("0|%d", len(batches)))
+	}
+	compete := func(version int64) *commonpb.WorkflowExecution {
+		stageRun(version, false)
 		swap(second)
 		commit(request.Token)
 		verify("1|2")
@@ -398,5 +406,30 @@ func TestHistoryImport(t *testing.T) {
 			}
 		}
 		t.Logf("compete %s -> %s version=%d SQL=%s", first, second, version, stored())
+	}
+	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
+	var owner *commonpb.WorkflowExecution
+	for _, test := range []struct {
+		version int64
+		running bool
+	}{{1, true}, {1, true}, {11, true}, {1, false}, {21, false}, {1, true}, {31, true}} {
+		stageRun(test.version, test.running)
+		swap(second)
+		request.HistoryBatches = nil
+		_, err := host.ImportWorkflowExecution(ctx, request)
+		t.Logf("running probe %d %v: %v SQL=%s", test.version, test.running, err, stored())
+		swap(first)
+		_, again := host.ImportWorkflowExecution(ctx, request)
+		t.Logf("running retry %d %v: %v SQL=%s", test.version, test.running, again, stored())
+		if owner != nil {
+			page := read(owner)
+			last := &historypb.History{}
+			check(proto.Unmarshal(page.HistoryBatches[len(page.HistoryBatches)-1].Data, last))
+			t.Logf("former %s: nodes=%v terminal=%v", owner.RunId, page.HistoryNodeIds, last.Events[len(last.Events)-1])
+		}
+		if err == nil && status.Code(again) == codes.AlreadyExists {
+			owner = target
+			currentRun(owner, test.version)
+		}
 	}
 }
