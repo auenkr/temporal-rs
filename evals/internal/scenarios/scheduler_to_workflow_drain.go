@@ -10,6 +10,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/client"
@@ -105,6 +106,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}
 	blocker := resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}
 	var failure *failurepb.Failure
+	var success *commonpb.Payload
 	var deadline time.Time
 	terminal := block.RunId
 	retryState := enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET
@@ -177,9 +179,28 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				fmt.Printf("intermediate timeout first=%s retry=%s standby callbacks targets=0 delay=%s\n", block.RunId, terminal, delay)
 			}
 		}
-		deliveryWait += time.Until(deadline)
-		failure = &failurepb.Failure{Message: "operation exceeded internal timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{}}}
-		fmt.Printf("reverse timeout standby run=%s deadline=%s\n", terminal, deadline.UTC().Format(time.RFC3339Nano))
+		// The retry flag selects an intermediate timeout. The timeout flag
+		// independently selects the terminal outcome of the successor.
+		if retry && os.Getenv("SCHEDULER_TIMEOUT_BLOCKER") != "true" {
+			outcome = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+			success = &commonpb.Payload{Data: []byte("retry-success-" + terminal)}
+			completeCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			if err := blocker.sendCommands(completeCtx, terminal, &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+						Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{success}},
+					},
+				},
+			}); err != nil {
+				return fmt.Errorf("complete retry %s: %w", terminal, err)
+			}
+		} else {
+			deliveryWait += time.Until(deadline)
+			failure = &failurepb.Failure{Message: "operation exceeded internal timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{}}}
+			fmt.Printf("reverse timeout standby run=%s deadline=%s\n", terminal, deadline.UTC().Format(time.RFC3339Nano))
+		}
 	} else if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_FAILED {
 		failure = &failurepb.Failure{Message: "failed blocker " + block.RunId, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "DrainBlocker", NonRetryable: true}}}
 		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
@@ -193,11 +214,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	} else if err := blocker.completeTask(ctx, block.RunId, true); err != nil {
 		return fmt.Errorf("complete blocker: %w", err)
 	}
+	var delivered *callbackpb.CallbackState
 	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)
 		if err != nil || cb.GetLastAttemptCompleteTime() == nil {
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
 		}
+		delivered = cb
 		fmt.Printf("reverse callback status=%s attempt=%d failure=%v\n", cb.Status, cb.Attempt, cb.LastAttemptFailure)
 		return nil
 	}); err != nil {
@@ -215,6 +238,16 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	} else if (failure == nil && closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil) || !proto.Equal(closeEvent.GetWorkflowExecutionFailedEventAttributes().GetFailure(), failure) {
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
 	}
+	if success != nil {
+		completed := closeEvent.GetWorkflowExecutionCompletedEventAttributes()
+		if completed.GetNewExecutionRunId() != "" || !closeEvent.EventTime.AsTime().Before(deadline) || !proto.Equal(completed.GetResult(), &commonpb.Payloads{Payloads: []*commonpb.Payload{success}}) {
+			return fmt.Errorf("unexpected retry completion %v", closeEvent)
+		}
+		if err := verifySuccess(delivered, 1); err != nil {
+			return err
+		}
+		fmt.Printf("retry success run=%s closed=%s deadline=%s\n", terminal, closeEvent.EventTime.AsTime(), deadline)
+	}
 	want := proto.Clone(i).(*schedulerpb.InvokerState)
 	done := want.BufferedStarts[0]
 	done.Completed = &schedulespb.CompletedResult{Status: outcome, CloseTime: closeEvent.EventTime}
@@ -225,17 +258,17 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	if err := verifyInvoker(ctx, ns, id, want); err != nil {
 		return fmt.Errorf("closed scheduler completion: %w", err)
 	}
-	checkFailure := func() error {
-		if failure == nil {
+	checkResult := func() error {
+		if failure == nil && success == nil {
 			return nil
 		}
 		_, _, last, err := schedulerCallbackRows(ctx, ns, id)
-		if err != nil || !proto.Equal(last, &schedulerpb.LastCompletionResult{Failure: failure}) {
-			return fmt.Errorf("retained blocker failure: %v %v", last, err)
+		if err != nil || !proto.Equal(last, &schedulerpb.LastCompletionResult{Failure: failure, Success: success}) {
+			return fmt.Errorf("retained blocker result: %v %v", last, err)
 		}
 		return nil
 	}
-	if err := checkFailure(); err != nil {
+	if err := checkResult(); err != nil {
 		return err
 	}
 	fmt.Printf("reverse recorded blocker=%s outcome=%s closed=%v deferred=2\n", done.RunId, outcome, done.Completed.CloseTime)
@@ -275,7 +308,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if checkPrevious != nil {
 			first, err := env.Client.GetWorkflowHistory(ctx, target, run.String(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 			if err != nil || first.GetWorkflowExecutionStartedEventAttributes() == nil || first.GetEventTime().AsTime().Before(closeEvent.EventTime.AsTime()) {
-				return fmt.Errorf("deferred target %s started before final timeout or missing start: %v %v", target, first, err)
+				return fmt.Errorf("deferred target %s started before terminal close or missing start: %v %v", target, first, err)
 			}
 			fmt.Printf("retry terminal close=%s target=%d started=%s\n", closeEvent.EventTime.AsTime(), n+1, first.GetEventTime().AsTime())
 		}
@@ -287,6 +320,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 		fmt.Printf("reverse drained ordinal=%d target=%s run=%s\n", n+1, target, rid)
+	}
+	if success != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(deadline.Add(5 * time.Second))):
+		}
 	}
 	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 		return fmt.Errorf("legacy changed %s %v", current, err)
@@ -304,11 +344,14 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	if err := verifyInvoker(ctx, ns, id, want); err != nil {
 		return err
 	}
-	if err := checkFailure(); err != nil {
+	if err := checkResult(); err != nil {
 		return err
 	}
 	if err := verifySuccess(cb, 1); err != nil {
 		return err
+	}
+	if success != nil && !proto.Equal(cb, delivered) {
+		return fmt.Errorf("retry delivery changed across handback and deadline: %v", cb)
 	}
 	if checkPrevious != nil {
 		if cb.LastAttemptCompleteTime.AsTime().Before(closeEvent.EventTime.AsTime()) {
