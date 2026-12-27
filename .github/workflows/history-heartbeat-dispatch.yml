@@ -1,7 +1,7 @@
 name: History heartbeat notification delivery
 on:
   push:
-    branches: [wip/m2-history-receiver]
+    branches: [wip/m2-history-receiver, wip/m2-heartbeat-boundaries]
   workflow_dispatch:
     inputs:
       heartbeat_recheck:
@@ -15,7 +15,7 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
-      heartbeat_recheck: ${{ inputs.heartbeat_recheck || false }}
+      heartbeat_recheck: ${{ github.ref_name == 'wip/m2-heartbeat-boundaries' || inputs.heartbeat_recheck || false }}
   require-heartbeat-evidence:
     needs: paired
     if: always()
@@ -30,3 +30,19 @@ jobs:
           test "$RESULT" = success
           test "$VERIFIED" = history_heartbeat_dispatch
           test "$CASES" = 21
+  update-boundary:
+    if: github.ref_name == 'wip/m2-heartbeat-boundaries'
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_heartbeat_dispatch
+      heartbeat_update_boundary: true
+  require-update-evidence:
+    needs: update-boundary
+    if: always() && github.ref_name == 'wip/m2-heartbeat-boundaries'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require both Update boundary cases per owner
+        run: |
+          test '${{ needs.update-boundary.result }}' = success
+          test '${{ needs.update-boundary.outputs.heartbeat_verified }}' = history_heartbeat_dispatch
+          test '${{ needs.update-boundary.outputs.heartbeat_cases_per_owner }}' = 2
