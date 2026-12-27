@@ -67,7 +67,8 @@ jobs:
           git restore -- crates/temporal-history/src/engine/reset_versions.rs
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
-      - working-directory: evals
+      - name: Compare mixed-ID reactivation across History takeover
+        working-directory: evals
         shell: bash
         run: |
           for side in go rust; do
