@@ -6,7 +6,7 @@ use std::time::Duration as Interval;
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
-use temporal_common::backoff::jitter;
+use temporal_common::backoff::{Exponential, RetryPolicy, jitter};
 use temporal_common::headers::{CallerInfo, scope};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -287,9 +287,10 @@ fn submit(ctx: &QueueContext, task: Arc<dyn Executable>) {
     }
 }
 
-/// The wait after a failed checkpoint doubles from this up to the maximum.
-const CHECKPOINT_RETRY: Interval = Interval::from_millis(100);
-const MAX_CHECKPOINT_RETRY: Interval = Interval::from_secs(5);
+// Match queueBase.resetCheckpointTimer, including downward jitter on write failures.
+const CHECKPOINT_RETRY: Exponential = Exponential::new(Duration::from_millis(100))
+    .maximum(Duration::from_secs(5))
+    .expiration(Duration::ZERO);
 
 async fn process(
     shard: Arc<dyn ShardContext>,
@@ -309,7 +310,7 @@ async fn process(
     };
     let mut last_checkpoint = Instant::now();
     let mut next_checkpoint = last_checkpoint + until_checkpoint();
-    let mut retry = CHECKPOINT_RETRY;
+    let mut failures = 0_u32;
     let mut new_range = true;
     loop {
         if new_range {
@@ -329,11 +330,14 @@ async fn process(
             next_checkpoint = last_checkpoint;
             if let Err(error) = result {
                 tracing::warn!(?category, %error, "History queue checkpoint failed");
-                next_checkpoint += retry;
-                retry = (retry * 2).min(MAX_CHECKPOINT_RETRY);
+                failures = failures.saturating_add(1);
+                next_checkpoint += CHECKPOINT_RETRY
+                    .next_delay(Duration::ZERO, failures, &())
+                    .expect("checkpoint retries never expire")
+                    .to_std();
             } else {
                 next_checkpoint += until_checkpoint();
-                retry = CHECKPOINT_RETRY;
+                failures = 0;
             }
         }
 
