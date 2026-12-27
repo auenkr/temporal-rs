@@ -124,7 +124,7 @@ impl WireError {
     }
 
     /// `FailureToError`.
-    fn from_failure(original: NexusFailure) -> Result<Self, String> {
+    pub fn from_failure(original: NexusFailure) -> Result<Self, String> {
         let kind = match original.r#type() {
             HANDLER_ERROR => {
                 let (r#type, retryable) = original.handler_error_details()?;

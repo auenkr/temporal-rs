@@ -80,6 +80,7 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub nexus_endpoints: temporal_persistence::manager::NexusEndpointManager,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
