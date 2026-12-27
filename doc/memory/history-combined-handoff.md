@@ -11,3 +11,20 @@ Actions `52176833271` (job `161344752793`, artifact `18003901346`) passed first 
 - Exact rejections only for CancelNexusOperation, including the synchronous target's NOT_IMPLEMENTED response.
 
 Discovery `52179019107` (artifact `18002199468`) passed with `discover=true` and the full tested revision. The paired HANDOFF union has 59 successful, 17 unobserved and three rejection-only methods among 79. The three are CancelNexusOperation, InvokeStateMachineMethod and SyncActivity. Enabled SYNC and PEERS were absent. No three-window total follows from this run, and the earlier 59 at `2c81a2736` measured different windows. No other service suites were dispatched.
+
+## Strict three-window result on the frozen candidate
+
+The follow-up kept all producer refs at `d8558c22893520e22583e1f419bf2b47f7d91756`. Strict `history-rpc-evidence.yml` run `52182024993`, artifact `18003944676`, used `discover=false` and the following three distinct successful Evals IDs. Each used one iteration, Go peers and Rust History against all Go.
+
+| Input | Ref under `wip/` | Scenario | Trace | Run | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| HANDOFF | m6-handoff-combined | history_handoff including legacy DLQ | off | 52176833271 | 18003901346 |
+| SYNC | m6-handoff-sync | history_sync | off | 52179417392 | 18003648321 |
+| PEERS | m6-handoff-peers | all | on | 52179414333 | 18004598152 |
+
+The union of 79 methods has **70 paired successes, two rejection-only and seven unobserved**. SYNC supplied `SyncActivity` OK and six paired exact errors. PEERS had 14 successful method names with overlap. `CancelNexusOperation` and `InvokeStateMachineMethod` remain rejection-only. The seven absent methods are `CompleteNexusOperation`, `CompleteNexusOperationChasm`, `ImportWorkflowExecution`, `ReapplyEvents`, `ReplicateEventsV2`, `ReplicateWorkflowState` and `StreamWorkflowReplicationMessages`. Preserve separate evidence for those fixtures.
+
+`methods.tsv` and `evidence.json` retain **eight unmatched PEERS rows** (two Go-only, six Rust-only). A method can have paired successes and unmatched rows. The checker kept exact messages and scenario/caller keys.
+
+- `DescribeWorkflowExecution` has two Go-only and two Rust-only Frontend `Unknown` rows in `queue_executors`. The missing-execution message template matches but all workflow/run ID pairs differ. Paired OK appears in `continue_as_new` and `queue_executors`.
+- `RecordActivityTaskStarted` has four Rust-only Matching OK rows in `cancellation`, `child_workflow`, `visibility_list` and `workflow_activity`. Paired OK appears in `queue_executors` and `transfer_dispatch`. The capture establishes a difference in observed calls. It does not establish the cause or an extra delivery.
