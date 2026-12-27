@@ -3,7 +3,9 @@ use super::activity_options::Fields;
 use super::*;
 use crate::time::to_proto_timestamp;
 use crate::workflow::versioning_info;
+use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
 use temporal_proto::temporal::api::history::v1::WorkflowExecutionOptionsUpdatedEventAttributes;
+use temporal_proto::temporal::api::workflow::v1::versioning_override::Override;
 use temporal_proto::temporal::api::workflow::v1::{VersioningOverride, WorkflowExecutionOptions};
 use temporal_worker_versioning::overrides;
 
@@ -150,11 +152,31 @@ impl WorkflowApi {
         let shard = self.shard()?;
         Self::active_namespace(&shard, &req.namespace_id).await?;
         let request = req.update_request.unwrap_or_default();
-        let requested = request.workflow_execution_options.unwrap_or_default();
-        validate(&requested)?;
+        let mut requested = request.workflow_execution_options.unwrap_or_default();
         let key = key(req.namespace_id, request.workflow_execution)?;
         let mut lease = self.running(&shard, key, None).await?;
         let state = lease.state().expect("loaded");
+        if let Some(Override::Pinned(pin)) = requested
+            .versioning_override
+            .as_mut()
+            .and_then(|value| value.r#override.as_mut())
+            && pin.behavior != 0
+            && pin.version.is_none()
+        {
+            let behavior = state.effective_versioning_behavior();
+            if behavior != VersioningBehavior::Pinned {
+                return Err(ServiceError::failed_precondition(format!(
+                    "must specify a specific pinned override version because workflow with id {} has behavior {behavior:?} and is not yet pinned to any version",
+                    state.execution_info().workflow_id,
+                ))
+                .into());
+            }
+            pin.version = state
+                .effective_deployment()
+                .as_ref()
+                .map(temporal_worker_versioning::version::external_from_deployment);
+        }
+        validate(&requested)?;
         let (options, changed) = merge_and_apply(
             state,
             &requested,

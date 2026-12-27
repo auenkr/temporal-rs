@@ -263,6 +263,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	selected := scenarios.All
 	var writes scenarios.HistoryTimeWrites
+	var options scenarios.HistoryOptions
+	if os.Getenv("EVALS_SCENARIO") == "history_options" {
+		selected = []scenarios.Scenario{{Name: "history_options", Run: options.Write}}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_time_write" {
 		selected = []scenarios.Scenario{{Name: "history_time_write", Run: writes.Write}}
 	}
@@ -628,7 +632,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
-		if s.Name == "history_time_write" && s.Status == report.Passed {
+		if (s.Name == "history_time_write" || s.Name == "history_options") && s.Status == report.Passed {
+			readBack := writes.ReadBack
+			if s.Name == "history_options" {
+				readBack = options.ReadBack
+			}
 			readCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
 			for _, reader := range []string{impl["history"], cluster.Go} {
@@ -643,13 +651,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				if _, err := verifiedExecutable(pid, reader); err != nil {
 					return err
 				}
-				if err := writes.ReadBack(readCtx, env); err != nil {
+				if err := readBack(readCtx, env); err != nil {
 					return fmt.Errorf("%s history readback: %w", reader, err)
 				}
 				fmt.Printf("verified %s History restart %d -> %d\n", reader, before, pid)
 			}
-			if err := writes.Finish(readCtx, env); err != nil {
-				return err
+			if s.Name == "history_time_write" {
+				if err := writes.Finish(readCtx, env); err != nil {
+					return err
+				}
 			}
 		}
 	}
