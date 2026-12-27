@@ -47,6 +47,7 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		return d.GetDatabaseMutableState(), err
 	}
 	var due time.Time
+	mode := os.Getenv("ACTIVITY_PROMOTION")
 	check := func(probe *failoverActivity, attempt int32) error {
 		return awaitRestore(ctx, fmt.Sprintf("both databases persisted heartbeat attempt=%d next=6", attempt), func(ctx context.Context) error {
 			var source *pb.ActivityInfo
@@ -62,7 +63,17 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 				if i == 1 && (!proto.Equal(ai.ScheduledTime, source.ScheduledTime) || !proto.Equal(ai.LastHeartbeatUpdateTime, source.LastHeartbeatUpdateTime) || ai.Stamp != source.Stamp || ai.Version != source.Version) {
 					return fmt.Errorf("source=%v receiver=%v", source, ai)
 				}
+				if i == 0 && attempt == 1 {
+					probe.initialStamp = ai.Stamp
+				}
 				if attempt == 2 {
+					want := probe.initialStamp
+					if mode == "stamped" || mode == "stamped-repeat" {
+						want++
+					}
+					if ai.Stamp != want {
+						return fmt.Errorf("cell=%d retry stamp=%d want=%d", i, ai.Stamp, want)
+					}
 					if ai.ScheduledTime == nil {
 						return fmt.Errorf("missing persisted retry time")
 					}
@@ -101,7 +112,6 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	scheduled := due.Add(-35 * time.Second)
-	mode := os.Getenv("ACTIVITY_PROMOTION")
 	fmt.Printf("retry mode=%s source_due=%s inferred_failure_from_send=%v ack_from_inferred_failure=%v replicated_offset=%v\n", mode, due.UTC().Format(time.RFC3339Nano), scheduled.Sub(before), after.Sub(scheduled), time.Since(due))
 	if scheduled.Before(before) || scheduled.After(after) {
 		return fmt.Errorf("source backoff outside failure RPC window [%v, %v]", before, after)
@@ -216,10 +226,11 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 }
 
 type failoverActivity struct {
-	execution *common.WorkflowExecution
-	poll      *wf.PollActivityTaskQueueRequest
-	first     *wf.PollActivityTaskQueueResponse
-	beat      *common.Payloads
+	execution    *common.WorkflowExecution
+	poll         *wf.PollActivityTaskQueueRequest
+	first        *wf.PollActivityTaskQueueResponse
+	beat         *common.Payloads
+	initialStamp int32
 }
 
 func beginFailoverActivity(ctx context.Context, active *restoreCluster, name string) (*failoverActivity, error) {
@@ -252,5 +263,5 @@ func beginFailoverActivity(ctx context.Context, active *restoreCluster, name str
 	if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: first.TaskToken, Details: beat, Identity: r.Identity}); err != nil {
 		return nil, err
 	}
-	return &failoverActivity{ex, poll, first, beat}, nil
+	return &failoverActivity{execution: ex, poll: poll, first: first, beat: beat}, nil
 }
