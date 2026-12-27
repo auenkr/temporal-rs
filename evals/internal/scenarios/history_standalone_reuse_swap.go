@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ type retiredActivity struct {
 	oldTask, newTask *persistence.TaskInfo
 	retired, fresh   reuseDelivery
 	partitions       map[string]bool
+	storage          map[string]string
 }
 
 type reuseDelivery struct {
@@ -111,8 +113,35 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 	if err != nil || closed.GetInfo().GetRunId() != query.RunId || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || closed.GetInfo().GetLastStartedTime() != nil || closed.GetOutcome().GetFailure().GetCanceledFailureInfo().GetIdentity() != "reuse" {
 		return nil, fmt.Errorf("old cancellation %v: %v", closed, err)
 	}
-	fmt.Printf("reuse old=%s canceled=true stored=true\n", query.RunId)
-	return &retiredActivity{query: query, queue: request.TaskQueue, closed: closed, oldTask: rows[0].task, retired: rows[0]}, nil
+	info := closed.GetInfo()
+	if info.GetScheduleTime() == nil || info.GetCloseTime() == nil || info.GetExecutionDuration() == nil ||
+		info.GetExecutionDuration().AsDuration() != info.GetCloseTime().AsTime().Sub(info.GetScheduleTime().AsTime()) ||
+		!proto.Equal(info.GetSearchAttributes(), &common.SearchAttributes{}) {
+		return nil, fmt.Errorf("old cancellation projection: %v", info)
+	}
+	storage, err := canceledRows(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("reuse old=%s canceled=true stored=true duration=%v version=%s\n", query.RunId, info.GetExecutionDuration(), storage["execution.db_record_version"])
+	return &retiredActivity{query: query, queue: request.TaskQueue, closed: closed, oldTask: rows[0].task, retired: rows[0], storage: storage}, nil
+}
+
+func (old *retiredActivity) unchangedStorage(ctx context.Context, phase string) error {
+	rows, err := canceledRows(ctx, old.query)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(old.storage, rows) {
+		for key, value := range old.storage {
+			if rows[key] != value {
+				return fmt.Errorf("retired storage changed at %s: %s", phase, key)
+			}
+		}
+		return fmt.Errorf("retired storage gained columns at %s", phase)
+	}
+	fmt.Printf("reuse old=%s phase=%s SQL=unchanged version=%s\n", old.query.RunId, phase, rows["execution.db_record_version"])
+	return nil
 }
 
 func (old *retiredActivity) checkQueues(ctx context.Context, next *wf.DescribeActivityExecutionRequest) error {
@@ -177,6 +206,9 @@ func (old *retiredActivity) probeReusePartitions(ctx context.Context, phase stri
 }
 
 func (old *retiredActivity) rejectStale(ctx context.Context, api wf.WorkflowServiceClient, next *wf.DescribeActivityExecutionRequest) error {
+	if err := old.unchangedStorage(ctx, "takeover"); err != nil {
+		return err
+	}
 	if err := old.checkQueues(ctx, next); err != nil {
 		return err
 	}
@@ -230,6 +262,10 @@ func (old *retiredActivity) checkCompletion(ctx context.Context, api wf.Workflow
 	if err != nil || closed.GetInfo() == nil {
 		return fmt.Errorf("old run missing: %v", err)
 	}
+	if err := old.unchangedStorage(ctx, "successor-completed"); err != nil {
+		return err
+	}
+	fmt.Printf("reuse old=%s estimated-bytes=%d->%d\n", old.query.RunId, old.closed.Info.StateSizeBytes, closed.Info.StateSizeBytes)
 	closed.Info.StateSizeBytes = old.closed.Info.StateSizeBytes
 	if !proto.Equal(closed, old.closed) {
 		return fmt.Errorf("old run changed: %v", cancelFields(old.closed.Info, closed.Info, true))
