@@ -49,3 +49,55 @@ When combining with cancellation `493b82494`, retain both event mappings
 and allow Failed, Canceled and TimedOut for the internal destination only.
 The paired timeout probe does not exercise a whole-chain execution timeout,
 external callback delivery or a retry successor.
+
+## Natural timeout with a retry successor
+
+M2 delta on `57df52dda` from `wip/m2-scheduler-timeout-retry`. Rust changes
+are in `0dd5a6c6f1cd8bc2d880cd520e423280a2215215` alongside an Actions
+format check. For the comparison take the eval changes from `7439d7e60`,
+`9ff713eef` and `08f765283`, plus `scheduler_retry_blocker` in `evals.yml`.
+The two branch-specific caller triggers can stay out of integration.
+
+Use full history for the intermediate close. Pinned Go `6f1263af4` applies
+`FixFollowEvents` to close-only responses for clients without follow support.
+Runs 52147685819 and 52147896304 saw synthetic ContinuedAsNew there. The
+initial 52147144161 was canceled by workflow concurrency. After the query fix,
+[control 52150287519](https://github.com/auenkr/temporal-rs/actions/runs/52150287519)
+at `6935563f1` on `wip/m2-scheduler-timeout-retry-control` passed Go. Mixed
+History timed out awaiting the first close. In artifact `evals`, the Rust
+History log for run `01a2b8cc-6f84-775b-87ca-266e57b57b7f` records timer
+2097157 failing the CHASM write guard and entering the DLQ. A canceled
+history stream was the downstream symptom.
+
+Go `workflow/retry.go` inherits standby workflow callback specifications.
+Rust validates the standby tree before the intermediate close and preserves
+it without scheduling delivery. The retry start inherits the internal Nexus
+callback including links and headers. The retry registration key belongs to
+the new start request. The completion token still names the original buffered
+workflow ID, checked along with namespace, exact scheduler run and archetype.
+The backoff timer can schedule the retry workflow task with this standby tree.
+Only the terminal timeout schedules the callback.
+
+[Initial fix 52150234873](https://github.com/auenkr/temporal-rs/actions/runs/52150234873)
+passed both lanes. At `08f765283139b0b9d8a826ec52903b762ba57bf3`,
+[retry 52153817923](https://github.com/auenkr/temporal-rs/actions/runs/52153817923)
+job 161270718529 and [no retry 52153817917](https://github.com/auenkr/temporal-rs/actions/runs/52153817917)
+job 161270718521 passed Go and Go→Rust→Go History. Each lane ran once on
+PostgreSQL. Two natural 60s run timers, 1s backoff, one-hour execution limit.
+The first timeout reports InProgress with a linked attempt-two retry. At
+start and 5s later both callbacks were standby, the original row, invoker
+and retained result were unchanged and zero deferred executions existed.
+The successor timed out with MaximumAttemptsReached and no further run.
+Its sole callback succeeded on attempt one after terminal close. The original
+callback remained unchanged after handback. Both targets started after close
+and completed in enqueue order, with target one open across handback.
+
+| History | Terminal close | First target start | Second target start |
+| --- | --- | --- | --- |
+| Go | 18:55:46.293510319 | 18:55:46.318572198 | 18:55:52.172091352 |
+| Mixed | 18:58:05.599783659 | 18:58:05.622835035 | 18:58:13.214548973 |
+
+Times are UTC on December 27, 2026. No Rust History task failure or DLQ
+entry appeared in the final retry logs. Scope is one internal callback whose
+scheduler key equals the workflow ID. No coverage for cron, external or
+multiple callbacks, workflow-task failure retries, or callback delivery faults.
