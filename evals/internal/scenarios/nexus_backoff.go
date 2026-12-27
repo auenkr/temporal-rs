@@ -149,20 +149,38 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	}
 	old := env.Cluster.PIDs()["history"]
 	if overdue {
-		if err:=env.Cluster.StopService("history");err!=nil{return err}
-		stopped:=time.Now().UTC()
-		if !stopped.Before(due)||env.Cluster.PIDs()["history"]!=0{return fmt.Errorf("owner did not stop before %s",due)}
-		select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Until(due.Add(2*time.Second))):}
-		offline,err:=q.key.read(ctx);if err!=nil{return err}
-		physical,err:=retryTimer(ctx,q.key,due);if err!=nil{return err}
-		if env.Cluster.PIDs()["history"]!=0||offline.raw!=row.raw||physical!=timer||len(receiver.received)!=1{return fmt.Errorf("pending retry changed during downtime")}
-		receiver.restartAfter=time.Now().UTC()
-		fmt.Printf("Nexus offline %s->%s stopped=%s due=%s restartAfter=%s overdue=%s timer=identical requests=1\n",from,to,stopped,due,receiver.restartAfter,receiver.restartAfter.Sub(due))
-		if err:=env.Cluster.StartHistoryReplacement(ctx,to);err!=nil{return err}
+		if err := env.Cluster.StopService("history"); err != nil {
+			return err
+		}
+		stopped := time.Now().UTC()
+		if !stopped.Before(due) || env.Cluster.PIDs()["history"] != 0 {
+			return fmt.Errorf("owner did not stop before %s", due)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(2 * time.Second))):
+		}
+		offline, err := q.key.read(ctx)
+		if err != nil {
+			return err
+		}
+		physical, err := retryTimer(ctx, q.key, due)
+		if err != nil {
+			return err
+		}
+		if env.Cluster.PIDs()["history"] != 0 || offline.raw != row.raw || physical != timer || len(receiver.received) != 1 {
+			return fmt.Errorf("pending retry changed during downtime")
+		}
+		receiver.restartAfter = time.Now().UTC()
+		fmt.Printf("Nexus offline %s->%s stopped=%s due=%s restartAfter=%s overdue=%s timer=identical requests=1\n", from, to, stopped, due, receiver.restartAfter, receiver.restartAfter.Sub(due))
+		if err := env.Cluster.StartHistoryReplacement(ctx, to); err != nil {
+			return err
+		}
 	} else {
-	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
-		return err
-	}
+		if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+			return err
+		}
 	}
 	next := env.Cluster.PIDs()["history"]
 	if old == next || next <= 0 {
@@ -175,20 +193,20 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	defer fresh.Close()
 	svc = h.NewHistoryServiceClient(fresh)
 	if !overdue {
-	if err := q.key.snapshots(ctx, svc, row); err != nil {
-		return err
-	}
-	resumed, err := q.key.read(ctx)
-	if err != nil {
-		return err
-	}
-	physical, err := retryTimer(ctx, q.key, due)
-	if err != nil {
-		return err
-	}
-	if !time.Now().Before(due) || physical != timer || resumed.raw != row.raw || len(receiver.received) != 1 {
-		return fmt.Errorf("backoff changed or elapsed during takeover due=%s", due)
-	}
+		if err := q.key.snapshots(ctx, svc, row); err != nil {
+			return err
+		}
+		resumed, err := q.key.read(ctx)
+		if err != nil {
+			return err
+		}
+		physical, err := retryTimer(ctx, q.key, due)
+		if err != nil {
+			return err
+		}
+		if !time.Now().Before(due) || physical != timer || resumed.raw != row.raw || len(receiver.received) != 1 {
+			return fmt.Errorf("backoff changed or elapsed during takeover due=%s", due)
+		}
 	}
 	fmt.Printf("Nexus retry owner=%s->%s pid=%d->%d db=%d transition=%d timer=identical due=%s\n", from, to, old, next, row.Version, row.transition.TransitionCount, due)
 	receiver.retryDue = due
