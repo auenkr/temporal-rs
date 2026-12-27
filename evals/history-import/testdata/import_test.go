@@ -401,7 +401,40 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			return
 		}
 		crash(second)
+		stagedDigest := func() string {
+			t.Helper()
+			verify("0|2")
+			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`)
+			out, err := cmd.CombinedOutput()
+			check(err)
+			if !strings.HasPrefix(string(out), "0|1,3|") {
+				t.Fatalf("unexpected staged rows %s", out)
+			}
+			return string(out)
+		}
+		before := stagedDigest()
 		stage(1, 2, false, 4, "0|2")
+		// A contiguous request beginning with a duplicate also skips its new suffix.
+		stage(1, 4, false, 4, "0|2")
+		if stagedDigest() != before {
+			t.Fatal("overlap changed staged history")
+		}
+		for _, indices := range [][]int{{2, 2}, {3, 2}, {1, 3}, {2, 3, 2}} {
+			request.HistoryBatches = nil
+			for _, i := range indices {
+				request.HistoryBatches = append(request.HistoryBatches, raw.HistoryBatches[i])
+			}
+			_, err := host.ImportWorkflowExecution(ctx, request)
+			st := status.Convert(err)
+			if st.Code() != codes.InvalidArgument || st.Message() != "event slices are not consecutive" || len(st.Details()) != 0 {
+				t.Errorf("batch indices %v: %v", indices, err)
+			}
+			if stagedDigest() != before {
+				t.Fatalf("batch indices %v changed staged history", indices)
+			}
+		}
 		request.HistoryBatches = raw.HistoryBatches[3:]
 		_, err := host.ImportWorkflowExecution(ctx, request)
 		st := status.Convert(err)
@@ -412,7 +445,10 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		if !ok || gap.NamespaceId != ns || gap.WorkflowId != target.WorkflowId || gap.RunId != target.RunId || gap.StartEventId != 3 || gap.EndEventId != 5 || gap.StartEventVersion != 1 || gap.EndEventVersion != 1 {
 			t.Fatalf("wrong retry range %v", st.Details())
 		}
-		verify("0|2")
+		if stagedDigest() != before {
+			t.Fatal("gap changed staged history")
+		}
+		t.Logf("overlap and rejected batches preserved %s", before)
 		stage(2, 4, true, 6, "0|4")
 		crash(first)
 		stage(2, 4, false, 6, "0|4")
