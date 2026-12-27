@@ -91,7 +91,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	defaults := os.Getenv("DEFAULT_IMPORT") == "true"
+	ambiguous := os.Getenv("AMBIGUOUS_IMPORT") == "true"
+	defaults := ambiguous || os.Getenv("DEFAULT_IMPORT") == "true"
 	automatic := defaults || os.Getenv("AUTO_IMPORT") == "true"
 	inFlight := automatic || os.Getenv("TRANSFER_IMPORT") == "true"
 	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
@@ -146,6 +147,7 @@ func TestHistoryImport(t *testing.T) {
 	var survivor historyservice.HistoryServiceClient
 	var shardID int32
 	var transfer func()
+	var withheld *grpc.Server
 	if multi {
 		other, err := servers.StartImportPeer(second)
 		check(err)
@@ -206,6 +208,9 @@ func TestHistoryImport(t *testing.T) {
 		}
 		transfer = func() {
 			check(servers.CrashService("history"))
+			if withheld != nil {
+				withheld.Stop()
+			}
 			wait(1)
 			if other.PIDs()["history"] != pid {
 				t.Fatal("survivor changed")
@@ -342,6 +347,106 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				staged := sql(state)
 				if !strings.HasPrefix(staged, "0|") {
 					t.Fatal(staged)
+				}
+				if ambiguous {
+					// Only the owner's transport goes through the relay. Keep the same
+					// resolver, connection pool and policy across loss and takeover.
+					listener, err := net.Listen("tcp", "127.0.0.1:0")
+					check(err)
+					relay := &importRelay{incoming: make(chan *historyservice.ImportWorkflowExecutionRequest)}
+					withheld = grpc.NewServer()
+					historyservice.RegisterHistoryServiceServer(withheld, relay)
+					defer withheld.Stop()
+					go withheld.Serve(listener)
+					route := &importRoute{original: proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest), relay: listener.Addr().String()}
+					client := route.client(t, true)
+					attempt, cancel := context.WithTimeout(ctx, 90*time.Second)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() {
+						resp, err := client.ImportWorkflowExecution(attempt, request)
+						if resp != nil || err == nil {
+							done <- fmt.Errorf("unexpected delivered result %v %v", resp, err)
+							return
+						}
+						done <- serviceerror.ToStatus(err).Err()
+					}()
+					select {
+					case incoming := <-relay.incoming:
+						if !proto.Equal(incoming, route.original) {
+							t.Fatal("changed final import")
+						}
+						var remote peer.Peer
+						resp, err := host.ImportWorkflowExecution(attempt, incoming, grpc.Peer(&remote))
+						check(err)
+						if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7234" || !proto.Equal(resp, &historyservice.ImportWorkflowExecutionResponse{}) {
+							t.Fatalf("unexpected owner reply %v peer=%v", resp, remote.Addr)
+						}
+					case err := <-done:
+						t.Fatalf("premature result %v", err)
+					case <-attempt.Done():
+						t.Fatal(attempt.Err())
+					}
+					epoch := func() int64 {
+						v, err := strconv.ParseInt(sql(fmt.Sprintf("SELECT range_id FROM shards WHERE shard_id=%d;", shardID)), 10, 64)
+						check(err)
+						return v
+					}
+					old := epoch()
+					committed := snapshot()
+					unchanged := func() {
+						t.Helper()
+						verify("1|4")
+						if sql(state) != "1|"+strings.TrimPrefix(staged, "0|") || snapshot() != committed || !bytes.Equal(original, request.Token) {
+							t.Fatal("ambiguous commit changed execution, current pointer, physical history or token")
+						}
+					}
+					unchanged()
+					if len(done) != 0 || !strings.HasPrefix(committed, "2|6|1|") || !strings.Contains(committed, "\n1,3,4,5|") {
+						t.Fatal("expected visible commit before reply loss")
+					}
+					t.Logf("owner OK withheld, SQL 1|4 before crash, staged=%s", staged)
+					transfer()
+					err = <-done
+					t.Logf("lost OK shard=%d range=%d->%d result=%v wire=%v", shardID, old, epoch(), err, route.trace)
+					want := []string{"127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable", "127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable"}
+					if epoch() <= old || status.Code(err) != codes.Unavailable || !slices.Equal(route.trace, want) {
+						t.Fatal("missing default exhaustion or takeover")
+					}
+					unchanged()
+					duplicate := func(err error) {
+						t.Helper()
+						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" {
+							t.Fatalf("unexpected replay %v", err)
+						}
+						unchanged()
+					}
+					resp, err := client.ImportWorkflowExecution(attempt, request)
+					if resp != nil || err == nil {
+						t.Fatalf("unexpected replay response %v %v", resp, err)
+					}
+					duplicate(serviceerror.ToStatus(err).Err())
+					route.verify(t, 0, codes.AlreadyExists)
+					if len(route.trace) != 5 {
+						t.Fatal("extra survivor call")
+					}
+					adminResp, err := adminservice.NewAdminServiceClient(frontend).ImportWorkflowExecution(attempt, &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: original})
+					if adminResp != nil {
+						t.Fatalf("unexpected admin response %v", adminResp)
+					}
+					duplicate(err)
+					got := read(target)
+					if !slices.Equal(got.HistoryNodeIds, raw.HistoryNodeIds) || len(got.HistoryBatches) != 4 {
+						t.Fatalf("unexpected replay nodes %v", got.HistoryNodeIds)
+					}
+					for i, batch := range got.HistoryBatches {
+						if !proto.Equal(batch, raw.HistoryBatches[i]) {
+							t.Fatalf("changed replay batch %d", i)
+						}
+					}
+					unchanged()
+					t.Logf("lost OK takeover single commit %s -> %s exact nodes %v", first, second, got.HistoryNodeIds)
+					return
 				}
 				if concurrent {
 					// Hold each insert open long enough to observe both outbound
@@ -1665,6 +1770,7 @@ func (r *importRelay) ImportWorkflowExecution(ctx context.Context, req *historys
 }
 
 type importRoute struct {
+	relay    string
 	sent     chan struct{}
 	original *historyservice.ImportWorkflowExecutionRequest
 	trace    []string
@@ -1723,7 +1829,11 @@ func (route *importRoute) CreateHistoryGRPCConnection(address string) *grpc.Clie
 	if address == owner {
 		options = append(options, grpc.WithStatsHandler(importSent{route.sent}))
 	}
-	conn, err := rpc.Dial("passthrough:///"+address, nil, log.NewNoopLogger(), metrics.NoopMetricsHandler, options...)
+	target := address
+	if address == owner && route.relay != "" {
+		target = route.relay
+	}
+	conn, err := rpc.Dial("passthrough:///"+target, nil, log.NewNoopLogger(), metrics.NoopMetricsHandler, options...)
 	if err != nil {
 		panic(err)
 	}
