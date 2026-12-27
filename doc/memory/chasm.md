@@ -1866,3 +1866,43 @@ current V1 execution with its original run ID and zero target executions.
 One iteration per direction covers an idle paused schedule at this boundary.
 It does not count transport attempts or establish active schedule execution.
 The fixture kept the original deadlines and made no production changes.
+
+### Active reverse migration with a running workflow and deferred starts
+
+The `scheduler_to_workflow_active` control at 58d8c11b2 in [Actions
+52116971038](https://github.com/auenkr/temporal-rs/actions/runs/52116971038)
+passed pinned Go 6f1263af4e13f70502187053004d4680d582e043. Rust History
+rejected the export with FailedPrecondition `reverse migration requires an
+idle paused schedule`. Both sides used Go to import the source in a disposable
+database. Only History changed for the candidate export and restart.
+
+[Actions 52119048344](https://github.com/auenkr/temporal-rs/actions/runs/52119048344)
+passed both sides at 89b94f1e3abdd0380ecbd8f73ea4323f86a20ced. Each case
+used an unpaused hourly BUFFER_ALL schedule, one real open workflow and two
+deferred starts (attempt -1) in reverse timestamp order. The persisted invoker
+matched the seed. The decoded V1 start input matched the complete pinned Go
+CHASMToLegacyStartScheduleArgs conversion using the persisted root and generator.
+This checks the original unpaused state and notes, conflict token 37, processing
+watermark, recent action, running execution, NeedRefresh and both deferred
+starts in enqueue order. The source stayed paused and closed with its migration
+marker cleared. Before and after restarting the exporter, replay returned
+FailedPrecondition `schedule closed`, the root was unchanged, the same blocker
+and single V1 run remained current and running, and zero target rows existed.
+
+| Exporter | History PID change | Retained V1 run | Running blocker |
+| --- | --- | --- | --- |
+| Go | 29894 → 30014 | 01a2b7d720397673881719cd430a1631 | 01a2b7d7-09cb-7a42-8665-bcf831f36f04 |
+| Rust | 30474 → 30612 | 4326bc8ce94d40f2936b1a05266eb783 | 01a2b7d7-65a7-71ff-b28c-234774c796ed |
+
+Rust now persists the migration pause, restores the original state for V1,
+and splits the invoker queue into deferred work, running owners and recent
+history. It excludes ALLOW_ALL runs from overlap tracking as Go does.
+Unstarted work other than deferred entries remains guarded, including attempts
+that could already be dispatching. Existing backfill, custom search attribute,
+completion payload and cancellation/termination restrictions remain.
+
+This was one iteration per exporter. Callback metadata was seeded on a real
+open workflow. The fixture does not exercise callback delivery, completion,
+subsequent queue draining, a tick during migration, or a crash during active
+export. Prior crash tests used idle paused schedules. The production delta is
+`git diff 58d8c11b2..89b94f1e3 -- rust/`.

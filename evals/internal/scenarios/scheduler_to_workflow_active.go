@@ -1,0 +1,164 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/scheduler/migration"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func SchedulerToWorkflowActive(owner string) Scenario {
+	return schedulerScenario(owner, "scheduler_to_workflow_active")
+}
+
+// Seed on Go so both exporters consume the same persisted shape. A real open
+// execution blocks two deferred actions whose enqueue order differs from time order.
+func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash bool) error {
+	s := seed.State.SchedulerState
+	ns, id := seed.NamespaceId, s.ScheduleId
+	wid := "temporal-sys-scheduler:" + id
+	blocker := "block-" + id
+	s.ConflictToken = 37
+	s.Schedule.State.Paused = false
+	s.Schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
+	s.Schedule.Spec.Interval[0].Phase = durationpb.New(time.Now().Add(30*time.Minute).Truncate(time.Second).Sub(time.Now().Truncate(time.Hour)) % time.Hour)
+	s.Info.ActionCount = 1
+	i := seed.State.InvokerState
+	var old, legacy, running string
+	var expected *schedulespb.StartScheduleArgs
+	var closed *schedulerpb.SchedulerState
+	if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
+		w, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: blocker, TaskQueue: blocker, WorkflowRunTimeout: time.Hour}, "waiting")
+		if err != nil {
+			return err
+		}
+		running = w.GetRunID()
+		at := timestamppb.New(time.Now().Add(-time.Minute))
+		i.BufferedStarts = []*schedulespb.BufferedStart{{Attempt: 1, RequestId: blocker, WorkflowId: blocker, RunId: running, ActualTime: at, NominalTime: at, StartTime: at, HasCallback: true, OverlapPolicy: s.Schedule.Policies.OverlapPolicy}}
+		for _, n := range []int{1, 2} {
+			stamp := timestamppb.New(time.Now().Add(-time.Duration(n) * time.Second))
+			i.BufferedStarts = append(i.BufferedStarts, &schedulespb.BufferedStart{Attempt: -1, RequestId: fmt.Sprintf("%s-%d", id, n), WorkflowId: fmt.Sprintf("%s-target-%d", id, n), NominalTime: stamp, ActualTime: stamp, OverlapPolicy: s.Schedule.Policies.OverlapPolicy})
+		}
+		if _, err = c.CreateFromMigrationState(ctx, seed); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	req := &schedulerpb.MigrateToWorkflowRequest{NamespaceId: ns, ScheduleId: id}
+	checkInput := func(legacyID string) error {
+		if current, err := legacyOwner(ctx, ns, blocker); err != nil || current != strings.ReplaceAll(running, "-", "") {
+			return fmt.Errorf("blocker changed %s %v", current, err)
+		}
+		event, err := env.Client.GetWorkflowHistory(ctx, wid, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+		if err != nil {
+			return err
+		}
+		start := event.GetWorkflowExecutionStartedEventAttributes()
+		var args schedulespb.StartScheduleArgs
+		if err := converter.GetDefaultDataConverter().FromPayloads(start.GetInput(), &args); err != nil {
+			return err
+		}
+		if strings.ReplaceAll(start.GetOriginalExecutionRunId(), "-", "") != legacyID || !proto.Equal(&args, expected) || args.GetSchedule().GetState().GetPaused() || !args.GetState().GetNeedRefresh() || len(args.State.BufferedStarts) != 2 || len(args.Info.RunningWorkflows) != 1 || args.Info.RunningWorkflows[0].RunId != running {
+			return fmt.Errorf("active input got %v want %v", &args, expected)
+		}
+		for index, deferred := range args.State.BufferedStarts {
+			if !proto.Equal(deferred, i.BufferedStarts[index+1]) {
+				return fmt.Errorf("deferred start %d changed: %v", index, deferred)
+			}
+		}
+		fmt.Printf("active input exporter=%s crash=%t legacy=%s blocker=%s deferred=%s,%s\n", owner, crash, legacyID, running, args.State.BufferedStarts[0].RequestId, args.State.BufferedStarts[1].RequestId)
+		return schedulerTargetCount(ctx, ns, id, 0)
+	}
+	phases := 2
+	if crash {
+		phases = 1
+	}
+	for phase := range phases {
+		if err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+			if phase == 0 {
+				rid, root, err := migrationRows(ctx, ns, id)
+				if err != nil || rid == "" || root.GetClosed() || root.GetSchedule().GetState().GetPaused() || root.GetWorkflowMigration() != nil {
+					return fmt.Errorf("unexpected active source %v %v", root, err)
+				}
+				old = rid
+				if err := verifyInvoker(ctx, ns, id, i); err != nil {
+					return err
+				}
+				raw, err := chainSQL(ctx, id, `SELECT encode(data,'hex') FROM chasm_node_maps WHERE workflow_id=:'wid' AND chasm_path=convert_to('Generator','UTF8');`)
+				if err != nil {
+					return err
+				}
+				data, err := hex.DecodeString(raw)
+				if err != nil {
+					return err
+				}
+				g := &schedulerpb.GeneratorState{}
+				if err := proto.Unmarshal(data, g); err != nil || g.LastProcessedTime == nil {
+					return fmt.Errorf("missing generator watermark %v", err)
+				}
+				expected = migration.CHASMToLegacyStartScheduleArgs(root, g, i, nil, nil, nil, nil, time.Now())
+				if crash {
+					next := cluster.Rust
+					if owner == cluster.Rust {
+						next = cluster.Go
+					}
+					return crashReverseAtClose(ctx, env, c, seed, next, checkInput)
+				}
+				if _, err = c.MigrateToWorkflow(ctx, req); err != nil {
+					return fmt.Errorf("active export %s: %w", owner, err)
+				}
+				if err := eventually(ctx, 30*time.Second, func() error {
+					rid, root, err := migrationRows(ctx, ns, id)
+					if err != nil || rid != old || !root.GetClosed() || root.GetWorkflowMigration() != nil || !root.GetSchedule().GetState().GetPaused() {
+						return fmt.Errorf("waiting for closed paused source %v %v", root, err)
+					}
+					closed = root
+					return nil
+				}); err != nil {
+					return err
+				}
+				legacy, err = legacyOwner(ctx, ns, wid)
+				if err != nil || legacy == "" {
+					return fmt.Errorf("missing legacy %s %v", legacy, err)
+				}
+				if err := checkInput(legacy); err != nil {
+					return err
+				}
+			}
+			_, err := c.MigrateToWorkflow(ctx, req)
+			fmt.Printf("active export owner=%s phase=%d source=%s legacy=%s blocker=%s deferred=2 replay=%v\n", owner, phase, old, legacy, running, err)
+			if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "schedule closed" {
+				return fmt.Errorf("unexpected replay %v", err)
+			}
+			if rid, root, err := migrationRows(ctx, ns, id); err != nil || rid != old || !proto.Equal(root, closed) {
+				return fmt.Errorf("source changed %v %v", root, err)
+			}
+			if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+				return fmt.Errorf("legacy changed %s %v", current, err)
+			}
+			if current, err := legacyOwner(ctx, ns, blocker); err != nil || current != strings.ReplaceAll(running, "-", "") {
+				return fmt.Errorf("blocker changed %s %v", current, err)
+			}
+			return schedulerTargetCount(ctx, ns, id, 0)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
