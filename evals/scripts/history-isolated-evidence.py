@@ -1,5 +1,7 @@
 """Validate one isolated producer run. Never modify or pool strict inventories."""
+import ast
 import copy
+import hashlib
 import io
 import json
 import os
@@ -29,11 +31,13 @@ def fetch():
     jobs = [job for job in listing['jobs'] if not (
         family == 'stream' and job['conclusion'] == 'skipped' and job['name'].endswith('bootstrap-pair'))]
     print('producer jobs', [(job['name'], job['conclusion']) for job in jobs])
-    require(len(jobs) == {'stream': 3, 'nexus': 1}.get(family, 4)
+    require(len(jobs) == {'stream': 3, 'nexus': 1, 'state': 1}.get(family, 4)
             and all(job['conclusion'] == 'success' and job['head_sha'] == revision
                     and str(job['run_id']) == run_id for job in jobs), 'producer jobs')
     if family == 'nexus':
         require(jobs[0]['name'] == 'combined', 'Nexus producer')
+    if family == 'state':
+        require(jobs[0]['name'] == 'paired', 'state producer')
     listing = json.loads(api(f'runs/{run_id}/artifacts?per_page=100'))
     require(len(listing['artifacts']) == listing['total_count'], 'incomplete listing')
     files, provenance = {}, {}
@@ -48,6 +52,11 @@ def fetch():
         provenance[name] = dict(id=item['id'], paths=sorted(required[name]))
         archive = api(f"artifacts/{item['id']}/zip")
         require(len(archive) <= 50_000_000, name)
+        if family == 'state':
+            require(str(item['id']) == str(target['artifact']) and str(item['workflow_run']['id']) == run_id
+                    and item['workflow_run']['head_sha'] == revision, 'state artifact')
+            require(item['digest'] == 'sha256:' + hashlib.sha256(archive).hexdigest(), 'state archive digest')
+            provenance[name]['digest'] = item['digest']
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             for entry in bundle.infolist():
                 if entry.filename not in required[name]:
@@ -55,7 +64,7 @@ def fetch():
                 key = (name, entry.filename)
                 require(key not in files and 0 < entry.file_size < 5_000_000, key)
                 text = bundle.read(entry).decode()
-                if entry.filename.endswith(('.log', '.txt')):
+                if entry.filename.endswith(('.log', '.txt', '.trace')):
                     files[key] = text
                 elif entry.filename.endswith('.jsonl'):
                     files[key] = [json.loads(line) for line in text.splitlines()]
@@ -104,6 +113,42 @@ def replication(files):
         require(pair['paired_ok_indices'] == indices and all(
             pair['go']['calls'][index] == pair['rust']['calls'][index] for index in indices), 'paired rows')
     return report['methods']
+
+
+def state(files):
+    method = 'ReplicateWorkflowState'
+    scenario = 'history_replicate_state'
+    report = files[state_name, 'state-evidence.json']
+    require(report.get('revision') == revision and report.get('go') == pin, 'revision')
+    require(report.get('run') == run_id and report.get('attempt') == '1', 'state run')
+    require(set(report['calls']) == set(sides), 'state sides')
+    pair = {}
+    for side in sides:
+        proof = files[state_name, state_target.format(side)]
+        listener(proof, side, 7234)
+        summary = files[state_name, side + '.json']
+        require(summary['commit'] == revision and summary['label'] == side and summary['services'] == proof['services'],
+                'state manifest')
+        result, = summary['scenarios']
+        require(summary['status'] == result['status'] == 'passed' and result['name'] == scenario
+                and len(result['latencies_ms']) == 1, 'state scenario')
+        trace = files[state_name, f'state-{side}.trace']
+        brackets = re.findall(r'^(before|after) (\{.*\})$', trace, re.M)
+        require([phase for phase, _ in brackets] == ['before', 'after']
+                and all(ast.literal_eval(raw) == proof for _, raw in brackets), 'state brackets')
+        rows = [json.loads(line) for line in trace.splitlines() if line.startswith('{')]
+        rows = [row for row in rows if row.get('method') == prefix + method]
+        calls(rows, method, 7234, expected_codes[method])
+        require(rows == report['calls'][side], 'state trace')
+        snapshots = re.findall(r'^persisted queue=replicated-closed-queue transitions=\[transition_count:(\d+)\] next=(\d+)$', trace, re.M)
+        require(len(snapshots) == 2 and snapshots[0] == snapshots[1] and snapshots[0][1] == '10', 'state snapshots')
+        count = int(snapshots[0][0])
+        stale = (f'apply snapshot encountered stale snapshot. local transition history: [transition_count:{count}], '
+                 f'source transition history: [transition_count:{count - 1}]')
+        require(count > 0 and [row['message'] for row in rows[-2:]] == [stale, stale], 'state stale')
+        pair[side] = dict(proof=proof, calls=rows, snapshots=snapshots)
+    require(pair['go']['calls'][:12] == pair['rust']['calls'][:12], 'state paired rows')
+    return {method: dict(scenario=scenario, paired_ok_indices=[7, 9, 10, 11], **pair)}
 
 
 def imports(files):
@@ -185,7 +230,7 @@ def nexus(files):
 
 def validate(files):
     require(set(files) == {(name, path) for name, paths in required.items() for path in paths}, 'incomplete')
-    return {'replication': replication, 'import': imports, 'stream': stream, 'nexus': nexus}[family](files)
+    return {'replication': replication, 'import': imports, 'stream': stream, 'nexus': nexus, 'state': state}[family](files)
 
 
 def reject(files, reason):
@@ -202,6 +247,7 @@ require(os.environ.get('GITHUB_ACTIONS') == 'true', 'Actions only')
 target = json.loads(os.environ['TARGET'])
 family, revision, run_id = target['family'], target['revision'], str(target['run'])
 workflows = {'replication': 'history-direct-replication.yml', 'import': 'history-import.yml',
+             'state': 'history-replicate-state.yml',
              'nexus': 'history-nexus-window.yml',
              'stream': 'history-native-stream-evidence.yml'}
 require(family in workflows and re.fullmatch('[0-9a-f]{40}', revision) and run_id.isdecimal(), target)
@@ -222,9 +268,13 @@ import_methods = {'ImportWorkflowExecution': (7234, 2), 'ReplicateEventsV2': (82
 replication_key = ('history-replication-evidence', 'isolated-replication/calls.json')
 stream_key = ('history-stream-evidence', 'stream-evidence.json')
 nexus_name = 'history-nexus-window'
+state_name = 'history-direct-state'
+state_target = 'state/history_replicate_state/history-baseline/{}/target.json'
 nexus_methods = {'nexus_completion': ('CompleteNexusOperation', 'InvalidArgument'),
                  'nexus_chasm': ('CompleteNexusOperationChasm', 'Unimplemented')}
 required = {
+    'state': {state_name: ['state-evidence.json'] + [path for side in sides for path in
+                          (side + '.json', f'state-{side}.trace', state_target.format(side))]},
     'nexus': {nexus_name: ['revision.txt'] + [f'{scenario}/{path}' for scenario in nexus_methods
               for side in sides for path in (f'{side}.json', f'{side}.log',
                                              f'history-baseline/{side}/target.json',
@@ -244,7 +294,36 @@ incomplete.popitem()
 reject(incomplete, 'incomplete')
 wrong = copy.deepcopy(files)
 other = '0' * 40 if revision != '0' * 40 else '1' * 40
-if family == 'nexus':
+if family == 'state':
+    key = (state_name, 'state-evidence.json')
+    wrong[key]['revision'] = other
+    for field, value, reason in [('go', other, 'revision'), ('run', '0', 'state run'), ('attempt', '2', 'state run')]:
+        bad = copy.deepcopy(files)
+        bad[key][field] = value
+        reject(bad, reason)
+    missing = copy.deepcopy(files)
+    del missing[key]['attempt']
+    reject(missing, 'state run')
+    bad = copy.deepcopy(files)
+    bad[state_name, state_target.format('rust')]['listener']['inode'] = '0'
+    reject(bad, 'listener')
+    bad = copy.deepcopy(files)
+    bad[state_name, 'go.json']['services']['history']['pid'] += 1
+    reject(bad, 'state manifest')
+    bad = copy.deepcopy(files)
+    bad[key]['calls']['rust'].pop(7)
+    reject(bad, 'state trace')
+    bad = copy.deepcopy(files)
+    trace_key = (state_name, 'state-go.trace')
+    bad[trace_key] = bad[trace_key].replace('before {', 'absent {', 1)
+    reject(bad, 'state brackets')
+    bad = copy.deepcopy(files)
+    bad[trace_key] = bad[trace_key].replace('persisted queue=', 'missing queue=', 1)
+    reject(bad, 'state snapshots')
+    bad = copy.deepcopy(files)
+    bad[trace_key] = bad[trace_key].replace(prefix + 'ReplicateWorkflowState', prefix + 'ReapplyEvents', 1)
+    reject(bad, 'ordered calls')
+elif family == 'nexus':
     wrong[nexus_name, 'nexus_completion/history-baseline/go/target.json']['commit'] = other
     bad_listener = copy.deepcopy(files)
     bad_listener[nexus_name, 'nexus_chasm/history-baseline/rust/target.json']['listener']['inode'] = '0'
