@@ -21,6 +21,21 @@ use crate::workflow::pending::SyncedItems;
 use crate::workflow::timer_sequence::changed_timers;
 
 impl MutableState {
+    pub(crate) fn apply_rebuilt_snapshot(&mut self, snapshot: StateSnapshot) -> Result<()> {
+        if !self.chasm_nodes.is_empty() || snapshot.chasm_nodes.len() > 1 {
+            return Err(Error::NotPorted("backfill with CHASM children"));
+        }
+        if let Some(root) = snapshot.chasm_nodes.get("") {
+            let metadata = root.metadata.clone().ok_or_else(incomplete)?;
+            self.chasm_nodes.insert(String::new(), temporal_persistence::manager::execution::ChasmNode {
+                metadata: Stored::new(metadata),
+                data: root.data.clone().map(TryInto::try_into).transpose()?,
+            });
+            self.new_chasm_root = None;
+        }
+        self.apply_snapshot(snapshot)
+    }
+
     /// Applies what changed in the other cluster since the current transition of this state.
     pub fn apply_mutation(&mut self, mutation: StateMutation) -> Result<()> {
         self.check_chasm_write()?;

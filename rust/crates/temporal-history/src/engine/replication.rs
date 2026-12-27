@@ -448,7 +448,7 @@ impl WorkflowApi {
                     {
                         return Err(Error::NotPorted("non-current replication fork"));
                     }
-                    return self.resolve_replication_fork(lease, history, batches).await;
+                    return self.resolve_replication_fork(lease, history, batches, None).await;
                 }
                 if next > 1
                     && first.event_id >= next
@@ -769,6 +769,7 @@ impl WorkflowApi {
         mut lease: Lease,
         remote: VersionHistory,
         batches: Vec<Vec<Stored<HistoryEvent>>>,
+        snapshot: Option<temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState>,
     ) -> Result<()> {
         let shard = self.shard()?;
         let old = lease.state().expect("loaded");
@@ -813,7 +814,9 @@ impl WorkflowApi {
             let page = manager.read_history_branch(&read).await?;
             let closing = expected == first.event_id
                 && page.next_page_token.is_empty()
-                && completion::superseded(&page.history_events, &batches);
+                && (completion::superseded(&page.history_events, &batches)
+                    || (snapshot.is_some() && page.history_events.len() == 1
+                        && page.history_events[0].event_type() == EventType::WorkflowExecutionTerminated));
             for event in page.history_events {
                 if event.event_id != expected
                     || (!closing
@@ -910,6 +913,9 @@ impl WorkflowApi {
             .await?;
         rebuilt.adopt_replication_fork(old)?;
         rebuilt.apply_events(&request_id, batches, NewRun::default())?;
+        if let Some(snapshot) = snapshot {
+            rebuilt.apply_rebuilt_snapshot(snapshot)?;
+        }
         let (snapshot, events) =
             rebuilt.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
         shard
