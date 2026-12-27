@@ -8,6 +8,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	wf "go.temporal.io/api/workflowservice/v1"
+	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -131,5 +132,92 @@ func compareActivityWait(ctx context.Context, query *wf.DescribeActivityExecutio
 	if !proto.Equal(actual, expected) {
 		return fmt.Errorf("wait response=%v info=%v outcome=%v", cancelFields(expected, actual, false), cancelFields(expected.Info, actual.Info, true), cancelFields(expected.GetOutcome(), actual.GetOutcome(), true))
 	}
+	return nil
+}
+
+// Observe the original calls before starting the replacement. A successful
+// resubmission must not mask how either transport reported process loss.
+func replaceDuringDescribe(ctx context.Context, env *Env, api wf.WorkflowServiceClient, query *wf.DescribeActivityExecutionRequest, snapshot *wf.DescribeActivityExecutionResponse, from, to string) error {
+	ns, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: query.Namespace})
+	if err != nil {
+		return err
+	}
+	rows, err := canceledRows(ctx, query)
+	if err != nil {
+		return err
+	}
+	checkRows := func(phase string) error {
+		after, err := canceledRows(ctx, query)
+		if err != nil || !maps.Equal(rows, after) {
+			return fmt.Errorf("pending Describe SQL changed %s: %v", phase, err)
+		}
+		return nil
+	}
+	call, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	type outcome struct {
+		path        string
+		nilResponse bool
+		err         error
+	}
+	done := make(chan outcome, 2)
+	for _, address := range []string{"127.0.0.1:7234", cluster.FrontendAddress} {
+		sent := make(closePollSent, 1)
+		conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		go func() {
+			if address == cluster.FrontendAddress {
+				result := describeWithToken(call, wf.NewWorkflowServiceClient(conn), query, snapshot)
+				done <- outcome{"frontend", result.response == nil, result.err}
+				return
+			}
+			input := proto.Clone(query).(*wf.DescribeActivityExecutionRequest)
+			input.LongPollToken = snapshot.GetLongPollToken()
+			resp, err := activitypb.NewActivityServiceClient(conn).DescribeActivityExecution(call, &activitypb.DescribeActivityExecutionRequest{NamespaceId: ns.GetNamespaceInfo().GetId(), FrontendRequest: input})
+			done <- outcome{"history", resp == nil, err}
+		}()
+		select {
+		case <-sent:
+		case result := <-done:
+			return fmt.Errorf("early Describe %s: %v", result.path, result.err)
+		case <-call.Done():
+			return call.Err()
+		}
+	}
+	select {
+	case result := <-done:
+		return fmt.Errorf("Describe did not remain pending %s: %v", result.path, result.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := checkRows("before crash"); err != nil {
+		return err
+	}
+	if len(done) != 0 || call.Err() != nil {
+		return fmt.Errorf("wait ended before History crash")
+	}
+	start := time.Now()
+	if err := env.Cluster.CrashService("history"); err != nil {
+		return err
+	}
+	for range 2 {
+		result := <-done
+		fmt.Printf("Describe crash %s->%s run=%s path=%s nil=%t code=%s elapsed=%s err=%v\n", from, to, query.RunId, result.path, result.nilResponse, status.Code(result.err), time.Since(start), result.err)
+		if call.Err() != nil || !result.nilResponse || status.Code(result.err) != codes.Unavailable {
+			return fmt.Errorf("unexpected interrupted Describe %s: %v context=%v", result.path, result.err, call.Err())
+		}
+	}
+	if err := checkRows("after crash"); err != nil {
+		return err
+	}
+	if err := env.Cluster.StartStoppedHistory(ctx, to); err != nil {
+		return err
+	}
+	if err := checkRows("after replacement"); err != nil {
+		return err
+	}
+	fmt.Printf("Describe crash %s->%s run=%s SQL=unchanged fields=%d\n", from, to, query.RunId, len(rows))
 	return nil
 }

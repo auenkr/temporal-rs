@@ -1,7 +1,7 @@
 name: Standalone Describe waits across History takeover
 on:
   push:
-    branches: [t3/history-standalone-wait-swap, t3/history-standalone-wait-candidate, t3/history-describe-wait-cancel]
+    branches: [t3/history-standalone-wait-swap, t3/history-standalone-wait-candidate, t3/history-describe-wait-cancel, t3/m2-describe-pending-swap]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-standalone-wait-swap.yml']
   workflow_dispatch:
 permissions:

@@ -121,6 +121,10 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		if err := replaceGated(ctx, env, query, to, scenario == "history_standalone_lost_ack" || scenario == "history_standalone_lost_ack_cancel"); err != nil {
 			return err
 		}
+	} else if waitSwap {
+		if err := replaceDuringDescribe(ctx, env, api, query, before, from, to); err != nil {
+			return err
+		}
 	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
 	}
