@@ -36,6 +36,12 @@ elif [[ ${1:-} == paused ]]; then
 elif [[ ${1:-} == enabled ]]; then
   export EVALS_SCENARIO=history_activity_paused_stamp
   records=20
+elif [[ $1 == sdk_checkpoint_clear ]]; then
+  export EVALS_SCENARIO=history_activity_sdk_checkpoint_clear
+  records=5
+elif [[ $1 == sdk_checkpoint ]]; then
+  export EVALS_SCENARIO=history_activity_sdk_checkpoint
+  records=4
 elif [[ $1 == reset_token ]]; then
   export EVALS_SCENARIO=history_activity_reset_token EVALS_RETRY_STAMP=false
   records=8
@@ -46,7 +52,7 @@ fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
-if [[ ${1:-} == reset_token ]]; then
+if [[ ${1:-} == reset_token || ${1:-} == sdk_checkpoint || ${1:-} == sdk_checkpoint_clear ]]; then
   export DYNAMIC_CONFIG=config/matrix.yaml
 fi
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
@@ -83,7 +89,10 @@ for side in go rust; do
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
     exit 1
   fi
-  if [[ ${1:-} == reset_token ]]; then
+  if [[ ${1:-} == sdk_checkpoint || ${1:-} == sdk_checkpoint_clear ]]; then
+    grep '^sdk checkpoint ' "$dir/$side.log" > "$dir/$side-probes.log"
+    sed "s/^/$side: /" "$dir/$side-probes.log" >> "$GITHUB_STEP_SUMMARY"
+  elif [[ ${1:-} == reset_token ]]; then
     probes="$dir/$side-probes.log"
     grep -E '^(reset token |retry safety rejected=)' "$dir/$side.log" > "$probes"
     for stage in before-reset reset-paused closed-original closed-replacement; do

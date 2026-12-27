@@ -47,6 +47,8 @@ jobs:
           reject ''
           reject expiration extra
           reject reset_token extra
+          reject sdk_checkpoint extra
+          reject sdk_checkpoint_clear extra
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -112,6 +114,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh reset_token
+      - name: Compare retained SDK checkpoints through paused reset and Go takeover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh sdk_checkpoint
+      - name: Compare cleared SDK checkpoints through paused reset and Go takeover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh sdk_checkpoint_clear
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
