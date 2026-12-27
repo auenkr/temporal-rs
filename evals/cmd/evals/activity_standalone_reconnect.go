@@ -286,7 +286,14 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			if predelivery {
 				index = 4
 				old := receiver.peers[0]
-				fmt.Printf("restart committed run=%s task=%d stopping Go History pid=%d\n", run, previous, old.Process.Pid)
+				binary := os.Getenv("GO_SERVER")
+				if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" {
+					binary = os.Getenv("RUST_SERVER")
+				}
+				if old.Path != binary {
+					return nil, fmt.Errorf("unexpected receiver binary %s, expected %s", old.Path, binary)
+				}
+				fmt.Printf("restart committed run=%s task=%d stopping History binary=%s pid=%d\n", run, previous, binary, old.Process.Pid)
 				if err := old.Process.Kill(); err != nil {
 					return nil, err
 				}
@@ -298,12 +305,12 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 				if err != nil || got != before["global_active"] {
 					return nil, fmt.Errorf("receiver changed while down: %v", err)
 				}
-				restarted, err := receiver.launch(ctx, os.Getenv("GO_SERVER"), "history-after-crash", "history")
+				restarted, err := receiver.launch(ctx, binary, "history-after-crash", "history")
 				if err != nil {
 					return nil, err
 				}
 				receiver.peers[0] = restarted
-				fmt.Printf("restart durable while down replacement Go History pid=%d\n", restarted.Process.Pid)
+				fmt.Printf("restart durable while down replacement History binary=%s pid=%d\n", restarted.Path, restarted.Process.Pid)
 			} else {
 				close(r.drop)
 			}

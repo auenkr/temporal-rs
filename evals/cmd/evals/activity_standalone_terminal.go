@@ -62,11 +62,11 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			}
 			trials = append(trials, trial{cell.name, t, want})
 			if cell == active {
-				if err := awaitRestore(ctx, "Go eager snapshot on standby", func(ctx context.Context) error {
+				if err := awaitRestore(ctx, "eager state on standby", func(ctx context.Context) error {
 					desc, err := standby.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: t.ActivityRunId})
 					i := desc.GetInfo()
 					if err != nil || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetAttempt() != 1 || i.GetRunId() != t.ActivityRunId || !proto.Equal(i.GetLastStartedTime(), t.StartedTime) {
-						return fmt.Errorf("Go snapshot %v: %v", i, err)
+						return fmt.Errorf("initial replica %v: %v", i, err)
 					}
 					_, err = standaloneRows(ctx, "global_standby", uuid.MustParse(t.ActivityRunId))
 					return err
@@ -153,7 +153,7 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			return err
 		}
 		checks = append(checks, check)
-		if err := awaitRestore(ctx, "Go terminal replica", func(ctx context.Context) error { return check(ctx, active) }); err != nil {
+		if err := awaitRestore(ctx, "terminal replica", func(ctx context.Context) error { return check(ctx, active) }); err != nil {
 			return err
 		}
 		before := map[string]string{}
@@ -213,6 +213,6 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			return err
 		}
 	}
-	fmt.Println("returning Go verified six exact terminal outcomes after takeover")
+	fmt.Println("returning owner verified six exact terminal outcomes after takeover")
 	return nil
 }
