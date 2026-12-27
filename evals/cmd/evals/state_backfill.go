@@ -291,6 +291,91 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if relay.stateReads.Load() != baseReads+chainReads {
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
+	var afterFailover []func() error
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner"} {
+		chain, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
+		if err != nil {
+			return err
+		}
+		root, owner := chain[0], chain[2]
+		root.state, err = read(ctx, source, root.run)
+		if err != nil {
+			return err
+		}
+		seed := func() error {
+			if test == "competing" || test == "new-owner" {
+				req := smokeStartRequest(name)
+				req.WorkflowId = root.run.WorkflowId
+				started, err := active.workflow.StartWorkflowExecution(ctx, req)
+				if err != nil {
+					return err
+				}
+				owner = &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}}
+				if err := closeRun(owner.run); err != nil {
+					return err
+				}
+				owner.events, err = fullLocalHistory(local, active.workflow, name, owner.run)
+				if err != nil {
+					return err
+				}
+			}
+			state, err := read(ctx, source, owner.run)
+			if err != nil {
+				return err
+			}
+			if test == "disagreement" {
+				relay.alterStart.Store(&common.WorkflowExecution{WorkflowId: owner.run.RunId, RunId: first.RunId})
+				defer relay.alterStart.Store(nil)
+				owner.events.Events[0].GetWorkflowExecutionStartedEventAttributes().ContinuedExecutionRunId = first.RunId
+			}
+			if err := send(state); err != nil {
+				return fmt.Errorf("%s seed: %w", test, err)
+			}
+			return verify(owner.run, owner.events, 1)
+		}
+		if test != "new-owner" {
+			if err := seed(); err != nil {
+				return err
+			}
+		}
+		probe := func() error {
+			if test == "new-owner" {
+				if err := seed(); err != nil {
+					return err
+				}
+			}
+			superseded[root.run.RunId] = true
+			check := func() error {
+				current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: root.run.WorkflowId}})
+				if err != nil || !proto.Equal(current.GetExecution(), owner.run) {
+					return fmt.Errorf("%s owner changed: %v %v", test, current.GetExecution(), err)
+				}
+				return verify(owner.run, owner.events, 1)
+			}
+			for range 2 {
+				delivery := send(root.state)
+				fmt.Printf("safety %s root=%d owner=%d delivery=%v\n", test, root.events.Events[0].Version, owner.events.Events[0].Version, delivery)
+				if err := check(); err != nil {
+					return err
+				}
+				if delivery == nil {
+					if err := verify(root.run, root.events, 1); err != nil {
+						return err
+					}
+				} else if _, err := read(ctx, target, root.run); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("%s rejected root persisted: %v", test, err)
+				}
+			}
+			takeover = append(takeover, check)
+			return nil
+		}
+		if test == "new-owner" || test == "stale" {
+			afterFailover = append(afterFailover, probe)
+		} else if err := probe(); err != nil {
+			return err
+		}
+	}
+	beforeFork := relay.stateReads.Load()
 	fork, err := start()
 	if err != nil {
 		return err
@@ -362,8 +447,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	if relay.stateReads.Load() != baseReads+chainReads+1 {
+	if relay.stateReads.Load() != beforeFork+1 {
 		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
+	}
+	for _, probe := range afterFailover {
+		if err := probe(); err != nil {
+			return err
+		}
 	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
 		return err
