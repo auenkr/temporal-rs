@@ -128,12 +128,7 @@ impl MutableState {
         }
         if !self.is_running() {
             self.standalone_outcome()?;
-        } else if (!incremental || snapshot_has_root)
-            && info
-                .retry_policy
-                .as_ref()
-                .is_some_and(|policy| policy.maximum_attempts == 1)
-        {
+        } else if !incremental || snapshot_has_root {
             let root = self
                 .chasm_nodes
                 .get_mut("")
@@ -142,7 +137,12 @@ impl MutableState {
                 return Err(Error::internal("invalid activity component"));
             };
             if let Some(timer) = attrs.pure_tasks.first_mut()
-                && (timer.type_id == start_timer() || timer.type_id == heartbeat_timer())
+                && (timer.type_id == heartbeat_timer()
+                    || (timer.type_id == start_timer()
+                        && info
+                            .retry_policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.maximum_attempts == 1)))
             {
                 let due = timer
                     .scheduled_time
@@ -421,12 +421,11 @@ impl MutableState {
             return Ok(false);
         }
         let root: a::ActivityState = self.activity_data("")?;
+        let Some(policy) = &root.retry_policy else {
+            return Ok(false);
+        };
         if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
             || !root.eager_execution_accepted
-            || !root
-                .retry_policy
-                .as_ref()
-                .is_some_and(|policy| policy.maximum_attempts == 1)
         {
             return Ok(false);
         }
@@ -445,6 +444,9 @@ impl MutableState {
                 continue;
             };
             let (kind, stamp) = if task.type_id == start_timer() {
+                if policy.maximum_attempts != 1 {
+                    continue;
+                }
                 let timer = a::StartToCloseTimeoutTask::decode(data.data.as_ref())
                     .map_err(|err| Error::internal(err.to_string()))?;
                 (TimeoutType::StartToClose, timer.stamp)
@@ -666,28 +668,28 @@ impl MutableState {
                 return Ok(WriteResult::Applied);
             }
             Update::Timeout(kind) => {
-                let failure = Failure {
+                let mut failure = Failure {
                     message: format!("activity {} timeout", kind.go_name()),
                     failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                         timeout_type: kind as i32,
-                        last_heartbeat_details: self.standalone_info(true)?.heartbeat_details,
+                        last_heartbeat_details: None,
                     })),
                     ..Default::default()
                 };
-                let policy = root
-                    .retry_policy
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("missing timeout policy"))?;
-                outcome.retry_state = if root.status() == Phase::CancelRequested {
-                    RetryState::CancelRequested
-                } else if !crate::workflow::retry::is_retryable(
-                    Some(&failure),
-                    &policy.non_retryable_error_types,
-                ) {
-                    RetryState::NonRetryableFailure
-                } else {
-                    RetryState::MaximumAttemptsReached
-                } as i32;
+                let time = time_value(now.as_ref());
+                outcome.retry_state = match retry::backoff(&root, attempt.count, &failure, time) {
+                    Ok(delay) => {
+                        let identity = attempt.last_worker_identity.clone();
+                        self.schedule_standalone_retry(
+                            root, attempt, failure, identity, delay, time,
+                        )?;
+                        return Ok(WriteResult::Applied);
+                    }
+                    Err(reason) => reason as i32,
+                };
+                if let Some(FailureInfo::TimeoutFailureInfo(timeout)) = &mut failure.failure_info {
+                    timeout.last_heartbeat_details = self.standalone_info(true)?.heartbeat_details;
+                }
                 attempt.complete_time = now;
                 attempt.last_failure_details =
                     Some(a::activity_attempt_state::LastFailureDetails {

@@ -381,11 +381,12 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 	run := uuid.MustParse(query.RunId)
 	query.IncludeLastFailure = true
 	details := want.GetTimeoutFailureInfo().LastHeartbeatDetails
+	want.GetTimeoutFailureInfo().LastHeartbeatDetails = nil
 	var dispatch time.Time
 	if err := awaitRestore(ctx, "promoted heartbeat backoff", func(call context.Context) error {
 		desc, err := client.DescribeActivityExecution(call, query)
 		info := desc.GetInfo()
-		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !proto.Equal(info.GetLastFailure(), want) || desc.GetOutcome() != nil {
+		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !proto.Equal(info.GetLastFailure(), want) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil {
 			return fmt.Errorf("retry state %v: %v", desc, err)
 		}
 		dispatch = info.GetNextAttemptScheduleTime().AsTime()
