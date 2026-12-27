@@ -78,6 +78,8 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/divergent" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/divergent.log"
+          grep -F -- "divergent cold" "$RUNNER_TEMP/divergent.log"
           MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/mixed" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/mixed.log"
           grep -F -- "mixed cold versions" "$RUNNER_TEMP/mixed.log"
           IMPORT_HANDLER_CRASH=true RESULTS="$RESULTS/handler" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/handler.log"

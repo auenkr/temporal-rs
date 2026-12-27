@@ -152,7 +152,7 @@ func TestHistoryImport(t *testing.T) {
 			}
 			host = connect(side)
 		}
-		stage := func(lo, hi int, applied bool, next int64, rows string) {
+		stage := func(lo, hi int, applied bool, next int64, rows string) *historyspb.VersionHistories {
 			t.Helper()
 			request.HistoryBatches = raw.HistoryBatches[lo:hi]
 			resp, err := host.ImportWorkflowExecution(ctx, request)
@@ -172,6 +172,7 @@ func TestHistoryImport(t *testing.T) {
 			verify(rows)
 			t.Logf("stage [%d,%d) applied=%t next=%d execution|nodes=%s", lo, hi, applied, next, rows)
 			request.Token = resp.Token
+			return state.ExecutionInfo.VersionHistories
 		}
 		stage(0, 2, true, 4, "0|2")
 		if handlerCrash || lost {
@@ -484,16 +485,38 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			reject(codes.InvalidArgument, "event ID mismatch", blob(old.Events[0], suffix[0]))
 			t.Logf("mixed rejections preserved %s", before)
 		}
-		stage(2, 4, true, 6, "0|4")
+		divergent := os.Getenv("DIVERGENT_IMPORT") == "true"
+		nodes := "4"
+		if divergent {
+			request.VersionHistory = raw.VersionHistory
+			replacement := raw.HistoryBatches[2]
+			raw.HistoryBatches[2] = four
+			stage(2, 3, true, 5, "0|3")
+			raw.HistoryBatches[2] = replacement
+			request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 5, Version: 11}}}
+			crash(first)
+			first, second = second, first
+			nodes = "5"
+		}
+		histories := stage(2, 4, true, 6, "0|"+nodes)
+		if divergent {
+			t.Logf("divergent staged %v", histories)
+			if histories.CurrentVersionHistoryIndex != 1 || len(histories.Histories) != 2 || len(histories.Histories[0].Items) != 1 || !proto.Equal(histories.Histories[0].Items[0], &historyspb.VersionHistoryItem{EventId: 4, Version: 1}) {
+				t.Fatal("wrong fork selection")
+			}
+		}
 		crash(first)
-		stage(2, 4, false, 6, "0|4")
+		replayed := stage(2, 4, false, 6, "0|"+nodes)
+		if divergent && !proto.Equal(histories, replayed) {
+			t.Fatalf("fork changed on replay %v", replayed)
+		}
 		request.HistoryBatches = nil
 		commit, err := host.ImportWorkflowExecution(ctx, request)
 		check(err)
 		if commit.EventsApplied || len(commit.Token) != 0 {
 			t.Fatalf("invalid commit %v", commit)
 		}
-		verify("1|4")
+		verify("1|" + nodes)
 		crash(second)
 		got := read(target)
 		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
@@ -504,7 +527,15 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				t.Fatalf("cold batch %d changed", i)
 			}
 		}
-		verify("1|4")
+		verify("1|" + nodes)
+		if divergent {
+			old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 1, EndEventId: 4, EndEventVersion: 1, MaximumPageSize: 100}})
+			check(err)
+			if !proto.Equal(got.VersionHistory, histories.Histories[1]) || !proto.Equal(old.Response.VersionHistory, histories.Histories[0]) || len(old.Response.HistoryBatches) != 3 || !proto.Equal(old.Response.HistoryBatches[2], four) {
+				t.Fatalf("wrong cold branches current=%v old=%v", got.VersionHistory, old.Response)
+			}
+			t.Logf("divergent cold current=%v old=%v", got.VersionHistory.Items, old.Response.VersionHistory.Items)
+		}
 		if os.Getenv("MIXED_IMPORT") == "true" {
 			items := got.GetVersionHistory().GetItems()
 			if len(items) != 2 || !proto.Equal(items[0], request.VersionHistory.Items[0]) || !proto.Equal(items[1], request.VersionHistory.Items[1]) {
