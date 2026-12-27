@@ -39,8 +39,11 @@ func checkAttempt(ctx context.Context, db *workerCluster, run uuid.UUID, due tim
 		return err
 	}
 	var attempt activity.ActivityAttemptState
-	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != count || attempt.Stamp != stamp || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
+	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != count || attempt.Stamp != stamp || attempt.StartedStamp != started {
 		return fmt.Errorf("stored retry attempt %v: %v", &attempt, err)
+	}
+	if (attempt.DispatchTime == nil) != due.IsZero() || (!due.IsZero() && !attempt.DispatchTime.AsTime().Equal(due)) {
+		return fmt.Errorf("dispatch time %v, want %s", attempt.DispatchTime, due)
 	}
 	if count == 1 && (attempt.CurrentRetryInterval != nil || attempt.CurrentRetryIntervalSource != 0) {
 		return fmt.Errorf("reset retained backoff: %v", &attempt)
@@ -156,8 +159,11 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := backoff(ctx); err != nil {
 		return err
 	}
-	early := os.Getenv("RETRY_OUTCOME") == "early"
-	paused := early || os.Getenv("RETRY_OUTCOME") == "pause"
+	outcome := os.Getenv("RETRY_OUTCOME")
+	early := outcome == "early"
+	keep := outcome == "reset-keep"
+	pausedReset := keep || outcome == "reset-resume"
+	paused := early || outcome == "pause" || pausedReset
 	pause := &wf.PauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", Reason: "hold retry", RequestId: uuid.NewString()}
 	if paused {
 		if _, err := client.PauseActivityExecution(ctx, pause); err != nil {
@@ -218,8 +224,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return err
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity}
-	if os.Getenv("RETRY_OUTCOME") == "reset" {
-		reset := &wf.ResetActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString()}
+	if outcome == "reset" || pausedReset {
+		reset := &wf.ResetActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(), KeepPaused: keep}
 		before := time.Now()
 		if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
 			return fmt.Errorf("reset backoff: %w", err)
@@ -228,24 +234,62 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
 			return fmt.Errorf("reset replay: %w", err)
 		}
+		if !time.Now().Before(due) {
+			return fmt.Errorf("reset missed original deadline %s", due)
+		}
+		stamp = 3
+		if pausedReset {
+			stamp = 4
+		}
+		deadline := due
+		if keep {
+			checkHeld := func() error {
+				resp, err := client.DescribeActivityExecution(ctx, desc)
+				info := resp.GetInfo()
+				if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_PAUSED || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_PAUSED || info.GetAttempt() != 1 || info.GetCurrentRetryInterval() != nil || info.GetNextAttemptScheduleTime() != nil || !proto.Equal(info.GetLastFailure(), cause) || resp.GetOutcome() != nil {
+					return fmt.Errorf("reset held %v: %v", resp, err)
+				}
+				return checkAttempt(ctx, db, run, time.Time{}, 1, 4, 1)
+			}
+			if err := checkHeld(); err != nil {
+				return err
+			}
+			if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+				return err
+			}
+			if err := checkHeld(); err != nil {
+				return err
+			}
+			resume := &wf.UnpauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: pause.Identity, RequestId: uuid.NewString()}
+			before = time.Now()
+			if _, err := client.UnpauseActivityExecution(ctx, resume); err != nil {
+				return fmt.Errorf("unpause after reset: %w", err)
+			}
+			ack = time.Now()
+			if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
+				return fmt.Errorf("delayed reset replay: %w", err)
+			}
+			stamp = 5
+			deadline = ack.Add(30 * time.Second)
+		}
 		pending, err := client.DescribeActivityExecution(ctx, desc)
 		info := pending.GetInfo()
 		if err != nil || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetAttempt() != 1 || info.GetCurrentRetryInterval() != nil || info.GetNextAttemptScheduleTime() != nil || !proto.Equal(info.GetLastFailure(), cause) || pending.GetOutcome() != nil {
 			return fmt.Errorf("reset pending %v: %v", pending, err)
 		}
-		wait, cancel := context.WithDeadline(ctx, due)
+		wait, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		fresh, err := client.PollActivityTaskQueue(wait, poll)
 		if err != nil {
-			return fmt.Errorf("reset poll before %s: %w", due, err)
+			return fmt.Errorf("reset poll before %s: %w", deadline, err)
 		}
 		dispatch := fresh.CurrentAttemptScheduledTime.AsTime()
 		started := fresh.StartedTime.AsTime()
 		var token tokens.Task
-		if err := proto.Unmarshal(fresh.TaskToken, &token); err != nil || fresh.ActivityRunId != first.ActivityRunId || fresh.Attempt != 1 || token.ActivityAttemptStamp != 3 || dispatch.Before(before) || dispatch.After(ack) || started.Before(dispatch) || !started.Before(due) {
+		if err := proto.Unmarshal(fresh.TaskToken, &token); err != nil || fresh.ActivityRunId != first.ActivityRunId || fresh.Attempt != 1 || token.ActivityAttemptStamp != stamp || dispatch.Before(before) || dispatch.After(ack) || started.Before(dispatch) || !started.Before(deadline) {
 			return fmt.Errorf("reset delivery %v token %v reset=[%s,%s] due=%s: %v", fresh, &token, before, ack, due, err)
 		}
-		if err := checkAttempt(ctx, db, run, dispatch, 1, 3, 3); err != nil {
+		if err := checkAttempt(ctx, db, run, dispatch, 1, stamp, stamp); err != nil {
 			return err
 		}
 		rows, err = standaloneRows(ctx, "global_active", run)
@@ -255,7 +299,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 			return err
 		}
-		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+		if err := quietRetry(ctx, client, poll, max(5*time.Second, time.Until(due)+7*time.Second)); err != nil {
 			return err
 		}
 		if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
@@ -270,7 +314,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 			return fmt.Errorf("reset completion %v: %v", closed, err)
 		}
 		fmt.Printf("reset dispatch=%s started=%s old due=%s no duplicate through %s\n", dispatch, started, due, time.Now())
-		return checkAttempt(ctx, db, run, dispatch, 1, 3, 3)
+		return checkAttempt(ctx, db, run, dispatch, 1, stamp, stamp)
 	}
 	if os.Getenv("RETRY_OUTCOME") == "cancel" {
 		request := &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(), Reason: "stop <retry> & wait"}

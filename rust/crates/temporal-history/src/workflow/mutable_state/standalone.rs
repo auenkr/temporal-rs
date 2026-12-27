@@ -634,7 +634,7 @@ impl MutableState {
         };
         let (phase, identity) = match update {
             Update::Reset(req) => {
-                if root.status() != Phase::Scheduled
+                if !idle
                     || attempt.current_retry_interval.is_none()
                     || req.restore_original_options
                     || req.reset_heartbeat
@@ -642,7 +642,7 @@ impl MutableState {
                         .jitter
                         .is_some_and(|jitter| jitter != Default::default())
                 {
-                    return Err(Error::NotPorted("expected default scheduled retry reset"));
+                    return Err(Error::NotPorted("expected idle standalone retry reset"));
                 }
                 if !req.request_id.is_empty() {
                     root.last_reset_request_id = req.request_id;
@@ -654,10 +654,18 @@ impl MutableState {
                     .ok_or_else(|| Error::internal("stamp overflow"))?;
                 attempt.current_retry_interval = None;
                 attempt.current_retry_interval_source = 0;
-                attempt.dispatch_time = now;
+                let keep_paused = root.status() == Phase::Paused && req.keep_paused;
+                if keep_paused {
+                    attempt.dispatch_time = None;
+                } else {
+                    root.status = Phase::Scheduled as i32;
+                    attempt.dispatch_time = now;
+                }
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
-                self.enqueue_standalone_dispatch(attempt.stamp, false)?;
+                if !keep_paused {
+                    self.enqueue_standalone_dispatch(attempt.stamp, false)?;
+                }
                 return Ok(WriteResult::Applied);
             }
             Update::Pause(req) => {
@@ -680,8 +688,11 @@ impl MutableState {
                 return Ok(WriteResult::Applied);
             }
             Update::Unpause(req) => {
+                let reset = attempt.count == 1
+                    && attempt.dispatch_time.is_none()
+                    && attempt.last_failure_details.is_some();
                 if root.status() != Phase::Paused
-                    || attempt.current_retry_interval.is_none()
+                    || (attempt.current_retry_interval.is_none() && !reset)
                     || req
                         .jitter
                         .is_some_and(|jitter| jitter != Default::default())
@@ -704,7 +715,7 @@ impl MutableState {
                 if due > resume {
                     self.persist_standalone_dispatch(attempt.stamp, true, due)?;
                 } else {
-                    self.enqueue_standalone_dispatch(attempt.stamp, true)?;
+                    self.enqueue_standalone_dispatch(attempt.stamp, !reset)?;
                 }
                 return Ok(WriteResult::Applied);
             }

@@ -105,6 +105,39 @@ fn reset_replaces_backoff_with_one_immediate_dispatch() {
 }
 
 #[test]
+fn paused_reset_dispatches_once_on_reset_or_explicit_unpause() {
+    use temporal_proto::temporal::api::workflowservice::v1::ResetActivityExecutionRequest;
+
+    for keep_paused in [false, true] {
+        let (mut state, shard) = after_failure(Duration::HOUR);
+        let token = Token::default();
+        state
+            .apply_standalone(&token, Update::Pause(Default::default()))
+            .unwrap();
+        let request = ResetActivityExecutionRequest {
+            keep_paused,
+            ..Default::default()
+        };
+        state
+            .apply_standalone(&token, Update::Reset(request))
+            .unwrap();
+        assert_eq!(state.standalone_info(false).unwrap().attempt, 1);
+        assert_eq!(state.standalone_valid(4).unwrap(), !keep_paused);
+        shard.seconds.store(62, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(62);
+        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+        if keep_paused {
+            assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+            state
+                .apply_standalone(&token, Update::Unpause(Default::default()))
+                .unwrap();
+            assert!(state.standalone_valid(5).unwrap());
+        }
+        assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+    }
+}
+
+#[test]
 fn paused_retry_waits_for_later_of_resume_and_backoff() {
     for seconds in [30, 70] {
         let (mut state, shard) = after_failure(Duration::HOUR);

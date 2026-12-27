@@ -2,7 +2,7 @@ name: History standalone retry
 on:
   workflow_call:
   push:
-    branches: [t3/history-standalone-retry, t3/history-standalone-retry-swap, t3/history-standalone-retry-cancel, t3/history-standalone-retry-pause, t3/history-standalone-retry-early, t3/history-standalone-retry-reset]
+    branches: [t3/history-standalone-retry, t3/history-standalone-retry-swap, t3/history-standalone-retry-cancel, t3/history-standalone-retry-pause, t3/history-standalone-retry-early, t3/history-standalone-retry-reset, t3/history-standalone-retry-reset-paused]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-standalone-retry.yml']
   workflow_dispatch:
 permissions:
@@ -14,7 +14,11 @@ jobs:
       matrix:
         peers: [go, history]
         restart: [go, history]
-        outcome: ${{ fromJSON(github.ref_name == 't3/history-standalone-retry-reset' && '["reset"]' || github.ref_name == 't3/history-standalone-retry-early' && '["early"]' || '["reset","early","pause","cancel","exhaust"]') }}
+        outcome: >-
+          ${{ fromJSON(github.ref_name == 't3/history-standalone-retry-reset-paused' && '["reset-keep","reset-resume"]' ||
+          github.ref_name == 't3/history-standalone-retry-reset' && '["reset"]' ||
+          github.ref_name == 't3/history-standalone-retry-early' && '["early"]' ||
+          '["reset-keep","reset-resume","reset","early","pause","cancel","exhaust"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -75,7 +79,7 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
-          if [ "$RETRY_OUTCOME" = pause ] || [ "$RETRY_OUTCOME" = early ] || [ "$RETRY_OUTCOME" = reset ]; then
+          if [[ "$RETRY_OUTCOME" == pause || "$RETRY_OUTCOME" == early || "$RETRY_OUTCOME" == reset* ]]; then
             printf '\nhistory.enableStandaloneActivityOperatorCommands:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
