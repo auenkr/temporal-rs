@@ -48,6 +48,9 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - name: Verify pinned History peers
+        if: inputs.scenario == 'history_heartbeat_capability'
+        run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -122,7 +125,7 @@ jobs:
       - if: always() && inputs.scenario != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario }}
+          name: ${{ inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario == 'history_heartbeat_capability' && 'history-heartbeat-capability' || inputs.scenario }}
           path: |
             results/*.json
             results/*.trace
