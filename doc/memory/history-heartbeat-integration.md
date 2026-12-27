@@ -1,11 +1,34 @@
 # M2 heartbeat integration order
 
-Candidate `t3/history-heartbeat-m2-candidate` is a single skipped commit on
+Candidate `t3/history-heartbeat-m2-candidate` comprises 90a50a79 and deacedc6 on
 1861715e363d7651d98ee6a60a53970962307800. Use its delta **instead of**
 replaying the historical steps below. That base already includes 57a01519
 and namespace cancellation gating. No change to ordinary starts, readiness,
 reactivation retries, cancellation or activity size settings. Only source
-inspection has been performed; hold verification for individual evidence.
+inspection was performed locally. `t3/history-heartbeat-m2-run` adds one
+branch-specific push trigger for the unchanged deacedc6 checks. The combined
+run 52073031671 at e9ce6140 was confirmed queued, not passed. The candidate
+itself retains its manual-only caller.
+
+## Minimal picks for M2 b0a30e994
+
+Source comparison against b0a30e9945879c1fe4b6d0a169f1649be8cd200a, not a
+trial merge or build. Common base is 1861715e3. Apply in order:
+
+1. `90a50a795358a13ea6bd856602c4de99f52d8b09` — sender, regressions,
+   combined fixtures and M2 string selector.
+2. `deacedc6bba3afca23762b1679fc3e31ed66549b` — fail-closed caller,
+   separate fault success lines and exact evidence checks. Keep these together.
+
+The only overlapping modified path is `evals/cmd/evals/main.go`. M2 added
+`history_activity_expiration` after `history_unbind_session`; the candidate
+adds `history_heartbeat_dispatch` after `history_sticky_roundtrip` before
+`history_heartbeat_capability`. Both insertion contexts remain intact. Keep
+all three selectors; do not replace the registry wholesale. M2's reusable
+workflow is unchanged from the common base, and no dispatch caller existed
+on that target. No textual conflict expected. Do not pick af857e64, 57a01519,
+the historical fixture commits, or e9ce6140 (run-only trigger plus evidence).
+This evidence update is optional documentation, not a third code dependency.
 
 Do not merge the run branches wholesale. Recovery and input
 coverage diverge at c3548f66; neither tip contains the other's complete suite.
@@ -71,7 +94,11 @@ isolated runs; verify the final integrated tree only after authorization.
 
 - Capability 52069212306 passed. Baseline 52069684680 passed Go and missed
   the eligible Rust notification. These are not sender verification results.
-- Await independent outcomes: sender/rollback 52070859606 (c3548f66),
-  faults 52071197225 (4e64a7d1), recovery 52071734801 (cc833a14), inputs
+- Coordinator confirmed Go History, Rust History, reload and rollback steps
+  passed in 52070859606 (c3548f66). This establishes the original signal
+  comparison and both Rust regressions, not the expanded 13-case suite.
+- Coordinator confirmed isolated stall and Unavailable run 52071197225
+  (4e64a7d1) passed. This does not establish recovery after a dropped send.
+- Await independent outcomes: recovery 52071734801 (cc833a14), inputs
   52072256295 (93b536fd). The last was confirmed queued. Incorporate any
   proven follow-up fixes at the relevant step before integration.
