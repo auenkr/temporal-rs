@@ -506,9 +506,12 @@ impl MatchingService for Handler {
                 &r.namespace_id,
                 TaskQueueType::Activity as i32,
             )?;
-            let execution = r
-                .execution
-                .ok_or_else(|| Status::invalid_argument("missing execution"))?;
+            // Standalone activities identify the execution through the CHASM reference.
+            let execution = match r.execution {
+                Some(execution) => execution,
+                None if !r.component_ref.is_empty() => Default::default(),
+                None => return Err(Status::invalid_argument("missing execution")),
+            };
             let info = TaskInfo {
                 namespace_id: r.namespace_id,
                 workflow_id: execution.workflow_id,
