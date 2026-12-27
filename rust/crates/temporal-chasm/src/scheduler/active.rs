@@ -111,13 +111,18 @@ fn next_fire(s: &SchedulerState, period: i64) -> Result<chrono::DateTime<chrono:
 pub(super) fn upcoming(
     s: &SchedulerState,
     period: i64,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
     let state = s
         .schedule
         .as_ref()
         .and_then(|v| v.state.as_ref())
         .ok_or_else(invalid)?;
-    let first = next_fire(s, period)?;
+    // A pending transfer has consumed its slot but is not in action_count yet.
+    let first = next_fire(s, period)?.max(
+        chrono::DateTime::from_timestamp((now.timestamp().div_euclid(period) + 1) * period, 0)
+            .ok_or_else(invalid)?,
+    );
     Ok((0..state.remaining_actions.min(10))
         .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
         .collect())
@@ -185,8 +190,14 @@ pub(super) fn generate(
     let fire = next_fire(s, period)?;
     let now = ctx.now();
     if fire > now {
-        let future = upcoming(s, period)?;
+        let mark = if count == 0 {
+            s.info.as_ref().ok_or_else(invalid)?.create_time
+        } else {
+            ctx.data(g)?.last_processed_time
+        };
+        let future = upcoming(s, period, now)?;
         let generator = ctx.data_mut(g)?;
+        generator.last_processed_time = mark;
         generator.future_action_times = future;
         return ctx.add_task::<Generate>(g, TaskAttributes::at(fire), GeneratorTask::default());
     }

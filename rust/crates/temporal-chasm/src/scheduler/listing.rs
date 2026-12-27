@@ -209,7 +209,7 @@ pub fn describe_hourly(
             .filter(|b| b.run_id.is_empty())
             .count() as i64;
         if fresh && info.future_action_times.is_empty() {
-            info.future_action_times = active::upcoming(s, period)?;
+            info.future_action_times = active::upcoming(s, period, ctx.now())?;
         }
     } else if info.future_action_times.is_empty() {
         let hour = ctx.now().timestamp().div_euclid(3600);

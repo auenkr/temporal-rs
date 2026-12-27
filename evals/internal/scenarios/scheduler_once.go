@@ -31,7 +31,7 @@ func SchedulerOnce(name string) []Scenario {
 	var ns, run string
 	runs := make([]string, total)
 	var request *workflowservice.CreateScheduleRequest
-	var fire time.Time
+	var fire, restartBefore time.Time
 	describe := func(ctx context.Context, env *Env) (*workflowservice.DescribeScheduleResponse, error) {
 		return env.Client.WorkflowService().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
 	}
@@ -96,7 +96,9 @@ func SchedulerOnce(name string) []Scenario {
 		if err != nil || run == "" {
 			return fmt.Errorf("seed %s %v", run, err)
 		}
+		restartBefore = fire
 		if total > 1 {
+			restartBefore = fire.Add(period)
 			return eventually(ctx, 30*time.Second, func() error { return recorded(ctx, 1) })
 		}
 		return nil
@@ -121,8 +123,8 @@ func SchedulerOnce(name string) []Scenario {
 		return nil
 	}
 	verify := func(ctx context.Context, env *Env) error {
-		if request == nil || run == "" || !time.Now().Before(fire.Add(time.Duration(total/2)*period)) {
-			return fmt.Errorf("replacement missed next boundary %v", fire)
+		if request == nil || run == "" || !time.Now().Before(restartBefore) {
+			return fmt.Errorf("replacement missed next boundary %v", restartBefore)
 		}
 		w := worker.New(env.Client, id, worker.Options{})
 		w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "once"})
@@ -130,14 +132,25 @@ func SchedulerOnce(name string) []Scenario {
 			return err
 		}
 		defer w.Stop()
-		if _, err := env.Client.WorkflowService().CreateSchedule(ctx, request); err != nil {
+		replay := func() error {
+			_, err := env.Client.WorkflowService().CreateSchedule(ctx, request)
 			return err
+		}
+		if total > 1 {
+			if err := replay(); err != nil {
+				return err
+			}
 		}
 		if err := eventually(ctx, 60*time.Second, func() error { return recorded(ctx, total) }); err != nil {
 			return err
 		}
 		for j, rid := range runs {
 			if err := check(ctx, env, fire.Add(time.Duration(j)*period), rid); err != nil {
+				return err
+			}
+		}
+		if total == 1 {
+			if err := replay(); err != nil {
 				return err
 			}
 		}
