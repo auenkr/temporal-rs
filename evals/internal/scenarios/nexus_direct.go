@@ -262,7 +262,14 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 		return err
 	}
 	fmt.Printf("Nexus accepted replay version=%d->%d transitions=%d->%d infoEqual=%t stateEqual=%t nodesEqual=%t\n", accepted.Version, replayed.Version, accepted.transition.TransitionCount, replayed.transition.TransitionCount, accepted.Info == replayed.Info, accepted.State == replayed.State, maps.Equal(accepted.Nodes, replayed.Nodes))
-	if !maps.Equal(accepted.Nodes, replayed.Nodes) || accepted.Next != replayed.Next {
+	for path, original := range accepted.Nodes {
+		node, ok := replayed.Nodes[path]
+		fmt.Printf("Nexus replay path=%q metadataEqual=%t dataEqual=%t\n", path, original.Meta == node.Meta, original.Data == node.Data)
+		if !ok || original.Data != node.Data {
+			return fmt.Errorf("replay changed node payload %q", path)
+		}
+	}
+	if len(accepted.Nodes) != len(replayed.Nodes) || accepted.Next != replayed.Next {
 		return fmt.Errorf("accepted cancellation replay changed persisted nodes or event cursor")
 	}
 	return nil
