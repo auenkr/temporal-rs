@@ -1,7 +1,7 @@
-name: Reverse drain blocker outcomes
+name: Reverse drain run timeout
 on:
   push:
-    branches: [wip/history-scheduler-failed-drain]
+    branches: [t3/history-scheduler-timeout-drain]
 permissions:
   contents: read
   actions: read
@@ -10,4 +10,5 @@ jobs:
     uses: ./.github/workflows/evals.yml
     with:
       scenario: scheduler_to_workflow_drain
+      scheduler_timeout_blocker: true
       iterations: '1'

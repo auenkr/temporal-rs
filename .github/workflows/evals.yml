@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_timeout_blocker:
+        type: boolean
+        default: false
       scenario:
         type: string
       iterations:
@@ -172,6 +175,7 @@ jobs:
           --health-timeout 5s
           --health-retries 40
     env:
+      SCHEDULER_TIMEOUT_BLOCKER: ${{ inputs.scheduler_timeout_blocker }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
