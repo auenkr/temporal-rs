@@ -193,7 +193,7 @@ jobs:
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
       HISTORY_TRACE: ${{ inputs.history_trace || inputs.scenario == 'history_eager_peers' || inputs.scenario == 'scheduler_public_id_reuse' }}
-      ITERATIONS: ${{ inputs.iterations || '10' }}
+      ITERATIONS: ${{ inputs.scenario == 'history_eager_peers' && '1' || inputs.iterations || '10' }}
       MATCHING_SHUTDOWN_CONTROL: ${{ inputs.matching_shutdown_control || 'false' }}
       MATCHING_SDK_REPOLL: ${{ inputs.matching_sdk_repoll || 'false' }}
       SCHEDULER_DELETE_LOSS: ${{ inputs.scenario == 'scheduler_delete_loss' }}

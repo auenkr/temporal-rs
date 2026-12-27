@@ -236,3 +236,36 @@ and forcing eager dispatch to equalize these rows would bypass eligibility
 and grant checks. No production or checker change follows from these traces.
 The strict union remains 59/79 paired successes, one rejection-only and 19
 unobserved. Neither method earns additional coverage from these eight rows.
+
+### Focused eager activity capture
+
+[Evals 52166205428](https://github.com/auenkr/temporal-rs/actions/runs/52166205428)
+passed at `552fe6837b999467398cb595fcde1d562c6a7ae7`, artifact `17998264247`.
+The `history_eager_peers` scenario runs one iteration with History tracing,
+Go Frontend, Matching and Worker, and only History swapped. The Go submodule
+was `6f1263af4e13f70502187053004d4680d582e043`. The workflow now pins one
+iteration for this selection to avoid the general ten-iteration default.
+
+| History | Eager requests | Inline tasks returned | Matching starts | Completions |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 6 | 6 | 0 | 6 |
+| Rust | 6 | 0 | 6 | 6 |
+
+Both sides passed workflow_activity, child_workflow, cancellation and
+visibility_list (one, one, one and three activities respectively). The
+focused overlay records ScheduleActivityTask.RequestEagerExecution and the
+actual ActivityTasks returned by RespondWorkflowTaskCompleted. A grant here
+means a task returned to the worker. It does not imply a separate Matching
+rate-limit grant RPC. Matching dispatch is observed at RecordActivityTaskStarted.
+
+`evals/scripts/history-eager.py` checks the per-window listener and process
+proofs alongside `history-peers/{go,rust}/calls.jsonl`. It joins each unique
+scenario, run and activity ID to a single delivery, then checks the scheduled
+event ID and attempt against the completion. All twelve deliveries across
+both sides were attempt one, with no missing or duplicate deliveries or
+completions observed. No raw task tokens or payloads are logged by the probe.
+
+This confirms the routing difference in the focused run. It cannot recover
+uncaptured fields from the original PEERS run or establish behavior outside
+these windows. The focused report is separate from the strict inventory.
+No new paired credit, production changes or repeated full suites.
