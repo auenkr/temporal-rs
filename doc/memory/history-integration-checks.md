@@ -125,3 +125,20 @@ condition alone does not identify which field changed. The separate
 single-iteration control 52089713164 matches the prior strict trace
 budget of two baseline and four candidate reads. It cannot establish
 repeatability.
+
+52089713164 passed all three directions once with two requests and
+zero duplicates each. The repeated run's exact failure remains unknown.
+The follow-up orders CHASM nodes by path, preserves byte equality and
+prints each condition on failure. Count the two baseline and four
+candidate Frontend calls per iteration.
+
+199524fc4 passed all eight workflows including full CI 52084701969.
+On 9c74d3379 the three stack tests passed in job 161066082617. Running
+owner snapshots 52089895867, import 52089895843 and archival 52089895924
+passed without the later isolated shard concurrency override.
+
+Standalone activity creation remains a separate coverage gap. Do not
+count 52088907610 as parity or accept Unimplemented as a permanent
+expectation. The omitted-run workflow heartbeat needed a Rust retry.
+A separate eager creation comparison cannot establish non-eager or
+terminal behavior.
