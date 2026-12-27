@@ -176,5 +176,8 @@ func (r *taskReadback) verifyGo(ctx context.Context) error {
 		fmt.Printf("Go History verified immediate category %d survivors and saved token\n", immediate.request.Category)
 	}
 	fmt.Println("Go History verified all four survivors and resumed the original page token")
-	return r.queues.verify(ctx, h)
+	if err := r.queues.verify(ctx, h); err != nil {
+		return err
+	}
+	return r.queues.dlq.survivors(ctx, h)
 }
