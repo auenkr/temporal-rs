@@ -1,0 +1,9 @@
+# Frontend reporting poll ownership
+
+In run `52032842369` job `160883198762` at `957469293`, both semantic fixtures and REPORT comparisons passed. The last entry only on Rust was `PollNexusTaskQueue Canceled`. Both traces ended their reporting assertions with `DescribeWorker NotFound` followed by successful workflow and activity polls. The original reporting code makes no Nexus poll. The SDK worker started in SetupNamespace before the scenario window and stopped in Env.Close after that window. The overlay snapshots window membership when a stream starts and appends the result on completion. That ordering can include a shutdown cancellation on one side only. The old trace lacks cancellation origin and cannot prove who canceled that specific RPC.
+
+Control `52034373170` on `3e2815d55` used the existing client-only namespace setup for this selector. It issued explicit five-second polls to an empty queue inside the window, checked zero response bytes, then observed a separate Nexus identity with DescribeTaskQueue before canceling its client context and waiting for completion. Go and Rust returned three empty OK responses and one Canceled each. The unfiltered status-set diff and REPORT comparison passed. This supports a fixture timing race. It does not establish server cleanup after every cancellation.
+
+On History base `984748389`, `52034975311` exposed another issue before the client built. History peer proof now separates the Matching trace assignment from window construction. `372724ce3` replaces just the unique assignment while keeping the overlay's exact single-match guard. The workflow also requires all four poll statuses separately on each side and keeps the full diff. No production changes.
+
+Run `52035869762`, job `160893040608`, passed on `372724ce3` including both explicit Nexus statuses on each side, the unfiltered diffs, gofmt and Rust reachability checks. Integrate `f8fc56576`, `d9dcc867b`, `372724ce3` in order from `984748389`.
