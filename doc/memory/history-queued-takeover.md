@@ -38,3 +38,18 @@ Actions `52160726008` at `9eb8524c7d11db62228af0557f45594399eba389` passed all t
 | Rust → Rust → Go | 161292776376 | 19:46:05.894247135 | 17.005096934 s |
 
 Each deadline equaled the stored completion time plus one second and matched the logical dispatch timestamp exactly. Each replacement preserved the CHASM rows and version 3, root and Matching transition 2. Matching had one stamp-2 entry before replacement and two afterward with identical references. Pickup preserved the deadline and moved version 3 → 4. The lost response produced same-ID Unavailable and two fresh obsolete requests in every job. One real poll returned attempt 3 after StartToClose and the two-second persisted retry interval. Neither pickup preceded its deadline. Version 6 → 7 completion with the returned token produced one successful Outcome. Both duplicate variants returned typed NotFound without further writes. These observations cover the single-partition worker fixture above. Replay count and exact elapsed time are observations, not guarantees.
+
+## Two competing worker polls after replay
+
+Actions `52162477307` passed all four jobs at `0b6fc31922df8ae37c5ee8f2407168d55ec8759b` on `wip/m5-queued-poll-race`. This fixture-only delta from `3bbba2617` uses pinned Go Frontend and Matching, one partition and independent disposable databases. The `-race` selectors replace History once before polling. They omit the separate response-loss injection to isolate competing delivery of stamp 2.
+
+| History change | Job | Token recipient | Empty poll |
+| --- | --- | --- | --- |
+| Go → Go | 161298397378 | race-a | race-b |
+| Go → Rust | 161298397239 | race-b | race-a |
+| Rust → Go | 161298397557 | race-a | race-b |
+| Rust → Rust | 161298397356 | race-b | race-a |
+
+Each job saw one stamp-2 row before replacement and two with the original reference afterward. Scheduled CHASM rows, dispatch timestamp, root transition 2 and execution version 3 stayed unchanged. Two concurrent public polls used distinct worker identities. The disposable client overlay held both requests before History invocation until the harness observed distinct request IDs, then released them together. Each winning token, worker, Matching PID, request ID, reference and start timestamp matched the durable start at version 4. The competing History request returned typed ObsoleteMatchingTask with `invalid transition from Started`.
+
+The winner used the original worker token to persist one successful Outcome at version 5. Identical and conflicting completions both returned typed NotFound with unchanged storage. The second public poll remained open through completion and returned empty OK around 29 seconds after launch, with no additional write. The observed worker identities are incidental. This bounded check does not establish fairness or behavior after the second poll returns.
