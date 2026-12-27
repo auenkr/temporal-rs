@@ -456,6 +456,34 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			t.Fatal("gap changed staged history")
 		}
 		t.Logf("overlap and rejected batches preserved %s", before)
+		if os.Getenv("MIXED_IMPORT") == "true" {
+			request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 5, Version: 11}}}
+			blob := func(events ...*historypb.HistoryEvent) *commonpb.DataBlob {
+				data, err := proto.Marshal(&historypb.History{Events: events})
+				check(err)
+				return &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data}
+			}
+			var suffix []*historypb.HistoryEvent
+			for i := 2; i < 4; i++ {
+				batch := &historypb.History{}
+				check(proto.Unmarshal(raw.HistoryBatches[i].Data, batch))
+				if len(batch.Events) != 1 || batch.Events[0].Version != 1 {
+					t.Fatalf("unexpected suffix %v", batch)
+				}
+				batch.Events[0].Version = 11
+				suffix = append(suffix, batch.Events[0])
+				raw.HistoryBatches[i] = blob(batch.Events[0])
+			}
+			const mismatch = "event version mismatch"
+			reject(codes.InvalidArgument, mismatch, three, raw.HistoryBatches[2])
+			reject(codes.InvalidArgument, mismatch, three, raw.HistoryBatches[3])
+			reject(codes.InvalidArgument, mismatch, four, raw.HistoryBatches[3])
+			old := &historypb.History{}
+			check(proto.Unmarshal(four.Data, old))
+			reject(codes.InvalidArgument, mismatch, blob(old.Events[0], suffix[1]))
+			reject(codes.InvalidArgument, "event ID mismatch", blob(old.Events[0], suffix[0]))
+			t.Logf("mixed rejections preserved %s", before)
+		}
 		stage(2, 4, true, 6, "0|4")
 		crash(first)
 		stage(2, 4, false, 6, "0|4")
@@ -477,6 +505,21 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			}
 		}
 		verify("1|4")
+		if os.Getenv("MIXED_IMPORT") == "true" {
+			items := got.GetVersionHistory().GetItems()
+			if len(items) != 2 || !proto.Equal(items[0], request.VersionHistory.Items[0]) || !proto.Equal(items[1], request.VersionHistory.Items[1]) {
+				t.Fatalf("unexpected cold versions %v", items)
+			}
+			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			cmd.Stdin = strings.NewReader(`SELECT e.next_event_id,e.last_write_version,c.last_write_version FROM executions e JOIN current_executions c ON e.run_id=c.run_id WHERE c.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid);`)
+			out, err := cmd.CombinedOutput()
+			check(err)
+			if strings.TrimSpace(string(out)) != "6|11|11" {
+				t.Fatalf("unexpected mixed execution %s", out)
+			}
+			t.Logf("mixed cold versions %v rows %s", items, out)
+		}
 		t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
 		return
 	}
