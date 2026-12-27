@@ -3,6 +3,7 @@ mod background;
 mod callback;
 mod dispatch;
 use std::sync::Arc;
+use std::time::Duration;
 
 use temporal_common::clock::RealTimeSource;
 use temporal_config::ARCHIVAL_ENABLED;
@@ -283,6 +284,12 @@ impl Service for History {
         Listener::Internode
     }
 
+    fn join_delay(&self) -> Duration {
+        keys::HISTORY_STARTUP_MEMBERSHIP_JOIN_DELAY
+            .get(&self.replication.config)
+            .get()
+    }
+
     async fn start(&self) -> Result<(), String> {
         self.schedulers.start();
         if let Err(error) = self.controller.start() {
@@ -301,11 +308,16 @@ impl Service for History {
         let replication = self.replication.clone();
         *self.readiness.lock().await = Some(tokio::spawn(async move {
             if controller.initial_shards_acquired().await.is_ok() {
-                health.set_serving::<Rpc>().await;
-                health
-                    .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
-                    .await;
-                replication.run(controller).await;
+                // Match Go service/history/service.go Service.Start. Only health publication
+                // waits for stabilization. Drain aborts both futures together.
+                let publish = async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    health.set_serving::<Rpc>().await;
+                    health
+                        .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
+                        .await;
+                };
+                tokio::join!(publish, replication.run(controller));
             }
         }));
         Ok(())

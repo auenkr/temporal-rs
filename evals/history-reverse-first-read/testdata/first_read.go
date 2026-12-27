@@ -20,6 +20,7 @@ func (c *Cluster) ObserveHistoryReady(ctx context.Context, impl string, observe 
 		return err
 	}
 	c.cfg.Impl["history"] = impl
+	launch := time.Now()
 	if err := c.launch("history"); err != nil {
 		return err
 	}
@@ -47,6 +48,10 @@ func (c *Cluster) ObserveHistoryReady(ctx context.Context, impl string, observe 
 		done()
 		if err == nil {
 			observe(ready)
+			fmt.Printf("%s History launch to SERVING %s\n", impl, ready.Sub(launch))
+			if ready.Sub(launch) < 5*time.Second {
+				return fmt.Errorf("%s History served before Go stabilization interval", impl)
+			}
 			return c.waitFor(ctx, c.probe)
 		}
 		select {
