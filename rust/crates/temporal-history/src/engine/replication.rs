@@ -777,7 +777,6 @@ impl WorkflowApi {
     ) -> Result<()> {
         let shard = self.shard()?;
         let old = lease.state().expect("loaded");
-        let key = old.workflow_key();
         let info = old.execution_info();
         let histories = info
             .version_histories
@@ -852,72 +851,8 @@ impl WorkflowApi {
         if expected != old.next_event_id() {
             return Err(Error::unavailable("incomplete local replication branch"));
         }
-        let services = shard.services();
-        let namespace = services.namespaces.by_id(&key.namespace_id).await?;
-        let mut rebuilt = MutableState::new(
-            shard.clone(),
-            (self.settings)(&key.namespace_id),
-            namespace,
-            &key.workflow_id,
-            &key.run_id,
-            crate::time::time_value(old.execution_state().start_time.as_ref()),
-        );
+        let mut rebuilt = self.rebuild_fork(old, local, ancestor).await?;
         let request_id = old.execution_state().create_request_id.clone();
-        read.min_event_id = 1;
-        read.max_event_id = first.event_id;
-        let mut transaction_id = 0;
-        let mut expected = 1;
-        loop {
-            let page = manager.read_history_branch_by_batch(&read).await?;
-            for batch in page.history {
-                for event in &batch.events {
-                    if event.event_id != expected
-                        || event.event_id >= first.event_id
-                        || event.version != version_history::event_version(local, expected)?
-                    {
-                        return Err(Error::invalid_argument("invalid shared replication prefix"));
-                    }
-                    expected += 1;
-                }
-                rebuilt
-                    .load_reset_namespaces(&services.namespaces, &batch.events)
-                    .await?;
-                rebuilt.apply_events(
-                    &request_id,
-                    vec![batch.events.into_iter().map(Stored::new).collect()],
-                    NewRun::default(),
-                )?;
-            }
-            transaction_id = page
-                .transaction_ids
-                .last()
-                .copied()
-                .unwrap_or(transaction_id);
-            read.next_page_token = page.next_page_token;
-            if read.next_page_token.is_empty() {
-                break;
-            }
-        }
-        if expected != first.event_id {
-            return Err(Error::unavailable("missing shared replication events"));
-        }
-        let branch = manager
-            .fork_history_branch(&ForkHistoryBranchRequest {
-                shard_id: shard.shard_id(),
-                fork_branch_token: read.branch_token,
-                fork_node_id: first.event_id,
-                info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
-            })
-            .await?;
-        rebuilt
-            .finish_replay(
-                branch,
-                ancestor,
-                transaction_id,
-                &super::updates::loader(shard.as_ref()),
-            )
-            .await?;
-        rebuilt.adopt_replication_fork(old)?;
         rebuilt.apply_events(&request_id, batches, NewRun::default())?;
         if let Some(snapshot) = snapshot {
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
@@ -943,6 +878,91 @@ impl WorkflowApi {
         lease.install(rebuilt)?;
         lease.notify();
         Ok(())
+    }
+
+    async fn rebuild_fork(
+        &self,
+        old: &MutableState,
+        local: &VersionHistory,
+        ancestor: temporal_proto::temporal::server::api::history::v1::VersionHistoryItem,
+    ) -> Result<MutableState> {
+        let shard = self.shard()?;
+        let key = old.workflow_key();
+        let manager = &shard.services().execution_manager;
+        let fork_node_id = ancestor.event_id + 1;
+        let mut read = ReadHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            branch_token: local.branch_token.to_vec(),
+            min_event_id: 1,
+            max_event_id: fork_node_id,
+            page_size: 100,
+            next_page_token: Vec::new(),
+        };
+        let services = shard.services();
+        let namespace = services.namespaces.by_id(&key.namespace_id).await?;
+        let mut rebuilt = MutableState::new(
+            shard.clone(),
+            (self.settings)(&key.namespace_id),
+            namespace,
+            &key.workflow_id,
+            &key.run_id,
+            crate::time::time_value(old.execution_state().start_time.as_ref()),
+        );
+        let request_id = old.execution_state().create_request_id.clone();
+        let mut transaction_id = 0;
+        let mut expected = 1;
+        loop {
+            let page = manager.read_history_branch_by_batch(&read).await?;
+            for batch in page.history {
+                for event in &batch.events {
+                    if event.event_id != expected
+                        || event.event_id >= fork_node_id
+                        || event.version != version_history::event_version(local, expected)?
+                    {
+                        return Err(Error::invalid_argument("invalid shared replication prefix"));
+                    }
+                    expected += 1;
+                }
+                rebuilt
+                    .load_reset_namespaces(&services.namespaces, &batch.events)
+                    .await?;
+                rebuilt.apply_events(
+                    &request_id,
+                    vec![batch.events.into_iter().map(Stored::new).collect()],
+                    NewRun::default(),
+                )?;
+            }
+            transaction_id = page
+                .transaction_ids
+                .last()
+                .copied()
+                .unwrap_or(transaction_id);
+            read.next_page_token = page.next_page_token;
+            if read.next_page_token.is_empty() {
+                break;
+            }
+        }
+        if expected != fork_node_id {
+            return Err(Error::unavailable("missing shared replication events"));
+        }
+        let branch = manager
+            .fork_history_branch(&ForkHistoryBranchRequest {
+                shard_id: shard.shard_id(),
+                fork_branch_token: read.branch_token,
+                fork_node_id,
+                info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
+            })
+            .await?;
+        rebuilt
+            .finish_replay(
+                branch,
+                ancestor,
+                transaction_id,
+                &super::updates::loader(shard.as_ref()),
+            )
+            .await?;
+        rebuilt.adopt_replication_fork(old)?;
+        Ok(rebuilt)
     }
 }
 
