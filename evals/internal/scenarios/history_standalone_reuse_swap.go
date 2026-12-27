@@ -1,6 +1,7 @@
 package scenarios
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -14,8 +15,11 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	details "go.temporal.io/server/api/errordetails/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
+	matching "go.temporal.io/server/api/matchingservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	tokenpb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/tqid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,16 +32,23 @@ type retiredActivity struct {
 	queue            *tq.TaskQueue
 	closed           *wf.DescribeActivityExecutionResponse
 	oldTask, newTask *persistence.TaskInfo
+	retired, fresh   reuseDelivery
+	partitions       map[string]bool
 }
 
-func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) (*persistence.TaskInfo, error) {
-	row, err := chainSQL(ctx, queue, `SELECT store || ':' || encode(task_queue_id,'hex') || ':' || task_id,encode(data,'hex') FROM (
- SELECT 'priority' AS store,task_queue_id,task_id,data FROM tasks UNION ALL SELECT 'fair',task_queue_id,task_id,data FROM tasks_v2
+type reuseDelivery struct {
+	key, encoded, partition string
+	task                    *persistence.TaskInfo
+}
+
+func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) ([]reuseDelivery, error) {
+	row, err := chainSQL(ctx, queue, `SELECT concat_ws(':',store,encode(task_queue_id,'hex'),range_hash,pass,task_id),encode(data,'hex') FROM (
+ SELECT 'priority' AS store,task_queue_id,range_hash,0 AS pass,task_id,data FROM tasks UNION ALL SELECT 'fair',task_queue_id,range_hash,pass,task_id,data FROM tasks_v2
 ) q WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0;`)
 	if err != nil {
 		return nil, err
 	}
-	var found *persistence.TaskInfo
+	var deliveries []reuseDelivery
 	entries := strings.Fields(row)
 	for _, entry := range entries {
 		key, encoded, ok := strings.Cut(entry, "|")
@@ -47,17 +58,32 @@ func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivi
 		if !ok || err != nil || proto.Unmarshal(data, &task) != nil || proto.Unmarshal(task.GetData().GetComponentRef(), &ref) != nil {
 			return nil, fmt.Errorf("malformed durable row queue=%s run=%s key=%s", queue, query.RunId, key)
 		}
-		found = task.GetData()
+		found := task.GetData()
 		fmt.Printf("reuse queue=%s rows=%d key=%s want=%s ref=%v stamp=%d namespace=%s\n", queue, len(entries), key, query.RunId, &ref, found.GetStamp(), found.GetNamespaceId())
-		if found.GetStamp() != 1 || ref.GetNamespaceId() == "" || ref.GetNamespaceId() != found.GetNamespaceId() ||
+		if found.GetStamp() != 1 || ref.GetArchetypeId() != chasm.GenerateTypeID("activity.activity") || ref.GetNamespaceId() == "" || ref.GetNamespaceId() != found.GetNamespaceId() ||
 			ref.GetRunId() != query.RunId || ref.GetBusinessId() != query.ActivityId || len(ref.GetComponentPath()) != 0 {
 			return nil, fmt.Errorf("wrong durable task queue=%s want=%s ref=%v stamp=%d namespace=%s", queue, query.RunId, &ref, found.GetStamp(), found.GetNamespaceId())
 		}
+		parts := strings.Split(key, ":")
+		if len(parts) != 5 || parts[4] != fmt.Sprint(task.GetTaskId()) {
+			return nil, fmt.Errorf("invalid task key %s", key)
+		}
+		raw, err := hex.DecodeString(parts[1])
+		if err != nil || len(raw) <= 17 || uuid.UUID(raw[:16]).String() != ref.GetNamespaceId() {
+			return nil, fmt.Errorf("invalid namespace key %s", key)
+		}
+		end := bytes.IndexFunc(raw[16:], func(value rune) bool { return value < 32 || value > 127 })
+		if end < 1 || raw[16+end]&0x7f != byte(enums.TASK_QUEUE_TYPE_ACTIVITY) {
+			return nil, fmt.Errorf("invalid activity key %s", key)
+		}
+		name := string(raw[16 : 16+end])
+		partition, err := tqid.NormalPartitionFromRpcName(name, ref.GetNamespaceId(), enums.TASK_QUEUE_TYPE_ACTIVITY)
+		if err != nil || partition.TaskQueue().Name() != queue || partition.RpcName() != name {
+			return nil, fmt.Errorf("wrong queue partition %q for %q", name, queue)
+		}
+		deliveries = append(deliveries, reuseDelivery{key, encoded, name, found})
 	}
-	if len(entries) != 1 {
-		return nil, fmt.Errorf("queue=%s run=%s expected one durable task, got %d", queue, query.RunId, len(entries))
-	}
-	return found, nil
+	return deliveries, nil
 }
 
 func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.StartActivityExecutionRequest) (*retiredActivity, error) {
@@ -73,9 +99,9 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 	if err := wantStoredTask(ctx, request.TaskQueue.Name); err != nil {
 		return nil, err
 	}
-	task, err := storedReuseTask(ctx, request.TaskQueue.Name, query)
-	if err != nil {
-		return nil, err
+	rows, err := storedReuseTask(ctx, request.TaskQueue.Name, query)
+	if err != nil || len(rows) != 1 {
+		return nil, fmt.Errorf("expected one original task, got %d: %v", len(rows), err)
 	}
 	_, err = api.RequestCancelActivityExecution(ctx, &wf.RequestCancelActivityExecutionRequest{Namespace: query.Namespace, ActivityId: query.ActivityId, RunId: query.RunId, RequestId: uuid.NewString(), Identity: "reuse", Reason: "retired"})
 	if err != nil {
@@ -86,20 +112,67 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 		return nil, fmt.Errorf("old cancellation %v: %v", closed, err)
 	}
 	fmt.Printf("reuse old=%s canceled=true stored=true\n", query.RunId)
-	return &retiredActivity{query: query, queue: request.TaskQueue, closed: closed, oldTask: task}, nil
+	return &retiredActivity{query: query, queue: request.TaskQueue, closed: closed, oldTask: rows[0].task, retired: rows[0]}, nil
 }
 
 func (old *retiredActivity) checkQueues(ctx context.Context, next *wf.DescribeActivityExecutionRequest) error {
 	retired, err := storedReuseTask(ctx, old.queue.Name, old.query)
-	if err != nil || !proto.Equal(old.oldTask, retired) || next.RunId == old.query.RunId {
+	if err != nil || len(retired) != 1 || old.retired.key != retired[0].key || old.retired.encoded != retired[0].encoded || next.RunId == old.query.RunId {
 		return fmt.Errorf("retired task changed or run reused: %v", err)
 	}
 	fresh, err := storedReuseTask(ctx, next.ActivityId, next)
-	if err != nil || fresh.GetNamespaceId() != retired.GetNamespaceId() || (old.newTask != nil && !proto.Equal(old.newTask, fresh)) {
-		return fmt.Errorf("new task mismatch: %v", err)
+	afterSwap := old.newTask != nil
+	if err != nil || len(fresh) == 0 || len(fresh) > 2 || (!afterSwap && len(fresh) != 1) {
+		return fmt.Errorf("new task count=%d after-swap=%t: %v", len(fresh), afterSwap, err)
 	}
-	old.newTask = fresh
-	fmt.Printf("reuse old=%s new=%s both-stored=true stamp=1\n", old.query.RunId, next.RunId)
+	if !afterSwap {
+		old.fresh, old.newTask = fresh[0], fresh[0].task
+	}
+	original := false
+	old.partitions = make(map[string]bool)
+	for _, row := range fresh {
+		if row.key == old.fresh.key && row.encoded == old.fresh.encoded {
+			original = true
+		} else if row.key == old.fresh.key || !afterSwap {
+			return fmt.Errorf("original delivery mutated: %s", row.key)
+		}
+		logical := proto.Clone(row.task).(*persistence.TaskInfo)
+		if logical.CreateTime == nil || old.newTask.CreateTime == nil || logical.CreateTime.AsTime().Before(old.newTask.CreateTime.AsTime()) ||
+			(logical.ExpiryTime == nil) != (old.newTask.ExpiryTime == nil) || (logical.ExpiryTime != nil &&
+			logical.ExpiryTime.AsTime().Sub(logical.CreateTime.AsTime()) != old.newTask.ExpiryTime.AsTime().Sub(old.newTask.CreateTime.AsTime())) {
+			return fmt.Errorf("unexpected replay timing %s", row.key)
+		}
+		logical.CreateTime = old.newTask.CreateTime
+		logical.ExpiryTime = old.newTask.ExpiryTime
+		if row.task.GetNamespaceId() != old.oldTask.GetNamespaceId() || !proto.Equal(logical, old.newTask) {
+			return fmt.Errorf("non-equivalent replay %s: %v", row.key, row.task)
+		}
+		old.partitions[row.partition] = true
+	}
+	if !original {
+		return fmt.Errorf("missing original delivery %s", old.fresh.key)
+	}
+	fmt.Printf("reuse old=%s new=%s after-swap=%t retired=1 physical=%d partitions=%d logical=1 stamp=1\n", old.query.RunId, next.RunId, afterSwap, len(fresh), len(old.partitions))
+	return nil
+}
+
+func (old *retiredActivity) probeReusePartitions(ctx context.Context, phase string) error {
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	for name := range old.partitions {
+		probe := pollProbe{service: matching.NewMatchingServiceClient(conn), ns: old.newTask.GetNamespaceId(), namespace: old.query.Namespace,
+			queue: &tq.TaskQueue{Name: name, Kind: enums.TASK_QUEUE_KIND_NORMAL}, kind: enums.TASK_QUEUE_TYPE_ACTIVITY}
+		pollCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := probe.poll(pollCtx, uuid.NewString(), "reuse-"+phase+uuid.NewString())
+		cancel()
+		if ctx.Err() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
+			return fmt.Errorf("duplicate poll %s %s: %v parent=%v", phase, name, err, ctx.Err())
+		}
+		fmt.Printf("reuse phase=%s partition=%s duplicate=false poll=%s\n", phase, name, status.Code(err))
+	}
 	return nil
 }
 

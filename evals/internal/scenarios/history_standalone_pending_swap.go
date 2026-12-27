@@ -169,6 +169,11 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	if ctx.Err() != nil || len(duplicate.GetTaskToken()) != 0 || (duplicateErr != nil && status.Code(duplicateErr) != codes.DeadlineExceeded) {
 		return fmt.Errorf("second poll %v: %v", duplicate, duplicateErr)
 	}
+	if old != nil {
+		if err := old.probeReusePartitions(ctx, "started"); err != nil {
+			return err
+		}
+	}
 	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("finished-" + id)}}}
 	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
 		return err
@@ -178,6 +183,9 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return fmt.Errorf("completion %v: %v", closed, err)
 	}
 	if old != nil {
+		if err := old.probeReusePartitions(ctx, "completed"); err != nil {
+			return err
+		}
 		if err := old.checkCompletion(ctx, api, query, &token, result); err != nil {
 			return err
 		}
