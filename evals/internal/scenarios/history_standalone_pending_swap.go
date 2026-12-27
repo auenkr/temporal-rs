@@ -32,6 +32,10 @@ func HistoryStandaloneUnsentSwap(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_unsent_swap")
 }
 
+func HistoryStandaloneReuseSwap(original string) Scenario {
+	return standaloneReplacement(original, "history_standalone_reuse_swap")
+}
+
 func HistoryStandaloneLostAckCancel(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_lost_ack_cancel")
 }
@@ -76,19 +80,34 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	id := "pending-swap-" + uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: id}
 	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(id)}}}
-	start, err := api.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
+	request := &wf.StartActivityExecutionRequest{
 		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "pending-submitter",
 		TaskQueue: queue, ActivityType: &commonpb.ActivityType{Name: "pending"}, Input: input,
 		StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
-	})
+	}
+	var old *retiredActivity
+	if scenario == "history_standalone_reuse_swap" {
+		var err error
+		old, err = retireActivity(ctx, api, request)
+		if err != nil {
+			return err
+		}
+		request.IdReusePolicy = enumspb.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE
+	}
+	start, err := api.StartActivityExecution(ctx, request)
 	if err != nil || !start.GetStarted() || start.GetRunId() == "" || start.GetEagerActivityTask() != nil {
 		return fmt.Errorf("start %v: %v", start, err)
 	}
 	query := &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: start.GetRunId(), IncludeOutcome: true}
-	gated := scenario != "history_standalone_pending_swap"
+	gated := scenario != "history_standalone_pending_swap" && old == nil
 	if !gated {
 		if err := wantStoredTask(ctx, queue.Name); err != nil {
 			return fmt.Errorf("Matching backlog: %w", err)
+		}
+	}
+	if old != nil {
+		if err := old.checkQueues(ctx, query); err != nil {
+			return err
 		}
 	}
 	before, err := api.DescribeActivityExecution(ctx, query)
@@ -124,6 +143,11 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	if scenario == "history_standalone_lost_ack_cancel" {
 		return cancelBeforePickup(ctx, api, query)
 	}
+	if old != nil {
+		if err := old.rejectStale(ctx, api, query); err != nil {
+			return err
+		}
+	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
 	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	task, err := api.PollActivityTaskQueue(pollCtx, poll)
@@ -152,6 +176,11 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	closed, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || closed.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("completion %v: %v", closed, err)
+	}
+	if old != nil {
+		if err := old.checkCompletion(ctx, api, query, &token, result); err != nil {
+			return err
+		}
 	}
 	if err := pendingAttemptAudit(ctx, query, task); err != nil {
 		return err
