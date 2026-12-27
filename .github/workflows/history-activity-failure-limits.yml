@@ -46,6 +46,7 @@ jobs:
           reject expiraton
           reject ''
           reject expiration extra
+          reject reset_token extra
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -107,6 +108,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh overdue
+      - name: Compare worker heartbeat progress after paused reset reuses attempt one
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh reset_token
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

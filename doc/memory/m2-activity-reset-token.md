@@ -1,0 +1,5 @@
+# M2 paused reset regression
+
+On `069c3cb6` apply `a333ad4a` (unchanged helper and scenario from `a34ed07c`) then the wiring commit containing this note. Do not import the shared runner or change production settings. The guarded runner still defaults only when called without arguments. The new `reset_token` mode alone selects the matrix config and default stamp policy. No other scenario from the helper file is registered.
+
+Actions 52073822290 passed on `a34ed07c888676e59912fda5b698093461406d31`, not this integration. Both original owners accepted the original worker's heartbeat after reset and replacement, overwriting `replacement-0` with `original-0`. A paused reset should not be relied on to revoke earlier handles. The integrated runner pins that phase-zero result separately on both legs, checks four unchanged NotFound controls, compares phases one and two without guessing their exact responses, and verifies replacement completion after Go takeover. Eight normalized lines per leg, restart sequence `go <initial implementation> go`. No additional dispatch.
