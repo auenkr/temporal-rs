@@ -91,7 +91,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	automatic := os.Getenv("AUTO_IMPORT") == "true"
+	defaults := os.Getenv("DEFAULT_IMPORT") == "true"
+	automatic := defaults || os.Getenv("AUTO_IMPORT") == "true"
 	inFlight := automatic || os.Getenv("TRANSFER_IMPORT") == "true"
 	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
 	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
@@ -360,9 +361,10 @@ CREATE TRIGGER import_overlap AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					defer sql(`DROP TRIGGER import_overlap ON executions; DROP FUNCTION import_overlap();`)
 					type result struct {
-						caller int
-						resp   *historyservice.ImportWorkflowExecutionResponse
-						err    error
+						caller  int
+						resp    *historyservice.ImportWorkflowExecutionResponse
+						err     error
+						elapsed time.Duration
 					}
 					budget := 10 * time.Second
 					if automatic {
@@ -376,12 +378,14 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					results := make(chan result, 2)
 					var sent [2]chan struct{}
 					var routes [2]*importRoute
+					var callers [2]historyservice.HistoryServiceClient
 					for i := range sent {
 						sent[i] = make(chan struct{}, 1)
 						var client historyservice.HistoryServiceClient
 						if automatic {
 							routes[i] = &importRoute{sent: sent[i], original: request}
-							client = routes[i].client(t)
+							client = routes[i].client(t, defaults)
+							callers[i] = client
 							if i == 0 {
 								host = client
 							}
@@ -402,7 +406,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 							if automatic && err != nil {
 								err = serviceerror.ToStatus(err).Err()
 							}
-							results <- result{i, resp, err}
+							results <- result{i, resp, err, time.Since(started)}
 						}()
 					}
 					close(start)
@@ -488,7 +492,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 								if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7334" {
 									err = fmt.Errorf("wrong survivor peer %v: %v", remote.Addr, err)
 								}
-								results <- result{i, resp, err}
+								results <- result{i, resp, err, time.Since(started)}
 							}()
 						}
 						close(release)
@@ -511,11 +515,45 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						}
 						t.Log("both retries outstanding on survivor with uncommitted insert")
 					}
+					if defaults {
+						want := []string{"127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable", "127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable"}
+						for range 2 {
+							r := <-results
+							trace := routes[r.caller].trace
+							t.Logf("default caller=%d elapsed=%s outcome=%v wire=%v", r.caller, r.elapsed, r.err, trace)
+							if r.resp != nil || status.Code(r.err) != codes.Unavailable || !slices.Equal(trace, want) || attempt.Err() != nil {
+								t.Fatal("expected production policy exhaustion before application retry")
+							}
+						}
+						verify("0|4")
+						if sql(overlap) != "0" || sql(state) != staged || !bytes.Equal(request.Token, original) {
+							t.Fatal("unexpected durable state after default policy exhaustion")
+						}
+						t.Logf("default exhausted, transfer complete, SQL 0|4 staged=%s", staged)
+						// One new application call per original client, using the exact
+						// same token, resolver, policy and remaining caller deadline.
+						resume := make(chan struct{})
+						for i, client := range callers {
+							input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+							go func() {
+								<-resume
+								resp, err := client.ImportWorkflowExecution(attempt, input)
+								if err != nil {
+									err = serviceerror.ToStatus(err).Err()
+								}
+								results <- result{i, resp, err, time.Since(started)}
+							}()
+						}
+						close(resume)
+					}
 					wins := 0
 					for range 2 {
 						r := <-results
 						if automatic {
 							routes[r.caller].verify(t, r.caller, status.Code(r.err))
+							if defaults && len(routes[r.caller].trace) != 5 {
+								t.Fatal("expected exactly one survivor call per explicit retry")
+							}
 						}
 						t.Logf("caller %d: %v", r.caller, r.err)
 						if r.err == nil && r.resp != nil && !r.resp.EventsApplied && len(r.resp.Token) == 0 {
@@ -533,7 +571,11 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						if attempt.Err() != nil || !bytes.Equal(request.Token, original) {
 							t.Fatal("automatic recovery exceeded budget or changed token")
 						}
-						t.Logf("automatic recovery single commit in %s", time.Since(started))
+						if defaults {
+							t.Logf("default exhaustion then explicit retry single commit in %s", time.Since(started))
+						} else {
+							t.Logf("automatic recovery single commit in %s", time.Since(started))
+						}
 					}
 					for index, side := range []string{first, second} {
 						if inFlight {
@@ -1936,7 +1978,7 @@ type importRoute struct {
 	trace    []string
 }
 
-func (route *importRoute) client(t *testing.T) historyservice.HistoryServiceClient {
+func (route *importRoute) client(t *testing.T, defaults bool) historyservice.HistoryServiceClient {
 	monitor := static.NewMonitor(map[primitives.ServiceName]static.Hosts{
 		primitives.HistoryService: static.SingleLocalHost("127.0.0.1:7334"),
 	})
@@ -1947,6 +1989,11 @@ func (route *importRoute) client(t *testing.T) historyservice.HistoryServiceClie
 	}
 	raw := historyclient.NewClient(dynamicconfig.NewNoopCollection(), resolver, log.NewNoopLogger(), 4, route, historyclient.DefaultTimeout)
 	t.Cleanup(raw.(interface{ Stop() }).Stop)
+	if defaults {
+		dc := dynamicconfig.NewNoopCollection()
+		policy := common.CreateHistoryClientRetryPolicy(dynamicconfig.RetryUnboundedOnSystemResourceExhausted.Get(dc))
+		return historyclient.NewRetryableClient(raw, policy, common.IsServiceClientTransientError)
+	}
 	policy := backoff.NewExponentialRetryPolicy(250 * time.Millisecond).WithMaximumInterval(2 * time.Second).WithMaximumAttempts(48).WithExpirationInterval(85 * time.Second)
 	return historyclient.NewRetryableClient(raw, policy, common.IsServiceClientTransientError)
 }
