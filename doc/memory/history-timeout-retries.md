@@ -1,7 +1,23 @@
 # Timeout-driven standalone retries
 
 Base `1f748b264`, pinned Go `6f1263af4e13f70502187053004d4680d582e043`.
-Baseline `d49d47d3b`, Actions `52121273449` pending. The separate
+Baseline `d49d47d3b`, Actions `52121273449`: Go `161166478534` passed both;
+Rust `161166478795` failed both for distinct reasons. Heartbeat failed
+at eager admission with Unimplemented: `standalone activity requires
+immediate dispatch without callbacks, links or retryable heartbeat timers`.
+StartToClose reached attempt one but remained Started, last failure nil,
+next due shown as Unix epoch (absent timestamp), instead of entering backoff.
+
+Candidate `3314454c3` (`52121663825`), takeover `8c9b1e622` (`52122238340`)
+and budget `b4bee6274` (`52122741538`) all still contain the admission guard
+in `engine/standalone.rs`. They arm StartToClose and consume it via retry
+backoff, but the heartbeat request cannot reach the new timer path. Both
+same-owner cases run independently; the swap fixture stops on first error.
+The separate admission correction permits eager heartbeat retries only;
+non-eager retryable heartbeats, callbacks, links and delayed starts stay
+guarded. No corrected run yet; do not infer success from source inspection.
+
+The separate
 `standalone_timeout_retry` selector keeps Go Frontend, Matching and Worker
 and varies only History. It does not perform failure-driven ownership swaps.
 
