@@ -46,6 +46,7 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		d, err := clients[i].DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: ex})
 		return d.GetDatabaseMutableState(), err
 	}
+	var due time.Time
 	check := func(probe *failoverActivity, attempt int32) error {
 		return awaitRestore(ctx, fmt.Sprintf("both databases persisted heartbeat attempt=%d next=6", attempt), func(ctx context.Context) error {
 			var source *pb.ActivityInfo
@@ -60,6 +61,12 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 				}
 				if i == 1 && (!proto.Equal(ai.ScheduledTime, source.ScheduledTime) || !proto.Equal(ai.LastHeartbeatUpdateTime, source.LastHeartbeatUpdateTime) || ai.Stamp != source.Stamp || ai.Version != source.Version) {
 					return fmt.Errorf("source=%v receiver=%v", source, ai)
+				}
+				if attempt == 2 {
+					if ai.ScheduledTime == nil {
+						return fmt.Errorf("missing persisted retry time")
+					}
+					due = ai.ScheduledTime.AsTime()
 				}
 				source = ai
 			}
@@ -133,7 +140,7 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	fmt.Println("in-flight token completed once after promotion and replay rejected")
 	for n := 1; n <= 3; n++ {
 		second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
-		fmt.Printf("promoted poll %d status=%v attempt=%d\n", n, status.Code(err), second.GetAttempt())
+		fmt.Printf("promoted poll %d status=%v attempt=%d offset_from_persisted_retry=%v\n", n, status.Code(err), second.GetAttempt(), time.Since(due))
 		if n < 3 && (status.Code(err) == codes.Canceled || (err == nil && len(second.GetTaskToken()) == 0)) {
 			continue
 		}
@@ -158,14 +165,25 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	if err := verify(ex, beat, 2); err != nil {
 		return err
 	}
-	for _, probe := range []*failoverActivity{held, retry} {
-		short, cancel := context.WithTimeout(ctx, 6*time.Second)
-		extra, err := standby.workflow.PollActivityTaskQueue(short, probe.poll)
-		cancel()
-		if len(extra.GetTaskToken()) != 0 || extra.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
-			return fmt.Errorf("unexpected duplicate delivery: %v %v", extra, err)
+	// A stale transfer can dispatch before backoff ends. Observe the retry
+	// queue past the persisted deadline even if the first poll returned early.
+	for _, probe := range []*failoverActivity{retry, held} {
+		until := time.Now().Add(5 * time.Second)
+		if probe == retry && due.Add(5*time.Second).After(until) {
+			until = due.Add(5 * time.Second)
 		}
-		fmt.Printf("no additional activity on %s status=%v\n", probe.execution.RunId, status.Code(err))
+		for time.Now().Before(until) {
+			short, cancel := context.WithDeadline(ctx, until.Add(2*time.Second))
+			extra, err := standby.workflow.PollActivityTaskQueue(short, probe.poll)
+			cancel()
+			if len(extra.GetTaskToken()) != 0 || extra.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
+				return fmt.Errorf("unexpected duplicate delivery: %v %v", extra, err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		fmt.Printf("no additional activity on %s offset_from_persisted_retry=%v\n", probe.execution.RunId, time.Since(due))
 	}
 	fmt.Println("promoted retry completed once, old and replayed tokens rejected, database next=9")
 	return nil
