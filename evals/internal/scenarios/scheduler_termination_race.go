@@ -40,11 +40,7 @@ func busyWorkflow(err error) error {
 	return nil
 }
 
-func shorterDeadline(ctx context.Context, host historyservice.HistoryServiceClient, ns, namespace string, run client.WorkflowRun, holder string) error {
-	caller, budget := headers.CallerTypeBackgroundHigh, 300*time.Millisecond
-	if holder == headers.CallerTypeBackgroundHigh {
-		caller, budget = headers.CallerTypeAPI, 1250*time.Millisecond
-	}
+func shorterDeadline(ctx context.Context, host historyservice.HistoryServiceClient, ns, namespace string, run client.WorkflowRun, caller string, budget time.Duration) error {
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	probe = metadata.AppendToOutgoingContext(probe, headers.CallerTypeHeaderName, caller, headers.CallerNameHeaderName, namespace)
@@ -61,7 +57,7 @@ func shorterDeadline(ctx context.Context, host historyservice.HistoryServiceClie
 	if response != nil {
 		return errors.New("short waiter unexpectedly succeeded")
 	}
-	if caller == headers.CallerTypeAPI {
+	if caller == headers.CallerTypeAPI && budget > 500*time.Millisecond {
 		if elapsed < 650*time.Millisecond || elapsed > 1050*time.Millisecond {
 			return fmt.Errorf("expected 500ms API reserve, got %v after %v", err, elapsed)
 		}
@@ -165,7 +161,13 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 	var probeErr error
 	if os.Getenv("SCHEDULER_LOCK_DEADLINES") == "true" {
 		minimum = 950 * time.Millisecond
-		probeErr = shorterDeadline(attempt, host, ns, namespace, run, caller)
+		if caller == headers.CallerTypeBackgroundHigh {
+			probeErr = shorterDeadline(attempt, host, ns, namespace, run, headers.CallerTypeAPI, 1250*time.Millisecond)
+		} else {
+			for _, kind := range []string{headers.CallerTypeBackgroundHigh, headers.CallerTypeAPI} {
+				probeErr = errors.Join(probeErr, shorterDeadline(attempt, host, ns, namespace, run, kind, 300*time.Millisecond))
+			}
+		}
 	}
 	for range 2 {
 		call := <-replies

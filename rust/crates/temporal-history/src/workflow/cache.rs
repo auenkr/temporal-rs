@@ -24,8 +24,26 @@ use super::update::{LimitsFn, Registry, StoredUpdates};
 use crate::error::{Error, Result};
 use crate::tasks::WorkflowKey;
 
+#[derive(Clone, Copy)]
+pub(crate) enum LockBudget {
+    Api(crate::time::Time),
+    Background(std::time::Duration),
+}
+
+impl LockBudget {
+    fn timeout(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Api(deadline) => crate::time::sub(deadline, chrono::Utc::now())
+                .to_std()
+                .checked_sub(std::time::Duration::from_millis(500))
+                .filter(|remaining| !remaining.is_zero()),
+            Self::Background(timeout) => Some(timeout),
+        }
+    }
+}
+
 tokio::task_local! {
-    pub(crate) static LOCK_TIMEOUT: Option<std::time::Duration>;
+    pub(crate) static LOCK_BUDGET: Option<LockBudget>;
 }
 
 #[derive(Default)]
@@ -190,7 +208,11 @@ impl Cache {
             key: identity.clone(),
         };
         let acquire = entry.lock.acquire(priority, 1);
-        let permit = match LOCK_TIMEOUT.try_with(|timeout| *timeout).ok().flatten() {
+        let timeout = LOCK_BUDGET
+            .try_with(|budget| budget.and_then(LockBudget::timeout))
+            .ok()
+            .flatten();
+        let permit = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, acquire).await.map_err(|_| {
                 ServiceError::resource_exhausted(
                     ResourceExhaustedCause::BusyWorkflow,

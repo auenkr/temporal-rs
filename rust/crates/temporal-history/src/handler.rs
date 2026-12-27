@@ -616,8 +616,14 @@ macro_rules! workflow_methods {
                     let metadata = request.metadata();
                     let deadline = crate::engine::query_deadline::deadline(metadata, chrono::Utc::now());
                     let caller = temporal_common::headers::CallerInfo::from_metadata(metadata);
-                    let lock_timeout = (deadline.is_some() && caller.kind != temporal_common::headers::caller_type::API)
-                        .then_some(self.non_user_lock_timeout);
+                    let budget = deadline.map(|end| {
+                        use crate::workflow::cache::LockBudget;
+                        if caller.kind == temporal_common::headers::caller_type::API {
+                            LockBudget::Api(end)
+                        } else {
+                            LockBudget::Background(self.non_user_lock_timeout)
+                        }
+                    });
                     let input = request.into_inner();
                     if input.namespace_id.is_empty() && stringify!($request) != "GenerateLastHistoryReplicationTasksRequest" {
                         return Err(Status::invalid_argument("Namespace not set on request."));
@@ -628,7 +634,7 @@ macro_rules! workflow_methods {
                     let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))*.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                     let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                    crate::workflow::cache::LOCK_TIMEOUT.scope(lock_timeout, api.$method(input)).await.map(Response::new).map_err(|e| self.status(e))
+                    crate::workflow::cache::LOCK_BUDGET.scope(budget, api.$method(input)).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             })+
         }
