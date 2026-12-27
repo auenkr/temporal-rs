@@ -19,6 +19,8 @@ expected.update({different[0]: 1, different[1]: 2})
 redirect = ["eager-cross-redirect", "eager-cross-redirect-denied"]
 cross.extend(redirect)
 expected.update({redirect[0]: 2, redirect[1]: 1})
+deployments = ["eager-pinned", "eager-auto"]
+expected.update({name: 2 for name in deployments})
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -60,6 +62,14 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
             continue
         assert row['code'] == 'OK' and not row['message'], row
         assert row['caller'] == ('matching' if method == 'RecordActivityTaskStarted' else 'frontend'), row
+        if name in deployments:
+            assert row["deployment"] == name and row["version"] == "blue", row
+            if method == "RespondWorkflowTaskCompleted":
+                assert row["behavior"] == ("Pinned" if name == "eager-pinned" else "AutoUpgrade"), row
+                if row["requests"]:
+                    assert [a["id"] for a in row["grants"] or []] == ["inline"], row
+            else:
+                assert row["worker"] == (name if row["id"] == "inline" else name + "-poller"), row
         if method == 'RespondWorkflowTaskCompleted':
             scheduled = row['requests'] or []
             if name in versioned + cross and scheduled:
@@ -78,7 +88,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 assert name not in followups, row
                 followups[name] = row['run']
             for item in scheduled:
-                assert item['eager'] == (name != 'eager-optout'), row
+                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and item['id'] == 'queued')), row
                 requests.append((name, row['run'], item['id']))
             for grant in row['grants'] or []:
                 assert grant['run'] == row['run'] and grant['id'] in [a['id'] for a in scheduled], row
@@ -108,10 +118,10 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     assert Counter(key[0] for key in requests) == expected and len(set(requests)) == sum(expected.values())
     assert Counter(requests) == Counter(key[:3] for key in grants + starts)
     assert Counter(grants + starts) == Counter(completions)
-    assert Counter(key[0] for key in starts) == Counter(controls + versioned + cross)
-    assert Counter(key[0] for key in grants) == expected - Counter(controls + versioned + cross)
+    assert Counter(key[0] for key in starts) == Counter(controls + versioned + cross + deployments)
+    assert Counter(key[0] for key in grants) == expected - Counter(controls + versioned + cross + deployments)
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
     for mode in ('denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
     assert logs.count('eager grant control denied destination-denied-') == 1
-    print(side, 'verified eleven inline grants, thirteen fallback starts, twenty-four completions and two legacy cross-queue rejections')
+    print(side, 'verified thirteen inline grants, fifteen fallback starts, twenty-eight completions and two legacy cross-queue rejections')
