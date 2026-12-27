@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	queue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
@@ -49,7 +50,7 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 	if err != nil || task.GetActivityId() != id || task.GetActivityRunId() != start.GetRunId() || task.GetAttempt() != 1 || len(task.GetTaskToken()) == 0 || task.GetStartedTime() == nil {
 		return fmt.Errorf("eager start: %v", err)
 	}
-	query := &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: start.RunId, IncludeOutcome: true, IncludeHeartbeatDetails: true}
+	query := &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: start.RunId, IncludeOutcome: true, IncludeHeartbeatDetails: true, IncludeLastFailure: true}
 	initial, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || initial.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING {
 		return fmt.Errorf("initial status=%s: %v", initial.GetInfo().GetStatus(), err)
@@ -85,6 +86,15 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 		return err
 	}
 	info, outcome := terminal.Info, terminal.GetOutcome()
+	want := &failurepb.Failure{
+		Message: fmt.Sprintf("activity %s timeout", kind),
+		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
+			TimeoutType: kind, LastHeartbeatDetails: details,
+		}},
+	}
+	if !proto.Equal(outcome.GetFailure(), want) || !proto.Equal(info.GetLastFailure(), want) {
+		return fmt.Errorf("expected %v, got outcome=%v last=%v", want, outcome.GetFailure(), info.GetLastFailure())
+	}
 	failure := outcome.GetFailure().GetTimeoutFailureInfo()
 	if info.RunId != start.RunId || info.Attempt != 1 || info.GetCloseTime().AsTime().Before(base.Add(window-time.Millisecond)) || outcome.GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || failure.GetTimeoutType() != kind || !proto.Equal(info.GetLastFailure(), outcome.GetFailure()) || !proto.Equal(failure.GetLastHeartbeatDetails(), details) {
 		return fmt.Errorf("terminal attempt=%d elapsed=%s retry=%s timeout=%s lastFailureMatch=%t checkpointMatch=%t", info.Attempt, info.GetCloseTime().AsTime().Sub(base), outcome.GetRetryState(), failure.GetTimeoutType(), proto.Equal(info.GetLastFailure(), outcome.GetFailure()), proto.Equal(failure.GetLastHeartbeatDetails(), details))
@@ -93,8 +103,10 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 	if status.Code(err) != codes.NotFound {
 		return fmt.Errorf("late completion: %v", err)
 	}
+	query.IncludeLastFailure = false
+	query.IncludeHeartbeatDetails = false
 	again, err := api.DescribeActivityExecution(ctx, query)
-	if err != nil || !proto.Equal(again.GetOutcome(), outcome) || !proto.Equal(again.GetInfo().GetCloseTime(), info.CloseTime) || again.GetInfo().GetStateTransitionCount() != info.GetStateTransitionCount() {
+	if err != nil || again.GetInfo().GetLastFailure() != nil || again.GetInfo().GetHeartbeatDetails() != nil || !proto.Equal(again.GetOutcome(), outcome) || !proto.Equal(again.GetInfo().GetCloseTime(), info.CloseTime) || again.GetInfo().GetStateTransitionCount() != info.GetStateTransitionCount() {
 		return fmt.Errorf("changed after stale response: %v", err)
 	}
 	fmt.Printf("eager timeout=%s attempt=1 retry=%s stale=NotFound\n", kind, outcome.GetRetryState())
