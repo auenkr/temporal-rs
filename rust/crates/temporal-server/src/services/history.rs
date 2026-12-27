@@ -320,7 +320,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());
     use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
     use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationServiceServer;
+    use temporal_proto::temporal::server::chasm::lib::activity::proto::v1::activity_service_server::ActivityServiceServer;
     let routes = Routes::new(reporter)
+        .add_service(
+            ActivityServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
         .add_service(
             NexusOperationServiceServer::from_arc(handler.clone())
                 .accept_compressed(tonic::codec::CompressionEncoding::Gzip),

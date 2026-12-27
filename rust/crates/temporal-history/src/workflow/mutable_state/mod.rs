@@ -21,6 +21,7 @@ mod refresh;
 mod replication;
 mod reset;
 mod scheduler;
+pub(crate) mod standalone;
 mod start;
 mod state_sync;
 mod sticky;

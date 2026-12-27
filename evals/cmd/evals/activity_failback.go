@@ -3,25 +3,33 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
+	ms "go.temporal.io/server/api/matchingservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	partition "go.temporal.io/server/api/taskqueue/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func activityFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
-	rejected := func(err error, owner int) bool {
+	rejectedFor := func(name string, err error, owner int) bool {
 		if status.Code(err) != codes.FailedPrecondition {
 			return false
 		}
@@ -32,8 +40,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return false
 	}
+	rejected := func(err error, owner int) bool { return rejectedFor(name, err, owner) }
 	// M2's missing-execution signal observes ownership without consuming a token.
-	move := func(owner int, version int64) error {
+	move := func(name, ns string, owner int, version int64) error {
 		target := cells[owner].name
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
 			return err
@@ -58,7 +67,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			if err := awaitRestore(ctx, fmt.Sprintf("owner=%s shard=%d", target, shard), func(ctx context.Context) error {
 				_, old := clients[1-owner].SignalWorkflowExecution(ctx, probe)
 				_, current := clients[owner].SignalWorkflowExecution(ctx, probe)
-				if !rejected(old, owner) || status.Code(current) != codes.NotFound {
+				if !rejectedFor(name, old, owner) || status.Code(current) != codes.NotFound {
 					return fmt.Errorf("old=%v current=%v", old, current)
 				}
 				return nil
@@ -68,7 +77,33 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return nil
 	}
-	if err := move(1, 2); err != nil {
+	// Go Matching unloads existing partitions asynchronously on namespace
+	// promotion. Observe a disposable root disappear before opening the real
+	// poll, which would otherwise return an empty successful response on unload.
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:8235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	matching := ms.NewMatchingServiceClient(conn)
+	probe := &ms.DescribeTaskQueuePartitionRequest{
+		NamespaceId: ns, TaskQueuePartition: &partition.TaskQueuePartition{TaskQueue: "promotion-" + uuid.NewString(), TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW},
+		Versions: &tq.TaskQueueVersionSelection{Unversioned: true}, ReportStats: true,
+	}
+	if _, err := matching.DescribeTaskQueuePartition(ctx, probe); err != nil {
+		return fmt.Errorf("load matching promotion probe: %w", err)
+	}
+	probe.OnlyIfLoaded = true
+	if err := move(name, ns, 1, 2); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "Matching unloaded pre-promotion partition", func(ctx context.Context) error {
+		_, err := matching.DescribeTaskQueuePartition(ctx, probe)
+		if status.Code(err) == codes.FailedPrecondition && status.Convert(err).Message() == "partition was not loaded" {
+			return nil
+		}
+		return fmt.Errorf("waiting for Matching promotion: %v", err)
+	}); err != nil {
 		return err
 	}
 	held, err := beginFailoverActivity(ctx, standby, name)
@@ -89,7 +124,8 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := awaitRestore(ctx, "both cells persisted promoted heartbeat", pending); err != nil {
 		return err
 	}
-	if err := move(0, 11); err != nil {
+	implicit := os.Getenv("FAILBACK_IMPLICIT") == "true"
+	if err := move(name, ns, 0, 11); err != nil {
 		return err
 	}
 	// Capture each database independently. Replication can project different
@@ -103,7 +139,11 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		before[i] = s.GetActivityInfos()[5]
 	}
 	bad := false
-	for _, route := range []string{"token", "id"} {
+	routes := []string{"token", "id"}
+	if implicit {
+		routes = []string{"id-current"}
+	}
+	for _, route := range routes {
 		identity := "stale-" + route
 		details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(identity)}}}
 		var writeErr error
@@ -112,8 +152,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 				Namespace: name, TaskToken: held.first.TaskToken, Identity: identity, Details: details,
 			})
 		} else {
+			runID := ex.RunId
+			if implicit {
+				runID = ""
+			}
 			_, writeErr = standby.workflow.RecordActivityTaskHeartbeatById(ctx, &wf.RecordActivityTaskHeartbeatByIdRequest{
-				Namespace: name, WorkflowId: ex.WorkflowId, RunId: ex.RunId, ActivityId: held.first.ActivityId, Identity: identity, Details: details,
+				Namespace: name, WorkflowId: ex.WorkflowId, RunId: runID, ActivityId: held.first.ActivityId, Identity: identity, Details: details,
 			})
 		}
 		guard := pending(ctx)
@@ -196,5 +240,36 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	fmt.Printf("failback run=%s version=11 single completion, replay rejected, no extra delivery, next=9\n", ex.RunId)
-	return nil
+	if !implicit {
+		return nil
+	}
+	// Global CHASM requires state-based replication. Only this namespace enables it.
+	const standalone = "standalone-ownership"
+	_, err = active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+		Namespace: standalone, IsGlobalNamespace: true, ActiveClusterName: active.name,
+		Clusters:                         []*rep.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+		WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+	})
+	if err != nil {
+		return err
+	}
+	if err := standby.waitState(ctx, standalone, enums.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+		return err
+	}
+	d, err := standby.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: standalone})
+	if err != nil {
+		return err
+	}
+	id := d.GetNamespaceInfo().GetId()
+	if err := move(standalone, id, 1, 2); err != nil {
+		return err
+	}
+	check, err := prepareStandaloneHeartbeat(ctx, standby, active, standalone, held, func(err error, owner int) bool { return rejectedFor(standalone, err, owner) })
+	if err != nil {
+		return err
+	}
+	if err := move(standalone, id, 0, 11); err != nil {
+		return err
+	}
+	return check()
 }
