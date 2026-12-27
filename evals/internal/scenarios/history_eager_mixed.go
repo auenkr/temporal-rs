@@ -24,11 +24,12 @@ func eagerMixed(ctx context.Context, env *Env) error {
 	}
 	defer e.Close()
 	queue := "eager-mixed-" + uuid.NewString()
-	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: "wf-" + queue}, "mixed")
+	workflowQueue := "wf-" + uuid.NewString()
+	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: workflowQueue}, "mixed")
 	if err != nil {
 		return err
 	}
-	w := pausedWorkflow{resetWorkflow: resetWorkflow{env: e, id: queue, queue: "wf-" + queue}, runID: run.GetRunID()}
+	w := pausedWorkflow{resetWorkflow: resetWorkflow{env: e, id: queue, queue: workflowQueue}, runID: run.GetRunID()}
 	first, err := w.poll(ctx, w.runID)
 	if err != nil {
 		return err
