@@ -78,8 +78,18 @@ impl WorkflowApi {
             }
             Ok(_) => {}
             Err(error) if is_not_found(&error) => {
+                let history = current(info)?;
                 if info.transition_history.is_empty() {
-                    version_history::last_item(current(info)?)?;
+                    version_history::last_item(history)?;
+                }
+                if !history.items.is_empty() {
+                    temporal_persistence::manager::history_branch::parse_history_branch(
+                        &history.branch_token,
+                    )?;
+                    self.replication_clients
+                        .as_ref()
+                        .ok_or(Error::NotPorted("workflow snapshot replication client"))?
+                        .admin(&input.remote_cluster)?;
                 }
                 return Err(Error::NotPorted("workflow snapshot history backfill"));
             }

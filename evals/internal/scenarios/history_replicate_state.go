@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	details "go.temporal.io/server/api/errordetails/v1"
@@ -88,6 +89,17 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 	legacy := proto.Clone(closed).(*persistence.WorkflowMutableState)
 	legacy.ExecutionInfo.TransitionHistory = nil
 	legacy.ExecutionInfo.TaskQueue = "must-not-apply"
+	missing := proto.Clone(legacy).(*persistence.WorkflowMutableState)
+	missing.ExecutionState.RunId = uuid.NewString()
+	for range 2 {
+		if err := send(missing, codes.Internal, "Unknown cluster name: fixture with given cluster information map: {false 0    0 map[] false 0}."); err != nil {
+			return err
+		}
+		_, err := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: missing.ExecutionState.RunId}})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("unexpected missing-run read: %v", err)
+		}
+	}
 	histories := legacy.ExecutionInfo.VersionHistories
 	branch := histories.Histories[histories.CurrentVersionHistoryIndex]
 	last := branch.Items[len(branch.Items)-1]
@@ -121,6 +133,18 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 		return fmt.Errorf("legacy changed state: %v", err)
 	}
 	snapshot := proto.Clone(closed).(*persistence.WorkflowMutableState)
+	other, err := env.start(ctx, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	otherRequest := &historyservice.DescribeMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: other.GetID(), RunId: other.GetRunID()}}
+	if err := env.waitForState(ctx, other, waiting); err != nil {
+		return err
+	}
+	untouched, err := history.DescribeMutableState(ctx, otherRequest)
+	if err != nil {
+		return err
+	}
 	info := snapshot.ExecutionInfo
 	if len(info.TransitionHistory) == 0 {
 		info.TransitionHistory = []*persistence.VersionedTransition{{NamespaceFailoverVersion: last.Version, TransitionCount: 1}}
@@ -158,6 +182,10 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 	final, err := read()
 	if err != nil || final.ExecutionInfo.TaskQueue != info.TaskQueue {
 		return fmt.Errorf("stale snapshot changed state: %v", err)
+	}
+	otherAfter, err := history.DescribeMutableState(ctx, otherRequest)
+	if err != nil || !proto.Equal(untouched.DatabaseMutableState, otherAfter.GetDatabaseMutableState()) {
+		return fmt.Errorf("unrelated workflow changed: %v", err)
 	}
 	return nil
 }
