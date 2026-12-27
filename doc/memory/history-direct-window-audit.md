@@ -185,3 +185,54 @@ capture boundary, and does not invalidate dedicated fixture evidence.
 - **Deletion**  DeleteExecution, DeleteWorkflowVisibilityRecord, ForceDeleteWorkflowExecution.
 - **Replication**  ImportWorkflowExecution, ReapplyEvents, ReplicateEventsV2, ReplicateWorkflowState, StreamWorkflowReplicationMessages.
 - **Workflow and activity**  IsActivityTaskValid, PauseWorkflowExecution, UnpauseWorkflowExecution, ResetWorkflowExecution, RespondWorkflowTaskFailed, RecordChildExecutionCompleted, VerifyChildExecutionCompletionRecorded.
+
+### Follow-up on the eight unmatched PEERS rows
+
+Reused PEERS artifact 17997706400 and checker artifact 17998385588 above at
+`2c81a273651494dd7502a1cd0855d59d26ea4e08`. Compare `history-peers/inventory.tsv`
+with `history-peers/{go,rust}/calls.jsonl`, `baseline.json` and `rust_history.json`.
+Both reports passed all five affected scenarios. No replacement trials ran.
+
+**Four deletion rows differ in generated identifiers.** In `queue_executors`
+the two frontend DescribeWorkflowExecution errors on each side have code
+`Unknown` and the same message text except for workflow and run IDs. Workflow
+ID prefixes are `6d09b87f`, `d560810c` on Go and `dc67cfa7`, `421ceef0` on
+Rust. The observer in `evals/scripts/history-peers.py` calls `status.Code`
+after Invoke returns through the pinned Go `common/rpc/grpc.go` error
+interceptor, which converts the status to a service error. This observation
+cannot establish the original wire status. `deleteWorkflow` and `wantDeleted`
+in `evals/internal/scenarios/queue_executors.go` require visible state before
+deletion and eventually typed public NotFound plus zero visible records for
+both running and closed runs. Both sides satisfied those checks. Keep the
+four exact errors unmatched, including their IDs.
+
+**Four activity rows reflect a routing difference.** Raw successful calls
+below count Matching RecordActivityTaskStarted and frontend
+RespondActivityTaskCompleted in each scenario window.
+
+| Scenario | Go starts | Rust starts | Go completions | Rust completions |
+| --- | ---: | ---: | ---: | ---: |
+| cancellation | 0 | 1 | 1 | 1 |
+| child_workflow | 0 | 1 | 1 | 1 |
+| visibility_list | 0 | 3 | 3 | 3 |
+| workflow_activity | 0 | 1 | 1 | 1 |
+
+The inventory collapses repeated tuples, hence six calls yield four rows.
+Both Matching clients recorded starts in `transfer_dispatch` and
+`queue_executors`. The former explicitly checks zero eager tasks and waits
+for stored work before polling. This rules out a blanket missing Go probe.
+
+At Go `6f1263af4`, `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go`
+can record a start inline and return ActivityTasks. Eligibility depends on
+request, config, versioning and pause state. `handleEagerActivityCandidates`
+explicitly generates ordinary tasks on grant denial or Matching failure.
+Rust `temporal-history/src/engine/commands.rs` schedules ordinary work unless
+paused and `workflow_task_completion.rs` returns no eager activities. This
+known optimization gap explains how the observed paths can differ. PEERS
+omits command flags, response tasks and task tokens, so it cannot prove a
+particular Go grant or correlate individual starts with completions. The
+counts alone cannot prove exactly-once execution. No required outcome failed
+and forcing eager dispatch to equalize these rows would bypass eligibility
+and grant checks. No production or checker change follows from these traces.
+The strict union remains 59/79 paired successes, one rejection-only and 19
+unobserved. Neither method earns additional coverage from these eight rows.
