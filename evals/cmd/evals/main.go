@@ -284,6 +284,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_close" {
 		selected = []scenarios.Scenario{scenarios.HistoryClose(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_raw_v2" {
+		selected = []scenarios.Scenario{scenarios.HistoryRawV2(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}

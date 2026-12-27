@@ -1,0 +1,149 @@
+package scenarios
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func HistoryRawV2(original string) Scenario {
+	return Scenario{Name: "history_raw_v2", Once: true, Run: func(ctx context.Context, env *Env) error {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+			return fmt.Errorf("requires disposable Actions PostgreSQL")
+		}
+		desc, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+		if err != nil {
+			return err
+		}
+		ns := desc.GetNamespaceInfo().GetId()
+		run, err := env.start(ctx, completeWorkflow, "v2")
+		if err != nil {
+			return err
+		}
+		if err := wantResult(ctx, run, "completed:v2"); err != nil {
+			return err
+		}
+		fixture, err := seedCursorFork(ctx, ns, run)
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+		type request = adminservice.GetWorkflowExecutionRawHistoryV2Request
+		for _, pair := range [][2]string{{cluster.Go, original}, {original, cluster.Go}} {
+			execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+			cases := []struct {
+				req    *request
+				branch int
+				start  int64
+				nodes  []int64
+			}{
+				{&request{}, 0, 0, []int64{1, 3, 4}},
+				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}},
+				{&request{StartEventId: 4, StartEventVersion: 10}, 0, 3, []int64{4}},
+			}
+			for phase, side := range pair {
+				if phase == 1 {
+					if err := env.Cluster.SwapHistory(ctx, side); err != nil {
+						return err
+					}
+				}
+				conn, err := historyConn(ctx)
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				host := historyservice.NewHistoryServiceClient(conn)
+				call := func(req *request) (*adminservice.GetWorkflowExecutionRawHistoryV2Response, error) {
+					reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+					return reply.GetResponse(), err
+				}
+				for index := range cases {
+					probe := &cases[index]
+					req := probe.req
+					req.NamespaceId, req.Execution, req.MaximumPageSize = ns, execution, 1
+					for page := 0; ; page++ {
+						if page >= 8 {
+							return fmt.Errorf("V2 cursor did not terminate")
+						}
+						response, err := call(req)
+						if err != nil || !proto.Equal(response.GetVersionHistory(), fixture.histories.Histories[probe.branch]) || len(response.HistoryBatches) != len(response.HistoryNodeIds) || len(response.HistoryBatches) > 1 {
+							return fmt.Errorf("%s V2 case %d page %d: %v, %v", side, index, page, response, err)
+						}
+						for offset, node := range response.HistoryNodeIds {
+							want := fixture.nodes[node]
+							if probe.branch == 1 && node == 4 {
+								want = fixture.fork
+							}
+							blob := response.HistoryBatches[offset]
+							if len(probe.nodes) == 0 || probe.nodes[0] != node || blob.EncodingType != enumspb.ENCODING_TYPE_PROTO3 || !bytes.Equal(blob.Data, want) {
+								return fmt.Errorf("%s V2 case %d unexpected persisted node %d, remaining %v", side, index, node, probe.nodes)
+							}
+							probe.nodes = probe.nodes[1:]
+						}
+						if len(response.NextPageToken) == 0 {
+							if phase == 0 || len(probe.nodes) != 0 {
+								return fmt.Errorf("%s V2 premature terminal case %d: %v", side, index, probe.nodes)
+							}
+							break
+						}
+						token := &tokenspb.RawHistoryContinuation{}
+						if proto.Unmarshal(response.NextPageToken, token) != nil || !proto.Equal(token.VersionHistories, fixture.histories) || token.NamespaceId != ns || token.WorkflowId != run.GetID() || token.RunId != run.GetRunID() || token.StartEventId != probe.start || token.StartEventVersion != 0 || token.EndEventId != 6 || token.EndEventVersion != req.EndEventVersion || len(token.PersistenceToken) == 0 || bytes.Equal(req.NextPageToken, response.NextPageToken) {
+							return fmt.Errorf("%s V2 invalid case %d cursor: %v", side, index, token)
+						}
+						req.NextPageToken = response.NextPageToken
+						if phase == 0 {
+							if len(response.HistoryBatches) != 1 {
+								return fmt.Errorf("empty V2 first page")
+							}
+							break
+						}
+					}
+				}
+				empty, err := call(&request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, StartEventId: 4, StartEventVersion: 10, EndEventId: 5, EndEventVersion: 10})
+				if err != nil || !proto.Equal(empty.GetVersionHistory(), fixture.histories.Histories[1]) || len(empty.HistoryBatches)+len(empty.HistoryNodeIds)+len(empty.NextPageToken) != 0 {
+					return fmt.Errorf("%s V2 adjacent exclusive bounds: %v, %v", side, empty, err)
+				}
+				missing, err := proto.Marshal(&tokenspb.RawHistoryContinuation{RunId: run.GetRunID()})
+				if err != nil {
+					return err
+				}
+				for _, check := range []struct {
+					req  *request
+					want string
+				}{
+					{&request{StartEventId: -1, StartEventVersion: 10}, "Invalid FirstEventId and NextEventId combination."},
+					{&request{NextPageToken: missing}, "Invalid version histories."},
+					{&request{NextPageToken: cases[0].req.NextPageToken, EndEventId: 6, EndEventVersion: 10}, "Invalid pagination token."},
+					{&request{NextPageToken: cases[0].req.NextPageToken, Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: uuid.NewString()}}, "Invalid pagination token."},
+				} {
+					check.req.NamespaceId, check.req.MaximumPageSize = ns, 1
+					if check.req.Execution == nil {
+						check.req.Execution = execution
+					}
+					if _, err := call(check.req); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != check.want {
+						return fmt.Errorf("%s V2 want %q got %v", side, check.want, err)
+					}
+				}
+			}
+			fmt.Printf("direct V2 %s -> %s verified current, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
+		}
+		return env.Cluster.SwapHistory(ctx, original)
+	}}
+}

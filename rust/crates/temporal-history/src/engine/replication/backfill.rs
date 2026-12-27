@@ -364,6 +364,22 @@ impl WorkflowApi {
             .execution
             .ok_or_else(|| Error::invalid_argument("missing raw execution"))?;
         validate_namespace(&input.namespace_id)?;
+        let saved = if req.next_page_token.is_empty() {
+            None
+        } else {
+            let token = RawHistoryContinuation::decode(req.next_page_token.as_ref())
+                .map_err(|_| Error::invalid_argument("Invalid pagination token."))?;
+            if token.version_histories.is_none() {
+                return Err(Error::invalid_argument("Invalid version histories."));
+            }
+            if token.namespace_id != req.namespace_id
+                || token.workflow_id != run.workflow_id
+                || token.run_id != run.run_id
+            {
+                return Err(Error::invalid_argument("Invalid pagination token."));
+            }
+            Some(token)
+        };
         if req.namespace_id != input.namespace_id
             || req.maximum_page_size <= 0
             || run.workflow_id.is_empty()
@@ -381,16 +397,20 @@ impl WorkflowApi {
                 archetype_id: workflow_archetype_id(),
             })
             .await?;
-        let histories = record
+        let persisted = record
             .state
             .execution_info
             .version_histories
             .as_ref()
             .ok_or_else(|| Error::internal("missing raw version history"))?;
-        let branch = version_history::current(histories)?;
-        let first = version_history::first_item(branch)?;
-        let last = version_history::last_item(branch)?;
-        let start = if req.start_event_id == 0 || req.start_event_version == 0 {
+        let histories = saved
+            .as_ref()
+            .and_then(|token| token.version_histories.as_ref())
+            .unwrap_or(persisted);
+        let current = version_history::current(histories)?;
+        let first = version_history::first_item(current)?;
+        let last = version_history::last_item(current)?;
+        let mut start = if req.start_event_id == 0 || req.start_event_version == 0 {
             version_history::item(0, first.version)
         } else {
             version_history::item(req.start_event_id, req.start_event_version)
@@ -400,15 +420,39 @@ impl WorkflowApi {
         } else {
             version_history::item(req.end_event_id, req.end_event_version)
         };
-        if start.event_id < 0
-            || start.event_id >= end.event_id
-            || (start.event_id != 0 && !version_history::contains_item(branch, &start))
-            || !(version_history::contains_item(branch, &end)
-                || (end.event_id == last.event_id.saturating_add(1) && last.version == end.version))
-        {
+        if start.event_id < 0 {
             return Err(Error::invalid_argument(
-                "invalid raw history range or branch",
+                "Invalid FirstEventId and NextEventId combination.",
             ));
+        }
+        let branch = if end == version_history::item(last.event_id.saturating_add(1), last.version) {
+            current
+        } else {
+            let index = version_history::find_first_index_with_item(histories, &end).or_else(|err| {
+                if end.event_id <= 1 {
+                    return Err(err);
+                }
+                let previous = version_history::item(end.event_id - 1, end.version);
+                version_history::find_first_index_with_item(histories, &previous)
+            })?;
+            version_history::get(histories, index)?
+        };
+        if !persisted
+            .histories
+            .iter()
+            .any(|known| known.branch_token == branch.branch_token)
+        {
+            return Err(Error::invalid_argument("Invalid pagination token."));
+        }
+        if start != version_history::item(0, first.version)
+            && !version_history::contains_item(branch, &start)
+        {
+            let index = version_history::find_first_index_with_item(histories, &start)?;
+            let source = version_history::get(histories, index)?;
+            start = version_history::find_lca_item(&branch.items, &source.items)?;
+        }
+        if start.event_id >= end.event_id {
+            return Err(Error::invalid_argument("invalid raw history range or branch"));
         }
         let mut token = RawHistoryContinuation {
             namespace_id: input.namespace_id,
@@ -421,25 +465,15 @@ impl WorkflowApi {
             version_histories: Some(histories.clone()),
             persistence_token: Default::default(),
         };
-        if !req.next_page_token.is_empty() {
-            let old = RawHistoryContinuation::decode(req.next_page_token.as_ref())
-                .map_err(|_| Error::invalid_argument("invalid raw history token"))?;
-            if old.namespace_id != token.namespace_id
-                || old.workflow_id != token.workflow_id
-                || old.run_id != token.run_id
-                || old.start_event_id != token.start_event_id
+        if let Some(old) = &saved {
+            if old.start_event_id != token.start_event_id
                 || old.start_event_version != token.start_event_version
                 || old.end_event_id != token.end_event_id
                 || old.end_event_version != token.end_event_version
-                || old
-                    .version_histories
-                    .as_ref()
-                    .and_then(|v| version_history::current(v).ok())
-                    .is_none_or(|previous| previous.branch_token != branch.branch_token)
             {
-                return Err(Error::invalid_argument("raw history token mismatch"));
+                return Err(Error::invalid_argument("Invalid pagination token."));
             }
-            token.persistence_token = old.persistence_token;
+            token.persistence_token.clone_from(&old.persistence_token);
         }
         let mut response = admin::GetWorkflowExecutionRawHistoryV2Response {
             version_history: Some(branch.clone()),
@@ -457,7 +491,12 @@ impl WorkflowApi {
                     page_size: req.maximum_page_size,
                     next_page_token: token.persistence_token.to_vec(),
                 })
-                .await?;
+                .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(temporal_persistence::error::PersistenceError::NotFound(_)) => Default::default(),
+                Err(error) => return Err(error.into()),
+            };
             response.history_batches = page
                 .history_event_blobs
                 .into_iter()
