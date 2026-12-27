@@ -27,7 +27,8 @@ func SchedulerToWorkflowActive(owner string) Scenario {
 
 // Seed on Go so both exporters consume the same persisted shape. A real open
 // execution blocks two deferred actions whose enqueue order differs from time order.
-func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash, drain bool) error {
+func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash bool, outcome enumspb.WorkflowExecutionStatus) error {
+	drain := outcome != enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	wid := "temporal-sys-scheduler:" + id
@@ -167,7 +168,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 				if phase == 0 {
 					return awaitWatcher(ctx, env, wid, blocker)
 				}
-				return drainReverse(ctx, env, ns, id, legacy, old, closed, i)
+				return drainReverse(ctx, env, ns, id, legacy, old, closed, i, outcome)
 			}
 			return schedulerTargetCount(ctx, ns, id, 0)
 		}); err != nil {
