@@ -1267,3 +1267,43 @@ Actions 52035495688 passed on 6651e32221f5c29b11dddd24081d58b3922152f6.
 Both fixed-owner windows recorded 24 successful scheduler patches. Each
 retained triggers one and three, skipped five, and kept the same two ordered
 run IDs and payloads on the post-completion replay. No peer swaps occurred.
+
+### Public creation and describe across a History restart
+
+Evals `scheduler_create`, `history_trace=true`, `iterations=1`, `history=rust`
+and all remaining services `go` use pinned Go Frontend, Matching and Worker.
+The control also uses Go History. Creation rollout is explicitly 100 percent,
+CHASM routing is enabled and the legacy workflow sentinel is disabled to
+isolate the scheduler service. The public client uses WorkflowService, with
+no direct scheduler seed. Go Frontend validates and canonicalizes the spec
+and routes to SchedulerService on History. This does not test Rust Frontend,
+the V1 sentinel collision protocol or the legacy workflow fallback.
+
+Each process window issues Create twice with the same ID, then uses a new
+request ID for the occupied schedule, then reads Describe. Both windows
+require OK, OK, AlreadyExists with the exact schedule ID, then OK. Only
+History changes PID between windows. PostgreSQL must retain one root with
+the same run ID and conflict token and no target executions. Describe checks
+paused state, default SKIP and 365-day catchup, ten hourly times and a
+positive state size. Restart equality excludes the physical size estimate.
+
+The Rust code is gated by `eval-scheduler-chain` and `eval-paused-` IDs.
+It reuses the paused tree initializer with a fresh event log and a persisted
+create request ID. It excludes initial patches, custom memo/search fields,
+limited actions and active schedules. Describe defaults are applied to a
+copy. This scope does not enable general production schedule creation.
+
+Run 52038859125 showed that generic gRPC status conversion reports Unknown
+for a typed Go conflict. Use `serviceerror.ToStatus` at the caller. In
+52040291982 Rust passed the initial window, but the pinned Go Frontend still
+had a refused connection cached immediately after Rust History restarted.
+Only an initial replay refusal for 127.0.0.1:7234 with no connected peer may
+be retried for eight seconds. Record those attempts separately and require
+the complete sequence on the verified listener regardless.
+
+Actions 52043952680 passed at cb3e4e8edb19bbe0b83c75a16a59ca6761e7490e,
+including formatting. Go History changed PID 13561 → 13719 and Rust History
+19428 → 19527. Each side recorded eight connected RPCs with matching
+outcomes. The Rust restart also recorded four peerless refusals before the
+first successful replay, versus none on Go. Recovery passed, but immediate
+post-restart connectivity was not identical.
