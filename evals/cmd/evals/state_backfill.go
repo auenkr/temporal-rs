@@ -27,6 +27,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type snapshotStartOverride struct {
+	runID    string
+	previous string
+}
+
 func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || relay == nil || len(standby.peers) != 2 {
 		return fmt.Errorf("requires isolated Actions standby")
@@ -345,6 +350,17 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 			superseded[root.run.RunId] = true
+			original, err := read(ctx, target, owner.run)
+			if err != nil {
+				return err
+			}
+			wantVersion := int64(1)
+			if test == "new-owner" {
+				wantVersion = 11
+			}
+			if root.events.Events[0].Version != 1 || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
+				return fmt.Errorf("%s invalid versions or middle link", test)
+			}
 			check := func() error {
 				current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: root.run.WorkflowId}})
 				if err != nil || !proto.Equal(current.GetExecution(), owner.run) {
@@ -352,6 +368,14 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				if err := verify(owner.run, owner.events, 1); err != nil {
 					return err
+				}
+				stored, err := read(ctx, target, owner.run)
+				if err != nil || !proto.Equal(stored.GetExecutionInfo().GetVersionHistories(), original.ExecutionInfo.VersionHistories) || stored.ExecutionInfo.LastRunningClock != original.ExecutionInfo.LastRunningClock {
+					return fmt.Errorf("%s changed current branch or clock: %v", test, err)
+				}
+				parked, err := read(ctx, target, root.run)
+				if err != nil || parked.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId || parked.ExecutionState.State != root.state.ExecutionState.State {
+					return fmt.Errorf("%s changed non-current root: %v", test, err)
 				}
 				if _, err := read(ctx, target, chain[1].run); status.Code(err) != codes.NotFound {
 					return fmt.Errorf("%s unexpected middle: %v", test, err)

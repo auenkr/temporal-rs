@@ -29,11 +29,6 @@ import (
 // until failback and traces acknowledgements without inventing watermarks.
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
-type snapshotStartOverride struct {
-	runID    string
-	previous string
-}
-
 type gapRelay struct {
 	stateReads        atomic.Int32
 	alterStart        atomic.Pointer[snapshotStartOverride]
