@@ -10,4 +10,8 @@ The PostgreSQL trigger records inserts and byte-changing LastAttempt updates. Ex
 
 Independently, while the first task is still started, `second-worker` polls the same logical queue once with a three-second deadline. Any nonempty token fails, even a byte-identical replay. A tokenless response or DeadlineExceeded is allowed; other errors and parent cancellation fail. This does not establish that every partition was polled, that both rows were consumed, or that no later or concurrent duplicate could occur. No post-completion poll or physical cleanup assertion is made.
 
-This models a lost success response, not a network outage. Actions run 52124102755 at f8c236d5df22a542eda3dc8ee2d269b1391fc808 is pending; the earlier unsent run does not establish this case.
+## Verified base
+
+Actions run 52124102755 passed at f8c236d5df22a542eda3dc8ee2d269b1391fc808. The all-Go column exercised three Go restarts; the Rust History column exercised Rust restart, Rust to Go and Go to Rust with Go peers. All six cases required the two durable rows before pickup, no second token in the bounded public check and one committed start and completion. This models a lost success response, not a network outage.
+
+For M2, apply f8c236d5d after the corrected unsent fixture 6d04e1099 and take this final note. The separate partition-targeted and post-completion extension is not part of this evidence or pick.
