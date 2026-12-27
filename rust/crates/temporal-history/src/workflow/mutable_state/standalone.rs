@@ -93,6 +93,18 @@ impl MutableState {
                 .execution_state
                 .ok_or_else(|| Error::invalid_argument("missing activity state"))?,
         );
+        // A physical wake belongs to this cluster. The incoming root can replace
+        // the leading timer on renewal, even while the old wake is still queued.
+        let queued = self.chasm_nodes.get("").and_then(|root| {
+            let Attributes::ComponentAttributes(attrs) = root.metadata.attributes.as_ref()? else {
+                return None;
+            };
+            let first = attrs.pure_tasks.first()?;
+            (first.physical_task_status == 1)
+                .then_some(first.scheduled_time)
+                .flatten()
+        });
+        let snapshot_has_root = snapshot.chasm_nodes.contains_key("");
         for (path, node) in snapshot.chasm_nodes {
             self.chasm_updates.insert(path.clone());
             self.chasm_nodes.insert(
@@ -116,7 +128,7 @@ impl MutableState {
         }
         if !self.is_running() {
             self.standalone_outcome()?;
-        } else if !incremental
+        } else if (!incremental || snapshot_has_root)
             && info
                 .retry_policy
                 .as_ref()
@@ -130,14 +142,17 @@ impl MutableState {
                 return Err(Error::internal("invalid activity component"));
             };
             if let Some(timer) = attrs.pure_tasks.first_mut()
-                && timer.type_id == start_timer()
+                && (timer.type_id == start_timer() || timer.type_id == heartbeat_timer())
             {
                 let due = timer
                     .scheduled_time
                     .as_ref()
-                    .ok_or_else(|| Error::invalid_argument("missing StartToClose deadline"))?;
-                let due = time_value(Some(due));
+                    .ok_or_else(|| Error::invalid_argument("missing activity timer deadline"))?;
                 timer.physical_task_status = 1;
+                if queued.as_ref() == Some(due) {
+                    return Ok(());
+                }
+                let due = time_value(Some(due));
                 self.add_task(self.new_task(
                     due,
                     crate::tasks::TaskKind::ChasmPure {

@@ -56,33 +56,41 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		return err
 	}
 	db := workerCluster{restoreCluster: standby}
-	rows, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0`, run))
+	pendingTimer := func() (string, error) {
+		rows, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0`, run))
+		if err != nil {
+			return "", err
+		}
+		matched := 0
+		var timerHex string
+		for _, row := range strings.Fields(rows) {
+			data, err := hex.DecodeString(row)
+			if err != nil {
+				return "", err
+			}
+			var timer persistence.TimerTaskInfo
+			if err := proto.Unmarshal(data, &timer); err != nil {
+				return "", err
+			}
+			fmt.Printf("passive timer %v due=%s\n", &timer, due)
+			if timer.TaskType == serverenums.TASK_TYPE_CHASM_PURE && timer.GetChasmTaskInfo().GetArchetypeId() == activity.ArchetypeID && timer.NamespaceId == namespaceID && timer.WorkflowId == id && timer.RunId == start.RunId && timer.VisibilityTime.AsTime().Equal(visibility) {
+				matched++
+				timerHex = row
+			}
+		}
+		if matched != 1 {
+			return "", fmt.Errorf("expected one passive pure timer for %s at %s, got %d", run, due, matched)
+		}
+		return timerHex, nil
+	}
+	timerHex, err := pendingTimer()
 	if err != nil {
 		return err
-	}
-	matched := 0
-	var timerHex string
-	for _, row := range strings.Fields(rows) {
-		data, err := hex.DecodeString(row)
-		if err != nil {
-			return err
-		}
-		var timer persistence.TimerTaskInfo
-		if err := proto.Unmarshal(data, &timer); err != nil {
-			return err
-		}
-		fmt.Printf("passive timer %v due=%s\n", &timer, due)
-		if timer.TaskType == serverenums.TASK_TYPE_CHASM_PURE && timer.GetChasmTaskInfo().GetArchetypeId() == activity.ArchetypeID && timer.NamespaceId == namespaceID && timer.WorkflowId == id && timer.RunId == start.RunId && timer.VisibilityTime.AsTime().Equal(visibility) {
-			matched++
-			timerHex = row
-		}
-	}
-	if matched != 1 {
-		return fmt.Errorf("expected one passive pure timer for %s at %s, got %d", run, due, matched)
 	}
 	overdue := os.Getenv("FAILBACK_OVERDUE") == "true"
 	original := due
 	var details *common.Payloads
+	var recorded time.Time
 	if renew {
 		select {
 		case <-ctx.Done():
@@ -99,7 +107,8 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if err != nil || beat == nil || !beat.AsTime().Before(original) || !proto.Equal(source.GetInfo().GetHeartbeatDetails(), details) {
 			return fmt.Errorf("invalid renewal %v: %v", source, err)
 		}
-		due = beat.AsTime().Add(interval)
+		recorded = beat.AsTime()
+		due = recorded.Add(interval)
 		if err := awaitRestore(ctx, "replicated heartbeat before promotion", func(ctx context.Context) error {
 			desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 			i := desc.GetInfo()
@@ -112,6 +121,27 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		if count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, timerHex)); err != nil || count != "1" {
 			return fmt.Errorf("original heartbeat timer count %q: %v", count, err)
+		}
+		root, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=''::bytea`, run[:]))
+		if err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(root)
+		if err != nil {
+			return err
+		}
+		var metadata persistence.ChasmNodeMetadata
+		if err := proto.Unmarshal(data, &metadata); err != nil {
+			return err
+		}
+		timers := metadata.GetComponentAttributes().GetPureTasks()
+		if len(timers) == 0 || timers[0].GetPhysicalTaskStatus() != 1 || timers[0].GetScheduledTime().AsTime().Before(due) || !timers[0].GetScheduledTime().AsTime().Before(task.StartedTime.AsTime().Add(startTimeout)) {
+			return fmt.Errorf("missing renewed logical timer %v", timers)
+		}
+		due = timers[0].ScheduledTime.AsTime()
+		visibility = due.Add(time.Millisecond).Truncate(time.Millisecond)
+		if _, err := pendingTimer(); err != nil {
+			return err
 		}
 		fmt.Printf("renewed run=%s original=%s recorded=%s due=%s\n", run, original, beat.AsTime(), due)
 	}
@@ -182,7 +212,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 		i := desc.GetInfo()
-		if err != nil || !time.Now().Before(due) || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetHeartbeatDetails(), details) || !i.GetLastHeartbeatTime().AsTime().Add(interval).Equal(due) || i.GetCloseTime() != nil || desc.GetOutcome() != nil {
+		if err != nil || !time.Now().Before(due) || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetHeartbeatDetails(), details) || !i.GetLastHeartbeatTime().AsTime().Equal(recorded) || i.GetCloseTime() != nil || desc.GetOutcome() != nil {
 			return fmt.Errorf("renewed attempt after stale wake %v: %v", desc, err)
 		}
 		fmt.Printf("renewed attempt still running run=%s after original deadline by %s\n", run, time.Since(original))
