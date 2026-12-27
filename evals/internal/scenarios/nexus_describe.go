@@ -131,37 +131,43 @@ func describeFuture(ctx context.Context, client op.NexusOperationServiceClient, 
 		}})
 		cancel()
 		fmt.Printf("Nexus future epoch=%t response=%t err=%v\n", epoch, resp != nil, err)
-		if resp != nil || err == nil {
+		if resp != nil || status.Code(err) != codes.Unknown || status.Convert(err).Message() != "cached mutable state could potentially be stale" {
 			return fmt.Errorf("expected future reference rejection")
 		}
 	}
 	return nil
 }
 
+// Observe both sends before allowing the writer to advance the operation.
 func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, token []byte) (func(*wf.DescribeNexusOperationExecutionResponse) error, error) {
-	sent := make(closePollSent, 1)
-	conn, err := historyConn(ctx, grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
-	if err != nil {
-		return nil, err
-	}
+	sent := make(closePollSent, 2)
 	type result struct {
+		explicit bool
 		response *op.DescribeNexusOperationResponse
 		err      error
 	}
-	done := make(chan result, 1)
-	go func() {
-		defer conn.Close()
-		call, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		resp, err := op.NewNexusOperationServiceClient(conn).DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
-			Namespace: namespace, OperationId: key.id, RunId: key.run, LongPollToken: token, IncludeInput: true, IncludeOutcome: true,
-		}})
-		done <- result{resp, err}
-	}()
-	select {
-	case <-sent:
-	case r := <-done:
-		return nil, fmt.Errorf("Describe failed before send: %v", r.err)
+	done := make(chan result, 2)
+	for _, run := range []string{key.run, ""} {
+		conn, err := historyConn(ctx, grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer conn.Close()
+			call, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			resp, err := op.NewNexusOperationServiceClient(conn).DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+				Namespace: namespace, OperationId: key.id, RunId: run, LongPollToken: token, IncludeInput: true, IncludeOutcome: true,
+			}})
+			done <- result{run != "", resp, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-sent:
+		case r := <-done:
+			return nil, fmt.Errorf("Describe returned before both sends: %v", r.err)
+		}
 	}
 	select {
 	case r := <-done:
@@ -169,11 +175,16 @@ func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, to
 	case <-time.After(500 * time.Millisecond):
 	}
 	return func(want *wf.DescribeNexusOperationExecutionResponse) error {
-		r := <-done
-		if r.err != nil || !proto.Equal(r.response.GetFrontendResponse(), want) {
-			return fmt.Errorf("Describe wake mismatch at transition %d: %v", want.Info.StateTransitionCount, r.err)
+		for range 2 {
+			r := <-done
+			if r.err != nil || !proto.Equal(r.response.GetFrontendResponse(), want) {
+				if got := r.response.GetFrontendResponse(); got != nil {
+					fmt.Printf("wake differences=%s size=%d fresh=%d count=%d fresh=%d\n", describeDifferences(got, want), got.GetInfo().GetStateSizeBytes(), want.Info.StateSizeBytes, got.GetInfo().GetStateTransitionCount(), want.Info.StateTransitionCount)
+				}
+				return fmt.Errorf("Describe wake mismatch explicit=%t transition=%d: %v", r.explicit, want.Info.StateTransitionCount, r.err)
+			}
+			fmt.Printf("Nexus Describe wake matched explicit=%t transition=%d\n", r.explicit, want.Info.StateTransitionCount)
 		}
-		fmt.Printf("Nexus Describe wake matched transition=%d\n", want.Info.StateTransitionCount)
 		return nil
 	}, nil
 }

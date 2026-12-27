@@ -108,6 +108,10 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if err := describeFuture(ctx, client, env.Namespace, key, initial.LongPollToken); err != nil {
 		return err
 	}
+	afterFuture, err := key.read(ctx)
+	if err != nil || afterFuture.raw != accepted.raw {
+		return fmt.Errorf("future token probes changed persisted state: %v", err)
+	}
 	wakeReplay, err := pendingDescribe(ctx, env.Namespace, key, initial.LongPollToken)
 	if err != nil {
 		return err
