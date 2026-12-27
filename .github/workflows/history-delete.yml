@@ -2,6 +2,9 @@ name: History deletion
 on:
   workflow_call:
     inputs:
+      heartbeat_dispatch:
+        type: boolean
+        default: false
       heartbeat_capability:
         type: boolean
         default: false
@@ -85,6 +88,19 @@ jobs:
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           echo 'EVALS_SCENARIO=history_heartbeat_capability' >> "$GITHUB_ENV"
+      - name: Select heartbeat delivery and trace Matching ingress
+        if: inputs.heartbeat_dispatch
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          echo 'EVALS_SCENARIO=history_heartbeat_dispatch' >> "$GITHUB_ENV"
+          echo 'DYNAMIC_CONFIG=config/history-heartbeat-dispatch.yaml' >> "$GITHUB_ENV"
+          sed -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
+              -e '/^func (h \*Handler) PollNexusTaskQueue(/a\ println("WHN_POLL", request.GetRequest().GetTaskQueue().GetName())' \
+              go/service/matching/handler.go > "$RUNNER_TEMP/whn-handler.go"
+          grep -q WHN_SEND "$RUNNER_TEMP/whn-handler.go"
+          grep -q WHN_POLL "$RUNNER_TEMP/whn-handler.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -95,7 +111,11 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          if [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
+            go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
+          else
+            go build -o "$GO_SERVER" ./cmd/server
+          fi
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Go History
         if: github.ref_name != 't3/history-fixture-retest'
@@ -136,6 +156,14 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - if: always() && inputs.heartbeat_dispatch
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-heartbeat-dispatch
+          path: |
+            results/*.json
+            results/*.trace
+          retention-days: 7
       - if: always() && inputs.heartbeat_capability
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

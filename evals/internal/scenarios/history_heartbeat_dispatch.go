@@ -1,0 +1,179 @@
+package scenarios
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	workerservice "go.temporal.io/api/nexusservices/workerservice/v1"
+	queuepb "go.temporal.io/api/taskqueue/v1"
+	workerpb "go.temporal.io/api/worker/v1"
+	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"google.golang.org/protobuf/proto"
+)
+
+var HistoryHeartbeatDispatch = Scenario{Name: "history_heartbeat_dispatch", Once: true, Run: historyHeartbeatDispatch}
+
+func historyHeartbeatDispatch(ctx context.Context, env *Env) error {
+	side := os.Getenv("HISTORY_IMPL")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || (side != "go" && side != "rust") {
+		return fmt.Errorf("requires disposable Actions postgres")
+	}
+	logs, err := filepath.Glob(filepath.Join("../results", side, "*-matching-go.log"))
+	if err != nil || len(logs) != 1 {
+		return fmt.Errorf("expected one Go Matching log: %v %v", logs, err)
+	}
+	if _, err := chainSQL(ctx, "", `CREATE TABLE eval_whn_outbound (data bytea NOT NULL);
+CREATE FUNCTION eval_whn_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO eval_whn_outbound VALUES (NEW.data); RETURN NEW; END; $$;
+CREATE TRIGGER eval_whn_capture AFTER INSERT ON history_immediate_tasks
+FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); err != nil {
+		return err
+	}
+	for _, namespace := range []string{"whn-disabled", "whn-enabled"} {
+		peer, err := setupNamespace(ctx, env.Cluster, namespace, false)
+		if err != nil {
+			return err
+		}
+		defer peer.Close()
+		for _, capable := range []bool{false, true} {
+			if err := probeHeartbeatDelivery(ctx, peer, logs[0], capable); err != nil {
+				return fmt.Errorf("namespace=%s capable=%t: %w", namespace, capable, err)
+			}
+		}
+	}
+	return nil
+}
+
+func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool) error {
+	id := uuid.NewString()
+	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
+	api := env.Client.WorkflowService()
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	task, err := api.PollWorkflowTaskQueue(ctx, &ws.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace, Identity: id, WorkerInstanceKey: id, WorkerControlTaskQueue: control,
+		TaskQueue: &queuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Capabilities: &ws.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: capable},
+	})
+	if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || task.GetStartedEventId() != 3 || len(task.GetTaskToken()) == 0 {
+		return fmt.Errorf("ordinary poll: %v", err)
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	received := make(chan error, 1)
+	go func() {
+		received <- receiveHeartbeat(pollCtx, api, env.Namespace, control, task)
+	}()
+	if err := eventually(ctx, 5*time.Second, func() error {
+		log, err := os.ReadFile(logPath)
+		if err != nil || !bytes.Contains(log, []byte("WHN_POLL "+control+"\n")) {
+			return fmt.Errorf("no control poll at Matching: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	probe := resetWorkflow{env: env, id: id, queue: id}
+	eligible := env.Namespace == "whn-enabled" && capable
+	if err := probe.signal(ctx, run.GetRunID(), "first"); err != nil {
+		return err
+	}
+	if eligible {
+		select {
+		case err := <-received:
+			if err != nil {
+				return err
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("missing eligible heartbeat notification")
+		}
+	}
+	if err := probe.signal(ctx, run.GetRunID(), "second"); err != nil {
+		return err
+	}
+	select {
+	case err := <-received:
+		return fmt.Errorf("unexpected control poll completion: %v", err)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2500 * time.Millisecond):
+	}
+	cancel()
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		return err
+	}
+	sends := 0
+	for _, line := range strings.Split(string(log), "\n") {
+		if strings.HasPrefix(line, "WHN_SEND "+control+" ") {
+			var remaining int64
+			if _, err := fmt.Sscan(strings.TrimPrefix(line, "WHN_SEND "+control+" "), &remaining); err != nil || remaining < 700 || remaining > 2100 {
+				return fmt.Errorf("expected 2s namespace deadline at Matching: %s", line)
+			}
+			fmt.Println(line)
+			sends++
+		}
+	}
+	if (eligible && sends != 1) || (!eligible && sends != 0) {
+		return fmt.Errorf("eligible=%t Matching dispatches=%d", eligible, sends)
+	}
+	if _, err := api.RespondWorkflowTaskCompleted(ctx, &ws.RespondWorkflowTaskCompletedRequest{Namespace: env.Namespace, Identity: id, TaskToken: task.TaskToken}); err != nil {
+		return err
+	}
+	if err := probe.completeTask(ctx, run.GetRunID(), true); err != nil {
+		return err
+	}
+	events, err := probe.history(ctx, run.GetRunID())
+	if err != nil || len(events) != 10 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first" || events[5].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second" || events[9].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 9 {
+		return fmt.Errorf("unexpected buffered signal history length=%d: %v", len(events), err)
+	}
+	rows, err := chainSQL(ctx, id, `SELECT count(*) FROM eval_whn_outbound WHERE position(convert_to(:'wid','UTF8') IN data)>0;`)
+	if err != nil || rows != "0" {
+		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
+	}
+	fmt.Printf("namespace=%s capable=%t sends=%d signals=2 outbound=0\n", env.Namespace, capable, sends)
+	return nil
+}
+
+func receiveHeartbeat(ctx context.Context, api ws.WorkflowServiceClient, namespace, queue string, task *ws.PollWorkflowTaskQueueResponse) error {
+	response, err := api.PollNexusTaskQueue(ctx, &ws.PollNexusTaskQueueRequest{
+		Namespace: namespace, Identity: "whn", TaskQueue: &queuepb.TaskQueue{Name: queue, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
+	})
+	if err != nil {
+		return err
+	}
+	start := response.GetRequest().GetStartOperation()
+	var request workerservice.ExecuteCommandsRequest
+	if start.GetService() != "temporal.api.nexusservices.workerservice.v1.WorkerService" || start.GetOperation() != "ExecuteCommands" || proto.Unmarshal(start.GetPayload().GetData(), &request) != nil || len(request.Commands) != 1 {
+		return fmt.Errorf("invalid worker command envelope")
+	}
+	notice := request.Commands[0].GetWorkflowHeartbeatNotification()
+	if !proto.Equal(notice.GetExecution(), task.WorkflowExecution) || !bytes.Equal(notice.GetTaskToken(), task.TaskToken) {
+		return fmt.Errorf("heartbeat execution or token mismatch")
+	}
+	data, err := proto.Marshal(&workerservice.ExecuteCommandsResponse{Results: []*workerpb.WorkerCommandResult{{
+		Type: &workerpb.WorkerCommandResult_WorkflowHeartbeatNotification{WorkflowHeartbeatNotification: &workerpb.WorkflowHeartbeatNotificationResult{Outcome: workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_ACCEPTED}},
+	}}})
+	if err != nil {
+		return err
+	}
+	_, err = api.RespondNexusTaskCompleted(ctx, &ws.RespondNexusTaskCompletedRequest{
+		Namespace: namespace, Identity: "whn", TaskToken: response.TaskToken,
+		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
+			Variant: &nexuspb.StartOperationResponse_SyncSuccess{SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: &commonpb.Payload{Data: data, Metadata: map[string][]byte{"encoding": []byte("binary/protobuf")}}}},
+		}}},
+	})
+	return err
+}

@@ -1,0 +1,12 @@
+name: History heartbeat notification delivery probe
+on:
+  push:
+    branches: [t3/history-heartbeat-dispatch-run]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      heartbeat_dispatch: true
