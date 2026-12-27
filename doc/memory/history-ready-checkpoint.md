@@ -1,6 +1,6 @@
 # History readiness, queue checkpoints and buffered import
 
-The combined code and fixtures are b0d92a0a62efe377fb5092035fde6ff21c5ac877.
+The first buffered integration was b0d92a0a62efe377fb5092035fde6ff21c5ac877.
 Use pinned Go 6f1263af4e13f70502187053004d4680d582e043. The base is
 68ee3ba3c with the evidence from 429d54716. Global restore 52051290072
 passed 27 of 28 first attempts. The failed gap receiver passed unchanged
@@ -13,7 +13,7 @@ acquisition, replication starts concurrently with the five-second wait for
 both History health names. The wait does not gate RPC execution. The initial
 integration 50b5ecc3b failed Clippy in 52057461652. Removing the redundant
 default initializer in DescribeScheduleResponse was the only scheduler
-correction after that run.
+correction before the next run.
 
 The queue changes take only f668010b6, e68d754ba, 1e95e9efc, 94c1bdc04
 and d8b5e2fb3. Failed checkpoint writes use downward jitter with a 100 ms
@@ -26,3 +26,23 @@ The import merge includes c7008981b and its notes 5cc175a88. In isolated
 Rust retained three. Both exposed nodes 1, 3 and 4. Check the visible
 history, buffered signal and stable execution row separately from physical
 retry counts. See history-import.md for the event boundaries.
+
+## Corrected integration
+
+CI 52058816666 reached the dependent History crate and found another
+redundant default in CreateScheduleResponse. Removing just that line gave
+24dca246768458c93c130daa4f5c8bfd72f8a9ce. On that SHA:
+
+* 52060615021 job 160972543005 matched 200 generated sequences and
+  923 restarts using Rust-written state, including the two Rust checkpoint
+  controls and Go close window. Restart job 160972543309 also passed.
+* 52060642269 job 160972633177 ran queue_executors at debug level, one
+  iteration. All nine configurations passed. The original speculative
+  timeout assertion checked return within 20 s, without checking the returned
+  update error. See the independent stale completion regression for that gap.
+* 52060624638 and 52060632952 ran scheduler_once and scheduler_recurring
+  with history_trace=true and only History replaced. Each implementation
+  replayed one target at token 2 and three finite ALLOW_ALL targets at
+  token 4, respectively. Remaining actions reached zero in both cases.
+* 52060620146 passed all four buffered import swaps, 52060617404 passed
+  History compatibility and 52060646842 passed history_handoff.
