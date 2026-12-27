@@ -50,7 +50,7 @@ on:
       history_case:
         description: Focused History comparison (enable global_restore except for shard_control)
         type: choice
-        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_missing_initial, activity_failback_lost_sync]
+        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_missing_initial, activity_failback_lost_sync, activity_failback_missing_base]
         default: none
       reset_mysql:
         description: Use MySQL 8 for the global reset interruption matrix
@@ -499,7 +499,7 @@ jobs:
             if [[ '${{ inputs.history_case }}' == activity_failback* ]]; then
               export ACTIVITY_FAILBACK=true
               export FAILBACK_IMPLICIT="${{ inputs.history_case == 'activity_failback_implicit' }}"
-              export FAILBACK_TERMINAL="${{ inputs.history_case == 'activity_failback_terminal' || inputs.history_case == 'activity_failback_incremental' || inputs.history_case == 'activity_failback_outbound' || inputs.history_case == 'activity_failback_reconnect' }}"
+              export FAILBACK_TERMINAL="${{ inputs.history_case == 'activity_failback_terminal' || inputs.history_case == 'activity_failback_incremental' || inputs.history_case == 'activity_failback_missing_base' || inputs.history_case == 'activity_failback_outbound' || inputs.history_case == 'activity_failback_reconnect' }}"
               export FAILBACK_OUTBOUND="${{ inputs.history_case == 'activity_failback_outbound' || inputs.history_case == 'activity_failback_reconnect' }}"
               export FAILBACK_RECONNECT="${{ inputs.history_case == 'activity_failback_reconnect' }}"
               if [[ '${{ inputs.history_case }}' == activity_failback_predelivery || '${{ inputs.history_case }}' == activity_failback_lost_sync || '${{ inputs.history_case }}' == activity_failback_missing_initial || '${{ inputs.history_case }}' == activity_failback_receiver_crash ]]; then
@@ -507,7 +507,8 @@ jobs:
                 export FAILBACK_MISSING_INITIAL="${{ inputs.history_case == 'activity_failback_missing_initial' || inputs.history_case == 'activity_failback_lost_sync' }}"
                 export FAILBACK_LOST_SYNC="${{ inputs.history_case == 'activity_failback_lost_sync' }}"
               fi
-              export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
+              export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' || inputs.history_case == 'activity_failback_missing_base' }}"
+              export FAILBACK_MISSING_BASE="${{ inputs.history_case == 'activity_failback_missing_base' }}"
               if [[ ( '${{ inputs.history_case }}' == activity_failback || '${{ inputs.history_case }}' == activity_failback_lost_sync || '${{ inputs.history_case }}' == activity_failback_missing_initial || '${{ inputs.history_case }}' == activity_failback_receiver_crash ) && "$RESTORE_RUST_PEERS" == receiver ]]; then
                 export RESTORE_RUST_PEERS=receiver-reverse
               fi

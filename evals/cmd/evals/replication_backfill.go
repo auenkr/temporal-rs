@@ -32,6 +32,9 @@ import (
 type gapRelay struct {
 	outbound          *outboundActivityTrace
 	activityReplay    atomic.Bool
+	missingBase       atomic.Bool
+	gapSyncs          atomic.Int32
+	gapVerified       atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
 	dlqReads          atomic.Int32
@@ -101,13 +104,22 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
-	if r.outbound != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
+	gap := os.Getenv("FAILBACK_MISSING_BASE") == "true"
+	if (r.outbound != nil || gap) && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
 		req := new(adminservice.SyncWorkflowStateRequest)
 		if err := down.RecvMsg(req); err != nil {
 			return err
 		}
 		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
-		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
+		if gap && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "delta-") {
+			m := resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes()
+			base := req.GetVersionedTransition()
+			fmt.Printf("gap sync run=%s target=%d base=%v replyBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, base, m.GetExclusiveStartVersionedTransition(), err)
+			if r.gapSyncs.Add(1) != 1 || req.TargetClusterId != 2 || base.GetTransitionCount() != 1 || !proto.Equal(base, m.GetExclusiveStartVersionedTransition()) {
+				return status.Error(codes.InvalidArgument, "unexpected gap repair")
+			}
+		}
+		if r.outbound != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
 			if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" {
 				a := resp.GetVersionedTransitionArtifact()
 				snapshot := a.GetSyncWorkflowStateSnapshotAttributes().GetState()
@@ -337,7 +349,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" && resp.GetMessages() != nil {
 			batch := resp.GetMessages()
+			var omit *replicationspb.ReplicationTask
 			for _, task := range batch.ReplicationTasks {
+				if gap && strings.HasPrefix(task.GetVerifyVersionedTransitionTaskAttributes().GetWorkflowId(), "delta-") {
+					r.gapVerified.Store(true)
+					return fmt.Errorf("unexpected verification for missing base")
+				}
 				a := task.GetSyncVersionedTransitionTaskAttributes()
 				if strings.HasPrefix(a.GetWorkflowId(), "delta-") && !a.GetVersionedTransitionArtifact().GetIsFirstSync() {
 					m := a.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes()
@@ -346,6 +363,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						return fmt.Errorf("unexpected activity mutation base=%d task=%v", base, task.GetVersionedTransition())
 					}
 					activityUpdates = append(activityUpdates, proto.Clone(task).(*replicationspb.ReplicationTask))
+					if gap && base == 1 {
+						omit = task
+					}
 					fmt.Printf("incremental run=%s task=%d base=%d next=%d nodes=%d\n", a.RunId, task.SourceTaskId, base, base+1, len(m.GetStateMutation().GetUpdatedChasmNodes()))
 				}
 				if strings.HasPrefix(a.GetWorkflowId(), "barrier-") && a.GetVersionedTransitionArtifact().GetIsFirstSync() {
@@ -357,6 +377,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					fmt.Printf("replay terminal task=%d stale heartbeat=%d before same-shard barrier=%d\n", last.SourceTaskId, old.SourceTaskId, task.SourceTaskId)
 					break
 				}
+			}
+			if omit != nil {
+				kept := batch.ReplicationTasks[:0]
+				for _, task := range batch.ReplicationTasks {
+					if task != omit {
+						kept = append(kept, task)
+					}
+				}
+				batch.ReplicationTasks = kept
+				fmt.Printf("withheld transition 2 task=%d watermark=%d\n", omit.SourceTaskId, batch.ExclusiveHighWatermark)
+				r.missingBase.Store(true)
 			}
 		}
 		if batch := resp.GetMessages(); batch != nil && r.release != nil {

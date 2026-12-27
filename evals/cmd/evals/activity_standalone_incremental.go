@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/dgryski/go-farm"
@@ -24,6 +26,7 @@ type incrementalActivity struct {
 func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name string, t *wf.PollActivityTaskQueueResponse, held *failoverActivity) error {
 	q := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: t.ActivityId, RunId: t.ActivityRunId, IncludeHeartbeatDetails: true}
 	run := uuid.MustParse(t.ActivityRunId)
+	gap := os.Getenv("FAILBACK_MISSING_BASE") == "true" && strings.HasPrefix(t.ActivityId, "delta-")
 	for count := 1; count <= 2; count++ {
 		prior, err := standaloneRows(ctx, "global_"+standby.name, run)
 		if err != nil {
@@ -36,6 +39,21 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 		source, err := active.workflow.DescribeActivityExecution(ctx, q)
 		if err != nil || source.GetInfo().GetLastHeartbeatTime() == nil || !proto.Equal(source.GetInfo().GetHeartbeatDetails(), p) || int(source.GetInfo().GetTotalHeartbeatCount()) != count {
 			return fmt.Errorf("source heartbeat %d: %v %v", count, source, err)
+		}
+		if gap && count == 1 {
+			if err := awaitRestore(ctx, "withheld intermediate mutation", func(context.Context) error {
+				if !standby.activityRelay.missingBase.Load() {
+					return fmt.Errorf("waiting for mutation 2")
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			rows, err := standaloneRows(ctx, "global_standby", run)
+			if err != nil || rows != prior {
+				return fmt.Errorf("receiver changed before gap: %v", err)
+			}
+			continue
 		}
 		if err := awaitRestore(ctx, "durable incremental heartbeat", func(ctx context.Context) error {
 			d, err := standby.workflow.DescribeActivityExecution(ctx, q)
@@ -52,6 +70,9 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 		fmt.Printf("durable heartbeat run=%s count=%d\n", run, count)
+		if gap && (standby.activityRelay.gapSyncs.Load() != 1 || standby.activityRelay.gapVerified.Load()) {
+			return fmt.Errorf("missing direct gap recovery")
+		}
 		if active.outbound != nil {
 			if err := active.outbound.acked(ctx, t, count+1); err != nil {
 				return err
