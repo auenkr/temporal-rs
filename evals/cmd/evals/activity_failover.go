@@ -27,8 +27,8 @@ import (
 )
 
 func activityFailover(ctx context.Context, active, standby *restoreCluster, name string) error {
-	direct:=active.address=="127.0.0.1:7233" && standby.relayAddress==""
-	relayed:=os.Getenv("FAILBACK_INCREMENTAL")=="true" && standby.activityRelay!=nil && standby.activityRelay.source==active.conn && active.conn.Target()=="127.0.0.1:7233" && active.address==standby.relayAddress
+	direct := active.address == "127.0.0.1:7233" && standby.relayAddress == ""
+	relayed := os.Getenv("FAILBACK_INCREMENTAL") == "true" && standby.activityRelay != nil && standby.activityRelay.source == active.conn && active.conn.Target() == "127.0.0.1:7233" && active.address == standby.relayAddress
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PLUGIN") != "postgres12" || (!direct && !relayed) || standby.address != "127.0.0.1:8233" || active.name != "active" || standby.name != "standby" {
 		return fmt.Errorf("requires isolated Actions global_active and global_standby clusters")
 	}
