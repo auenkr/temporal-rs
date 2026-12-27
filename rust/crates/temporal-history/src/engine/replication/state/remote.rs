@@ -146,6 +146,9 @@ impl WorkflowApi {
         let last = version_history::last_item(&history)?;
         let successor = info.first_execution_run_id != execution.run_id;
         let linked = !info.new_execution_run_id.is_empty();
+        if !info.successor_run_id.is_empty() && info.successor_run_id != info.new_execution_run_id {
+            return Err(Error::NotPorted("unsupported snapshot successor identity"));
+        }
         let chain =
             linked || successor || execution.status() == WorkflowExecutionStatus::ContinuedAsNew;
         if chain
@@ -318,18 +321,14 @@ impl WorkflowApi {
         } else {
             let time = crate::time::time_value(execution.start_time.as_ref());
             let settings = (self.settings)(&info.namespace_id);
-            let (mut rebuilt, mode, previous_version) = if successor {
-                let mut prior = WorkflowKeyRequest {
+            let mut rebuilt = if successor {
+                let prior = WorkflowKeyRequest {
                     shard_id: shard.shard_id(),
                     namespace_id: info.namespace_id.clone(),
                     workflow_id: info.workflow_id.clone(),
-                    run_id: String::new(),
+                    run_id: start.continued_execution_run_id.clone(),
                     archetype_id: workflow_archetype_id(),
                 };
-                prior.run_id = shard.get_current_execution(prior.clone()).await?.run_id;
-                if prior.run_id != start.continued_execution_run_id {
-                    return Err(Error::unavailable("snapshot predecessor is not current"));
-                }
                 let record = shard.get_workflow_execution(prior).await?;
                 let predecessor = MutableState::from_record(
                     shard.clone(),
@@ -361,26 +360,23 @@ impl WorkflowApi {
                         "snapshot predecessor link mismatch",
                     ));
                 }
-                (
-                    predecessor.next_run_in_chain(&execution.run_id, time),
-                    CreateWorkflowMode::UpdateCurrent,
-                    version,
-                )
+                predecessor.next_run_in_chain(&execution.run_id, time)
             } else {
-                (
-                    MutableState::new(
-                        shard.clone(),
-                        settings,
-                        namespace,
-                        &info.workflow_id,
-                        &execution.run_id,
-                        time,
-                    ),
-                    CreateWorkflowMode::BrandNew,
-                    0,
+                MutableState::new(
+                    shard.clone(),
+                    settings,
+                    namespace,
+                    &info.workflow_id,
+                    &execution.run_id,
+                    time,
                 )
             };
-            let previous_run_id = start.continued_execution_run_id.clone();
+            // A closed predecessor must never resurrect a missing current execution.
+            let mode = if linked {
+                CreateWorkflowMode::BypassCurrent
+            } else {
+                CreateWorkflowMode::BrandNew
+            };
             rebuilt.provide_own_namespace()?;
             rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
@@ -389,8 +385,8 @@ impl WorkflowApi {
                 shard.as_ref(),
                 Write::Create {
                     mode,
-                    previous_run_id,
-                    previous_last_write_version: previous_version,
+                    previous_run_id: String::new(),
+                    previous_last_write_version: 0,
                     check_run_already_exists: true,
                 },
                 TransactionPolicy::Passive,

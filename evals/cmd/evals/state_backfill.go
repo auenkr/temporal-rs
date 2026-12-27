@@ -206,8 +206,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if err := send(item.state); err != nil {
 					return fmt.Errorf("%s run %d: %w", kind, index, err)
 				}
-				if index > 0 {
-					superseded[chain[index-1].run.RunId] = true
+				if index == 0 {
+					superseded[item.run.RunId] = true
+					_, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: item.run.WorkflowId}})
+					if status.Code(err) != codes.NotFound {
+						return fmt.Errorf("%s linked predecessor unexpectedly current: %v", kind, err)
+					}
 				}
 				if err := verify(item.run, item.events, 1); err != nil {
 					return err
