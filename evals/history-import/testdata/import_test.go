@@ -1261,9 +1261,25 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 	defer conn.Close()
 	host, ns = historyservice.NewHistoryServiceClient(conn), desc.NamespaceInfo.Id
 	database, target = "global_standby", tied
+	standbyPID := standby.peers[0].Process.Pid
 	deliver := func(ctx context.Context, blob *commonpb.DataBlob) error {
-		_, err := host.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob})
-		return err
+		var remote peer.Peer
+		_, err := host.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob}, grpc.Peer(&remote))
+		if err != nil {
+			return err
+		}
+		if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:8234" {
+			t.Fatalf("unexpected ReplicateEventsV2 peer %v", remote.Addr)
+		}
+		binary, err := verifiedExecutable(standbyPID, second)
+		check(err)
+		listeners, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :8234").CombinedOutput()
+		check(err)
+		if bytes.Count(listeners, []byte("pid=")) != 1 || !bytes.Contains(listeners, []byte(fmt.Sprintf("pid=%d,", standbyPID))) {
+			t.Fatalf("unexpected standby listener for pid=%d: %s", standbyPID, listeners)
+		}
+		t.Logf("ReplicateEventsV2 OK standby=%s peer=%s pid=%d binary=%s", second, remote.Addr, standbyPID, binary)
+		return nil
 	}
 	check(awaitRestore(ctx, "passive start", func(ctx context.Context) error { return deliver(ctx, loser.HistoryBatches[0]) }))
 	check(deliver(ctx, loser.HistoryBatches[1]))
