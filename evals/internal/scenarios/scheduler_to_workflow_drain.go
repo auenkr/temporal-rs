@@ -2,7 +2,9 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -11,6 +13,8 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
@@ -22,6 +26,23 @@ import (
 )
 
 const drainRunTimeout = 60 * time.Second
+
+func duplicateTermination() bool {
+	return os.Getenv("SCHEDULER_DUPLICATE_TERMINATION") == "true"
+}
+
+func blockerHistory(ctx context.Context, env *Env, run client.WorkflowRun) (*historypb.History, error) {
+	events := env.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	history := &historypb.History{}
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			return nil, err
+		}
+		history.Events = append(history.Events, event)
+	}
+	return history, nil
+}
 
 func SchedulerToWorkflowDrain(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_to_workflow_drain")
@@ -95,10 +116,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	var deadline time.Time
 	deliveryWait := 30 * time.Second
 	terminationReason := "terminated blocker " + block.RunId
+	terminate := func() error {
+		return env.Client.TerminateWorkflow(ctx, block.WorkflowId, block.RunId, terminationReason, "termination details", block.RunId)
+	}
 	switch outcome {
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
 		failure = &failurepb.Failure{Message: "operation terminated", FailureInfo: &failurepb.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failurepb.TerminatedFailureInfo{}}}
-		if err := env.Client.TerminateWorkflow(ctx, block.WorkflowId, block.RunId, terminationReason, "termination details", block.RunId); err != nil {
+		if err := terminate(); err != nil {
 			return fmt.Errorf("terminate blocker: %w", err)
 		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
@@ -210,6 +234,44 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return err
 	}
 	fmt.Printf("reverse recorded blocker=%s outcome=%s closed=%v deferred=2\n", done.RunId, outcome, done.Completed.CloseTime)
+	var terminal *historypb.History
+	var delivered *callbackpb.CallbackState
+	if duplicateTermination() {
+		terminal, err = blockerHistory(ctx, env, w)
+		if err != nil || len(terminal.Events) == 0 || !proto.Equal(terminal.Events[len(terminal.Events)-1], closeEvent) {
+			return fmt.Errorf("missing terminal history: %v", err)
+		}
+		delivered, err = drainCallback(ctx, ns, w)
+		if err != nil {
+			return err
+		}
+		if err := verifySuccess(delivered, 1); err != nil {
+			return err
+		}
+	}
+	checkReplay := func(phase string, targets int) error {
+		if terminal == nil {
+			return nil
+		}
+		rejected := terminate()
+		var missing *serviceerror.NotFound
+		if !errors.As(rejected, &missing) || missing.Message != "workflow execution already completed" {
+			return fmt.Errorf("%s duplicate termination: %T %v", phase, rejected, rejected)
+		}
+		current, err := blockerHistory(ctx, env, w)
+		if err != nil || !proto.Equal(current, terminal) {
+			return fmt.Errorf("%s blocker history changed: %v", phase, err)
+		}
+		callback, err := drainCallback(ctx, ns, w)
+		if err != nil || !proto.Equal(callback, delivered) {
+			return fmt.Errorf("%s callback changed: %v", phase, err)
+		}
+		if err := schedulerTargetCount(ctx, ns, id, targets); err != nil {
+			return err
+		}
+		fmt.Printf("duplicate termination %s: %T %v unchanged events=%d attempt=%d targets=%d\n", phase, rejected, rejected, len(current.Events), callback.Attempt, targets)
+		return nil
+	}
 
 	for n, start := range i.BufferedStarts[1:] {
 		// Pinned V1 defaults to the version before MigrationHandoffFixes.
@@ -232,7 +294,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			if err := awaitWatcher(ctx, env, wid, target); err != nil {
 				return err
 			}
+			if err := checkReplay("before-handback", 1); err != nil {
+				return err
+			}
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			if err := checkReplay("after-handback", 1); err != nil {
 				return err
 			}
 			if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
@@ -251,6 +319,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 		fmt.Printf("reverse drained ordinal=%d target=%s run=%s\n", n+1, target, rid)
+	}
+	if err := checkReplay("after-drain", 2); err != nil {
+		return err
 	}
 	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 		return fmt.Errorf("legacy changed %s %v", current, err)

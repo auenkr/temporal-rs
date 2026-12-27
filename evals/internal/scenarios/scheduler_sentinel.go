@@ -85,6 +85,9 @@ func schedulerScenario(original, name string) Scenario {
 			return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED)
 		}
 		if name == "scheduler_to_workflow_drain" {
+			if duplicateTermination() {
+				return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+			}
 			for _, outcome := range []enumspb.WorkflowExecutionStatus{
 				enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
