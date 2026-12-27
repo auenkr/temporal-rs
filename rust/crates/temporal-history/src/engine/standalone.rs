@@ -228,8 +228,7 @@ impl WorkflowApi {
                 "missing standalone activity start fields",
             ));
         }
-        if !start.request_eager_execution
-            || !start.completion_callbacks.is_empty()
+        if !start.completion_callbacks.is_empty()
             || !start.links.is_empty()
             || start
                 .start_delay
@@ -239,7 +238,7 @@ impl WorkflowApi {
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
         {
             return Err(Error::NotPorted(
-                "standalone activity requires immediate eager dispatch without callbacks, links or heartbeat timer",
+                "standalone activity requires immediate dispatch without callbacks, links or heartbeat timer",
             ));
         }
         let pointer = self
@@ -318,7 +317,7 @@ impl WorkflowApi {
         Ok(wf::StartActivityExecutionResponse {
             run_id,
             started: true,
-            eager_activity_task: Some(task),
+            eager_activity_task: task,
             ..Default::default()
         })
     }
