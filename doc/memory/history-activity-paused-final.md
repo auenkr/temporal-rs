@@ -26,3 +26,15 @@ attempt resets, nonretryable failures, timeout handling and stamp overrides.
 `t3/history-activity-paused-final-limits` builds on `da25e881`. CI deferred
 pending parent `52067981836`. Reconcile parent findings first, then use only
 this tip for one shared build and three isolated pairs, not separate dispatches.
+
+## Retry-stamp dependency check
+
+Coordinator confirmed four-pair run `52067240680` passed on `2f4296fd`
+including enabled retry stamps. The separate three-pair failure-limit workflow
+uses `config/activity-failure-limits.yaml` for all three selectors. Neither
+the file nor the runner enables `system.enableActivityRetryStampIncrement`.
+Pinned Go and Rust default to false; the paused comparison checks attempts,
+retention and history, not an enabled stamp increment. The stamp pick is
+therefore intentionally absent, not required for these cases. For a future
+enabled variant include `48063ca8`, retaining both settings groups in the
+History factory. Parent run `52067981836` is still pending; no dispatch.
