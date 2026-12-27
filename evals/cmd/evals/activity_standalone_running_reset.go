@@ -24,7 +24,8 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	clear := strings.HasSuffix(outcome, "-clear")
 	success := strings.HasPrefix(outcome, "reset-success-")
 	canceling := strings.HasPrefix(outcome, "reset-cancel-")
-	timeout := strings.HasPrefix(outcome, "reset-timeout-")
+	heartbeatExpiry := strings.HasPrefix(outcome, "reset-heartbeat-")
+	timeout := heartbeatExpiry || strings.HasPrefix(outcome, "reset-timeout-")
 	client := cell.workflow
 	db := &workerCluster{restoreCluster: cell}
 	run := uuid.MustParse(first.ActivityRunId)
@@ -111,6 +112,16 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if _, err := client.ResetActivityExecution(ctx, other); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "cannot reset an activity with a pending reset" {
 		return fmt.Errorf("competing reset: %v", err)
 	}
+	poll := &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, TaskQueue: req.TaskQueue, Identity: req.Identity}
+	previousDue := checkpoint.Add(req.HeartbeatTimeout.AsDuration())
+	if heartbeatExpiry {
+		if err := quietRetry(ctx, client, poll, 5*time.Second); err != nil {
+			return err
+		}
+		if !time.Now().Before(previousDue) {
+			return fmt.Errorf("missed heartbeat renewal before %s", previousDue)
+		}
+	}
 	latest := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("yield checkpoint")}}
 	if err := beat(latest, true, false); err != nil {
 		return err
@@ -118,9 +129,22 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
 		return err
 	}
-	poll := &wf.PollActivityTaskQueueRequest{Namespace: req.Namespace, TaskQueue: req.TaskQueue, Identity: req.Identity}
-	if err := quietRetry(ctx, client, poll, 3*time.Second); err != nil {
+	quiet := 3 * time.Second
+	if heartbeatExpiry {
+		quiet = time.Until(previousDue.Add(2 * time.Second))
+	}
+	if err := quietRetry(ctx, client, poll, quiet); err != nil {
 		return err
+	}
+	if heartbeatExpiry {
+		renewed := checkpoint
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
+			return err
+		}
+		if !checkpoint.Equal(renewed) || !renewed.Before(previousDue) {
+			return fmt.Errorf("unexpected renewal %s checkpoint %s previous deadline %s", renewed, checkpoint, previousDue)
+		}
+		fmt.Printf("stale heartbeat deadline=%s renewed=%s still started\n", previousDue, renewed)
 	}
 	if success || canceling {
 		count := int64(2)
@@ -203,6 +227,9 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	}
 	if timeout {
 		before = first.StartedTime.AsTime().Add(req.StartToCloseTimeout.AsDuration())
+		if heartbeatExpiry {
+			before = checkpoint.Add(req.HeartbeatTimeout.AsDuration())
+		}
 		if !time.Now().Before(before) {
 			return fmt.Errorf("missed original attempt deadline %s", before)
 		}
@@ -237,7 +264,11 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	}
 	if timeout {
 		info, err := client.DescribeActivityExecution(ctx, desc)
-		want := &failure.Failure{Message: "activity StartToClose timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_START_TO_CLOSE}}}
+		kind := enums.TIMEOUT_TYPE_START_TO_CLOSE
+		if heartbeatExpiry {
+			kind = enums.TIMEOUT_TYPE_HEARTBEAT
+		}
+		want := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
 		if err != nil || !proto.Equal(info.GetInfo().GetLastFailure(), want) || !info.GetInfo().GetLastAttemptCompleteTime().AsTime().Equal(dispatch) || (!clear && !info.GetInfo().GetLastHeartbeatTime().AsTime().Equal(checkpoint)) {
 			return fmt.Errorf("natural reset timeout state %v: %v", info, err)
 		}

@@ -663,18 +663,21 @@ impl MutableState {
                     if root.eager_execution_accepted
                         && attempt.started_time.is_some()
                         && attempt.complete_time.is_none()
-                        && !matches!(
-                            self.chasm_nodes[""].metadata.attributes.as_ref(),
-                            Some(Attributes::ComponentAttributes(attrs))
-                                if attrs.pure_tasks.iter().any(|task| task.type_id == start_timer())
-                        )
                     {
-                        self.schedule_standalone_timer(
-                            start_timer(),
-                            time_value(attempt.started_time.as_ref()),
-                            root.start_to_close_timeout,
-                            attempt.stamp,
-                        )?;
+                        let started = time_value(attempt.started_time.as_ref());
+                        let heartbeat = started.max(time_value(info.last_heartbeat_time.as_ref()));
+                        for (kind, base, timeout) in [
+                            (start_timer(), started, root.start_to_close_timeout),
+                            (heartbeat_timer(), heartbeat, root.heartbeat_timeout),
+                        ] {
+                            if !matches!(
+                                self.chasm_nodes[""].metadata.attributes.as_ref(),
+                                Some(Attributes::ComponentAttributes(attrs))
+                                    if attrs.pure_tasks.iter().any(|task| task.type_id == kind)
+                            ) {
+                                self.schedule_standalone_timer(kind, base, timeout, attempt.stamp)?;
+                            }
+                        }
                     }
                     root.status = Phase::ResetRequested as i32;
                     root.reset_should_clear_heartbeat = req.reset_heartbeat;
@@ -779,10 +782,11 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                if root
-                    .retry_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.maximum_attempts == 1)
+                if root.status() == Phase::ResetRequested
+                    || root
+                        .retry_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.maximum_attempts == 1)
                 {
                     self.schedule_standalone_timer(
                         heartbeat_timer(),

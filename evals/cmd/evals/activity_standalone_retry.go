@@ -120,6 +120,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	outcome := os.Getenv("RETRY_OUTCOME")
 	if strings.HasPrefix(outcome, "reset-timeout-") {
 		req.StartToCloseTimeout = durationpb.New(25 * time.Second)
+	} else if strings.HasPrefix(outcome, "reset-heartbeat-") {
+		req.HeartbeatTimeout = durationpb.New(25 * time.Second)
 	}
 	var first *wf.PollActivityTaskQueueResponse
 	if err := awaitRestore(ctx, "eager attempt 1", func(call context.Context) error {
@@ -136,7 +138,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	db := &workerCluster{restoreCluster: cell}
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
 	switch outcome {
-	case "reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear", "reset-timeout-retain", "reset-timeout-clear":
+	case "reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear",
+		"reset-timeout-retain", "reset-timeout-clear", "reset-heartbeat-retain", "reset-heartbeat-clear":
 		return runningReset(ctx, cell, req, first, desc, outcome)
 	}
 	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}

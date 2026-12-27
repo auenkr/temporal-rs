@@ -8,7 +8,7 @@ use temporal_proto::temporal::api::failure::v1::{
 use temporal_proto::temporal::api::workflowservice::v1::StartActivityExecutionRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
-fn eager_attempt(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+fn eager_attempt(timeout: Duration, heartbeat: Duration) -> (MutableState, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
     let mut state = MutableState::new(
         shard.clone(),
@@ -24,6 +24,7 @@ fn eager_attempt(timeout: Duration) -> (MutableState, Arc<TestShard>) {
             request_eager_execution: true,
             schedule_to_close_timeout: Some(to_proto_duration(timeout)),
             start_to_close_timeout: Some(to_proto_duration(Duration::MINUTE)),
+            heartbeat_timeout: Some(to_proto_duration(heartbeat)),
             retry_policy: Some(RetryPolicy {
                 initial_interval: Some(to_proto_duration(Duration::SECOND)),
                 maximum_interval: Some(to_proto_duration(Duration::SECOND)),
@@ -38,7 +39,7 @@ fn eager_attempt(timeout: Duration) -> (MutableState, Arc<TestShard>) {
 
 #[test]
 fn pending_reset_uses_original_attempt_deadline_once() {
-    let (mut state, shard) = eager_attempt(Duration::HOUR);
+    let (mut state, shard) = eager_attempt(Duration::HOUR, Duration::ZERO);
     shard.seconds.store(15, Ordering::SeqCst);
     state
         .apply_standalone(&Token::default(), Update::Reset(Default::default()))
@@ -54,8 +55,33 @@ fn pending_reset_uses_original_attempt_deadline_once() {
     assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
 }
 
+#[test]
+fn pending_reset_heartbeat_renewal_fences_old_deadlines() {
+    let (mut state, shard) = eager_attempt(Duration::HOUR, Duration::SECOND * 20);
+    let token = Token::default();
+    shard.seconds.store(5, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Heartbeat(None))
+        .unwrap();
+    shard.seconds.store(10, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Reset(Default::default()))
+        .unwrap();
+    shard.seconds.store(15, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Heartbeat(None))
+        .unwrap();
+    for seconds in [20, 25, 30, 35, 60] {
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(seconds);
+        assert_eq!(state.expire_standalone(fire).unwrap(), seconds == 35);
+    }
+    assert!(state.standalone_valid(2).unwrap());
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+}
+
 fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
-    let (mut state, shard) = eager_attempt(timeout);
+    let (mut state, shard) = eager_attempt(timeout, Duration::ZERO);
     let failure = Failure {
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo {
