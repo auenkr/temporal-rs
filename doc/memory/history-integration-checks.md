@@ -161,3 +161,53 @@ The combined eager candidate uses the same Rust tree as f25e61111.
 The shared activity failback harness retains delayed readiness and
 post-failback reads separately from the implicit-run selector. Keep the
 original session tests. Scope and exclusions are in history-standalone-create.md.
+
+## Integrated History evidence after membership changes
+
+* 3f5351a42 full CI 52096470552 and restart 52096532178 passed.
+  99a902ead passed 52099500435, implicit failback 52099506756 and
+  52099504070 with 80 successful Nexus calls across four directions.
+  46fc3055a passed 52099776717 during promotion.
+* f844f382e CI 52100792382 and snapshot 52100505958 passed, including
+  both owners across baseline, restart and promotion. The existing
+  located lease path already returned task_not_found for a closed
+  workflow. Keep its release on stale task mismatch. Only the activity
+  completion path needed the ahead-of-history error.
+* Preserve readiness failure 52100505878 job 161100094257. After
+  the native acknowledgement at 11:42:24 UTC, artifact 17974066026
+  shows the old standby peers stopped by 11:42:25.711. At 11:42:25.802
+  the Go Frontend fetched bootstrap addresses 7933, 7934, 7939 and
+  7935. Ringpop exhausted its join at 11:43:25.634. This preceded the
+  new History launch, as restoreCluster.start waits for Frontend
+  readiness first. The final port 8233 refusal followed the exit.
+  Do not infer a Rust acknowledgement failure. The same check passed
+  at 0d2b055c8 in 52101686433. No deadline or retry changes.
+* 0d2b055c8 passed scheduler deletion guards 52101734553 and strict
+  lost-reply replay 52101737702. 52101741676 stopped at gofmt on
+  scenarios.go. Actions 52104430006 produced 381afcac3 with only
+  that formatting change.
+* b7d7e88d9 ran 52105024240 with separate before/after demotion
+  cells and both ownership directions. All eight passed. The
+  before case brackets the one completion with two same-shard probes.
+  The after case waits for evidence of demotion before spending the
+  token. 52105079106 passed terminal failback. Direct ID reuse
+  52105968246 passed on aff08d2d3.
+* 7caa31420 received Go activity transitions 1 to 2 to 3 to 4 on
+  both legs of 52108118414. Rust job 161124577547, artifact 17976430037,
+  logged duplicate 4 and stale 2 against current 4 at 12:31:24.032
+  and .033 UTC. Execution 01a2b77b-e823-77a5-a581-412688a643a0
+  retained both database records across replay, promotion and return.
+  The Go job established externally visible preservation only.
+  Separate 52108123201 verified both token issuers, successful,
+  failed and canceled results, exact NotFound replays and six outcomes
+  on returning Go per leg.
+* 64a6a9a5f adds only the public scheduler reuse fixture and notes.
+  52108908130 passed with Go Frontend and only History swapped.
+  Before reuse the public NotFound differed from the internal
+  FailedPrecondition. After reuse the old delete closed the replacement.
+  The concurrent runs both observed the latter ordering. Preserve both
+  legal outcomes and their SQL assertions. 52108874902 import,
+  52108874877 archival, 52108874908 demotion and 52108875037 readiness
+  also passed on this revision.
+
+Full CI passed 52104519758 on 381afcac3 and 52105083659 on b7d7e88d9.
