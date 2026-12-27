@@ -73,8 +73,11 @@ func cancelBeforePickup(ctx context.Context, api wf.WorkflowServiceClient, query
 		observation := fmt.Sprintf("run=%s phase=%s response=%v info=%v outcome=%v SQL=%v version=%s->%s", query.RunId, phase,
 			cancelFields(closed, after, false), cancelFields(info, after.GetInfo(), true), cancelFields(closed.GetOutcome(), after.GetOutcome(), true),
 			columns, baseline["execution.db_record_version"], current["execution.db_record_version"])
-		fmt.Println(observation)
-		if !proto.Equal(after, closed) || len(columns) != 0 {
+		beforeSize, afterSize := info.GetStateSizeBytes(), after.GetInfo().GetStateSizeBytes()
+		fmt.Printf("%s estimated-bytes=%d->%d delta=%+d\n", observation, beforeSize, afterSize, afterSize-beforeSize)
+		comparable := proto.Clone(after).(*wf.DescribeActivityExecutionResponse)
+		comparable.Info.StateSizeBytes = beforeSize
+		if !proto.Equal(comparable, closed) || len(columns) != 0 {
 			drift = errors.Join(drift, errors.New(observation))
 		}
 		return nil

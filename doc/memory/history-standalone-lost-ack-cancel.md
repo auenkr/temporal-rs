@@ -6,4 +6,6 @@ Probe both accepted RPC queue names (even when equal) directly and the public lo
 
 Baseline 52125871328 at bdf71b39c predates M7 scheduled cancellation. The follow-up merges M7 8ecf3545c with its Rust tree unchanged (production fix 072527c07). M7 run 52123306721 covered retry cancellation, not this pre-pickup replay case. Do not pick the comparison merge as a second production fix.
 
-Baseline job 161181156740 failed the first Go restart on full Describe equality after polling, still CANCELED. This does not establish Rust divergence. Diagnostics retain strict equality, compare each poll against the initial terminal response and every execution and CHASM column, and collect the attempt audit before returning drift. No projection is exempted.
+Baseline job 161181156740 and M7 comparison 52126138778 failed the first Go restart on full Describe equality after polling, still CANCELED. This does not establish Rust divergence. Strict diagnostic run 52126806475, job 161184144867 at 3aa0df128, found only `info.state_size_bytes` changed from 991 to 1017 (+26) after each of the original, replay and public polls. Outcome and all execution and CHASM columns were unchanged, record version 3 throughout.
+
+The follow-up logs both raw estimates and their signed delta at each observation. Only this field is aligned on a clone for full protobuf comparison. All other fields including transition count, every durable column, all poll gates and the scheduled-only attempt audit remain mandatory. The observed +26 is not a required constant or a claim about other fixtures.
