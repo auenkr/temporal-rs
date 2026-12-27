@@ -2,6 +2,10 @@ set -euo pipefail
 
 [[ ${GITHUB_ACTIONS:-} == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 5432 && $SQL_USER == temporal ]]
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
+if (( $# != 1 )); then
+  echo 'Expected exactly one shared activity mode' >&2
+  exit 2
+fi
 mode=$1
 unset EVALS_RETRY_STAMP
 export DYNAMIC_CONFIG=config/matrix.yaml
