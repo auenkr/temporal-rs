@@ -14,6 +14,7 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm/lib/activity"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -33,6 +34,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	}
 	run := uuid.MustParse(start.RunId)
 	due := task.StartedTime.AsTime().Add(interval)
+	visibility := due.Add(time.Millisecond).Truncate(time.Millisecond)
 	query := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: start.RunId, IncludeOutcome: true}
 	if err := awaitRestore(ctx, "replicated running attempt", func(ctx context.Context) error {
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
@@ -60,7 +62,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 			return err
 		}
 		fmt.Printf("passive timer %v due=%s\n", &timer, due)
-		if timer.TaskType == serverenums.TASK_TYPE_CHASM_PURE && timer.NamespaceId == namespaceID && timer.WorkflowId == id && timer.RunId == start.RunId && timer.VisibilityTime.AsTime().UnixMilli() == due.UnixMilli() {
+		if timer.TaskType == serverenums.TASK_TYPE_CHASM_PURE && timer.GetChasmTaskInfo().GetArchetypeId() == activity.ArchetypeID && timer.NamespaceId == namespaceID && timer.WorkflowId == id && timer.RunId == start.RunId && timer.VisibilityTime.AsTime().Equal(visibility) {
 			matched++
 		}
 	}
