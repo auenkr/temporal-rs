@@ -40,7 +40,7 @@ mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
 if [[ ${1:-} == overdue_poll ]]; then
-  printf '\nmatching.numTaskqueueReadPartitions:\n  - value: 1\nmatching.numTaskqueueWritePartitions:\n  - value: 1\n' >> "$dir/config.yaml"
+  printf '\nmatching.numTaskqueueReadPartitions:\n  - value: 1\nmatching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.longPollExpirationInterval:\n  - value: 5s\n' >> "$dir/config.yaml"
   export DYNAMIC_CONFIG="$dir/config.yaml"
 fi
 if [[ ${1:-} == timeout_first ]]; then

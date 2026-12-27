@@ -2,7 +2,6 @@ package scenarios
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -13,8 +12,6 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/tasktoken"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -35,12 +32,22 @@ func (probe expirationProbe) pollOverdue(ctx context.Context, impl string) error
 	pollCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan overduePollResult, 1)
+	terminal := make(chan struct{})
 	go func() {
 		for {
+			postTerminal := false
+			select {
+			case <-terminal:
+				postTerminal = true
+			default:
+			}
 			task, err := service.PollActivityTaskQueue(pollCtx, &ws.PollActivityTaskQueueRequest{
 				Namespace: probe.env.Namespace, TaskQueue: queue, Identity: overdueIdentity,
 			})
-			if err != nil || hasOverdueTask(task) || pollCtx.Err() != nil {
+			if err == nil {
+				err = pollCtx.Err()
+			}
+			if err != nil || hasOverdueTask(task) || postTerminal {
 				result <- overduePollResult{task, err}
 				return
 			}
@@ -74,20 +81,20 @@ func (probe expirationProbe) pollOverdue(ctx context.Context, impl string) error
 	if err != nil {
 		return err
 	}
+	close(terminal)
 	var observed overduePollResult
 	select {
 	case observed = <-result:
 		if observed.err != nil {
-			return fmt.Errorf("poll inconclusive: %w", observed.err)
+			return fmt.Errorf("poll inconclusive: %T: %w", observed.err, observed.err)
+		}
+		if observed.task == nil {
+			return fmt.Errorf("poll inconclusive: no response")
 		}
 	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(3 * time.Second):
-		cancel()
-		observed = <-result
-		if observed.err != nil && !errors.Is(observed.err, context.Canceled) && status.Code(observed.err) != codes.Canceled {
-			return fmt.Errorf("poll inconclusive during shutdown: %w", observed.err)
-		}
+		return fmt.Errorf("poll inconclusive: %w", ctx.Err())
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("poll inconclusive: no completed observation within 30s of terminal history")
 	}
 	durable := len(events.Events) == 8
 	outcome := "no-start-observed"
