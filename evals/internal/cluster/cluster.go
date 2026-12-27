@@ -482,6 +482,10 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	if err := c.StopService("history"); err != nil {
 		return err
 	}
+	return c.StartStoppedHistory(ctx, impl)
+}
+
+func (c *Cluster) StartStoppedHistory(ctx context.Context, impl string) error {
 	if err := c.waitFor(ctx, func(ctx context.Context) error {
 		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})

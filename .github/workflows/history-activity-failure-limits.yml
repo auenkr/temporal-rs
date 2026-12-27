@@ -1,13 +1,13 @@
-name: History activity expiration precedence
+name: History activity expiration combined
 on:
   push:
-    branches: [t3/history-activity-shortened-expiry]
+    branches: [t3/history-activity-expiration-combined]
 permissions:
   contents: read
 jobs:
   combined:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17.5
@@ -62,10 +62,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh shortened
+      - name: Compare overdue retry and expiration on restart and Go takeover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh overdue
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-expiration
+          name: history-activity-expiration-combined
           path: |
             results/revision.txt
             results/*/config.yaml

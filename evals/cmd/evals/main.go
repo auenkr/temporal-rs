@@ -278,6 +278,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_duration" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityDuration}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_overdue" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityOverdue(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_expiration" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityExpiration}
 	}

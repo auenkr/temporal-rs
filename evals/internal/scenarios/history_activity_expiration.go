@@ -29,6 +29,7 @@ type expirationProbe struct {
 	pausedWorkflow
 	label     string
 	budget    time.Duration
+	delay     time.Duration
 	maximum   int32
 	heartbeat bool
 	unpolled  bool
@@ -92,6 +93,9 @@ func (probe *expirationProbe) startExpiration(ctx context.Context) error {
 	delay := 2 * time.Minute
 	if probe.unpolled {
 		delay = 8 * time.Second
+	}
+	if probe.delay > 0 {
+		delay = probe.delay
 	}
 	schedule := &commandpb.ScheduleActivityTaskCommandAttributes{
 		ActivityId: "expiry", ActivityType: &commonpb.ActivityType{Name: "expiry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: probe.queue},
