@@ -77,8 +77,9 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
+	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
-	interrupted := lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -88,13 +89,14 @@ func TestHistoryImport(t *testing.T) {
 	_, err = service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, Reason: "import"})
 	check(err)
 	connect := func(side string) historyservice.HistoryServiceClient {
+		connectedPID := servers.PIDs()["history"]
 		conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			var remote peer.Peer
 			err := invoke(ctx, method, req, reply, cc, append(opts, grpc.Peer(&remote))...)
 			if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7234" {
 				return fmt.Errorf("wrong peer %v: %w", remote.Addr, err)
 			}
-			t.Log(side, servers.PIDs()["history"], remote.Addr, method, status.Code(err), status.Convert(err).Message())
+			t.Log(side, connectedPID, remote.Addr, method, status.Code(err), status.Convert(err).Message())
 			return err
 		}))
 		check(err)
@@ -172,7 +174,7 @@ func TestHistoryImport(t *testing.T) {
 			request.Token = resp.Token
 		}
 		stage(0, 2, true, 4, "0|2")
-		if lost {
+		if handlerCrash || lost {
 			drop := func(rows string, applied bool) {
 				t.Helper()
 				old := bytes.Clone(request.Token)
@@ -228,6 +230,105 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				}
 				t.Logf("stored %s", out)
 				return string(out)
+			}
+			if handlerCrash {
+				stage(2, 4, true, 6, "0|4")
+				request.HistoryBatches = nil
+				original := bytes.Clone(request.Token)
+				sql := func(query string) string {
+					t.Helper()
+					cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+					cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+					cmd.Stdin = strings.NewReader(query)
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						t.Fatalf("fault SQL %v %s", err, out)
+					}
+					return strings.TrimSpace(string(out))
+				}
+				const state = `SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+				staged := sql(state)
+				if !strings.HasPrefix(staged, "0|") {
+					t.Fatal(staged)
+				}
+				// A transaction-scoped marker proves entry into this run's AFTER INSERT.
+				// Even if the observer disappears, the blocked insert can never commit.
+				sql(`CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(827361, 492153);
+  PERFORM pg_sleep(120);
+  RAISE EXCEPTION 'import pause expired';
+END $$;
+CREATE TRIGGER import_pause AFTER INSERT ON executions FOR EACH ROW
+WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
+				cleanup := func() {
+					sql(`DROP TRIGGER IF EXISTS import_pause ON executions; DROP FUNCTION IF EXISTS import_pause();`)
+				}
+				defer cleanup()
+				const marker = `FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`
+				done := make(chan error, 1)
+				go func() {
+					_, err := host.ImportWorkflowExecution(ctx, request)
+					done <- err
+				}()
+				deadline := time.Now().Add(10 * time.Second)
+				for sql("SELECT count(*) "+marker) != "1" {
+					select {
+					case err := <-done:
+						t.Fatalf("commit exited before trigger: %v", err)
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("no execution insert marker")
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				verify("0|4")
+				if sql(state) != staged || sql("SELECT count(*) "+marker) != "1" {
+					t.Fatal("staged state or open transaction changed")
+				}
+				pid := servers.PIDs()["history"]
+				t.Logf("%s pid=%d AFTER INSERT blocked, SQL 0|4 staged=%s", first, pid, staged)
+				check(servers.CrashService("history"))
+				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(original, request.Token) {
+					t.Fatalf("interrupted commit: %v", err)
+				}
+				// PostgreSQL may still be sleeping after its client died. Abort only
+				// the backend holding this fixture's marker before removing the gate.
+				terminated := sql("SELECT pg_terminate_backend(pid,5000) " + marker)
+				if (terminated != "" && terminated != "t") || sql("SELECT count(*) "+marker) != "0" || sql(state) != staged {
+					t.Fatalf("transaction did not roll back: %q", terminated)
+				}
+				cleanup()
+				verify("0|4")
+				check(servers.StartStoppedHistory(ctx, second))
+				if servers.PIDs()["history"] == pid {
+					t.Fatal("unchanged History PID")
+				}
+				host = connect(second)
+				commit, err := host.ImportWorkflowExecution(ctx, request)
+				check(err)
+				if commit.EventsApplied || len(commit.Token) != 0 || sql(state) != "1|"+strings.TrimPrefix(staged, "0|") {
+					t.Fatalf("unexpected resumed commit %v", commit)
+				}
+				verify("1|4")
+				before := snapshot()
+				crash(first)
+				_, err = host.ImportWorkflowExecution(ctx, request)
+				if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" {
+					t.Fatalf("cold replay %v", err)
+				}
+				got := read(target)
+				if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n1,3,4,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+					t.Fatalf("unexpected recovered state %s nodes %v", before, got.HistoryNodeIds)
+				}
+				for i, batch := range got.HistoryBatches {
+					if !proto.Equal(batch, raw.HistoryBatches[i]) {
+						t.Fatalf("cold batch %d changed", i)
+					}
+				}
+				t.Logf("handler crash %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
+				return
 			}
 			request.HistoryBatches = raw.HistoryBatches[2:]
 			drop("0|4", true)
