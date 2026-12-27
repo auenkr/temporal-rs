@@ -15,7 +15,8 @@ jobs:
         peers: [go, history]
         restart: [go, history]
         outcome: >-
-          ${{ fromJSON(github.ref_name == 't3/history-standalone-retry-reset-heartbeat' && '["reset-heartbeat-retain","reset-heartbeat-clear"]' ||
+          ${{ fromJSON(github.ref_name == 't3/history-standalone-retry-heartbeat-start' && '["reset-heartbeat-two-retain","reset-heartbeat-two-clear","heartbeat-exhaust"]' ||
+          github.ref_name == 't3/history-standalone-retry-reset-heartbeat' && '["reset-heartbeat-retain","reset-heartbeat-clear"]' ||
           github.ref_name == 't3/history-standalone-retry-reset-timeout' && '["reset-timeout-retain","reset-timeout-clear"]' ||
           github.ref_name == 't3/history-standalone-retry-reset-cancel' && '["reset-cancel-retain","reset-cancel-clear"]' ||
           github.ref_name == 't3/history-standalone-retry-reset-success' && '["reset-success-retain","reset-success-clear"]' ||
@@ -23,7 +24,7 @@ jobs:
           github.ref_name == 't3/history-standalone-retry-reset-paused' && '["reset-keep","reset-resume"]' ||
           github.ref_name == 't3/history-standalone-retry-reset' && '["reset"]' ||
           github.ref_name == 't3/history-standalone-retry-early' && '["early"]' ||
-          '["reset-heartbeat-retain","reset-heartbeat-clear","reset-timeout-retain","reset-timeout-clear","reset-cancel-retain","reset-cancel-clear","reset-success-retain","reset-success-clear","reset-retain","reset-clear","reset-keep","reset-resume","reset","early","pause","cancel","exhaust"]') }}
+          '["reset-heartbeat-two-retain","reset-heartbeat-two-clear","heartbeat-exhaust","reset-heartbeat-retain","reset-heartbeat-clear","reset-timeout-retain","reset-timeout-clear","reset-cancel-retain","reset-cancel-clear","reset-success-retain","reset-success-clear","reset-retain","reset-clear","reset-keep","reset-resume","reset","early","pause","cancel","exhaust"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:

@@ -289,20 +289,20 @@ impl MutableState {
             self.enqueue_standalone_dispatch(1, false)?;
             return Ok(None);
         }
+        let started = time_value(now.as_ref());
         if start
             .retry_policy
             .as_ref()
             .is_some_and(|policy| policy.maximum_attempts == 1)
         {
-            let started = time_value(now.as_ref());
             self.schedule_standalone_timer(
                 start_timer(),
                 started,
                 start.start_to_close_timeout,
                 1,
             )?;
-            self.schedule_standalone_timer(heartbeat_timer(), started, start.heartbeat_timeout, 1)?;
         }
+        self.schedule_standalone_timer(heartbeat_timer(), started, start.heartbeat_timeout, 1)?;
         Ok(Some(wf::PollActivityTaskQueueResponse {
             task_token: token.encode_to_vec().into(),
             activity_id: key.workflow_id,
@@ -395,12 +395,8 @@ impl MutableState {
         }
         let root: a::ActivityState = self.activity_data("")?;
         let reset = root.status() == Phase::ResetRequested;
-        let terminal_timer = matches!(root.status(), Phase::Started | Phase::CancelRequested)
-            && root
-                .retry_policy
-                .as_ref()
-                .is_some_and(|policy| policy.maximum_attempts == 1);
-        if !root.eager_execution_accepted || !(reset || terminal_timer) {
+        let active = matches!(root.status(), Phase::Started | Phase::CancelRequested);
+        if !root.eager_execution_accepted || !(reset || active) {
             return Ok(false);
         }
         let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
@@ -418,6 +414,14 @@ impl MutableState {
                 continue;
             };
             let (kind, stamp) = if task.type_id == start_timer() {
+                if !reset
+                    && !root
+                        .retry_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.maximum_attempts == 1)
+                {
+                    continue;
+                }
                 let timer = a::StartToCloseTimeoutTask::decode(data.data.as_ref())
                     .map_err(|err| Error::internal(err.to_string()))?;
                 (TimeoutType::StartToClose, timer.stamp)
@@ -429,8 +433,8 @@ impl MutableState {
                 continue;
             };
             if stamp != attempt.stamp
+                || stamp != attempt.started_stamp
                 || attempt.started_time.is_none()
-                || attempt.complete_time.is_some()
             {
                 continue;
             }
@@ -782,7 +786,7 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                if root.status() == Phase::ResetRequested
+                if root.eager_execution_accepted
                     || root
                         .retry_policy
                         .as_ref()
@@ -821,45 +825,36 @@ impl MutableState {
             }
             Update::Timeout(kind) => {
                 let reset = root.status() == Phase::ResetRequested;
-                let failure = Failure {
+                let mut failure = Failure {
                     message: format!("activity {} timeout", kind.go_name()),
                     failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                         timeout_type: kind as i32,
-                        last_heartbeat_details: if reset {
-                            None
-                        } else {
-                            self.standalone_info(true)?.heartbeat_details
-                        },
+                        last_heartbeat_details: None,
                     })),
                     ..Default::default()
                 };
-                if reset {
-                    let identity = attempt.last_worker_identity.clone();
-                    self.schedule_standalone_retry(
-                        root,
-                        attempt,
-                        failure,
-                        identity,
-                        Duration::ZERO,
-                        time_value(now.as_ref()),
-                    )?;
-                    return Ok(WriteResult::Applied);
-                }
-                let policy = root
-                    .retry_policy
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("missing timeout policy"))?;
-                outcome.retry_state = if root.status() == Phase::CancelRequested {
-                    RetryState::CancelRequested
-                } else if !crate::workflow::retry::is_retryable(
-                    Some(&failure),
-                    &policy.non_retryable_error_types,
-                ) {
-                    RetryState::NonRetryableFailure
+                let time = time_value(now.as_ref());
+                let retry = if reset {
+                    Ok(Duration::ZERO)
                 } else {
-                    RetryState::MaximumAttemptsReached
-                } as i32;
+                    retry::backoff(&root, attempt.count, &failure, time)
+                };
+                outcome.retry_state = match retry {
+                    Ok(delay) => {
+                        let identity = attempt.last_worker_identity.clone();
+                        self.schedule_standalone_retry(
+                            root, attempt, failure, identity, delay, time,
+                        )?;
+                        return Ok(WriteResult::Applied);
+                    }
+                    Err(reason) => reason as i32,
+                };
+                if let Some(FailureInfo::TimeoutFailureInfo(timeout)) = &mut failure.failure_info {
+                    timeout.last_heartbeat_details = self.standalone_info(true)?.heartbeat_details;
+                }
                 attempt.complete_time = now;
+                attempt.current_retry_interval = None;
+                attempt.current_retry_interval_source = 0;
                 attempt.last_failure_details =
                     Some(a::activity_attempt_state::LastFailureDetails {
                         time: now,

@@ -101,8 +101,8 @@ impl MutableState {
         });
         self.activity_node("", Some(archetype()), &root);
         self.activity_node("LastAttempt", None, &attempt);
+        self.clear_standalone_attempt_timers();
         if reset {
-            self.clear_standalone_attempt_timers();
             self.enqueue_standalone_dispatch(attempt.stamp, false)
         } else {
             self.persist_standalone_dispatch(attempt.stamp, true, due)
