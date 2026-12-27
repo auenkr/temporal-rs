@@ -1,5 +1,7 @@
 name: History heartbeat notification delivery
 on:
+  push:
+    branches: [t3/history-heartbeat-task-tokens-run]
   workflow_dispatch:
 permissions:
   contents: read
