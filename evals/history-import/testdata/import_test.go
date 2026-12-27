@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -315,14 +316,12 @@ func TestHistoryImport(t *testing.T) {
 	currentRun(target, 51)
 	verify("1|8")
 	primary := target
-	stageRun := func(version int64, running bool) {
+	stageRun := func(version int64, batches []*commonpb.DataBlob) {
 		target = &commonpb.WorkflowExecution{WorkflowId: primary.WorkflowId, RunId: uuid.NewString()}
 		request.Execution = target
 		request.Token = nil
 		request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: version}}}
-		batches := raw.HistoryBatches
-		if running {
-			batches = batches[:1]
+		if len(batches) == 1 {
 			request.VersionHistory.Items[0].EventId = 2
 		}
 		for _, blob := range batches {
@@ -341,7 +340,7 @@ func TestHistoryImport(t *testing.T) {
 		verify(fmt.Sprintf("0|%d", len(batches)))
 	}
 	compete := func(version int64) *commonpb.WorkflowExecution {
-		stageRun(version, false)
+		stageRun(version, raw.HistoryBatches)
 		swap(second)
 		commit(request.Token)
 		verify("1|2")
@@ -450,7 +449,11 @@ func TestHistoryImport(t *testing.T) {
 		version int64
 		running bool
 	}{{1, true}, {1, true}, {11, true}, {1, false}, {21, false}, {1, true}, {31, true}} {
-		stageRun(test.version, test.running)
+		batches := raw.HistoryBatches
+		if test.running {
+			batches = batches[:1]
+		}
+		stageRun(test.version, batches)
 		swap(second)
 		commit(request.Token)
 		wins := test.version > ownerVersion
@@ -492,42 +495,125 @@ func TestHistoryImport(t *testing.T) {
 	if task.GetWorkflowExecution().GetRunId() != started.RunId || task.StartedEventId != 3 {
 		t.Fatalf("unexpected task %v", task)
 	}
-	raw = read(task.WorkflowExecution)
-	if len(raw.HistoryBatches) != 2 {
-		t.Fatalf("unexpected started nodes %v", raw.HistoryNodeIds)
+	prefix := read(task.WorkflowExecution)
+	if len(prefix.HistoryBatches) != 2 {
+		t.Fatalf("unexpected started nodes %v", prefix.HistoryNodeIds)
+	}
+	buffer := func(run *commonpb.WorkflowExecution) string {
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+run.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM buffered_events WHERE run_id=uuid_send(:'rid'::uuid) ORDER BY id;`)
+		output, err := cmd.CombinedOutput()
+		check(err)
+		return strings.TrimSpace(string(output))
+	}
+	checkStarted := func(run *commonpb.WorkflowExecution, version, winner int64, signal *historypb.HistoryEvent) {
+		t.Helper()
+		page := read(run)
+		nodes := "[1 3]"
+		last := int64(3)
+		if winner != 0 {
+			nodes = "[1 3 4]"
+			last = 5
+			if signal != nil {
+				last++
+			}
+		}
+		items := page.VersionHistory.Items
+		if fmt.Sprint(page.HistoryNodeIds) != nodes || len(page.HistoryBatches) != len(page.HistoryNodeIds) || len(items) != 1 || items[0].Version != version || items[0].EventId != last {
+			t.Fatalf("run %s nodes=%v versions=%v", run.RunId, page.HistoryNodeIds, items)
+		}
+		for i, blob := range prefix.HistoryBatches {
+			got, want := &historypb.History{}, &historypb.History{}
+			check(proto.Unmarshal(blob.Data, want))
+			check(proto.Unmarshal(page.HistoryBatches[i].Data, got))
+			for _, event := range want.Events {
+				event.Version = version
+			}
+			if !proto.Equal(got, want) {
+				t.Fatalf("started prefix changed: %v", got)
+			}
+		}
+		if winner == 0 {
+			return
+		}
+		got := &historypb.History{}
+		check(proto.Unmarshal(page.HistoryBatches[2].Data, got))
+		want := &historypb.History{Events: []*historypb.HistoryEvent{{
+			EventId: 4, Version: version, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskFailedEventAttributes{WorkflowTaskFailedEventAttributes: &historypb.WorkflowTaskFailedEventAttributes{
+				ScheduledEventId: 2, StartedEventId: 3, Cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND, Identity: "history-service",
+			}},
+		}}}
+		if signal != nil {
+			event := proto.Clone(signal).(*historypb.HistoryEvent)
+			event.EventId = 5
+			want.Events = append(want.Events, event)
+		}
+		want.Events = append(want.Events, &historypb.HistoryEvent{
+			EventId: last, Version: version, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{WorkflowExecutionTerminatedEventAttributes: &historypb.WorkflowExecutionTerminatedEventAttributes{
+				Reason: "Terminate Workflow Due To Version Conflict.", Identity: "history-service",
+				Details: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(fmt.Sprintf(`"terminated by version: %d"`, winner))}}},
+			}},
+		})
+		for i, event := range got.Events {
+			if i >= len(want.Events) || event.TaskId <= 0 || !event.EventTime.IsValid() {
+				t.Fatalf("unexpected suppression event %v", event)
+			}
+			want.Events[i].TaskId = event.TaskId
+			if want.Events[i].EventTime == nil {
+				want.Events[i].EventTime = event.EventTime
+			}
+		}
+		if !proto.Equal(got, want) || buffer(run) != "" {
+			t.Fatalf("suppression got %v want %v or uncleared buffer", got, want)
+		}
 	}
 	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
-	for _, version := range []int64{1, 1, 11} {
-		stageRun(version, false)
+	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
+		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
 		swap(first)
-		if owner != nil && owner.WorkflowId == primary.WorkflowId && version == 1 {
-			retry(request.Token, codes.OK, "")
-		} else {
+		if wins {
 			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
-			if version == 1 {
-				owner = target
-				_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: owner, SignalName: "buffered", Identity: "sender", RequestId: uuid.NewString()})
-				check(err)
-				verify("1|2")
-			}
-		}
-		if version == 11 {
 			currentRun(target, version)
+			verify("1|2")
+			checkStarted(target, version, 0, nil)
 		} else {
-			currentRun(owner, 1)
+			retry(request.Token, codes.OK, "")
+			verify("1|3")
+			checkStarted(target, version, 1, nil)
 		}
-		for _, run := range []*commonpb.WorkflowExecution{owner, target} {
-			page := read(run)
-			for _, blob := range page.HistoryBatches[2:] {
-				batch := &historypb.History{}
-				check(proto.Unmarshal(blob.Data, batch))
-				t.Logf("suppression nodes=%v batch=%v", page.HistoryNodeIds, batch)
-				if batch.Events[0].EventType != enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED {
-					t.Fatal(batch)
-				}
-			}
-		}
+		return target
 	}
+	incumbent := create(1, true)
+	signalID := uuid.NewString()
+	_, err = service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: incumbent, SignalName: "buffered", Identity: "sender", RequestId: signalID})
+	check(err)
+	verify("1|2")
+	saved := buffer(incumbent)
+	data, err := hex.DecodeString(saved)
+	check(err)
+	pending := &historypb.History{}
+	check(proto.Unmarshal(data, pending))
+	if len(pending.Events) != 1 {
+		t.Fatalf("expected one buffered signal, got %v", pending)
+	}
+	signal := pending.Events[0]
+	attr := signal.GetWorkflowExecutionSignaledEventAttributes()
+	if signal.Version != 1 || signal.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED || attr.GetSignalName() != "buffered" || attr.GetIdentity() != "sender" || attr.GetRequestId() != signalID {
+		t.Fatalf("unexpected buffered event %v", signal)
+	}
+	tied := create(1, false)
+	currentRun(incumbent, 1)
+	checkStarted(incumbent, 1, 0, nil)
+	if buffer(incumbent) != saved {
+		t.Fatal("losing import modified incumbent buffer")
+	}
+	winner := create(11, true)
+	checkStarted(incumbent, 1, 11, signal)
+	checkStarted(tied, 1, 1, nil)
+	t.Logf("started %s -> %s owner=%s buffered signal flushed once", first, second, winner.RunId)
 }
