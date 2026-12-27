@@ -850,26 +850,33 @@ WHEN (NEW.tree_id = uuid_send(:'rid'::uuid) AND NEW.node_id = 4) EXECUTE FUNCTIO
 		finish("overlap race")
 
 		// Fresh target, no duplicate replay to refresh the original prefix token.
-		crash(first)
-		target = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
-		request = &historyservice.ImportWorkflowExecutionRequest{NamespaceId: ns, Execution: target, VersionHistory: raw.VersionHistory}
-		stage(0, 2, true, 4, "0|2")
-		prefix := bytes.Clone(request.Token)
-		original := stagedDigest()
-		crash(second)
-		request.HistoryBatches = raw.HistoryBatches[1:]
-		resp, err := host.ImportWorkflowExecution(ctx, request)
-		checkOverlap(resp, err)
-		if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
-			t.Fatal("first overlap changed prefix or token")
+		rejectFirst := func(receiver, label string) {
+			t.Helper()
+			crash(first)
+			target = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+			request = &historyservice.ImportWorkflowExecutionRequest{NamespaceId: ns, Execution: target, VersionHistory: raw.VersionHistory}
+			stage(0, 2, true, 4, "0|2")
+			prefix := bytes.Clone(request.Token)
+			original := stagedDigest()
+			crash(receiver)
+			request.HistoryBatches = raw.HistoryBatches[1:]
+			resp, err := host.ImportWorkflowExecution(ctx, request)
+			checkOverlap(resp, err)
+			if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
+				t.Fatal("first overlap changed prefix or token")
+			}
+			t.Logf("%s run=%s err=%v prefix=%s", label, target.RunId, err, original)
+			crash(second)
+			if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
+				t.Fatal("prefix or token changed before cold continuation")
+			}
+			stage(2, 4, true, 6, "0|4")
+			finish(label)
 		}
-		t.Logf("rejected first run=%s err=%v prefix=%s", target.RunId, err, original)
-		crash(second)
-		if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
-			t.Fatal("prefix or token changed before cold continuation")
+		rejectFirst(second, "rejected first")
+		if first != second {
+			rejectFirst(first, "rejection swap "+first+" -> "+second)
 		}
-		stage(2, 4, true, 6, "0|4")
-		finish("rejected first")
 		return
 	}
 	for index, batch := range raw.HistoryBatches {
