@@ -261,6 +261,9 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		if err := rejectRawSwitchCursors(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
 			return fmt.Errorf("%s rejection on %s: %w", test.version, target, err)
 		}
+		if err := rawTokenPrecedence(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
+			return fmt.Errorf("%s validation on %s: %w", test.version, target, err)
+		}
 		if _, err := read(test, before, test.saved, 3, false); err != nil {
 			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)
 		}

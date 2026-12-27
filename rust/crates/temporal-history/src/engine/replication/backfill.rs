@@ -379,16 +379,9 @@ impl WorkflowApi {
         let saved = if req.next_page_token.is_empty() {
             None
         } else {
-            let token = RawHistoryContinuation::decode(req.next_page_token.as_ref())
-                .map_err(|_| Error::invalid_argument("Invalid pagination token."))?;
+            let token = raw_history::decode_raw_cursor(&req.next_page_token)?;
             if token.version_histories.is_none() {
                 return Err(Error::invalid_argument("Invalid version histories."));
-            }
-            if token.namespace_id != req.namespace_id
-                || token.workflow_id != run.workflow_id
-                || token.run_id != run.run_id
-            {
-                return Err(Error::invalid_argument("Invalid pagination token."));
             }
             Some(token)
         };
@@ -400,25 +393,32 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid raw history request"));
         }
         let shard = self.shard()?;
-        let record = shard
-            .get_workflow_execution(WorkflowKeyRequest {
-                shard_id: shard.shard_id(),
-                namespace_id: input.namespace_id.clone(),
-                workflow_id: run.workflow_id.clone(),
-                run_id: run.run_id.clone(),
-                archetype_id: workflow_archetype_id(),
-            })
-            .await?;
-        let persisted = record
-            .state
-            .execution_info
-            .version_histories
-            .as_ref()
-            .ok_or_else(|| Error::internal("missing raw version history"))?;
-        let histories = saved
+        let lookup = WorkflowKeyRequest {
+            shard_id: shard.shard_id(),
+            namespace_id: input.namespace_id.clone(),
+            workflow_id: run.workflow_id.clone(),
+            run_id: run.run_id.clone(),
+            archetype_id: workflow_archetype_id(),
+        };
+        let load_histories = async || {
+            let record = shard.get_workflow_execution(lookup.clone()).await?;
+            record
+                .state
+                .execution_info
+                .version_histories
+                .clone()
+                .ok_or_else(|| Error::internal("missing raw version history"))
+        };
+        let loaded;
+        let histories = if let Some(histories) = saved
             .as_ref()
             .and_then(|token| token.version_histories.as_ref())
-            .unwrap_or(persisted);
+        {
+            histories
+        } else {
+            loaded = load_histories().await?;
+            &loaded
+        };
         let current = version_history::current(histories)?;
         let first = version_history::first_item(current)?;
         let last = version_history::last_item(current)?;
@@ -451,24 +451,12 @@ impl WorkflowApi {
                 })?;
             version_history::get(histories, index)?
         };
-        if !persisted
-            .histories
-            .iter()
-            .any(|known| known.branch_token == branch.branch_token)
-        {
-            return Err(Error::invalid_argument("Invalid pagination token."));
-        }
         if start != version_history::item(0, first.version)
             && !version_history::contains_item(branch, &start)
         {
             let index = version_history::find_first_index_with_item(histories, &start)?;
             let source = version_history::get(histories, index)?;
             start = version_history::find_lca_item(&branch.items, &source.items)?;
-        }
-        if start.event_id >= end.event_id {
-            return Err(Error::invalid_argument(
-                "invalid raw history range or branch",
-            ));
         }
         let mut token = RawHistoryContinuation {
             namespace_id: input.namespace_id,
@@ -482,14 +470,30 @@ impl WorkflowApi {
             persistence_token: Default::default(),
         };
         if let Some(old) = &saved {
-            if old.start_event_id != token.start_event_id
+            if old.namespace_id != token.namespace_id
+                || old.workflow_id != token.workflow_id
+                || old.run_id != token.run_id
+                || old.start_event_id != token.start_event_id
                 || old.start_event_version != token.start_event_version
                 || old.end_event_id != token.end_event_id
                 || old.end_event_version != token.end_event_version
             {
                 return Err(Error::invalid_argument("Invalid pagination token."));
             }
+            if !load_histories()
+                .await?
+                .histories
+                .iter()
+                .any(|known| known.branch_token == branch.branch_token)
+            {
+                return Err(Error::invalid_argument("Invalid pagination token."));
+            }
             token.persistence_token.clone_from(&old.persistence_token);
+        }
+        if start.event_id >= end.event_id {
+            return Err(Error::invalid_argument(
+                "invalid raw history range or branch",
+            ));
         }
         let mut response = admin::GetWorkflowExecutionRawHistoryV2Response {
             version_history: Some(branch.clone()),

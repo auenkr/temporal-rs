@@ -5,6 +5,12 @@ use temporal_proto::temporal::server::api::{
     adminservice::v1 as admin, history::v1::VersionHistories, token::v1::RawHistoryContinuation,
 };
 
+pub(super) fn decode_raw_cursor(bytes: &[u8]) -> Result<RawHistoryContinuation> {
+    RawHistoryContinuation::decode(bytes).map_err(|_| {
+        ServiceError::unknown("proto:\u{a0}cannot parse invalid wire-format data").into()
+    })
+}
+
 fn select_branch<'a>(
     request: &mut admin::GetWorkflowExecutionRawHistoryRequest,
     histories: &'a VersionHistories,
@@ -89,8 +95,7 @@ impl WorkflowApi {
                 ..Default::default()
             }
         } else {
-            RawHistoryContinuation::decode(request.next_page_token.as_ref())
-                .map_err(|_| Error::invalid_argument("Invalid pagination token."))?
+            decode_raw_cursor(&request.next_page_token)?
         };
         let histories = token
             .version_histories
