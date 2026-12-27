@@ -36,17 +36,17 @@ type validityGate struct {
 }
 
 // Read the exact queued retry, without polling it or synthesizing a transition.
-func validityTask(ctx context.Context, queue string) (*pb.TaskInfo, error) {
+func validityTask(ctx context.Context, queue string, stamp int32) (*pb.TaskInfo, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-At", "-v", "queue="+queue)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data FROM tasks UNION ALL SELECT task_queue_id,data FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0;`)
+	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM (SELECT task_queue_id,data,task_id FROM tasks UNION ALL SELECT task_queue_id,data,task_id FROM tasks_v2) t WHERE position(convert_to(:'queue','UTF8') IN task_queue_id)>0 ORDER BY task_id DESC LIMIT 1;`)
 	out, err := cmd.Output()
 	if err != nil || len(strings.Fields(string(out))) != 1 {
 		return nil, fmt.Errorf("expected one Matching retry row: %v", err)
 	}
 	data, err := hex.DecodeString(strings.TrimSpace(string(out)))
 	var task pb.AllocatedTaskInfo
-	if err != nil || proto.Unmarshal(data, &task) != nil || len(task.GetData().GetComponentRef()) == 0 {
+	if err != nil || proto.Unmarshal(data, &task) != nil || len(task.GetData().GetComponentRef()) == 0 || task.GetData().GetStamp() != stamp {
 		return nil, fmt.Errorf("invalid queued retry")
 	}
 	return task.Data, nil
@@ -70,12 +70,17 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		return fmt.Errorf("standby namespace: %v", err)
 	}
 	ns := d.GetNamespaceInfo().GetId()
+	attempts := int32(2)
+	if os.Getenv("VALIDITY_SOURCE") == "true" {
+		attempts = 3
+		fmt.Printf("retry lag source mode=%s standby=go\n", os.Getenv("RESTORE_RUST_PEERS"))
+	}
 	id := "lag-" + uuid.NewString()
 	q := &tq.TaskQueue{Name: id}
 	start, err := active.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: "lag-worker",
 		ActivityType: &common.ActivityType{Name: "lag"}, TaskQueue: q, RequestEagerExecution: true,
-		StartToCloseTimeout: durationpb.New(5 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2},
+		StartToCloseTimeout: durationpb.New(5 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: attempts},
 	})
 	first := start.GetEagerActivityTask()
 	if err != nil || first.GetAttempt() != 1 || first.GetActivityId() != id {
@@ -96,82 +101,91 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		})
 		return rows, err
 	}
-	before, err := read(1, enums.PENDING_ACTIVITY_STATE_STARTED)
-	if err != nil {
-		return err
-	}
-	gate := &validityGate{run: run.String(), held: make(chan int64, 1), release: make(chan struct{})}
-	standby.activityRelay.validityLag.Store(gate)
-	release := sync.OnceFunc(func() {
-		standby.activityRelay.validityLag.Store(nil)
-		close(gate.release)
-	})
-	defer release()
-	_, err = active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
-		Namespace: name, TaskToken: first.TaskToken, Identity: "lag-worker",
-		Failure: &failure.Failure{Message: "retry", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "retry"}}},
-	})
-	if err != nil {
-		return err
-	}
-	var queued *pb.TaskInfo
-	if err := awaitRestore(ctx, "retry queued", func(ctx context.Context) error {
-		queued, err = validityTask(ctx, q.Name)
-		return err
-	}); err != nil {
-		return err
-	}
-	var ref pb.ChasmComponentRef
-	if proto.Unmarshal(queued.ComponentRef, &ref) != nil || ref.GetBusinessId() != id || ref.GetRunId() != run.String() || ref.GetNamespaceId() != ns || ref.GetExecutionVersionedTransition().GetTransitionCount() <= 1 {
-		return fmt.Errorf("unexpected Matching reference: %v", ref.GetExecutionVersionedTransition())
-	}
-	select {
-	case count := <-gate.held:
-		if count != 2 || count != ref.ExecutionVersionedTransition.TransitionCount || ref.ExecutionVersionedTransition.NamespaceFailoverVersion != 1 || queued.Stamp != 2 {
-			return fmt.Errorf("held transition %d disagrees with Matching retry %v stamp=%d", count, ref.ExecutionVersionedTransition, queued.Stamp)
+	for attempt := int32(2); attempt <= attempts; attempt++ {
+		before, err := read(attempt-1, enums.PENDING_ACTIVITY_STATE_STARTED)
+		if err != nil {
+			return err
 		}
-		fmt.Printf("held run=%s transition=%d queued=%v stamp=%d\n", run, count, ref.ExecutionVersionedTransition, queued.Stamp)
-	case <-time.After(45 * time.Second):
-		return fmt.Errorf("no replication task held")
-	}
-	req := &hs.IsActivityTaskValidRequest{NamespaceId: ns, ComponentRef: queued.ComponentRef, Stamp: queued.Stamp}
-	check := func(side int, phase string, code codes.Code, valid bool, msg string) error {
-		var p peer.Peer
-		resp, err := clients[side].IsActivityTaskValid(ctx, req, grpc.Peer(&p))
-		fmt.Printf("validity run=%s phase=%s peer=%v status=%v valid=%t err=%v\n", run, phase, p.Addr, status.Code(err), resp.GetIsValid(), err)
-		if p.Addr == nil || p.Addr.String() != []string{"127.0.0.1:7234", "127.0.0.1:8234"}[side] || status.Code(err) != code || status.Convert(err).Message() != msg || resp.GetIsValid() != valid || (resp != nil) != (code == codes.OK) {
-			return fmt.Errorf("unexpected %s response: %v %v", phase, resp, err)
+		gate := &validityGate{run: run.String(), held: make(chan int64, 1), release: make(chan struct{})}
+		standby.activityRelay.validityLag.Store(gate)
+		release := sync.OnceFunc(func() {
+			standby.activityRelay.validityLag.Store(nil)
+			close(gate.release)
+		})
+		defer release()
+		_, err = active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
+			Namespace: name, TaskToken: first.TaskToken, Identity: "lag-worker",
+			Failure: &failure.Failure{Message: "retry", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "retry"}}},
+		})
+		if err != nil {
+			return err
 		}
-		return nil
+		var queued *pb.TaskInfo
+		if err := awaitRestore(ctx, "retry queued", func(ctx context.Context) error {
+			queued, err = validityTask(ctx, q.Name, attempt)
+			return err
+		}); err != nil {
+			return err
+		}
+		var ref pb.ChasmComponentRef
+		if proto.Unmarshal(queued.ComponentRef, &ref) != nil || ref.GetBusinessId() != id || ref.GetRunId() != run.String() || ref.GetNamespaceId() != ns || ref.GetExecutionVersionedTransition().GetTransitionCount() <= 1 {
+			return fmt.Errorf("unexpected Matching reference: %v", ref.GetExecutionVersionedTransition())
+		}
+		select {
+		case count := <-gate.held:
+			if count != int64(2*attempt-2) || count != ref.ExecutionVersionedTransition.TransitionCount || ref.ExecutionVersionedTransition.NamespaceFailoverVersion != 1 || queued.Stamp != attempt {
+				return fmt.Errorf("held transition %d disagrees with Matching retry %v stamp=%d", count, ref.ExecutionVersionedTransition, queued.Stamp)
+			}
+			fmt.Printf("held run=%s transition=%d queued=%v stamp=%d\n", run, count, ref.ExecutionVersionedTransition, queued.Stamp)
+		case <-time.After(45 * time.Second):
+			return fmt.Errorf("no replication task held")
+		}
+		req := &hs.IsActivityTaskValidRequest{NamespaceId: ns, ComponentRef: queued.ComponentRef, Stamp: queued.Stamp}
+		check := func(side int, phase string, code codes.Code, valid bool, msg string) error {
+			var p peer.Peer
+			resp, err := clients[side].IsActivityTaskValid(ctx, req, grpc.Peer(&p))
+			fmt.Printf("validity run=%s phase=%s peer=%v status=%v valid=%t err=%v\n", run, phase, p.Addr, status.Code(err), resp.GetIsValid(), err)
+			if p.Addr == nil || p.Addr.String() != []string{"127.0.0.1:7234", "127.0.0.1:8234"}[side] || status.Code(err) != code || status.Convert(err).Message() != msg || resp.GetIsValid() != valid || (resp != nil) != (code == codes.OK) {
+				return fmt.Errorf("unexpected %s response: %v %v", phase, resp, err)
+			}
+			return nil
+		}
+		if err := check(0, "source", codes.OK, true, ""); err != nil {
+			return err
+		}
+		lagErr := check(1, "held", codes.Unavailable, false, "stale state, please retry")
+		if now, err := standaloneRows(ctx, "global_standby", run); err != nil || now != before {
+			return fmt.Errorf("standby changed before release: %v", err)
+		}
+		release()
+		after, err := read(attempt, enums.PENDING_ACTIVITY_STATE_SCHEDULED)
+		if err != nil || before == after {
+			return fmt.Errorf("standby failed to advance: %v", err)
+		}
+		caughtErr := check(1, "caught-up", codes.OK, true, "")
+		if now, err := standaloneRows(ctx, "global_standby", run); err != nil || now != after {
+			return fmt.Errorf("validation changed database: %v", err)
+		}
+		if lagErr != nil || caughtErr != nil {
+			return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		task, err := active.workflow.PollActivityTaskQueue(pollCtx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: q, Identity: "lag-worker"})
+		var t token.Task
+		if err != nil || task.GetActivityRunId() != run.String() || task.GetAttempt() != attempt || proto.Unmarshal(task.GetTaskToken(), &t) != nil || !bytes.Equal(t.ComponentRef, queued.ComponentRef) || t.ActivityAttemptStamp != queued.Stamp {
+			return fmt.Errorf("retry token mismatch: %v", err)
+		}
+		if _, err := read(attempt, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
+			return err
+		}
+		if err := check(1, "picked-up", codes.OK, false, ""); err != nil {
+			return err
+		}
+		if err := check(0, "source-picked-up", codes.OK, false, ""); err != nil {
+			return err
+		}
+		first = task
 	}
-	if err := check(0, "source", codes.OK, true, ""); err != nil {
-		return err
-	}
-	lagErr := check(1, "held", codes.Unavailable, false, "stale state, please retry")
-	if now, err := standaloneRows(ctx, "global_standby", run); err != nil || now != before {
-		return fmt.Errorf("standby changed before release: %v", err)
-	}
-	release()
-	after, err := read(2, enums.PENDING_ACTIVITY_STATE_SCHEDULED)
-	if err != nil || before == after {
-		return fmt.Errorf("standby failed to advance: %v", err)
-	}
-	caughtErr := check(1, "caught-up", codes.OK, true, "")
-	if now, err := standaloneRows(ctx, "global_standby", run); err != nil || now != after {
-		return fmt.Errorf("validation changed database: %v", err)
-	}
-	if lagErr != nil || caughtErr != nil {
-		return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
-	}
-	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	task, err := active.workflow.PollActivityTaskQueue(pollCtx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: q, Identity: "lag-worker"})
-	var t token.Task
-	if err != nil || task.GetActivityRunId() != run.String() || task.GetAttempt() != 2 || proto.Unmarshal(task.GetTaskToken(), &t) != nil || !bytes.Equal(t.ComponentRef, queued.ComponentRef) || t.ActivityAttemptStamp != queued.Stamp {
-		return fmt.Errorf("retry token mismatch: %v", err)
-	}
-	if _, err := read(2, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
-		return err
-	}
-	return check(1, "picked-up", codes.OK, false, "")
+	return nil
 }
