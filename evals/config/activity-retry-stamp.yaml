@@ -1,0 +1,4 @@
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+system.enableActivityRetryStampIncrement:
+  - value: true

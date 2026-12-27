@@ -1,0 +1,82 @@
+name: Shared History activity verification
+on:
+  push:
+    branches: [t3/history-activity-shared-verification]
+    paths: ['.github/workflows/history-activity-shared.yml', 'evals/scripts/history-activity-shared.sh']
+permissions:
+  contents: read
+jobs:
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Pin sources and build once
+        id: build
+        run: |
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_activity_force_public.go)" = c5372e629cde16791eb68bb60e9d2330877f3280
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_activity_public_failure.go)" = 9e0fb7560ce8b438cc70c743bea6fb27ea8d56b6
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_activity_validity.go)" = 5ff13459e7836e3a473ffc8cf57187537088b15b
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_pause_heartbeat.go)" = 8b205144b2cc3a43bd164ecc8de2951684943739
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
+          (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
+          (cd evals && go build -o ../bin/evals ./cmd/evals)
+          (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
+      - name: Public forced completion and oversized routes
+        working-directory: evals
+        run: bash scripts/history-activity-shared.sh public
+      - name: Direct activity validity and takeover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-shared.sh validity
+      - name: Retry with default stamp policy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-shared.sh retry_default
+      - name: Retry with stamp increment enabled
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-shared.sh retry_increment
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: history-activity-shared
+          path: |
+            results/revision.txt
+            results/*/*.json
+            results/*/*.log
+            results/*/*.md
+          if-no-files-found: warn
