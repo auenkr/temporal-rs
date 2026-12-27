@@ -146,6 +146,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	if err != nil {
 		return err
 	}
+	var rejectedTask atomic.Int64
 	var stream int32
 	if r.disconnect != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 		stream = r.streams.Add(1)
@@ -157,6 +158,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if id := rejectedTask.Load(); id > 0 {
+				state := req.GetSyncReplicationState()
+				if state.GetInclusiveLowWatermark() > id || state.GetHighPriorityState().GetInclusiveLowWatermark() > id {
+					r.unsafeAck.Store(true)
+				}
 			}
 			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 				state := req.GetSyncReplicationState()
@@ -209,6 +216,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
+				if strings.HasPrefix(a.GetWorkflowId(), "plain-close-") {
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) == 0 {
+						return fmt.Errorf("invalid plain close batch")
+					}
+					fmt.Printf("plain close task=%d events=%d..%d\n", task.SourceTaskId, h.Events[0].EventId, h.Events[len(h.Events)-1].EventId)
+					if h.Events[0].EventId == 3 {
+						r.mixedLast.Store(task.SourceTaskId)
+						select {
+						case <-r.release:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				}
 				if os.Getenv("FORMER_PREFIX") != "" {
 					if strings.HasPrefix(a.GetWorkflowId(), "marker-") {
 						if r.disconnect != nil && r.gate.Load() {
@@ -378,6 +404,50 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 				batch.ReplicationTasks, pending = pending, nil
 			}
+		} else if batch != nil && os.Getenv("RESET_REPLAY") == "true" {
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				if a.GetBaseExecutionInfo() == nil {
+					continue
+				}
+				if strings.HasPrefix(a.WorkflowId, "reset-closed-") {
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) != 1 || h.Events[0].EventId != 7 || h.Events[0].Version != 2 || h.Events[0].GetWorkflowExecutionTerminatedEventAttributes() == nil {
+						return fmt.Errorf("unexpected reset termination %v", a)
+					}
+					r.early.CompareAndSwap(nil, proto.Clone(task).(*replicationspb.ReplicationTask))
+				}
+				if strings.HasPrefix(a.WorkflowId, "reset-running-") {
+					early := r.early.Load()
+					if early == nil || early.SourceTaskId >= task.SourceTaskId || strings.Join(md.Get("temporal-server-shard-id"), "") != "1" {
+						return fmt.Errorf("missing earlier shard 1 reset termination")
+					}
+					// Preserve real task IDs and watermarks on every retry.
+					duplicate := proto.Clone(early).(*replicationspb.ReplicationTask)
+					if os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
+						r.firstID.CompareAndSwap(0, task.SourceTaskId)
+						if r.firstID.Load() != task.SourceTaskId || rejectedTask.Load() != 0 {
+							return fmt.Errorf("expected same reset task on a new stream")
+						}
+						attempt := r.attempt.Add(1)
+						if attempt <= 3 {
+							rejectedTask.Store(task.SourceTaskId)
+							if err := corruptResetReplay(duplicate, attempt); err != nil {
+								return err
+							}
+							fmt.Printf("negative reset replay probe=%d blocked=%d\n", attempt, task.SourceTaskId)
+						}
+					}
+					batch.ReplicationTasks = append([]*replicationspb.ReplicationTask{duplicate}, batch.ReplicationTasks...)
+					fmt.Printf("replay reset termination run=%s id=%d before=%d exclusive=%d\n", early.GetHistoryTaskAttributes().RunId, early.SourceTaskId, task.SourceTaskId, batch.ExclusiveHighWatermark)
+					r.replayed.Store(true)
+					break
+				}
+			}
 		} else if batch != nil {
 			if os.Getenv("GAP_ORDER") == "restart" {
 				for _, task := range batch.ReplicationTasks {
@@ -517,4 +587,35 @@ func delayedPredecessor(ctx context.Context, peer *restoreCluster, client histor
 	}
 	fmt.Println("verified successor-first delivery, exclusive retry ranges (0,4) (2,4), predecessor backfill and duplicate replay")
 	return delayedAncestry(ctx, peer, client, name, ns, closed)
+}
+
+// Change one property per reconnect while preserving the original task and cursor.
+func corruptResetReplay(task *replicationspb.ReplicationTask, attempt int32) error {
+	a := task.GetHistoryTaskAttributes()
+	switch attempt {
+	case 1:
+		// Move the version boundary back one event, retaining the fork and v2 close.
+		if len(a.VersionHistoryItems) != 2 || a.VersionHistoryItems[0].EventId != 6 {
+			return fmt.Errorf("unexpected reset version history %v", a.VersionHistoryItems)
+		}
+		a.VersionHistoryItems[0].EventId--
+	case 2:
+		a.BaseExecutionInfo.RunId = uuid.NewString()
+	case 3:
+		blob := a.Events
+		if blob == nil && len(a.EventsBatches) == 1 {
+			blob = a.EventsBatches[0]
+		}
+		var h historypb.History
+		if err := proto.Unmarshal(blob.GetData(), &h); err != nil {
+			return err
+		}
+		h.Events[0].GetWorkflowExecutionTerminatedEventAttributes().Reason += "-changed"
+		data, err := proto.Marshal(&h)
+		if err != nil {
+			return err
+		}
+		blob.Data = data
+	}
+	return nil
 }

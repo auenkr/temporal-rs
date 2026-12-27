@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -102,6 +103,12 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
+	completion := os.Getenv("DELAYED_COMPLETION") == "true"
+	markers := []string{"delayed-marker"}
+	if os.Getenv("DELAYED_MARKERS") == "true" {
+		markers = append(markers, "second-marker", "third-marker")
+	}
+	closeID := 7 + len(markers)
 	var winner *commonpb.WorkflowExecution
 	var prefix, committed, beforeDisconnect, partial *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
@@ -146,8 +153,23 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return fmt.Errorf("committed history changed on replay %v", replica)
 			}
 			failed := source.Events[5].GetWorkflowTaskFailedEventAttributes()
-			if !proto.Equal(committed, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.StartedEventId != 5 || failed.ScheduledEventId != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			if !proto.Equal(&historypb.History{Events: committed.Events[:5]}, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.GetStartedEventId() != 5 || failed.GetScheduledEventId() != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 				return fmt.Errorf("unexpected failover history %v", source)
+			}
+			if completion {
+				for _, peer := range []*restoreCluster{a, b} {
+					state, err := adminservice.NewAdminServiceClient(peer.conn).DescribeMutableState(local, &adminservice.DescribeMutableStateRequest{Namespace: name, Execution: run})
+					branches := state.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories()
+					if err != nil || len(branches.GetHistories()) != 2 || branches.CurrentVersionHistoryIndex < 0 || branches.CurrentVersionHistoryIndex > 1 {
+						return fmt.Errorf("%s missing completion fork %v: %v", peer.name, branches, err)
+					}
+					winning := branches.Histories[branches.CurrentVersionHistoryIndex].Items
+					losing := branches.Histories[1-branches.CurrentVersionHistoryIndex].Items
+					if len(winning) != 2 || winning[0].EventId != 5 || winning[0].Version != 2 || winning[1].EventId != 7 || winning[1].Version != 11 || len(losing) != 1 || losing[0].EventId != int64(closeID) || losing[0].Version != 2 {
+						return fmt.Errorf("%s wrong completion branches %v", peer.name, branches)
+					}
+					fmt.Printf("%s winner=5@2,7@11 retained=%d@2\n", peer.name, closeID)
+				}
 			}
 			if r.disconnect != nil && beforeDisconnect == nil {
 				beforeDisconnect = replica
@@ -203,15 +225,47 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return fmt.Errorf("wrong divergent source %v: %v", committed, err)
 			}
 		} else {
-			poll, cancel := context.WithTimeout(local, 45*time.Second)
+			poll, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
-			task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+			var task *wf.PollWorkflowTaskQueueResponse
+			for {
+				task, err = b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+				if err != nil || len(task.GetTaskToken()) != 0 || poll.Err() != nil {
+					break
+				}
+			}
 			if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
 				return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
 			}
 			committed, err = fullLocalHistory(local, b.workflow, name, first)
 			if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
 				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
+			}
+			if completion {
+				commands := make([]*commandpb.Command, 0, len(markers)+1)
+				for _, label := range markers {
+					commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER, Attributes: &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: label}}})
+				}
+				commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}})
+				if _, err := b.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: delayed.Identity, Commands: commands}); err != nil {
+					return fmt.Errorf("complete delayed task: %w", err)
+				}
+				closed, err := fullLocalHistory(local, b.workflow, name, first)
+				if err != nil || len(closed.GetEvents()) != closeID || !proto.Equal(committed, &historypb.History{Events: closed.Events[:5]}) {
+					return fmt.Errorf("unexpected delayed completion %v: %v", closed, err)
+				}
+				done := closed.Events[5].GetWorkflowTaskCompletedEventAttributes()
+				for index, label := range markers {
+					mark := closed.Events[6+index].GetMarkerRecordedEventAttributes()
+					if mark.GetMarkerName() != label || mark.GetWorkflowTaskCompletedEventId() != 6 {
+						return fmt.Errorf("wrong delayed marker %d: %v", index, mark)
+					}
+				}
+				if done.GetScheduledEventId() != 2 || done.GetStartedEventId() != 5 || closed.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 6 {
+					return fmt.Errorf("wrong delayed task links %v", closed)
+				}
+				fmt.Printf("delayed v2 completion run=%s events=%d scheduled=2 started=5 completed=6 markers=%v close=%d\n", first.RunId, closeID, markers, closeID)
+				committed = closed
 			}
 			for i, event := range committed.Events {
 				if event.Version != 2 || event.EventId != int64(i+1) {
@@ -220,6 +274,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			}
 		}
 		runs, count = runs[1:], 7
+		// The v11 failover closes the in-flight task before its v2 completion arrives.
+		// The closing batch belongs on a losing branch, never the current history.
 	}
 	for _, run := range runs {
 		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {

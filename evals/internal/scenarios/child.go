@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
@@ -151,4 +152,71 @@ func verifyChildHistory(ctx context.Context, e *Env, run client.WorkflowRun) err
 		return fmt.Errorf("child %s/%s has unexpected parent", childID, childRun)
 	}
 	return wantResult(ctx, e.Client.GetWorkflow(ctx, childID, childRun), "hello")
+}
+
+const childCron = "@every 1h"
+
+func cronParent(ctx workflow.Context) (string, error) {
+	ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		WorkflowID:        workflow.GetInfo(ctx).WorkflowExecution.ID + "-cron",
+		CronSchedule:      childCron,
+		ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
+	})
+	var child workflow.Execution
+	if err := workflow.ExecuteChildWorkflow(ctx, policyChild, false).GetChildWorkflowExecution().Get(ctx, &child); err != nil {
+		return "", err
+	}
+	return child.RunID, nil
+}
+
+// Closing the parent before the first tick must terminate the delayed child without dispatching it.
+func verifyCronChild(ctx context.Context, e *Env) error {
+	parent, err := e.start(ctx, cronParent)
+	if err != nil {
+		return err
+	}
+	var run string
+	if err := parent.Get(ctx, &run); err != nil {
+		return err
+	}
+	if run == "" {
+		return fmt.Errorf("missing cron child run")
+	}
+	id := parent.GetID() + "-cron"
+	var initiated int64
+	h := e.Client.GetWorkflowHistory(ctx, parent.GetID(), parent.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for h.HasNext() {
+		event, err := h.Next()
+		if err != nil {
+			return err
+		}
+		if a := event.GetStartChildWorkflowExecutionInitiatedEventAttributes(); a != nil {
+			if initiated != 0 || a.GetCronSchedule() != childCron || a.GetWorkflowId() != id {
+				return fmt.Errorf("unexpected cron initiation %v", a)
+			}
+			initiated = event.EventId
+		}
+	}
+	if initiated == 0 {
+		return fmt.Errorf("missing cron initiation")
+	}
+	h = e.Client.GetWorkflowHistory(ctx, id, run, true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for h.HasNext() {
+		event, err := h.Next()
+		if err != nil {
+			return err
+		}
+		if event.EventId == 1 {
+			a := event.GetWorkflowExecutionStartedEventAttributes()
+			delay := a.GetFirstWorkflowTaskBackoff().AsDuration()
+			if a.GetCronSchedule() != childCron || a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || delay < time.Hour-time.Second || delay > time.Hour || a.GetParentInitiatedEventId() != initiated || a.GetParentWorkflowExecution().GetRunId() != parent.GetRunID() {
+				return fmt.Errorf("unexpected cron start %v", a)
+			}
+		} else if event.EventId == 2 && event.GetWorkflowExecutionTerminatedEventAttributes().GetReason() == "by parent close policy" {
+			return nil
+		} else {
+			return fmt.Errorf("unexpected delayed child event %v", event)
+		}
+	}
+	return fmt.Errorf("missing delayed child termination")
 }

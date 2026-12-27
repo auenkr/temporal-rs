@@ -54,6 +54,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("SHARD_CONTROL") == "true" {
+		return shardControl(ctx, c)
+	}
 	if os.Getenv("OPENAPI_QUOTA") == "true" {
 		return openAPIQuota(ctx, c)
 	}
@@ -237,7 +240,10 @@ func namespaceSmoke() (err error) {
 				if err := adminWindow("admin_local", "rust", c.PIDs()["frontend"], "", true); err != nil {
 					return err
 				}
-				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				rustAdmin, err = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				if err != nil {
+					return err
+				}
 				if err := adminWindow("admin_local", "rust", c.PIDs()["frontend"], "", false); err != nil {
 					return err
 				}
@@ -257,7 +263,11 @@ func namespaceSmoke() (err error) {
 				if err := adminWindow("admin_local", "go", c.PIDs()["frontend"], "", true); err != nil {
 					return err
 				}
-				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
+				goAdmin, err := admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				if err != nil {
+					return err
+				}
+				if err := compareAnswers("Admin", 25, goAdmin, rustAdmin); err != nil {
 					return err
 				}
 				if err := adminWindow("admin_local", "go", c.PIDs()["frontend"], "", false); err != nil {

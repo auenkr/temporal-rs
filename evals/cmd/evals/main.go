@@ -295,6 +295,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "child_versioned" {
+		selected = []scenarios.Scenario{scenarios.VersionedChild(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_replication" {
 		selected = []scenarios.Scenario{scenarios.MatchingReplication(impl["matching"])}
 	}
@@ -476,6 +479,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "auto_reset" {
 		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "child_cross" || focus == "child_cross_disabled" {
+		selected = []scenarios.Scenario{scenarios.CrossChild(impl["history"], focus)}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "child_cron_handoff" {
+		selected = []scenarios.Scenario{scenarios.ChildCronHandoff(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
 		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
 	}
@@ -579,7 +588,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "build_forward" {
 		dynamicConfig, err = filepath.Abs("config/build-forward.yaml")
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "matching_replication" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "child_versioned" || focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "matching_replication" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" {

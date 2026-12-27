@@ -26,7 +26,7 @@ type adminTarget struct {
 
 // answers sends requests that change nothing, or whose changes do not show in later answers, so that both
 // frontends must answer the same. Only times and counts that differ from call to call are removed.
-func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminServiceClient) []standaloneAnswer {
+func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminServiceClient) ([]standaloneAnswer, error) {
 	var answers []standaloneAnswer
 	add := func(name string, resp proto.Message, err error) {
 		answers = append(answers, standaloneAnswer{name, resp, err})
@@ -130,7 +130,13 @@ func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminService
 		add("delete with "+name, deleted, err)
 	}
 
-	for _, shard := range []int32{1, 0, 1 << 20} {
+	shardResponse, err := renewedShard(ctx, svc)
+	if err != nil {
+		return nil, err
+	}
+	shardResponse.ShardInfo.UpdateTime, shardResponse.ShardInfo.QueueStates = nil, nil
+	add("get shard b", shardResponse, nil)
+	for _, shard := range []int32{0, 1 << 20} {
 		resp, err := svc.GetShard(ctx, &adminservice.GetShardRequest{ShardId: shard})
 		if info := resp.GetShardInfo(); info != nil {
 			info.UpdateTime, info.QueueStates = nil, nil
@@ -220,5 +226,5 @@ func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminService
 			add("count "+name+" in "+namespace, counted, err)
 		}
 	}
-	return answers
+	return answers, nil
 }
