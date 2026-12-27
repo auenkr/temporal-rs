@@ -12,6 +12,7 @@ import (
 	h "go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	op "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -106,4 +107,73 @@ func describeGuards(ctx context.Context, client op.NexusOperationServiceClient, 
 		return fmt.Errorf("unchanged long poll elapsed=%v: %v", time.Since(start), err)
 	}
 	return nil
+}
+
+func describeFuture(ctx context.Context, client op.NexusOperationServiceClient, namespace string, key nexusSyncKey, token []byte) error {
+	for _, epoch := range []bool{false, true} {
+		var ref p.ChasmComponentRef
+		if err := proto.Unmarshal(token, &ref); err != nil {
+			return err
+		}
+		if epoch {
+			ref.ExecutionVersionedTransition.NamespaceFailoverVersion++
+			ref.ExecutionVersionedTransition.TransitionCount = 1
+		} else {
+			ref.ExecutionVersionedTransition.TransitionCount++
+		}
+		future, err := proto.Marshal(&ref)
+		if err != nil {
+			return err
+		}
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := client.DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: namespace, OperationId: key.id, RunId: key.run, LongPollToken: future,
+		}})
+		cancel()
+		fmt.Printf("Nexus future epoch=%t response=%t err=%v\n", epoch, resp != nil, err)
+		if resp != nil || err == nil {
+			return fmt.Errorf("expected future reference rejection")
+		}
+	}
+	return nil
+}
+
+func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, token []byte) (func(*wf.DescribeNexusOperationExecutionResponse) error, error) {
+	sent := make(closePollSent, 1)
+	conn, err := historyConn(ctx, grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
+	if err != nil {
+		return nil, err
+	}
+	type result struct {
+		response *op.DescribeNexusOperationResponse
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer conn.Close()
+		call, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		resp, err := op.NewNexusOperationServiceClient(conn).DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: namespace, OperationId: key.id, RunId: key.run, LongPollToken: token, IncludeInput: true, IncludeOutcome: true,
+		}})
+		done <- result{resp, err}
+	}()
+	select {
+	case <-sent:
+	case r := <-done:
+		return nil, fmt.Errorf("Describe failed before send: %v", r.err)
+	}
+	select {
+	case r := <-done:
+		return nil, fmt.Errorf("Describe returned before mutation: %v", r.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	return func(want *wf.DescribeNexusOperationExecutionResponse) error {
+		r := <-done
+		if r.err != nil || !proto.Equal(r.response.GetFrontendResponse(), want) {
+			return fmt.Errorf("Describe wake mismatch at transition %d: %v", want.Info.StateTransitionCount, r.err)
+		}
+		fmt.Printf("Nexus Describe wake matched transition=%d\n", want.Info.StateTransitionCount)
+		return nil
+	}, nil
 }
