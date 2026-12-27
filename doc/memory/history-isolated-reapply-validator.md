@@ -24,3 +24,25 @@ Run, attempt, revision and digests are bound externally via Actions metadata;
 the traces contain process arguments and RPC peers, not listener inodes or
 embedded revisions. Event payload equality is asserted by the pinned producer,
 not independently reconstructed here. No strict inventory changes.
+
+## Independent cold owners
+
+Validator `e541ab94c04cf25d20cf89c3323d277f81d7a125` passed Actions
+`52189215240` with two independent retained-archive jobs. No producer reruns.
+
+| Successor | Producer revision | Producer run | Validator job | Supplement artifact |
+| --- | --- | --- | --- | --- |
+| Go (default target above) | `04467fbd5665f69ae740c43f29a7543a1bc8bb6a` | 52182905125 | 161384695176 | 18008285839 |
+| Rust | `877818353007647aac8720347754509342bef77d` | 52187830241 | 161384695436 | 18007134964 |
+
+Rust target:
+
+```json
+[{"family":"reapply","revision":"877818353007647aac8720347754509342bef77d","run":"52187830241","successor":"rust","go":"18007097392","rust":"18007586658"}]
+```
+
+The target selects the expected successor independently of each warm owner.
+Both reports retained the 0/0/1/1 then 1/1/2/2 signal pattern and rejected
+17 mutations each: the original 13 plus wrong cold executable and missing
+cold mutation for each starting owner. Reports separate `measured` from
+`go_successor` or `rust_successor`. Do not pool revisions for strict counts.
