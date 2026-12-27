@@ -27,14 +27,49 @@ impl WorkflowApi {
                 "standalone snapshot with events or successor",
             ));
         }
-        let Some(StateAttributes::SyncWorkflowStateSnapshotAttributes(snapshot)) =
-            artifact.state_attributes
-        else {
-            return Err(Error::NotPorted("standalone mutation"));
+        let snapshot = match artifact.state_attributes {
+            Some(StateAttributes::SyncWorkflowStateSnapshotAttributes(snapshot)) => snapshot
+                .state
+                .ok_or_else(|| Error::invalid_argument("missing standalone snapshot"))?,
+            // Go's first sync can encode the entire tree as a delta from zero.
+            Some(StateAttributes::SyncWorkflowStateMutationAttributes(delta))
+                if artifact.is_first_sync =>
+            {
+                let base = delta
+                    .exclusive_start_versioned_transition
+                    .filter(|v| v.transition_count == 0)
+                    .ok_or_else(|| Error::NotPorted("standalone incremental mutation"))?;
+                let m = delta
+                    .state_mutation
+                    .ok_or_else(|| Error::invalid_argument("missing standalone mutation"))?;
+                let mut info = m
+                    .execution_info
+                    .ok_or_else(|| Error::invalid_argument("missing standalone info"))?;
+                if info.transition_history.first().is_none_or(|v| {
+                    v.namespace_failover_version != base.namespace_failover_version
+                }) || !m.updated_sub_state_machines.is_empty()
+                    || !m.updated_update_infos.is_empty()
+                    || m.sub_state_machine_tombstone_batches.iter().any(|b| !b.state_machine_tombstones.is_empty())
+                {
+                    return Err(Error::NotPorted("complex standalone initial mutation"));
+                }
+                info.sub_state_machine_tombstone_batches = m.sub_state_machine_tombstone_batches;
+                temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState {
+                    execution_info: Some(info),
+                    execution_state: m.execution_state,
+                    next_event_id: crate::constants::FIRST_EVENT_ID,
+                    chasm_nodes: m.updated_chasm_nodes,
+                    activity_infos: m.updated_activity_infos,
+                    timer_infos: m.updated_timer_infos,
+                    child_execution_infos: m.updated_child_execution_infos,
+                    request_cancel_infos: m.updated_request_cancel_infos,
+                    signal_infos: m.updated_signal_infos,
+                    signal_requested_ids: m.signal_requested_ids,
+                    ..Default::default()
+                }
+            }
+            _ => return Err(Error::NotPorted("standalone mutation")),
         };
-        let snapshot = snapshot
-            .state
-            .ok_or_else(|| Error::invalid_argument("missing standalone snapshot"))?;
         let key = WorkflowKey::new(sync.namespace_id, sync.workflow_id, sync.run_id);
         let info = snapshot
             .execution_info

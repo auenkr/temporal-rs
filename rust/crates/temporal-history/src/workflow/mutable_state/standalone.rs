@@ -382,7 +382,10 @@ impl MutableState {
                 && attempt.started_stamp != 0
                 && token.activity_attempt_stamp != attempt.started_stamp)
         {
-            return Err(Error::not_found("activity task not found"));
+            return Err(Error::not_found(format!(
+                "activity not found for ID: {}",
+                token.activity_id
+            )));
         }
         let now = Some(to_proto_timestamp(self.now()));
         let mut outcome = a::ActivityOutcome::default();
@@ -450,7 +453,6 @@ impl MutableState {
                     failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
                         details,
                         identity: cancel.identity.clone(),
-                        ..Default::default()
                     })),
                     ..Default::default()
                 };
