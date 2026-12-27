@@ -565,10 +565,15 @@ impl MutableState {
             .as_ref()
             .map_or(0, Message::encoded_len);
         let others = self.pending.activity_failure_size() - current as i64;
+        let total = size as i64 + others;
         let total_limit = self.settings.activity_failure_total_size_limit_error;
-        if total_limit > 0 && size as i64 + others > total_limit as i64 {
-            tracing::warn!("total activity failure size exceeds error limit.");
+        if total_limit > 0 && total > total_limit as i64 {
+            tracing::warn!(total, "total activity failure size exceeds error limit.");
             return Some(truncate_with_depth(failure, MIN_RETAINED_FAILURE_SIZE, 0));
+        }
+        let total_warn = self.settings.activity_failure_total_size_limit_warn;
+        if total_warn > 0 && total > total_warn as i64 {
+            tracing::warn!(total, "total activity failure size exceeds warn limit.");
         }
         let limit = self.settings.activity_failure_size_limit_error;
         if size <= limit.max(self.settings.activity_failure_size_limit_warn) {

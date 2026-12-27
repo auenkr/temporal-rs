@@ -154,6 +154,7 @@ pub struct Settings {
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
     pub activity_failure_size_limit_error: usize,
+    pub activity_failure_total_size_limit_warn: usize,
     /// Limit for all pending activities of a run together. 0 turns it off.
     pub activity_failure_total_size_limit_error: usize,
     pub history_archival_configured: bool,
@@ -202,6 +203,7 @@ impl Default for Settings {
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
             activity_failure_size_limit_error: 4 << 10,
+            activity_failure_total_size_limit_warn: 2 << 20,
             activity_failure_total_size_limit_error: 4 << 20,
             history_archival_configured: false,
             visibility_archival_configured: false,
