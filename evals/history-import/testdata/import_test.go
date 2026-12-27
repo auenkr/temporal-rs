@@ -510,6 +510,28 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		if divergent && !proto.Equal(histories, replayed) {
 			t.Fatalf("fork changed on replay %v", replayed)
 		}
+		nested := os.Getenv("NESTED_IMPORT") == "true"
+		previousClose := raw.HistoryBatches[3]
+		if nested {
+			closeBatch := &historypb.History{}
+			check(proto.Unmarshal(previousClose.Data, closeBatch))
+			closeBatch.Events[0].Version = 21
+			data, err := proto.Marshal(closeBatch)
+			check(err)
+			raw.HistoryBatches[3] = &commonpb.DataBlob{EncodingType: previousClose.EncodingType, Data: data}
+			request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 4, Version: 11}, {EventId: 5, Version: 21}}}
+			nodes = "6"
+			histories = stage(3, 4, true, 6, "0|6")
+			if histories.CurrentVersionHistoryIndex != 2 || len(histories.Histories) != 3 || !proto.Equal(histories.Histories[0], replayed.Histories[0]) || !proto.Equal(histories.Histories[1], replayed.Histories[1]) {
+				t.Fatalf("unexpected nested fork %v", histories)
+			}
+			t.Logf("nested staged %v", histories)
+			crash(second)
+			first, second = second, first
+			if replay := stage(3, 4, false, 6, "0|6"); !proto.Equal(histories, replay) {
+				t.Fatalf("nested fork changed on replay %v", replay)
+			}
+		}
 		request.HistoryBatches = nil
 		commit, err := host.ImportWorkflowExecution(ctx, request)
 		check(err)
@@ -531,22 +553,44 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		if divergent {
 			old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 1, EndEventId: 4, EndEventVersion: 1, MaximumPageSize: 100}})
 			check(err)
-			if !proto.Equal(got.VersionHistory, histories.Histories[1]) || !proto.Equal(old.Response.VersionHistory, histories.Histories[0]) || len(old.Response.HistoryBatches) != 3 || !proto.Equal(old.Response.HistoryBatches[2], four) {
+			if !proto.Equal(got.VersionHistory, histories.Histories[histories.CurrentVersionHistoryIndex]) || !proto.Equal(old.Response.VersionHistory, histories.Histories[0]) || len(old.Response.HistoryBatches) != 3 || !proto.Equal(old.Response.HistoryBatches[2], four) {
 				t.Fatalf("wrong cold branches current=%v old=%v", got.VersionHistory, old.Response)
+			}
+			if nested {
+				middle, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 1, EndEventId: 5, EndEventVersion: 11, MaximumPageSize: 100}})
+				check(err)
+				if !proto.Equal(middle.Response.VersionHistory, histories.Histories[1]) || fmt.Sprint(middle.Response.HistoryNodeIds) != "[1 3 4 5]" || len(middle.Response.HistoryBatches) != 4 || !proto.Equal(middle.Response.HistoryBatches[3], previousClose) || fmt.Sprint(old.Response.HistoryNodeIds) != "[1 3 4]" {
+					t.Fatalf("wrong nested branches %v %v", middle.Response, old.Response)
+				}
+				for i := 0; i < 3; i++ {
+					if !proto.Equal(middle.Response.HistoryBatches[i], raw.HistoryBatches[i]) || (i < 2 && !proto.Equal(old.Response.HistoryBatches[i], raw.HistoryBatches[i])) {
+						t.Fatalf("wrong ancestor batch %d", i)
+					}
+				}
+				t.Logf("nested cold middle=%v", middle.Response.VersionHistory.Items)
 			}
 			t.Logf("divergent cold current=%v old=%v", got.VersionHistory.Items, old.Response.VersionHistory.Items)
 		}
 		if os.Getenv("MIXED_IMPORT") == "true" {
 			items := got.GetVersionHistory().GetItems()
-			if len(items) != 2 || !proto.Equal(items[0], request.VersionHistory.Items[0]) || !proto.Equal(items[1], request.VersionHistory.Items[1]) {
+			if len(items) != len(request.VersionHistory.Items) {
 				t.Fatalf("unexpected cold versions %v", items)
+			}
+			for i, item := range items {
+				if !proto.Equal(item, request.VersionHistory.Items[i]) {
+					t.Fatalf("unexpected cold version %v", item)
+				}
 			}
 			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
 			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 			cmd.Stdin = strings.NewReader(`SELECT e.next_event_id,e.last_write_version,c.last_write_version FROM executions e JOIN current_executions c ON e.run_id=c.run_id WHERE c.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid);`)
 			out, err := cmd.CombinedOutput()
 			check(err)
-			if strings.TrimSpace(string(out)) != "6|11|11" {
+			want := "6|11|11"
+			if nested {
+				want = "6|21|21"
+			}
+			if strings.TrimSpace(string(out)) != want {
 				t.Fatalf("unexpected mixed execution %s", out)
 			}
 			t.Logf("mixed cold versions %v rows %s", items, out)
