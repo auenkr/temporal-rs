@@ -15,8 +15,15 @@ checkpoint, late completion rejection, stable projections, and one terminal
 root write in the disposable database. The window does not prove queue
 execution at an exact instant or rule out writes after the final observation.
 
-Actions `52118932554` on `6bdcb4ed8` is in progress; no outcome claimed.
-This manual-only handoff follows `b8f31ad81` then `07122a3ba`. Retain the
+Actions [52118932554](https://github.com/auenkr/temporal-rs/actions/runs/52118932554)
+passed on `6bdcb4ed886df2a7513e38e15c51cfeb7dfe8618`. The exact marker
+gate passed once each for Go → Go, Rust → Go and Go → Rust: running past
+the obsolete deadline, one terminal heartbeat timeout on attempt one,
+and NotFound on late completion. No production fix was needed.
+
+M2: pick `b8f31ad81` then `07122a3ba` if absent, then `546e2765` and this
+evidence note. The fixture and reusable gates match the tested revision;
+the manual caller only removes the branch push trigger. Retain the
 shared CHASM timer route from standalone retry; do not reapply `a4636961`
 or `92fc81cb` if already included. Merge the selector into the pin gate
 without dropping other scenarios. The handoff adds no production code.
