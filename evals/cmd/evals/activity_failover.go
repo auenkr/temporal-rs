@@ -158,6 +158,15 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	if err := verify(ex, beat, 2); err != nil {
 		return err
 	}
+	for _, probe := range []*failoverActivity{held, retry} {
+		short, cancel := context.WithTimeout(ctx, 6*time.Second)
+		extra, err := standby.workflow.PollActivityTaskQueue(short, probe.poll)
+		cancel()
+		if len(extra.GetTaskToken()) != 0 || extra.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
+			return fmt.Errorf("unexpected duplicate delivery: %v %v", extra, err)
+		}
+		fmt.Printf("no additional activity on %s status=%v\n", probe.execution.RunId, status.Code(err))
+	}
 	fmt.Println("promoted retry completed once, old and replayed tokens rejected, database next=9")
 	return nil
 }
