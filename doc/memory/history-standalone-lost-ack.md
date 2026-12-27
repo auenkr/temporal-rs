@@ -15,3 +15,7 @@ Independently, while the first task is still started, `second-worker` polls the 
 Actions run 52124102755 passed at f8c236d5df22a542eda3dc8ee2d269b1391fc808. The all-Go column exercised three Go restarts; the Rust History column exercised Rust restart, Rust to Go and Go to Rust with Go peers. All six cases required the two durable rows before pickup, no second token in the bounded public check and one committed start and completion. This models a lost success response, not a network outage.
 
 For M2, apply f8c236d5d after the corrected unsent fixture 6d04e1099 and take this final note. The separate partition-targeted and post-completion extension is not part of this evidence or pick.
+
+## Combined History verification
+
+At `75321e829`, Actions `52175295181` passed all six cases (artifact `18001698725`). Three Go restarts, a Rust restart and both cross-implementation replacements preserved the original transfer and one Matching row before release. Replay produced two durable rows before pickup. Each run recorded one committed start and completion, the expected result and no second token during the three-second public poll. Pending backlog `52175295214` and unsent transfer `52175295173` passed with the same shared helpers. Physical drain, partition-targeted polling and post-completion redelivery were outside this run.
