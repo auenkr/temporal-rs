@@ -22,3 +22,34 @@ Rust reuses prefix rebuild for a fresh single-root staged import and checks
 the two-branch token's tree, parent, ancestor range and common prefix.
 This covers one batch-aligned fork before publication, not nested forks,
 concurrent writers, routing or arbitrary existing-execution divergence.
+
+## Second batch-aligned fork across sequential owners
+
+Base `678525f9f`, fixture `4678b5983`. [Baseline 52144618464](https://github.com/auenkr/temporal-rs/actions/runs/52144618464)
+showed pinned Go `6f1263af4e13f70502187053004d4680d582e043` creating the
+second fork at event 5 and accepting an unchanged replay. Its explicit cold
+read through (5,11) returned a page token even with page size 100. The first
+fixture stopped on that page. Follow NextPageToken across ancestor ranges.
+Rust failed creation with Unimplemented `divergent import continuation` and
+rejected replay of Go's three-history token with InvalidArgument `Invalid import token.`
+
+[Actions 52146265029](https://github.com/auenkr/temporal-rs/actions/runs/52146265029)
+at `f6ad776c9ae3703bc2784f8cca36124232babb0f` passed Go→Go 161246508102,
+Go→Rust 161246508131, Rust→Go 161246507674 and Rust→Rust 161246508208,
+including the existing import suite and formatting checks. Only History varied.
+
+Enable NESTED_IMPORT alongside the divergent, mixed and interrupted flags.
+A stages through event 3, B extends to 4 at v1, A forks at 4 and closes at 5
+at v11. B replays and replaces only event 5 at v21. A restarts, replays v21
+with EventsApplied=false and identical histories, then commits. Six physical
+nodes and zero executions before commit become six nodes and one execution.
+B restarts and reads the exact batches and branch tokens for the root [(4,1)],
+parent [(3,1),(5,11)] and current [(3,1),(4,11),(5,21)]. SQL confirms next
+ID 6 and both execution and current write versions 21.
+
+Rust checks the linear chain against the current branch's ancestor ranges,
+parent IDs, common prefixes and fork points. A second fork must start within
+the current parent's own suffix. Scope is a fresh unpublished import, two
+successive batch-aligned forks, synthetic versions and sequential direct
+History calls. Sibling forks, deeper trees and concurrent writers remain out
+of scope.
