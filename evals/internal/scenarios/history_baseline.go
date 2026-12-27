@@ -100,6 +100,13 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := json.NewEncoder(f).Encode(map[string]any{"health": health}); err != nil {
 		return err
 	}
+	if err := historyRepair(ctx, env, h, ns, run); err != nil {
+		return fmt.Errorf("%s repair: %w", impl, err)
+	}
+	before, err = inspectRun(ctx, ns, run)
+	if err != nil {
+		return err
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}
