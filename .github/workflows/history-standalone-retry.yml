@@ -113,6 +113,6 @@ jobs:
           for entry in 'attempts=1 heartbeat=true' 'attempts=2 heartbeat=false' 'attempts=2 heartbeat=true'; do
             test "$(grep -Fxc "non-eager $entry scheduled=1 matching=1" results/retry.trace)" = 1
           done
-          test "$(grep -c '^non-eager ' results/retry.trace)" = 3
+          test "$(grep -c '^non-eager attempts=' results/retry.trace)" = 3
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true

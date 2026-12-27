@@ -12,6 +12,11 @@ using the same checkpoint, retry delivery and exhaustion assertions as the
 eager pair. Rejection is a failure, not a passing expected-error test.
 This does not test delayed starts, callbacks or links.
 
-Actions evidence pending. Admission alone cannot establish timer support:
+Run `52125502658` at `f63fc87b3`: Go job `161179991534` emitted all three
+exact admission/pickup markers and the heartbeat retry exhaustion marker.
+The aggregate grep also counted three `non-eager start response` progress
+lines. Restrict the count to `^non-eager attempts=` without changing the
+three exact assertions or the exhaustion gate. Rust result and corrected
+comparison pending. Admission alone cannot establish timer support:
 the candidate also gates pickup timer generation, renewal and expiry on
 `eager_execution_accepted`. No production edits in this probe.
