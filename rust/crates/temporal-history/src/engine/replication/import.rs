@@ -60,7 +60,7 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
         let mut ids = std::collections::HashSet::new();
         for (position, child) in staged.iter().enumerate() {
             let physical = parse_history_branch(&child.branch_token)?;
-            if physical.tree_id != key.run_id || !ids.insert(physical.branch_id) {
+            if physical.tree_id != key.run_id || !ids.insert(physical.branch_id.clone()) {
                 return Err(invalid_token());
             }
             if position == 0 {
