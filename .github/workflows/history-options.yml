@@ -1,7 +1,7 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, t3/history-options-client-status]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, t3/history-options-client-status, t3/history-reactivation-run-change]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: |
           compare_options() (
-          export RESULTS="$RESULTS/$1" OPTIONS_TRANSPORT="$2"
+          export RESULTS="$RESULTS/$1" OPTIONS_TRANSPORT="$2" OPTIONS_RUN_CHANGE="${3:-false}"
           mkdir -p "$RESULTS"
           for side in go rust; do
             export HISTORY_IMPL="$side" DBNAME="temporal_options_${1}_$side" VISIBILITY_DBNAME="visibility_options_${1}_$side"
@@ -79,9 +79,15 @@ jobs:
             if [ "$OPTIONS_TRANSPORT" = true ]; then
               extra=26
               grep '^TRANSPORT ' "$RESULTS/$side.log" > "$dir/transport.txt"
-              test "$(wc -l < "$dir/transport.txt")" = 13
               cat "$dir/sender.txt"
-              diff -u <(printf '17 Unavailable\n17 OK\n18 OK\n19 InvalidArgument\n20 PermissionDenied\n21 Canceled\n22 DeadlineExceeded\n23 DeadlineExceeded\n24 CallerCanceled\n25 OK\n') "$dir/sender.txt"
+              if [ "$OPTIONS_RUN_CHANGE" = true ]; then
+                extra=8
+                test "$(wc -l < "$dir/transport.txt")" = 8
+                diff -u <(printf '31 OK\n32 OK\n33 NotFound\n34 OK\n') "$dir/sender.txt"
+              else
+                test "$(wc -l < "$dir/transport.txt")" = 13
+                diff -u <(printf '17 Unavailable\n17 OK\n18 OK\n19 InvalidArgument\n20 PermissionDenied\n21 Canceled\n22 DeadlineExceeded\n23 DeadlineExceeded\n24 CallerCanceled\n25 OK\n') "$dir/sender.txt"
+              fi
             fi
             jq -se --argjson extra "$extra" 'map(.code)==(["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] + [range($extra) | "OK"]) and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
             grep -E '^(OPTIONS|REACTIVATION) ' "$RESULTS/$side.log" > "$dir/readback.txt"
@@ -97,8 +103,12 @@ jobs:
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
           )
-          compare_options normal false
-          compare_options faults true
+          if [ "$GITHUB_REF_NAME" = t3/history-reactivation-run-change ]; then
+            compare_options rollover true true
+          else
+            compare_options normal false
+            compare_options faults true
+          fi
       - working-directory: rust
         run: |
           cargo fmt -p temporal-history -p temporal-server --check
