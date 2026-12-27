@@ -1504,3 +1504,36 @@ Go pair 2 last actually refused at -3086 ms, then reported the cached
 error at +5637 ms. The follow-up restricts this field to dial events.
 Connection, invoke and verdict fields use independent filters. No samples
 were repeated to regenerate the report.
+
+### Frozen trace audit and persistence limits
+
+Actions 52082230484 passed at `ff420b13717ff56c42ea1fe3a34a6c886c69ac15`.
+`scheduler_timing_audit` only downloaded the original evals artifact from
+52076082960 and analyzed its logs. No cluster or replacement samples ran.
+All ten reconstructed event arrays matched the originals. An independent
+literal TCP refusal check agreed with the corrected filter in every row.
+Only four last-refusal offsets changed, in ms relative to History launch.
+
+|Pair|Owner|Cached public error formerly counted|Actual last refused dial|
+|---|---|---:|---:|
+|2|Rust|5609.277|-3441.314|
+|2|Go|5636.722|-3086.076|
+|4|Go|5634.580|-3071.282|
+|5|Go|5616.226|-5600.778|
+
+All other fields match, including seven strict failures and four public
+failures. The audit's success validates the measurement only.
+
+For each public failure, the passed pre-outage scenario required a durable
+scheduler root, one recorded action with a run ID and one matching target
+via `recorded(ctx, 1)` in evals/internal/scenarios/scheduler_once.go.
+Replacement History logged schedule-specific work (Go start errors and
+Rust CHASM transfer errors). This supports resumption of work but does
+not establish a committed target or a final action count. Each replay
+trace has four peerless Unavailable creates followed by four peerless
+Unavailable deletes. No connected delete or subsequent describe appears.
+The verifier returned before the post-restart database and target history
+checks. The artifact has no database snapshot, and target.json records
+service identity and listener metadata. The late TCP connection provides
+no state read. Post-failure catch-up, uniqueness, final scheduler state
+and settled cleanup remain unknown for all four samples.
