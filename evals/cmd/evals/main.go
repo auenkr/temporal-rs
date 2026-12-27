@@ -452,6 +452,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_public_id_reuse" {
 		selected = []scenarios.Scenario{scenarios.SchedulerPublicIDReuse(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_to_workflow" {
+		selected = []scenarios.Scenario{scenarios.SchedulerToWorkflow(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_id_reuse" {
 		selected = []scenarios.Scenario{scenarios.SchedulerIDReuse(impl["history"])}
 	}
