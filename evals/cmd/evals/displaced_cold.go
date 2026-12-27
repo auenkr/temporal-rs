@@ -22,6 +22,8 @@ type displacedSlots struct {
 type coldDisplaced struct {
 	original     atomic.Pointer[displacedSlots]
 	disconnected chan struct{}
+	secondDown   chan struct{}
+	blocked      atomic.Int64
 	syncs        atomic.Int64
 	replay       atomic.Int64
 	heartbeats   atomic.Int64
@@ -43,6 +45,9 @@ func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 		return false
 	}
 	if task.SourceTaskId == slots.first && vt.GetTransitionCount() == 2 {
+		if c.secondDown != nil {
+			c.blocked.CompareAndSwap(0, stream)
+		}
 		c.replay.Store(stream)
 	}
 	if task.SourceTaskId == slots.last && vt.GetTransitionCount() == 3 && c.replay.Load() == stream {
@@ -51,7 +56,7 @@ func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 	return task.SourceTaskId == c.terminal.Load() && vt.GetTransitionCount() == 4 && c.heartbeats.Load() == stream
 }
 
-func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string, checkDown func() error) error {
+func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string, checkDown func() error, second bool) error {
 	slots := c.original.Load()
 	if os.Getenv("GITHUB_ACTIONS") != "true" || len(receiver.peers) != 2 || receiver.name != "active" || slots == nil || slots.run != run.String() || c.syncs.Load() != 1 || rows == "" {
 		return fmt.Errorf("invalid displaced repair boundary slots=%v syncs=%d", slots, c.syncs.Load())
@@ -59,6 +64,15 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 	impl := "go"
 	if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" {
 		impl = "rust"
+	}
+	disconnected, label := c.disconnected, "history-displaced-cold"
+	if second {
+		disconnected, label = c.secondDown, "history-displaced-return"
+		if impl == "go" {
+			impl = "rust"
+		} else {
+			impl = "go"
+		}
 	}
 	old := receiver.peers[0]
 	if _, err := verifiedExecutable(old.Process.Pid, impl); err != nil {
@@ -72,7 +86,7 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 		return fmt.Errorf("displaced receiver did not crash")
 	}
 	select {
-	case <-c.disconnected:
+	case <-disconnected:
 	case <-time.After(10 * time.Second):
 		return fmt.Errorf("blocked replication stream remained open")
 	}
@@ -89,7 +103,7 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 			replacement, binary = "go", os.Getenv("GO_SERVER")
 		}
 	}
-	next, err := receiver.launch(ctx, binary, "history-displaced-cold", "history")
+	next, err := receiver.launch(ctx, binary, label, "history")
 	if err != nil {
 		return err
 	}
