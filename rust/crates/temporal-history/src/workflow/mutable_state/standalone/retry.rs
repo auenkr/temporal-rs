@@ -83,6 +83,13 @@ impl MutableState {
         });
         self.activity_node("", Some(archetype()), &root);
         self.activity_node("LastAttempt", None, &attempt);
+        let node = self.chasm_nodes.get_mut("").expect("activity root");
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else {
+            return Err(Error::internal("missing activity component"));
+        };
+        attrs
+            .pure_tasks
+            .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
         self.persist_standalone_dispatch(attempt.stamp, true, due)
     }
 

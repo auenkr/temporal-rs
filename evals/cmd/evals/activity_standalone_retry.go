@@ -17,6 +17,7 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	tokens "go.temporal.io/server/api/token/v1"
 	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common/payload"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -189,6 +190,51 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return err
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity}
+	if os.Getenv("RETRY_OUTCOME") == "cancel" {
+		request := &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(), Reason: "stop <retry> & wait"}
+		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil || !time.Now().Before(due) {
+			return fmt.Errorf("cancel before %s: %v", due, err)
+		}
+		closed, err := client.DescribeActivityExecution(ctx, desc)
+		if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
+			return fmt.Errorf("initial cancellation %v: %v", closed, err)
+		}
+		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil {
+			return fmt.Errorf("cancel replay: %w", err)
+		}
+		rows, err = standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		check := func() error {
+			resp, err := client.DescribeActivityExecution(ctx, desc)
+			info := resp.GetInfo()
+			result := resp.GetOutcome().GetFailure()
+			canceled := result.GetCanceledFailureInfo()
+			want := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString(request.Reason)}}
+			if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetAttempt() != 2 || info.GetCloseTime() == nil || !info.GetCloseTime().AsTime().Before(due) || info.GetCanceledReason() != request.Reason || !proto.Equal(info.GetLastFailure(), cause) || result.GetMessage() != "Activity canceled" || canceled.GetIdentity() != request.Identity || !proto.Equal(canceled.GetDetails(), want) {
+				return fmt.Errorf("cancel outcome %v: %v", resp, err)
+			}
+			if !proto.Equal(info.GetCloseTime(), closed.GetInfo().GetCloseTime()) || !proto.Equal(resp.GetOutcome(), closed.GetOutcome()) {
+				return fmt.Errorf("cancellation changed after replay: %v", resp)
+			}
+			if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
+				return err
+			}
+			return retryStamp(ctx, db, run, due, 1)
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		fmt.Printf("retry %s canceled before %s; both timers fenced through %s\n", run, due, time.Now())
+		return nil
+	}
 	wait, cancel := context.WithTimeout(ctx, time.Until(due)+45*time.Second)
 	defer cancel()
 	var second *wf.PollActivityTaskQueueResponse
@@ -231,9 +277,21 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := stale(second.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 		return err
 	}
-	quiet, stop := context.WithTimeout(ctx, 30*time.Second)
+	if err := quietRetry(ctx, client, poll, 5*time.Second); err != nil {
+		return err
+	}
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil || rows != after {
+		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
+	}
+	fmt.Printf("retry %s started=%s stamp=2 exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime())
+	return retryStamp(ctx, db, run, due, 2)
+}
+
+func quietRetry(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
+	quiet, stop := context.WithTimeout(ctx, duration+25*time.Second)
 	defer stop()
-	window := time.AfterFunc(5*time.Second, stop)
+	window := time.AfterFunc(duration, stop)
 	defer window.Stop()
 	for quiet.Err() == nil {
 		extra, err := client.PollActivityTaskQueue(quiet, poll)
@@ -244,10 +302,5 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if ctx.Err() != nil || quiet.Err() != context.Canceled {
 		return fmt.Errorf("duplicate observation interrupted: %v", quiet.Err())
 	}
-	after, err := standaloneRows(ctx, "global_active", run)
-	if err != nil || rows != after {
-		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
-	}
-	fmt.Printf("retry %s started=%s stamp=2 exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime())
-	return retryStamp(ctx, db, run, due, 2)
+	return nil
 }

@@ -8,7 +8,7 @@ use temporal_proto::temporal::api::failure::v1::{
 use temporal_proto::temporal::api::workflowservice::v1::StartActivityExecutionRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
-fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
     let mut state = MutableState::new(
         shard.clone(),
@@ -23,6 +23,7 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
             request_id: "start".into(),
             request_eager_execution: true,
             schedule_to_close_timeout: Some(to_proto_duration(timeout)),
+            start_to_close_timeout: window.map(to_proto_duration),
             retry_policy: Some(RetryPolicy {
                 initial_interval: Some(to_proto_duration(Duration::SECOND)),
                 maximum_interval: Some(to_proto_duration(Duration::SECOND)),
@@ -32,6 +33,11 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
             ..Default::default()
         })
         .unwrap();
+    (state, shard)
+}
+
+fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+    let (mut state, shard) = eager(timeout, None);
     let failure = Failure {
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo {
@@ -83,10 +89,63 @@ fn override_survives_policy_cap_and_due_replay() {
 }
 
 #[test]
+fn cancellation_fences_both_retry_timers() {
+    let (mut state, shard) = after_failure(Duration::HOUR);
+    state
+        .apply_standalone(&Token::default(), Update::RequestCancel(Default::default()))
+        .unwrap();
+    assert!(!state.is_running());
+    assert!(!state.standalone_valid(2).unwrap());
+    for seconds in [60, 62] {
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(seconds);
+        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+    }
+    assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+}
+
+#[test]
 fn retry_at_schedule_to_close_deadline_is_terminal() {
     let (mut state, _) = after_failure(Duration::MINUTE);
     let outcome = state.standalone_outcome().unwrap().unwrap();
     assert_eq!(outcome.retry_state(), RetryState::Timeout);
     assert!(!state.dispatch_standalone_retry(NOW).unwrap());
     assert!(!state.insert_tasks().contains_key(&Category::TIMER));
+}
+
+#[test]
+fn timeout_replay_cannot_schedule_a_second_retry() {
+    let (mut state, shard) = eager(Duration::MINUTE, Some(Duration::SECOND));
+    let fire = NOW + chrono::Duration::seconds(1);
+    assert!(!state.expire_standalone(NOW).unwrap());
+    shard.seconds.store(1, Ordering::SeqCst);
+    assert!(state.expire_standalone(fire).unwrap());
+    assert!(!state.expire_standalone(fire).unwrap());
+    assert!(!state.dispatch_standalone_retry(fire).unwrap());
+    assert!(state.standalone_valid(2).unwrap());
+    shard.seconds.store(2, Ordering::SeqCst);
+    let due = NOW + chrono::Duration::seconds(2);
+    assert!(state.dispatch_standalone_retry(due).unwrap());
+    assert!(!state.dispatch_standalone_retry(due).unwrap());
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+}
+
+#[test]
+fn timeout_retry_deadline_preserves_distinct_attempt_and_outcome() {
+    let (mut state, shard) = eager(Duration::from_secs(2), Some(Duration::SECOND));
+    shard.seconds.store(1, Ordering::SeqCst);
+    assert!(state.expire_standalone(state.now()).unwrap());
+    let outcome = state.standalone_outcome().unwrap().unwrap();
+    assert_eq!(outcome.retry_state(), RetryState::Timeout);
+    let last = state.standalone_info(false).unwrap().last_failure.unwrap();
+    assert_eq!(last.message, "activity StartToClose timeout");
+    use temporal_proto::temporal::api::activity::v1::activity_execution_outcome::Value;
+    let Some(Value::Failure(deadline)) = outcome.value else {
+        panic!("expected timeout outcome");
+    };
+    let Some(FailureInfo::TimeoutFailureInfo(info)) = deadline.failure_info else {
+        panic!("expected deadline failure");
+    };
+    assert_eq!(info.timeout_type(), TimeoutType::ScheduleToClose);
+    assert!(!state.dispatch_standalone_retry(state.now()).unwrap());
 }

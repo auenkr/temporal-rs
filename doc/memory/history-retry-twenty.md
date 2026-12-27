@@ -1,0 +1,36 @@
+# Single-revision standalone retry comparison
+
+The isolated caller runs 8 failure jobs (two owners × two replacement owners
+× cancel/exhaust) and 4 each for timeout same-owner, timeout takeover and
+insufficient budget (two initial owners × Heartbeat/StartToClose). The last
+three groups use neutral failure axes. Each job has disposable PostgreSQL.
+
+Base `cbb714a9` already combines `d008686d6` timeout support and the Rust-only
+`072527c07` cancellation delta. Do not reapply those dependencies. The failure
+fixture matches `8ecf3545c`, the budget fixture matches `7db68baa4`. Keep the
+Go pin, Rust gates, marker checks and all persisted-state and late poll checks.
+Separate timeout cancellation and pre-expiry budget takeover are not counted.
+
+Actions `52182771451` passed **20/20** at the single revision
+`1127708ba578a8a570abf23b047d31deaef2af23`, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Reported groups: failure 8/8,
+timeout 4/4, takeover 4/4, budget 4/4. This resolves the split-revision
+evidence gap for this candidate, not for a later integration tree. Budget
+checks retain the positive size-estimate exception only with unchanged other
+fields, outcome and execution/CHASM columns. Quiet polls are bounded.
+
+## M2 integration order
+
+1. On the existing scheduled-dispatch stack, port missing hunks only from
+   `git diff c05b27011 cbb714a9 -- rust` (six files, including tests).
+   Keep newer engine logic: only the eager heartbeat admission guard and
+   message change there. Do not replace the engine file or repeat `072527c07`.
+2. From `334345158` take `activity_standalone_retry.go`, `activity_timeout_retry.go`
+   and `activity_timeout_budget.go` under `evals/cmd/evals`, plus only the
+   `standalone_timeout_retry` isolation and routing hunks in `global_restore.go`.
+   The commit alone does not add the inherited timeout fixture or selectors.
+3. Merge the shared `history-standalone-retry.yml` inputs, matrix, build and
+   marker gates from `334345158`, preserving any additional cases. Take its
+   manual `history-retry-twenty.yml` caller. Skip `1127708ba` (push trigger
+   only). Do not count the independent `555b80da9` or `550cdf740` extensions
+   in this result or overwrite them if already integrated.
