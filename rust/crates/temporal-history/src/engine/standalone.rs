@@ -4,7 +4,9 @@ use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
+use temporal_proto::temporal::api::enums::v1::ActivityIdReusePolicy;
 use temporal_proto::temporal::api::workflowservice::v1 as wf;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
@@ -290,7 +292,7 @@ impl WorkflowApi {
                 Priority::High,
             )
             .await?;
-        match shard
+        let previous = match shard
             .get_current_execution(WorkflowKeyRequest {
                 namespace_id: namespace.into(),
                 workflow_id: id.into(),
@@ -303,26 +305,30 @@ impl WorkflowApi {
             Ok(current) => {
                 let key = WorkflowKey::new(namespace, id, &current.run_id);
                 let mut lease = self.any_run(&shard, &key, archetype()).await?;
-                let same = lease
-                    .state()
-                    .expect("loaded")
-                    .execution_state()
-                    .create_request_id
-                    == start.request_id;
-                lease.release()?;
-                pointer.release()?;
-                if !same {
+                let state = lease.state().expect("loaded");
+                if state.execution_state().create_request_id == start.request_id {
+                    lease.release()?;
+                    pointer.release()?;
+                    return Ok(wf::StartActivityExecutionResponse {
+                        run_id: current.run_id,
+                        started: false,
+                        ..Default::default()
+                    });
+                }
+                if state.execution_state().state() != WorkflowExecutionState::Completed
+                    || start.id_reuse_policy() != ActivityIdReusePolicy::AllowDuplicate
+                {
+                    lease.release()?;
+                    pointer.release()?;
                     return Err(Error::NotPorted("standalone activity ID conflict policy"));
                 }
-                return Ok(wf::StartActivityExecutionResponse {
-                    run_id: current.run_id,
-                    started: false,
-                    ..Default::default()
-                });
+                let version = state.last_write_version()?;
+                lease.release()?;
+                Some((current.run_id, version))
             }
-            Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
+            Err(Error::Persistence(PersistenceError::NotFound(_))) => None,
             Err(err) => return Err(err),
-        }
+        };
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut state = MutableState::new(
             shard.clone(),
@@ -338,10 +344,16 @@ impl WorkflowApi {
             .acquire(state.workflow_key(), archetype(), Priority::High)
             .await?;
         lease.install(state)?;
+        let mode = if previous.is_some() {
+            CreateWorkflowMode::UpdateCurrent
+        } else {
+            CreateWorkflowMode::BrandNew
+        };
+        let (previous_run_id, previous_last_write_version) = previous.unwrap_or_default();
         let write = Write::Create {
-            mode: CreateWorkflowMode::BrandNew,
-            previous_run_id: String::new(),
-            previous_last_write_version: 0,
+            mode,
+            previous_run_id,
+            previous_last_write_version,
             check_run_already_exists: false,
         };
         lease
