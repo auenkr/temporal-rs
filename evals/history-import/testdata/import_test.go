@@ -83,7 +83,7 @@ func TestHistoryImport(t *testing.T) {
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: impl, Env: environment, LogDir: os.Getenv("RESULTS")})
 	check(err)
 	defer servers.Kill()
-	frontend, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	frontend, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStatsHandler(replayStats{}))
 	check(err)
 	defer frontend.Close()
 	service := wf.NewWorkflowServiceClient(frontend)
@@ -456,13 +456,57 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 						}
 						unchanged()
 					}
+					expectedCalls := len(want) + 1
+					if discover {
+						gate := &replayGate{sent: make(chan string, 2), release: make(chan struct{})}
+						replay := context.WithValue(attempt, replayKey{}, gate)
+						historyDone, adminDone := make(chan error, 1), make(chan error, 1)
+						go func() {
+							resp, err := client.ImportWorkflowExecution(replay, proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest))
+							if resp != nil || err == nil {
+								historyDone <- fmt.Errorf("unexpected History reply %v %v", resp, err)
+								return
+							}
+							historyDone <- serviceerror.ToStatus(err).Err()
+						}()
+						go func() {
+							resp, err := adminservice.NewAdminServiceClient(frontend).ImportWorkflowExecution(replay, &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: original})
+							if resp != nil {
+								err = fmt.Errorf("unexpected Frontend reply %v", resp)
+							}
+							adminDone <- err
+						}()
+						seen := map[string]bool{}
+						for range 2 {
+							select {
+							case path := <-gate.sent:
+								seen[path] = true
+							case <-attempt.Done():
+								t.Fatalf("missing concurrent replay payloads: %v", seen)
+							}
+						}
+						if !seen["history"] || !seen["frontend"] || len(historyDone) != 0 || len(adminDone) != 0 {
+							t.Fatalf("replays did not overlap: %v", seen)
+						}
+						unchanged()
+						close(gate.release)
+						duplicate(<-historyDone)
+						duplicate(<-adminDone)
+						route.verify(t, 0, codes.AlreadyExists)
+						if len(route.trace) != expectedCalls || len(gate.sent) != 0 {
+							t.Fatal("extra concurrent replay call")
+						}
+						checkHistory()
+						t.Log("concurrent lost OK replay History=AlreadyExists Frontend=AlreadyExists unchanged nodes [1 3 4 5]")
+						expectedCalls++
+					}
 					resp, err := client.ImportWorkflowExecution(attempt, request)
 					if resp != nil || err == nil {
 						t.Fatalf("unexpected replay response %v %v", resp, err)
 					}
 					duplicate(serviceerror.ToStatus(err).Err())
 					route.verify(t, 0, codes.AlreadyExists)
-					if len(route.trace) != len(want)+1 {
+					if len(route.trace) != expectedCalls {
 						t.Fatal("extra survivor call")
 					}
 					adminResp, err := adminservice.NewAdminServiceClient(frontend).ImportWorkflowExecution(attempt, &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: original})
@@ -1911,6 +1955,8 @@ func (route *importRoute) CreateHistoryGRPCConnection(address string) *grpc.Clie
 	options := []grpc.DialOption{grpc.WithDisableRetry(), grpc.WithChainUnaryInterceptor(observe)}
 	if address == owner {
 		options = append(options, grpc.WithStatsHandler(importSent{route.sent}))
+	} else if route.discovery != nil && route.relay != "" {
+		options = append(options, grpc.WithStatsHandler(replayStats{}))
 	}
 	target := address
 	if address == owner && route.relay != "" {
@@ -1935,6 +1981,41 @@ func (route *importRoute) verify(t *testing.T, caller int, result codes.Code) {
 	}
 	if len(trace) < 3 || trace[0] != "127.0.0.1:7334/Aborted" || trace[1] != "127.0.0.1:7234/Unavailable" || trace[len(trace)-1] != "127.0.0.1:7334/"+result.String() {
 		t.Fatal("missing automatic redirect, interruption or recovery")
+	}
+}
+
+type replayKey struct{}
+
+type replayGate struct {
+	sent    chan string
+	release chan struct{}
+}
+
+type replayStats struct{ importSent }
+
+func (replayStats) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	gate, ok := ctx.Value(replayKey{}).(*replayGate)
+	payload, outbound := event.(*stats.OutPayload)
+	if !ok || !outbound {
+		return
+	}
+	var path string
+	switch payload.Payload.(type) {
+	case *historyservice.ImportWorkflowExecutionRequest:
+		path = "history"
+	case *adminservice.ImportWorkflowExecutionRequest:
+		path = "frontend"
+	default:
+		return
+	}
+	select {
+	case gate.sent <- path:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-gate.release:
+	case <-ctx.Done():
 	}
 }
 

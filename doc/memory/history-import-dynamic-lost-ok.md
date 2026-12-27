@@ -14,3 +14,7 @@ Actions 52156338827 passed at 3d251941082540aea52c885a4d678caec84a2439 (base 119
 | Rust → Rust | 161278793666 |
 
 Every job logged the live discovery cold read before replay at line 450 and the single commit after replay at line 474, both with exact nodes `[1 3 4 5]`. This verifies a withheld successful final import response in the fixture, not arbitrary transport failures or a Rust caller. No production policy changes.
+
+## Concurrent duplicate replay (pending Actions)
+
+The verified postcommit case replayed sequentially; earlier concurrent clients raced to publish an uncommitted import. The new check runs in the existing live lost-response window before the sequential controls. It holds both client calls in their outbound payload callbacks until one History and one Frontend payload are observed with neither result delivered. This proves overlapping client calls, not simultaneous SQL execution. Require nil responses and the exact duplicate AlreadyExists message on both paths, one direct survivor call, unchanged durable snapshot and all four original raw batches before proceeding to sequential replays.
