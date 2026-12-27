@@ -238,6 +238,15 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if err := verify(item.run, item.events, 1); err != nil {
 					return err
 				}
+				stored, err := read(ctx, target, item.run)
+				if err != nil {
+					return err
+				}
+				if item.branches == nil {
+					item.branches = stored.ExecutionInfo.VersionHistories
+				} else if !proto.Equal(item.branches, stored.ExecutionInfo.VersionHistories) {
+					return fmt.Errorf("%s duplicate changed branch %s", kind, item.run.RunId)
+				}
 				if relay.stateReads.Load() != before+1 {
 					return fmt.Errorf("unexpected %s backfill count", kind)
 				}
@@ -258,6 +267,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				got, err := read(ctx, target, item.run)
 				if err != nil || got.ExecutionInfo.FirstExecutionRunId != chain[0].run.RunId || got.ExecutionInfo.NewExecutionRunId != item.state.ExecutionInfo.NewExecutionRunId {
 					return fmt.Errorf("%s persisted links: %v", kind, err)
+				}
+				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
+					return fmt.Errorf("%s branch or attempt changed for %s", kind, item.run.RunId)
 				}
 			}
 			if relay.stateReads.Load() != before {
@@ -373,9 +385,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 }
 
 type snapshotRun struct {
-	run    *common.WorkflowExecution
-	events *history.History
-	state  *pb.WorkflowMutableState
+	run      *common.WorkflowExecution
+	events   *history.History
+	state    *pb.WorkflowMutableState
+	branches *versions.VersionHistories
 }
 
 func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, kind string, size int) ([]*snapshotRun, error) {
