@@ -148,7 +148,7 @@ func HistoryRawV2(original string) Scenario {
 		}
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
 		for _, target := range []string{original, cluster.Go} {
-			if err := rawV2Switch(ctx, env, ns, execution, fixture, target); err != nil {
+			if err := rawHistorySwitch(ctx, env, ns, execution, fixture, target); err != nil {
 				return err
 			}
 		}
@@ -156,8 +156,21 @@ func HistoryRawV2(original string) Scenario {
 	}}
 }
 
-func rawV2Switch(ctx context.Context, env *Env, ns string, execution *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
-	read := func(histories *historyspb.VersionHistories, saved []byte, next int64, stopAtFirst bool) ([]byte, error) {
+type rawSwitchPage interface {
+	GetHistoryBatches() []*commonpb.DataBlob
+	GetHistoryNodeIds() []int64
+	GetVersionHistory() *historyspb.VersionHistory
+	GetNextPageToken() []byte
+}
+
+func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
+	type probe struct {
+		version    string
+		start, end int64
+		saved      []byte
+	}
+	probes := []probe{{version: "V1", start: 1, end: 5}, {version: "V2", start: 0, end: 6}}
+	read := func(test probe, histories *historyspb.VersionHistories, saved []byte, next int64, stopAtFirst bool) ([]byte, error) {
 		conn, err := historyConn(ctx)
 		if err != nil {
 			return nil, err
@@ -165,54 +178,66 @@ func rawV2Switch(ctx context.Context, env *Env, ns string, execution *commonpb.W
 		defer conn.Close()
 		host := historyservice.NewHistoryServiceClient(conn)
 		index := histories.CurrentVersionHistoryIndex
-		req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: saved}
-		for page := 0; page < 8; page++ {
-			reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
-			response := reply.GetResponse()
-			if err != nil || !proto.Equal(response.GetVersionHistory(), histories.Histories[index]) || len(response.HistoryBatches) != len(response.HistoryNodeIds) || len(response.HistoryBatches) > 1 {
-				return nil, fmt.Errorf("V2 switch branch %d page %d: %v, %v", index, page, response, err)
+		call := func(token []byte) (rawSwitchPage, error) {
+			if test.version == "V1" {
+				req := &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 1, NextPageToken: token}
+				reply, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: req})
+				return reply.GetResponse(), err
 			}
-			for offset, node := range response.HistoryNodeIds {
+			req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: token}
+			reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+			return reply.GetResponse(), err
+		}
+		for page := 0; page < 8; page++ {
+			response, err := call(saved)
+			if err != nil || !proto.Equal(response.GetVersionHistory(), histories.Histories[index]) || len(response.GetHistoryBatches()) != len(response.GetHistoryNodeIds()) || len(response.GetHistoryBatches()) > 1 {
+				return nil, fmt.Errorf("switch branch %d page %d: %v, %v", index, page, response, err)
+			}
+			for offset, node := range response.GetHistoryNodeIds() {
 				want := fixture.nodes[node]
 				if index == 1 && node == 4 {
 					want = fixture.fork
 				}
-				blob := response.HistoryBatches[offset]
+				blob := response.GetHistoryBatches()[offset]
 				batch := &historypb.History{}
 				if node != next || blob.EncodingType != enumspb.ENCODING_TYPE_PROTO3 || !bytes.Equal(blob.Data, want) || proto.Unmarshal(blob.Data, batch) != nil || len(batch.Events) == 0 {
-					return nil, fmt.Errorf("V2 switch wrong branch %d node %d at event %d", index, node, next)
+					return nil, fmt.Errorf("switch wrong branch %d node %d at event %d", index, node, next)
 				}
 				for _, event := range batch.Events {
 					if event.EventId != next {
-						return nil, fmt.Errorf("V2 switch expected event %d, got %d", next, event.EventId)
+						return nil, fmt.Errorf("switch expected event %d, got %d", next, event.EventId)
 					}
 					next++
 				}
 			}
-			if len(response.NextPageToken) == 0 {
+			token := response.GetNextPageToken()
+			if len(token) == 0 {
 				if stopAtFirst || next != 6 {
-					return nil, fmt.Errorf("V2 switch unexpected terminal at %d", next)
+					return nil, fmt.Errorf("switch unexpected terminal at %d", next)
 				}
 				return nil, nil
 			}
 			cursor := &tokenspb.RawHistoryContinuation{}
-			if proto.Unmarshal(response.NextPageToken, cursor) != nil || !proto.Equal(cursor.VersionHistories, histories) || cursor.EndEventId != 6 || cursor.EndEventVersion != int64(index)*10 || len(cursor.PersistenceToken) == 0 || bytes.Equal(req.NextPageToken, response.NextPageToken) {
-				return nil, fmt.Errorf("V2 switch lost branch %d snapshot at %d", index, next)
+			if proto.Unmarshal(token, cursor) != nil || !proto.Equal(cursor.VersionHistories, histories) || cursor.NamespaceId != ns || cursor.WorkflowId != execution.WorkflowId || cursor.RunId != execution.RunId || cursor.StartEventId != test.start || cursor.StartEventVersion != 0 || cursor.EndEventId != test.end || cursor.EndEventVersion != int64(index)*10 || len(cursor.PersistenceToken) == 0 || bytes.Equal(saved, token) {
+				return nil, fmt.Errorf("switch lost branch %d snapshot at %d", index, next)
 			}
 			if stopAtFirst {
 				if next != 3 {
-					return nil, fmt.Errorf("V2 switch expected first batch [1,2], next %d", next)
+					return nil, fmt.Errorf("switch expected first batch [1,2], next %d", next)
 				}
-				return response.NextPageToken, nil
+				return token, nil
 			}
-			req.NextPageToken = response.NextPageToken
+			saved = token
 		}
-		return nil, fmt.Errorf("V2 switch cursor did not terminate")
+		return nil, fmt.Errorf("switch cursor did not terminate")
 	}
 	before := fixture.histories
-	saved, err := read(before, nil, 1, true)
-	if err != nil {
-		return err
+	for index, test := range probes {
+		saved, err := read(test, before, nil, 1, true)
+		if err != nil {
+			return fmt.Errorf("%s first page: %w", test.version, err)
+		}
+		probes[index].saved = saved
 	}
 	if err := fixture.switchTo(1 - before.CurrentVersionHistoryIndex); err != nil {
 		return err
@@ -220,12 +245,14 @@ func rawV2Switch(ctx context.Context, env *Env, ns string, execution *commonpb.W
 	if err := env.Cluster.SwapHistory(ctx, target); err != nil {
 		return err
 	}
-	if _, err := read(fixture.histories, nil, 1, false); err != nil {
-		return fmt.Errorf("fresh default on %s: %w", target, err)
+	for _, test := range probes {
+		if _, err := read(test, fixture.histories, nil, 1, false); err != nil {
+			return fmt.Errorf("%s fresh default on %s: %w", test.version, target, err)
+		}
+		if _, err := read(test, before, test.saved, 3, false); err != nil {
+			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)
+		}
+		fmt.Printf("%s switch on %s: fresh branch %d events 1..5, saved branch %d events 3..5 exactly once\n", test.version, target, fixture.histories.CurrentVersionHistoryIndex, before.CurrentVersionHistoryIndex)
 	}
-	if _, err := read(before, saved, 3, false); err != nil {
-		return fmt.Errorf("saved cursor on %s: %w", target, err)
-	}
-	fmt.Printf("V2 switch on %s: fresh branch %d events 1..5, saved branch %d events 3..5 exactly once\n", target, fixture.histories.CurrentVersionHistoryIndex, before.CurrentVersionHistoryIndex)
 	return nil
 }
