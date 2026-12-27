@@ -1,0 +1,12 @@
+name: History rejection status details and persistence
+on:
+  push:
+    branches: [t3/history-rejection-effects]
+    paths: ['evals/**', '.github/workflows/history-rejection-effects.yml', '.github/workflows/history-delete.yml']
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_rejection_effects
