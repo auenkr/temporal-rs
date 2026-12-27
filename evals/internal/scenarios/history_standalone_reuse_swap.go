@@ -29,7 +29,7 @@ type retiredActivity struct {
 	oldTask, newTask *persistence.TaskInfo
 }
 
-func storedRun(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) (*persistence.TaskInfo, error) {
+func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) (*persistence.TaskInfo, error) {
 	row, err := chainSQL(ctx, queue, `SELECT encode(data,'hex') FROM (
  SELECT task_queue_id,data FROM tasks UNION ALL SELECT task_queue_id,data FROM tasks_v2
 ) q WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0;`)
@@ -60,7 +60,7 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 	if err := wantStoredTask(ctx, request.TaskQueue.Name); err != nil {
 		return nil, err
 	}
-	task, err := storedRun(ctx, request.TaskQueue.Name, query)
+	task, err := storedReuseTask(ctx, request.TaskQueue.Name, query)
 	if err != nil {
 		return nil, err
 	}
@@ -77,11 +77,11 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 }
 
 func (old *retiredActivity) checkQueues(ctx context.Context, next *wf.DescribeActivityExecutionRequest) error {
-	retired, err := storedRun(ctx, old.queue.Name, old.query)
+	retired, err := storedReuseTask(ctx, old.queue.Name, old.query)
 	if err != nil || !proto.Equal(old.oldTask, retired) || next.RunId == old.query.RunId {
 		return fmt.Errorf("retired task changed or run reused: %v", err)
 	}
-	fresh, err := storedRun(ctx, next.ActivityId, next)
+	fresh, err := storedReuseTask(ctx, next.ActivityId, next)
 	if err != nil || fresh.GetNamespaceId() != retired.GetNamespaceId() || (old.newTask != nil && !proto.Equal(old.newTask, fresh)) {
 		return fmt.Errorf("new task mismatch: %v", err)
 	}
