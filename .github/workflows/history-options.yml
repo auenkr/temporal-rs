@@ -1,7 +1,7 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries, t3/history-options-client-status, wip/m2-history-settings, wip/m2-history-receiver, wip/m2-receiver-verified]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries, t3/history-options-client-status, wip/m2-history-settings, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-options-continue]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
@@ -103,9 +103,23 @@ jobs:
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
           )
-          compare_options normal false
-          compare_options faults true
-          compare_options rollover true true
+          if [ "$GITHUB_REF_NAME" != t3/history-options-continue ]; then
+            compare_options normal false
+            compare_options faults true
+            compare_options rollover true true
+          fi
+          export EVALS_SCENARIO=history_options_continue
+          for chain in baseline go rust; do
+            export HISTORY_IMPL="$chain" OPTIONS_SWAP=true
+            if [ "$chain" = baseline ]; then export HISTORY_IMPL=go OPTIONS_SWAP=false; fi
+            export DBNAME="temporal_chain_$chain" VISIBILITY_DBNAME="visibility_chain_$chain"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            RESULTS="$RESULTS/$chain" ../bin/evals run -label "$chain" -iterations 1 -out "$RESULTS/$chain.json" -logs "$RESULTS/$chain-logs" | tee "$RESULTS/$chain.log"
+            jq -e --arg side "$HISTORY_IMPL" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_options_continue"]' "$RESULTS/$chain.json"
+            grep '^CHAIN ' "$RESULTS/$chain.log" > "$RESULTS/$chain.txt"
+            test "$(wc -l < "$RESULTS/$chain.txt")" = 10
+            diff -u "$RESULTS/baseline.txt" "$RESULTS/$chain.txt"
+          done
       - working-directory: rust
         run: |
           cargo fmt -p temporal-history -p temporal-server --check
