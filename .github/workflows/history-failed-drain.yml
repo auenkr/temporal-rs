@@ -1,7 +1,7 @@
 name: Combined reverse drain blocker outcomes
 on:
   push:
-    branches: [t3/history-scheduler-combined-drain]
+    branches: [t3/history-scheduler-terminated-drain]
 permissions:
   contents: read
   actions: read

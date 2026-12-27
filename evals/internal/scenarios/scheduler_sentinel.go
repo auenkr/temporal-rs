@@ -86,6 +86,7 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		if name == "scheduler_to_workflow_drain" {
 			for _, outcome := range []enumspb.WorkflowExecutionStatus{
+				enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,

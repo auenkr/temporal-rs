@@ -94,7 +94,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	var failure *failurepb.Failure
 	var deadline time.Time
 	deliveryWait := 30 * time.Second
+	terminationReason := "terminated blocker " + block.RunId
 	switch outcome {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
+		failure = &failurepb.Failure{Message: "operation terminated", FailureInfo: &failurepb.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failurepb.TerminatedFailureInfo{}}}
+		if err := env.Client.TerminateWorkflow(ctx, block.WorkflowId, block.RunId, terminationReason, "termination details", block.RunId); err != nil {
+			return fmt.Errorf("terminate blocker: %w", err)
+		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
 		start, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 		attrs := start.GetWorkflowExecutionStartedEventAttributes()
@@ -155,6 +161,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
 	}
 	switch outcome {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
+		terminated := closeEvent.GetWorkflowExecutionTerminatedEventAttributes()
+		details, err := converter.GetDefaultDataConverter().ToPayloads("termination details", block.RunId)
+		if err != nil || terminated.GetReason() != terminationReason || !proto.Equal(terminated.GetDetails(), details) {
+			return fmt.Errorf("blocker termination mismatch: %v %v", closeEvent, err)
+		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
 		timed := closeEvent.GetWorkflowExecutionTimedOutEventAttributes()
 		if timed == nil || timed.GetRetryState() != enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET || timed.GetNewExecutionRunId() != "" || closeEvent.EventTime.AsTime().Before(deadline.Add(-time.Millisecond)) {
