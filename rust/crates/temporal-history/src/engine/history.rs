@@ -107,7 +107,7 @@ impl WorkflowApi {
                 token.next_event_id = next;
                 token.is_workflow_running = running;
                 token.version_history_item = Some(item);
-                token.versioned_transition = transition.clone();
+                token.versioned_transition = transition;
             }
             let waiting = running && (close || token.first_event_id == token.next_event_id);
             if waiting && req.wait_new_event {
