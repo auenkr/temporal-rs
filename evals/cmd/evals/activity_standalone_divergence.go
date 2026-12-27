@@ -65,7 +65,12 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 			return nil, fmt.Errorf("unexpected split transition %v run=%s, want %d/%d for %s", vt, a.GetRunId(), version, count, run)
 		}
 		art := a.GetVersionedTransitionArtifact()
-		if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {
+		if path == "Outcome" && version == 12 && strings.HasPrefix(a.WorkflowId, "split-close-11-cancel-timeout-") {
+			base := art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
+			if base.GetNamespaceFailoverVersion() != 2 || base.GetTransitionCount() != 2 {
+				return nil, fmt.Errorf("wrong timeout fork base %v", base)
+			}
+		} else if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {
 			return nil, fmt.Errorf("winning close is not a full snapshot at %v", vt)
 		}
 		nodes := art.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetUpdatedChasmNodes()

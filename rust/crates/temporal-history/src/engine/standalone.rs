@@ -65,6 +65,21 @@ impl WorkflowApi {
         }
         let base = history.last().copied();
         lease.release()?;
+        self.repair_standalone(source, remote, target_cluster_id, key, base, expected)
+            .await
+    }
+
+    async fn repair_standalone(
+        &self,
+        source: &str,
+        remote: &dyn temporal_client::AdminClient,
+        target_cluster_id: i32,
+        key: WorkflowKey,
+        base: Option<VersionedTransition>,
+        expected: VersionedTransition,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::check_staleness;
+        let shard = self.shard()?;
         let request = SyncWorkflowStateRequest {
             namespace_id: key.namespace_id.clone(),
             execution: Some(WorkflowExecution {
@@ -89,7 +104,7 @@ impl WorkflowApi {
             archetype_id: archetype(),
             versioned_transition_artifact: artifact,
         };
-        Box::pin(self.apply_standalone_snapshot(source, sync)).await?;
+        Box::pin(self.apply_standalone_snapshot(source, sync, None)).await?;
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
         check_staleness(
             &lease
@@ -108,7 +123,8 @@ impl WorkflowApi {
     pub async fn apply_standalone_snapshot(
         &self,
         source: &str,
-        sync:temporal_proto::temporal::server::api::replication::v1::SyncVersionedTransitionTaskAttributes,
+        sync: rep::SyncVersionedTransitionTaskAttributes,
+        repair: Option<(&dyn temporal_client::AdminClient, i32)>,
     ) -> Result<()> {
         use temporal_proto::temporal::server::api::replication::v1::versioned_transition_artifact::StateAttributes;
         if sync.archetype_id != archetype() {
@@ -289,6 +305,23 @@ impl WorkflowApi {
                         .and_then(|node| node.metadata.as_ref())
                         .and_then(|meta| meta.last_update_versioned_transition)
                         == Some(transition);
+                if let (Some(base), Some((remote, target))) = (incremental, repair)
+                    && fork
+                    && newer_owner
+                    && ns.active_cluster_name() == source
+                    && ns.failover_version() == transition.namespace_failover_version
+                    && check_staleness(history, &base).is_ok()
+                    && !state.is_running()
+                    && info.close_time.is_some()
+                {
+                    let tip = *local_tip;
+                    lease.release()?;
+                    pointer.release()?;
+                    return Box::pin(self.repair_standalone(
+                        source, remote, target, key, Some(tip), transition,
+                    ))
+                    .await;
+                }
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
