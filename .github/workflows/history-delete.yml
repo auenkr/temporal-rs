@@ -62,11 +62,16 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
-      - working-directory: go
+      - name: Compile shared History fixtures
+        working-directory: evals
+        run: |
+          mkdir -p ../bin ../results
+          go build -o ../bin/evals ./cmd/evals
+      - name: Build pinned Go server and SQL tool
+        working-directory: go
         env:
           CGO_ENABLED: '0'
         run: |
-          mkdir -p ../bin ../results
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Go History
@@ -76,7 +81,6 @@ jobs:
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
         run: |
-          go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
