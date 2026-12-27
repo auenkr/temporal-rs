@@ -347,6 +347,42 @@ and common/util.go use the same dependency policy. This establishes a missed
 retry window on the parent without Rust Frontend or virtual time. The original
 info log lacks the retry trace, so its precise cause remains unconfirmed.
 
+### Deterministic close checkpoint replay and failed checkpoint retries
+
+Pinned Go 6f1263af4 and Rust both start a transfer checkpoint timer at 30 s
+with 15% jitter. For a nonzero close task ID, missing transfer queue state
+means pending. The exclusive reader watermark must pass the task and no
+reader scope may contain it. See Go transfer_queue_task_executor_base.go,
+queues/util.go and Rust engine/delete.rs, queues/convert.rs. The task attempt
+starts at one and increments before the dependency delay is selected.
+
+Dispatch queue-checkpoints.yml. TestCloseCheckpointWindow runs inside the
+pinned Go queues package by overlay. It checks the actual policies' bounds
+and writes a replay with fixed 90% draws for attempts 2 through 6. Rust
+recomputes the times from its dependency policy and compares acknowledgement
+at every step. With the checkpoint at +30 s the first eligible retry is
++32.90625 s. At +34 s it is +53.409375 s. Both checkpoints fit the default
+jitter range. These are synthetic watermark transitions with no outstanding
+reader scopes. They demonstrate the timing window without waiting on a clock
+or claiming that Go timed out in a live run.
+
+Checkpoint **failure** has its own retry timer. Go queue_base.go uses
+createCheckpointRetryPolicy and resets the retrier on success. Rust previously
+doubled a fixed 100 ms delay to 5 s. At e68d754ba0acc9523c7072f7f1ceaaa5990df78b
+it uses the same exponential policy with 20% downward jitter, no expiration
+and a fresh attempt count after success. This leaves range completion before
+state publication, the close dependency, ordinary checkpoint schedule and
+45 s assertions intact. No failed checkpoint write was observed in the parent
+timeout. This fix does not prevent the ordinary missed retry window.
+
+Debug Evals 52053045471 at e68d754b passed all eight queue_executors service
+combinations and the extra Rust History run with Go peers. The combined
+Frontend and History run waited four times for transfer task 1048624.
+Queue checkpoints 52055123575 at 94c1bdc04bca168cc39e417ef772574126bd704b
+passed the Go replay, both Rust controls, History formatting, 200 shared
+sequences and the restart job with Go rewriting Rust checkpoints. Only
+tests and workflow wiring changed between the two tested commits.
+
 ### Active transfer follow-up
 
 ReleaseLimiter runs before acquiring workflow state. A workflow can be deleted
