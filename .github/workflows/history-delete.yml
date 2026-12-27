@@ -2,6 +2,9 @@ name: History deletion
 on:
   workflow_call:
     outputs:
+      heartbeat_cases_per_owner:
+        description: Distinct scenario markers verified independently on both History owners
+        value: ${{ jobs.paired.outputs.heartbeat_cases_per_owner }}
       heartbeat_verified:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
@@ -18,6 +21,7 @@ permissions:
 jobs:
   paired:
     outputs:
+      heartbeat_cases_per_owner: ${{ steps.heartbeat_traces.outputs.cases }}
       heartbeat_verified: ${{ steps.heartbeat_regressions.outputs.verified }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 120 || (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
@@ -190,9 +194,16 @@ jobs:
             for support in false absent; do
               once "retry=failure support=$support stale=NotFound old=0 new=0 signals=2 outbound=0"
             done
-            test "${#markers[@]}" = 21
-            echo "$side: 21 distinct heartbeat markers verified"
+            cases=${#markers[@]}
+            test "$cases" = 21
+            once 'metrics=UpdateAdmitted buffered=8 duplicates=0 first=2 accepted=2 latency=2'
+            for event in ActivityTaskCompleted ChildWorkflowExecutionCompleted TimerFired; do
+              once "metrics=$event buffered=2 first=2 accepted=1 unsupported=1 latency=1"
+            done
+            once 'metrics=inflight start=14 complete=14'
+            echo "$side: $cases distinct heartbeat markers and five live metric summaries verified"
           done
+          echo "cases=$cases" >> "$GITHUB_OUTPUT"
       - name: Verify heartbeat suppression across reload and rollback
         id: heartbeat_regressions
         if: inputs.scenario == 'history_heartbeat_dispatch' && steps.heartbeat_traces.outcome == 'success'
