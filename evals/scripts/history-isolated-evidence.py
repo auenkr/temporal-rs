@@ -238,18 +238,18 @@ def reapply(files):
     evidence = {}
     uuid = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
     for side in sides:
-        name = 'history-direct-reapply-' + side
+        name = reapply_names[side]
         source = artifacts[name]
         require(source.get('revision') == revision, 'revision')
         require(source.get('run') == run_id and str(source.get('id')) == target[side], 'reapply origin')
         lines = [line for line in files[name, 'reapply.trace'].splitlines()
-                 if line.startswith(('phase=', 'ReapplyEvents', 'run=', 'Go reads original history'))]
-        require(len(lines) == 23 and lines[11] == 'Go reads original history', 'reapply sequence')
+                 if line.startswith(('phase=', 'ReapplyEvents', 'run=', 'Go reads original history', 'Rust reads original history'))]
+        require(len(lines) == 23 and lines[11] == successor.title() + ' reads original history', 'reapply sequence')
         owners, snapshots = [], []
         for phase, offset in enumerate((0, 12)):
             processes = {}
             for index, role in enumerate(('frontend', 'history', 'worker --service matching')):
-                impl = side if role == 'history' and not phase else 'go'
+                impl = (side if not phase else successor) if role == 'history' else 'go'
                 match = re.fullmatch(rf'phase={phase} pid=([1-9]\d*) executable=(/\S+/{binaries[impl]}) '
                                      rf'args=\[\2 --config-file \S+/active.yaml --allow-no-auth start --service {role}\]',
                                      lines[offset + index])
@@ -272,7 +272,7 @@ def reapply(files):
         require(all(int(row[3]) == int(snapshots[0][3]) + int(row[2]) for row in snapshots), 'reapply version')
         epochs = [int(row[4]) for row in snapshots]
         require(0 < epochs[0] < epochs[4] and epochs == [epochs[0]] * 4 + [epochs[4]] * 4, 'reapply range')
-        evidence[side] = dict(measured=lines[:11], go_successor=lines[12:])
+        evidence[side] = {'measured': lines[:11], successor + '_successor': lines[12:]}
     return {'ReapplyEvents': evidence}
 
 
@@ -310,6 +310,9 @@ methods = re.findall(r'^\s*rpc (\w+)\(', proto, re.M)
 require(len(methods) == len(set(methods)) == 79, 'History inventory')
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 sides = ('go', 'rust')
+successor = target.get('successor', 'go')
+require(successor in sides, 'successor')
+reapply_names = {side: 'history-direct-reapply-' + side + ('-to-rust' if successor == 'rust' else '') for side in sides}
 binaries = {'go': 'temporal-server-go', 'rust': 'temporal-server'}
 expected_codes = {'ReplicateWorkflowState': ['Internal'] * 3 + ['InvalidArgument', 'Internal', 'Internal']
                   + ['Aborted', 'OK'] * 2 + ['OK', 'OK', 'Aborted', 'Aborted'],
@@ -323,7 +326,7 @@ state_target = 'state/history_replicate_state/history-baseline/{}/target.json'
 nexus_methods = {'nexus_completion': ('CompleteNexusOperation', 'InvalidArgument'),
                  'nexus_chasm': ('CompleteNexusOperationChasm', 'Unimplemented')}
 required = {
-    'reapply': {'history-direct-reapply-' + side: ['reapply.trace'] for side in sides},
+    'reapply': {name: ['reapply.trace'] for name in reapply_names.values()},
     'state': {state_name: ['state-evidence.json'] + [path for side in sides for path in
                           (side + '.json', f'state-{side}.trace', state_target.format(side))]},
     'nexus': {nexus_name: ['revision.txt'] + [f'{scenario}/{path}' for scenario in nexus_methods
@@ -389,7 +392,7 @@ elif family == 'nexus':
     missing_ok[nexus_name, 'nexus_completion/history-baseline/go/calls.jsonl'][3]['code'] = 'NotFound'
     reject(missing_ok, 'ordered calls')
 elif family == 'reapply':
-    name = 'history-direct-reapply-rust'
+    name = reapply_names['rust']
     key = name, 'reapply.trace'
     for old, new, reason in [('phase=1 pid=', 'missing=', 'reapply sequence'),
                              ('/temporal-server args=', '/temporal-server-go args=', 'reapply process'),
@@ -403,7 +406,17 @@ elif family == 'reapply':
         bad[key] = bad[key].replace(old, new, 1)
         reject(bad, reason)
     warm = result['ReapplyEvents']['rust']['measured']
-    cold = result['ReapplyEvents']['rust']['go_successor']
+    cold = result['ReapplyEvents']['rust'][successor + '_successor']
+    opposite = 'go' if successor == 'rust' else 'rust'
+    for side in sides:
+        trace = reapply_names[side], 'reapply.trace'
+        owner = result['ReapplyEvents'][side][successor + '_successor'][1]
+        bad = files.copy()
+        bad[trace] = bad[trace].replace(owner, owner.replace('/' + binaries[successor] + ' ', '/' + binaries[opposite] + ' '))
+        reject(bad, 'reapply process')
+        bad = files.copy()
+        bad[trace] = bad[trace].replace('signals=2', 'signals=1')
+        reject(bad, 'reapply signals')
     for line, replacement, reason in [(warm[-1], warm[-1].replace('signals=1', 'signals=2'), 'reapply signals'),
                                       (cold[1], cold[1].replace(cold[1].split()[1], warm[1].split()[1]), 'takeover')]:
         before, _, after = files[key].rpartition(line)
