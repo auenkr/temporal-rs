@@ -400,3 +400,45 @@ helper within the parent deadline. The final reads run once after replication
 converges. This exercises startup with delayed joins followed by real
 failover, not promotion while a node is still joining, a cold restart or
 availability of the first RPC during ownership propagation.
+
+## Promotion while the returning History is still joining
+
+[Actions 52098151533](https://github.com/auenkr/temporal-rs/actions/runs/52098151533)
+passed all four failback jobs at `4bbff7783287334ed7aa751985ac73f0d4acb33b`
+on `t3/m2-promotion-during-join`, based on `51e4ab63`. This is the version
+2 → 11 promotion back to the original cell. Both databases first persisted
+the live version-2 heartbeat. Capture the returning cell's five-event reverse
+page, stop only its History, require departure, then launch the same binary
+with a replacement-only 20-second startup membership delay. Keep both Go
+Frontends, Matching, Worker and the outgoing History alive. Require direct
+NOT_SERVING, an empty History ring on the returning Frontend and no bootstrap
+log before promotion, after the first read and after the stale completion.
+
+After UpdateNamespace returned, each job made one public reverse call before
+polling namespace propagation. All four returned Unavailable with `Not enough
+hosts to serve the request`. Each separate recovery call matched the original
+page exactly. Elapsed seconds below are relative to replacement launch, except
+for the first RPC duration. Recovery is the observation after ownership and
+readiness barriers, not the earliest possible success.
+
+| Job | Returning / outgoing History | First RPC ms | Stale rejection s | Bootstrap s | Recovery start s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 161092568199 | Go / Go | 260.8 | 3.272 | 20.002 | 25.111 |
+| 161092568198 | Rust / Go | 289.5 | 3.309 | 20.010 | 25.385 |
+| 161092568148 | Go / Go | 285.5 | 3.302 | 20.002 | 25.151 |
+| 161092567960 | Go / Rust | 277.7 | 2.292 | 20.004 | 25.147 |
+
+After both namespace views changed and a missing-run signal verified demotion,
+the outgoing History rejected a single live-token completion with typed
+NamespaceNotActiveFailure while the replacement was absent. After rejoin,
+all four shards passed ownership probes and both databases still had the
+original heartbeat, one started attempt and next event 6. Subsequent stale
+heartbeat and terminal writes were rejected. Only the new owner completed
+once. Both databases reached next event 9 with no pending activity and both
+cells returned matching eight-event forward and reverse histories.
+
+The original ten-minute parent, 90-second convergence and five-second sample
+budgets apply. No application retry wraps either sample. Internal Frontend
+attempts are not counted. Redirection was disabled. This covers PostgreSQL
+and classic replication after confirmed demotion, not stale writes before
+the old owner learns of promotion or simultaneous failure of both cells.
