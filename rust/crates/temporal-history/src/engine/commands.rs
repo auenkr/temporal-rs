@@ -268,6 +268,8 @@ pub(super) struct Commands<'a> {
     pub next: Option<Box<MutableState>>,
     /// Workflow IDs of the children that this workflow task starts.
     pub children: HashSet<String>,
+    pub eager_enabled: bool,
+    pub eager: Vec<(i64, ScheduleActivityTaskCommandAttributes)>,
     /// Commands for the workers of canceled activities, by control queue.
     pub worker_commands: BTreeMap<String, Vec<WorkerCommand>>,
 }
@@ -376,11 +378,17 @@ impl Commands<'_> {
             self.state.pending().activities().items().len(),
             self.limits.activities,
         )?;
+        let eager = self.eager_enabled && super::eager::eligible(self.state, &command);
+        let candidate = eager.then(|| command.clone());
         let event = self.state.add_activity_task_scheduled(
             factory::activity_task_scheduled(self.completed, command),
-            self.state.is_paused(),
+            eager || self.state.is_paused(),
         );
-        Ok(check(Cause::ScheduleActivityDuplicateId, event)?.event_id)
+        let id = check(Cause::ScheduleActivityDuplicateId, event)?.event_id;
+        if let Some(command) = candidate {
+            self.eager.push((id, command));
+        }
+        Ok(id)
     }
 
     fn cancel_activity(
