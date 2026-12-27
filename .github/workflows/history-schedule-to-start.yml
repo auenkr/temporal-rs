@@ -1,0 +1,12 @@
+name: History standalone schedule-to-start
+on:
+  push:
+    branches: [t3/history-schedule-to-start-probe]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      schedule_to_start: true
