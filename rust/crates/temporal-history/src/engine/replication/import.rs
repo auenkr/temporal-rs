@@ -459,7 +459,7 @@ impl WorkflowApi {
             let local = &histories.histories[index as usize];
             if version_history::copy_until_lca(local, &ancestor)?.items
                 != version_history::copy_until_lca(&history, &ancestor)?.items
-                || state.has_buffered_events()
+                || (state.has_buffered_events() && !request.token.is_empty())
             {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }

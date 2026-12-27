@@ -513,17 +513,14 @@ func TestHistoryImport(t *testing.T) {
 		check(err)
 		return strings.TrimSpace(string(output))
 	}
-	checkStarted := func(run *commonpb.WorkflowExecution, version, winner int64, signal *historypb.HistoryEvent) {
+	checkStarted := func(run *commonpb.WorkflowExecution, version, winner int64, signals []*historypb.HistoryEvent) {
 		t.Helper()
 		page := read(run)
 		nodes := "[1 3]"
 		last := int64(3)
 		if winner != 0 {
 			nodes = "[1 3 4]"
-			last = 5
-			if signal != nil {
-				last++
-			}
+			last = 5 + int64(len(signals))
 		}
 		items := page.VersionHistory.Items
 		if fmt.Sprint(page.HistoryNodeIds) != nodes || len(page.HistoryBatches) != len(page.HistoryNodeIds) || len(items) != 1 || items[0].Version != version || items[0].EventId != last {
@@ -551,9 +548,9 @@ func TestHistoryImport(t *testing.T) {
 				ScheduledEventId: 2, StartedEventId: 3, Cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND, Identity: "history-service",
 			}},
 		}}}
-		if signal != nil {
+		for index, signal := range signals {
 			event := proto.Clone(signal).(*historypb.HistoryEvent)
-			event.EventId = 5
+			event.EventId = 5 + int64(index)
 			want.Events = append(want.Events, event)
 		}
 		want.Events = append(want.Events, &historypb.HistoryEvent{
@@ -577,6 +574,7 @@ func TestHistoryImport(t *testing.T) {
 		}
 	}
 	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
+	var original, replayed *commonpb.DataBlob
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
@@ -584,6 +582,7 @@ func TestHistoryImport(t *testing.T) {
 		if !wins {
 			verify("1|3")
 			checkStarted(target, version, 1, nil)
+			original = read(target).HistoryBatches[2]
 		}
 		swap(first)
 		if wins {
@@ -601,30 +600,43 @@ func TestHistoryImport(t *testing.T) {
 				verify("1|3")
 			}
 			checkStarted(target, version, 1, nil)
+			replayed = read(target).HistoryBatches[2]
+			t.Logf("retry raw changed=%v", !proto.Equal(original, replayed))
 		}
 		return target
 	}
+	queueSignals := func(run *commonpb.WorkflowExecution) []*historypb.HistoryEvent {
+		ids := []string{uuid.NewString(), uuid.NewString(), uuid.NewString()}
+		for i, id := range ids {
+			_, err := host.SignalWorkflowExecution(ctx, &historyservice.SignalWorkflowExecutionRequest{
+				NamespaceId:   ns,
+				SignalRequest: &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, SignalName: fmt.Sprintf("buffered-%d", i), Identity: "sender", RequestId: id},
+			})
+			check(err)
+		}
+		verify("1|2")
+		var events []*historypb.HistoryEvent
+		for _, row := range strings.Fields(buffer(run)) {
+			data, err := hex.DecodeString(row)
+			check(err)
+			pending := &historypb.History{}
+			check(proto.Unmarshal(data, pending))
+			events = append(events, pending.Events...)
+		}
+		if len(events) != len(ids) {
+			t.Fatalf("expected three buffered signals, got %v", events)
+		}
+		for i, signal := range events {
+			attr := signal.GetWorkflowExecutionSignaledEventAttributes()
+			if signal.Version != 1 || signal.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED || attr.GetSignalName() != fmt.Sprintf("buffered-%d", i) || attr.GetIdentity() != "sender" || attr.GetRequestId() != ids[i] {
+				t.Fatalf("unexpected buffered event %v", signal)
+			}
+		}
+		return events
+	}
 	incumbent := create(1, true)
-	signalID := uuid.NewString()
-	_, err = host.SignalWorkflowExecution(ctx, &historyservice.SignalWorkflowExecutionRequest{
-		NamespaceId:   ns,
-		SignalRequest: &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: incumbent, SignalName: "buffered", Identity: "sender", RequestId: signalID},
-	})
-	check(err)
-	verify("1|2")
+	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
-	data, err := hex.DecodeString(saved)
-	check(err)
-	pending := &historypb.History{}
-	check(proto.Unmarshal(data, pending))
-	if len(pending.Events) != 1 {
-		t.Fatalf("expected one buffered signal, got %v", pending)
-	}
-	signal := pending.Events[0]
-	attr := signal.GetWorkflowExecutionSignaledEventAttributes()
-	if signal.Version != 1 || signal.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED || attr.GetSignalName() != "buffered" || attr.GetIdentity() != "sender" || attr.GetRequestId() != signalID {
-		t.Fatalf("unexpected buffered event %v", signal)
-	}
 	tied := create(1, false)
 	currentRun(incumbent, 1)
 	checkStarted(incumbent, 1, 0, nil)
@@ -632,7 +644,24 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatal("losing import modified incumbent buffer")
 	}
 	winner := create(11, true)
-	checkStarted(incumbent, 1, 11, signal)
+	checkStarted(incumbent, 1, 11, signals)
 	checkStarted(tied, 1, 1, nil)
-	t.Logf("started %s -> %s owner=%s buffered signal flushed once", first, second, winner.RunId)
+	if !proto.Equal(replayed, read(tied).HistoryBatches[2]) {
+		t.Fatal("takeover changed the replayed loser batch")
+	}
+	t.Logf("started %s -> %s owner=%s buffered signals flushed once", first, second, winner.RunId)
+	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
+	fork := create(1, true)
+	queueSignals(fork)
+	saved = buffer(fork)
+	token := stage(11, 3, true)
+	if buffer(fork) != saved {
+		t.Fatal("fork stage changed buffer")
+	}
+	swap(second)
+	commit(token)
+	swap(first)
+	retry(token, codes.OK, "")
+	currentRun(fork, 11)
+	t.Logf("fork buffer empty=%v history=%v", buffer(fork) == "", read(fork).VersionHistory)
 }
