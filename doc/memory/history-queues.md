@@ -316,6 +316,37 @@ Dispatch Evals with scenario=queue_executors for a focused comparison using the
 original 30 s interval. The full matrix checkpoints the transfer queue about three
 times as often, which also increases checkpoint writes and can advance cleanup.
 
+### Closed deletion controls for the M3 deadline change
+
+The focused `queue_executors` dispatch used one iteration, manual Rust History
+with Go peers and PostgreSQL. Both revisions pin Go at
+`6f1263af4e13f70502187053004d4680d582e043`. Keep the empty dynamic config,
+45 s Describe deadline and subsequent visibility check for this comparison.
+
+At `f6a020da6fcbf598a71c018ab5ce25dd083467a2`, run 52048073762 job
+160932315025 passed all-Go and each single swap, then failed closed deletion
+with Rust Frontend and History. Unchanged repeat 52049781384 job 160937846431
+passed all eight combinations and the extra History-only comparison.
+Debug repeat 52049837489 job 160938023638 also passed all nine. The combined
+Frontend and History log showed four checkpoint waits for task 1048592, the
+last at +18.816 s. Parent info run 52049784335 job 160937855829 passed all nine.
+
+At parent `35d35126a7f0b57ff607d4da70852260ea3dd1f4`, debug run 52049840952
+job 160938034699 passed all-Go and Rust Frontend, then reproduced the same
+Describe timeout with Rust History and Go peers. In the rust_history artifact,
+02-history-rust.log shows close task 1048617 for run
+`c3aa8280-2870-4cb4-bbbd-e7e449759fb6` waiting with queue state None at
+03:43:59.223 UTC and again after 3.989, 10.513, 20.114 and 33.187 s.
+The assertion failed at 03:44:44.223 UTC. The next dependency retry needed at
+least 18.225 s (3 × 1.5⁵ × 0.8), more than the 11.813 s left. A checkpoint
+immediately after that last attempt would still have missed the assertion.
+
+See History engine/delete.rs for the transfer close dependency and
+queues/queued_task.rs for rescheduling. Go service/history/queues/executable.go
+and common/util.go use the same dependency policy. This establishes a missed
+retry window on the parent without Rust Frontend or virtual time. The original
+info log lacks the retry trace, so its precise cause remains unconfirmed.
+
 ### Active transfer follow-up
 
 ReleaseLimiter runs before acquiring workflow state. A workflow can be deleted
