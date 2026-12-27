@@ -1,6 +1,8 @@
 # Standalone dispatch pending at History replacement
 
-`history_standalone_pending_swap` builds on the verified initial dispatch branch (`e0b23f7ee`). The original initial-dispatch runs did not replace History. Candidate `0b5ef39b403d7b81f38f43edde40a15c13397b32` adds a separate selector, fixture and push caller; no service changes. Verification is pending.
+`history_standalone_pending_swap` builds on the verified initial dispatch branch (`e0b23f7ee`). The original initial-dispatch runs did not replace History. GitHub Actions run `52119059598` passed at `0b5ef39b403d7b81f38f43edde40a15c13397b32`. M2 can apply that fixture-only commit after initial dispatch; it adds a separate selector, scenario and branch-specific push caller. No service change was needed.
+
+All three Go → Go controls passed. Rust → Rust, Rust → Go and Go → Rust each passed with a stored Matching task before restart, one committed start, one completion, no second poll token and the expected result. These findings apply to the pending Matching backlog, not an unsent History transfer.
 
 Run three Go → Go controls, then Rust → Rust, Rust → Go and Go → Rust on fresh runs and queues. The cluster helper checks the replacement executable. Require that only the History PID changes. Wait for a single Matching row in either task store before stopping History, check the scheduled run and timestamp on both owners, then poll once. Only the post-swap Describe readiness probe retries RPC reads. The raw Frontend client disables gRPC retry policies. Start and completion each have one call. Keep the existing 25-second pickup deadline and the harness's three-minute scenario limit.
 
