@@ -38,8 +38,12 @@ impl MutableState {
                 "interface conversion: chasm.Component is *chasm.Visibility, not *activity.Activity"
             }
             Some(Attributes::DataAttributes(_)) => match path.as_str() {
-                "LastAttempt" => "component value is not of type Component: *activitypb.ActivityAttemptState",
-                "RequestData" => "component value is not of type Component: *activitypb.ActivityRequestData",
+                "LastAttempt" => {
+                    "component value is not of type Component: *activitypb.ActivityAttemptState"
+                }
+                "RequestData" => {
+                    "component value is not of type Component: *activitypb.ActivityRequestData"
+                }
                 _ => "expect chasm node to have ComponentAttributes: actual attributes: &{}",
             },
             _ => return Err(missing()),

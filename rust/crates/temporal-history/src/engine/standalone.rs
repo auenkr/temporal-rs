@@ -45,7 +45,9 @@ impl WorkflowApi {
             if let Err(error) = result {
                 lease.release()?;
                 return Err(match error {
-                    StalenessError::StaleState(_) => Error::unavailable("stale state, please retry"),
+                    StalenessError::StaleState(_) => {
+                        Error::unavailable("stale state, please retry")
+                    }
                     StalenessError::StaleReference(_) => Error::not_found(format!(
                         "activity not found for ID: {}",
                         reference.key.business_id

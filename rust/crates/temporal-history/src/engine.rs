@@ -248,7 +248,9 @@ impl WorkflowApi {
         req: api::IsActivityTaskValidRequest,
     ) -> Result<api::IsActivityTaskValidResponse> {
         if !req.component_ref.is_empty() {
-            let is_valid = self.standalone_validity(&req.component_ref, req.stamp).await?;
+            let is_valid = self
+                .standalone_validity(&req.component_ref, req.stamp)
+                .await?;
             return Ok(api::IsActivityTaskValidResponse { is_valid });
         }
         let shard = self.shard()?;
