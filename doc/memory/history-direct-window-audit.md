@@ -300,3 +300,36 @@ The six positives used the default unchecked grant policy. Versioned workers,
 paused runs, same-task cancellation, mixed partial grants and crash recovery
 were not independently exercised here. No full PEERS rerun or change to the
 strict union. Apply 3c0ec687a and ba01e8bbc together above c9290f8c8.
+
+### Direct activity validity and ordered partial grants
+
+Both runs used `2e3ad58fcd5e67f1f9be2ef1aebe0b8bc65df79e` above the eager
+fix, pinned Go `6f1263af4e13f70502187053004d4680d582e043`, PostgreSQL and
+Go peers with only History swapped. No production or strict checker edits.
+
+- [HANDOFF 52177543229](https://github.com/auenkr/temporal-rs/actions/runs/52177543229),
+  artifact `18002638536`. The workflow portion of `c411ffc01` now uses the
+  default original-owner `historyConn` window. `history-baseline/inventory.tsv`
+  records `IsActivityTaskValid` as `override success+exact-error`. Each side
+  returned true, false, false, true for current, previous, next and current
+  stamps. A missing scheduled event returned false. Database mutable state
+  was protobuf-equal around these probes. Started and completed activities
+  returned false. Empty namespace gave InvalidArgument `Namespace not set on request.`
+  and closed workflow gave NotFound `workflow execution already completed`.
+  The separate DLQ inventory remains unobserved for this method. Standalone
+  component refs are outside this workflow-backed fixture.
+- [Eager 52175261847](https://github.com/auenkr/temporal-rs/actions/runs/52175261847),
+  artifact `18003410841`. All ten scenarios passed on both sides. The isolated
+  Matching overlay required a single ordered batch with priority keys 1, 2, 3
+  and one request per item. It supplied grants 1, 0, 1. Both owners returned
+  first and last inline (scheduled events 5 and 7). Only middle (6) reached
+  Matching. One stored task preceded the poll. Persisted history linked one
+  first-attempt start and one completion per scheduled event. Including the
+  original cases, each side had eight inline deliveries, six Matching starts
+  and fourteen completions. This tests the response to controlled grants,
+  leaving real grant policy under contention outside the comparison.
+
+Earlier 52173477445 stopped in Go because `wantStoredTask` searches by byte
+substring and the workflow queue contained the activity queue name. Use
+independent UUIDs for the two queue names. The one-row guard remains exact.
+These runs do not supply a new same-revision three-window union.
