@@ -116,7 +116,7 @@ pub fn describe(
     let mut response = Response {
         run_id: reference.key.run_id.clone(),
         info: Some(info),
-        long_poll_token: reference.serialize(),
+        long_poll_token: reference.serialize().into(),
         ..Default::default()
     };
     if request.include_input {

@@ -46,8 +46,12 @@ impl WorkflowApi {
         if !long_poll {
             return wait.await;
         }
-        let timeout = LONG_POLL_TIMEOUT.get(&self.dynamic).value(&request.namespace);
-        let buffer = LONG_POLL_BUFFER.get(&self.dynamic).value(&request.namespace);
+        let timeout = LONG_POLL_TIMEOUT
+            .get(&self.dynamic)
+            .value(&request.namespace);
+        let buffer = LONG_POLL_BUFFER
+            .get(&self.dynamic)
+            .value(&request.namespace);
         let budget = deadline.map_or(timeout, |end| {
             timeout.min(crate::time::sub(end, shard.now()) - buffer)
         });
