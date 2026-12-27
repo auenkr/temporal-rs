@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      worker_delay:
+        type: boolean
+        default: false
       retryable:
         type: boolean
         default: false
@@ -70,6 +73,7 @@ jobs:
       RETRY_SUCCESS: ${{ inputs.retry_success }}
       RETRY_FAILURE: ${{ inputs.retry_failure }}
       WORKER_RETRYABLE: ${{ inputs.retryable }}
+      WORKER_DELAY: ${{ inputs.worker_delay }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -117,6 +121,9 @@ jobs:
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
       - if: inputs.timeout_takeover
         run: |
+          if test "$WORKER_DELAY" = true; then
+            test "$(grep -c '^worker-delay=20.25s policy=40s source=WorkerOverride ' results/retry.trace)" = 1
+          fi
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
           if test "$TIMEOUT_RESTART" != opposite; then
