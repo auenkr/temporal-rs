@@ -60,9 +60,39 @@ jobs:
                   if len(sides)==2:(ok if c=='OK' else err).add(m)
               log.append('OK '+' '.join(sorted(ok))+' ERR '+' '.join(sorted(err)))
               return log,ok,err
-          ok=set();err=set()
+          ok=set();err=set();evidence={};errors={};runs={}
           with concurrent.futures.ThreadPoolExecutor(5) as pool:
               for log,h,e in pool.map(run,[52051242246,52051252090,52051266755,52068719585,52065238300,52068719623,52068719587,52060752720,52062569385,52051239582,52051239555,52051239543,52051269715,52051278316,52051239534,52094371947,52108908130,52062569343,52062569311,52068719570,52060793453,52051255070,52064958659,52075515608,52072929388,52072361421,52072361307,52072361370,52076550221,52108874902,52108874908]):
+                  n=log[0].split()[0];runs[n]=log[0]
+                  for m in h:evidence.setdefault(m,n)
+                  for m in e:errors.setdefault(m,n)
                   print(*log,sep='\n');ok.update(h);err.update(e)
           print('CORE',len(ok),'ERROR',err-ok,'REMAIN',sorted(set(methods)-ok))
           PY
+          fixture={
+              '52051239582':'ForceDeleteWorkflowExecution DeleteExecution DeleteWorkflowVisibilityRecord',
+              '52051239555':'ReplicateWorkflowState',
+              '52108874902':'ImportWorkflowExecution ReplicateEventsV2',
+              '52051278316':'StreamWorkflowReplicationMessages',
+              '52068719585':'TerminateWorkflowExecution UnbindSession',
+              '52068719587':'ReapplyEvents',
+              '52065238300':'PauseActivity UnpauseActivity ResetActivity UpdateActivityOptions RecordActivityTaskHeartbeat RespondActivityTaskCanceled RespondActivityTaskFailed',
+              '52076550221':'CompleteNexusOperationChasm',
+              '51658568818':'CompleteNexusOperation'}
+          indirect={'51595121122':'PauseWorkflowExecution UnpauseWorkflowExecution','51595126496':'ResetWorkflowExecution','52076960140':'RespondWorkflowTaskFailed'}
+          for n in [*fixture,*indirect]:
+              if n not in runs:
+                  r=json.loads(get('runs/'+n));print(n,r['head_sha'],r['conclusion']);assert r['conclusion']=='success'
+                  assert json.loads(sp.check_output(['gh','api','repos/{owner}/{repo}/contents/go?ref='+r['head_sha']]))['sha']==git('-C','go','rev-parse','HEAD')
+          groups={}
+          for m in methods:
+              group='unobserved';n='—'
+              if m in errors:group='error only';n=errors[m]
+              for label,table in [('forwarded',indirect),('fixture',fixture)]:
+                  for run,names in table.items():
+                      if m in names.split():group=label;n=run
+              if m in evidence:group='trace + error' if m in errors else 'trace OK';n=evidence[m]
+              groups.setdefault(group,[]).append(m)
+              print('ROW',m,group,n,errors.get(m,'—'))
+          for g,v in groups.items():print('GROUP',g,len(v),' '.join(v))
+          print('TOTAL',len(ok),len(ok&err),len(ok-err),len(ok|set(' '.join(fixture.values()).split())),len(ok|set(' '.join(fixture.values()).split())|set(' '.join(indirect.values()).split())))
