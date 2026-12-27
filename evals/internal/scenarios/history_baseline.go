@@ -44,7 +44,7 @@ func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
 	return grpc.NewClient("passthrough:///127.0.0.1:7234", opts...)
 }
 
-func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.WorkflowRun, result string) error {
+func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.WorkflowRun, result string, taskCheck *taskReadback) error {
 	dir := filepath.Join(os.Getenv("RESULTS"), "history-baseline", impl)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -102,6 +102,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	}
 	if err := json.NewEncoder(f).Encode(map[string]any{"health": health}); err != nil {
 		return err
+	}
+	if err := taskCheck.exercise(ctx, h, before.shard, ns, execution); err != nil {
+		return fmt.Errorf("%s task administration: %w", impl, err)
 	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err

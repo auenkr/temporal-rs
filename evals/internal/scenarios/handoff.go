@@ -100,8 +100,9 @@ func HistoryHandoff(original string) Scenario {
 		if result != "completed:"+input {
 			return fmt.Errorf("initial result %q", result)
 		}
+		var taskCheck taskReadback
 		if os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
-			if err := historyBaseline(ctx, env, original, id, run, result); err != nil {
+			if err := historyBaseline(ctx, env, original, id, run, result, &taskCheck); err != nil {
 				return err
 			}
 		}
@@ -139,6 +140,11 @@ func HistoryHandoff(original string) Scenario {
 				return err
 			}
 			if err := reread(ctx, env.Namespace, id, run, impl, row, result); err != nil {
+				return err
+			}
+		}
+		if taskCheck.request != nil {
+			if err := taskCheck.verifyGo(ctx); err != nil {
 				return err
 			}
 		}

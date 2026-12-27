@@ -7,6 +7,7 @@ pub mod health;
 mod nexus;
 mod replication;
 mod scheduler;
+mod task_admin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -246,6 +247,14 @@ macro_rules! workflow_methods {
                 self.deep.observe("ListQueuesRequest", false, async {
                     self.queues(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
+            }
+
+            async fn list_tasks(&self, request: Request<ListTasksRequest>) -> std::result::Result<Response<ListTasksResponse>, Status> {
+                self.list_persisted_tasks(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn remove_task(&self, request: Request<RemoveTaskRequest>) -> std::result::Result<Response<RemoveTaskResponse>, Status> {
+                self.remove_persisted_task(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
             }
 
             async fn add_tasks(&self, request: Request<AddTasksRequest>) -> std::result::Result<Response<AddTasksResponse>, Status> {
