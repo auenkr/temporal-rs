@@ -1,0 +1,74 @@
+name: History cancellation task persistence by namespace
+on:
+  push:
+    branches: [t3/history-cancel-task-flag]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DYNAMIC_CONFIG: ${{ github.workspace }}/results/cancel.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Compile raw worker fixture and pinned Go peers
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p ../bin ../results
+          printf 'system.enableCancelActivityWorkerCommand:\n  - value: false\n    constraints:\n      namespace: cancel-flag-false\n  - value: true\n    constraints:\n      namespace: cancel-flag-true\n' > "$DYNAMIC_CONFIG"
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/activity_cancel_test.go" "$PWD/worker/testdata/activity_cancel_test.go" \
+            "$PWD/cmd/evals/cancel_persistence_test.go" "$PWD/worker/testdata/cancel_persistence_test.go" > "$RUNNER_TEMP/cancel.json"
+          export CGO_ENABLED=0
+          go test -mod=mod -overlay "$RUNNER_TEMP/cancel.json" -c -o ../bin/cancel.test ./cmd/evals
+          go -C ../go build -o "$GO_SERVER" ./cmd/server
+          go -C ../go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Establish Go generation baseline
+        working-directory: evals
+        run: bash scripts/history-cancel-flag.sh go
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare Rust History generation with Go
+        working-directory: evals
+        run: |
+          bash scripts/history-cancel-flag.sh rust
+          diff -u ../results/go.counts ../results/rust.counts
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-cancel-task-flag
+          path: results/
+          retention-days: 7

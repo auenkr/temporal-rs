@@ -1,0 +1,19 @@
+# Activity cancellation: generation versus dispatch
+
+Pinned Go 6f1263af checks system.enableCancelActivityWorkerCommand by
+namespace in GenerateWorkerCommandsTasks and GenerateActivityCancelCommandsForClose.
+Rust already checked at dispatch and in mutable state, but the server's
+Settings constructor inherited true instead of reading the namespace key.
+The isolated fix wires the existing key into the existing generation guards.
+M2 c25f5ba0 edits readiness lower in the same file; retain both hunks.
+
+On base 027c447c the scoped Actions job overlays the existing raw worker
+fixture. Pinned Go runs first; then only History changes on a fresh database.
+Within each process two named namespaces exercise opposite flag values.
+An AFTER INSERT trigger captures committed category 7 history_immediate_tasks
+before outbound cleanup. For explicit request and workflow completion with a
+started activity, require the corresponding history event in both modes and
+zero disabled / one enabled WorkerCommands task. Check destination, identity,
+positive task ID and exact polled token. Compare four normalized observations.
+This measures task generation, not receipt, retries, live flag reload or
+standby behavior. Source mismatch identified; Actions evidence pending.
