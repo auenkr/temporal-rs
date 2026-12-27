@@ -27,7 +27,7 @@ func SchedulerToWorkflowActive(owner string) Scenario {
 
 // Seed on Go so both exporters consume the same persisted shape. A real open
 // execution blocks two deferred actions whose enqueue order differs from time order.
-func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) error {
+func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash bool) error {
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	wid := "temporal-sys-scheduler:" + id
@@ -61,7 +61,35 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 		return err
 	}
 	req := &schedulerpb.MigrateToWorkflowRequest{NamespaceId: ns, ScheduleId: id}
-	for phase := range 2 {
+	checkInput := func(legacyID string) error {
+		if current, err := legacyOwner(ctx, ns, blocker); err != nil || current != strings.ReplaceAll(running, "-", "") {
+			return fmt.Errorf("blocker changed %s %v", current, err)
+		}
+		event, err := env.Client.GetWorkflowHistory(ctx, wid, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+		if err != nil {
+			return err
+		}
+		start := event.GetWorkflowExecutionStartedEventAttributes()
+		var args schedulespb.StartScheduleArgs
+		if err := converter.GetDefaultDataConverter().FromPayloads(start.GetInput(), &args); err != nil {
+			return err
+		}
+		if strings.ReplaceAll(start.GetOriginalExecutionRunId(), "-", "") != legacyID || !proto.Equal(&args, expected) || args.GetSchedule().GetState().GetPaused() || !args.GetState().GetNeedRefresh() || len(args.State.BufferedStarts) != 2 || len(args.Info.RunningWorkflows) != 1 || args.Info.RunningWorkflows[0].RunId != running {
+			return fmt.Errorf("active input got %v want %v", &args, expected)
+		}
+		for index, deferred := range args.State.BufferedStarts {
+			if !proto.Equal(deferred, i.BufferedStarts[index+1]) {
+				return fmt.Errorf("deferred start %d changed: %v", index, deferred)
+			}
+		}
+		fmt.Printf("active input exporter=%s crash=%t legacy=%s blocker=%s deferred=%s,%s\n", owner, crash, legacyID, running, args.State.BufferedStarts[0].RequestId, args.State.BufferedStarts[1].RequestId)
+		return schedulerTargetCount(ctx, ns, id, 0)
+	}
+	phases := 2
+	if crash {
+		phases = 1
+	}
+	for phase := range phases {
 		if err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				rid, root, err := migrationRows(ctx, ns, id)
@@ -85,6 +113,13 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 					return fmt.Errorf("missing generator watermark %v", err)
 				}
 				expected = migration.CHASMToLegacyStartScheduleArgs(root, g, i, nil, nil, nil, nil, time.Now())
+				if crash {
+					next := cluster.Rust
+					if owner == cluster.Rust {
+						next = cluster.Go
+					}
+					return crashReverseAtClose(ctx, env, c, seed, next, checkInput)
+				}
 				if _, err = c.MigrateToWorkflow(ctx, req); err != nil {
 					return fmt.Errorf("active export %s: %w", owner, err)
 				}
@@ -102,16 +137,8 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 				if err != nil || legacy == "" {
 					return fmt.Errorf("missing legacy %s %v", legacy, err)
 				}
-				event, err := env.Client.GetWorkflowHistory(ctx, wid, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
-				if err != nil {
+				if err := checkInput(legacy); err != nil {
 					return err
-				}
-				var args schedulespb.StartScheduleArgs
-				if err := converter.GetDefaultDataConverter().FromPayloads(event.GetWorkflowExecutionStartedEventAttributes().GetInput(), &args); err != nil {
-					return err
-				}
-				if !proto.Equal(&args, expected) || args.GetSchedule().GetState().GetPaused() || !args.GetState().GetNeedRefresh() || len(args.State.BufferedStarts) != 2 || len(args.Info.RunningWorkflows) != 1 || args.Info.RunningWorkflows[0].RunId != running {
-					return fmt.Errorf("active input got %v want %v", &args, expected)
 				}
 			}
 			_, err := c.MigrateToWorkflow(ctx, req)

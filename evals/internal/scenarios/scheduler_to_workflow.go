@@ -132,19 +132,29 @@ func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(strin
 
 // Stop only the closing transaction. The legacy workflow must already be visible
 // to another connection, while the source still owns a durable pending transfer.
-func crashReverse(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest, takeover string) (result error) {
+func crashReverse(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest, takeover string) error {
+	return crashReverseAtClose(ctx, env, c, seed, takeover, nil)
+}
+
+func crashReverseAtClose(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest, takeover string, activeCheck func(string) error) (result error) {
 	db := os.Getenv("DBNAME")
 	scenario := os.Getenv("EVALS_SCENARIO")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "scheduler_to_workflow" && scenario != "scheduler_to_workflow_cross") || (db != "temporal_baseline" && db != "temporal_rust_history") || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("SQL_USER") != "temporal" {
+	allowed := scenario == "scheduler_to_workflow" || scenario == "scheduler_to_workflow_cross"
+	if activeCheck != nil {
+		allowed = scenario == "scheduler_to_workflow_active"
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || !allowed || (db != "temporal_baseline" && db != "temporal_rust_history") || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("SQL_USER") != "temporal" {
 		return errors.New("reverse crash requires disposable Actions PostgreSQL")
 	}
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	wid := "temporal-sys-scheduler:" + id
-	if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
-		return err
+	if activeCheck == nil {
+		if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
+			return err
+		}
 	}
 	old, initial, err := migrationRows(ctx, ns, id)
-	if err != nil || old == "" || initial.GetClosed() || initial.GetWorkflowMigration() != nil {
+	if err != nil || old == "" || initial.GetClosed() || initial.GetWorkflowMigration() != nil || initial.GetSchedule().GetState().GetPaused() != (activeCheck == nil) {
 		return fmt.Errorf("invalid crash source %v %v", initial, err)
 	}
 	if _, err := chainSQL(ctx, id, `SET lock_timeout='5s'; BEGIN;
@@ -206,12 +216,17 @@ EXECUTE FUNCTION eval_reverse_pause(); COMMIT;`); err != nil {
 	}
 	rid, pending, err := migrationRows(ctx, ns, id)
 	saved := pending.GetWorkflowMigration()
-	if err != nil || rid != old || pending.GetClosed() || !saved.GetPreMigrationPaused() || saved.GetPreMigrationNotes() != "keep original" || !pending.GetSchedule().GetState().GetPaused() {
+	if err != nil || rid != old || pending.GetClosed() || saved == nil || saved.GetPreMigrationPaused() != initial.GetSchedule().GetState().GetPaused() || saved.GetPreMigrationNotes() != "keep original" || !pending.GetSchedule().GetState().GetPaused() {
 		return fmt.Errorf("missing pending transfer %v %v", pending, err)
 	}
 	legacy, err := legacyOwner(ctx, ns, wid)
 	if err != nil || legacy == "" {
 		return fmt.Errorf("missing committed legacy %s %v", legacy, err)
+	}
+	if activeCheck != nil {
+		if err := activeCheck(legacy); err != nil {
+			return fmt.Errorf("before crash: %w", err)
+		}
 	}
 	pid := env.Cluster.PIDs()["history"]
 	fmt.Printf("reverse crash pending=%s legacy=%s pid=%d\n", old, legacy, pid)
@@ -246,7 +261,7 @@ EXECUTE FUNCTION eval_reverse_pause(); COMMIT;`); err != nil {
 	var closed *schedulerpb.SchedulerState
 	if err = eventually(ctx, 30*time.Second, func() error {
 		rid, s, err := migrationRows(ctx, ns, id)
-		if err != nil || rid != old || !s.GetClosed() || s.GetWorkflowMigration() != nil {
+		if err != nil || rid != old || !s.GetClosed() || s.GetWorkflowMigration() != nil || !s.GetSchedule().GetState().GetPaused() {
 			return fmt.Errorf("pending after restart %v %v", s, err)
 		}
 		closed = s
@@ -269,6 +284,11 @@ EXECUTE FUNCTION eval_reverse_pause(); COMMIT;`); err != nil {
 	}
 	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 		return fmt.Errorf("changed legacy after crash %s %v", current, err)
+	}
+	if activeCheck != nil {
+		if err := activeCheck(legacy); err != nil {
+			return fmt.Errorf("after recovered replay: %w", err)
+		}
 	}
 	return schedulerTargetCount(ctx, ns, id, 0)
 }

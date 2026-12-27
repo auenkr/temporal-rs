@@ -1,0 +1,13 @@
+name: Active reverse migration crash recovery
+on:
+  push:
+    branches: [t3/history-active-reverse-crash]
+    paths: ['evals/**', 'rust/**', '.github/workflows/active-reverse-crash.yml']
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: scheduler_to_workflow_active
+      iterations: '1'
