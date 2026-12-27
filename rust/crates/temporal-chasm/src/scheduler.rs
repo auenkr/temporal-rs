@@ -15,6 +15,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 };
 
 pub mod active;
+pub mod reverse;
 mod start;
 #[cfg(feature = "eval-scheduler-dispatch")]
 pub use start::dispatch;
@@ -44,6 +45,10 @@ pub fn library() -> Library {
         buffer::Process,
     ));
     library
+        .task(crate::task::TaskType::side_effect(
+            "migrateToWorkflow",
+            reverse::Export,
+        ))
         .task(crate::task::TaskType::side_effect(
             "execute",
             active::Execute,

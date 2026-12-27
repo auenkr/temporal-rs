@@ -33,6 +33,16 @@ impl HistoryHandler {
 
 #[tonic::async_trait]
 impl SchedulerService for HistoryHandler {
+    async fn migrate_to_workflow(
+        &self,
+        request: Request<pb::MigrateToWorkflowRequest>,
+    ) -> Result<Response<pb::MigrateToWorkflowResponse>, Status> {
+        let req = request.into_inner();
+        self.scheduler_reservation(&req.namespace_id, &req.schedule_id, Operation::Reverse)
+            .await?;
+        Ok(Response::new(pb::MigrateToWorkflowResponse {}))
+    }
+
     async fn create_schedule(
         &self,
         request: Request<pb::CreateScheduleRequest>,

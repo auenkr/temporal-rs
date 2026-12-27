@@ -11,7 +11,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     GeneratorState, InvokerState,
 };
 
-fn components<'a>(
+pub(super) fn components<'a>(
     ctx: &Context<'a>,
     root: Handle<Scheduler>,
 ) -> Result<(&'a GeneratorState, &'a InvokerState), ServiceError> {

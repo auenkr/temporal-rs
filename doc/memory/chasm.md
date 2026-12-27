@@ -1786,3 +1786,83 @@ Artifact 17974904007 contains history-peers/{go,rust}/calls.jsonl, service
 proofs, before.json, after.json and race.json mapping the IDs to outcomes.
 Per-ID TSV snapshots store business ID, run ID, current run ID and hex root
 protobuf. The boolean filename suffix denotes replacement closure.
+
+## Reverse migration from a paused CHASM schedule to V1
+
+The `scheduler_to_workflow` comparison uses pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and swaps only History.
+Frontend, Matching and Worker remain Go. The fixture imports a paused
+hourly SKIP schedule through CreateFromMigrationState and calls History's
+MigrateToWorkflow directly. Each side has its own disposable PostgreSQL DB.
+
+Actions run 52109543188 at d4df19ee958c7f07e8e015eb8cc729c07f6188d0
+passed after runner formatting (committed as a0a57aad1). Both concurrent
+calls succeeded on each side. The fixture also permits a late caller to
+observe the exact closed error, provided at least one caller succeeded.
+The V1 start event decoded as StartScheduleArgs with the original notes,
+paused state, schedule and namespace IDs, conflict token 37, a processing
+watermark and zero actions. Each side retained one running current legacy
+execution. Go kept 01a2b78e0ebb77aebd922579a0baa44f and Rust kept
+8491443ec77f497e910dc655fc870ce0. Before and after restarting the same
+History implementation, replay returned FailedPrecondition `schedule closed`.
+The original closed scheduler root stayed identical with no pending marker,
+and no target execution existed.
+
+Rust persists the pre-migration pause and notes with an immediate root task.
+Pending replays do not arm another task. The transfer releases its lease
+before calling History, uses the CHASM run ID as the start request ID,
+accepts typed WorkflowExecutionAlreadyStarted as Go does, and checks shard
+ownership and the run-bound task and payload again before closing the source.
+This covers idle paused schedules. It does not establish active migration,
+custom search attributes, buffered or running work, prior completion payloads,
+legacy workflow progress, or recovery under a different implementation.
+Counting retained executions detects duplicate runs, not duplicate RPCs.
+
+The pre-change control in Actions 52109115757 at 466f4766a passed Go and
+failed Rust with two Unimplemented responses. The final paired run
+52111914226 at 120c65bcf16bb0e2fae79770adf6347f1e2df1b6 passed both
+normal and forced-crash cases with formatting checks and release builds.
+For a second schedule an Actions-only PostgreSQL AFTER UPDATE trigger
+blocked the current CHASM status change on an advisory lock. A separate
+connection observed one committed running legacy run and an open paused
+source with the saved original pause and notes. Killing History rolled back
+the close. The pending root matched before restart. After removing the
+barrier, the new process closed the same source and cleared the marker
+without another migration RPC. Only then did the fixture replay the request.
+Both returned FailedPrecondition `schedule closed`, retained an unchanged
+closed root and one original running legacy run, and created zero targets.
+
+| History | PID change | CHASM run | Retained V1 run |
+| --- | --- | --- | --- |
+| Go | 11361 to 11481 | 01a2b79d7757723faf2a3843f25a6131 | 01a2b79d780778faa4b0d40e38ea7e64 |
+| Rust | 12021 to 12123 | 822ece49ddd240f18c6f95bab4ee3797 | e1ed6faac2e94ab4a694ee9163cff708 |
+
+This is one paired iteration. The test polls database state for asynchronous
+completion and does not retry a failed migration request. The production
+change is isolated by `git diff 466f4766a..120c65bcf -- rust/`.
+
+### Cross-implementation recovery at the V1 commit boundary
+
+Actions run [52113749929](https://github.com/auenkr/temporal-rs/actions/runs/52113749929)
+passed `scheduler_to_workflow_cross` at c589f58587a08780a1c9e734920f76d2e49b169b.
+The matrix labels describe the starting owner. The baseline started pinned Go
+6f1263af4e13f70502187053004d4680d582e043 and recovered on Rust. The Rust
+History candidate recovered on pinned Go. Frontend, Matching and Worker
+stayed Go. Both History executables were checked against `/proc/PID/exe`.
+
+| History | PID change | CHASM run | Single retained V1 run |
+| --- | --- | --- | --- |
+| Go → Rust | 32295 → 32386 | 01a2b7b1aa237e5ba02c7953747c9571 | 01a2b7b1aab070d3aa7392fbbceb6e1d |
+| Rust → Go | 32791 → 32883 | c811c8a3dc6b45f69472c21fb9147464 | f96dedaa8c2e4378baeb8a53bee5ae6c |
+
+Each disposable database used the same close barrier as the same-owner
+control. An independent read saw the committed V1 execution and pending
+paused source before the kill. The pending root survived rollback unchanged.
+The opposite implementation cleared the marker and closed that source before
+any replay. The one explicit replay returned FailedPrecondition `schedule closed`
+and left the closed root unchanged. Each database retained exactly one running
+current V1 execution with its original run ID and zero target executions.
+
+One iteration per direction covers an idle paused schedule at this boundary.
+It does not count transport attempts or establish active schedule execution.
+The fixture kept the original deadlines and made no production changes.

@@ -42,6 +42,15 @@ impl Transfer {
             )
             .await;
         }
+        if temporal_history::engine::WorkflowApi::is_schedule_export(task) {
+            let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+            let engine = shard.engine().await?;
+            let api = engine.workflows().ok_or(TaskError::Retry)?;
+            return api
+                .export_schedule(task, self.history.as_ref())
+                .await
+                .map_err(TaskError::from);
+        }
         if matches!(&task.kind,TaskKind::Chasm(c) if c.info.path == ["Invoker"] && c.destination.is_empty())
         {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;

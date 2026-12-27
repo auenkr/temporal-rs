@@ -73,6 +73,47 @@ impl MutableState {
     }
 
     pub(crate) fn close_schedule(&mut self, metrics: &Handler) -> Result<()> {
+        self.close_scheduler_tree(metrics, false)
+    }
+
+    pub(crate) fn begin_reverse_migration(&mut self, metrics: &Handler) -> Result<bool> {
+        if self.execution_info.time_skipping_info.is_some() {
+            return Err(temporal_common::error::ServiceError::failed_precondition(
+                "schedule with time skipping cannot migrate to workflow-backed scheduler",
+            )
+            .into());
+        }
+        if self
+            .chasm_nodes
+            .keys()
+            .any(|p| p.starts_with("Backfillers#"))
+        {
+            return Err(Error::NotPorted("scheduler backfills"));
+        }
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let changed = tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            scheduler::reverse::begin,
+        )?;
+        if changed {
+            Self::commit_tree(tree, &mut backend)?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn finish_reverse_migration(&mut self, metrics: &Handler) -> Result<()> {
+        self.close_scheduler_tree(metrics, true)
+    }
+
+    fn close_scheduler_tree(&mut self, metrics: &Handler, migrated: bool) -> Result<()> {
         let nodes = self.chasm_nodes.clone();
         let mut backend = Backend {
             state: self,
@@ -84,7 +125,13 @@ impl MutableState {
             &mut backend,
             &ComponentRef::default(),
             Intent::Progress,
-            scheduler::active::close,
+            |ctx, root| {
+                if migrated {
+                    scheduler::reverse::finish(ctx, root)
+                } else {
+                    scheduler::active::close(ctx, root)
+                }
+            },
         )?;
         Self::commit_tree(tree, &mut backend)?;
         if self.execution_state.state() != State::Completed {
@@ -297,14 +344,20 @@ impl MutableState {
             return Ok(None);
         }
         let transfer = task.category == Category::TRANSFER && task.destination.is_empty();
+        let reverse = transfer
+            && task.info.path.is_empty()
+            && task.info.type_id
+                == temporal_chasm::type_id::generate_type_id("scheduler.migrateToWorkflow");
         #[cfg(not(feature = "eval-scheduler-chain"))]
         let outbound = false;
         #[cfg(feature = "eval-scheduler-chain")]
         let outbound = task.category == Category::OUTBOUND
             && task.destination == scheduler::outbound::DESTINATION;
         if !(transfer || outbound)
-            || task.info.type_id != temporal_chasm::type_id::generate_type_id("scheduler.execute")
-            || task.info.path != ["Invoker"]
+            || (!reverse
+                && (task.info.type_id
+                    != temporal_chasm::type_id::generate_type_id("scheduler.execute")
+                    || task.info.path != ["Invoker"]))
             || task.info.task_versioned_transition.is_none()
         {
             return Err(Error::NotPorted("unsupported scheduler task"));
@@ -329,6 +382,9 @@ impl MutableState {
             &backend,
             &ComponentRef::default(),
             |ctx, root: temporal_chasm::component::Handle<scheduler::Scheduler>| {
+                if reverse {
+                    return scheduler::reverse::request(ctx, root);
+                }
                 #[cfg(feature = "eval-scheduler-chain")]
                 if ctx
                     .data(root)?
