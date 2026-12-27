@@ -235,6 +235,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                 Ok(response.into_inner().status().as_str_name())
             })
         }),
+        visibility: visibility.clone(),
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),

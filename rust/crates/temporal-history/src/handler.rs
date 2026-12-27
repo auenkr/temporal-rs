@@ -1,6 +1,7 @@
 //! History RPC dispatch. The shard owns one workflow cache and one queue
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
+mod deletion;
 pub(crate) mod dlq;
 pub mod health;
 mod nexus;
@@ -83,6 +84,7 @@ impl Engine for WorkflowEngine {
 pub struct HistoryHandler {
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
+    pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -183,6 +185,16 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)* $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn delete_workflow_visibility_record(&self, request: Request<DeleteWorkflowVisibilityRecordRequest>) -> std::result::Result<Response<DeleteWorkflowVisibilityRecordResponse>, Status> {
+                self.remove_visibility(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
+            }
+
+            async fn delete_execution(&self, request: Request<DeleteExecutionRequest>) -> std::result::Result<Response<DeleteExecutionResponse>, Status> {
+                self.deep.observe("DeleteExecutionRequest", false, async {
+                    self.remove_execution(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
+                }).await
+            }
+
             async fn stream_workflow_replication_messages(
                 &self,
                 request: Request<tonic::Streaming<StreamWorkflowReplicationMessagesRequest>>,

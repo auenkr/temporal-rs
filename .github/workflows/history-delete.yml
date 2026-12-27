@@ -1,0 +1,91 @@
+name: History deletion
+on:
+  workflow_call:
+  push:
+    branches: [t3/history-delete-records]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-delete.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      EVALS_SCENARIO: history_delete
+      DYNAMIC_CONFIG: config/matrix.yaml
+      WORKER_IMPL: go
+      MATCHING_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p ../bin ../results
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Go History
+        working-directory: evals
+        env:
+          HISTORY_IMPL: go
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: |
+          go build -o ../bin/evals ./cmd/evals
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - name: Rust History
+        working-directory: evals
+        env:
+          HISTORY_IMPL: rust
+          DBNAME: temporal_rust_history
+          VISIBILITY_DBNAME: temporal_visibility_rust_history
+        run: |
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          ../bin/evals compare ../results/go.json ../results/rust.json
+          for side in go rust; do
+            jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
+              .status == "passed" and (.scenarios | map(.name)) == ["history_delete"] and
+              (.services | keys) == ["frontend","history","matching","worker"] and
+              ([.services[].pid] | unique | length) == 4 and
+              (.services | to_entries | all(.[]; (if .key == "history" then $side else "go" end) as $impl |
+                .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
+            ' "../results/$side.json"
+          done
+      - if: failure()
+        run: |
+          grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true
