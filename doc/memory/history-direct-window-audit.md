@@ -86,3 +86,30 @@ now has 37 successes, two rejection-only and 40 unobserved across 79 methods.
 PEERS and SYNC were absent on this revision. Do not add other revisions to
 this count. Dedicated takeover, SDK and broader termination cases were not
 rerun. The new capture establishes only the original owner phase.
+
+## Five workflow task successes on one original owner
+
+From `d9ed743a3`, pick `39a9d23e356c392ccc87081a42fcd46a0beb25cf` for
+fixture changes only. [Evals 52156216120](https://github.com/auenkr/temporal-rs/actions/runs/52156216120)
+job `161278424569`, artifact `17995007695`, ran `history_handoff` once
+with tracing off, comparing pinned Go against Rust History with Go peers.
+The default listener proof encloses one additional workflow on a unique
+queue. The five methods are unobserved in the legacy DLQ inventory.
+
+- IsWorkflowTaskValid accepts event 2 at the stored stamp, rejects a stale
+  stamp and a future event with false, and returns NotFound with the exact
+  completed-workflow message after closure.
+- VerifyFirstWorkflowTaskScheduled and first-task ScheduleWorkflowTask replay
+  leave the execution version, next ID and persisted info unchanged.
+- RefreshWorkflowTasks increments the record version once while preserving
+  pending event 2, next ID 3 and version histories. Polling delivers attempt 1
+  with started ID 3. This probe does not count regenerated transfer rows.
+- ResetStickyTaskQueue clears the live sticky binding and timeout while the
+  persisted execution stays unchanged. ScheduleWorkflowTask then schedules
+  event 5 on the idle run. The normal queue delivers the task for completion.
+
+[Checker discovery 52158738094](https://github.com/auenkr/temporal-rs/actions/runs/52158738094)
+artifact `17995815473` accepted all five with zero unmatched rows. HANDOFF
+alone yielded 42 paired successes, two rejection-only and 35 unobserved.
+PEERS and SYNC were absent. No dedicated task suites or takeover phases were
+rerun. No changes to production, checker logic or normalization.
