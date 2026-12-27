@@ -1703,3 +1703,33 @@ The barrier synchronizes callers, not server lock ordering. This covers
 V1-to-CHASM import contention, not reverse migration or a delete racing a
 new import after ID reuse. Root equality does not compare every auxiliary
 table. The fixture does not wait for sentinel expiration.
+
+### Reused schedule IDs and stale deletes
+
+Actions 52104123031 passed at `7e16cc46279287a47fa983a23f0fc6bb0a68ad96`
+(artifact 17974413128, per-run IDs and errors in the job log). Dispatch
+`scheduler_id_reuse` with one iteration, Go peers and Rust History. Each
+case creates a paused import, commits its deletion, then reuses its business
+ID and replays the original direct History DeleteSchedule exactly once.
+No timeout changes or recovery retries. The earlier 52101635961 stopped
+on a Go fixture error. The current pointer for schedules is in
+`current_chasm_executions` by business ID, not `current_executions`.
+
+|Ordering|Pinned Go and Rust History|Replacement|
+|---|---|---|
+|Replay before import|FailedPrecondition, `schedule closed`, then import OK|open and paused|
+|Replay after competing imports|One OK and one AlreadyExists, then delete OK|closed|
+|Replay and import released together|Both OK in this run|closed|
+
+Go admitted B and Rust admitted A in the competing import case. Both
+preserved the winner's notes. Every final SQL snapshot had exactly two
+retained scheduler runs, the original closed root unchanged, the current
+pointer on the replacement, zero actions and zero target executions.
+The ordered after case also checked the open winner before replay.
+
+A stale delete can close the new schedule. The request names the business
+ID without an original run fence. Do not treat a replay after reuse as a
+harmless duplicate. No Rust discrepancy was observed. The race accepts
+only outcomes consistent with one of the two ordered controls. A caller
+barrier cannot force a specific server order. This covers paused imports
+and direct History calls, not active schedules or public dual-stack routing.
