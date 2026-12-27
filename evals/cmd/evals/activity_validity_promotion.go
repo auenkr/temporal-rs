@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -82,23 +81,15 @@ func rejectFormerPickup(ctx context.Context, former hs.HistoryServiceClient, req
 	return nil
 }
 
-func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID, beforeReplay func(string) error) error {
+func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID, beforeReplay func(string) error, recovered *recoveredPickup) error {
 	other := proto.Clone(req).(*hs.RecordActivityTaskStartedRequest)
 	other.RequestId = uuid.NewString()
 	other.PollRequest.Identity = "competing-worker"
-	version := func(rows string) (int64, error) {
-		// FAILBACK_INCREMENTAL appends executions.db_record_version after the nodes.
-		_, last, ok := strings.Cut(strings.TrimSpace(rows), "\n")
-		if !ok {
-			return 0, fmt.Errorf("missing execution version")
-		}
-		return strconv.ParseInt(last[strings.LastIndexByte(last, '\n')+1:], 10, 64)
-	}
 	scheduled, err := standaloneRows(ctx, "global_standby", run)
 	if err != nil {
 		return err
 	}
-	base, err := version(scheduled)
+	base, err := pickupVersion(scheduled)
 	if err != nil {
 		return err
 	}
@@ -172,7 +163,7 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	if err != nil {
 		return err
 	}
-	committed, err := version(before)
+	committed, err := pickupVersion(before)
 	fmt.Printf("pickup race execution version=%d to %d\n", base, committed)
 	if err != nil || committed != base+1 {
 		return fmt.Errorf("expected exactly one persisted start: %v", err)
@@ -196,7 +187,7 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	}
 	if relay != nil {
 		tuple, err := attemptTuple(ctx, run)
-		v, versionErr := version(replayed)
+		v, versionErr := pickupVersion(replayed)
 		fmt.Printf("lost pickup replay committed=%d replayed=%d attemptTupleUnchanged=%t rowsUnchanged=%t\n", committed, v, evidence.attempt == tuple, before == replayed)
 		if err != nil || versionErr != nil {
 			return fmt.Errorf("winning replay read: %v %v", err, versionErr)
@@ -249,6 +240,7 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	if err != nil || replayed != after {
 		return fmt.Errorf("duplicate pickup changed storage: %v", err)
 	}
+	*recovered = recoveredPickup{req, replay}
 	return nil
 }
 
