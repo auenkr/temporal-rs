@@ -2,6 +2,10 @@ set -euo pipefail
 
 [[ ${GITHUB_ACTIONS:-} == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 5432 && $SQL_USER == temporal ]]
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
+if (( $# != 1 )); then
+  echo 'Expected exactly one combined activity scenario' >&2
+  exit 2
+fi
 export EVALS_SCENARIO=$1
 case "$EVALS_SCENARIO" in
   history_activity_admin|history_activity_by_id|history_activity_terminal) ;;
