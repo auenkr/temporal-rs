@@ -14,6 +14,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -479,5 +480,54 @@ func TestHistoryImport(t *testing.T) {
 		currentRun(owner, ownerVersion)
 		checkRun(target, test.version, terminatedBy, open)
 		t.Logf("running %s -> %s version=%d open=%v owner=%d SQL=%s", first, second, test.version, open, ownerVersion, stored())
+	}
+	queue := uuid.NewString()
+	started, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+		Namespace: name, WorkflowId: queue, RequestId: queue, WorkflowType: &commonpb.WorkflowType{Name: "started"},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, WorkflowTaskTimeout: durationpb.New(120 * time.Second),
+	})
+	check(err)
+	task, err := service.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Identity: "import-worker"})
+	check(err)
+	if task.GetWorkflowExecution().GetRunId() != started.RunId || task.StartedEventId != 3 {
+		t.Fatalf("unexpected task %v", task)
+	}
+	raw = read(task.WorkflowExecution)
+	if len(raw.HistoryBatches) != 2 {
+		t.Fatalf("unexpected started nodes %v", raw.HistoryNodeIds)
+	}
+	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
+	for _, version := range []int64{1, 1, 11} {
+		stageRun(version, false)
+		swap(second)
+		commit(request.Token)
+		swap(first)
+		if owner != nil && owner.WorkflowId == primary.WorkflowId && version == 1 {
+			retry(request.Token, codes.OK, "")
+		} else {
+			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
+			if version == 1 {
+				owner = target
+				_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: owner, SignalName: "buffered", Identity: "sender", RequestId: uuid.NewString()})
+				check(err)
+				verify("1|2")
+			}
+		}
+		if version == 11 {
+			currentRun(target, version)
+		} else {
+			currentRun(owner, 1)
+		}
+		for _, run := range []*commonpb.WorkflowExecution{owner, target} {
+			page := read(run)
+			for _, blob := range page.HistoryBatches[2:] {
+				batch := &historypb.History{}
+				check(proto.Unmarshal(blob.Data, batch))
+				t.Logf("suppression nodes=%v batch=%v", page.HistoryNodeIds, batch)
+				if batch.Events[0].EventType != enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED {
+					t.Fatal(batch)
+				}
+			}
+		}
 	}
 }
