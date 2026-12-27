@@ -3,7 +3,7 @@
 //! Persisted workflow roots pass through unchanged. Writes requiring the CHASM runtime are refused.
 
 use temporal_proto::temporal::api::common::v1::Principal;
-use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
+use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowTaskFailedCause};
 use temporal_proto::temporal::api::workflow::v1::ResetPointInfo;
 use temporal_proto::temporal::server::api::persistence::v1::state_machine_tombstone::StateMachineKey;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -343,6 +343,13 @@ impl MutableState {
         for (batch, transaction_id) in batches.into_iter().zip(transaction_ids) {
             if self.settings.external_payloads_enabled {
                 self.count_external_payloads(&batch)?;
+            }
+            if is_active {
+                for event in &batch {
+                    if event.event_type() == EventType::ActivityTaskScheduled {
+                        self.cache_event(event);
+                    }
+                }
             }
             let info = &mut *self.execution_info;
             let first = batch
