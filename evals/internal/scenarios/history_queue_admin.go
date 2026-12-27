@@ -51,7 +51,7 @@ func (r *taskReadback) rejectBatches(ctx context.Context, h hsvc.HistoryServiceC
 }
 
 type queueReadback struct {
-tdlq   directDLQ
+	dlq   directDLQ
 	want  map[string]int64
 	pages []*hsvc.ListQueuesResponse
 }
@@ -74,7 +74,7 @@ func (q *queueReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClien
 	}
 	manager := persistence.NewHistoryTaskQueueManager(store, serializer)
 	defer manager.Close()
-tif err := q.dlq.exercise(ctx, h, manager, shard, ns, run); err != nil {
+	if err := q.dlq.exercise(ctx, h, manager, shard, ns, run); err != nil {
 		return err
 	}
 	q.want = make(map[string]int64)
