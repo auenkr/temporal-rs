@@ -110,6 +110,20 @@ func NexusDirect() Scenario {
 		if err != nil || row.next != 4 {
 			return fmt.Errorf("persisted signal: next=%d %v", row.next, err)
 		}
+		input.RequestId = uuid.NewString()
+		start.Request.RequestId = input.RequestId
+		start.Request.Payload, err = converter.GetDefaultDataConverter().ToPayload(input)
+		if err != nil || string(start.Request.GetPayload().GetMetadata()["encoding"]) != "json/protobuf" {
+			return fmt.Errorf("encode follow-up signal: %v", err)
+		}
+		second, err := client.StartNexusOperation(ctx, start)
+		if err != nil {
+			return fmt.Errorf("signal running target: %w", err)
+		}
+		var followup workflowservice.SignalWithStartWorkflowExecutionResponse
+		if err := proto.Unmarshal(second.GetResponse().GetSyncSuccess().GetPayload().GetData(), &followup); err != nil || followup.Started || followup.RunId != response.RunId || followup.GetSignalLink().GetWorkflowEvent().GetRequestIdRef().GetRequestId() != input.RequestId {
+			return fmt.Errorf("invalid follow-up signal response: %v", err)
+		}
 		history, err := env.Client.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: workflow, RunId: response.RunId},
 		})
@@ -122,8 +136,8 @@ func NexusDirect() Scenario {
 				signals++
 			}
 		}
-		if signals != 1 {
-			return fmt.Errorf("expected one signal, got %d", signals)
+		if signals != 2 {
+			return fmt.Errorf("expected two signals, got %d", signals)
 		}
 		return nil
 	}}

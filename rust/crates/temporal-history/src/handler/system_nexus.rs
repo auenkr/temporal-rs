@@ -1,4 +1,6 @@
-use prost::Message;
+use prost::{Message, Name};
+use temporal_common::go::strconv::quote;
+use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_dynamicconfig::keys::ENABLE_SIGNAL_WITH_START_FROM_WORKFLOW;
 use temporal_nexus::link::NexusLink;
 use temporal_proto::temporal::api::{
@@ -13,12 +15,14 @@ use history::history_service_server::HistoryService;
 pub(super) fn validate_operation(service: &str, operation: &str) -> Result<(), Status> {
     if service != "temporal.api.workflowservice.v1.WorkflowService" {
         return Err(Status::unknown(format!(
-            "handler error (NOT_FOUND): service {service:?} not found"
+            "handler error (NOT_FOUND): service {} not found",
+            quote(service)
         )));
     }
     if operation != "SignalWithStartWorkflowExecution" {
         return Err(Status::unknown(format!(
-            "handler error (NOT_FOUND): operation {operation:?} not found"
+            "handler error (NOT_FOUND): operation {} not found",
+            quote(operation)
         )));
     }
     Ok(())
@@ -32,11 +36,20 @@ impl HistoryHandler {
         let start = input.request.unwrap_or_default();
         validate_operation(&start.service, &start.operation)?;
         let payload = start.payload.unwrap_or_default();
-        if payload.metadata.get("encoding").map(Vec::as_slice) != Some(b"binary/protobuf") {
-            return Err(Status::invalid_argument("expected binary/protobuf payload"));
-        }
-        let signal = wf::SignalWithStartWorkflowExecutionRequest::decode(&payload.data[..])
-            .map_err(|_| Status::invalid_argument("invalid SignalWithStart payload"))?;
+        let encoding = payload
+            .metadata
+            .get(ENCODING)
+            .and_then(|value| std::str::from_utf8(value).ok());
+        let invalid = || Status::invalid_argument("invalid SignalWithStart payload");
+        let signal = match encoding {
+            Some(encoding::PROTO) => wf::SignalWithStartWorkflowExecutionRequest::decode(payload.data)
+                .map_err(|_| invalid())?,
+            Some(encoding::PROTO_JSON) => {
+                temporal_persistence::serialization::json::decode(&payload.data, false)
+                    .map_err(|_| invalid())?
+            }
+            _ => return Err(invalid()),
+        };
         if !ENABLE_SIGNAL_WITH_START_FROM_WORKFLOW
             .get(&self.dynamic_config)
             .value(&signal.namespace)
@@ -61,7 +74,6 @@ impl HistoryHandler {
         let request = history::SignalWithStartWorkflowExecutionRequest {
             namespace_id: namespace.id().to_owned(),
             signal_with_start_request: Some(signal),
-            ..Default::default()
         };
         let result = self
             .signal_with_start_workflow_execution(Request::new(request))
@@ -80,15 +92,12 @@ impl HistoryHandler {
         };
         let payload = Payload {
             metadata: [
-                ("encoding".into(), b"binary/protobuf".to_vec()),
-                (
-                    "messageType".into(),
-                    b"temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse".to_vec(),
-                ),
-                ("__temporal_system_payload".into(), b"true".to_vec()),
+                (ENCODING.into(), encoding::PROTO.into()),
+                (MESSAGE_TYPE.into(), wf::SignalWithStartWorkflowExecutionResponse::full_name().into()),
+                ("__temporal_system_payload".into(), "true".into()),
             ]
             .into(),
-            data: response.encode_to_vec(),
+            data: response.encode_to_vec().into(),
             ..Default::default()
         };
         let success = nexus::start_operation_response::Sync {
