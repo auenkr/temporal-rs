@@ -85,6 +85,7 @@ pub fn shard_controller(
         &shared.metrics,
     ))
 }
+mod nexus_cancel;
 mod queues;
 mod replication;
 mod schedulers;
@@ -235,6 +236,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                 Ok(response.into_inner().status().as_str_name())
             })
         }),
+        nexus_endpoints: shared
+            .persistence
+            .nexus_endpoint_manager()
+            .map_err(|e| e.to_string())?,
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
@@ -254,7 +259,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::scheduler_service_server::SchedulerServiceServer;
     let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());
     use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
+    use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationServiceServer;
     let routes = Routes::new(reporter)
+        .add_service(
+            NexusOperationServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
         .add_service(
             SchedulerServiceServer::from_arc(handler.clone())
                 .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
