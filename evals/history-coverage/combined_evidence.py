@@ -22,6 +22,9 @@ from pathlib import Path
 
 PREFIX = '/temporal.server.api.historyservice.v1.HistoryService/'
 HISTORY_ADDR = '127.0.0.1:7234'
+PROBE = re.compile(r'stage=(\S+) code=(\w+)')
+PROBE_RPC = {'history_terminate_direct': 'TerminateWorkflowExecution',
+             'history_unbind_session': 'UnbindSession'}
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 RPC_COUNT = 79
 
@@ -106,6 +109,26 @@ def scan(runs, evidence, known, samples):
             for path in sorted(p for p in artifact_dir.rglob('*') if p.is_file()):
                 rel = path.relative_to(artifact_dir).as_posix()
                 rows, odd = ([], 0)
+                if path.name.endswith('-probes.log') and rel.split('/')[0] in PROBE_RPC:
+                    # Direct probes print "stage=<name> code=<gRPC code>" per RPC outcome.
+                    side = path.name.split('-')[0]
+                    dirname = rel.split('/')[0]
+                    text = path.read_text(errors='replace')
+                    probe_rows = []
+                    for line in text.splitlines():
+                        match = PROBE.search(line)
+                        if match:
+                            probe_rows.append({'method': PREFIX + PROBE_RPC[dirname], 'code': match.group(2),
+                                               'message': match.group(1), 'caller': '', 'peer': HISTORY_ADDR})
+                    if not probe_rows:
+                        samples['text'].append(f'== unmatched probe lines {rel}')
+                        samples['text'].extend(line[:220] for line in text.splitlines()[:4])
+                    if side in ('go', 'rust') and probe_rows:
+                        pairs[(run['run_id'], f'probe|{artifact}|{dirname}')][side].append(probe_rows)
+                    inventory.append({'run_id': run['run_id'], 'artifact': artifact, 'file': rel,
+                                      'bytes': path.stat().st_size, 'method_rows': len(probe_rows),
+                                      'odd_peer_rows': 0, 'classified': f'probe-{side}'})
+                    continue
                 if path.suffix == '.jsonl':
                     rows, odd = method_rows(path, known)
                 elif path.suffix != '' and samples[(run['run_id'], artifact, path.suffix)] < 2:
