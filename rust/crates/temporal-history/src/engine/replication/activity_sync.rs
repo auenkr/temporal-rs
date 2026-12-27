@@ -2,8 +2,48 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::time::{is_zero, time_value};
+use temporal_common::error::ErrorKind;
 
 impl WorkflowApi {
+    /// Stale deliveries are successful consumption only on the replication stream.
+    pub async fn apply_stream_activity(
+        &self,
+        task: temporal_proto::temporal::server::api::replication::v1::SyncActivityTaskAttributes,
+    ) -> Result<()> {
+        let request = api::SyncActivityRequest {
+            namespace_id: task.namespace_id,
+            workflow_id: task.workflow_id,
+            run_id: task.run_id,
+            version: task.version,
+            scheduled_event_id: task.scheduled_event_id,
+            scheduled_time: task.scheduled_time,
+            started_event_id: task.started_event_id,
+            started_time: task.started_time,
+            last_heartbeat_time: task.last_heartbeat_time,
+            details: task.details,
+            attempt: task.attempt,
+            last_failure: task.last_failure,
+            last_worker_identity: task.last_worker_identity,
+            version_history: task.version_history,
+            base_execution_info: task.base_execution_info,
+            last_started_build_id: task.last_started_build_id,
+            last_started_redirect_counter: task.last_started_redirect_counter,
+            first_scheduled_time: task.first_scheduled_time,
+            last_attempt_complete_time: task.last_attempt_complete_time,
+            stamp: task.stamp,
+            paused: task.paused,
+            retry_initial_interval: task.retry_initial_interval,
+            retry_maximum_interval: task.retry_maximum_interval,
+            retry_maximum_attempts: task.retry_maximum_attempts,
+            retry_backoff_coefficient: task.retry_backoff_coefficient,
+            start_version: task.start_version,
+        };
+        match self.sync_activity(request).await {
+            Err(Error::Service(e)) if e.kind() == &ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
+
     pub(crate) async fn sync_activity(&self, r: api::SyncActivityRequest) -> Result<()> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(r.namespace_id, r.workflow_id, r.run_id);
