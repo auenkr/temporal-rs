@@ -141,3 +141,47 @@ Single-revision HANDOFF totals are 48 paired successes, two rejection-only and
 29 unobserved. PEERS and SYNC are absent. Two methods (ordinary signal and
 task start) may overlap other windows. This is a direct-window result only.
 No owner swap, deployment override or dedicated suite rerun in this capture.
+
+## Strict three-window union at 2c81a2736
+
+[Checker 52165116389](https://github.com/auenkr/temporal-rs/actions/runs/52165116389)
+ran unchanged in strict mode at `2c81a273651494dd7502a1cd0855d59d26ea4e08`
+with the same measured SHA and Go `6f1263af4e13f70502187053004d4680d582e043`.
+Artifact `17998385588` contains `methods.tsv` and `evidence.json`. The 79
+methods split into **59 paired successes, 19 unobserved, one rejection-only
+and zero unmatched-only**. A paired OK wins even if other rows do not pair.
+
+| Window | Actions run | Artifact | Distinct paired OK methods | Exclusive |
+| --- | --- | --- | ---: | ---: |
+| HANDOFF including legacy DLQ | [52159406460](https://github.com/auenkr/temporal-rs/actions/runs/52159406460) | 17995779568 | 48 | 25 |
+| PEERS | [52162249927](https://github.com/auenkr/temporal-rs/actions/runs/52162249927) | 17997706400 | 14 | 10 |
+| SYNC | [52162902917](https://github.com/auenkr/temporal-rs/actions/runs/52162902917) | 17997649697 | 22 | 1 |
+
+HANDOFF was reused. Only the missing `all` with History tracing and
+`history_sync` without tracing ran, one iteration with Rust History and Go
+peers against all Go. Evals shares a concurrency group per ref for these
+scenarios. Initial SYNC 52162245535 was canceled and excluded. Use separate
+refs pinned at the measured commit or dispatch sequentially.
+
+Two methods appear in all three windows, GetMutableState and
+GetWorkflowExecutionHistory. HANDOFF and PEERS alone share RecordWorkflowTaskStarted
+and SignalWorkflowExecution. HANDOFF and SYNC alone share 19. PEERS and SYNC
+share no further methods. Starting at 48, PEERS adds 10 and SYNC adds only
+SyncActivity, previously rejection-only in HANDOFF.
+
+Eight unmatched PEERS rows remain across two successful methods. For
+DescribeWorkflowExecution, queue_executors has two frontend Unknown errors
+per side with distinct workflow and run IDs in the messages. RecordActivityTaskStarted
+has four Rust-side-only Matching OKs in cancellation, child_workflow,
+visibility_list and workflow_activity. It pairs in queue_executors and
+transfer_dispatch. No messages were normalized and no asymmetric row was
+credited on its own.
+
+InvokeStateMachineMethod is rejection-only. The 19 unobserved names are
+listed below. Absence applies to these inventories, including their unary
+capture boundary, and does not invalidate dedicated fixture evidence.
+
+- **Nexus**  CancelNexusOperation, CompleteNexusOperation, CompleteNexusOperationChasm, StartNexusOperation.
+- **Deletion**  DeleteExecution, DeleteWorkflowVisibilityRecord, ForceDeleteWorkflowExecution.
+- **Replication**  ImportWorkflowExecution, ReapplyEvents, ReplicateEventsV2, ReplicateWorkflowState, StreamWorkflowReplicationMessages.
+- **Workflow and activity**  IsActivityTaskValid, PauseWorkflowExecution, UnpauseWorkflowExecution, ResetWorkflowExecution, RespondWorkflowTaskFailed, RecordChildExecutionCompleted, VerifyChildExecutionCompletionRecorded.
