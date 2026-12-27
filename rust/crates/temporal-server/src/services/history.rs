@@ -250,7 +250,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     activity_failure_size_limit_warn: failure_warn.value(name).max(0) as usize,
                     activity_failure_size_limit_error: failure_error.value(name).max(0) as usize,
                     activity_failure_total_size_limit_warn: total_warn.value(name).max(0) as usize,
-                    activity_failure_total_size_limit_error: total_error.value(name).max(0) as usize,
+                    activity_failure_total_size_limit_error: total_error.value(name).max(0)
+                        as usize,
                     time_skipping_enabled: skip.value(name),
                     max_skip: max_skip.get(),
                     enable_transition_history: transitions.value(name),
