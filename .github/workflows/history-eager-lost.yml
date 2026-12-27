@@ -1,0 +1,22 @@
+name: Lost eager workflow activity grant
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        required: true
+        default: history_eager_lost
+        options: [history_eager_lost, history_eager_lost_swap, history_eager_lost_cancel]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: ${{ inputs.scenario }}
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'
