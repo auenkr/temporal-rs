@@ -22,7 +22,9 @@ impl WorkflowApi {
             &history.branch_token,
         )?;
         if namespace.is_global() && namespace.failover_version() < last.version {
-            return Err(Error::unavailable("snapshot namespace version not yet observed"));
+            return Err(Error::unavailable(
+                "snapshot namespace version not yet observed",
+            ));
         }
         if !namespace.is_global()
             || namespace.active_cluster_name() != source
