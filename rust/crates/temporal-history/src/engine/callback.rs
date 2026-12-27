@@ -140,11 +140,21 @@ impl WorkflowApi {
         } else {
             Some(loader.completion_event(state).await?)
         };
+        let scheduler = nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL;
         let (result, failure) = match event.as_ref().and_then(|event| event.attributes.as_ref()) {
             Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed))
                 if update.is_none() =>
             {
                 (completed.result.as_ref(), None)
+            }
+            Some(Attributes::WorkflowExecutionFailedEventAttributes(failed))
+                if scheduler && update.is_none() =>
+            {
+                let cause = failed
+                    .failure
+                    .clone()
+                    .ok_or_else(|| Error::internal("missing workflow failure"))?;
+                (None, Some((false, cause)))
             }
             Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(completed))
                 if update.is_some() =>
@@ -212,7 +222,8 @@ impl WorkflowApi {
         let start = time::from_proto_timestamp(execution.start_time.as_ref());
         let event_time = event.as_ref().and_then(|event| event.event_time);
         let close = time::from_proto_timestamp(event_time.as_ref());
-        let internal = if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
+        let internal = if scheduler {
+            use api::complete_nexus_operation_chasm_request::Outcome;
             if task.destination() != Some(nexus.url.as_str()) || event_time.is_none() {
                 return Err(Error::invalid_argument("invalid internal callback task"));
             }
@@ -224,11 +235,10 @@ impl WorkflowApi {
             Some(Box::new(api::CompleteNexusOperationChasmRequest {
                 completion: Some(token),
                 close_time: event_time,
-                outcome: Some(
-                    api::complete_nexus_operation_chasm_request::Outcome::Success(
-                        payloads.first().cloned().unwrap_or_default(),
-                    ),
-                ),
+                outcome: Some(match &failure {
+                    Some((_, cause)) => Outcome::Failure(cause.clone()),
+                    None => Outcome::Success(payloads.first().cloned().unwrap_or_default()),
+                }),
                 ..Default::default()
             }))
         } else {

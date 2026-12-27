@@ -272,7 +272,11 @@ impl MutableState {
                 self.callback_workflow_task = true;
                 return Ok(true);
             }
-            if self.execution_state().status() != Status::Completed {
+            let status = self.execution_state().status();
+            if status != Status::Completed
+                && !(status == Status::Failed
+                    && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
+            {
                 return Err(unsupported());
             }
         }
