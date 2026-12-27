@@ -13,6 +13,14 @@ const NOT_STARTED: &str = "ACTIVITY_ID_NOT_STARTED";
 /// The pending activity of a token. The `ById` methods of the frontend send a token without a
 /// scheduled event ID, and possibly without a run ID.
 pub(super) fn find(state: &MutableState, token: &Token) -> Result<ActivityInfo> {
+    find_pending(state, token, false)
+}
+
+pub(super) fn find_for_completion(state: &MutableState, token: &Token) -> Result<ActivityInfo> {
+    find_pending(state, token, token.scheduled_event_id == EMPTY_EVENT_ID)
+}
+
+fn find_pending(state: &MutableState, token: &Token, allow_unstarted: bool) -> Result<ActivityInfo> {
     let mut id = token.scheduled_event_id;
     if id == EMPTY_EVENT_ID {
         if token.activity_id.is_empty() {
@@ -29,7 +37,12 @@ pub(super) fn find(state: &MutableState, token: &Token) -> Result<ActivityInfo> 
             .scheduled_event_id;
     }
     match state.pending().activity(id) {
-        Some(ai) if super::activity::valid_attempt(token, ai) => Ok(ai.clone()),
+        Some(ai)
+            if (allow_unstarted || ai.started_event_id != EMPTY_EVENT_ID)
+                && super::activity::valid_attempt(token, ai) =>
+        {
+            Ok(ai.clone())
+        }
         // The caller drops the lease, so that a retry reads the state from the database.
         None if id >= state.next_event_id() => Err(Error::unavailable("stale state")),
         _ => Err(Error::not_found(
