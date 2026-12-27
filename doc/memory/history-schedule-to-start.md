@@ -68,7 +68,7 @@ the expiry duration `wait` collided with the fresh poll context. Rename
 only the duration to `expiryWait`; no assertion or time limit changed.
 Neither direction reached the comparison in that run.
 
-`52133891984` Go job `161206885189` found logical=1 physical=0 before
+Both `52133891984` jobs (Go `161206885189`) found logical=1 physical=0 before
 replacement. The fixture compared physical visibility to the unrounded
 logical deadline. Pinned `go/service/history/shard/task_key_generator.go:76`
 and `rust/crates/temporal-history/src/shard/keys.rs:108` both add one
@@ -87,12 +87,18 @@ the same unstarted run. Keep the terminal payload, late poll, fresh pickup
 and post-close stability checks. Both directions require an exact swap marker.
 This is same-database restart, not passive replication or promotion.
 
-## M2 staging order (hold pending swap)
+`52135386007` at `9edc1433e` passed Go → Rust and Rust → Go with those
+checks. Together with same-owner `52131657233` at `5a2a1d1f2`, this verifies
+four initial no-worker cases on the same Rust implementation. Neither swap
+correction changed Rust. Pickup before expiry and subsequent wake delivery
+passed separately in `52135620320`; see `history-pickup-before-deadline.md`.
+
+## M2 staging order
 
 1. Common timeout retry base `d008686d6`. Apply heartbeat `38ad53006`
    once if absent. Pickup alone is `4b01af400..70082286e` (one commit,
    `70082286ea098ca83d60915772d9f9869b0dedf0`, including direct tests).
-   Equivalent path delta: `git diff d008686d6 4b46fc9e4 -- rust`. Do not
+   Equivalent path delta: `git diff d008686d6 9edc1433e -- rust`. Do not
    replace the heartbeat files wholesale or merge the entire branch.
 2. In `expire_standalone`, keep `waiting` for Scheduled, `running` for
    Started or CancelRequested, and return early only for `!waiting && !running`
@@ -102,8 +108,9 @@ This is same-database restart, not passive replication or promotion.
    pickup and remove only the logical pickup timer plus dispatch side effect
    in the nonduplicate block. Preserve heartbeat renewal, admission and both
    test modules. No change to passive import or retry dispatch.
-3. Optional fixture delta: `git diff d008686d6 4b46fc9e4 -- evals`
-   (initial `16345b364`, then swap `be282aa64`). Merge the shared workflow
+3. Optional fixture delta: `git diff d008686d6 9edc1433e -- evals`
+   (initial `16345b364`, swap `be282aa64`, then required fixture fixes
+   `772c88f1d` and `9edc1433e`). Merge the shared workflow
    inputs and final marker steps rather than replacing the heartbeat matrix,
    renewal gates or Rust build conditions. Use `schedule_to_start: true`
    alone for same-owner, additionally `timeout_takeover: true` for swap;
@@ -112,6 +119,5 @@ This is same-database restart, not passive replication or promotion.
    pickup swap marker on both flags. Keep the terminal marker for both.
    Omit branch triggers `5a2a1d1f2` and `4b46fc9e4` from integration.
 
-Hold integration until both directions of the corrected swap are verified.
 Neither isolated run is evidence for the merged heartbeat + pickup tree;
 recheck the combined tree separately before claiming integration parity.

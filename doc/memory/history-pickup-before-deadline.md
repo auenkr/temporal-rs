@@ -20,4 +20,18 @@ no timer is injected or delayed. Missing delivery fails the observation even
 if the activity survives: Go can best-effort delete cached physical wakes
 (`go/service/history/workflow/mutable_state_impl.go:7871`). Distinguish
 that result from an incorrect timeout. This tests ownership change before
-pickup, not a second change after pickup. Both directions pending.
+pickup, not a second change after pickup.
+
+## Verified scope and M2 handoff
+
+Actions `52135620320` at `8fd7c95a7` passed both Go → Rust and Rust → Go.
+Each replacement observed the original physical wake after pickup, retained
+Started on attempt one with unchanged transition count, and accepted the
+original token for completion. The observer checks one matching return at
+the observation point, not the absence of all future redelivery.
+
+No additional production pick beyond `70082286e`. Layer the fixture delta
+`9edc1433e..8fd7c95a7` on the corrected waiting swap. Keep the reusable
+workflow's observer hooks and exact marker gated by `pickup_before_deadline`
+with `schedule_to_start` and `timeout_takeover` true. Leave the observer off
+for the no-worker terminal checks; do not copy the branch push trigger.
