@@ -23,3 +23,10 @@ external evidence of blocking, not an internal notifier-registration barrier.
 Actions workflow `History mutable long poll` retains `history-mutable-poll`.
 Require two idle and two wake samples per method per side, plus both manifests.
 These expectations await runner verification.
+
+Run 52059750732, job 160969825989 failed during Go compilation before the
+comparison. At 6f1263af `NewCurrentBranchChanged` returns `error`, not the
+concrete pointer. Check the type before assigning the last transition and
+calling `Status()`. Retain the full protobuf comparison for both methods.
+All sticky scenarios compile this package even when the poll scenario is not
+selected. Only runs on descendants of this correction can verify them.
