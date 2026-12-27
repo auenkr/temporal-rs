@@ -1,7 +1,7 @@
 name: Lost standalone Matching acknowledgement across History replacement
 on:
   push:
-    branches: [wip/m2-standalone-matching-replacement]
+    branches: [wip/m2-standalone-rust-origin]
 permissions:
   contents: read
 jobs:
@@ -15,4 +15,5 @@ jobs:
       scenario: history_standalone_lost_ack
       matching_drain: spaced-default
       matching_cross_only: true
+      rust_matching_origin: true
       matching_receiver: ${{ matrix.receiver }}
