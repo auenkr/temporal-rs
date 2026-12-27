@@ -92,6 +92,43 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := move(0, 11); err != nil {
 		return err
 	}
+	// Capture each database independently. Replication can project different
+	// worker metadata onto the two copies of the same checkpoint.
+	var before [2]*pb.ActivityInfo
+	for i := range cells {
+		s, err := read(ctx, i, ex)
+		if err != nil || s.GetActivityInfos()[5].GetLastHeartbeatUpdateTime() == nil {
+			return fmt.Errorf("heartbeat baseline cell=%d: %v", i, err)
+		}
+		before[i] = s.GetActivityInfos()[5]
+	}
+	bad := false
+	for _, route := range []string{"token", "id"} {
+		identity := "stale-" + route
+		details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(identity)}}}
+		var writeErr error
+		if route == "token" {
+			_, writeErr = standby.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+				Namespace: name, TaskToken: held.first.TaskToken, Identity: identity, Details: details,
+			})
+		} else {
+			_, writeErr = standby.workflow.RecordActivityTaskHeartbeatById(ctx, &wf.RecordActivityTaskHeartbeatByIdRequest{
+				Namespace: name, WorkflowId: ex.WorkflowId, RunId: ex.RunId, ActivityId: held.first.ActivityId, Identity: identity, Details: details,
+			})
+		}
+		guard := pending(ctx)
+		for i := range cells {
+			s, err := read(ctx, i, ex)
+			ai := s.GetActivityInfos()[5]
+			old := before[i]
+			unchanged := err == nil && proto.Equal(ai.GetLastHeartbeatDetails(), old.LastHeartbeatDetails) && proto.Equal(ai.GetLastHeartbeatUpdateTime(), old.LastHeartbeatUpdateTime) && ai.GetRetryLastWorkerIdentity() == old.RetryLastWorkerIdentity
+			fmt.Printf("stale heartbeat route=%s code=%v typed=%t cell=%d unchanged=%t pending=%v read=%v\n", route, status.Code(writeErr), rejected(writeErr, 0), i, unchanged, guard, err)
+			bad = bad || !rejected(writeErr, 0) || !unchanged || guard != nil
+		}
+	}
+	if bad {
+		return fmt.Errorf("former owner heartbeat status or checkpoint mismatch")
+	}
 	// All three responses use the same live token. Ownership must be checked
 	// before retry scheduling or cancellation-request validation.
 	_, err = clients[1].RespondActivityTaskFailed(ctx, &hs.RespondActivityTaskFailedRequest{
