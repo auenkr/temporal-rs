@@ -158,7 +158,9 @@ func (q *nexusSyncProbe) finishDelivery(ctx context.Context, svc h.HistoryServic
 	if err != nil {
 		return err
 	}
-	if after.Version != q.before.Version+1+int64(attempts) || after.transition.TransitionCount <= q.before.transition.TransitionCount {
+	// Completion, each delivery result, and one backoff expiry per retry.
+	writes := int64(1 + attempts + max(attempts-1, 0))
+	if after.Version != q.before.Version+writes || after.transition.TransitionCount <= q.before.transition.TransitionCount {
 		return fmt.Errorf("completion versions %d -> %d", q.before.Version, after.Version)
 	}
 	if attempts > 0 {
