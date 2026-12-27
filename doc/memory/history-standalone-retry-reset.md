@@ -146,3 +146,29 @@ were 1/2/2. Old token failed NotFound, no CHASM change or duplicate over 5s,
 fresh token completed, then no delivery through dispatch +45s. Unit coverage
 also checks early and duplicate timer callbacks. This is initial eager attempt
 start-to-close expiry, not heartbeat expiry, schedule-to-close or repeated resets.
+
+## Natural heartbeat expiry during pending reset
+
+`t3/history-standalone-retry-reset-heartbeat` from `ad8ad2765`, tested
+`84b0fb9d9389be3b9b335e2e694961d44118f2bf`. Actions `52150240733` passed
+8/8 with pinned Go and PostgreSQL, swapping only History. Rust jobs passed
+formatting, eight focused tests and locked server build. Go→Go, Go→Rust,
+Rust→Go, Rust→Rust jobs respectively:
+
+- `reset-heartbeat-retain`: 161259230497, 161259230731, 161259230828, 161259230890.
+- `reset-heartbeat-clear`: 161259230858, 161259230791, 161259230824, 161259230717.
+
+With maximum attempts 1, a 25s heartbeat and 2m start-to-close, reset still
+replaced the eager attempt. Renew after takeover; the original deadline +2s
+still showed Started with checkpoint 2. Require dispatch at or after checkpoint
+2 +25s, pickup by due +20s and exact Heartbeat timeout without nested details.
+Go→Rust clear dispatched 3.36ms after due and Rust→Go retain 2.01ms (samples).
+SQL, Describe and poll agreed on checkpoint retention or clearing, total count 2,
+replacement attempt/stamp/started stamp 1/2/2. Stale failure returned NotFound
+without CHASM mutation; fresh completion succeeded, no duplicate through +45s.
+
+Run `52148093907` at `e87bbdb8c` also passed all four Go-origin cases with
+maximum attempts 2. Rust can renew this imported pending reset despite the
+ordinary timeout policy guard. Rust-origin starts with retryable heartbeat
+timers still return Unimplemented before reset; do not remove that guard until
+ordinary retryable heartbeat expiry is supported. No repeated reset coverage.
