@@ -101,7 +101,9 @@ impl WorkflowApi {
                 let repeated = state.has_request_id(&request_id);
                 if let Operation::Describe(response) = op {
                     if sentinel || !running {
-                        return Err(Error::not_found(format!("scheduler not found for ID: {id}")));
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
                     }
                     state.describe_paused_schedule(response, &shard.services().metrics)?;
                     lease.release()?;
@@ -147,9 +149,11 @@ impl WorkflowApi {
                 state.initialize_paused_schedule(input, None, &shard.services().metrics)?
             }
             #[cfg(feature = "eval-scheduler-chain")]
-            Operation::Create(input, request_id) => {
-                state.initialize_paused_schedule(input, Some(request_id), &shard.services().metrics)?
-            }
+            Operation::Create(input, request_id) => state.initialize_paused_schedule(
+                input,
+                Some(request_id),
+                &shard.services().metrics,
+            )?,
             #[cfg(feature = "eval-scheduler-chain")]
             Operation::Trigger(..) => {
                 return Err(Error::not_found(format!(

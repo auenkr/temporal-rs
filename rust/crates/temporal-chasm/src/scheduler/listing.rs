@@ -170,12 +170,24 @@ pub fn describe_hourly(
     ctx: &Context<'_>,
     root: Handle<Scheduler>,
     size: i64,
-) -> Result<temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse, ServiceError> {
+) -> Result<
+    temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse,
+    ServiceError,
+> {
     let s = ctx.data(root)?;
     let (generator, invoker) = components(ctx, root)?;
-    let mut schedule = s.schedule.clone().ok_or_else(|| ServiceError::internal("missing schedule"))?;
-    if !isolated_hourly(&schedule) || s.closed || s.conflict_token != 1 || !invoker.buffered_starts.is_empty() {
-        return Err(ServiceError::failed_precondition("unsupported scheduler state"));
+    let mut schedule = s
+        .schedule
+        .clone()
+        .ok_or_else(|| ServiceError::internal("missing schedule"))?;
+    if !isolated_hourly(&schedule)
+        || s.closed
+        || s.conflict_token != 1
+        || !invoker.buffered_starts.is_empty()
+    {
+        return Err(ServiceError::failed_precondition(
+            "unsupported scheduler state",
+        ));
     }
     let policy = schedule.policies.get_or_insert_default();
     if policy.overlap_policy == 0 {
@@ -195,10 +207,14 @@ pub fn describe_hourly(
             info.future_action_times.push(time);
         }
     }
-    Ok(temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse {
-        schedule: Some(schedule), info: Some(info),
-        conflict_token: s.conflict_token.to_le_bytes().to_vec().into(),
-        memo: Some(Default::default()), search_attributes: Some(Default::default()),
-        ..Default::default()
-    })
+    Ok(
+        temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse {
+            schedule: Some(schedule),
+            info: Some(info),
+            conflict_token: s.conflict_token.to_le_bytes().to_vec().into(),
+            memo: Some(Default::default()),
+            search_attributes: Some(Default::default()),
+            ..Default::default()
+        },
+    )
 }

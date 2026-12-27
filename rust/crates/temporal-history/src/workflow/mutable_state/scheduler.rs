@@ -174,10 +174,16 @@ impl MutableState {
         if self.workflow_key().workflow_id.starts_with("eval-paused-") {
             let nodes = self.chasm_nodes.clone();
             let size = self.approximate_persisted_size();
-            let backend = Backend { state: self, metrics: _metrics, tasks: Vec::new() };
+            let backend = Backend {
+                state: self,
+                metrics: _metrics,
+                tasks: Vec::new(),
+            };
             let tree = Tree::load(registry()?, &backend, nodes)?;
             _response.frontend_response = Some(tree.read::<scheduler::Scheduler, _>(
-                &backend, &ComponentRef::default(), |ctx, root| scheduler::describe_hourly(ctx, root, size),
+                &backend,
+                &ComponentRef::default(),
+                |ctx, root| scheduler::describe_hourly(ctx, root, size),
             )?);
             return Ok(());
         }

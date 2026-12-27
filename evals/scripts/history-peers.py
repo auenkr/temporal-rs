@@ -48,7 +48,12 @@ def overlay(tmp):
     }
     ''' + constructor)
     dest = tmp / 'history-grpc.go'
-    dest.write_text(text + wrapper)
+    trace = wrapper
+    if create:
+        text = text.replace('import (', 'import (\n "go.temporal.io/api/serviceerror"', 1)
+        trace = trace.replace('status.Code(err)', 'serviceerror.ToStatus(err).Code()').replace(
+            'status.Convert(err)', 'serviceerror.ToStatus(err)')
+    dest.write_text(text + trace)
     (tmp / 'history.json').write_text(json.dumps({'Replace': {str(src): str(dest)}}))
 
 

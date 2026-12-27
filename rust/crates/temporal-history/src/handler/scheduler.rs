@@ -8,8 +8,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 };
 #[cfg(feature = "eval-scheduler-chain")]
 use temporal_proto::temporal::{
-    api::workflowservice::v1 as public,
-    server::chasm::lib::scheduler::proto::v1 as pb,
+    api::workflowservice::v1 as public, server::chasm::lib::scheduler::proto::v1 as pb,
 };
 use tonic::{Request, Response, Status};
 
@@ -41,13 +40,22 @@ impl SchedulerService for HistoryHandler {
         request: Request<pb::CreateScheduleRequest>,
     ) -> Result<Response<pb::CreateScheduleResponse>, Status> {
         let req = request.into_inner();
-        let f = req.frontend_request.ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
-        let schedule = f.schedule.ok_or_else(|| Status::invalid_argument("missing schedule"))?;
-        if !f.schedule_id.starts_with("eval-paused-") || f.request_id.is_empty()
+        let f = req
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
+        let schedule = f
+            .schedule
+            .ok_or_else(|| Status::invalid_argument("missing schedule"))?;
+        if !f.schedule_id.starts_with("eval-paused-")
+            || f.request_id.is_empty()
             || !temporal_chasm::scheduler::isolated_hourly(&schedule)
-            || f.initial_patch.is_some() || f.memo.is_some() || f.search_attributes.is_some()
+            || f.initial_patch.is_some()
+            || f.memo.is_some()
+            || f.search_attributes.is_some()
         {
-            return Err(Status::unimplemented("only isolated paused hourly schedules are supported"));
+            return Err(Status::unimplemented(
+                "only isolated paused hourly schedules are supported",
+            ));
         }
         let mut info = temporal_proto::temporal::api::schedule::v1::ScheduleInfo::default();
         info.update_time.get_or_insert_default().seconds = -62135596800;
@@ -65,7 +73,12 @@ impl SchedulerService for HistoryHandler {
             invoker_state: Some(Default::default()),
             ..Default::default()
         };
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Create(&input, &f.request_id)).await?;
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &f.schedule_id,
+            Operation::Create(&input, &f.request_id),
+        )
+        .await?;
         Ok(Response::new(pb::CreateScheduleResponse {
             frontend_response: Some(public::CreateScheduleResponse {
                 conflict_token: 1_i64.to_le_bytes().to_vec().into(),

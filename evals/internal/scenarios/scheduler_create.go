@@ -12,9 +12,9 @@ import (
 	schedulepb "go.temporal.io/api/schedule/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -30,7 +30,7 @@ func SchedulerCreate() []Scenario {
 			return err
 		}
 		request := &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: requestID, Schedule: &schedulepb.Schedule{
-			Spec: &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+			Spec:  &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
 			State: &schedulepb.ScheduleState{Paused: true, Notes: "paused at creation"},
 			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
 				WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "waiting"}, TaskQueue: &taskqueuepb.TaskQueue{Name: "sentinel-test"},
@@ -44,7 +44,7 @@ func SchedulerCreate() []Scenario {
 			}
 		}
 		request.RequestId = uuid.NewString()
-		if _, err := c.CreateSchedule(ctx, request); status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != fmt.Sprintf("schedule %q is already registered", id) {
+		if _, err := c.CreateSchedule(ctx, request); serviceerror.ToStatus(err).Code() != codes.AlreadyExists || serviceerror.ToStatus(err).Message() != fmt.Sprintf("schedule %q is already registered", id) {
 			return fmt.Errorf("conflicting create: %v", err)
 		}
 		d, err := c.DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
@@ -61,7 +61,7 @@ func SchedulerCreate() []Scenario {
 			return fmt.Errorf("describe fields: %v", d)
 		}
 		for n, at := range i.FutureActionTimes {
-			if !at.AsTime().Equal(i.CreateTime.AsTime().Truncate(time.Hour).Add(time.Duration(n+1)*time.Hour)) {
+			if !at.AsTime().Equal(i.CreateTime.AsTime().Truncate(time.Hour).Add(time.Duration(n+1) * time.Hour)) {
 				return fmt.Errorf("future time %d: %v", n, at)
 			}
 		}
