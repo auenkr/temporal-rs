@@ -18,7 +18,7 @@ type matchingDelivery struct {
 	ID        int64
 }
 
-func matchingRows(ctx context.Context, id string) ([]matchingDelivery, error) {
+func lostAckRows(ctx context.Context, id string) ([]matchingDelivery, error) {
 	rows, err := chainSQL(ctx, id, `SELECT coalesce(json_agg(json_build_object(
  'Key',concat_ws(':',store,range_hash,encode(task_queue_id,'hex'),pass,task_id),
  'ID',task_id,'Data',encode(data,'hex'))),'[]'::json) FROM (
@@ -34,7 +34,7 @@ func matchingRows(ctx context.Context, id string) ([]matchingDelivery, error) {
 }
 
 func checkDeliveries(ctx context.Context, query *wf.DescribeActivityExecutionRequest, namespace string, count int, first matchingDelivery) (matchingDelivery, error) {
-	deliveries, err := matchingRows(ctx, query.ActivityId)
+	deliveries, err := lostAckRows(ctx, query.ActivityId)
 	if err != nil || len(deliveries) != count {
 		return first, fmt.Errorf("expected %d deliveries, got %d: %v", count, len(deliveries), err)
 	}
@@ -70,7 +70,7 @@ func drainInterval(ctx context.Context) error {
 }
 
 func physicalSnapshot(ctx context.Context, query *wf.DescribeActivityExecutionRequest, before []matchingDelivery, phase string) (int, error) {
-	rows, err := matchingRows(ctx, query.ActivityId)
+	rows, err := lostAckRows(ctx, query.ActivityId)
 	if err != nil {
 		return 0, err
 	}

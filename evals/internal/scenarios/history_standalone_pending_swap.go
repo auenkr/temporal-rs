@@ -124,7 +124,7 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		if scenario != "history_standalone_lost_ack" || (mode != "observe" && mode != "spaced") {
 			return fmt.Errorf("invalid drain mode %q for %s", mode, scenario)
 		}
-		deliveries, err = matchingRows(ctx, id)
+		deliveries, err = lostAckRows(ctx, id)
 		if err != nil || len(deliveries) != 2 || deliveries[0].Key == deliveries[1].Key {
 			return fmt.Errorf("expected two physical rows before pickup, got %d: %v", len(deliveries), err)
 		}
