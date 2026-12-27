@@ -19,14 +19,14 @@ import (
 
 func VersionedEager() []Scenario {
 	var cases []Scenario
-	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned"} {
+	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned"} {
 		cases = append(cases, Scenario{Name: mode, Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
 				return err
 			}
 			defer e.Close()
-			if mode == "eager-cross-legacy" {
+			if strings.HasPrefix(mode, "eager-cross-") && strings.HasSuffix(mode, "-legacy") {
 				if err := versionedEager(ctx, e, mode, true); err != nil {
 					return err
 				}
@@ -74,9 +74,13 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 		return err
 	}
 	dest := q
+	destinationBuild := mode
+	if strings.HasPrefix(mode, "eager-cross-different-") {
+		destinationBuild = "destination-" + mode
+	}
 	if strings.HasPrefix(mode, "eager-cross-") {
 		dest = &tq.TaskQueue{Name: "destination-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
-		if err := installEagerBuild(ctx, e, dest, mode); err != nil {
+		if err := installEagerBuild(ctx, e, dest, destinationBuild); err != nil {
 			return err
 		}
 	}
@@ -92,7 +96,7 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 		return err
 	}
 	ids := []string{"default", "compatible"}
-	if mode == "eager-cross-legacy" {
+	if strings.HasPrefix(mode, "eager-cross-") && strings.HasSuffix(mode, "-legacy") {
 		if reject {
 			ids = ids[1:]
 		} else {
@@ -145,7 +149,7 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 	if len(inline) != len(ids)-1 || (len(inline) > 0 && inline[0].ActivityId != "compatible") {
 		return fmt.Errorf("%s expected compatible grants only, got %d", mode, len(inline))
 	}
-	queued, err := svc.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: e.Namespace, TaskQueue: dest, Identity: mode, WorkerVersionCapabilities: caps})
+	queued, err := svc.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: e.Namespace, TaskQueue: dest, Identity: destinationBuild, WorkerVersionCapabilities: &common.WorkerVersionCapabilities{BuildId: destinationBuild, UseVersioning: true}})
 	if err != nil || queued.GetActivityId() != "default" {
 		return fmt.Errorf("%s default poll id=%q err=%v", mode, queued.GetActivityId(), err)
 	}
@@ -153,8 +157,12 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 		if err := e.isFirstDelivery(run, a.WorkflowExecution, a.Attempt); err != nil {
 			return err
 		}
+		worker := mode
+		if a.ActivityId == "default" {
+			worker = destinationBuild
+		}
 		if _, err := svc.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
-			Namespace: e.Namespace, Identity: mode, TaskToken: a.TaskToken, WorkerVersion: stamp,
+			Namespace: e.Namespace, Identity: worker, TaskToken: a.TaskToken, WorkerVersion: &common.WorkerVersionStamp{BuildId: worker, UseVersioning: true},
 		}); err != nil {
 			return err
 		}
@@ -178,5 +186,49 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 	}); err != nil {
 		return err
 	}
-	return run.Get(ctx, nil)
+	if err := run.Get(ctx, nil); err != nil {
+		return err
+	}
+	if destinationBuild != mode {
+		return verifyEagerDestination(ctx, e, run, dest.Name, mode, destinationBuild, ids)
+	}
+	return nil
+}
+
+// Read the closed workflow so each completion must link to its own schedule and worker.
+func verifyEagerDestination(ctx context.Context, e *Env, run client.WorkflowRun, queue, source, target string, ids []string) error {
+	events, err := (resetWorkflow{env: e, id: run.GetID()}).history(ctx, run.GetRunID())
+	if err != nil {
+		return err
+	}
+	workers := map[int64]string{}
+	starts := map[int64]int64{}
+	completed := 0
+	for _, event := range events {
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+			if len(workers) >= len(ids) || a.ActivityId != ids[len(workers)] || a.TaskQueue.GetName() != queue || a.UseWorkflowBuildId != (a.ActivityId == "compatible") {
+				return fmt.Errorf("unexpected schedule %s on %s", a.ActivityId, a.TaskQueue.GetName())
+			}
+			workers[event.EventId] = target
+			if a.ActivityId == "compatible" {
+				workers[event.EventId] = source
+			}
+		}
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+			worker := workers[a.ScheduledEventId]
+			if worker == "" || a.Identity != worker || a.Attempt != 1 || starts[a.ScheduledEventId] != 0 {
+				return fmt.Errorf("schedule %d expected worker %q, got %q attempt %d", a.ScheduledEventId, worker, a.Identity, a.Attempt)
+			}
+			starts[a.ScheduledEventId] = event.EventId
+		}
+		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if a.StartedEventId == 0 || starts[a.ScheduledEventId] != a.StartedEventId || workers[a.ScheduledEventId] != a.Identity {
+				return fmt.Errorf("unmatched completion %d on %q", event.EventId, a.Identity)
+			}
+			fmt.Printf("%s persisted schedule=%d start=%d completion=%d worker=%s\n", source, a.ScheduledEventId, a.StartedEventId, event.EventId, a.Identity)
+			starts[a.ScheduledEventId] = -1
+			completed++
+		}
+	}
+	return equal("linked activity completions", completed, len(ids))
 }
