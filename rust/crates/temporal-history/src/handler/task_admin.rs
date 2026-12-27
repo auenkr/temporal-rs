@@ -63,11 +63,12 @@ impl HistoryHandler {
             .await?;
         let mut tasks = Vec::with_capacity(page.tasks.len());
         for row in page.tasks {
+            // ExecutionManager.GetHistoryTasks takes the ID and scheduled time from the row.
             let task = serialization::deserialize(category, &row.blob)?;
             tasks.push(Task {
-                task_id: task.task_id,
+                task_id: row.key.task_id,
                 task_type: task.task_type() as i32,
-                fire_time: Some(to_proto_timestamp(task.key().fire_time)),
+                fire_time: Some(to_proto_timestamp(row.key.fire_time)),
                 version: task.version().unwrap_or(EMPTY_VERSION),
                 namespace_id: task.workflow_key.namespace_id,
                 workflow_id: task.workflow_key.workflow_id,

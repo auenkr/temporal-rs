@@ -73,7 +73,11 @@ func (r *taskReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClient
 	}{
 		{"unknown task category: 999", func(q *admin.ListHistoryTasksRequest) { q.Category = 999 }},
 		{"invalid minTaskKey: task key ID must >= 0, got -1", func(q *admin.ListHistoryTasksRequest) { q.TaskRange.InclusiveMinTaskKey.TaskId = -1 }},
-		{"invalid maxTaskKey: task key fire time must have unix nano value >= 0, got -1000000000", func(q *admin.ListHistoryTasksRequest) { q.TaskRange.ExclusiveMaxTaskKey.FireTime = timestamppb.New(time.Unix(-1, 0)) }},
+		{"invalid maxTaskKey: task key fire time must have unix nano value >= 0, got -1000000000", func(q *admin.ListHistoryTasksRequest) {
+			q.TaskRange.ExclusiveMaxTaskKey.FireTime = timestamppb.New(time.Unix(-1, 0))
+		}},
+		{"invalid task range, max taskID must be specified for immediate task category", func(q *admin.ListHistoryTasksRequest) { q.Category = 1 }},
+		{"invalid task range, max fire time must be specified for scheduled task category", func(q *admin.ListHistoryTasksRequest) { q.TaskRange.ExclusiveMaxTaskKey = nil }},,
 	} {
 		q := proto.Clone(r.request).(*admin.ListHistoryTasksRequest)
 		test.mutate(q)
@@ -105,7 +109,7 @@ func (r *taskReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClient
 		}
 	}
 	r.keep = []*admin.Task{all[0], all[1], all[3], all[4]}
-	fmt.Printf("History task pages 2/2/1, removed %d twice, validated five InvalidArgument responses\n", victim.TaskId)
+	fmt.Printf("History task pages 2/2/1, removed %d twice, validated seven InvalidArgument responses\n", victim.TaskId)
 	return r.check(ctx, h, nil, r.keep)
 }
 
