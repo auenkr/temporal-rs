@@ -108,6 +108,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
+			if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" && err == nil {
+				a := resp.GetVersionedTransitionArtifact()
+				fmt.Printf("initial sync run=%s snapshot=%t first=%t\n", req.Execution.RunId, a.GetSyncWorkflowStateSnapshotAttributes() != nil, a.GetIsFirstSync())
+				if req.VersionedTransition == nil && req.TargetClusterId == 1 && a != nil {
+					r.outbound.mu.Lock()
+					r.outbound.repaired = req.Execution.RunId
+					r.outbound.mu.Unlock()
+				}
+			}
 			fmt.Printf("repair run=%s target=%d base=%v mutationBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, req.VersionedTransition, resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), err)
 		}
 		if err != nil {

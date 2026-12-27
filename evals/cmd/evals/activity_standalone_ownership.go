@@ -18,6 +18,10 @@ import (
 
 // Read actual CHASM rows independently of the History cache.
 func standaloneRows(ctx context.Context, db string, run uuid.UUID) (string, error) {
+	return readStandaloneRows(ctx, db, run, false)
+}
+
+func readStandaloneRows(ctx context.Context, db string, run uuid.UUID, allowEmpty bool) (string, error) {
 	query := fmt.Sprintf(`SELECT encode(chasm_path,'hex'), encode(metadata,'hex'), encode(data,'hex')
 FROM chasm_node_maps WHERE run_id=decode('%x','hex') ORDER BY chasm_path`, run[:])
 	if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("FAILBACK_RECONNECT") == "true" {
@@ -26,7 +30,7 @@ FROM chasm_node_maps WHERE run_id=decode('%x','hex') ORDER BY chasm_path`, run[:
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", db, "-Atc", query)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	out, err := cmd.CombinedOutput()
-	if err != nil || len(out) == 0 {
+	if err != nil || (!allowEmpty && len(out) == 0) {
 		return "", fmt.Errorf("standalone rows for %s: %v (%d bytes)", run, err, len(out))
 	}
 	return string(out), nil
