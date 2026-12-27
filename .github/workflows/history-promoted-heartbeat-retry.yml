@@ -1,7 +1,7 @@
 name: Retry promoted heartbeat expiry
 on:
   push:
-    branches: [wip/m2-promoted-heartbeat-retry, wip/m2-promoted-heartbeat-limit]
+    branches: [wip/m2-promoted-heartbeat-retry, wip/m2-promoted-heartbeat-limit, wip/m2-promoted-heartbeat-cancel]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-promoted-heartbeat-retry.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
@@ -12,7 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: ${{ fromJSON(github.ref_name == 'wip/m2-promoted-heartbeat-limit' && '["limit-promoted-heartbeat-retry"]' || '["promoted-heartbeat-retry","swap-promoted-heartbeat-retry","swap-repeated-heartbeat","limit-promoted-heartbeat-retry"]') }}
+        fixture: >-
+          ${{ fromJSON(github.ref_name == 'wip/m2-promoted-heartbeat-cancel' && '["cancel-promoted-heartbeat-retry"]' ||
+              github.ref_name == 'wip/m2-promoted-heartbeat-limit' && '["limit-promoted-heartbeat-retry"]' ||
+              '["promoted-heartbeat-retry","swap-promoted-heartbeat-retry","swap-repeated-heartbeat","limit-promoted-heartbeat-retry","cancel-promoted-heartbeat-retry"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}

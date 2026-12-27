@@ -627,6 +627,20 @@ impl MutableState {
         let now = Some(to_proto_timestamp(self.now()));
         let mut outcome = a::ActivityOutcome::default();
         use a::activity_outcome::{Failed, Successful, Variant};
+        let scheduled = root.status() == Phase::Scheduled;
+        let canceled = |identity, details| {
+            let failure = Failure {
+                message: "Activity canceled".into(),
+                failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
+                    details,
+                    identity,
+                })),
+                ..Default::default()
+            };
+            Some(Variant::Failed(Failed {
+                failure: Some(failure),
+            }))
+        };
         let (phase, identity) = match update {
             Update::Heartbeat(details) => {
                 self.activity_node(
@@ -658,15 +672,23 @@ impl MutableState {
                 });
             }
             Update::RequestCancel(req) => {
-                root.cancel_state = Some(a::ActivityCancelState {
+                use temporal_common::payload;
+                let cancel = a::ActivityCancelState {
                     identity: req.identity,
                     request_id: req.request_id,
                     request_time: now,
                     reason: req.reason,
-                });
-                root.status = Phase::CancelRequested as i32;
-                self.activity_node("", Some(archetype()), &root);
-                return Ok(WriteResult::Applied);
+                };
+                if !scheduled {
+                    root.cancel_state = Some(cancel);
+                    root.status = Phase::CancelRequested as i32;
+                    self.activity_node("", Some(archetype()), &root);
+                    return Ok(WriteResult::Applied);
+                }
+                let details = payload::payloads([payload::from_string(&cancel.reason)]);
+                outcome.variant = canceled(cancel.identity.clone(), Some(details));
+                root.cancel_state = Some(cancel);
+                (Phase::Canceled, attempt.last_worker_identity.clone())
             }
             Update::Timeout(kind) => {
                 let mut failure = Failure {
@@ -743,17 +765,7 @@ impl MutableState {
             }
             Update::Cancel(details, identity) => {
                 let cancel=root.cancel_state.as_ref().ok_or_else(||Error::invalid_argument("unable to mark activity as canceled without activity being request canceled first"))?;
-                let failure = Failure {
-                    message: "Activity canceled".into(),
-                    failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
-                        details,
-                        identity: cancel.identity.clone(),
-                    })),
-                    ..Default::default()
-                };
-                outcome.variant = Some(Variant::Failed(Failed {
-                    failure: Some(failure),
-                }));
+                outcome.variant = canceled(cancel.identity.clone(), details);
                 (Phase::Canceled, identity)
             }
         };
@@ -768,8 +780,16 @@ impl MutableState {
             attrs
                 .pure_tasks
                 .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
+            if scheduled {
+                let dispatch = temporal_chasm::type_id::generate_type_id("activity.dispatch");
+                attrs
+                    .side_effect_tasks
+                    .retain(|task| task.type_id != dispatch);
+            }
         }
-        self.activity_node("LastAttempt", None, &attempt);
+        if !scheduled {
+            self.activity_node("LastAttempt", None, &attempt);
+        }
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
             State::Completed,
