@@ -13,12 +13,16 @@ impl HistoryHandler {
         token: Task,
         input: RecordActivityTaskHeartbeatRequest,
     ) -> Reply<RecordActivityTaskHeartbeatResponse> {
-        self.standalone_write(
+        let cancel_requested = self.apply_worker_update(
             token,
             &input.namespace_id,
             Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details)),
         )
-        .await
+        .await?;
+        Ok(Response::new(RecordActivityTaskHeartbeatResponse {
+            cancel_requested,
+            ..Default::default()
+        }))
     }
 
     pub(super) async fn standalone_write<T: Default>(
@@ -27,6 +31,16 @@ impl HistoryHandler {
         namespace: &str,
         update: Update,
     ) -> Reply<T> {
+        self.apply_worker_update(token, namespace, update).await?;
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn apply_worker_update(
+        &self,
+        token: Task,
+        namespace: &str,
+        update: Update,
+    ) -> std::result::Result<bool, Status> {
         let reference = ComponentRef::deserialize(&token.component_ref).map_err(Status::from)?;
         if !reference.path.is_empty()
             || reference.archetype_id != crate::workflow::mutable_state::standalone::archetype()
@@ -49,8 +63,7 @@ impl HistoryHandler {
             .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
         api.update_standalone(token, update)
             .await
-            .map_err(|e| self.status(e))?;
-        Ok(Response::new(Default::default()))
+            .map_err(|e| self.status(e))
     }
 }
 
