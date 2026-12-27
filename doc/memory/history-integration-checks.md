@@ -51,3 +51,38 @@ checks, server readiness and client reconnect observations.
   multiset, stable delivered event IDs and exact direct call counts at
   each restart and Go takeover. This uses a separate transport from
   the client status and cancellation tests.
+* Reverse import passed 52075228586 and 52075414140. At c666c2628
+  reset_token 52075414143 produced eight normalized records per owner
+  with the default stamp. Four NotFound controls stayed unchanged.
+  Both owners accepted the original heartbeat in phases 0, 1 and 2,
+  overwriting replacement progress. The replacement could still complete
+  after Go takeover. Treat the overwrite as an observed risk.
+* Heartbeat delivery and failure controls passed 52073031671 including
+  the evidence gate. Integrated 90a50a79 and deacedc6 without the trigger.
+  Scheduler catchup passed 52075971011 with immediate checks preserved.
+  Nexus backoff passed all three directions in 52076550221. Formatting
+  blocked import 52076546258 before functional checks. Actions 52076687230
+  formatted the sources. The six and nine caller comparisons passed
+  52078679060 and raw history passed 52078678978.
+
+## Default stack regression
+
+CI 52075973926 on 4b4264804 and the formatting control 52078586842
+on 3d442d8f0 both overflowed in activity_round_trip_with_a_real_shard.
+Boxing one test call let that case pass, but 52078687137 on 1b84961dc
+then overflowed in session_activities_follow_the_worker. That second
+test already boxed workflow task completion.
+
+Lease owns Context by value while the cache entry is locked. Inline
+MutableState therefore enlarged each lease retained across await points.
+b02477f3b boxes the state at install time, keeps it owned by the same
+context and retains persisted-size accounting. The test-only workaround
+was removed. Keep both tests and heartbeat_failed_write_rolls_back_before_retry
+on the default stack.
+
+On b02477f3b check job 161037868721 of 52081120632 passed. All three
+tests above reported ok at 08:35:24–25 UTC with the original test
+bodies. Formatting, Clippy, build, Rust tests, Go harness and protobuf
+comparison passed. This records the check job only. The preceding
+1b84961dc also passed the timer matrix 52078679035 and all four imports
+52078679048. The earlier formatting correction 95940bdf1 passed 52072156453.

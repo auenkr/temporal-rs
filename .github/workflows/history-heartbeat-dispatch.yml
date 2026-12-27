@@ -1,5 +1,7 @@
 name: History heartbeat notification delivery
 on:
+  push:
+    branches: [wip/m2-history-receiver]
   workflow_dispatch:
     inputs:
       heartbeat_recheck:
