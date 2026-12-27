@@ -144,3 +144,20 @@ caches it for the service lifetime. Neither path adds a WHN startup dependency.
   errors exercise neither membership churn nor process restart. To test actual
   recovery, isolate WHN routing after a task starts, restore it, then require
   delivery for a newly started task without replaying the first notification.
+
+## One-shot Matching RPC recovery (prepared, not dispatched)
+
+`t3/history-heartbeat-recovery` extends the paired fault fixture without
+changing the pending runs. For a unique `recover-` queue the runner overlay
+rejects only the first dispatch with Unavailable before normal ingress logging.
+All later calls reach the pinned handler. `WHN_DROP` counts the rejected call;
+`WHN_RESTORED` and `WHN_SEND` count the forwarded call. No server restart,
+membership churn or other Matching operation is injected.
+
+On the same run and control queue, complete task 3 after the rejection and
+poll task 7 with capability enabled. Require a distinct token, a ready control
+poll and no replay or forwarded call for 2.5s before the new signal. Then
+require an accepted notification with task 7's exact token and execution.
+Check one drop and one forwarded call through completion, two persisted
+signals at events 5 and 9, linked task completions 4/8/12, close 13 and no
+category-7 inserts. This bounds the no-replay claim to the observation window.

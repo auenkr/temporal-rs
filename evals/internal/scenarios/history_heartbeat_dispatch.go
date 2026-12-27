@@ -56,6 +56,9 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 					return fmt.Errorf("fault=%s: %w", fault, err)
 				}
 			}
+			if err := probeHeartbeatRecovery(ctx, peer, logs[0]); err != nil {
+				return fmt.Errorf("Matching recovery: %w", err)
+			}
 		}
 	}
 	return nil
@@ -179,6 +182,116 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
 	}
 	fmt.Printf("namespace=%s capable=%t sends=%d signals=2 outbound=0\n", env.Namespace, capable, sends)
+	return nil
+}
+
+func probeHeartbeatRecovery(ctx context.Context, env *Env, logPath string) error {
+	id := "recover-" + uuid.NewString()
+	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
+	api := env.Client.WorkflowService()
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	probe := resetWorkflow{env: env, id: id, queue: id}
+	poll := func(started int64) (*ws.PollWorkflowTaskQueueResponse, error) {
+		task, err := api.PollWorkflowTaskQueue(ctx, &ws.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace, Identity: id, WorkerInstanceKey: id, WorkerControlTaskQueue: control,
+			TaskQueue: &queuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Capabilities: &ws.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: true},
+		})
+		if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || task.GetStartedEventId() != started || len(task.GetTaskToken()) == 0 {
+			return nil, fmt.Errorf("expected task start %d: %v", started, err)
+		}
+		return task, nil
+	}
+	finish := func(task *ws.PollWorkflowTaskQueueResponse) error {
+		_, err := api.RespondWorkflowTaskCompleted(ctx, &ws.RespondWorkflowTaskCompletedRequest{Namespace: env.Namespace, Identity: id, TaskToken: task.TaskToken})
+		return err
+	}
+	waitMarker := func(marker string) error {
+		return eventually(ctx, 5*time.Second, func() error {
+			log, err := os.ReadFile(logPath)
+			if err != nil || !bytes.Contains(log, []byte(marker+" "+control+"\n")) {
+				return fmt.Errorf("missing %s: %v", marker, err)
+			}
+			return nil
+		})
+	}
+	first, err := poll(3)
+	if err != nil {
+		return err
+	}
+	if err := probe.signal(ctx, run.GetRunID(), "dropped"); err != nil {
+		return err
+	}
+	if err := waitMarker("WHN_DROP"); err != nil {
+		return err
+	}
+	if err := finish(first); err != nil {
+		return err
+	}
+	second, err := poll(7)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(first.TaskToken, second.TaskToken) {
+		return fmt.Errorf("reused original task token")
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	received := make(chan error, 1)
+	go func() { received <- receiveHeartbeat(pollCtx, api, env.Namespace, control, second) }()
+	if err := waitMarker("WHN_POLL"); err != nil {
+		return err
+	}
+	select {
+	case err := <-received:
+		return fmt.Errorf("unexpected replay before new input: %v", err)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2500 * time.Millisecond):
+	}
+	before, err := os.ReadFile(logPath)
+	if err != nil || bytes.Contains(before, []byte("WHN_RESTORED "+control+"\n")) {
+		return fmt.Errorf("unexpected forwarded dispatch before new signal: %v", err)
+	}
+	if err := probe.signal(ctx, run.GetRunID(), "restored"); err != nil {
+		return err
+	}
+	select {
+	case err := <-received:
+		if err != nil {
+			return err
+		}
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("no notification after recovery")
+	}
+	if err := finish(second); err != nil {
+		return err
+	}
+	if err := probe.completeTask(ctx, run.GetRunID(), true); err != nil {
+		return err
+	}
+	events, err := probe.history(ctx, run.GetRunID())
+	if err != nil || len(events) != 13 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "dropped" || events[8].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "restored" || events[12].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 12 {
+		return fmt.Errorf("recovery history length=%d: %v", len(events), err)
+	}
+	for _, started := range []int64{3, 7, 11} {
+		completed := events[started].GetWorkflowTaskCompletedEventAttributes()
+		if completed.GetStartedEventId() != started || completed.GetScheduledEventId() != started-1 {
+			return fmt.Errorf("broken task linkage at %d", started)
+		}
+	}
+	rows, err := chainSQL(ctx, id, `SELECT count(*) FROM eval_whn_outbound WHERE position(convert_to(:'wid','UTF8') IN data)>0;`)
+	if err != nil || rows != "0" {
+		return fmt.Errorf("unexpected recovery outbound rows=%s: %v", rows, err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil || bytes.Count(log, []byte("WHN_DROP "+control+"\n")) != 1 || bytes.Count(log, []byte("WHN_RESTORED "+control+"\n")) != 1 || bytes.Count(log, []byte("WHN_SEND "+control+" ")) != 1 {
+		return fmt.Errorf("expected one rejected dispatch and one forwarded dispatch: %v", err)
+	}
+	fmt.Println("recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0")
 	return nil
 }
 
