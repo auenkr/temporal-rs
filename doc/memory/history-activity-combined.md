@@ -22,5 +22,5 @@ Retrieve `Combined History activity validation` by exact head SHA. The
 `history-activity-combined` artifact records the run ID, attempt and SHA in
 `revision.txt`, plus per-scenario JSON, takeover logs and comparison markdown.
 A missing candidate after a baseline failure is untested, not a Rust failure.
-The earlier individual passes are not combined results. Run ID and outcome
-await central retrieval; standalone Actions metadata was inaccessible here.
+The earlier individual passes are not combined results. Central retrieval
+confirmed run `52062508193` queued on this revision; outcome pending.
