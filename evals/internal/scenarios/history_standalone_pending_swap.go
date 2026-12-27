@@ -219,6 +219,13 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
 		return err
 	}
+	var completedRows map[string]string
+	if waitSwap {
+		completedRows, err = canceledRows(ctx, query)
+		if err != nil {
+			return err
+		}
+	}
 	closed, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || closed.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("completion %v: %v", closed, err)
@@ -227,9 +234,8 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return err
 	}
 	if waitSwap {
-		observed := <-waiting
-		if observed.err != nil || !proto.Equal(observed.response, closed) {
-			return fmt.Errorf("completion wake got=%v want=%v: %v", observed.response, closed, observed.err)
+		if err := compareActivityWait(ctx, query, completedRows, true, <-waiting, closed); err != nil {
+			return err
 		}
 		if err := unchangedActivityWait(ctx, api, query, closed); err != nil {
 			return err
