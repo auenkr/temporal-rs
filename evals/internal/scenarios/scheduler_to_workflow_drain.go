@@ -90,7 +90,22 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}
 	blocker := resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}
 	var failure *failurepb.Failure
-	if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_FAILED {
+	switch outcome {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
+		details, err := converter.GetDefaultDataConverter().ToPayloads("canceled blocker", block.RunId)
+		if err != nil {
+			return err
+		}
+		failure = &failurepb.Failure{Message: "operation canceled", FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{Details: details}}}
+		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CancelWorkflowExecutionCommandAttributes{
+				CancelWorkflowExecutionCommandAttributes: &commandpb.CancelWorkflowExecutionCommandAttributes{Details: details},
+			},
+		}); err != nil {
+			return fmt.Errorf("cancel blocker: %w", err)
+		}
+	case enumspb.WORKFLOW_EXECUTION_STATUS_FAILED:
 		failure = &failurepb.Failure{Message: "failed blocker " + block.RunId, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "DrainBlocker", NonRetryable: true}}}
 		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
 			CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
@@ -100,8 +115,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		}); err != nil {
 			return fmt.Errorf("fail blocker: %w", err)
 		}
-	} else if err := blocker.completeTask(ctx, block.RunId, true); err != nil {
-		return fmt.Errorf("complete blocker: %w", err)
+	case enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+		if err := blocker.completeTask(ctx, block.RunId, true); err != nil {
+			return fmt.Errorf("complete blocker: %w", err)
+		}
+	default:
+		return fmt.Errorf("unexpected blocker outcome %s", outcome)
 	}
 	if err := eventually(ctx, 30*time.Second, func() error {
 		cb, err := drainCallback(ctx, ns, w)
@@ -114,8 +133,23 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return err
 	}
 	closeEvent, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
-	if err != nil || closeEvent.GetEventTime() == nil || (failure == nil && closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil) || !proto.Equal(closeEvent.GetWorkflowExecutionFailedEventAttributes().GetFailure(), failure) {
+	if err != nil || closeEvent.GetEventTime() == nil {
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
+	}
+	switch outcome {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
+		canceled := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
+		if canceled == nil || !proto.Equal(canceled.Details, failure.GetCanceledFailureInfo().Details) {
+			return fmt.Errorf("blocker cancellation details mismatch")
+		}
+	case enumspb.WORKFLOW_EXECUTION_STATUS_FAILED:
+		if !proto.Equal(closeEvent.GetWorkflowExecutionFailedEventAttributes().GetFailure(), failure) {
+			return fmt.Errorf("blocker failure mismatch")
+		}
+	case enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+		if closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil {
+			return fmt.Errorf("missing blocker completion")
+		}
 	}
 	want := proto.Clone(i).(*schedulerpb.InvokerState)
 	done := want.BufferedStarts[0]
