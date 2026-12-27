@@ -108,10 +108,10 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == s
   exit 0
 fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
-  if [[ ${EVALS_SCENARIO:-} == history_eager_mixed_swap || ${EVALS_SCENARIO:-} == history_eager_mixed_partial ]]; then
+  if [[ ${EVALS_SCENARIO:-} == history_eager_mixed_swap || ${EVALS_SCENARIO:-} == history_eager_mixed_partial || ${EVALS_SCENARIO:-} == history_eager_matching_first ]]; then
     run_candidate go_to_rust
     run_candidate rust_to_go history
-    if [[ $EVALS_SCENARIO == history_eager_mixed_partial ]]; then
+    if [[ $EVALS_SCENARIO == history_eager_mixed_partial || ${EVALS_SCENARIO:-} == history_eager_matching_first ]]; then
       run_candidate rust_to_rust history
     fi
     python3 scripts/history-eager-mixed-swap.py "$RESULTS"

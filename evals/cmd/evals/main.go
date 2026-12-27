@@ -125,7 +125,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	ctx := context.Background()
 	if os.Getenv("HISTORY_TRACE") == "true" {
 		peerDir := impl["history"]
-		if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" || os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial" {
+		if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" || os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial" || os.Getenv("EVALS_SCENARIO") == "history_eager_matching_first" {
 			peerDir = result.Label
 		}
 		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", peerDir)); err != nil {
@@ -267,8 +267,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	selected := scenarios.All
 	var mixed scenarios.MixedSwap
-	if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" || os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial" {
-		selected = mixed.Scenarios(os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_partial")
+	switch os.Getenv("EVALS_SCENARIO") {
+	case "history_eager_mixed_swap", "history_eager_mixed_partial", "history_eager_matching_first":
+		selected = mixed.Scenarios(os.Getenv("EVALS_SCENARIO"))
 		defer mixed.Close()
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_peers" {

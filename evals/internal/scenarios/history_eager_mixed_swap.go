@@ -24,6 +24,7 @@ type MixedSwap struct {
 	tasks    []*ws.PollActivityTaskQueueResponse
 	stored   string
 	before   *historypb.History
+	index    int
 }
 
 func (b *MixedSwap) Close() {
@@ -34,7 +35,11 @@ func (b *MixedSwap) Close() {
 
 const mixedPending = `SELECT encode(data,'hex') FROM activity_info_maps WHERE workflow_id=:'wid' ORDER BY schedule_id;`
 
-func (b *MixedSwap) Scenarios(partial bool) []Scenario {
+func (b *MixedSwap) Scenarios(selector string) []Scenario {
+	partial := selector != "history_eager_mixed_swap"
+	if selector == "history_eager_matching_first" {
+		b.index = 1
+	}
 	return []Scenario{
 		{Name: "mixed-deliver", Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, "eager-mixed", false)
@@ -50,7 +55,7 @@ func (b *MixedSwap) Scenarios(partial bool) []Scenario {
 		{Name: "mixed-complete", Once: true, Run: func(ctx context.Context, _ *Env) error {
 			w := b.workflow
 			if partial {
-				if err := b.rejectDuplicates(ctx, b.tasks[:1]); err != nil {
+				if err := b.rejectDuplicates(ctx, []*ws.PollActivityTaskQueueResponse{b.tasks[b.index]}); err != nil {
 					return err
 				}
 				events, err := w.history(ctx, w.runID)
@@ -59,10 +64,10 @@ func (b *MixedSwap) Scenarios(partial bool) []Scenario {
 				}
 			}
 			desc, err := b.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
-			if err != nil || len(desc.GetPendingActivities()) != 3-b.offset() {
+			if err != nil || len(desc.GetPendingActivities()) != len(b.pendingIndexes()) {
 				return fmt.Errorf("recovered pending count=%d: %v", len(desc.GetPendingActivities()), err)
 			}
-			want := map[string]bool{"first": !partial, "middle": true, "last": true}
+			want := map[string]bool{"first": !partial || b.index != 0, "middle": !partial || b.index != 1, "last": true}
 			for _, ai := range desc.PendingActivities {
 				if !want[ai.ActivityId] || ai.Attempt != 1 || ai.State != enums.PENDING_ACTIVITY_STATE_STARTED {
 					return fmt.Errorf("unexpected recovered activity %q attempt %d state %v", ai.ActivityId, ai.Attempt, ai.State)
@@ -93,11 +98,11 @@ func (b *MixedSwap) Replace(ctx context.Context, target string) error {
 	}
 	stored, err := chainSQL(ctx, b.workflow.id, mixedPending)
 	rows := strings.Fields(stored)
-	if err != nil || len(rows) != 3-b.offset() {
+	if err != nil || len(rows) != len(b.pendingIndexes()) {
 		return fmt.Errorf("stopped owner pending count=%d: %v", len(rows), err)
 	}
-	for index, row := range rows {
-		i := index + b.offset()
+	for index, i := range b.pendingIndexes() {
+		row := rows[index]
 		data, err := hex.DecodeString(row)
 		if err != nil {
 			return err
@@ -131,11 +136,14 @@ func (b *MixedSwap) rejectDuplicates(ctx context.Context, tasks []*ws.PollActivi
 	return nil
 }
 
-func (b *MixedSwap) offset() int {
-	if b.before != nil {
-		return 1
+func (b *MixedSwap) pendingIndexes() []int {
+	if b.before == nil {
+		return []int{0, 1, 2}
 	}
-	return 0
+	if b.index == 1 {
+		return []int{0, 2}
+	}
+	return []int{1, 2}
 }
 
 func (b *MixedSwap) complete(ctx context.Context, task *ws.PollActivityTaskQueueResponse) error {
@@ -146,7 +154,7 @@ func (b *MixedSwap) complete(ctx context.Context, task *ws.PollActivityTaskQueue
 }
 
 func (b *MixedSwap) commitFirst(ctx context.Context) error {
-	if err := b.complete(ctx, b.tasks[0]); err != nil {
+	if err := b.complete(ctx, b.tasks[b.index]); err != nil {
 		return err
 	}
 	events, err := b.workflow.history(ctx, b.workflow.runID)
@@ -156,14 +164,14 @@ func (b *MixedSwap) commitFirst(ctx context.Context) error {
 	var start int64
 	committed := false
 	for _, event := range events {
-		if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == 5 {
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == int64(5+b.index) {
 			if start != 0 || a.Attempt != 1 {
 				return errors.New("unexpected first activity start")
 			}
 			start = event.EventId
 		}
 		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
-			if committed || a.ScheduledEventId != 5 || start == 0 || a.StartedEventId != start {
+			if committed || a.ScheduledEventId != int64(5+b.index) || start == 0 || a.StartedEventId != start {
 				return errors.New("unexpected pre-crash activity completion")
 			}
 			committed = true
