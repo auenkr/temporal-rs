@@ -383,6 +383,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			scenarios.HistoryEagerLost("history_eager_lost_cancel", impl["history"]),
 		}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_force" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityForce}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_start" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityStart}
 	}
