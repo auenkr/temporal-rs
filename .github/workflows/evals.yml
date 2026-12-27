@@ -335,7 +335,7 @@ jobs:
         if: env.HISTORY_UNHEALTHY == 'true'
         working-directory: evals
         run: |
-          tee -a "$DYNAMIC_CONFIG" config/replication-poll.yaml >/dev/null <<'YAML'
+          tee -a config/history-multi.yaml config/replication-poll.yaml >/dev/null <<'YAML'
 
           history.healthRPCLatencyFailure:
             - value: -1.0
