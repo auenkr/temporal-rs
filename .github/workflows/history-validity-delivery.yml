@@ -12,3 +12,13 @@ jobs:
       global_restore: true
       history_case: activity_failback_incremental
       fixture: delivery-go
+  takeover:
+    strategy:
+      fail-fast: false
+      matrix:
+        direction: [go-rust, rust-go]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: delivery-${{ matrix.direction }}

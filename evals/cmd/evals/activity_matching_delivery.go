@@ -75,6 +75,32 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if err != nil {
 		return err
 	}
+	from, to := "go", "go"
+	switch os.Getenv("PICKUP_DELIVERY") {
+	case "delivery-go":
+	case "delivery-go-rust":
+		to = "rust"
+	case "delivery-rust-go":
+		from = "rust"
+		if err := deliveryOwner(ctx, cell, "go", from, "delivery-initial-rust"); err != nil {
+			return err
+		}
+		if err := awaitRestore(ctx, "Rust owns queued retry", func(ctx context.Context) error {
+			d, err := cell.workflow.DescribeActivityExecution(ctx, query)
+			i := d.GetInfo()
+			if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != 2 || i.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED {
+				return fmt.Errorf("queued retry state=%v: %v", i, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if rows, err := standaloneRows(ctx, "global_active", run); err != nil || rows != before {
+			return fmt.Errorf("initial takeover changed queue state: %v", err)
+		}
+	default:
+		return fmt.Errorf("unexpected delivery selector")
+	}
 	pollCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: query.Namespace, TaskQueue: q, Identity: worker}
@@ -117,7 +143,7 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != worker || !bytes.Equal(attempt.ComponentRef, queued.ComponentRef) || read("calls") != line {
 		return fmt.Errorf("unexpected committed pickup")
 	}
-	if err := deliveryOwner(ctx, cell, "go", "go", "delivery-replacement"); err != nil {
+	if err := deliveryOwner(ctx, cell, from, to, "delivery-replacement"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
@@ -126,12 +152,23 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	<-done
 	fmt.Printf("Matching poll attempt=%d err=%v lost=%s calls=%q\n", task.GetAttempt(), pollErr, read("lost"), read("calls"))
 	var t tokens.Task
-	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || task.GetAttempt() != 3 || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != 3 || t.ActivityAttemptStamp != 3 || len(t.ComponentRef) == 0 || read("lost") != attempt.StartRequestId {
-		return fmt.Errorf("Matching did not deliver timeout retry")
+	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != task.GetAttempt() || t.ActivityAttemptStamp != t.Attempt || len(t.ComponentRef) == 0 || read("lost") != attempt.StartRequestId {
+		return fmt.Errorf("Matching did not deliver a valid task")
 	}
 	rows, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
+	}
+	// The native retry can reach the new owner before Matching replaces the request ID.
+	if t.Attempt == 2 {
+		if rows != committed || read("calls") != line+line || !proto.Equal(task.StartedTime, attempt.StartedTime) || !bytes.Equal(t.ComponentRef, attempt.ComponentRef) {
+			return fmt.Errorf("replayed pickup changed committed start")
+		}
+		fmt.Println("Matching delivered original start after same-ID replay")
+		return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, attempt.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
+	}
+	if t.Attempt != 3 {
+		return fmt.Errorf("unexpected delivered attempt %d", t.Attempt)
 	}
 	var current activity.ActivityAttemptState
 	for _, row := range strings.Fields(rows) {
@@ -150,16 +187,19 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if read("calls") != line+second || current.StartRequestId == attempt.StartRequestId || current.Count != 3 || current.StartedStamp != 3 || current.LastWorkerIdentity != worker || !proto.Equal(task.StartedTime, current.StartedTime) || !bytes.Equal(t.ComponentRef, current.ComponentRef) || kind != enums.TIMEOUT_TYPE_START_TO_CLOSE || delay < 15*time.Second {
 		return fmt.Errorf("unexpected retry lineage")
 	}
-	obsolete := false
+	obsolete, unavailable := false, false
 	for _, row := range strings.Split(read("reject"), "\n") {
 		fields := strings.Fields(row)
+		if len(fields) >= 3 && fields[0] == attempt.StartRequestId && fields[1] == "2" && fields[2] == "*serviceerror.Unavailable" {
+			unavailable = true
+		}
 		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[1] == "2" && strings.Contains(row, "*serviceerror.ObsoleteMatchingTask invalid transition from Started") {
 			obsolete = true
 			fmt.Printf("Matching rejected=%s\n", row)
 		}
 	}
-	if !obsolete {
-		return fmt.Errorf("missing fresh rejected stamp-two dispatch")
+	if !obsolete || !unavailable {
+		return fmt.Errorf("stamp-two replay unavailable=%t fresh obsolete=%t", unavailable, obsolete)
 	}
 	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, current.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
 }
