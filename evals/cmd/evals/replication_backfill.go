@@ -114,6 +114,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if req.VersionedTransition == nil && req.TargetClusterId == 1 && a != nil {
 					r.outbound.mu.Lock()
 					r.outbound.repaired = req.Execution.RunId
+					r.outbound.syncs++
 					r.outbound.mu.Unlock()
 				}
 			}
