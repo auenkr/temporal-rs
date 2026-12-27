@@ -1248,6 +1248,23 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
+	// Observe the independent Matching registry only in the diagnostic pair.
+	// The workload still polls once with the original deadline and assertions.
+	if version == 2 && os.Getenv("MATCHING_OBSERVER") == "true" {
+		marker := fmt.Sprintf("EVAL_MATCHING_NAMESPACE %s %d active\n", name, version)
+		if err := awaitRestore(ctx, "Matching observed "+strings.TrimSpace(marker), func(context.Context) error {
+			log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", target.name+"-peers.log"))
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(log), marker) {
+				return fmt.Errorf("waiting for %s Matching registry", target.name)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	// History ownership and the Frontend routing caches converge separately.
 	// Probe the same nonexistent run with forwarding enabled before starting
 	// a real workflow. The old owner must now relay the new owner's NotFound.
