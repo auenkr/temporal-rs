@@ -252,6 +252,16 @@ func TestHistoryImport(t *testing.T) {
 			}
 		}
 		verify(fmt.Sprintf("1|%d", index+3))
-		t.Logf("existing import %s -> %s version=%d current=%d preserved=%v SQL=%s", first, second, version, want, versions, stored())
+		row := stored()
+		if !strings.HasPrefix(row, fmt.Sprintf("%d|4|%d|", index+3, want)) {
+			t.Fatalf("unexpected record version, next event or last write version: %s", row)
+		}
+		t.Logf("existing import %s -> %s version=%d current=%d preserved=%v SQL=%s", first, second, version, want, versions, row)
+	}
+	before = stored()
+	commit(stage(11, 3, false))
+	verify("1|5")
+	if stored() != before {
+		t.Fatal("replaying a noncurrent branch changed the execution")
 	}
 }

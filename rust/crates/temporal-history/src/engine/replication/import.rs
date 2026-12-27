@@ -24,7 +24,10 @@ fn invalid_token() -> Error {
 }
 
 fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutableState> {
-    if token.version < 1 || token.size < 0 || (!token.exists && (token.version != 1 || token.size != 0)) {
+    if token.version < 1
+        || token.size < 0
+        || (!token.exists && (token.version != 1 || token.size != 0))
+    {
         return Err(invalid_token());
     }
     let bytes = STANDARD.decode(&token.row).map_err(|_| invalid_token())?;
@@ -128,7 +131,9 @@ impl WorkflowApi {
             ImportToken {
                 exists: record.is_some(),
                 version: record.as_ref().map_or(1, |db| db.db_record_version),
-                size: record.as_ref().map_or(0, |db| history_size(&db.state.execution_info)),
+                size: record
+                    .as_ref()
+                    .map_or(0, |db| history_size(&db.state.execution_info)),
                 row: String::new(),
             }
         } else {
@@ -175,18 +180,43 @@ impl WorkflowApi {
         )?;
         if batches.is_empty() {
             if let Some(mut db) = record {
-                let incoming = version_history::current(state.execution_info().version_histories.as_ref().ok_or_else(invalid_token)?)?;
-                let histories = db.state.execution_info.version_histories.as_mut().ok_or_else(invalid_token)?;
+                let staged_histories = state
+                    .execution_info()
+                    .version_histories
+                    .as_ref()
+                    .ok_or_else(invalid_token)?;
+                let incoming = version_history::current(staged_histories)?;
+                let histories = db
+                    .state
+                    .execution_info
+                    .version_histories
+                    .as_mut()
+                    .ok_or_else(invalid_token)?;
                 match version_history::compare(incoming, version_history::current(histories)?)? {
                     std::cmp::Ordering::Equal => return Ok(Default::default()),
                     std::cmp::Ordering::Less => {
                         version_history::add(histories, incoming.clone())?;
-                        let delta = history_size(state.execution_info()).checked_sub(token.size).filter(|size| *size >= 0).ok_or_else(invalid_token)?;
-                        history_size(&db.state.execution_info).checked_add(delta).ok_or_else(invalid_token)?;
-                        state = MutableState::from_record(shard.clone(), settings, namespace.clone(), db.state, db.db_record_version)?;
-                        state.provide_namespace(crate::error::NamespaceKey::Id(key.namespace_id.clone()), Ok(namespace))?;
+                        let delta = history_size(state.execution_info())
+                            .checked_sub(token.size)
+                            .filter(|size| *size >= 0)
+                            .ok_or_else(invalid_token)?;
+                        history_size(&db.state.execution_info)
+                            .checked_add(delta)
+                            .ok_or_else(invalid_token)?;
+                        state = MutableState::from_record(
+                            shard.clone(),
+                            settings,
+                            namespace.clone(),
+                            db.state,
+                            db.db_record_version,
+                        )?;
+                        state.provide_namespace(
+                            crate::error::NamespaceKey::Id(key.namespace_id.clone()),
+                            Ok(namespace),
+                        )?;
                         state.add_history_size(delta);
-                        let (snapshot, _) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+                        let (snapshot, _) = state
+                            .close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
                         shard.set_workflow_execution(temporal_persistence::manager::execution::SetWorkflowExecutionRequest {
                             shard_id: shard.shard_id(),
                             range_id: 0,
@@ -195,23 +225,33 @@ impl WorkflowApi {
                         }).await?;
                     }
                     std::cmp::Ordering::Greater => {
-                        if db.db_record_version != token.version || shard.get_current_execution(lookup).await?.run_id != key.run_id {
+                        if db.db_record_version != token.version
+                            || !staged_histories.histories.starts_with(&histories.histories)
+                            || shard.get_current_execution(lookup).await?.run_id != key.run_id
+                        {
                             return Err(Error::unavailable("import base changed"));
                         }
-                        state.refresh_tasks(&updates::loader(shard.as_ref()), false).await?;
-                        let (snapshot, _) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
-                        shard.conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
-                            shard_id: shard.shard_id(),
-                            range_id: 0,
-                            archetype_id: workflow_archetype_id(),
-                            mode: ConflictResolveWorkflowMode::UpdateCurrent,
-                            reset_workflow_snapshot: snapshot,
-                            reset_workflow_events: Vec::new(),
-                            new_workflow_snapshot: None,
-                            new_workflow_events: Vec::new(),
-                            current_workflow_mutation: None,
-                            current_workflow_events: Vec::new(),
-                        }).await?;
+                        state
+                            .refresh_tasks(&updates::loader(shard.as_ref()), false)
+                            .await?;
+                        let (snapshot, _) = state
+                            .close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+                        shard
+                            .conflict_resolve_workflow_execution(
+                                ConflictResolveWorkflowExecutionRequest {
+                                    shard_id: shard.shard_id(),
+                                    range_id: 0,
+                                    archetype_id: workflow_archetype_id(),
+                                    mode: ConflictResolveWorkflowMode::UpdateCurrent,
+                                    reset_workflow_snapshot: snapshot,
+                                    reset_workflow_events: Vec::new(),
+                                    new_workflow_snapshot: None,
+                                    new_workflow_events: Vec::new(),
+                                    current_workflow_mutation: None,
+                                    current_workflow_events: Vec::new(),
+                                },
+                            )
+                            .await?;
                     }
                 }
                 lease.install(state)?;
@@ -241,9 +281,16 @@ impl WorkflowApi {
         }
         let history = request.version_history.ok_or_else(invalid_token)?;
         if token.exists {
-            let histories = state.execution_info().version_histories.as_ref().ok_or_else(invalid_token)?;
+            let histories = state
+                .execution_info()
+                .version_histories
+                .as_ref()
+                .ok_or_else(invalid_token)?;
             let (ancestor, index) = version_history::find_lca_item_and_index(
-                histories.histories.iter().map(|branch| branch.items.as_slice()),
+                histories
+                    .histories
+                    .iter()
+                    .map(|branch| branch.items.as_slice()),
                 &history.items,
             )?;
             let first = &batches[0][0];
@@ -251,15 +298,25 @@ impl WorkflowApi {
                 return staged(&state, token, false);
             }
             if first.event_id != ancestor.event_id + 1 {
-                return Err(backfill::gap(&key, ancestor.event_id, ancestor.version, first));
+                return Err(backfill::gap(
+                    &key,
+                    ancestor.event_id,
+                    ancestor.version,
+                    first,
+                ));
             }
             let local = &histories.histories[index as usize];
-            if version_history::copy_until_lca(local, &ancestor)?.items != version_history::copy_until_lca(&history, &ancestor)?.items || state.has_buffered_events() {
+            if version_history::copy_until_lca(local, &ancestor)?.items
+                != version_history::copy_until_lca(&history, &ancestor)?.items
+                || state.has_buffered_events()
+            {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }
             if request.token.is_empty() {
                 state = self.rebuild_fork(&state, local, ancestor).await?;
-            } else if index != histories.current_version_history_index || state.next_event_id() != first.event_id {
+            } else if index != histories.current_version_history_index
+                || state.next_event_id() != first.event_id
+            {
                 return Err(Error::NotPorted("divergent import continuation"));
             }
         }
@@ -302,10 +359,16 @@ impl WorkflowApi {
 }
 
 fn history_size(info: &pb::WorkflowExecutionInfo) -> i64 {
-    info.execution_stats.as_ref().map_or(0, |stats| stats.history_size)
+    info.execution_stats
+        .as_ref()
+        .map_or(0, |stats| stats.history_size)
 }
 
-fn staged(state: &MutableState, mut token: ImportToken, events_applied: bool) -> Result<api::ImportWorkflowExecutionResponse> {
+fn staged(
+    state: &MutableState,
+    mut token: ImportToken,
+    events_applied: bool,
+) -> Result<api::ImportWorkflowExecutionResponse> {
     let mut row = describe::record_to_proto(state.to_record());
     row.chasm_nodes.clear();
     token.row = STANDARD.encode(row.encode_to_vec());
