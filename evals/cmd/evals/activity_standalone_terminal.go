@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,6 +192,13 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 				return fmt.Errorf("replay changed %s %s: %v", db, run, err)
 			}
 		}
+	}
+	if os.Getenv("FAILBACK_RECONNECT") == "true" {
+		check, err := reconnectActivity(ctx, standby, name, ns, held)
+		if err != nil {
+			return err
+		}
+		checks = append(checks, check)
 	}
 	if err := move(0, 11); err != nil {
 		return err

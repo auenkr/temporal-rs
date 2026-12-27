@@ -19,6 +19,7 @@ import (
 
 // Observe the unmodified standby-to-active Admin stream, including fallback artifacts.
 type outboundActivityTrace struct {
+	reconnectTrace
 	mu    sync.Mutex
 	tasks []*rep.ReplicationTask
 }
