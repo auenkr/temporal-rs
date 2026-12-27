@@ -45,11 +45,15 @@ impl WorkflowApi {
                 let mut info = m
                     .execution_info
                     .ok_or_else(|| Error::invalid_argument("missing standalone info"))?;
-                if info.transition_history.first().is_none_or(|v| {
-                    v.namespace_failover_version != base.namespace_failover_version
-                }) || !m.updated_sub_state_machines.is_empty()
+                if info
+                    .transition_history
+                    .first()
+                    .is_none_or(|v| v.namespace_failover_version != base.namespace_failover_version)
+                    || !m.updated_sub_state_machines.is_empty()
                     || !m.updated_update_infos.is_empty()
-                    || m.sub_state_machine_tombstone_batches.iter().any(|b| !b.state_machine_tombstones.is_empty())
+                    || m.sub_state_machine_tombstone_batches
+                        .iter()
+                        .any(|b| !b.state_machine_tombstones.is_empty())
                 {
                     return Err(Error::NotPorted("complex standalone initial mutation"));
                 }
