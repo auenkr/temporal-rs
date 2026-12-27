@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
+	"github.com/google/uuid"
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -45,7 +47,7 @@ func deliverOwnerBatch(ctx context.Context, target hs.HistoryServiceClient, ns s
 	return err
 }
 
-func changeSnapshotOwner(ctx context.Context, active *restoreCluster, target hs.HistoryServiceClient, relay *gapRelay, name, ns string, old, root *snapshotRun, send func(*pb.WorkflowMutableState) error) (*snapshotRun, error) {
+func changeSnapshotOwner(ctx context.Context, active, standby *restoreCluster, target hs.HistoryServiceClient, relay *gapRelay, name, ns string, old, root *snapshotRun, send func(*pb.WorkflowMutableState) error, commit bool) (*snapshotRun, error) {
 	start := old.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: start.TaskQueue, Identity: "snapshot-owner"})
 	if err != nil || !proto.Equal(task.GetWorkflowExecution(), old.run) {
@@ -80,6 +82,11 @@ func changeSnapshotOwner(ctx context.Context, active *restoreCluster, target hs.
 		return nil, err
 	}
 	gate := &snapshotBarrier{root.run.RunId, make(chan struct{}), make(chan struct{})}
+	if commit {
+		return commitSnapshotOwner(ctx, standby, old, root, next, send, func() error {
+			return moveSnapshotOwner(ctx, target, ns, old, next)
+		})
+	}
 	relay.snapshotBarrier.Store(gate)
 	defer relay.snapshotBarrier.Store(nil)
 	result := make(chan error, 1)
@@ -92,7 +99,17 @@ func changeSnapshotOwner(ctx context.Context, active *restoreCluster, target hs.
 		close(gate.release)
 		return nil, fmt.Errorf("snapshot barrier timed out")
 	}
-	move := func() error {
+	move := moveSnapshotOwner(ctx, target, ns, old, next)
+	close(gate.release)
+	delivery := <-result
+	if move != nil || delivery != nil {
+		return nil, fmt.Errorf("owner change: %v snapshot: %v", move, delivery)
+	}
+	fmt.Printf("held snapshot %s while owner changed %s -> %s\n", root.run.RunId, old.run.RunId, next.run.RunId)
+	return next, nil
+}
+
+func moveSnapshotOwner(ctx context.Context, target hs.HistoryServiceClient, ns string, old, next *snapshotRun) error {
 		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		initial := *next
@@ -112,13 +129,61 @@ func changeSnapshotOwner(ctx context.Context, active *restoreCluster, target hs.
 		if err != nil || !proto.Equal(current.GetExecution(), next.run) {
 			return fmt.Errorf("owner before release: %v %v", current.GetExecution(), err)
 		}
-		fmt.Printf("held snapshot %s while owner changed %s -> %s\n", root.run.RunId, old.run.RunId, next.run.RunId)
 		return nil
-	}()
-	close(gate.release)
-	delivery := <-result
-	if move != nil || delivery != nil {
-		return nil, fmt.Errorf("owner change: %v snapshot: %v", move, delivery)
+}
+
+func commitSnapshotOwner(ctx context.Context, standby *restoreCluster, old, root, next *snapshotRun, send func(*pb.WorkflowMutableState) error, move func() error) (*snapshotRun, error) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || standby.name != "standby" {
+		return nil, fmt.Errorf("commit barrier requires disposable Actions standby")
 	}
+	db := &workerCluster{restoreCluster: standby}
+	rootID, oldID := uuid.MustParse(root.run.RunId), uuid.MustParse(old.run.RunId)
+	_, err := db.sql(ctx, fmt.Sprintf(`CREATE TABLE snapshot_wait (blocker int, waiter int, statement text);
+CREATE FUNCTION pause_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE deadline timestamptz := clock_timestamp() + interval '8 seconds';
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM current_executions WHERE shard_id=NEW.shard_id AND namespace_id=NEW.namespace_id AND workflow_id=NEW.workflow_id AND run_id=decode('%x','hex')) THEN
+    RAISE EXCEPTION 'snapshot displaced running owner';
+  END IF;
+  PERFORM pg_advisory_xact_lock(92107, 4402);
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    INSERT INTO snapshot_wait SELECT pg_backend_pid(), pid, query FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%%current_executions%%'
+      AND pg_backend_pid()=ANY(pg_blocking_pids(pid));
+    IF FOUND THEN RETURN NEW; END IF;
+    IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'no blocked successor write'; END IF;
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+END $$;
+CREATE TRIGGER pause_snapshot AFTER INSERT ON executions FOR EACH ROW
+WHEN (NEW.shard_id=1 AND NEW.run_id=decode('%x','hex')) EXECUTE FUNCTION pause_snapshot()`, oldID[:], rootID[:]))
+	if err != nil {
+		return nil, err
+	}
+	defer db.sql(ctx, `DROP TRIGGER pause_snapshot ON executions; DROP FUNCTION pause_snapshot(); DROP TABLE snapshot_wait`)
+	result := make(chan error, 1)
+	go func() { result <- send(root.state) }()
+	wait, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if err := awaitRestore(wait, "snapshot insert held before commit", func(attempt context.Context) error {
+		count, err := db.sql(attempt, fmt.Sprintf(`SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=92107 AND objid=4402 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND NOT EXISTS (SELECT 1 FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex'))`, rootID[:]))
+		if err != nil || count != "1" {
+			return fmt.Errorf("missing uncommitted insert %q: %v", count, err)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("%v delivery: %v", err, <-result)
+	}
+	moved := move()
+	delivery := <-result
+	if moved != nil || delivery != nil {
+		return nil, fmt.Errorf("commit owner change: %v snapshot: %v", moved, delivery)
+	}
+	proof, err := db.sql(ctx, `SELECT blocker, waiter, left(statement, 250) FROM snapshot_wait`)
+	if err != nil || proof == "" {
+		return nil, fmt.Errorf("missing committed blocker proof: %v", err)
+	}
+	fmt.Printf("snapshot commit serialized %s -> %s: %s\n", old.run.RunId, next.run.RunId, proof)
 	return next, nil
 }

@@ -299,8 +299,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
 	var afterFailover []func() error
-	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "same-version"} {
-		running := test == "running" || test == "handoff" || test == "same-version"
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "commit", "same-version"} {
+		running := test == "running" || test == "handoff" || test == "commit" || test == "same-version"
 		lateOwner := test == "new-owner" || running
 		var chain []*snapshotRun
 		var root, owner *snapshotRun
@@ -376,10 +376,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			superseded[root.run.RunId] = true
 			before := relay.stateReads.Load()
 			var previous *snapshotRun
-			if test == "handoff" {
+			if test == "handoff" || test == "commit" {
 				previous = owner
 				var err error
-				owner, err = changeSnapshotOwner(local, active, target, relay, name, ns, previous, root, send)
+				owner, err = changeSnapshotOwner(local, active, standby, target, relay, name, ns, previous, root, send, test == "commit")
 				if err != nil {
 					return err
 				}
