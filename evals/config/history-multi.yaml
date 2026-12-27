@@ -10,6 +10,8 @@ history.workflowIdReuseMinimalInterval:
   - value: 0s
 history.enableUpdateCallbacks:
   - value: true
+    constraints:
+      namespace: multi-callbacks
 callback.allowedAddresses:
   - value:
       - Pattern: "127.0.0.1:18988"
