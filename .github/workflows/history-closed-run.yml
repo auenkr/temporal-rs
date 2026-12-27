@@ -4,6 +4,7 @@ on:
     branches: [wip/history-standalone-closed-conflict]
 permissions:
   contents: read
+  actions: read
 jobs:
   paired:
     uses: ./.github/workflows/namespace-smoke.yml
