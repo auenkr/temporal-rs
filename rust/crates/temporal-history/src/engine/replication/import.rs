@@ -51,8 +51,32 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
     let histories = info.version_histories.as_ref().ok_or_else(invalid_token)?;
     let current = version_history::current(histories)?;
     let branch = parse_history_branch(&current.branch_token)?;
-    if (!token.exists && (histories.histories.len() != 1 || !branch.ancestors.is_empty()))
-        || branch.tree_id != key.run_id
+    if !token.exists {
+        match (histories.histories.as_slice(), branch.ancestors.as_slice()) {
+            ([_], []) => {}
+            ([root, fork], [range]) if histories.current_version_history_index == 1 => {
+                let parent = parse_history_branch(&root.branch_token)?;
+                let ancestor = version_history::find_lca_item(&root.items, &fork.items)
+                    .map_err(|_| invalid_token())?;
+                if parent.tree_id != key.run_id
+                    || !parent.ancestors.is_empty()
+                    || parent.branch_id == branch.branch_id
+                    || range.branch_id != parent.branch_id
+                    || range.begin_node_id != 1
+                    || ancestor.event_id < 1
+                    || ancestor.event_id >= version_history::last_item(root)?.event_id
+                    || ancestor.event_id >= row.next_event_id - 1
+                    || range.end_node_id != ancestor.event_id + 1
+                    || version_history::copy_until_lca(root, &ancestor)?.items
+                        != version_history::copy_until_lca(fork, &ancestor)?.items
+                {
+                    return Err(invalid_token());
+                }
+            }
+            _ => return Err(invalid_token()),
+        }
+    }
+    if branch.tree_id != key.run_id
         || version_history::last_item(current)?.event_id != row.next_event_id - 1
     {
         return Err(invalid_token());
@@ -556,7 +580,10 @@ impl WorkflowApi {
             {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }
-            if request.token.is_empty() {
+            let staged_fork = !token.exists
+                && histories.histories.len() == 1
+                && ancestor.event_id < version_history::last_item(local)?.event_id;
+            if request.token.is_empty() || staged_fork {
                 state = self.rebuild_fork(&state, local, ancestor).await?;
             } else if index != histories.current_version_history_index
                 || state.next_event_id() != first.event_id
