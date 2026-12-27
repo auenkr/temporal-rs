@@ -51,3 +51,23 @@ After the receiver returned 503 the test waited for BACKING_OFF, attempt 1, a fa
 | Go to Rust | 6.50 ms | 2 | 0 |
 
 All three recorded database versions 3, 5 and 7 and transitions 2, 4 and 6. One callback succeeded on attempt 2. The repeated sync delta contained four changed nodes, the current delta was empty and the sibling was unchanged. A fresh Go History owner rejected duplicate completion with FailedPrecondition and returned the exact outcome and attempts through both run lookups. The receiver checked for extra delivery for two seconds after success and three seconds after Go reload, and the terminal row stayed unchanged. This demonstrates controlled replacement during committed backoff. It does not establish behavior on a crash during an in-flight HTTP request or an unbounded exactly-once guarantee.
+
+## Overdue callback recovery and Go Frontend channel timing
+
+The earlier pre-deadline test passed full CI 52073903569. Branch `wip/m6-nexus-overdue` adds `nexus_overdue` with the same History-only matrix and separate disposable PostgreSQL databases. Actions 52084677714 job 161049325610 passed on `f08378fceeb96a47a43c2e004f1b86b1fbb9ba60`. The prior CI 52079473055 check passed on 8dbb7fc11 before timing instrumentation.
+
+Each original owner exited before the persisted deadline. With History still stopped, the fixture waited until at least two seconds past that deadline and checked the unchanged serialized timer and execution, one received HTTP request and no History PID. Only then did it start the replacement. Times below measure the second receipt relative to the timestamp just before replacement startup, including any membership wait.
+
+| Owners | Overdue before startup | Retry after startup request |
+| --- | ---: | ---: |
+| Go to Go | 2.058 s | 118.81 ms |
+| Rust to Go | 2.073 s | 123.82 ms |
+| Go to Rust | 2.059 s | 101.99 ms |
+
+Each receiver saw one 503 and one successful retry. Database versions advanced 3 to 5 to 7 and transitions 2 to 4 to 6. One callback remained with two attempts. Four changed nodes matched the repeated mutation, current delta was empty and the sibling stayed unchanged. A further Go reload rejected duplicate completion and preserved the result, callback and database row. No extra deliveries appeared during the bounded observation windows.
+
+Run 52079637184 failed after the Go to Rust retry and successful terminal SQL checks. Go History PID 31333 was ready at 08:30:41.703942 UTC. A direct duplicate request returned FailedPrecondition before public Describe failed at 08:30:41.981637. No TCP trace was available on this sample. Interim 52081898704 allowed a bounded read retry and logged no such retry. It is excluded from strict acceptance.
+
+Strict diagnostic run 52082490948 job 161042304862 on frozen `wip/m6-nexus-overdue-wire` at 0fc3bd9f2 reproduced the same symptom. Last actual failed TCP dial was 1798361723335233875 ns Unix time. Direct duplicate rejection was recorded at 1798361732310177143. The public call began at 1798361732310212515. Its first internal invoke at 1798361732310730281 was 8.975 seconds after the refusal. The same Go Frontend channel 0x31d0d0c08008 that previously served both reads in READY made four internal attempts in TRANSIENT_FAILURE with no intervening dial. Public Unavailable arrived at 1798361732588330139. A fresh direct Describe on 7234 immediately succeeded. This distinguishes a cached refusal from a new listener refusal, consistent with scheduler sample 52076082960. The diagnostic wrapper printed Unknown on converted internal errors, so use public status and actual dial lines for classification.
+
+The corrected fixture observes the Go Frontend's own successful TCP dial after final History shutdown, bounded at 35 seconds, without issuing a readiness RPC or resetting connection backoff. This applies only after the overdue delivery and persisted checks. Public read retries are disabled. Six reads in the passing sample had exactly six internal READY invokes and six OK results. All three reconnects had already occurred by the time of the final direct rejection in this sample. This verifies the observed ordering and single-attempt acceptance, not a production reconnect fix or a guarantee for arbitrary outage durations. No service code changed.
