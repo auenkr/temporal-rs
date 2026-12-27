@@ -6,6 +6,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_recheck:
+        type: boolean
+        default: false
       scenario:
         type: string
         default: history_delete
@@ -76,6 +79,11 @@ jobs:
             grep -q "$marker" "$RUNNER_TEMP/whn-handler.go"
           done
           printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
+      - name: Script the rollout property for a single probe namespace
+        if: inputs.heartbeat_recheck
+        run: |
+          python3 evals/scripts/heartbeat-recheck.py
+          echo 'WHN_RECHECK=1' >> "$GITHUB_ENV"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -154,6 +162,10 @@ jobs:
             once 'fault=stall sends=1 signals=2 outbound=0'
             once 'fault=unavailable sends=1 signals=2 outbound=0'
             once 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0'
+            if [[ '${{ inputs.heartbeat_recheck }}' == true ]]; then
+              once 'namespace=whn-recheck capable=true sends=0 signals=2 outbound=0'
+              once 'recheck=100,0 before_second_signal=true'
+            fi
           done
       - name: Verify heartbeat suppression across reload and rollback
         id: heartbeat_regressions
