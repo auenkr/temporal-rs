@@ -658,10 +658,18 @@ func TestHistoryImport(t *testing.T) {
 			t.Fatal("cursor skipped node 4 or failed to terminate")
 		}
 	}
+	var tied *commonpb.WorkflowExecution
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
+		if version == 11 && tied != nil {
+			// Exercise the committing reader too, especially Rust reading
+			// the three physical copies of node 4 left by Go.
+			currentRun(target, version)
+			reverse(tied, beforeTakeover)
+			reverse(tied, reverseCursor{})
+		}
 		if !wins {
 			verify("1|3")
 			checkStarted(target, version, 1, nil)
@@ -765,7 +773,7 @@ func TestHistoryImport(t *testing.T) {
 	incumbent := create(1, true)
 	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
-	tied := create(1, false)
+	tied = create(1, false)
 	currentRun(incumbent, 1)
 	checkStarted(incumbent, 1, 0, nil)
 	if buffer(incumbent) != saved {
