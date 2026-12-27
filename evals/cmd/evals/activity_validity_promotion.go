@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
@@ -10,7 +13,9 @@ import (
 	errorpb "go.temporal.io/api/errordetails/v1"
 	rep "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	details "go.temporal.io/server/api/errordetails/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
+	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -68,16 +73,41 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	if err != nil || replay.GetActivityRunId() != run.String() || replay.GetAttempt() != 2 || !proto.Equal(replay.GetStartedTime(), started.GetStartedTime()) {
 		return fmt.Errorf("pickup replay mismatch: %v", err)
 	}
+	// Go can persist a new record version on idempotent replay. Check the
+	// actual attempt identity and start time on both sides of that replay.
+	replayed, err := standaloneRows(ctx, "global_standby", run)
+	if err != nil {
+		return err
+	}
+	for _, rows := range []string{before, replayed} {
+		var attempt activity.ActivityAttemptState
+		for _, row := range strings.Fields(rows) {
+			cols := strings.Split(row, "|")
+			if len(cols) == 3 && cols[0] == hex.EncodeToString([]byte("LastAttempt")) {
+				data, err := hex.DecodeString(cols[2])
+				if err != nil || proto.Unmarshal(data, &attempt) != nil {
+					return fmt.Errorf("malformed LastAttempt")
+				}
+			}
+		}
+		fmt.Printf("persisted count=%d stamp=%d started=%d worker=%s start=%v\n", attempt.Count, attempt.Stamp, attempt.StartedStamp, attempt.LastWorkerIdentity, attempt.StartedTime)
+		if attempt.Count != 2 || attempt.Stamp != req.Stamp || attempt.StartedStamp != req.Stamp || attempt.StartRequestId != req.RequestId || attempt.LastWorkerIdentity != req.PollRequest.Identity || !proto.Equal(attempt.StartedTime, started.StartedTime) || !bytes.Equal(attempt.ComponentRef, req.ComponentRef) {
+			return fmt.Errorf("persisted retry identity changed")
+		}
+	}
 	other := proto.Clone(req).(*hs.RecordActivityTaskStartedRequest)
 	other.RequestId = uuid.NewString()
 	other.PollRequest.Identity = "competing-worker"
 	duplicate, err := client.RecordActivityTaskStarted(ctx, other)
 	fmt.Printf("competing pickup err=%v\n", err)
-	if duplicate != nil || status.Code(err) != codes.FailedPrecondition {
+	if duplicate != nil || status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "invalid transition from Started" || len(status.Convert(err).Details()) != 1 {
 		return fmt.Errorf("competing pickup: %v", err)
 	}
+	if _, ok := status.Convert(err).Details()[0].(*details.ObsoleteMatchingTaskFailure); !ok {
+		return fmt.Errorf("missing obsolete task detail")
+	}
 	after, err := standaloneRows(ctx, "global_standby", run)
-	if err != nil || before != after {
+	if err != nil || replayed != after {
 		return fmt.Errorf("duplicate pickup changed storage: %v", err)
 	}
 	return nil

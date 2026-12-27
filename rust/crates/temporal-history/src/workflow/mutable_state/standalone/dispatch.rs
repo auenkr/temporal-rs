@@ -53,6 +53,13 @@ impl MutableState {
             if attempt.stamp != request.stamp {
                 return Err(ServiceError::new(ErrorKind::ObsoleteMatchingTask, "activity attempt stamp mismatch").into());
             }
+            if root.status() == Phase::Started {
+                return Err(ServiceError::new(
+                    ErrorKind::ObsoleteMatchingTask,
+                    "invalid transition from Started",
+                )
+                .into());
+            }
             if !self.is_running() || root.status() != Phase::Scheduled {
                 return Err(ServiceError::new(ErrorKind::ObsoleteMatchingTask, "activity not scheduled").into());
             }
