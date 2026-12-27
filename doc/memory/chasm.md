@@ -1238,3 +1238,27 @@ with BUFFER_ONE default, explicit SKIP or BUFFER_ONE immediate triggers and
 nonempty request IDs. This does not cover public Frontend routing, concurrent
 same-second target collisions, general backfiller persistence, range or combined
 patches, dynamic retention settings, or automatic active-schedule overlap.
+
+### Public scheduler patches with a fixed History owner
+
+Use Evals `scheduler_public_trace`, `history_trace=true`, `iterations=1`,
+`history=rust` and all other services `go`. The earlier `scheduler_public`
+trial swaps owners and holds replies. This trace leaves the processes running
+and waits for the first real start acknowledgment before adding more work.
+The Go harness seeds a paused one-hour schedule directly on 7234 through
+CreateFromMigrationState. That setup call is excluded from peer coverage.
+Only the pinned Go server's SchedulerService client is instrumented. This
+service shares the History listener but has a separate RPC inventory.
+
+Five manual patches are each sent twice through the public Go Frontend,
+then replayed before two extra patches. All seven are replayed after
+completion. The trace requires 24 OK PatchSchedule calls to 127.0.0.1:7234
+on each side and unchanged process and listener identities. PostgreSQL
+checks cover the conflict token, selected requests, deferred start, five
+skips, two target executions, callback order and last result. The Go SDK
+reads both workflow histories to check input and result propagation.
+
+The Rust path requires `eval-scheduler-chain` and the isolated `chain-buffer-`
+fixture. This trial does not enable production scheduling, cover public
+creation or general DescribeSchedule, or demonstrate a restart. Keep the
+separate ownership and same-second collision controls for those failure modes.
