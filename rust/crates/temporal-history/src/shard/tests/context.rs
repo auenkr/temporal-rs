@@ -1779,9 +1779,7 @@ async fn run_workflow(with_activity: bool) {
             attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(schedule)),
             ..Default::default()
         };
-        // Keep the large completion future out of the activity round-trip
-        // state machine, just like the terminal completion below.
-        Box::pin(api.respond_workflow_task_completed(
+        api.respond_workflow_task_completed(
             token.clone(),
             api::RespondWorkflowTaskCompletedRequest {
                 namespace_id: LOCAL_NS.into(),
@@ -1790,7 +1788,7 @@ async fn run_workflow(with_activity: bool) {
                     ..Default::default()
                 }),
             },
-        ))
+        )
         .await
         .unwrap();
         let activity = host.store.tasks(Category::TRANSFER).pop().unwrap();

@@ -24,7 +24,9 @@ use crate::tasks::WorkflowKey;
 
 #[derive(Default)]
 struct Context {
-    state: Option<MutableState>,
+    // Leases move through nested async calls. Allocate once per loaded run so
+    // each suspended caller stores a pointer instead of the whole mutable state.
+    state: Option<Box<MutableState>>,
     updates: Option<Registry>,
 }
 
@@ -244,7 +246,7 @@ impl Drop for Lease {
         let size = self.entry.key_size
             + context
                 .state
-                .as_ref()
+                .as_deref()
                 .map_or(0, MutableState::approximate_persisted_size)
             + context.updates.as_ref().map_or(0, Registry::size) as i64;
         self.entry.size.store(size, Ordering::Relaxed);
@@ -305,7 +307,7 @@ impl Lease {
         let state = self
             .context
             .state
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| Error::internal("no mutable state to persist"))?;
         let mut added = 0;
         let written = match write {
@@ -441,7 +443,7 @@ impl Lease {
             ));
         }
         self.clear();
-        self.context.state = Some(state);
+        self.context.state = Some(Box::new(state));
         Ok(())
     }
 
@@ -504,7 +506,7 @@ impl Lease {
                 response.db_record_version,
             )?)?;
         }
-        let state = self.context.state.as_mut().expect("loaded");
+        let state = self.context.state.as_deref_mut().expect("loaded");
         let flush = state.start_transaction(namespace, settings)?;
         if self
             .context
@@ -523,7 +525,7 @@ impl Lease {
     }
 
     pub fn state(&mut self) -> Option<&mut MutableState> {
-        self.context.state.as_mut()
+        self.context.state.as_deref_mut()
     }
 
     pub fn with_updates(
@@ -532,7 +534,7 @@ impl Lease {
         metrics: Handler,
         limits: LimitsFn,
     ) -> Option<(&mut MutableState, &Registry)> {
-        let state = self.context.state.as_mut()?;
+        let state = self.context.state.as_deref_mut()?;
         let registry = self.context.updates.get_or_insert_with(|| {
             Registry::new(
                 &StoredUpdates { state, events },
@@ -552,7 +554,7 @@ impl Lease {
         if self
             .context
             .state
-            .as_ref()
+            .as_deref()
             .is_some_and(MutableState::is_dirty)
         {
             return Err(Error::internal(
