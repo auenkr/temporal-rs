@@ -6,6 +6,15 @@ import re
 import sys
 
 root = Path(__file__).resolve().parents[2]
+workflow_id = r'''    if string(window) == "history_time_write" {
+        switch req := args.(type) {
+        case *StartWorkflowExecutionRequest:
+            row["workflow"] = req.GetStartRequest().GetWorkflowId()
+        case *PollWorkflowExecutionTimeSkippingRequest:
+            row["workflow"] = req.GetRequest().GetWorkflowExecution().GetWorkflowId()
+        }
+    }
+'''
 wrapper = r'''
 type observedHistoryConn struct {
     grpc.ClientConnInterface
@@ -21,14 +30,7 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
     address := ""
     if p.Addr != nil { address = p.Addr.String() }
     row := map[string]string{"scenario":string(window), "caller":c.caller, "method":method, "peer":address, "code":status.Code(err).String(), "message":status.Convert(err).Message()}
-    if string(window) == "history_time_write" {
-        switch req := args.(type) {
-        case *StartWorkflowExecutionRequest:
-            row["workflow"] = req.GetStartRequest().GetWorkflowId()
-        case *PollWorkflowExecutionTimeSkippingRequest:
-            row["workflow"] = req.GetRequest().GetWorkflowExecution().GetWorkflowId()
-        }
-    }
+    // HISTORY_WORKFLOW_ID
     f, e := os.OpenFile(c.dir+"/calls.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
     if e != nil { panic(e) }
     if e = json.NewEncoder(f).Encode(row); e != nil { panic(e) }
@@ -56,7 +58,8 @@ def overlay(tmp):
     }
     ''' + constructor)
     dest = tmp / 'history-grpc.go'
-    trace = wrapper
+    # SchedulerService has its own generated package and request types.
+    trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
     if create:
         text = text.replace('import (', 'import (\n "go.temporal.io/api/serviceerror"', 1)
         trace = trace.replace('status.Code(err)', 'serviceerror.ToStatus(err).Code()').replace(
