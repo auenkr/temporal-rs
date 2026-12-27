@@ -250,7 +250,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 		return fmt.Errorf("legacy changed after drain %s %v", current, err)
 	}
-	if rid, root, err := migrationRows(ctx, ns, id); err != nil || rid != old || !proto.Equal(root, closed) {
+	if rid, root, err := schedulerRoot(ctx, ns, id, true); err != nil || rid != old || !proto.Equal(root, closed) {
 		return fmt.Errorf("closed source changed after drain %s %v", rid, err)
 	}
 	return schedulerTargetCount(ctx, ns, id, 2)
