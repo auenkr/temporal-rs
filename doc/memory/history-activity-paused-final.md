@@ -38,3 +38,31 @@ retention and history, not an enabled stamp increment. The stamp pick is
 therefore intentionally absent, not required for these cases. For a future
 enabled variant include `48063ca8`, retaining both settings groups in the
 History factory. Parent run `52067981836` is still pending; no dispatch.
+
+## Combined enabled branch
+
+`t3/history-activity-enabled-final-limits` extends the three-pair parent at
+`02c5db80`, adding the three production bindings from `48063ca8` alongside
+the four failure-limit settings. Do not double-pick the stamp binding. The
+original branch remains unchanged. On this branch only, use one build for
+four pairs. The fourth selector `history_activity_paused_stamp` gets fresh
+databases, processes, reports and a private copy of the namespace config with
+only `system.enableActivityRetryStampIncrement: true` added. The first three
+use the original config. Effective config copies are included in the artifact.
+
+Both paused selectors now add four observations after attempt 1, bringing
+each to 20 per leg. Expected database stamps (default / enabled):
+
+- Ordinary failure schedules attempt 2: 0 / 1.
+- Pausing a running activity does not increment. Failure while paused advances
+  to attempt 3 before backoff: 0 / 2, unchanged across Go takeover.
+- Unpause increments once, and regeneration keeps attempt 3 so does not add
+  another retry increment: 1 / 3.
+
+Each mode checks the exact stamps, retained protos, cleared failure on unpause,
+delivered attempt and final history. Compare Go and Rust records unmodified,
+then compare default and enabled per implementation ignoring only the checked
+stamp suffix. No retention or retry-exhaustion difference is expected. This
+is a source prediction, not evidence from the earlier stamp-only run.
+CI remains deferred pending `52067981836`; reconcile parent findings before
+triggering this branch, not the earlier three-pair branch as well.

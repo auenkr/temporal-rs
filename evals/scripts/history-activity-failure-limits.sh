@@ -9,10 +9,19 @@ if [[ ${1:-} == final ]]; then
   records=12
 elif [[ ${1:-} == paused ]]; then
   export EVALS_SCENARIO=history_activity_paused_final
-  records=16
+  records=20
+elif [[ ${1:-} == enabled ]]; then
+  export EVALS_SCENARIO=history_activity_paused_stamp
+  records=20
 fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
+[[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
+cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
+if [[ ${1:-} == enabled ]]; then
+  printf '\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$dir/config.yaml"
+  export DYNAMIC_CONFIG="$dir/config.yaml"
+fi
 for side in go rust; do
   export HISTORY_IMPL=$side
   export DBNAME="temporal_${EVALS_SCENARIO}_${side}"
@@ -37,4 +46,10 @@ for side in go rust; do
   test "$(wc -l < "$dir/$side-probes.log")" -eq "$records"
 done
 diff -u "$dir/go-probes.log" "$dir/rust-probes.log"
+if [[ ${1:-} == enabled ]]; then
+  for side in go rust; do
+    diff -u <(sed -E 's/ stamp=[0-9]+$//' "../results/history_activity_paused_final/$side-probes.log") \
+            <(sed -E 's/ stamp=[0-9]+$//' "$dir/$side-probes.log")
+  done
+fi
 ../bin/evals compare "$dir/go.json" "$dir/rust.json" | tee "$dir/comparison.md" >> "$GITHUB_STEP_SUMMARY"

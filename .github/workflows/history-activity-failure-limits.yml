@@ -1,7 +1,7 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-failure-limits, t3/history-activity-final-failure-limits, t3/history-activity-paused-final-limits]
+    branches: [t3/history-activity-enabled-final-limits]
 permissions:
   contents: read
 jobs:
@@ -60,12 +60,16 @@ jobs:
       - name: Compare paused maximum attempts and unpause across Go takeover
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh paused
+      - name: Compare enabled retry stamps against default paused controls
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh enabled
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: history-activity-failure-limits
           path: |
             results/revision.txt
+            results/*/config.yaml
             results/*/*.json
             results/*/*.log
             results/*/*.md

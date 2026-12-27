@@ -22,9 +22,21 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-var HistoryActivityPausedFinal = Scenario{Name: "history_activity_paused_final", Once: true, Run: runPausedFinal}
+func HistoryActivityPausedFinal(enabled bool) Scenario {
+	name := "history_activity_paused_final"
+	if enabled {
+		name = "history_activity_paused_stamp"
+	}
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
+		return runPausedFinal(ctx, env, enabled)
+	}}
+}
 
-func runPausedFinal(ctx context.Context, env *Env) error {
+func runPausedFinal(ctx context.Context, env *Env, enabled bool) error {
+	var increment int32
+	if enabled {
+		increment = 1
+	}
 	limited, err := setupNamespace(ctx, env.Cluster, "failure-limited", false)
 	if err != nil {
 		return err
@@ -48,6 +60,9 @@ func runPausedFinal(ctx context.Context, env *Env) error {
 			if err := probe.failAttempts(ctx, []int{384}, 0, false, policy); err != nil {
 				return fmt.Errorf("%s first attempt: %w", probe.label, err)
 			}
+			if err := probe.checkPausedFinal(ctx, false, false, 2, increment); err != nil {
+				return err
+			}
 			input := &failurepb.Failure{FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "paused"}}}
 			input.Message = strings.Repeat("p", size-proto.Size(input)-3)
 			if proto.Size(input) != size {
@@ -62,7 +77,7 @@ func runPausedFinal(ctx context.Context, env *Env) error {
 				want = failure.TruncateWithDepth(input, 128, 0)
 			}
 			probe.want["activity-0"] = want
-			if err := probe.checkPausedFinal(ctx, true, false); err != nil {
+			if err := probe.checkPausedFinal(ctx, true, false, 3, 2*increment); err != nil {
 				return err
 			}
 			probes = append(probes, probe)
@@ -81,7 +96,7 @@ func runPausedFinal(ctx context.Context, env *Env) error {
 		}
 		for _, probe := range pending {
 			if takeover {
-				if err := probe.checkPausedFinal(ctx, true, true); err != nil {
+				if err := probe.checkPausedFinal(ctx, true, true, 3, 2*increment); err != nil {
 					return err
 				}
 			}
@@ -91,7 +106,7 @@ func runPausedFinal(ctx context.Context, env *Env) error {
 			if err != nil {
 				return fmt.Errorf("%s unpause: %w", probe.label, err)
 			}
-			if err := probe.checkPausedFinal(ctx, false, takeover); err != nil {
+			if err := probe.checkPausedFinal(ctx, false, takeover, 3, 2*increment+1); err != nil {
 				return err
 			}
 			if err := probe.failRetryAttempt(ctx, terminal, 3, false); err != nil {
@@ -107,7 +122,7 @@ func runPausedFinal(ctx context.Context, env *Env) error {
 	return nil
 }
 
-func (probe failureLimitProbe) checkPausedFinal(ctx context.Context, paused, takeover bool) error {
+func (probe failureLimitProbe) checkPausedFinal(ctx context.Context, paused, takeover bool, attempt, stamp int32) error {
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -122,15 +137,15 @@ func (probe failureLimitProbe) checkPausedFinal(ctx context.Context, paused, tak
 	state := response.GetDatabaseMutableState()
 	activity := state.GetActivityInfos()[5]
 	var want *failurepb.Failure
-	if paused {
+	if paused || attempt == 2 {
 		want = probe.want["activity-0"]
 	}
 	if state.GetNextEventId() != 6 || len(state.GetActivityInfos()) != 1 || activity.GetActivityId() != "activity-0" ||
-		activity.GetAttempt() != 3 || activity.GetRetryMaximumAttempts() != 2 || activity.GetPaused() != paused || (activity.GetPauseInfo() != nil) != paused ||
+		activity.GetAttempt() != attempt || activity.GetStamp() != stamp || activity.GetRetryMaximumAttempts() != 2 || activity.GetPaused() != paused || (activity.GetPauseInfo() != nil) != paused ||
 		activity.GetStartedEventId() != common.EmptyEventID || activity.GetStartedTime() != nil || activity.GetStartedClock() != nil || activity.GetRequestId() != "" ||
 		!proto.Equal(activity.GetRetryLastFailure(), want) {
-		return fmt.Errorf("%s paused=%t next=%d activity=%v", probe.label, paused, state.GetNextEventId(), activity)
+		return fmt.Errorf("%s paused=%t next=%d want attempt=%d stamp=%d activity=%v", probe.label, paused, state.GetNextEventId(), attempt, stamp, activity)
 	}
-	fmt.Printf("failure limit case=%s paused=%t takeover=%t attempt=3 retained=%d\n", probe.label, paused, takeover, proto.Size(want))
+	fmt.Printf("failure limit case=%s paused=%t takeover=%t attempt=%d retained=%d stamp=%d\n", probe.label, paused, takeover, attempt, proto.Size(want), activity.GetStamp())
 	return nil
 }
