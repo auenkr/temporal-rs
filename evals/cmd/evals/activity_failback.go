@@ -263,7 +263,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	id := d.GetNamespaceInfo().GetId()
 	if terminal {
-		return standaloneTerminals(ctx, active, standby, standalone, held, func(owner int, version int64) error { return move(standalone, id, owner, version) })
+		return standaloneTerminals(ctx, active, standby, standalone, id, held, func(owner int, version int64) error { return move(standalone, id, owner, version) })
 	}
 	if err := move(standalone, id, 1, 2); err != nil {
 		return err

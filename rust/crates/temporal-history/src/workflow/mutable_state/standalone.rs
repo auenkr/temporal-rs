@@ -47,6 +47,7 @@ impl MutableState {
     pub(crate) fn import_standalone(
         &mut self,
         snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
+        incremental: bool,
     ) -> Result<()> {
         if snapshot.next_event_id != self.next_event_id()
             || !snapshot.buffered_events.is_empty()
@@ -62,10 +63,17 @@ impl MutableState {
         let mut info = snapshot
             .execution_info
             .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
-        info.task_generation_shard_clock_timestamp =
-            self.execution_info.task_generation_shard_clock_timestamp;
-        info.version_histories = self.execution_info.version_histories.clone();
-        self.execution_info = Stored::new(info);
+        if incremental {
+            let batches=std::mem::take(&mut info.sub_state_machine_tombstone_batches);
+            state_sync::merge_execution_info(&mut self.execution_info,info,false);
+            self.execution_info.sub_state_machine_tombstone_batches.extend(batches);
+            self.limit_tombstones();
+        } else {
+            info.task_generation_shard_clock_timestamp =
+                self.execution_info.task_generation_shard_clock_timestamp;
+            info.version_histories = self.execution_info.version_histories.clone();
+            self.execution_info = Stored::new(info);
+        }
         self.execution_state = Stored::new(
             snapshot
                 .execution_state
@@ -85,12 +93,15 @@ impl MutableState {
             );
         }
         let info = self.standalone_info(false)?;
-        if !self.is_running()
-            || !info.eager_execution_accepted
-            || info.run_state() != PendingActivityState::Started
+        if !info.eager_execution_accepted
+            || (!incremental && info.run_state() != PendingActivityState::Started)
+            || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
             || info.attempt != 1
         {
             return Err(Error::NotPorted("expected initial eager activity snapshot"));
+        }
+        if !self.is_running() {
+            self.standalone_outcome()?;
         }
         Ok(())
     }

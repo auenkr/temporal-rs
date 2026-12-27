@@ -17,7 +17,13 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, name string, held *failoverActivity, move func(int, int64) error) error {
+func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, name,ns string, held *failoverActivity, move func(int, int64) error) error {
+	var delta *incrementalActivity
+	if standby.activityRelay!=nil {
+		var err error
+		delta,err=prepareIncremental(ctx,active,standby,name,ns,held)
+		if err!=nil{return err}
+	}
 	type trial struct {
 		issuer string
 		task   *wf.PollActivityTaskQueueResponse
@@ -29,9 +35,11 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			if err := move(1, 2); err != nil {
 				return err
 			}
+			if delta!=nil {if err:=delta.verify(ctx,standby);err!=nil{return err}}
 		}
 		for _, want := range []enums.ActivityExecutionStatus{enums.ACTIVITY_EXECUTION_STATUS_COMPLETED, enums.ACTIVITY_EXECUTION_STATUS_FAILED, enums.ACTIVITY_EXECUTION_STATUS_CANCELED} {
 			id := uuid.NewString()
+			if delta!=nil && len(trials)==0 {id=delta.barrier}
 			start, err := cell.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: held.poll.Identity, ActivityType: &common.ActivityType{Name: "terminal"}, TaskQueue: held.poll.TaskQueue, StartToCloseTimeout: durationpb.New(4 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3}, RequestEagerExecution: true})
 			t := start.GetEagerActivityTask()
 			if err != nil || t.GetActivityId() != id || t.GetActivityRunId() != start.GetRunId() || t.GetAttempt() != 1 || len(t.GetTaskToken()) == 0 {
@@ -52,6 +60,11 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 					return err
 				}); err != nil {
 					return err
+				}
+				if delta!=nil && len(trials)==1 {
+					if !standby.activityRelay.activityReplay.Load(){return fmt.Errorf("missing replay")}
+					if err:=delta.verify(ctx,standby);err!=nil{return err}
+					if err:=incrementalBeats(ctx,active,standby,name,t,held);err!=nil{return err}
 				}
 			}
 		}
@@ -137,6 +150,7 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 	if err := move(0, 11); err != nil {
 		return err
 	}
+	if delta!=nil {if err:=delta.verify(ctx,active);err!=nil{return err}}
 	for _, check := range checks {
 		if err := check(ctx, active); err != nil {
 			return err

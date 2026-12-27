@@ -20,6 +20,7 @@ import (
 func standaloneRows(ctx context.Context, db string, run uuid.UUID) (string, error) {
 	query := fmt.Sprintf(`SELECT encode(chasm_path,'hex'), encode(metadata,'hex'), encode(data,'hex')
 FROM chasm_node_maps WHERE run_id=decode('%x','hex') ORDER BY chasm_path`, run[:])
+	if os.Getenv("FAILBACK_INCREMENTAL")=="true" {query+=fmt.Sprintf(`; SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex')`,run[:])}
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", db, "-Atc", query)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	out, err := cmd.CombinedOutput()

@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+    activityRelay *gapRelay
 	adminRounds           chan *adminRound
 	mysqlFixture          bool
 	siblingCheck          func() error
@@ -340,7 +341,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	var relay *gapRelay
-	if os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
+ if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
 		if os.Getenv("REMOTE_NAMESPACE") == "true" {
 			active.adminRounds = make(chan *adminRound)
 		}
@@ -354,6 +355,7 @@ func globalRestore() (err error) {
 		}
 		defer stop()
 		standby.relayAddress = address
+		if os.Getenv("FAILBACK_INCREMENTAL")=="true" {standby.activityRelay=relay}
 		active.address = address
 	}
 	if err := standby.start(ctx, 1000); err != nil {
