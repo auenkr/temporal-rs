@@ -1,0 +1,13 @@
+name: History activity administration
+on:
+  push:
+    branches: [t3/history-activity-administration-on]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-admin.yml', '.github/workflows/history-delete.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  activity:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      activity_admin: true

@@ -29,7 +29,15 @@ import (
 // moves between the History implementation under test and Go. Failed attempts wait for an hour, so
 // an activity task arrives only because of these requests.
 func PauseHandoff(original string) Scenario {
-	return Scenario{Name: "pause_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return pauseScenario("pause_handoff", original)
+}
+
+func ActivityAdmin(original string) Scenario {
+	return pauseScenario("history_activity_admin", original)
+}
+
+func pauseScenario(name, original string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil {
 			return err
@@ -42,6 +50,9 @@ func PauseHandoff(original string) Scenario {
 		w := pausedWorkflow{
 			resetWorkflow: resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: run.GetID(), queue: queue},
 			runID:         run.GetRunID(),
+		}
+		if name == "history_activity_admin" {
+			return w.directActivityAdmin(ctx, original)
 		}
 		if err := w.activityRequests(ctx, original); err != nil {
 			return fmt.Errorf("activity: %w", err)
