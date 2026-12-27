@@ -22,3 +22,23 @@ the lease and reloads once. The probe compares the final status to Go's
 conversion of the sentinel. It does not inject a genuinely divergent cache.
 The stale stamp error also carries the activity ID, type and current stamp.
 These are source-derived expectations pending Actions evidence.
+
+## First-response follow-up
+
+Run `52060282331`, job `160971478940`, failed the compound first-response
+assertion on `03f2c4a0`. The supplied response shows event 5 without a task
+ID. The excerpt alone does not identify the leg or show the expected event.
+Do not treat it as a paired pass or a confirmed Go failure.
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` returns the scheduled
+event from `GetActivityScheduledEvent`. `ApplyActivityTaskScheduledEvent`
+caches a pointer; `historybuilder/event_store.go` assigns task IDs in place.
+Rust's `ShardContext::cache_event` clones the event before `history.finish`
+assigns task IDs to the outgoing batches. A warm read can therefore return
+zero while durable history and a cold Go owner see the assigned ID.
+
+Branch `t3/history-activity-start-oracle` refreshes only active scheduled
+activity cache entries from finalized batches. It still checks exact full
+event equality and replay before and after takeover. A mismatch now reports
+both IDs and both events separately from the other first-response fields.
+The rerun must establish whether this accounts for the observed failure.
