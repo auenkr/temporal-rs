@@ -24,6 +24,7 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	clear := strings.HasSuffix(outcome, "-clear")
 	success := strings.HasPrefix(outcome, "reset-success-")
 	canceling := strings.HasPrefix(outcome, "reset-cancel-")
+	timeout := strings.HasPrefix(outcome, "reset-timeout-")
 	client := cell.workflow
 	db := &workerCluster{restoreCluster: cell}
 	run := uuid.MustParse(first.ActivityRunId)
@@ -196,17 +197,31 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	cause := &failure.Failure{Message: "yield reset", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Yield"}}}
 	yield := &wf.RespondActivityTaskFailedRequest{Namespace: req.Namespace, TaskToken: first.TaskToken, Identity: req.Identity, Failure: cause}
 	before := time.Now()
-	if _, err := client.RespondActivityTaskFailed(ctx, yield); err != nil {
-		return fmt.Errorf("yield reset: %w", err)
-	}
-	ack := time.Now()
+	var ack time.Time
 	if clear {
 		latest = nil
 	}
-	if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_SCHEDULED); err != nil {
-		return err
+	if timeout {
+		before = first.StartedTime.AsTime().Add(req.StartToCloseTimeout.AsDuration())
+		if !time.Now().Before(before) {
+			return fmt.Errorf("missed original attempt deadline %s", before)
+		}
+		ack = before.Add(20 * time.Second)
+		fmt.Printf("waiting for natural reset timeout due=%s\n", before)
+	} else {
+		if _, err := client.RespondActivityTaskFailed(ctx, yield); err != nil {
+			return fmt.Errorf("yield reset: %w", err)
+		}
+		ack = time.Now()
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_SCHEDULED); err != nil {
+			return err
+		}
 	}
-	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	deadline := ack.Add(30 * time.Second)
+	if timeout {
+		deadline = ack
+	}
+	wait, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	fresh, err := client.PollActivityTaskQueue(wait, poll)
 	if err != nil {
@@ -220,6 +235,17 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if err := checkAttempt(ctx, db, run, dispatch, 1, 2, 2); err != nil {
 		return err
 	}
+	if timeout {
+		info, err := client.DescribeActivityExecution(ctx, desc)
+		want := &failure.Failure{Message: "activity StartToClose timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_START_TO_CLOSE}}}
+		if err != nil || !proto.Equal(info.GetInfo().GetLastFailure(), want) || !info.GetInfo().GetLastAttemptCompleteTime().AsTime().Equal(dispatch) || (!clear && !info.GetInfo().GetLastHeartbeatTime().AsTime().Equal(checkpoint)) {
+			return fmt.Errorf("natural reset timeout state %v: %v", info, err)
+		}
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
+			return err
+		}
+		fmt.Printf("natural timeout due=%s dispatch=%s pickup=%s\n", before, dispatch, fresh.StartedTime.AsTime())
+	}
 	rows, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
@@ -227,7 +253,11 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if _, err := client.RespondActivityTaskFailed(ctx, yield); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 		return fmt.Errorf("old token after reset: %v", err)
 	}
-	if err := quietRetry(ctx, client, poll, time.Until(ack.Add(req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second))); err != nil {
+	window := time.Until(ack.Add(req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second))
+	if timeout {
+		window = 5 * time.Second
+	}
+	if err := quietRetry(ctx, client, poll, window); err != nil {
 		return err
 	}
 	after, err := standaloneRows(ctx, "global_active", run)
@@ -240,6 +270,14 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	closed, err := client.DescribeActivityExecution(ctx, desc)
 	if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(closed.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("replacement completion %v: %v", closed, err)
+	}
+	if timeout {
+		if err := quietRetry(ctx, client, poll, time.Until(dispatch.Add(req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second))); err != nil {
+			return err
+		}
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_UNSPECIFIED); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("running reset clear=%t dispatch=%s no duplicate through %s\n", clear, dispatch, time.Now())
 	return nil

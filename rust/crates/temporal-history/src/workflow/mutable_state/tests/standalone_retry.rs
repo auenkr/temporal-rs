@@ -8,7 +8,7 @@ use temporal_proto::temporal::api::failure::v1::{
 use temporal_proto::temporal::api::workflowservice::v1::StartActivityExecutionRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
-fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+fn eager_attempt(timeout: Duration) -> (MutableState, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
     let mut state = MutableState::new(
         shard.clone(),
@@ -23,6 +23,7 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
             request_id: "start".into(),
             request_eager_execution: true,
             schedule_to_close_timeout: Some(to_proto_duration(timeout)),
+            start_to_close_timeout: Some(to_proto_duration(Duration::MINUTE)),
             retry_policy: Some(RetryPolicy {
                 initial_interval: Some(to_proto_duration(Duration::SECOND)),
                 maximum_interval: Some(to_proto_duration(Duration::SECOND)),
@@ -32,6 +33,29 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
             ..Default::default()
         })
         .unwrap();
+    (state, shard)
+}
+
+#[test]
+fn pending_reset_uses_original_attempt_deadline_once() {
+    let (mut state, shard) = eager_attempt(Duration::HOUR);
+    shard.seconds.store(15, Ordering::SeqCst);
+    state
+        .apply_standalone(&Token::default(), Update::Reset(Default::default()))
+        .unwrap();
+    let due = NOW + chrono::Duration::minutes(1);
+    assert!(!state.expire_standalone(NOW).unwrap());
+    assert!(state.expire_standalone(due).is_err());
+    shard.seconds.store(60, Ordering::SeqCst);
+    assert!(state.expire_standalone(due).unwrap());
+    assert!(!state.expire_standalone(due).unwrap());
+    assert!(state.standalone_valid(2).unwrap());
+    assert_eq!(state.standalone_info(false).unwrap().attempt, 1);
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+}
+
+fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
+    let (mut state, shard) = eager_attempt(timeout);
     let failure = Failure {
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo {

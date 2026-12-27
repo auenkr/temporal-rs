@@ -377,18 +377,30 @@ impl MutableState {
         Ok(())
     }
 
+    fn clear_standalone_attempt_timers(&mut self) {
+        if let Some(Attributes::ComponentAttributes(attrs)) = self
+            .chasm_nodes
+            .get_mut("")
+            .and_then(|node| node.metadata.attributes.as_mut())
+        {
+            attrs
+                .pure_tasks
+                .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
+        }
+    }
+
     pub(crate) fn expire_standalone(&mut self, fire: Time) -> Result<bool> {
         if !self.is_running() {
             return Ok(false);
         }
         let root: a::ActivityState = self.activity_data("")?;
-        if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
-            || !root.eager_execution_accepted
-            || !root
+        let reset = root.status() == Phase::ResetRequested;
+        let terminal_timer = matches!(root.status(), Phase::Started | Phase::CancelRequested)
+            && root
                 .retry_policy
                 .as_ref()
-                .is_some_and(|policy| policy.maximum_attempts == 1)
-        {
+                .is_some_and(|policy| policy.maximum_attempts == 1);
+        if !root.eager_execution_accepted || !(reset || terminal_timer) {
             return Ok(false);
         }
         let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
@@ -648,6 +660,22 @@ impl MutableState {
                     .into());
                 }
                 if root.status() == Phase::Started && !req.restore_original_options {
+                    if root.eager_execution_accepted
+                        && attempt.started_time.is_some()
+                        && attempt.complete_time.is_none()
+                        && !matches!(
+                            self.chasm_nodes[""].metadata.attributes.as_ref(),
+                            Some(Attributes::ComponentAttributes(attrs))
+                                if attrs.pure_tasks.iter().any(|task| task.type_id == start_timer())
+                        )
+                    {
+                        self.schedule_standalone_timer(
+                            start_timer(),
+                            time_value(attempt.started_time.as_ref()),
+                            root.start_to_close_timeout,
+                            attempt.stamp,
+                        )?;
+                    }
                     root.status = Phase::ResetRequested as i32;
                     root.reset_should_clear_heartbeat = req.reset_heartbeat;
                     if !req.request_id.is_empty() {
@@ -788,14 +816,31 @@ impl MutableState {
                 (Phase::Canceled, attempt.last_worker_identity.clone())
             }
             Update::Timeout(kind) => {
+                let reset = root.status() == Phase::ResetRequested;
                 let failure = Failure {
                     message: format!("activity {} timeout", kind.go_name()),
                     failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                         timeout_type: kind as i32,
-                        last_heartbeat_details: self.standalone_info(true)?.heartbeat_details,
+                        last_heartbeat_details: if reset {
+                            None
+                        } else {
+                            self.standalone_info(true)?.heartbeat_details
+                        },
                     })),
                     ..Default::default()
                 };
+                if reset {
+                    let identity = attempt.last_worker_identity.clone();
+                    self.schedule_standalone_retry(
+                        root,
+                        attempt,
+                        failure,
+                        identity,
+                        Duration::ZERO,
+                        time_value(now.as_ref()),
+                    )?;
+                    return Ok(WriteResult::Applied);
+                }
                 let policy = root
                     .retry_policy
                     .as_ref()
@@ -865,15 +910,7 @@ impl MutableState {
         root.status = phase as i32;
         attempt.last_worker_identity = identity;
         self.activity_node("", Some(archetype()), &root);
-        if let Some(Attributes::ComponentAttributes(attrs)) = self
-            .chasm_nodes
-            .get_mut("")
-            .and_then(|node| node.metadata.attributes.as_mut())
-        {
-            attrs
-                .pure_tasks
-                .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
-        }
+        self.clear_standalone_attempt_timers();
         self.activity_node("LastAttempt", None, &attempt);
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
