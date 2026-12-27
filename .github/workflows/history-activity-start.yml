@@ -1,0 +1,19 @@
+name: History activity start race
+on:
+  push:
+    branches: [t3/history-activity-start-race]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-start.yml', '.github/workflows/evals.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_activity_start
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'
