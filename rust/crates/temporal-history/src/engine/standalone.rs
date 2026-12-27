@@ -367,10 +367,55 @@ impl WorkflowApi {
         &self,
         namespace: &str,
         query: wf::DescribeActivityExecutionRequest,
+        deadline: Option<crate::time::Time>,
     ) -> Result<wf::DescribeActivityExecutionResponse> {
+        use temporal_chasm::component_ref::ComponentRef;
+        use temporal_dynamicconfig::keys::activity::{LONG_POLL_BUFFER, LONG_POLL_TIMEOUT};
+
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
-        let mut lease = self.any_run(&shard, &key, archetype()).await?;
+        let mut lease = if query.long_poll_token.is_empty() {
+            self.any_run(&shard, &key, archetype()).await?
+        } else {
+            let token = ComponentRef::deserialize(&query.long_poll_token)
+                .map_err(|_| Error::invalid_argument("invalid long poll token"))?;
+            let timeout = LONG_POLL_TIMEOUT.get(&self.dynamic).value(&query.namespace);
+            let buffer = LONG_POLL_BUFFER.get(&self.dynamic).value(&query.namespace);
+            let budget = deadline.map_or(timeout, |end| {
+                timeout.min(crate::time::sub(end, chrono::Utc::now()) - buffer)
+            });
+            let wait = async {
+                loop {
+                    let mut lease = self.any_run(&shard, &key, archetype()).await?;
+                    let state = lease.state().expect("loaded");
+                    let current = state.standalone_reference();
+                    if token.key != current.key {
+                        lease.release()?;
+                        return Err(Error::invalid_argument(
+                            "long poll token does not match execution",
+                        ));
+                    }
+                    match temporal_chasm::transition_history::compare(
+                        token.execution_last_update.as_ref(),
+                        current.execution_last_update.as_ref(),
+                    ) {
+                        std::cmp::Ordering::Less => return Ok(lease),
+                        std::cmp::Ordering::Greater => {
+                            return Err(Error::unavailable("stale state, please retry"));
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let mut watch = self.cache.notifier.watch(state.workflow_key());
+                            lease.release()?;
+                            watch.next().await;
+                        }
+                    }
+                }
+            };
+            match tokio::time::timeout(budget.to_std(), wait).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(Default::default()),
+            }
+        };
         let state = lease.state().expect("loaded");
         let mut info = state.standalone_info(query.include_heartbeat_details)?;
         let long_poll_token = state.standalone_reference().serialize().into();
@@ -384,6 +429,7 @@ impl WorkflowApi {
         };
         lease.release()?;
         Ok(wf::DescribeActivityExecutionResponse {
+            run_id: info.run_id.clone(),
             long_poll_token,
             info: Some(info),
             outcome,
