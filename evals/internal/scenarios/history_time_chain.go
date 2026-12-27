@@ -113,9 +113,19 @@ func (w *HistoryTimeWrites) chains(ctx context.Context, e *Env, create bool) err
 			}
 			start := events[0].GetWorkflowExecutionStartedEventAttributes()
 			prop := start.GetTimeSkippingStatePropagation()
-            expectedCount:=int32(1)
-            if part==1 {expectedCount=3;if id=="retry"{expectedCount=4;if start.GetAttempt()!=2 || start.GetFirstWorkflowTaskBackoff().AsDuration()!=3*time.Minute || len(events)<2 || !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetTargetTime().AsTime().Equal(events[0].EventTime.AsTime().Add(3*time.Minute)){return fmt.Errorf("retry backoff %v",events)}}}
-            if start.GetFirstExecutionRunId()!=w.runs[id] || !start.GetTimeSkippingConfig().GetEnabled() || !proto.Equal(start.GetTimeSkippingConfig().GetFastForwardConfig(),ts.GetConfig().GetFastForwardConfig()){return fmt.Errorf("chain start %v",start)}
+			expectedCount := int32(1)
+			if part == 1 {
+				expectedCount = 3
+				if id == "retry" {
+					expectedCount = 4
+					if start.GetAttempt() != 2 || start.GetFirstWorkflowTaskBackoff().AsDuration() != 3*time.Minute || len(events) < 2 || !events[1].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetTargetTime().AsTime().Equal(events[0].EventTime.AsTime().Add(3*time.Minute)) {
+						return fmt.Errorf("retry backoff %v", events)
+					}
+				}
+			}
+			if start.GetFirstExecutionRunId() != w.runs[id] || !start.GetTimeSkippingConfig().GetEnabled() || !proto.Equal(start.GetTimeSkippingConfig().GetFastForwardConfig(), ts.GetConfig().GetFastForwardConfig()) {
+				return fmt.Errorf("chain start %v", start)
+			}
 			if part == 1 && (start.GetContinuedExecutionRunId() != w.runs[id] || prop.GetInitialSkipCount() != count || prop.GetInitialSkippedDuration().AsDuration() != total || !proto.Equal(prop.GetFastForwardTargetTime(), target.TargetTime)) {
 				return fmt.Errorf("%s propagation %v", id, start)
 			}
@@ -136,14 +146,18 @@ func (w *HistoryTimeWrites) chains(ctx context.Context, e *Env, create bool) err
 					fires++
 				}
 				if a := ev.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes(); a != nil {
-					if timer!=0 && fires==0 && !a.GetTargetTime().AsTime().Equal(due){return fmt.Errorf("timer skip %v",ev)}
-                    if fires==1 && (!a.DisabledAfterFastForward || !proto.Equal(a.TargetTime,target.TargetTime)){return fmt.Errorf("final skip %v",ev)}
-                    count++
+					if timer != 0 && fires == 0 && !a.GetTargetTime().AsTime().Equal(due) {
+						return fmt.Errorf("timer skip %v", ev)
+					}
+					if fires == 1 && (!a.DisabledAfterFastForward || !proto.Equal(a.TargetTime, target.TargetTime)) {
+						return fmt.Errorf("final skip %v", ev)
+					}
+					count++
 					total += a.TargetTime.AsTime().Sub(ev.EventTime.AsTime())
 				}
 			}
 			fmt.Println("TIME_CHAIN", id, part, count, types)
-			if count!=expectedCount || fires != 1 || total != ts.AccumulatedSkippedDuration.AsDuration() || count != ts.SessionSkipCount {
+			if count != expectedCount || fires != 1 || total != ts.AccumulatedSkippedDuration.AsDuration() || count != ts.SessionSkipCount {
 				return fmt.Errorf("%s timer/count/offset mismatch %v", id, ts)
 			}
 			if part == 0 {

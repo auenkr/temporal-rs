@@ -21,6 +21,14 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
     address := ""
     if p.Addr != nil { address = p.Addr.String() }
     row := map[string]string{"scenario":string(window), "caller":c.caller, "method":method, "peer":address, "code":status.Code(err).String(), "message":status.Convert(err).Message()}
+    if string(window) == "history_time_write" {
+        switch req := args.(type) {
+        case *StartWorkflowExecutionRequest:
+            row["workflow"] = req.GetStartRequest().GetWorkflowId()
+        case *PollWorkflowExecutionTimeSkippingRequest:
+            row["workflow"] = req.GetRequest().GetWorkflowExecution().GetWorkflowId()
+        }
+    }
     f, e := os.OpenFile(c.dir+"/calls.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
     if e != nil { panic(e) }
     if e = json.NewEncoder(f).Encode(row); e != nil { panic(e) }

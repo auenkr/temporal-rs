@@ -3,7 +3,8 @@
 use temporal_common::backoff::cron;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;
 use temporal_proto::temporal::api::common::v1::{
-    Link, Payloads, RetryPolicy, TimeSkippingStatePropagation, WorkerVersionStamp, WorkflowExecution, WorkflowType,
+    Link, Payloads, RetryPolicy, TimeSkippingStatePropagation, WorkerVersionStamp,
+    WorkflowExecution, WorkflowType,
 };
 use temporal_proto::temporal::api::deployment::v1::{
     InheritedAutoUpgradeInfo, WorkerDeploymentVersion,
@@ -418,7 +419,10 @@ impl MutableState {
         let info = &self.execution_info;
         let has_timeout = from_proto_duration(workflow_task_timeout.as_ref()) != Duration::ZERO;
         FrontendStartRequest {
-            time_skipping_config: info.time_skipping_info.as_ref().and_then(|ts| ts.config.clone()),
+            time_skipping_config: info
+                .time_skipping_info
+                .as_ref()
+                .and_then(|ts| ts.config.clone()),
             request_id,
             namespace: self.namespace.name().to_owned(),
             workflow_id: info.workflow_id.clone(),
@@ -471,10 +475,15 @@ impl MutableState {
             namespace_id: self.namespace.id().to_owned(),
             parent_execution_info: parent,
             root_execution_info: root,
-            time_skipping_state_propagation:info.time_skipping_info.as_ref().map(|ts|TimeSkippingStatePropagation{
-                initial_skipped_duration:Some(to_proto_duration(self.skipped())),
-                initial_skip_count:ts.session_skip_count,
-                fast_forward_target_time:ts.fast_forward_info.as_ref().and_then(|ff|ff.target_time),
+            time_skipping_state_propagation: info.time_skipping_info.as_ref().map(|ts| {
+                TimeSkippingStatePropagation {
+                    initial_skipped_duration: Some(to_proto_duration(self.skipped())),
+                    initial_skip_count: ts.session_skip_count,
+                    fast_forward_target_time: ts
+                        .fast_forward_info
+                        .as_ref()
+                        .and_then(|ff| ff.target_time),
+                }
             }),
             continue_as_new_initiator: initiator as i32,
             attempt: if is_retry { info.attempt + 1 } else { 1 },

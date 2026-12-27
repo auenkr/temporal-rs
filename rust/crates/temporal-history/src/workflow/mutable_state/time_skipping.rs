@@ -2,7 +2,7 @@
 use super::*;
 use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration, sub};
-use temporal_proto::temporal::api::common::v1::{TimeSkippingConfig,TimeSkippingStatePropagation};
+use temporal_proto::temporal::api::common::v1::{TimeSkippingConfig, TimeSkippingStatePropagation};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
 use temporal_proto::temporal::server::api::persistence::v1::{FastForwardInfo, TimeSkippingInfo};
 
@@ -32,7 +32,11 @@ impl MutableState {
         }
     }
 
-    pub(super) fn start_skipping(&mut self, config: &TimeSkippingConfig,propagated:Option<&TimeSkippingStatePropagation>) -> Result<()> {
+    pub(super) fn start_skipping(
+        &mut self,
+        config: &TimeSkippingConfig,
+        propagated: Option<&TimeSkippingStatePropagation>,
+    ) -> Result<()> {
         let ff = config
             .fast_forward_config
             .as_ref()
@@ -49,18 +53,34 @@ impl MutableState {
             return Err(Error::NotPorted("unsupported time skipping configuration"));
         }
         // The successor's start time is already virtual. Only the shard clock needs the offset.
-        let initial=propagated.and_then(|p|p.initial_skipped_duration);
-        let count=propagated.map_or(0,|p|p.initial_skip_count);
-        let offset=from_proto_duration(initial.as_ref());
-        if !(Duration::ZERO..=self.settings.max_skip).contains(&offset) || !(0..=config.max_session_skip_count).contains(&count) || (config.enabled && count==config.max_session_skip_count) || (propagated.is_some() && initial.is_none()){return Err(Error::NotPorted("invalid inherited time skipping state"))}
-        let now=add(self.now(),offset);
-        let target=match propagated {None=>add(now,duration), Some(p)=>time_value(Some(p.fast_forward_target_time.as_ref().ok_or(Error::NotPorted("missing inherited target"))?))};
-        let reached=target<=now;
-        let mut config=config.clone();config.enabled &= !reached;
+        let initial = propagated.and_then(|p| p.initial_skipped_duration);
+        let count = propagated.map_or(0, |p| p.initial_skip_count);
+        let offset = from_proto_duration(initial.as_ref());
+        if !(Duration::ZERO..=self.settings.max_skip).contains(&offset)
+            || !(0..=config.max_session_skip_count).contains(&count)
+            || (config.enabled && count == config.max_session_skip_count)
+            || (propagated.is_some() && initial.is_none())
+        {
+            return Err(Error::NotPorted("invalid inherited time skipping state"));
+        }
+        let now = add(self.now(), offset);
+        let target = match propagated {
+            None => add(now, duration),
+            Some(p) => time_value(Some(
+                p.fast_forward_target_time
+                    .as_ref()
+                    .ok_or(Error::NotPorted("missing inherited target"))?,
+            )),
+        };
+        let reached = target <= now;
+        let mut config = config.clone();
+        config.enabled &= !reached;
         let stamp = self.skip_stamp();
         self.execution_info.time_skipping_info = Some(TimeSkippingInfo {
             config: Some(config.clone()),
-            initial_skipped_duration:initial,accumulated_skipped_duration:initial,session_skip_count:count,
+            initial_skipped_duration: initial,
+            accumulated_skipped_duration: initial,
+            session_skip_count: count,
             fast_forward_info: Some(FastForwardInfo {
                 target_time: Some(to_proto_timestamp(target)),
                 has_reached: reached,
@@ -70,7 +90,9 @@ impl MutableState {
             ..Default::default()
         });
         self.restore_clock();
-        if config.enabled {self.schedule_forward(target);}
+        if config.enabled {
+            self.schedule_forward(target);
+        }
         Ok(())
     }
 
@@ -141,15 +163,16 @@ impl MutableState {
                 "external work or pause during time skipping",
             ));
         }
-        if !ts.config.as_ref().is_some_and(|c| c.enabled)
-            || self.has_pending_workflow_task()
-
-        {
+        if !ts.config.as_ref().is_some_and(|c| c.enabled) || self.has_pending_workflow_task() {
             return Ok(());
         }
-        let backoff=if self.had_or_has_workflow_task(){None}else{
-            let execution=time_value(self.execution_info.execution_time.as_ref());
-            if execution<=time_value(self.execution_info.start_time.as_ref()){return Ok(())}
+        let backoff = if self.had_or_has_workflow_task() {
+            None
+        } else {
+            let execution = time_value(self.execution_info.execution_time.as_ref());
+            if execution <= time_value(self.execution_info.start_time.as_ref()) {
+                return Ok(());
+            }
             Some(execution)
         };
         let budget = time_value(
@@ -194,15 +217,29 @@ impl MutableState {
         {
             self.pending.set_timer_status(&id, 0)?;
         }
-        if let Some(at)=backoff {
-            let backoff_type=if self.execution_info.attempt>1 {WorkflowBackoffType::Retry}else{WorkflowBackoffType::DelayStart};
-            self.add_task(self.new_task(at,TaskKind::WorkflowBackoff{version:self.current_version(),backoff_type}));
+        if let Some(at) = backoff {
+            let backoff_type = if self.execution_info.attempt > 1 {
+                WorkflowBackoffType::Retry
+            } else {
+                WorkflowBackoffType::DelayStart
+            };
+            self.add_task(self.new_task(
+                at,
+                TaskKind::WorkflowBackoff {
+                    version: self.current_version(),
+                    backoff_type,
+                },
+            ));
         }
         if let Some(end) = expiration {
             self.add_task(self.new_task(
                 end,
                 TaskKind::WorkflowRunTimeout {
-                    version: if backoff.is_some(){self.current_version()}else{self.start_version()?},
+                    version: if backoff.is_some() {
+                        self.current_version()
+                    } else {
+                        self.start_version()?
+                    },
                 },
             ));
         }

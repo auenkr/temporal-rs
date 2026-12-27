@@ -50,15 +50,8 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history
-          gofmt -w ../evals/internal/scenarios/history_time*.go
-          (cd .. && git diff > "$RUNNER_TEMP/format.patch")
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: formatting
-          path: ${{ runner.temp }}/format.patch
-      - working-directory: rust
-        run: |
+          cargo fmt -p temporal-history -p temporal-server --check
+          test -z "$(gofmt -l ../evals/internal/scenarios/history_time*.go ../evals/internal/scenarios/history_baseline.go ../evals/internal/scenarios/workflows.go ../evals/cmd/evals/main.go)"
           cargo build --locked -p temporal-server
           cargo test --locked -p temporal-history --lib
       - working-directory: go
@@ -101,7 +94,13 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
-            jq -se 'map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK")) | (map(select(.method|endswith("/StartWorkflowExecution")))|length)==4 and (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")))|length)>=4' "$RESULTS/history-peers/$side/calls.jsonl"
+            jq -se '
+              ["continue", "retry", "timerWorkflow", "waitWorkflow"] as $ids |
+              map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK") |
+                  select(.workflow as $id | $ids | index($id))) |
+              (map(select(.method|endswith("/StartWorkflowExecution")) | .workflow) | sort)==$ids and
+              (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")) | .workflow) | unique)==$ids
+            ' "$RESULTS/history-peers/$side/calls.jsonl"
             grep -E '^TIME_(WRITE|CHAIN) ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
             test "$(wc -l < "$RESULTS/$side.txt")" = 18
           done

@@ -881,8 +881,13 @@ fn check_ported(
         if settings.time_skipping_enabled
             && !namespace.is_global()
             && !info.first_execution_run_id.is_empty()
-            && (ts.initial_skipped_duration.is_some()==(info.first_execution_run_id!=record.execution_state.run_id))
-            && (Duration::ZERO..=crate::time::from_proto_duration(ts.accumulated_skipped_duration.as_ref())).contains(&crate::time::from_proto_duration(ts.initial_skipped_duration.as_ref()))
+            && (ts.initial_skipped_duration.is_some()
+                == (info.first_execution_run_id != record.execution_state.run_id))
+            && (Duration::ZERO
+                ..=crate::time::from_proto_duration(ts.accumulated_skipped_duration.as_ref()))
+                .contains(&crate::time::from_proto_duration(
+                    ts.initial_skipped_duration.as_ref(),
+                ))
             && ts.config.as_ref().is_some_and(|c| {
                 c.max_session_skip_count > 0
                     && c.fast_forward_config.as_ref().is_some_and(|f| {
@@ -904,7 +909,7 @@ fn check_ported(
                 ts.accumulated_skipped_duration.as_ref(),
             ))
             && info.cron_schedule.is_empty()
-            && (!info.has_retry_policy || info.retry_maximum_attempts>0)
+            && (!info.has_retry_policy || info.retry_maximum_attempts > 0)
             && info.parent_workflow_id.is_empty()
             && info.sub_state_machines_by_type.is_empty()
             && record.activity_infos.is_empty()
