@@ -36,8 +36,7 @@ use temporal_proto::temporal::server::{
     api::{
         persistence::v1::{
             ChasmComponentAttributes, ChasmNodeMetadata, ChasmVisibilityData,
-            chasm_component_attributes::Task as PureTask,
-            chasm_node_metadata::Attributes,
+            chasm_component_attributes::Task as PureTask, chasm_node_metadata::Attributes,
         },
         token::v1::Task as Token,
     },
@@ -224,7 +223,11 @@ impl MutableState {
                 schedule_time: now,
                 first_attempt_started_time: now.filter(|_| eager),
                 eager_execution_accepted: eager,
-                status: if eager { Phase::Started } else { Phase::Scheduled } as i32,
+                status: if eager {
+                    Phase::Started
+                } else {
+                    Phase::Scheduled
+                } as i32,
                 schedule_to_close_timeout: start.schedule_to_close_timeout,
                 schedule_to_start_timeout: start.schedule_to_start_timeout,
                 start_to_close_timeout: start.start_to_close_timeout,
@@ -244,7 +247,11 @@ impl MutableState {
                 started_stamp: i32::from(eager),
                 started_time: now.filter(|_| eager),
                 dispatch_time: now,
-                start_request_id: if eager { start.request_id } else { String::new() },
+                start_request_id: if eager {
+                    start.request_id
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             },
         );
@@ -277,9 +284,18 @@ impl MutableState {
             self.enqueue_standalone_dispatch(1, false)?;
             return Ok(None);
         }
-        if start.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1) {
+        if start
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| policy.maximum_attempts == 1)
+        {
             let started = time_value(now.as_ref());
-            self.schedule_standalone_timer(start_timer(), started, start.start_to_close_timeout, 1)?;
+            self.schedule_standalone_timer(
+                start_timer(),
+                started,
+                start.start_to_close_timeout,
+                1,
+            )?;
             self.schedule_standalone_timer(heartbeat_timer(), started, start.heartbeat_timeout, 1)?;
         }
         Ok(Some(wf::PollActivityTaskQueueResponse {
@@ -363,7 +379,10 @@ impl MutableState {
         let root: a::ActivityState = self.activity_data("")?;
         if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
             || !root.eager_execution_accepted
-            || !root.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1)
+            || !root
+                .retry_policy
+                .as_ref()
+                .is_some_and(|policy| policy.maximum_attempts == 1)
         {
             return Ok(false);
         }
@@ -392,7 +411,10 @@ impl MutableState {
             } else {
                 continue;
             };
-            if stamp != attempt.stamp || attempt.started_time.is_none() || attempt.complete_time.is_some() {
+            if stamp != attempt.stamp
+                || attempt.started_time.is_none()
+                || attempt.complete_time.is_some()
+            {
                 continue;
             }
             if kind == TimeoutType::Heartbeat {
@@ -476,7 +498,9 @@ impl MutableState {
             current_retry_interval: attempt.current_retry_interval.filter(|_| waiting),
             next_attempt_schedule_time: attempt.dispatch_time.filter(|_| waiting),
             last_worker_identity: attempt.last_worker_identity,
-            last_failure: attempt.last_failure_details.and_then(|details| details.failure),
+            last_failure: attempt
+                .last_failure_details
+                .and_then(|details| details.failure),
             last_started_time: attempt.started_time,
             schedule_time: root.schedule_time,
             execution_time: root.schedule_time,
@@ -568,7 +592,11 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                if root.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1) {
+                if root
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.maximum_attempts == 1)
+                {
                     self.schedule_standalone_timer(
                         heartbeat_timer(),
                         time_value(now.as_ref()),
@@ -617,10 +645,11 @@ impl MutableState {
                     RetryState::MaximumAttemptsReached
                 } as i32;
                 attempt.complete_time = now;
-                attempt.last_failure_details = Some(a::activity_attempt_state::LastFailureDetails {
-                    time: now,
-                    failure: Some(failure),
-                });
+                attempt.last_failure_details =
+                    Some(a::activity_attempt_state::LastFailureDetails {
+                        time: now,
+                        failure: Some(failure),
+                    });
                 (Phase::TimedOut, attempt.last_worker_identity.clone())
             }
             Update::Complete(output, identity) => {
@@ -632,10 +661,18 @@ impl MutableState {
                 let Some(failure) = failure else {
                     return Err(Error::NotPorted("standalone failure without details"));
                 };
-                let retry = retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()));
+                let retry =
+                    retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()));
                 outcome.retry_state = match retry {
                     Ok(delay) => {
-                        self.schedule_standalone_retry(root, attempt, *failure, identity, delay, time_value(now.as_ref()))?;
+                        self.schedule_standalone_retry(
+                            root,
+                            attempt,
+                            *failure,
+                            identity,
+                            delay,
+                            time_value(now.as_ref()),
+                        )?;
                         return Ok(WriteResult::Applied);
                     }
                     Err(reason) => reason as i32,
@@ -674,9 +711,9 @@ impl MutableState {
             .get_mut("")
             .and_then(|node| node.metadata.attributes.as_mut())
         {
-            attrs.pure_tasks.retain(|task| {
-                task.type_id != start_timer() && task.type_id != heartbeat_timer()
-            });
+            attrs
+                .pure_tasks
+                .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
         }
         self.activity_node("LastAttempt", None, &attempt);
         self.activity_node("Outcome", None, &outcome);

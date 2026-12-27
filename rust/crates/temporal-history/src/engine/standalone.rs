@@ -26,14 +26,21 @@ impl WorkflowApi {
     pub async fn prepare_standalone_dispatch(
         &self,
         task: &crate::tasks::Task,
-    ) -> Result<Option<temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest>> {
+    ) -> Result<
+        Option<temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest>,
+    > {
         let crate::tasks::TaskKind::Chasm(chasm) = &task.kind else {
             return Err(Error::internal("expected activity dispatch"));
         };
         let shard = self.shard()?;
         Self::active_namespace(&shard, &task.workflow_key.namespace_id).await?;
-        let mut lease = self.any_run(&shard, &task.workflow_key, archetype()).await?;
-        let request = lease.state().expect("loaded").standalone_dispatch(&chasm.info)?;
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
+        let request = lease
+            .state()
+            .expect("loaded")
+            .standalone_dispatch(&chasm.info)?;
         lease.release()?;
         Ok(request)
     }
@@ -263,8 +270,13 @@ impl WorkflowApi {
             || start
                 .start_delay
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-            || (start.heartbeat_timeout.is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-                && !start.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1))
+            || (start
+                .heartbeat_timeout
+                .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
+                && !start
+                    .retry_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.maximum_attempts == 1))
         {
             return Err(Error::NotPorted(
                 "standalone activity requires immediate dispatch without callbacks, links or retryable heartbeat timers",
@@ -386,7 +398,9 @@ impl WorkflowApi {
         let ns = Self::active_namespace(&shard, &key.namespace_id).await?;
         let state = lease.state().expect("loaded");
         if state.last_write_version()? > ns.failover_version() {
-            return Err(Error::unavailable("standalone timer ahead of namespace ownership"));
+            return Err(Error::unavailable(
+                "standalone timer ahead of namespace ownership",
+            ));
         }
         if !(state.dispatch_standalone_retry(task.visibility_time)?
             || state.expire_standalone(task.visibility_time)?)
