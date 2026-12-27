@@ -27,6 +27,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type snapshotStartOverride struct {
+	runID    string
+	previous string
+}
+
 func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || relay == nil || len(standby.peers) != 2 {
 		return fmt.Errorf("requires isolated Actions standby")
@@ -291,6 +296,123 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if relay.stateReads.Load() != baseReads+chainReads {
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
+	var afterFailover []func() error
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner"} {
+		chain, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
+		if err != nil {
+			return err
+		}
+		root, owner := chain[0], chain[2]
+		root.state, err = read(ctx, source, root.run)
+		if err != nil {
+			return err
+		}
+		seed := func() error {
+			if test == "competing" || test == "new-owner" {
+				req := smokeStartRequest(name)
+				req.WorkflowId = root.run.WorkflowId
+				started, err := active.workflow.StartWorkflowExecution(ctx, req)
+				if err != nil {
+					return err
+				}
+				owner = &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}}
+				if err := closeRun(owner.run); err != nil {
+					return err
+				}
+				owner.events, err = fullLocalHistory(local, active.workflow, name, owner.run)
+				if err != nil {
+					return err
+				}
+			}
+			state, err := read(ctx, source, owner.run)
+			if err != nil {
+				return err
+			}
+			if test == "disagreement" {
+				relay.alterStart.Store(&snapshotStartOverride{runID: owner.run.RunId, previous: first.RunId})
+				defer relay.alterStart.Store(nil)
+				owner.events.Events[0].GetWorkflowExecutionStartedEventAttributes().ContinuedExecutionRunId = first.RunId
+			}
+			if err := send(state); err != nil {
+				return fmt.Errorf("%s seed: %w", test, err)
+			}
+			return verify(owner.run, owner.events, 1)
+		}
+		if test != "new-owner" {
+			if err := seed(); err != nil {
+				return err
+			}
+		}
+		probe := func() error {
+			if test == "new-owner" {
+				if err := seed(); err != nil {
+					return err
+				}
+			}
+			superseded[root.run.RunId] = true
+			original, err := read(ctx, target, owner.run)
+			if err != nil {
+				return err
+			}
+			wantVersion := int64(1)
+			if test == "new-owner" {
+				wantVersion = 11
+			}
+			if root.events.Events[0].Version != 1 || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
+				return fmt.Errorf("%s invalid versions or middle link", test)
+			}
+			check := func() error {
+				current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: root.run.WorkflowId}})
+				if err != nil || !proto.Equal(current.GetExecution(), owner.run) {
+					return fmt.Errorf("%s owner changed: %v %v", test, current.GetExecution(), err)
+				}
+				if err := verify(owner.run, owner.events, 1); err != nil {
+					return err
+				}
+				stored, err := read(ctx, target, owner.run)
+				if err != nil || !proto.Equal(stored.GetExecutionInfo().GetVersionHistories(), original.ExecutionInfo.VersionHistories) || stored.ExecutionInfo.LastRunningClock != original.ExecutionInfo.LastRunningClock {
+					return fmt.Errorf("%s changed current branch or clock: %v", test, err)
+				}
+				parked, err := read(ctx, target, root.run)
+				if err != nil || parked.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId || parked.ExecutionState.State != root.state.ExecutionState.State {
+					return fmt.Errorf("%s changed non-current root: %v", test, err)
+				}
+				if _, err := read(ctx, target, chain[1].run); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("%s unexpected middle: %v", test, err)
+				}
+				return verify(root.run, root.events, 1)
+			}
+			before := relay.stateReads.Load()
+			if err := send(root.state); err != nil {
+				return fmt.Errorf("%s initial delivery: %w", test, err)
+			}
+			replay := func() error {
+				if err := check(); err != nil {
+					return err
+				}
+				reads := relay.stateReads.Load()
+				if err := send(root.state); err != nil {
+					return err
+				}
+				if relay.stateReads.Load() != reads {
+					return fmt.Errorf("%s duplicate refetch", test)
+				}
+				fmt.Printf("safety %s root=%d owner=%d current=%s\n", test, root.events.Events[0].Version, owner.events.Events[0].Version, owner.run.RunId)
+				return check()
+			}
+			if relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("%s expected one root fetch", test)
+			}
+			takeover = append(takeover, replay)
+			return replay()
+		}
+		if test == "new-owner" || test == "stale" {
+			afterFailover = append(afterFailover, probe)
+		} else if err := probe(); err != nil {
+			return err
+		}
+	}
+	beforeFork := relay.stateReads.Load()
 	fork, err := start()
 	if err != nil {
 		return err
@@ -362,8 +484,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	if relay.stateReads.Load() != baseReads+chainReads+1 {
+	if relay.stateReads.Load() != beforeFork+1 {
 		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
+	}
+	for _, probe := range afterFailover {
+		if err := probe(); err != nil {
+			return err
+		}
 	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
 		return err

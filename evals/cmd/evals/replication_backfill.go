@@ -34,6 +34,7 @@ type gapRelay struct {
 	dlqFail           atomic.Bool
 	dlqReads          atomic.Int32
 	stateReads        atomic.Int32
+	alterStart        atomic.Pointer[snapshotStartOverride]
 	rejectSnapshot    atomic.Bool
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
@@ -133,6 +134,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
+			if change := r.alterStart.Load(); change != nil && req.Execution.RunId == change.runID && len(req.NextPageToken) == 0 && err == nil {
+				var batch historypb.History
+				if len(page.HistoryBatches) != 1 || proto.Unmarshal(page.HistoryBatches[0].Data, &batch) != nil || len(batch.Events) == 0 || batch.Events[0].GetWorkflowExecutionStartedEventAttributes() == nil {
+					return status.Error(codes.InvalidArgument, "missing fixture start")
+				}
+				batch.Events[0].GetWorkflowExecutionStartedEventAttributes().ContinuedExecutionRunId = change.previous
+				page.HistoryBatches[0].Data, err = proto.Marshal(&batch)
+			}
 			if len(req.NextPageToken) == 0 {
 				r.stateReads.Add(1)
 			}

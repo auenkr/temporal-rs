@@ -153,6 +153,40 @@ fn valid_successor(
     }
 }
 
+async fn newer_closed_owner(
+    shard: &dyn ShardContext,
+    info: &WorkflowExecutionInfo,
+    version: i64,
+    namespace_version: i64,
+) -> Result<bool> {
+    let mut key = WorkflowKeyRequest {
+        shard_id: shard.shard_id(),
+        namespace_id: info.namespace_id.clone(),
+        workflow_id: info.workflow_id.clone(),
+        run_id: String::new(),
+        archetype_id: workflow_archetype_id(),
+    };
+    key.run_id = match shard.get_current_execution(key.clone()).await {
+        Ok(owner) => owner.run_id,
+        Err(error) if is_not_found(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let record = shard.get_workflow_execution(key).await?;
+    let owner = &record.state.execution_info;
+    let branch = current(owner)?;
+    let owner_version = version_history::last_item(branch)?.version;
+    if record.state.execution_state.state() != State::Completed
+        || owner.base_execution_info.is_some()
+        || branch.items.len() != 1
+        || owner_version > namespace_version
+        || info.last_running_clock <= 0
+        || (version, info.last_running_clock) >= (owner_version, owner.last_running_clock)
+    {
+        return Err(Error::NotPorted("unsupported competing snapshot owner"));
+    }
+    Ok(true)
+}
+
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
         &self,
@@ -218,7 +252,7 @@ impl WorkflowApi {
                 .cluster_names()
                 .iter()
                 .any(|name| name == services.clusters.current_cluster_name())
-            || last.version != namespace.failover_version()
+            || (last.version != namespace.failover_version() && (!linked || successor))
             || services
                 .clusters
                 .cluster_name_for_failover_version(true, last.version)
@@ -342,7 +376,26 @@ impl WorkflowApi {
         } else {
             let time = crate::time::time_value(execution.start_time.as_ref());
             let settings = (self.settings)(&info.namespace_id);
-            if linked {
+            if linked && !successor {
+                if batches
+                    .last()
+                    .and_then(|batch| batch.last())
+                    .map(|event| event.task_id)
+                    != Some(info.last_running_clock)
+                {
+                    return Err(Error::invalid_argument("snapshot close clock mismatch"));
+                }
+                let older = newer_closed_owner(
+                    shard.as_ref(),
+                    info,
+                    last.version,
+                    namespace.failover_version(),
+                )
+                .await?;
+                if !older && last.version != namespace.failover_version() {
+                    return Err(Error::NotPorted("stale snapshot without newer owner"));
+                }
+            } else if linked {
                 let key =
                     WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
                 if let Some(late) = backfill::current_successor(
@@ -351,7 +404,6 @@ impl WorkflowApi {
                     &info.first_execution_run_id,
                     last.version,
                     None,
-                    Some(&info.new_execution_run_id),
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)
