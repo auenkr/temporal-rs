@@ -485,10 +485,16 @@ func TestHistoryImport(t *testing.T) {
 		t.Logf("running %s -> %s version=%d open=%v owner=%d SQL=%s", first, second, test.version, open, ownerVersion, stored())
 	}
 	queue := uuid.NewString()
-	started, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+	startRequest := &wf.StartWorkflowExecutionRequest{
 		Namespace: name, WorkflowId: queue, RequestId: queue, WorkflowType: &commonpb.WorkflowType{Name: "started"},
 		TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, WorkflowTaskTimeout: durationpb.New(120 * time.Second),
-	})
+	}
+	// Frontend may still have a connection to the previous History process.
+	started, err := service.StartWorkflowExecution(ctx, startRequest)
+	for deadline := time.Now().Add(30 * time.Second); status.Code(err) == codes.Unavailable && time.Now().Before(deadline); {
+		time.Sleep(250 * time.Millisecond)
+		started, err = service.StartWorkflowExecution(ctx, startRequest)
+	}
 	check(err)
 	task, err := service.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Identity: "import-worker"})
 	check(err)
@@ -590,7 +596,10 @@ func TestHistoryImport(t *testing.T) {
 	}
 	incumbent := create(1, true)
 	signalID := uuid.NewString()
-	_, err = service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: incumbent, SignalName: "buffered", Identity: "sender", RequestId: signalID})
+	_, err = host.SignalWorkflowExecution(ctx, &historyservice.SignalWorkflowExecutionRequest{
+		NamespaceId:   ns,
+		SignalRequest: &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: incumbent, SignalName: "buffered", Identity: "sender", RequestId: signalID},
+	})
 	check(err)
 	verify("1|2")
 	saved := buffer(incumbent)
