@@ -57,7 +57,11 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 			last := items[len(items)-1]
 			want := &details.RetryReplicationFailure{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID(), StartEventId: last.EventId - 1, StartEventVersion: last.Version}
 			got := status.Convert(err).Details()
-			if len(got) != 1 || !proto.Equal(got[0].(*details.RetryReplicationFailure), want) {
+			if len(got) != 1 {
+				return fmt.Errorf("retry details %v want %v", got, want)
+			}
+			retry, ok := got[0].(*details.RetryReplicationFailure)
+			if !ok || !proto.Equal(retry, want) {
 				return fmt.Errorf("retry details %v want %v", got, want)
 			}
 		}
@@ -86,6 +90,21 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 	histories := legacy.ExecutionInfo.VersionHistories
 	branch := histories.Histories[histories.CurrentVersionHistoryIndex]
 	last := branch.Items[len(branch.Items)-1]
+	invalid := proto.Clone(legacy).(*persistence.WorkflowMutableState)
+	invalid.ExecutionState.RunId = "bad"
+	if err := send(invalid, codes.InvalidArgument, "RunId is not valid UUID."); err != nil {
+		return err
+	}
+	invalid = proto.Clone(legacy).(*persistence.WorkflowMutableState)
+	invalid.ExecutionInfo.VersionHistories.CurrentVersionHistoryIndex = -1
+	if err := send(invalid, codes.Internal, "version histories index is out of range."); err != nil {
+		return err
+	}
+	invalid.ExecutionInfo.VersionHistories.CurrentVersionHistoryIndex = histories.CurrentVersionHistoryIndex
+	invalid.ExecutionInfo.VersionHistories.Histories[histories.CurrentVersionHistoryIndex].Items = nil
+	if err := send(invalid, codes.Internal, "version history is empty."); err != nil {
+		return err
+	}
 	for range 2 {
 		last.EventId++
 		if err := send(legacy, codes.Aborted, "Failed to sync workflow state due to version history mismatch"); err != nil {

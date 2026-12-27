@@ -57,6 +57,8 @@ jobs:
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
         run: |
+          sed 's/enableGlobalNamespace: false/enableGlobalNamespace: true/' ../go/common/config/config_template_embedded.yaml > "$RUNNER_TEMP/state.yaml"
+          grep -q 'enableGlobalNamespace: true' "$RUNNER_TEMP/state.yaml"
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
