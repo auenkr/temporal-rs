@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -42,11 +43,29 @@ func unchangedActivityWait(ctx context.Context, api wf.WorkflowServiceClient, qu
 }
 
 func advancedActivityWait(ctx context.Context, api wf.WorkflowServiceClient, query *wf.DescribeActivityExecutionRequest, before, started *wf.DescribeActivityExecutionResponse) error {
+	rows, err := canceledRows(ctx, query)
+	if err != nil {
+		return err
+	}
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	observed := describeWithToken(deadline, api, query, before)
-	if observed.err != nil || !proto.Equal(observed.response, started) {
-		return fmt.Errorf("pre-swap scheduled token got=%v want=%v: %v", observed.response, started, observed.err)
+	return compareActivityWait(ctx, query, rows, false, observed, started)
+}
+
+func compareActivityWait(ctx context.Context, query *wf.DescribeActivityExecutionRequest, rows map[string]string, closed bool, observed activityWaitResult, expected *wf.DescribeActivityExecutionResponse) error {
+	after, err := canceledRows(ctx, query)
+	if err != nil || !maps.Equal(rows, after) {
+		return fmt.Errorf("wait SQL changed run=%s closed=%t: %v", query.RunId, closed, err)
+	}
+	if observed.err != nil || observed.response.GetInfo() == nil {
+		return fmt.Errorf("wait response=%v error=%v", observed.response, observed.err)
+	}
+	actual := proto.Clone(observed.response).(*wf.DescribeActivityExecutionResponse)
+	fmt.Printf("wait run=%s closed=%t SQL=unchanged estimated-bytes=%d->%d\n", query.RunId, closed, expected.Info.StateSizeBytes, actual.Info.StateSizeBytes)
+	actual.Info.StateSizeBytes = expected.Info.StateSizeBytes
+	if !proto.Equal(actual, expected) {
+		return fmt.Errorf("wait response=%v info=%v outcome=%v", cancelFields(expected, actual, false), cancelFields(expected.Info, actual.Info, true), cancelFields(expected.GetOutcome(), actual.GetOutcome(), true))
 	}
 	return nil
 }

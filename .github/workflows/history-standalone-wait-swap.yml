@@ -1,7 +1,7 @@
 name: Standalone Describe waits across History takeover
 on:
   push:
-    branches: [t3/history-standalone-wait-swap]
+    branches: [t3/history-standalone-wait-swap, t3/history-standalone-wait-candidate]
 permissions:
   contents: read
 jobs:
