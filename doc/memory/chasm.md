@@ -1609,3 +1609,38 @@ cannot test that specific path or ambiguous lost delete replies. Peer
 traces do not replace a server ingress audit. Snapshots bound conclusions
 to the observed period and do not establish worker completion, physical
 row removal, or the state of any prior trial.
+
+### Lost public delete reply after confirmed closure
+
+Actions 52091349406, evals artifact 17968219959, tested
+`6c99f6d07a7e34260887a37078d8f17058511a0f` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Dispatch Evals with
+`scheduler_delete_loss`, history_trace=true, iterations=1, frontend=go,
+history=rust, matching=go, worker=go. One independent pair with fresh
+Postgres databases. No outage or backoff manipulation. Earlier failed
+trials are unchanged. See delete-loss/comparison.json, go.log, rust.log
+and history-peers/{go,rust}/calls.jsonl in the artifact.
+
+After the first action of an unlimited 15s schedule, an eval-only loopback
+gRPC proxy forwarded one public DeleteSchedule to Go Frontend. It received
+OK, checked the original persisted closed root, action and target, then
+closed the downstream socket before sending a response. The raw client
+had configured retries disabled. The harness required one proxy call and
+Unavailable, read closure again, submitted exactly one explicit replay of
+the same request directly to Frontend and checked persistence again before
+tick two and three seconds after its boundary. Each side traced exactly
+two connected History deletes at 127.0.0.1:7234 and verified service PIDs.
+
+|History|Initial History|Client after cut|Replay History|Replay public|After tick two|
+|---|---|---|---|---|---|
+|Go|OK|Unavailable|FailedPrecondition (schedule closed)|NotFound|closed, one action and target|
+|Rust|OK|Unavailable|NotFound (scheduler not found)|NotFound|closed, one action and target|
+
+Both retained the original schedule and action run IDs. No second target
+was visible. The strict comparison failed on the History replay status.
+Go Frontend exposed the same legacy scheduler workflow NotFound to both
+clients. Rust engine/scheduler.rs handles a closed schedule as missing in
+Operation::Delete. Keep missing and closed cases distinct when investigating
+compatibility. No server behavior or config was changed. This covers a
+lost reply downstream of Frontend, not a lost History-to-Frontend reply,
+SDK retry policy, worker completion or long-term retention.
