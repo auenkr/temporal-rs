@@ -1,0 +1,82 @@
+name: History remove signal mutable state
+on:
+  push:
+    branches: [t3/history-remove-signal]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      EVALS_SCENARIO: history_remove_signal
+      DYNAMIC_CONFIG: config/matrix.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Compile evals first, then pinned peers
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin results
+          go -C evals build -o ../bin/evals ./cmd/evals
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - name: Compare direct signal removal and takeover
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_signal_$side" VISIBILITY_DBNAME="temporal_visibility_signal_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "../results/$side.json" -logs "../results/$side" 2>&1 | tee "../results/$side.trace"
+            jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
+              .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
+              (.services | keys) == ["frontend","history","matching","worker"] and
+              ([.services[].pid] | unique | length) == 4 and
+              (.services | to_entries | all(.[]; (if .key == "history" then $side else "go" end) as $impl |
+                .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
+            ' "../results/$side.json"
+          done
+          ../bin/evals compare ../results/go.json ../results/rust.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-remove-signal
+          path: |
+            results/*.json
+            results/*.trace
+          retention-days: 7
