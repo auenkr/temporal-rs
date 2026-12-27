@@ -31,7 +31,8 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 
 
 probe = os.environ.get('EVALS_SCENARIO') == 'scheduler_restart'
-create = probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
+once = os.environ.get('EVALS_SCENARIO') == 'scheduler_once'
+create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
 scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
 
@@ -95,7 +96,9 @@ def report(results):
                     assert len(rows) == 1 and rows[0]['code'] == 'OK'
             assert len(pids) == 7
             continue
-        if scheduler:
+        if once:
+            assert names == {'scheduler_once', 'scheduler_once_replay'}
+        elif scheduler:
             assert names == ({'scheduler_create', 'scheduler_replay'} if create else {'scheduler_public_trace'})
         else:
             assert len(names) == 22
@@ -104,7 +107,7 @@ def report(results):
         patches = 0
         if create:
             proofs = [json.loads((folder / name / 'history-baseline' / side / 'target.json').read_text())
-                      for name in ('scheduler_create', 'scheduler_replay')]
+                      for name in (('scheduler_once', 'scheduler_once_replay') if once else ('scheduler_create', 'scheduler_replay'))]
             for service, entry in proofs[0]['services'].items():
                 assert entry['pid'] == run['services'][service]['pid']
                 assert (entry['pid'] != proofs[1]['services'][service]['pid']) == (service == 'history')
@@ -116,6 +119,7 @@ def report(results):
                 prefix = '/temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService/'
                 assert r['method'].startswith(prefix) and r['caller'] == 'frontend', r
                 if not r['peer']:
+                    assert not once
                     assert r['scenario'] == 'scheduler_replay' and not outcomes['scheduler_replay'], r
                     assert r['method'] == prefix + 'CreateSchedule' and r['code'] == 'Unavailable', r
                     assert '127.0.0.1:7234: connect: connection refused' in r['message'], r
@@ -145,6 +149,9 @@ def report(results):
         if create:
             for name, calls in outcomes.items():
                 print(side, name, calls)
+                if once:
+                    assert calls == [('CreateSchedule', 'OK'), ('DescribeSchedule', 'OK')]
+                    continue
                 assert calls == [('CreateSchedule', 'OK'), ('CreateSchedule', 'OK'),
                                  ('CreateSchedule', 'AlreadyExists'), ('DescribeSchedule', 'OK')]
             sides.append(outcomes)

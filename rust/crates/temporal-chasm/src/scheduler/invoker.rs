@@ -60,7 +60,7 @@ pub fn record_successes(
             .schedule
             .as_ref()
             .and_then(|s| s.state.as_ref())
-            .is_some_and(|s| s.paused)
+            .is_some_and(|s| s.paused || (s.remaining_actions == 0 && scheduler.schedule.as_ref().and_then(active::period).is_some()))
     {
         return Err(ServiceError::failed_precondition(
             "unsupported scheduler execution",
@@ -101,7 +101,7 @@ pub fn record_successes(
         }
         if b.overlap_policy == ScheduleOverlapPolicy::AllowAll as i32 {
             recent.push(ScheduleActionResult {
-                schedule_time: result.actual_time,
+                schedule_time: b.actual_time,
                 actual_time: Some(time),
                 start_workflow_result: Some(WorkflowExecution {
                     workflow_id: b.workflow_id.clone(),

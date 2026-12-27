@@ -5,7 +5,8 @@ use super::{
     invoker::{INVOKER, Invoker},
     *,
 };
-use crate::{component_ref::ComponentRef, task::SideEffectTaskHandler};
+use crate::component_ref::ComponentRef;
+use super::active::Execute;
 use temporal_common::go::strconv;
 use temporal_proto::temporal::{
     api::{
@@ -21,32 +22,6 @@ use temporal_proto::temporal::{
 use uuid::Uuid;
 
 pub const DESTINATION: &str = "http://127.0.0.1:7233";
-pub(super) struct Execute;
-impl TaskHandler for Execute {
-    type Component = Invoker;
-    type Task = InvokerExecuteTask;
-}
-impl SideEffectTaskHandler for Execute {
-    fn validate(
-        &self,
-        ctx: &Context<'_>,
-        h: Handle<Invoker>,
-        _: &TaskInvocation,
-        _: &InvokerExecuteTask,
-    ) -> Result<bool, ServiceError> {
-        let i = ctx.data(h)?;
-        if i.buffered_starts.iter().all(buffer::manual) {
-            return Ok(i
-                .buffered_starts
-                .iter()
-                .any(|b| b.attempt > 0 && b.run_id.is_empty()));
-        }
-        Ok(
-            matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt>0 && b.run_id.is_empty() && b.completed.is_some() == b.has_callback),
-        )
-    }
-}
-
 pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
     let Some(schedule) = &s.schedule else {
         return false;

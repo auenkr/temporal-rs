@@ -42,14 +42,13 @@ impl Transfer {
             )
             .await;
         }
-        #[cfg(feature = "eval-scheduler-chain")]
         if matches!(&task.kind,TaskKind::Chasm(c) if c.info.path == ["Invoker"] && c.destination.is_empty())
         {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
             let engine = shard.engine().await?;
             let api = engine.workflows().ok_or(TaskError::Retry)?;
             return api
-                .process_scheduler_outbound(task)
+                .process_scheduler_outbound(task, Some(self.frontend.as_ref()))
                 .await
                 .map_err(TaskError::from);
         }
