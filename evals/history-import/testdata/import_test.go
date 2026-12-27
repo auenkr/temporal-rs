@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,9 +31,11 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
@@ -78,7 +82,8 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	concurrent := os.Getenv("CONCURRENT_IMPORT") == "true"
+	multi := os.Getenv("MULTI_IMPORT") == "true"
+	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
 	interrupted := concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
@@ -126,6 +131,76 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatalf("unexpected source: %v", raw)
 	}
 	target := &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+	var survivor historyservice.HistoryServiceClient
+	var shardID int32
+	var transfer func()
+	if multi {
+		other, err := servers.StartImportPeer(second)
+		check(err)
+		defer other.Kill()
+		pid := other.PIDs()["history"]
+		if pid == servers.PIDs()["history"] || pid == 0 {
+			t.Fatal("missing distinct History peer")
+		}
+		conn, err := grpc.NewClient("passthrough:///127.0.0.1:7334", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		check(err)
+		defer conn.Close()
+		survivor = historyservice.NewHistoryServiceClient(conn)
+		admin := adminservice.NewAdminServiceClient(frontend)
+		wait := func(count int32) {
+			t.Helper()
+			probe, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			for probe.Err() == nil {
+				info, err := admin.DescribeCluster(probe, &adminservice.DescribeClusterRequest{})
+				check(err)
+				for _, ring := range info.GetMembershipInfo().GetRings() {
+					if ring.Role != "history" || ring.MemberCount != count {
+						continue
+					}
+					health, err := healthpb.NewHealthClient(conn).Check(probe, &healthpb.HealthCheckRequest{Service: "temporal.api.historyservice.v1.HistoryService"})
+					if err != nil || health.Status != healthpb.HealthCheckResponse_SERVING {
+						continue
+					}
+					for id := int32(1); id <= 4; id++ {
+						if count == 1 && id != shardID {
+							continue
+						}
+						q := &historyservice.DescribeHistoryHostRequest{ShardId: id}
+						peerHost, peerErr := survivor.DescribeHistoryHost(probe, q)
+						if count == 2 {
+							if status.Code(peerErr) != codes.Aborted {
+								continue
+							}
+							owner, err := host.DescribeHistoryHost(probe, q)
+							if err != nil || owner.Address != "127.0.0.1:7234" || !slices.Contains(owner.ShardIds, id) {
+								continue
+							}
+							shardID = id
+						} else if peerErr != nil || peerHost.Address != "127.0.0.1:7334" || !slices.Contains(peerHost.ShardIds, id) {
+							continue
+						}
+						t.Logf("History members=%v survivor pid=%d shard=%d", ring.Members, pid, id)
+						return
+					}
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			t.Fatalf("History ownership did not converge, members wanted %d", count)
+		}
+		wait(2)
+		for common.WorkflowIDToHistoryShard(ns, target.WorkflowId, 4) != shardID {
+			target.WorkflowId = uuid.NewString()
+		}
+		transfer = func() {
+			check(servers.CrashService("history"))
+			wait(1)
+			if other.PIDs()["history"] != pid {
+				t.Fatal("survivor changed")
+			}
+			host = survivor
+		}
+	}
 	request := &historyservice.ImportWorkflowExecutionRequest{NamespaceId: ns, Execution: target, VersionHistory: raw.VersionHistory}
 	if _, err := host.ImportWorkflowExecution(ctx, request); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "ImportWorkflowExecution cannot import empty history events" {
 		t.Fatalf("empty import: %v", err)
@@ -274,6 +349,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 					defer cancel()
 					start := make(chan struct{})
+					redirected := make(chan struct{})
 					results := make(chan result, 2)
 					var sent [2]chan struct{}
 					for i := range sent {
@@ -282,24 +358,45 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
 						go func() {
 							<-start
+							if multi && i == 1 {
+								select {
+								case <-redirected:
+								case <-attempt.Done():
+									return
+								}
+							}
 							resp, err := client.ImportWorkflowExecution(attempt, input)
 							results <- result{i, resp, err}
 						}()
 					}
 					close(start)
-					for _, signal := range sent {
-						select {
-						case <-signal:
-						case <-attempt.Done():
-							t.Fatal(attempt.Err())
-						}
-					}
 					const overlap = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
 					for sql(overlap) != "1" {
 						if attempt.Err() != nil {
 							t.Fatal("no concurrent insert marker")
 						}
 						time.Sleep(25 * time.Millisecond)
+					}
+					if multi {
+						var remote peer.Peer
+						resp, err := survivor.ImportWorkflowExecution(attempt, request, grpc.Peer(&remote))
+						st := status.Convert(err)
+						if resp != nil || remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7334" || st.Code() != codes.Aborted || len(st.Details()) != 1 {
+							t.Fatalf("non-owner route %v peer=%v", err, remote.Addr)
+						}
+						route, ok := st.Details()[0].(*details.ShardOwnershipLostFailure)
+						if !ok || route.OwnerHost != "127.0.0.1:7234" || route.CurrentHost != "127.0.0.1:7334" || st.Message() != "Shard is owned by:127.0.0.1:7234 but not by 127.0.0.1:7334" || sql(overlap) != "1" {
+							t.Fatalf("wrong routing failure %v %v", err, st.Details())
+						}
+						t.Logf("in-flight non-owner route %v", route)
+						close(redirected)
+					}
+					for _, signal := range sent {
+						select {
+						case <-signal:
+						case <-attempt.Done():
+							t.Fatal(attempt.Err())
+						}
 					}
 					verify("0|4")
 					if sql(state) != staged || sql(overlap) != "1" || len(results) != 0 {
@@ -325,6 +422,27 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						_, err := host.ImportWorkflowExecution(ctx, request)
 						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
 							t.Fatalf("%s replay %v", side, err)
+						}
+						if index == 0 && multi {
+							epoch := func() int64 {
+								v, err := strconv.ParseInt(sql(fmt.Sprintf("SELECT range_id FROM shards WHERE shard_id=%d;", shardID)), 10, 64)
+								check(err)
+								return v
+							}
+							old := epoch()
+							transfer()
+							deadline := time.Now().Add(30 * time.Second)
+							for epoch() <= old {
+								if time.Now().After(deadline) {
+									t.Fatal("shard range did not advance")
+								}
+								time.Sleep(100 * time.Millisecond)
+							}
+							t.Logf("shard %d range %d -> %d", shardID, old, epoch())
+							if snapshot() != before {
+								t.Fatal("transfer changed durable state")
+							}
+							continue
 						}
 						if index == 0 {
 							crash(second)
