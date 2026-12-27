@@ -88,7 +88,7 @@ func schedulerScenario(original, name string) Scenario {
 			return checkActiveExport(ctx, env, original, run, migrate(reserved), true, enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED)
 		}
 		if name == "scheduler_to_workflow_drain" {
-			for _, outcome := range []enumspb.WorkflowExecutionStatus{enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, enumspb.WORKFLOW_EXECUTION_STATUS_FAILED} {
+			for _, outcome := range []enumspb.WorkflowExecutionStatus{enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED} {
 				if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), false, outcome); err != nil {
 					return fmt.Errorf("reverse blocker %s: %w", outcome, err)
 				}
