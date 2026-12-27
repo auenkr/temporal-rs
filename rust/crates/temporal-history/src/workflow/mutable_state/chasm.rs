@@ -114,10 +114,11 @@ impl StartCallbacks {
                 ..Default::default()
             };
             // A scheduler token identifies a CHASM root, never an HTTP
-            // destination. Delivery has a separate opt-in gate.
-            if cfg!(feature = "eval-scheduler-start")
-                && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-            {
+            // destination. New registrations still require the start feature.
+            if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
+                if !cfg!(feature = "eval-scheduler-start") {
+                    return Err(Error::NotPorted("internal scheduler registration"));
+                }
                 if callbacks.len() != 1 {
                     return Err(Error::invalid_argument("invalid scheduler callback"));
                 }

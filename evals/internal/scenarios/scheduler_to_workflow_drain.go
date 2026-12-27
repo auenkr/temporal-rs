@@ -95,6 +95,11 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
 		}
 		fmt.Printf("reverse callback status=%s attempt=%d failure=%v\n", cb.Status, cb.Attempt, cb.LastAttemptFailure)
+		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("reverse closed invoker unchanged=%t starts=%d completion=%v\n", proto.Equal(inv, i), len(inv.BufferedStarts), inv.BufferedStarts[0].Completed)
 		return nil
 	}); err != nil {
 		return err
