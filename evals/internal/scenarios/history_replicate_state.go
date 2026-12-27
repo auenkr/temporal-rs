@@ -11,6 +11,7 @@ import (
 	details "go.temporal.io/server/api/errordetails/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -135,9 +136,28 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 			return err
 		}
 		fmt.Printf("persisted queue=%s transitions=%v next=%d\n", after.ExecutionInfo.TaskQueue, after.ExecutionInfo.TransitionHistory, after.NextEventId)
-		if after.ExecutionInfo.TaskQueue != info.TaskQueue || after.NextEventId != closed.NextEventId || !proto.Equal(after.ExecutionInfo.VersionHistories, closed.ExecutionInfo.VersionHistories) || !proto.Equal(after.ExecutionState, closed.ExecutionState) {
+		if after.ExecutionInfo.TaskQueue != info.TaskQueue || after.NextEventId != closed.NextEventId || !proto.Equal(after.ExecutionInfo.VersionHistories, closed.ExecutionInfo.VersionHistories) || !proto.Equal(after.ExecutionState, closed.ExecutionState) || !proto.Equal(after.ChasmNodes[""], closed.ChasmNodes[""]) {
 			return fmt.Errorf("snapshot did not preserve local history and closed state")
 		}
+	}
+	stale := proto.Clone(snapshot).(*persistence.WorkflowMutableState)
+	stale.ExecutionInfo.TaskQueue = "must-not-replace-newer-state"
+	stale.ExecutionInfo.TransitionHistory[len(info.TransitionHistory)-1].TransitionCount--
+	for range 2 {
+		_, err := history.ReplicateWorkflowState(ctx, &historyservice.ReplicateWorkflowStateRequest{WorkflowState: stale, RemoteCluster: "fixture", NamespaceId: ns})
+		message := fmt.Sprintf("apply snapshot encountered stale snapshot. local transition history: %v, source transition history: %v", info.TransitionHistory, stale.ExecutionInfo.TransitionHistory)
+		if status.Code(err) != codes.Aborted || status.Convert(err).Message() != message || len(status.Convert(err).Details()) != 1 {
+			return fmt.Errorf("expected stale %q got %v", message, err)
+		}
+		failure, ok := status.Convert(err).Details()[0].(*details.SyncStateFailure)
+		want := &details.SyncStateFailure{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID(), ArchetypeId: chasm.WorkflowArchetypeID, VersionHistories: histories, VersionedTransition: info.TransitionHistory[len(info.TransitionHistory)-1]}
+		if !ok || !proto.Equal(failure, want) {
+			return fmt.Errorf("stale detail %v want %v", failure, want)
+		}
+	}
+	final, err := read()
+	if err != nil || final.ExecutionInfo.TaskQueue != info.TaskQueue {
+		return fmt.Errorf("stale snapshot changed state: %v", err)
 	}
 	return nil
 }

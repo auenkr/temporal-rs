@@ -2,8 +2,22 @@ use super::*;
 use crate::workflow::mutable_state::PartialRefresh;
 use temporal_chasm::transition_history;
 use temporal_common::error::ErrorKind;
-use temporal_proto::temporal::server::api::errordetails::v1::RetryReplicationFailure;
-use temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionInfo;
+use temporal_proto::temporal::server::api::errordetails::v1::{RetryReplicationFailure, SyncStateFailure};
+use temporal_proto::temporal::server::api::persistence::v1::{VersionedTransition, WorkflowExecutionInfo};
+
+fn transition_list(history: &[VersionedTransition]) -> String {
+    let entries = history.iter().map(|item| {
+        let mut fields = Vec::new();
+        if item.namespace_failover_version != 0 {
+            fields.push(format!("namespace_failover_version:{}", item.namespace_failover_version));
+        }
+        if item.transition_count != 0 {
+            fields.push(format!("transition_count:{}", item.transition_count));
+        }
+        fields.join(" ")
+    }).collect::<Vec<_>>();
+    format!("[{}]", entries.join(" "))
+}
 
 fn current(info: &WorkflowExecutionInfo) -> Result<&VersionHistory> {
     let histories = info
@@ -101,13 +115,26 @@ impl WorkflowApi {
         let previous = state.execution_info().transition_history.last().copied();
         let previous_children = state.pending().children().items().keys().copied().collect();
         if let Some(reference) = previous {
-            transition_history::check_staleness(&info.transition_history, &reference)
-                .map_err(|_| Error::NotPorted("workflow snapshot transition conflict"))?;
+            match transition_history::check_staleness(&info.transition_history, &reference) {
+                Ok(()) => {}
+                Err(transition_history::StalenessError::StaleState(_)) => {
+                    let local = state.execution_info();
+                    return Err(ServiceError::new(ErrorKind::SyncState(SyncStateFailure {
+                        namespace_id: key.namespace_id,
+                        workflow_id: key.workflow_id,
+                        run_id: key.run_id,
+                        archetype_id: workflow_archetype_id(),
+                        versioned_transition: Some(reference),
+                        version_histories: local.version_histories.clone(),
+                    }), format!("apply snapshot encountered stale snapshot. local transition history: {}, source transition history: {}", transition_list(&local.transition_history), transition_list(&info.transition_history))).into());
+                }
+                Err(_) => return Err(Error::NotPorted("workflow snapshot transition conflict")),
+            }
         }
         let events = super::super::updates::loader(shard.as_ref());
         state.apply_snapshot(snapshot)?;
         if let Some(mut since) = previous {
-            since.transition_count += 1;
+            since.transition_count = since.transition_count.saturating_add(1);
             state
                 .refresh_some_tasks(
                     &events,
