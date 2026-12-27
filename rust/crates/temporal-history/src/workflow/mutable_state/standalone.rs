@@ -113,8 +113,7 @@ impl MutableState {
         }
         let info = self.standalone_info(false)?;
         if !info.eager_execution_accepted
-            || ((matches!(mode, Import::Create) || self.is_running())
-                && info.run_state() != PendingActivityState::Started)
+            || (matches!(mode, Import::Create) && info.run_state() != PendingActivityState::Started)
             || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
             || info.attempt != 1
         {
