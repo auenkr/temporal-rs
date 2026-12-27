@@ -10,5 +10,21 @@ Require real Heartbeat or StartToClose timeout, persisted attempt/stamp/started
 Cancel on the receiver before due. Check close time and outcome across replay,
 retained timeout, requester and encoded reason. Compare CHASM rows only after
 replay, reject the original completion and poll through due +7s. This is not
-physical queue deletion or a concurrent pickup race. Verification pending.
-Keep the caller manual-only on integration; the push trigger is branch-only.
+physical queue deletion or a concurrent pickup race.
+
+Actions `52178369790` passed 4/4 at `555b80da9f9225a87feb431e79e77cd86b0785f0`
+with pinned Go `6f1263af4e13f70502187053004d4680d582e043` and Go peers.
+
+| History takeover | Heartbeat job | StartToClose job |
+| --- | --- | --- |
+| Go → Rust | `161349699248` | `161349699201` |
+| Rust → Go | `161349698966` | `161349699271` |
+
+Each job required exactly one takeover marker and one cancellation marker,
+with no exhaustion or budget marker. All four rejected stale completion with
+NotFound and observed no delivery through due +7s. No new Rust fix was needed.
+
+M2: after the timeout and scheduled cancellation dependencies, take the
+`555b80da9` fixture and workflow changes only. Keep the caller manual-only;
+remove its verification push trigger. Keep failure-only restart and outcome
+axes neutral for this four-job comparison.
