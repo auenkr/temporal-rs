@@ -29,9 +29,11 @@ def fetch():
     jobs = [job for job in listing['jobs'] if not (
         family == 'stream' and job['conclusion'] == 'skipped' and job['name'].endswith('bootstrap-pair'))]
     print('producer jobs', [(job['name'], job['conclusion']) for job in jobs])
-    require(len(jobs) == (3 if family == 'stream' else 4)
+    require(len(jobs) == {'stream': 3, 'nexus': 1}.get(family, 4)
             and all(job['conclusion'] == 'success' and job['head_sha'] == revision
                     and str(job['run_id']) == run_id for job in jobs), 'producer jobs')
+    if family == 'nexus':
+        require(jobs[0]['name'] == 'combined', 'Nexus producer')
     listing = json.loads(api(f'runs/{run_id}/artifacts?per_page=100'))
     require(len(listing['artifacts']) == listing['total_count'], 'incomplete listing')
     files, provenance = {}, {}
@@ -41,6 +43,8 @@ def fetch():
             continue
         require(name not in provenance and not item['expired'] and 0 < item['size_in_bytes'] <= 50_000_000,
                 ('duplicate, expired or oversized', name))
+        if family == 'nexus':
+            require(str(item['id']) == str(target['artifact']), 'Nexus artifact')
         provenance[name] = dict(id=item['id'], paths=sorted(required[name]))
         archive = api(f"artifacts/{item['id']}/zip")
         require(len(archive) <= 50_000_000, name)
@@ -51,8 +55,12 @@ def fetch():
                 key = (name, entry.filename)
                 require(key not in files and 0 < entry.file_size < 5_000_000, key)
                 text = bundle.read(entry).decode()
-                files[key] = ([json.loads(line) for line in text.splitlines()]
-                              if entry.filename.endswith('.jsonl') else json.loads(text))
+                if entry.filename.endswith(('.log', '.txt')):
+                    files[key] = text
+                elif entry.filename.endswith('.jsonl'):
+                    files[key] = [json.loads(line) for line in text.splitlines()]
+                else:
+                    files[key] = json.loads(text)
     return files, provenance, {job['id']: job['name'] for job in jobs}
 
 
@@ -146,9 +154,38 @@ def stream(files):
     return {method: report}
 
 
+def nexus(files):
+    require(files[nexus_name, 'revision.txt'].strip() == f'Run {run_id} attempt 1 revision {revision}', 'revision')
+    evidence = {}
+    for scenario, (method, negative) in nexus_methods.items():
+        pair = {}
+        for side in sides:
+            folder = f'{scenario}/history-baseline/{side}/'
+            proof = files[nexus_name, folder + 'target.json']
+            listener(proof, side, 7234)
+            summary = files[nexus_name, f'{scenario}/{side}.json']
+            require(summary['commit'] == revision, 'revision')
+            result, = summary['scenarios']
+            require(summary['status'] == result['status'] == 'passed' and result['name'] == scenario
+                    and len(result['latencies_ms']) == 1, 'Nexus scenario')
+            log = files[nexus_name, f'{scenario}/{side}.log']
+            owners = re.findall(r'^history takeover impl=(\w+) pid=(\d+) executable=(.+)$', log, re.M)
+            require([owner[0] for owner in owners] == ['go', side, 'go', side], 'takeover sequence')
+            history = proof['services']['history']
+            require(owners[1] == (side, str(history['pid']), history['executable']), 'measured owner')
+            verified = re.findall(r'^verified (\w+) and duplicate rejection after Go reload$', log, re.M)
+            require(verified == ['succeeded', 'failed', 'canceled'], 'Go reload')
+            rows = files[nexus_name, folder + 'calls.jsonl']
+            calls(rows, method, 7234, [negative, 'NotFound', 'NotFound', 'OK', 'NotFound'] * 3)
+            pair[side] = dict(proof=proof, calls=rows, takeovers=owners, verified=verified)
+        require(pair['go']['calls'] == pair['rust']['calls'], 'Nexus paired rows')
+        evidence[method] = dict(scenario=scenario, paired_ok_indices=[3, 8, 13], **pair)
+    return evidence
+
+
 def validate(files):
     require(set(files) == {(name, path) for name, paths in required.items() for path in paths}, 'incomplete')
-    return {'replication': replication, 'import': imports, 'stream': stream}[family](files)
+    return {'replication': replication, 'import': imports, 'stream': stream, 'nexus': nexus}[family](files)
 
 
 def reject(files, reason):
@@ -165,6 +202,7 @@ require(os.environ.get('GITHUB_ACTIONS') == 'true', 'Actions only')
 target = json.loads(os.environ['TARGET'])
 family, revision, run_id = target['family'], target['revision'], str(target['run'])
 workflows = {'replication': 'history-direct-replication.yml', 'import': 'history-import.yml',
+             'nexus': 'history-nexus-window.yml',
              'stream': 'history-native-stream-evidence.yml'}
 require(family in workflows and re.fullmatch('[0-9a-f]{40}', revision) and run_id.isdecimal(), target)
 pin = '6f1263af4e13f70502187053004d4680d582e043'
@@ -183,7 +221,14 @@ expected_codes = {'ReplicateWorkflowState': ['Internal'] * 3 + ['InvalidArgument
 import_methods = {'ImportWorkflowExecution': (7234, 2), 'ReplicateEventsV2': (8234, 4)}
 replication_key = ('history-replication-evidence', 'isolated-replication/calls.json')
 stream_key = ('history-stream-evidence', 'stream-evidence.json')
+nexus_name = 'history-nexus-window'
+nexus_methods = {'nexus_completion': ('CompleteNexusOperation', 'InvalidArgument'),
+                 'nexus_chasm': ('CompleteNexusOperationChasm', 'Unimplemented')}
 required = {
+    'nexus': {nexus_name: ['revision.txt'] + [f'{scenario}/{path}' for scenario in nexus_methods
+              for side in sides for path in (f'{side}.json', f'{side}.log',
+                                             f'history-baseline/{side}/target.json',
+                                             f'history-baseline/{side}/calls.jsonl')]},
     'replication': {replication_key[0]: [replication_key[1]]},
     'stream': {stream_key[0]: [stream_key[1]], 'stream-evidence-native-go': ['before.json', 'trace.json'],
                'stream-evidence-native-sender': ['before.json', 'trace.json']},
@@ -199,7 +244,21 @@ incomplete.popitem()
 reject(incomplete, 'incomplete')
 wrong = copy.deepcopy(files)
 other = '0' * 40 if revision != '0' * 40 else '1' * 40
-if family == 'replication':
+if family == 'nexus':
+    wrong[nexus_name, 'nexus_completion/history-baseline/go/target.json']['commit'] = other
+    bad_listener = copy.deepcopy(files)
+    bad_listener[nexus_name, 'nexus_chasm/history-baseline/rust/target.json']['listener']['inode'] = '0'
+    reject(bad_listener, 'listener')
+    bad_owner = copy.deepcopy(files)
+    bad_owner[nexus_name, 'nexus_completion/history-baseline/rust/target.json']['services']['history']['pid'] += 10000000
+    reject(bad_owner, 'measured owner')
+    bad_rows = copy.deepcopy(files)
+    bad_rows[nexus_name, 'nexus_chasm/history-baseline/rust/calls.jsonl'][4]['message'] += ' changed'
+    reject(bad_rows, 'Nexus paired rows')
+    missing_ok = copy.deepcopy(files)
+    missing_ok[nexus_name, 'nexus_completion/history-baseline/go/calls.jsonl'][3]['code'] = 'NotFound'
+    reject(missing_ok, 'ordered calls')
+elif family == 'replication':
     wrong[replication_key]['revision'] = other
 elif family == 'stream':
     wrong[stream_key]['rust']['identity']['GITHUB_SHA'] = other
