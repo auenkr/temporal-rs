@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
@@ -604,6 +605,56 @@ func (g *sequenceGenerator) drain() {
 		if !finished {
 			g.t.Fatalf("task %d was deleted but never finished", id)
 		}
+	}
+}
+
+// Use the queue's real retry policies for the bounds, then replay fixed
+// in-range delays so the ordering check never depends on a random draw.
+func TestCloseCheckpointWindow(t *testing.T) {
+	config := dynamicconfig.NewNoopCollection()
+	interval := dynamicconfig.TransferProcessorUpdateAckInterval.Get(config)()
+	jitter := dynamicconfig.TransferProcessorUpdateAckIntervalJitterCoefficient.Get(config)()
+	if interval != 30*time.Second || jitter != 0.15 {
+		t.Fatalf("transfer checkpoint defaults changed: %v %v", interval, jitter)
+	}
+	checkpoint := createCheckpointRetryPolicy()
+	for i, ms := range []time.Duration{100, 200, 400, 800, 1600, 3200, 5000, 5000} {
+		base := ms * time.Millisecond
+		if got := checkpoint.ComputeNextDelay(0, i+1, nil); got < base*4/5 || got >= base {
+			t.Fatalf("checkpoint retry %d: %v", i+1, got)
+		}
+	}
+	dependency := common.CreateDependencyTaskNotCompletedReschedulePolicy()
+	closeTask := &tasks.CloseExecutionTask{TaskID: 1}
+	var replay strings.Builder
+	for _, at := range []time.Duration{30 * time.Second, 34 * time.Second} {
+		var elapsed time.Duration
+		for attempt := 2; attempt <= 6; attempt++ {
+			base := 3 * time.Second
+			for n := 1; n < attempt; n++ {
+				base = base * 3 / 2
+			}
+			if got := dependency.ComputeNextDelay(0, attempt, nil); got < base*4/5 || got >= base {
+				t.Fatalf("dependency attempt %d: %v", attempt, got)
+			}
+			elapsed += base * 9 / 10
+			high := int64(1)
+			if elapsed >= at {
+				high = 2
+			}
+			state := &persistencespb.QueueState{ExclusiveReaderHighWatermark: ToPersistenceTaskKey(tasks.NewImmediateKey(high))}
+			acked := IsTaskAcked(closeTask, state)
+			fmt.Fprintf(&replay, "%d %d %d %t\n", attempt, elapsed, high, acked)
+			if acked {
+				break
+			}
+		}
+		if (elapsed <= 45*time.Second) != (at == 30*time.Second) {
+			t.Fatalf("checkpoint %v, first eligible retry %v", at, elapsed)
+		}
+	}
+	if err := os.WriteFile(os.Getenv("CLOSE_REPLAY"), []byte(replay.String()), 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 

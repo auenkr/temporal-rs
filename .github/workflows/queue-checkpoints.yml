@@ -50,6 +50,7 @@ jobs:
     env:
       QUEUE_SEQUENCES: ${{ github.workspace }}/sequences
       QUEUE_SEQUENCE_COUNT: 200
+      CLOSE_REPLAY: ${{ github.workspace }}/close-replay.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -73,12 +74,18 @@ jobs:
           source="$GITHUB_WORKSPACE/evals/internal/historyqueues/testdata/checkpoint_sequences_test.go"
           target="$PWD/service/history/queues/rust_checkpoint_sequences_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -v -run '^TestCloseCheckpointWindow$' ./service/history/queues
+          test -s "$CLOSE_REPLAY"
+          cat "$CLOSE_REPLAY"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -v -run '^TestCheckpointSequences$' ./service/history/queues | tee "$RUNNER_TEMP/generate.log"
           grep -F -- '--- PASS: TestCheckpointSequences' "$RUNNER_TEMP/generate.log"
       - name: Repeat them in Rust from the states that Go stored
         working-directory: rust
         run: |
           set -o pipefail
+          cargo test --locked -p temporal-history --lib queues::service::tests:: -- --include-ignored | tee "$RUNNER_TEMP/window.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/window.log"
+          cargo fmt -p temporal-history -- --check
           cargo test --locked -p temporal-history --lib shard::tests::queues::sequences::sequences_match_go -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/rust.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/rust.log"
       - name: Repeat them in Go from the states that Rust stored
