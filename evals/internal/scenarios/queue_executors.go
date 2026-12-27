@@ -486,8 +486,12 @@ func speculativeTimeout(ctx context.Context, e *Env) error {
 		return err
 	}
 	select {
-	case <-updated:
-		// The workflow ended without looking at the update. What the caller hears is not the point here.
+	case updateErr := <-updated:
+		var closed *serviceerror.NotFound
+		if !errors.As(updateErr, &closed) || closed.Error() != "workflow update was aborted by closing workflow" {
+			return fmt.Errorf("pending update after stale task and close: got %T %v, want closing workflow NotFound", updateErr, updateErr)
+		}
+		fmt.Printf("speculative stale=%q update=%T %q\n", stale.Error(), closed, closed.Error())
 	case <-time.After(20 * time.Second):
 		return errors.New("the caller of the update still waits after the end of the workflow")
 	}
