@@ -96,6 +96,10 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards ]]; then
+  run_candidate rust_history history
+  exit 0
+fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
