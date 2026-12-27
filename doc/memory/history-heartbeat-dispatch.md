@@ -91,7 +91,8 @@ heartbeat Actions selector checks the named test and captures `rollback.trace`.
 
 Run 52070859606 at c3548f66 was queued without these controls. The separate
 `t3/history-heartbeat-failure-run` branch runs the unchanged 3abce89f controls
-on push, independently of the original verification. Results pending.
+on push, independently of the original verification. Run 52071197225 at
+4e64a7d1 was confirmed queued. Neither queue status establishes a pass.
 
 Pinned Go `workflow_heartbeat_notification.go:227` detaches cancellation,
 then bounds the RPC by the namespace timeout. Deadline exceeded and a Matching
@@ -113,3 +114,33 @@ After each fault marker, send a second signal on the same started task and
 require just one ingress, no poll completion over 2.5s, both signals in the
 linked completed history and no outbound insert. These are behavioral checks,
 not metrics assertions or coverage of an in-band Nexus timeout response.
+
+## Client construction versus recovery (source inspection only)
+
+The apparent per-send initialization difference is not a demonstrated runtime
+gap in the standard service graph. Pinned Go `service/history/fx.go:314` takes
+`HistoryEngineFactoryParams` (`history_engine_factory.go:31`), which requires
+both raw and retrying Matching clients. `common/resource/fx.go:336` resolves
+the raw client from the bean before an engine can serve. The WHN goroutine's
+`shard/context_impl.go:2448` lookup hits that same bean's cached raw client
+(`client/client_bean.go:142,236`). The `internal_error` branch could be
+exercised by a substitute shard or bean, not by ordinary host loss. Rust
+`services/history/transfer.rs:224` already requires `shared.matching()` before
+`services/history.rs:175` clones it for WHN. `temporal-client/src/bean.rs:124`
+caches it for the service lifetime. Neither path adds a WHN startup dependency.
+
+- Missing resolver registration: Go `common/membership/ringpop/monitor.go:520`
+  and `static/monitor.go:56`, Rust `temporal-membership/src/monitor.rs:496`
+  report unknown service. Client construction then fails during service wiring,
+  not on the first eligible signal. This is distinct from zero live peers.
+- Registered resolver with no hosts: Go `client/matching/client.go:197` routes
+  before obtaining a connection (`client/clientfactory.go:258` insufficient
+  hosts); Rust `temporal-client/src/matching.rs:264` returns Unavailable on an
+  empty lookup. No handler ingress is necessary for a dispatch failure. This
+  does not imply unrelated workflow polling can succeed during an outage.
+- Shard reacquisition reuses service clients. A later eligible task can route
+  against refreshed membership; recovery does not replay a dropped notice for
+  the old task. A process restart repeats service wiring. The injected RPC
+  errors exercise neither membership churn nor process restart. To test actual
+  recovery, isolate WHN routing after a task starts, restore it, then require
+  delivery for a newly started task without replaying the first notification.
