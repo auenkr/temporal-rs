@@ -12,3 +12,9 @@ jobs:
       global_restore: true
       history_case: activity_failback_incremental
       fixture: validity-lost
+  restart:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-lost-restart

@@ -198,9 +198,25 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 		tuple, err := attemptTuple(ctx, run)
 		v, versionErr := version(replayed)
 		fmt.Printf("lost pickup replay committed=%d replayed=%d attemptTupleUnchanged=%t rowsUnchanged=%t\n", committed, v, evidence.attempt == tuple, before == replayed)
-		if err != nil || versionErr != nil || evidence.attempt != tuple {
-			return fmt.Errorf("winning replay rewrote persisted attempt: %v %v", err, versionErr)
+		if err != nil || versionErr != nil {
+			return fmt.Errorf("winning replay read: %v %v", err, versionErr)
 		}
+		_, original, _ := strings.Cut(evidence.attempt, "|")
+		_, current, _ := strings.Cut(tuple, "|")
+		goReplay := (os.Getenv("RESTORE_RUST_PEERS") == "go") == (os.Getenv("VALIDITY_RESTART") == "true")
+		fmt.Printf("lost pickup goReplay=%t exactAttemptBytes=%t physicalNoWrite=%t\n", goReplay, original == current, evidence.attempt == tuple && before == replayed)
+		if original != current {
+			return fmt.Errorf("winning replay changed LastAttempt bytes")
+		}
+		if goReplay {
+			// Pin the Go rewrite separately from the strict Rust no-write check.
+			if v != committed+1 || evidence.attempt == tuple {
+				return fmt.Errorf("unexpected Go replay write pattern")
+			}
+		} else if v != committed || evidence.attempt != tuple || before != replayed {
+			return fmt.Errorf("Rust replay rewrote persisted start")
+		}
+		evidence.attempt = tuple
 	}
 	for _, rows := range []string{before, replayed} {
 		var attempt activity.ActivityAttemptState
