@@ -152,6 +152,9 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if service == "matching" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "history_standalone_unsent_swap" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "UNSENT_GATE="+os.Getenv("UNSENT_GATE"))
+	}
 	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "history_heartbeat_dispatch" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "PROMETHEUS_ENDPOINT=127.0.0.1:9097")
 	}
