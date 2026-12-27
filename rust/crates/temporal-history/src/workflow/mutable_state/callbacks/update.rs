@@ -32,8 +32,14 @@ impl MutableState {
         pending: &[CallbackAddition],
     ) -> Result<()> {
         self.check_update_registration()?;
-        let root = self.callback_root()?;
-        let mut usage = root.callback_metadata.unwrap_or_default();
+        let mut usage = if self.new_chasm_root.is_some() && self.chasm_nodes.is_empty() {
+            self.start_callbacks
+                .as_ref()
+                .and_then(|start| start.state.callback_metadata.clone())
+        } else {
+            self.callback_root()?.callback_metadata
+        }
+        .unwrap_or_default();
         let mut seen = BTreeSet::new();
         for held in pending {
             if !seen.insert((&held.update_id, &held.request_id))
