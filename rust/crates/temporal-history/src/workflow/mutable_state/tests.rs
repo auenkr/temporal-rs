@@ -4,6 +4,7 @@ mod close;
 mod pending;
 mod rebuild;
 mod standalone_retry;
+mod standalone_retry_pickup;
 mod state_sync;
 mod transaction;
 

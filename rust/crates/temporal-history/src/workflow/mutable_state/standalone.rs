@@ -51,6 +51,10 @@ fn start_timer() -> u32 {
     temporal_chasm::type_id::generate_type_id("activity.startToCloseTimer")
 }
 
+fn pickup_timer() -> u32 {
+    temporal_chasm::type_id::generate_type_id("activity.scheduleToStartTimer")
+}
+
 fn heartbeat_timer() -> u32 {
     temporal_chasm::type_id::generate_type_id("activity.heartbeatTimer")
 }
@@ -281,6 +285,12 @@ impl MutableState {
             );
         }
         if !eager {
+            self.schedule_standalone_timer(
+                pickup_timer(),
+                time_value(now.as_ref()),
+                start.schedule_to_start_timeout,
+                1,
+            )?;
             self.enqueue_standalone_dispatch(1, false)?;
             return Ok(None);
         }
@@ -325,7 +335,9 @@ impl MutableState {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
         };
-        let data = if type_id == start_timer() {
+        let data = if type_id == pickup_timer() {
+            a::ScheduleToStartTimeoutTask { stamp }.encode_to_vec()
+        } else if type_id == start_timer() {
             a::StartToCloseTimeoutTask { stamp }.encode_to_vec()
         } else {
             a::HeartbeatTimeoutTask { stamp }.encode_to_vec()
@@ -366,9 +378,9 @@ impl MutableState {
             return Ok(false);
         }
         let root: a::ActivityState = self.activity_data("")?;
-        if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
-            || !root.eager_execution_accepted
-        {
+        let waiting = root.status() == Phase::Scheduled;
+        let running = matches!(root.status(), Phase::Started | Phase::CancelRequested);
+        if !waiting && !(running && root.eager_execution_accepted) {
             return Ok(false);
         }
         let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
@@ -385,6 +397,24 @@ impl MutableState {
             let Some(data) = task.data.as_ref() else {
                 continue;
             };
+            if waiting {
+                if task.type_id != pickup_timer() {
+                    continue;
+                }
+                let timer = a::ScheduleToStartTimeoutTask::decode(data.data.as_ref())
+                    .map_err(|err| Error::internal(err.to_string()))?;
+                if timer.stamp != attempt.stamp {
+                    continue;
+                }
+                if self.now() < due {
+                    return Err(Error::unavailable("activity pickup timeout not due"));
+                }
+                self.apply_standalone(
+                    &Token::default(),
+                    Update::Timeout(TimeoutType::ScheduleToStart),
+                )?;
+                return Ok(true);
+            }
             let (kind, stamp) = if task.type_id == start_timer() {
                 let timer = a::StartToCloseTimeoutTask::decode(data.data.as_ref())
                     .map_err(|err| Error::internal(err.to_string()))?;
@@ -548,8 +578,12 @@ impl MutableState {
             }
         }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
+        let allowed_pending = matches!(
+            update,
+            Update::RequestCancel(_) | Update::Timeout(TimeoutType::ScheduleToStart)
+        );
         if !self.is_running()
-            || (root.status() == Phase::Scheduled && !matches!(update, Update::RequestCancel(_)))
+            || (root.status() == Phase::Scheduled && !allowed_pending)
             || (token.attempt != 0 && token.attempt != info.attempt)
             || (token.activity_attempt_stamp != 0
                 && attempt.started_stamp != 0
@@ -598,6 +632,23 @@ impl MutableState {
                 root.status = Phase::CancelRequested as i32;
                 self.activity_node("", Some(archetype()), &root);
                 return Ok(WriteResult::Applied);
+            }
+            Update::Timeout(TimeoutType::ScheduleToStart) => {
+                let timeout = TimeoutFailureInfo {
+                    timeout_type: TimeoutType::ScheduleToStart as i32,
+                    last_heartbeat_details: self.standalone_info(true)?.heartbeat_details,
+                };
+                let failure = Failure {
+                    message: "activity ScheduleToStart timeout".into(),
+                    cause: info.last_failure.map(Box::new),
+                    failure_info: Some(FailureInfo::TimeoutFailureInfo(timeout)),
+                    ..Default::default()
+                };
+                outcome.retry_state = RetryState::Timeout as i32;
+                outcome.variant = Some(Variant::Failed(Failed {
+                    failure: Some(failure),
+                }));
+                (Phase::TimedOut, attempt.last_worker_identity.clone())
             }
             Update::Timeout(kind) => {
                 let mut failure = Failure {
@@ -716,9 +767,15 @@ impl MutableState {
             .get_mut("")
             .and_then(|node| node.metadata.attributes.as_mut())
         {
+            attrs.pure_tasks.retain(|task| {
+                task.type_id != start_timer()
+                    && task.type_id != heartbeat_timer()
+                    && task.type_id != pickup_timer()
+            });
+            let dispatch = temporal_chasm::type_id::generate_type_id("activity.dispatch");
             attrs
-                .pure_tasks
-                .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
+                .side_effect_tasks
+                .retain(|task| task.type_id != dispatch);
         }
         self.activity_node("LastAttempt", None, &attempt);
         self.activity_node("Outcome", None, &outcome);

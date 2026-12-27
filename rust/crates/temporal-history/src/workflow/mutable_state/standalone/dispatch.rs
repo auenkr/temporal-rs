@@ -111,6 +111,9 @@ impl MutableState {
             }
             let node = self.chasm_nodes.get_mut("").expect("activity root");
             if let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes {
+                attrs
+                    .pure_tasks
+                    .retain(|task| task.type_id != pickup_timer());
                 let dispatch = temporal_chasm::type_id::generate_type_id("activity.dispatch");
                 attrs
                     .side_effect_tasks
