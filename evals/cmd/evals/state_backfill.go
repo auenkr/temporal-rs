@@ -299,7 +299,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
 	var afterFailover []func() error
-	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "commit", "append", "same-version"} {
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "append", "commit", "same-version"} {
 		changing := test == "handoff" || test == "commit" || test == "append"
 		running := test == "running" || changing || test == "same-version"
 		lateOwner := test == "new-owner" || running
