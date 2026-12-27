@@ -541,6 +541,61 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
+	for _, seeded := range []bool{false, true} {
+		run, err := start()
+		if err != nil {
+			return err
+		}
+		events, err := fullLocalHistory(local, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) != 2 || events.Events[1].EventType != enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+			return fmt.Errorf("open snapshot start: %v %v", events, err)
+		}
+		state, err := read(ctx, source, run)
+		if err != nil || state.GetExecutionState().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || state.NextEventId != 3 ||
+			state.ExecutionInfo.WorkflowTaskScheduledEventId != 2 || state.ExecutionInfo.WorkflowTaskStartedEventId != 0 {
+			return fmt.Errorf("expected pending source task for %s: %v", run.RunId, err)
+		}
+		if seeded {
+			if err := deliverOwnerBatch(ctx, target, ns, run, events.Events, nil); err != nil {
+				return fmt.Errorf("seed open run through events: %w", err)
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+		}
+		baseline, err := snapshotStorage(ctx, ns, run)
+		if err != nil || (!seeded && baseline != "") || (seeded && baseline == "") {
+			return fmt.Errorf("open baseline seeded=%t rows=%q: %v", seeded, baseline, err)
+		}
+		check := func() error {
+			reads := relay.stateReads.Load()
+			for _, force := range []bool{false, true} {
+				_, err := target.ReplicateWorkflowState(ctx, &hs.ReplicateWorkflowStateRequest{NamespaceId: ns, WorkflowState: state, RemoteCluster: active.name, IsForceReplication: force})
+				if status.Code(err) != codes.Internal || status.Convert(err).Message() != "Replicate non completed workflow state is not supported." {
+					return fmt.Errorf("open snapshot seeded=%t force=%t: %v", seeded, force, err)
+				}
+				stored, err := read(ctx, target, run)
+				current, ownerErr := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}})
+				if seeded {
+					if err != nil || ownerErr != nil || !proto.Equal(current.GetExecution(), run) || stored.GetExecutionInfo().GetWorkflowTaskScheduledEventId() != 2 || stored.NextEventId != 3 {
+						return fmt.Errorf("lost pending standby owner: %v %v", err, ownerErr)
+					}
+				} else if status.Code(err) != codes.NotFound || status.Code(ownerErr) != codes.NotFound {
+					return fmt.Errorf("unexpected standby run or owner: %v %v", err, ownerErr)
+				}
+				rows, err := snapshotStorage(ctx, ns, run)
+				if err != nil || rows != baseline || relay.stateReads.Load() != reads {
+					return fmt.Errorf("open snapshot changed rows or fetched history: %q -> %q: %v", baseline, rows, err)
+				}
+				fmt.Printf("open snapshot seeded=%t force=%t Internal unchanged\n", seeded, force)
+			}
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		takeover = append(takeover, check)
+	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
 		return err
 	}
@@ -702,14 +757,26 @@ func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns st
 	return run, events, nil
 }
 
-func snapshotRows(ctx context.Context, ns string, run *common.WorkflowExecution, histories *versions.VersionHistories, winner, prior *history.History, current bool) error {
-	query := func(sql string) (string, error) {
+func snapshotQuery(ctx context.Context, ns string, run *common.WorkflowExecution) func(string) (string, error) {
+	return func(sql string) (string, error) {
 		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "global_standby", "-v", "ns="+ns, "-v", "wf="+run.WorkflowId, "-v", "run="+run.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(sql)
 		out, err := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out)), err
 	}
+}
+
+func snapshotStorage(ctx context.Context, ns string, run *common.WorkflowExecution) (string, error) {
+	return snapshotQuery(ctx, ns, run)(`
+SELECT 'execution', xmin, ctid FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf'
+UNION ALL SELECT 'owner', xmin, ctid FROM current_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf'
+UNION ALL SELECT 'tree', xmin, ctid FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex')
+UNION ALL SELECT 'node', xmin, ctid FROM history_node WHERE tree_id=decode(replace(:'run','-',''),'hex') ORDER BY 1,3;`)
+}
+
+func snapshotRows(ctx context.Context, ns string, run *common.WorkflowExecution, histories *versions.VersionHistories, winner, prior *history.History, current bool) error {
+	query := snapshotQuery(ctx, ns, run)
 	rows, err := query(`SELECT (SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM current_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf' AND run_id=decode(replace(:'run','-',''),'hex')),(SELECT count(*) FROM history_tree WHERE tree_id=decode(replace(:'run','-',''),'hex'));`)
 	owner := 0
 	if current {
