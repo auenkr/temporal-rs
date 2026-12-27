@@ -269,7 +269,8 @@ impl WorkflowApi {
                 version_stamp: capabilities::stamp(
                     poll.worker_version_capabilities.as_ref(),
                     poll.deployment_options.as_ref(),
-                ),
+                )
+                .filter(|stamp| stamp.use_versioning),
                 redirect_info: req.build_id_redirect_info,
                 worker_control_task_queue: poll.worker_control_task_queue,
                 started_clock: Some(shard.new_vector_clock()?),

@@ -164,7 +164,8 @@ impl WorkflowApi {
                 version_stamp: temporal_worker_versioning::capabilities::stamp(
                     poll.worker_version_capabilities.as_ref(),
                     poll.deployment_options.as_ref(),
-                ),
+                )
+                .filter(|stamp| stamp.use_versioning),
                 redirect_info: req.build_id_redirect_info,
                 target_deployment_version: req.target_deployment_version,
                 target_revision_number: req.task_dispatch_revision_number,
