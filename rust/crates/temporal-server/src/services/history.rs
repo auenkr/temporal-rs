@@ -153,6 +153,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
     let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
     let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
+    let retry_stamp = keys::ENABLE_ACTIVITY_RETRY_STAMP_INCREMENT.get(dynamic);
     let skip = keys::WORKFLOW_TIME_SKIPPING_ENABLED.get(dynamic);
     let max_skip = keys::TIME_SKIPPING_MAX_ACCUMULATED_DURATION.get(dynamic);
     let transitions = keys::ENABLE_TRANSITION_HISTORY.get(dynamic);
@@ -205,6 +206,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let archive_delay = archive_delay.clone();
             let retention_jitter = retention_jitter.clone();
             let execution_timer = execution_timer.clone();
+            let retry_stamp = retry_stamp.clone();
             let skip = skip.clone();
             let max_skip = max_skip.clone();
             let transitions = transitions.clone();
@@ -227,6 +229,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     archival_processor_archive_delay: archive_delay.get(),
                     retention_timer_jitter_duration: retention_jitter.get(),
                     enable_workflow_execution_timeout_timer: execution_timer.get(),
+                    enable_activity_retry_stamp_increment: retry_stamp.get(),
                     time_skipping_enabled: skip.value(name),
                     max_skip: max_skip.get(),
                     enable_transition_history: transitions.value(name),
