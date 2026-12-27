@@ -30,11 +30,17 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 '''
 
 
+scheduler = os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
+
+
 def overlay(tmp):
     src = root / 'go/api/historyservice/v1/service_grpc.pb.go'
-    text = src.read_text()
     constructor = 'return &historyServiceClient{cc}'
-    assert text.count(constructor) == 1 and text.count('c.cc.Invoke(') == 78
+    if scheduler:
+        src = root / 'go/chasm/lib/scheduler/gen/schedulerpb/v1/service_grpc.pb.go'
+        constructor = 'return &schedulerServiceClient{cc}'
+    text = src.read_text()
+    assert text.count(constructor) == 1 and text.count('c.cc.Invoke(') == (9 if scheduler else 78)
     text = text.replace('import (', 'import (\n "os"\n "encoding/json"\n "google.golang.org/grpc/peer"', 1)
     text = text.replace(constructor, '''if dir := os.Getenv("HISTORY_PEERS"); dir != "" {
         cc = observedHistoryConn{cc, dir, os.Getenv("HISTORY_CALLER")}
@@ -54,13 +60,23 @@ def report(results):
         run = json.loads((results / (label + '.json')).read_text())
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == 22
+        if scheduler:
+            assert names == {'scheduler_public_trace'}
+        else:
+            assert len(names) == 22
         folder = results / 'history-peers' / side
         seen = set()
+        patches = 0
         for raw in (folder / 'calls.jsonl').read_text().splitlines():
             r = json.loads(raw)
             m = r['method'].removeprefix('/temporal.server.api.historyservice.v1.HistoryService/')
-            assert m in methods and r['scenario'] in names
+            if scheduler:
+                assert r['method'] == '/temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService/PatchSchedule', r
+                assert r['caller'] == 'frontend' and r['code'] == 'OK' and not r['message'], r
+                patches += 1
+            else:
+                assert m in methods
+            assert r['scenario'] in names
             if not r['peer'] and r['code'] != 'OK':
                 continue
             assert r['peer'] == '127.0.0.1:7234', r
@@ -68,7 +84,14 @@ def report(results):
             assert proof['commit'] == run['commit'] and proof['services']['history']['pid'] == run['services']['history']['pid']
             assert proof['services'][r['caller']]['impl'] == 'go'
             seen.add((m, r['scenario'], r['caller'], r['code'], r['message']))
+        if scheduler:
+            # Five triggers twice, five replays, two extras, then all seven again.
+            assert patches == 24, (side, patches)
+            print(side, patches, 'successful public patches from Go Frontend to History')
         sides.append(seen)
+    if scheduler:
+        assert sides[0] == sides[1]
+        return
     common = sides[0] & sides[1]
     ok = {row[0] for row in common if row[3] == 'OK'}
     lines = ['method\tpaired_success\tpaired_exact_error\tgo_only\trust_only']

@@ -46,7 +46,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	switch name {
 	case "scheduler_collision":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, skip, buffer}
-	case "scheduler_mixed_skip", "scheduler_patch", "scheduler_public":
+	case "scheduler_mixed_skip", "scheduler_patch", "scheduler_public", "scheduler_public_trace":
 		// A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
 		policies = []enumspb.ScheduleOverlapPolicy{skip, skip, buffer, skip, buffer}
 		deferredIndex = 2
@@ -66,7 +66,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	target.Input = input
 	collision := name == "scheduler_collision"
-	public := collision || name == "scheduler_public"
+	stable := name == "scheduler_public_trace"
+	public := stable || collision || name == "scheduler_public"
 	live := public || name == "scheduler_patch"
 	send := func(c schedulerpb.SchedulerServiceClient, req *schedulerpb.PatchScheduleRequest) error {
 		if public {
@@ -115,7 +116,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	var first, second string
 	var done *schedulerpb.InvokerState
-	env.Cluster.HoldSchedulerReply = true
+	env.Cluster.HoldSchedulerReply = !stable
 	defer func() { env.Cluster.HoldSchedulerReply = false }()
 	err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 		if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
@@ -179,7 +180,15 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					if err != nil {
 						return err
 					}
-					if root.GetConflictToken() != token || root.GetInfo().GetOverlapSkipped() != int64(n+1-retained) || root.GetInfo().GetActionCount() != 0 {
+					var actions int64
+					if stable {
+						first = i.BufferedStarts[0].RunId
+						if first == "" {
+							return fmt.Errorf("waiting for first start acknowledgment")
+						}
+						actions = 1
+					}
+					if root.GetConflictToken() != token || root.GetInfo().GetOverlapSkipped() != int64(n+1-retained) || root.GetInfo().GetActionCount() != actions {
 						return fmt.Errorf("trigger %d counts %v", n, root)
 					}
 					return nil
@@ -190,6 +199,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		}
 		if live && (starts[0].WorkflowId == starts[1].WorkflowId) != collision {
 			return fmt.Errorf("unexpected target IDs %s %s", starts[0].WorkflowId, starts[1].WorkflowId)
+		}
+		if stable {
+			return singleSchedulerTarget(ctx, ns, id)
 		}
 		var pending, waiting *schedulespb.BufferedStart
 		if err := eventually(ctx, 40*time.Second, func() error {
@@ -257,7 +269,11 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		}
 		return value
 	}
-	for phase, impl := range []string{recovery, recovery, cluster.Go} {
+	owners := []string{recovery, recovery, cluster.Go}
+	if stable {
+		owners = owners[:2]
+	}
+	for phase, impl := range owners {
 		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
 			if live {
 				for _, req := range patches {
