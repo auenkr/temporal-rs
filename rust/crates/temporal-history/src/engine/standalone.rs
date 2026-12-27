@@ -401,10 +401,10 @@ impl WorkflowApi {
                         return existing.release();
                     }
                     if prior.execution_state().state() != WorkflowExecutionState::Zombie
-                        || snapshot
-                            .execution_state
-                            .as_ref()
-                            .is_none_or(|s| s.state() != WorkflowExecutionState::Completed)
+                        || !matches!(
+                            snapshot.execution_state.as_ref().map(|s| s.state()),
+                            Some(WorkflowExecutionState::Running | WorkflowExecutionState::Completed)
+                        )
                         || local.is_empty()
                         || local.iter().any(|v| check_staleness(history, v).is_err())
                         || base.is_some_and(|v| check_staleness(local, &v).is_err())
@@ -419,6 +419,14 @@ impl WorkflowApi {
                             Import::Replace
                         },
                     )?;
+                    // The source still owned this run when it wrote the update.
+                    // Suppress it locally until the conflict termination arrives.
+                    if prior.is_running() {
+                        prior.update_state_status(
+                            WorkflowExecutionState::Zombie,
+                            WorkflowExecutionStatus::Running,
+                        )?;
+                    }
                     return existing
                         .persist(
                             shard.as_ref(),
