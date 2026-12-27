@@ -303,34 +303,32 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				if backend == "" {
 					t.Fatal("original transaction ended before takeover")
 				}
-				// Either startup (shard acquisition) or the commit RPC can block.
-				// Observe the actual database dependency before letting the old
-				// statement finish and PostgreSQL notice its disconnected client.
+				// The new owner must wait on the old transaction during shard acquisition.
 				started := make(chan error, 1)
-				go func() { started <- servers.StartStoppedHistory(ctx, second) }()
-				var commit *historyservice.ImportWorkflowExecutionResponse
-				waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND ` + backend + ` = ANY(pg_blocking_pids(pid))`
+				startCtx, stopStart := context.WithCancel(ctx)
+				go func() {
+					defer close(started)
+					started <- servers.StartStoppedHistory(startCtx, second)
+				}()
+				defer func() {
+					stopStart()
+					<-started
+				}()
+				waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity
+WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='transactionid'
+AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking_pids(pid)) ORDER BY pid`
 				for {
 					select {
 					case err := <-started:
-						check(err)
-						started = nil
-						host = connect(second)
-						go func() {
-							var err error
-							commit, err = host.ImportWorkflowExecution(ctx, request)
-							done <- err
-						}()
-					case err := <-done:
-						t.Fatalf("replacement commit exited before lock observation: %v", err)
+						t.Fatalf("replacement startup exited before shard lock observation: %v", err)
 					default:
 					}
 					if blocked := sql(waiter); blocked != "" {
 						verify("0|4")
-						if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) == "" {
+						if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) != blocked {
 							t.Fatal("lost lock dependency or changed staging during takeover")
 						}
-						t.Logf("takeover %s -> %s old backend=%s startup complete=%t waiter=%s", first, second, backend, started == nil, blocked)
+						t.Logf("takeover %s -> %s old backend=%s waiter=%s", first, second, backend, blocked)
 						sql("SELECT nextval('import_release')")
 						break
 					}
@@ -339,21 +337,21 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 					}
 					time.Sleep(50 * time.Millisecond)
 				}
-				if started != nil {
-					check(<-started)
-					host = connect(second)
-					commit, err = host.ImportWorkflowExecution(ctx, request)
-					check(err)
-				} else {
-					check(<-done)
-				}
+				check(<-started)
 				if servers.PIDs()["history"] == pid {
 					t.Fatal("unchanged History PID")
 				}
 				if sql("SELECT count(*) "+marker) != "0" || sql("SELECT count(*) FROM pg_stat_activity WHERE pid="+backend) != "0" || !bytes.Equal(original, request.Token) {
 					t.Fatal("old backend survived or token changed")
 				}
-				t.Logf("natural disconnect backend=%s replacement History=%d", backend, servers.PIDs()["history"])
+				verify("0|4")
+				if sql(state) != staged {
+					t.Fatal("rollback changed staged history or current owner")
+				}
+				t.Logf("natural disconnect backend=%s replacement History=%d rollback=0|4", backend, servers.PIDs()["history"])
+				host = connect(second)
+				commit, err := host.ImportWorkflowExecution(ctx, request)
+				check(err)
 				if commit.EventsApplied || len(commit.Token) != 0 || sql(state) != "1|"+strings.TrimPrefix(staged, "0|") {
 					t.Fatalf("unexpected resumed commit %v", commit)
 				}
