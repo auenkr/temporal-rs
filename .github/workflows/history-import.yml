@@ -70,6 +70,7 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$FIRST" == rust || "$SECOND" == rust ]]; then cargo build --locked -p temporal-server; fi
       - run: evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - run: evals/scripts/setup-postgres.sh global_standby visibility_standby
       - working-directory: evals
         shell: bash
         run: |
