@@ -213,3 +213,24 @@ No interoperability failure was observed in these paths. Raw bytes still
 differ for consumers comparing separate Go reads. This test covers direct
 redelivery, not automatic stream publication, ACKs, reverse pagination or
 a consumer that receives only the regenerated close first.
+
+## Reverse pagination of a repeatedly imported loser
+
+[Actions run 52071182907](https://github.com/auenkr/temporal-rs/actions/runs/52071182907)
+passed all four History combinations at `6cb659018d53e9ec3620b9501ff516f59f63ae78`.
+
+Use the explicit losing run ID with `GetWorkflowExecutionHistoryReverse`.
+Decode the three original committed batches **before** either retry.
+Forward raw reads can pick a newer transaction for node 4, so using a
+fresh forward read as the reverse oracle would compare different events.
+Reverse traversal follows the execution's committed transaction chain.
+
+With maximum page size 1 the first reverse page includes both events 5
+and 4. Save that cursor before retry and another after the second cold
+retry. Check the full traversal and the saved suffixes through version 11
+takeover, both on the committing History and after swapping back. In the
+Go→Rust case Rust reads five physical rows, including three transactions
+for node 4. The logical traversal is exactly 5, 4, 3, 2, 1 and the saved
+suffix is 3, 2, 1. Compare entire event protos including the original
+task IDs and timestamps. Require termination and reject extra events.
+This fixture exercises direct History RPCs for an explicit PostgreSQL run.
