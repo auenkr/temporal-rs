@@ -195,6 +195,13 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil || !time.Now().Before(due) {
 			return fmt.Errorf("cancel before %s: %v", due, err)
 		}
+		closed, err := client.DescribeActivityExecution(ctx, desc)
+		if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
+			return fmt.Errorf("initial cancellation %v: %v", closed, err)
+		}
+		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil {
+			return fmt.Errorf("cancel replay: %w", err)
+		}
 		rows, err = standaloneRows(ctx, "global_active", run)
 		if err != nil {
 			return err
@@ -208,8 +215,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 			if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetAttempt() != 2 || info.GetCloseTime() == nil || !info.GetCloseTime().AsTime().Before(due) || info.GetCanceledReason() != request.Reason || !proto.Equal(info.GetLastFailure(), cause) || result.GetMessage() != "Activity canceled" || canceled.GetIdentity() != request.Identity || !proto.Equal(canceled.GetDetails(), want) {
 				return fmt.Errorf("cancel outcome %v: %v", resp, err)
 			}
-			if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil {
-				return fmt.Errorf("cancel replay: %w", err)
+			if !proto.Equal(info.GetCloseTime(), closed.GetInfo().GetCloseTime()) || !proto.Equal(resp.GetOutcome(), closed.GetOutcome()) {
+				return fmt.Errorf("cancellation changed after replay: %v", resp)
 			}
 			if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 				return err
