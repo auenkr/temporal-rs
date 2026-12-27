@@ -15,6 +15,11 @@ pub(crate) enum Update {
     Fail(Option<Box<Failure>>, String),
     Cancel(Option<Payloads>, String),
 }
+pub(crate) enum WriteResult {
+    Applied,
+    CancelRequested,
+    Duplicate,
+}
 use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
 use temporal_persistence::{blob::DataBlob, manager::execution::ChasmNode};
 use temporal_proto::temporal::api::{
@@ -349,8 +354,21 @@ impl MutableState {
         }))
     }
 
-    pub(crate) fn apply_standalone(&mut self, token: &Token, update: Update) -> Result<()> {
+    pub(crate) fn apply_standalone(&mut self, token: &Token, update: Update) -> Result<WriteResult> {
         let info = self.standalone_info(false)?;
+        let mut root: a::ActivityState = self.activity_data("")?;
+        if let Update::RequestCancel(req) = &update
+            && let Some(previous) = &root.cancel_state
+        {
+            if !req.request_id.is_empty() && req.request_id == previous.request_id {
+                return Ok(WriteResult::Duplicate);
+            }
+            if root.status() == Phase::CancelRequested {
+                return Err(ServiceError::failed_precondition(format!(
+                    "cancellation already requested with request ID {}", previous.request_id
+                )).into());
+            }
+        }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         if !self.is_running()
             || (token.attempt != 0 && token.attempt != info.attempt)
@@ -360,7 +378,6 @@ impl MutableState {
         {
             return Err(Error::not_found("activity task not found"));
         }
-        let mut root: a::ActivityState = self.activity_data("")?;
         let now = Some(to_proto_timestamp(self.now()));
         let mut outcome = a::ActivityOutcome::default();
         use a::activity_outcome::{Failed, Successful, Variant};
@@ -375,12 +392,13 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                return Ok(());
+                return Ok(if root.status() == Phase::CancelRequested {
+                    WriteResult::CancelRequested
+                } else {
+                    WriteResult::Applied
+                });
             }
             Update::RequestCancel(req) => {
-                if root.status() == Phase::CancelRequested {
-                    return Ok(());
-                }
                 root.cancel_state = Some(a::ActivityCancelState {
                     identity: req.identity,
                     request_id: req.request_id,
@@ -389,7 +407,7 @@ impl MutableState {
                 });
                 root.status = Phase::CancelRequested as i32;
                 self.activity_node("", Some(archetype()), &root);
-                return Ok(());
+                return Ok(WriteResult::Applied);
             }
             Update::Complete(output, identity) => {
                 outcome.variant = Some(Variant::Successful(Successful { output }));
@@ -410,7 +428,13 @@ impl MutableState {
                         time: now,
                         failure: Some(*failure),
                     });
-                outcome.retry_state = RetryState::NonRetryableFailure as i32;
+                outcome.retry_state = if root.retry_policy.is_none() {
+                    RetryState::RetryPolicyNotSet
+                } else if root.status() == Phase::CancelRequested {
+                    RetryState::CancelRequested
+                } else {
+                    RetryState::NonRetryableFailure
+                } as i32;
                 (Phase::Failed, identity)
             }
             Update::Cancel(details, identity) => {
@@ -444,6 +468,6 @@ impl MutableState {
             },
         )?;
         self.execution_info.close_time = now;
-        Ok(())
+        Ok(WriteResult::Applied)
     }
 }

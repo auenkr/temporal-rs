@@ -65,9 +65,17 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		var wantRetry enums.RetryState
 		client := standby.workflow
 		if test.want == enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
+		_, premature := client.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{Namespace: name, TaskToken: t.TaskToken, Identity: worker, Details: payload})
+		if status.Code(premature) != codes.InvalidArgument {
+			return fmt.Errorf("cancel before request: %v", premature)
+		}
 			_, err := client.RequestCancelActivityExecution(ctx, &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: t.ActivityId, RunId: t.ActivityRunId, Identity: "requester", RequestId: uuid.NewString(), Reason: "handoff"})
 			if err != nil {
 				return fmt.Errorf("request cancel: %w", err)
+			}
+			beat, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: t.TaskToken, Identity: worker, Details: payload})
+			if err != nil || !beat.GetCancelRequested() {
+				return fmt.Errorf("missing cancellation heartbeat: %v %v", beat, err)
 			}
 			wantFailure = &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Details: payload, Identity: "requester"}}}
 		} else if test.want == enums.ACTIVITY_EXECUTION_STATUS_FAILED {

@@ -278,7 +278,7 @@ impl WorkflowApi {
         &self,
         token: Task,
         update: crate::workflow::mutable_state::standalone::Update,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(&token.namespace_id, &token.activity_id, &token.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
@@ -299,7 +299,12 @@ impl WorkflowApi {
             lease.release()?;
             return Err(ServiceError::namespace_not_active(ns.name(), &cluster, &owner).into());
         }
-        state.apply_standalone(&token, update)?;
+        use crate::workflow::mutable_state::standalone::WriteResult;
+        let result = state.apply_standalone(&token, update)?;
+        if matches!(result, WriteResult::Duplicate) {
+            lease.release()?;
+            return Ok(false);
+        }
         lease
             .persist(
                 shard.as_ref(),
@@ -310,6 +315,6 @@ impl WorkflowApi {
             )
             .await?
             .release()?;
-        Ok(())
+        Ok(matches!(result, WriteResult::CancelRequested))
     }
 }
