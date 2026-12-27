@@ -155,7 +155,11 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 			defer replacement.Close()
 			history = h.NewHistoryServiceClient(replacement)
 		}
-		for _, change := range []func(*request){nil, nil, func(req *request) { req.ParentExecution.RunId = "" }} {
+		for _, change := range []func(*request){
+			func(req *request) { req.CompletionEvent = direct.CompletionEvent },
+			nil,
+			func(req *request) { req.ParentExecution.RunId = "" },
+		} {
 			if err := reject(change, codes.NotFound, absent); err != nil {
 				return err
 			}
@@ -166,7 +170,7 @@ func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child 
 		if err := verifyChildHistory(ctx, env, parent); err != nil {
 			return err
 		}
-		fmt.Printf("phase=%d parent=%s child=%s initiated=%d started=%d retries=3 version=%d next=%d\n", phase, parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId, before.version, before.next)
+		fmt.Printf("phase=%d parent=%s child=%s initiated=%d started=%d retries=3 version=%d next=%d replay=exact,actual,current\n", phase, parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId, before.version, before.next)
 	}
 	if err := env.Client.SignalWorkflow(ctx, parent.GetID(), parent.GetRunID(), finishSignal, "close"); err != nil {
 		return err
