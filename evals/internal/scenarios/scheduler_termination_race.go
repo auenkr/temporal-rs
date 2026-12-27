@@ -27,6 +27,52 @@ func raceTermination() bool {
 	return os.Getenv("SCHEDULER_RACE_TERMINATION") == "true"
 }
 
+func busyWorkflow(err error) error {
+	failure := status.Convert(err)
+	if failure.Code() != codes.ResourceExhausted || failure.Message() != "Workflow is busy." || len(failure.Details()) != 1 {
+		return fmt.Errorf("expected busy workflow, got %v", err)
+	}
+	detail, ok := failure.Details()[0].(*errordetailspb.ResourceExhaustedFailure)
+	if !ok || detail.Cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW || detail.Scope != enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE {
+		return fmt.Errorf("wrong busy failure: %v", failure.Details())
+	}
+	fmt.Printf("lock timeout cause=%s scope=%s\n", detail.Cause, detail.Scope)
+	return nil
+}
+
+func shorterDeadline(ctx context.Context, host historyservice.HistoryServiceClient, ns, namespace string, run client.WorkflowRun, holder string) error {
+	caller, budget := headers.CallerTypeBackgroundHigh, 300*time.Millisecond
+	if holder == headers.CallerTypeBackgroundHigh {
+		caller, budget = headers.CallerTypeAPI, 1250*time.Millisecond
+	}
+	probe, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	probe = metadata.AppendToOutgoingContext(probe, headers.CallerTypeHeaderName, caller, headers.CallerNameHeaderName, namespace)
+	if caller == headers.CallerTypeAPI {
+		probe = metadata.AppendToOutgoingContext(probe, headers.CallOriginHeaderName, "TerminateWorkflowExecution")
+	}
+	started := time.Now()
+	response, err := host.TerminateWorkflowExecution(probe, &historyservice.TerminateWorkflowExecutionRequest{NamespaceId: ns, TerminateRequest: &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		Identity: "short-waiter", Reason: "must not win",
+	}})
+	elapsed := time.Since(started)
+	fmt.Printf("short deadline %s budget=%v elapsed=%v result=%v\n", caller, budget, elapsed, err)
+	if response != nil {
+		return errors.New("short waiter unexpectedly succeeded")
+	}
+	if caller == headers.CallerTypeAPI {
+		if elapsed < 650*time.Millisecond || elapsed > 1050*time.Millisecond {
+			return fmt.Errorf("expected 500ms API reserve, got %v after %v", err, elapsed)
+		}
+		return busyWorkflow(err)
+	}
+	if status.Code(err) != codes.DeadlineExceeded || elapsed < 250*time.Millisecond || elapsed > 600*time.Millisecond {
+		return fmt.Errorf("expected caller deadline before lock timeout, got %v after %v", err, elapsed)
+	}
+	return nil
+}
+
 type terminationSends chan string
 
 func (sent terminationSends) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
@@ -115,21 +161,24 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 		return "", err
 	}
 	fmt.Println("termination overlap: two payloads sent, close uncommitted, zero replies")
+	minimum := 400 * time.Millisecond
+	var probeErr error
+	if os.Getenv("SCHEDULER_LOCK_DEADLINES") == "true" {
+		minimum = 950 * time.Millisecond
+		probeErr = shorterDeadline(attempt, host, ns, namespace, run, caller)
+	}
 	for range 2 {
 		call := <-replies
 		fmt.Printf("termination race %s %s after %v: %v\n", caller, call.identity, call.elapsed, call.err)
 		if call.err == nil && call.response != nil && winner == "" {
 			winner = call.identity
 		} else if caller == headers.CallerTypeBackgroundHigh {
-			failure := status.Convert(call.err)
-			if call.response != nil || failure.Code() != codes.ResourceExhausted || failure.Message() != "Workflow is busy." || len(failure.Details()) != 1 || call.elapsed < 400*time.Millisecond || call.elapsed > 1500*time.Millisecond {
-				return "", fmt.Errorf("expected background lock timeout near 500ms, got %v in %v", call.err, call.elapsed)
+			if call.response != nil || call.elapsed < minimum || call.elapsed > 1500*time.Millisecond {
+				return "", fmt.Errorf("unexpected background lock timeout: %v in %v", call.err, call.elapsed)
 			}
-			detail, ok := failure.Details()[0].(*errordetailspb.ResourceExhaustedFailure)
-			if !ok || detail.Cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW || detail.Scope != enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE {
-				return "", fmt.Errorf("wrong busy failure: %v", failure.Details())
+			if err := busyWorkflow(call.err); err != nil {
+				return "", err
 			}
-			fmt.Printf("background lock timeout cause=%s scope=%s\n", detail.Cause, detail.Scope)
 		} else if call.response != nil || status.Code(call.err) != codes.NotFound || status.Convert(call.err).Message() != "workflow execution already completed" || call.elapsed < 2*time.Second {
 			return "", fmt.Errorf("unexpected termination result %s: %v %v", call.identity, call.response, call.err)
 		}
@@ -137,5 +186,5 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 	if winner == "" {
 		return "", errors.New("no termination succeeded")
 	}
-	return winner, nil
+	return winner, probeErr
 }

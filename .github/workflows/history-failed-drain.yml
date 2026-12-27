@@ -1,7 +1,7 @@
 name: Concurrent scheduler blocker termination
 on:
   push:
-    branches: [t3/history-background-lock]
+    branches: [t3/history-lock-deadlines]
 permissions:
   contents: read
   actions: read
@@ -11,4 +11,5 @@ jobs:
     with:
       scenario: scheduler_to_workflow_drain
       race_termination: true
+      lock_deadlines: true
       iterations: '1'
