@@ -251,18 +251,24 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				if !strings.HasPrefix(staged, "0|") {
 					t.Fatal(staged)
 				}
-				// A transaction-scoped marker proves entry into this run's AFTER INSERT.
-				// Even if the observer disappears, the blocked insert can never commit.
-				sql(`CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+				// A sequence is visible across transactions even while the insert holds
+				// its locks. The replacement sees the released gate and passes through.
+				sql(`CREATE SEQUENCE import_release;
+CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE expires timestamptz := clock_timestamp() + interval '120 seconds';
 BEGIN
+  IF (SELECT is_called FROM import_release) THEN RETURN NEW; END IF;
   PERFORM pg_advisory_xact_lock(827361, 492153);
-  PERFORM pg_sleep(120);
-  RAISE EXCEPTION 'import pause expired';
+  WHILE NOT (SELECT is_called FROM import_release) LOOP
+    IF clock_timestamp() >= expires THEN RAISE EXCEPTION 'import pause expired'; END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  RETURN NEW;
 END $$;
 CREATE TRIGGER import_pause AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				cleanup := func() {
-					sql(`DROP TRIGGER IF EXISTS import_pause ON executions; DROP FUNCTION IF EXISTS import_pause();`)
+					sql(`SELECT nextval('import_release'); DROP TRIGGER IF EXISTS import_pause ON executions; DROP FUNCTION IF EXISTS import_pause(); DROP SEQUENCE import_release;`)
 				}
 				defer cleanup()
 				const marker = `FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`
@@ -293,21 +299,61 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(original, request.Token) {
 					t.Fatalf("interrupted commit: %v", err)
 				}
-				// PostgreSQL may still be sleeping after its client died. Abort only
-				// the backend holding this fixture's marker before removing the gate.
-				terminated := sql("SELECT pg_terminate_backend(pid,5000) " + marker)
-				if (terminated != "" && terminated != "t") || sql("SELECT count(*) "+marker) != "0" || sql(state) != staged {
-					t.Fatalf("transaction did not roll back: %q", terminated)
+				backend := sql("SELECT pid " + marker)
+				if backend == "" {
+					t.Fatal("original transaction ended before takeover")
 				}
-				cleanup()
-				verify("0|4")
-				check(servers.StartStoppedHistory(ctx, second))
+				// Either startup (shard acquisition) or the commit RPC can block.
+				// Observe the actual database dependency before letting the old
+				// statement finish and PostgreSQL notice its disconnected client.
+				started := make(chan error, 1)
+				go func() { started <- servers.StartStoppedHistory(ctx, second) }()
+				var commit *historyservice.ImportWorkflowExecutionResponse
+				waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND ` + backend + ` = ANY(pg_blocking_pids(pid))`
+				for {
+					select {
+					case err := <-started:
+						check(err)
+						started = nil
+						host = connect(second)
+						go func() {
+							var err error
+							commit, err = host.ImportWorkflowExecution(ctx, request)
+							done <- err
+						}()
+					case err := <-done:
+						t.Fatalf("replacement commit exited before lock observation: %v", err)
+					default:
+					}
+					if blocked := sql(waiter); blocked != "" {
+						verify("0|4")
+						if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) == "" {
+							t.Fatal("lost lock dependency or changed staging during takeover")
+						}
+						t.Logf("takeover %s -> %s old backend=%s startup complete=%t waiter=%s", first, second, backend, started == nil, blocked)
+						sql("SELECT nextval('import_release')")
+						break
+					}
+					if sql("SELECT pid "+marker) != backend {
+						t.Fatal("old transaction ended without a blocked replacement")
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				if started != nil {
+					check(<-started)
+					host = connect(second)
+					commit, err = host.ImportWorkflowExecution(ctx, request)
+					check(err)
+				} else {
+					check(<-done)
+				}
 				if servers.PIDs()["history"] == pid {
 					t.Fatal("unchanged History PID")
 				}
-				host = connect(second)
-				commit, err := host.ImportWorkflowExecution(ctx, request)
-				check(err)
+				if sql("SELECT count(*) "+marker) != "0" || sql("SELECT count(*) FROM pg_stat_activity WHERE pid="+backend) != "0" || !bytes.Equal(original, request.Token) {
+					t.Fatal("old backend survived or token changed")
+				}
+				t.Logf("natural disconnect backend=%s replacement History=%d", backend, servers.PIDs()["history"])
 				if commit.EventsApplied || len(commit.Token) != 0 || sql(state) != "1|"+strings.TrimPrefix(staged, "0|") {
 					t.Fatalf("unexpected resumed commit %v", commit)
 				}
