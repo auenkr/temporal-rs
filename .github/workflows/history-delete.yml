@@ -252,7 +252,6 @@ jobs:
             grep -E "^pending $side->$to run=.* starts=1 completions=1 duplicate=false result=verified$" "$trace"
             if [[ -n "$MATCHING_RECEIVER" ]]; then
               grep -E "^matching takeover impl=$MATCHING_RECEIVER pid=[0-9]+ previous=[0-9]+$" "$trace"
-              grep -E '^physical .* phase=replaced rows=1$' "$trace"
             fi
           done
       - name: Verify physical cleanup separately from public delivery
@@ -260,6 +259,9 @@ jobs:
         run: |
           for trace in results/{go,rust}.trace; do
             grep -E '^physical .* phase=started rows=1$' "$trace"
+            if [[ -n "$MATCHING_RECEIVER" ]]; then
+              grep -E '^physical .* phase=replaced rows=1$' "$trace"
+            fi
             grep -E '^physical .* phase=completed rows=0$' "$trace"
             grep -E '^physical .* phase=final rows=0$' "$trace"
           done

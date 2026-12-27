@@ -71,16 +71,21 @@ func drainInterval(ctx context.Context) error {
 }
 
 func physicalSnapshot(ctx context.Context, query *wf.DescribeActivityExecutionRequest, before []matchingDelivery, phase string) (int, error) {
+	rows, err := physicalRows(ctx, query, before, phase)
+	return len(rows), err
+}
+
+func physicalRows(ctx context.Context, query *wf.DescribeActivityExecutionRequest, before []matchingDelivery, phase string) ([]matchingDelivery, error) {
 	rows, err := lostAckRows(ctx, query.ActivityId)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	for _, row := range rows {
 		if !slices.Contains(before, row) {
-			return 0, fmt.Errorf("unexpected physical delivery %s", row.Key)
+			return nil, fmt.Errorf("unexpected physical delivery %s", row.Key)
 		}
 		fmt.Printf("physical run=%s phase=%s remaining=%s\n", query.RunId, phase, row.Key)
 	}
 	fmt.Printf("physical run=%s phase=%s rows=%d\n", query.RunId, phase, len(rows))
-	return len(rows), nil
+	return rows, nil
 }

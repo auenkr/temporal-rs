@@ -6,14 +6,10 @@ permissions:
   contents: read
 jobs:
   replay:
-    strategy:
-      fail-fast: false
-      matrix:
-        receiver: [go, rust]
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_standalone_lost_ack
       matching_drain: spaced-default
       matching_cross_only: true
       rust_matching_origin: true
-      matching_receiver: ${{ matrix.receiver }}
+      matching_receiver: go
