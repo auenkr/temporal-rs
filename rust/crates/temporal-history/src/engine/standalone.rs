@@ -132,17 +132,19 @@ impl WorkflowApi {
             .state()
             .expect("loaded")
             .standalone_info(query.include_heartbeat_details)?;
+        let outcome=if query.include_outcome {lease.state().expect("loaded").standalone_outcome()?} else {None};
         lease.release()?;
         Ok(wf::DescribeActivityExecutionResponse {
             info: Some(info),
+            outcome,
             ..Default::default()
         })
     }
 
-    pub(crate) async fn heartbeat_standalone(
+    pub(crate) async fn update_standalone(
         &self,
         token: Task,
-        input: api::RecordActivityTaskHeartbeatRequest,
+        update: crate::workflow::mutable_state::standalone::Update,
     ) -> Result<()> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(&token.namespace_id, &token.activity_id, &token.run_id);
@@ -164,8 +166,7 @@ impl WorkflowApi {
             lease.release()?;
             return Err(ServiceError::namespace_not_active(ns.name(), &cluster, &owner).into());
         }
-        state
-            .record_standalone_heartbeat(&token, input.heartbeat_request.and_then(|r| r.details))?;
+        state.apply_standalone(&token, update)?;
         lease
             .persist(
                 shard.as_ref(),

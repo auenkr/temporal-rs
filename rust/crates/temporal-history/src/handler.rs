@@ -542,6 +542,9 @@ macro_rules! workflow_methods {
                     let input = request.into_inner();
                     let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
                     let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if !token.component_ref.is_empty() {
+                        return self.standalone_write(token, &input.namespace_id, standalone::Update::Complete(complete.result.clone(), complete.identity.clone())).await;
+                    }
                     if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
                         return Err(Status::invalid_argument("invalid task token"));
                     }
@@ -574,6 +577,9 @@ macro_rules! workflow_methods {
                     let input = request.into_inner();
                     let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
                     let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if !token.component_ref.is_empty() {
+                        return self.standalone_write(token, &input.namespace_id, standalone::Update::Fail(inner.failure.clone().map(Box::new), inner.identity.clone())).await;
+                    }
                     if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
                         return Err(Status::invalid_argument("invalid task token"));
                     }
@@ -590,6 +596,9 @@ macro_rules! workflow_methods {
                     let input = request.into_inner();
                     let inner = input.cancel_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing cancel request."))?;
                     let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if !token.component_ref.is_empty() {
+                        return self.standalone_write(token, &input.namespace_id, standalone::Update::Cancel(inner.details.clone(), inner.identity.clone())).await;
+                    }
                     if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
                         return Err(Status::invalid_argument("invalid task token"));
                     }
