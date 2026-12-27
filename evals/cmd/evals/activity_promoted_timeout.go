@@ -25,8 +25,12 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	startTimeout := interval
 	var heartbeat *durationpb.Duration
 	renew := os.Getenv("FAILBACK_RENEWED_HEARTBEAT") == "true"
+	cold := os.Getenv("FAILBACK_COLD_RENEWALS") == "true"
 	if renew {
 		interval = 30 * time.Second
+		if cold {
+			interval = 55 * time.Second
+		}
 		startTimeout = 2 * time.Minute
 		heartbeat = durationpb.New(interval)
 	}
@@ -157,6 +161,63 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 			return err
 		}
 		fmt.Printf("renewed run=%s count=%d original=%s recorded=%s due=%s\n", run, index+1, original, beat.AsTime(), due)
+	}
+	if cold {
+		if len(staleTimers) != 2 || len(standby.peers) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return fmt.Errorf("cold renewal requires two replicated checkpoints and isolated standby History")
+		}
+		before, err := standaloneRows(ctx, "global_"+standby.name, run)
+		if err != nil {
+			return err
+		}
+		impl := "go"
+		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+			impl = "rust"
+		}
+		old := standby.peers[0]
+		if _, err := verifiedExecutable(old.Process.Pid, impl); err != nil {
+			return err
+		}
+		if err := old.Process.Kill(); err != nil {
+			return err
+		}
+		standby.peers[0] = nil
+		if err := old.Wait(); err == nil || old.ProcessState.Success() {
+			return fmt.Errorf("standby History did not crash")
+		}
+		restarted, err := standby.launch(ctx, old.Path, "history-cold-renewals", "history")
+		if err != nil {
+			return err
+		}
+		standby.peers[0] = restarted
+		if restarted.Process.Pid == old.Process.Pid {
+			return fmt.Errorf("unchanged standby History PID")
+		}
+		if _, err := verifiedExecutable(restarted.Process.Pid, impl); err != nil {
+			return err
+		}
+		if err := awaitRestore(ctx, "cold checkpoint readable before promotion", func(ctx context.Context) error {
+			desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
+			info := desc.GetInfo()
+			if err != nil || info.GetRunId() != start.RunId || info.GetAttempt() != 1 || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetTotalHeartbeatCount() != 2 || !proto.Equal(info.GetHeartbeatDetails(), details) || !info.GetLastHeartbeatTime().AsTime().Equal(recorded) || info.GetCloseTime() != nil || desc.GetOutcome() != nil {
+				return fmt.Errorf("cold checkpoint mismatch %v: %v", desc, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if current, err := standaloneRows(ctx, "global_"+standby.name, run); err != nil || current != before {
+			return fmt.Errorf("cold restart changed CHASM or record version: %v", err)
+		}
+		if current, err := pendingTimer(); err != nil || current != timerHex {
+			return fmt.Errorf("cold restart changed final timer: %v", err)
+		}
+		for index, stale := range staleTimers {
+			if count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, stale)); err != nil || count != "1" {
+				return fmt.Errorf("cold superseded timer %d count %q: %v", index, count, err)
+			}
+		}
+		fmt.Printf("cold renewal impl=%s pid=%d->%d run=%s count=2 checkpoint=%s timers=3 rows=unchanged\n", impl, old.Process.Pid, restarted.Process.Pid, run, recorded)
 	}
 	if overdue {
 		before := map[*restoreCluster]string{}

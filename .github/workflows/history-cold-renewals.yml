@@ -1,0 +1,20 @@
+name: Cold and warm repeated heartbeat promotion
+on:
+  push:
+    branches: [t3/history-cold-renewals]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-cold-renewals.yml', '.github/workflows/namespace-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [repeated-heartbeat, cold-repeated-heartbeat]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: ${{ matrix.fixture }}
+      global_restore: true
+      history_case: activity_failback_promoted_timeout
