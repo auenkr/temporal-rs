@@ -142,6 +142,7 @@ func describeFuture(ctx context.Context, client op.NexusOperationServiceClient, 
 func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, token []byte) (func(*wf.DescribeNexusOperationExecutionResponse) error, error) {
 	sent := make(closePollSent, 2)
 	type result struct {
+		received time.Time
 		explicit bool
 		response *op.DescribeNexusOperationResponse
 		err      error
@@ -159,7 +160,7 @@ func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, to
 			resp, err := op.NewNexusOperationServiceClient(conn).DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
 				Namespace: namespace, OperationId: key.id, RunId: run, LongPollToken: token, IncludeInput: true, IncludeOutcome: true,
 			}})
-			done <- result{run != "", resp, err}
+			done <- result{time.Now(), run != "", resp, err}
 		}()
 	}
 	for range 2 {
@@ -174,11 +175,23 @@ func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, to
 		return nil, fmt.Errorf("Describe returned before mutation: %v", r.err)
 	case <-time.After(500 * time.Millisecond):
 	}
+	beforeWrite := time.Now()
 	return func(want *wf.DescribeNexusOperationExecutionResponse) error {
 		for range 2 {
 			r := <-done
-			if r.err != nil || !proto.Equal(r.response.GetFrontendResponse(), want) {
-				if got := r.response.GetFrontendResponse(); got != nil {
+			got := r.response.GetFrontendResponse()
+			// Running duration is sampled at projection time. Bound it by the
+			// write and receipt on this runner, then compare every other field.
+			if got.GetInfo() != nil && want.Info.CloseTime == nil {
+				duration := got.Info.ExecutionDuration
+				sampled := got.Info.ScheduleTime.AsTime().Add(duration.AsDuration())
+				if !duration.IsValid() || sampled.Before(beforeWrite) || sampled.After(r.received) {
+					return fmt.Errorf("running duration outside mutation window: %v <= %v <= %v", beforeWrite, sampled, r.received)
+				}
+				got.Info.ExecutionDuration = want.Info.ExecutionDuration
+			}
+			if r.err != nil || !proto.Equal(got, want) {
+				if got != nil {
 					fmt.Printf("wake differences=%s size=%d fresh=%d count=%d fresh=%d\n", describeDifferences(got, want), got.GetInfo().GetStateSizeBytes(), want.Info.StateSizeBytes, got.GetInfo().GetStateTransitionCount(), want.Info.StateTransitionCount)
 				}
 				return fmt.Errorf("Describe wake mismatch explicit=%t transition=%d: %v", r.explicit, want.Info.StateTransitionCount, r.err)
