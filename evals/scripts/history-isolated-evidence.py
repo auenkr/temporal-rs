@@ -22,14 +22,28 @@ def api(path):
 
 def fetch():
     run = json.loads(api(f'runs/{run_id}'))
+    inline = (family == 'import' and os.getenv('GITHUB_JOB') == 'verify-import'
+              and run_id == os.getenv('GITHUB_RUN_ID') and revision == os.getenv('GITHUB_SHA'))
     require(str(run['id']) == run_id and run['repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
             and run['head_sha'] == revision and run['run_attempt'] == 1
             and run['path'] == '.github/workflows/' + workflows[family]
-            and run['conclusion'] == 'success', 'producer identity or attempt')
+            and (run['status'] == 'in_progress' if inline else run['conclusion'] == 'success'),
+            'producer identity or attempt')
     listing = json.loads(api(f'runs/{run_id}/attempts/1/jobs?per_page=100'))
     require(len(listing['jobs']) == listing['total_count'], 'incomplete job listing')
     jobs = [job for job in listing['jobs'] if not (
         family == 'stream' and job['conclusion'] == 'skipped' and job['name'].endswith('bootstrap-pair'))]
+    if family == 'import':
+        checks = [job for job in jobs if job['name'] == 'verify-import']
+        if inline or checks:
+            require(len(checks) == 1 and checks[0]['head_sha'] == revision and
+                    (checks[0]['status'] == 'in_progress' if inline else checks[0]['conclusion'] == 'success'),
+                    'import verifier')
+            jobs.remove(checks[0])
+            for paths in required.values():
+                paths.append('import.log')
+            require({job['name'] for job in jobs} == {f'import ({first}, {second})'
+                    for first in sides for second in sides}, 'import matrix')
     print('producer jobs', [(job['name'], job['conclusion']) for job in jobs])
     require(len(jobs) == {'stream': 3, 'nexus': 1, 'state': 1, 'reapply': 2}.get(family, 4)
             and all(job['conclusion'] == 'success' and job['head_sha'] == revision
@@ -54,6 +68,10 @@ def fetch():
         provenance[name] = dict(id=item['id'], paths=sorted(required[name]))
         archive = api(f"artifacts/{item['id']}/zip")
         require(len(archive) <= 50_000_000, name)
+        if family == 'import':
+            require(item['workflow_run']['head_sha'] == revision and str(item['workflow_run']['id']) == run_id
+                    and item['digest'] == 'sha256:' + hashlib.sha256(archive).hexdigest(), 'import archive')
+            provenance[name]['digest'] = item['digest']
         if family == 'reapply':
             provenance[name].update(revision=item['workflow_run']['head_sha'], run=str(item['workflow_run']['id']),
                                     digest=item['digest'])
@@ -170,6 +188,18 @@ def imports(files):
                 listener(proof, second, port, port == 8234)
                 rows = files[name, folder + 'calls.jsonl']
                 calls(rows, method, port, ['OK'] * count)
+                if port == 8234 and (name, 'import.log') in files:
+                    history = proof['services']['history']
+                    trace = (f'ReplicateEventsV2 OK standby={second} peer=127.0.0.1:8234 '
+                             f'pid={history["pid"]} binary={history["executable"]}')
+                    state = f'{first} retries -> {second} passive retained original events'
+                    records = [re.sub(r'^\s*import_test\.go:\d+: ', '', line)
+                               for line in files[name, 'import.log'].splitlines()
+                               if 'ReplicateEventsV2 OK standby=' in line or 'passive retained original events' in line
+                               or line.startswith(('--- PASS:', '--- FAIL:'))]
+                    require(records[:6] == [trace] * 5 + [state] and len(records) == 7
+                            and records[-1].startswith('--- PASS: TestHistoryImport ('), 'standby transcript')
+                    print('matched standby transcript', name, trace)
                 pair[second] = dict(proof=proof, calls=rows)
             require(pair['go']['calls'] == pair['rust']['calls'], 'fixed FIRST pair')
             evidence[method][first] = dict(second=pair, paired_ok_indices=list(range(count)))
@@ -439,6 +469,11 @@ else:
         bad = copy.deepcopy(files)
         bad[key]['services']['history']['executable'] = binaries['rust' if side == 'go' else 'go']
         reject(bad, 'history')
+        if (name, 'import.log') in files:
+            bad = files.copy()
+            bad[name, 'import.log'] = files[name, 'import.log'].replace('peer=127.0.0.1:8234 pid=',
+                                                                        'peer=127.0.0.1:8234 pid=0', 1)
+            reject(bad, 'standby transcript')
 if family != 'reapply':
     reject(wrong, 'revision')
 report = dict(family=family, revision=revision, pin=pin, run=run_id, attempt=1, workflow=workflows[family],
