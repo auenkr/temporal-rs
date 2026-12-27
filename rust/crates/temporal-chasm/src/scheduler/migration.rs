@@ -47,6 +47,7 @@ pub fn initialize_migration(
     ctx: &mut MutableContext<'_>,
     root: Handle<Scheduler>,
     input: &SchedulerMigrationState,
+    migrated: bool,
 ) -> Result<(), ServiceError> {
     let generator = input
         .generator_state
@@ -72,16 +73,17 @@ pub fn initialize_migration(
         DataField::new("LastCompletionResult"),
         input.last_completion_result.clone().unwrap_or_default(),
     )?;
-    ctx.set_component(
-        root,
-        LOG,
+    let log = if migrated {
         EventLog {
             events: vec![Event {
                 time: Some(to_proto_timestamp(now)),
                 message: "created via migration from V1".into(),
             }],
-        },
-    )?;
+        }
+    } else {
+        EventLog::default()
+    };
+    ctx.set_component(root, LOG, log)?;
     let inv = ctx.set_component(root, INVOKER, invoker.clone())?;
     #[cfg(feature = "eval-scheduler-chain")]
     if buffer::supported(ctx.data(root)?, invoker) && buffer::fresh(invoker) {

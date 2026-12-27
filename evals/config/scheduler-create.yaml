@@ -1,0 +1,8 @@
+history.enableCHASMSchedulerCreation:
+  - value: true
+history.chasmSchedulerCreationRolloutPercent:
+  - value: 100
+history.enableCHASMSchedulerRouting:
+  - value: true
+history.enableCHASMSchedulerSentinels:
+  - value: false

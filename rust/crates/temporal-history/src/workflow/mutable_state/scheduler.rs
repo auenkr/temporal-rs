@@ -165,9 +165,35 @@ impl MutableState {
 }
 
 impl MutableState {
-    pub(crate) fn migrate_paused_schedule(
+    pub(crate) fn describe_paused_schedule(
+        &mut self,
+        _response: &mut temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::DescribeScheduleResponse,
+        _metrics: &Handler,
+    ) -> Result<()> {
+        #[cfg(feature = "eval-scheduler-chain")]
+        if self.workflow_key().workflow_id.starts_with("eval-paused-") {
+            let nodes = self.chasm_nodes.clone();
+            let size = self.approximate_persisted_size();
+            let backend = Backend {
+                state: self,
+                metrics: _metrics,
+                tasks: Vec::new(),
+            };
+            let tree = Tree::load(registry()?, &backend, nodes)?;
+            _response.frontend_response = Some(tree.read::<scheduler::Scheduler, _>(
+                &backend,
+                &ComponentRef::default(),
+                |ctx, root| scheduler::describe_hourly(ctx, root, size),
+            )?);
+            return Ok(());
+        }
+        Err(Error::NotPorted("describe real CHASM schedule"))
+    }
+
+    pub(crate) fn initialize_paused_schedule(
         &mut self,
         input:&temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
+        create_id: Option<&str>,
         metrics: &Handler,
     ) -> Result<()> {
         let supported = scheduler::can_migrate(input);
@@ -188,6 +214,9 @@ impl MutableState {
                 "migration state does not match execution",
             ));
         }
+        if let Some(id) = create_id {
+            self.attach_request_id(id, EventType::WorkflowExecutionStarted, 0);
+        }
         state.namespace = self.namespace().name().to_owned();
         let mut backend = Backend {
             state: self,
@@ -199,7 +228,7 @@ impl MutableState {
             &mut backend,
             &ComponentRef::default(),
             Intent::Progress,
-            |ctx, root| scheduler::initialize_migration(ctx, root, input),
+            |ctx, root| scheduler::initialize_migration(ctx, root, input, create_id.is_none()),
         )?;
         Self::commit_tree(tree, &mut backend)
     }

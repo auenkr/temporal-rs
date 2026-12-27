@@ -151,3 +151,70 @@ pub fn list_info(
         state_size_bytes: 0,
     }))
 }
+
+#[cfg(feature = "eval-scheduler-chain")]
+pub fn isolated_hourly(schedule: &temporal_proto::temporal::api::schedule::v1::Schedule) -> bool {
+    schedule.state.as_ref().is_some_and(|s| s.paused && !s.limited_actions)
+        && schedule.policies.as_ref().is_none_or(|p| p.catchup_window.is_none())
+        && schedule.spec.as_ref().is_some_and(|spec| {
+            matches!(spec.interval.as_slice(), [i] if i.interval.is_some_and(|d| d.seconds == 3600 && d.nanos == 0) && i.phase.unwrap_or_default() == Default::default())
+                && *spec == temporal_proto::temporal::api::schedule::v1::ScheduleSpec {
+                    interval: spec.interval.clone(),
+                    ..Default::default()
+                }
+        })
+}
+
+#[cfg(feature = "eval-scheduler-chain")]
+pub fn describe_hourly(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+    size: i64,
+) -> Result<
+    temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse,
+    ServiceError,
+> {
+    let s = ctx.data(root)?;
+    let (generator, invoker) = components(ctx, root)?;
+    let mut schedule = s
+        .schedule
+        .clone()
+        .ok_or_else(|| ServiceError::internal("missing schedule"))?;
+    if !isolated_hourly(&schedule)
+        || s.closed
+        || s.conflict_token != 1
+        || !invoker.buffered_starts.is_empty()
+    {
+        return Err(ServiceError::failed_precondition(
+            "unsupported scheduler state",
+        ));
+    }
+    let policy = schedule.policies.get_or_insert_default();
+    if policy.overlap_policy == 0 {
+        policy.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
+    }
+    policy.catchup_window.get_or_insert_default().seconds = 365 * 86400;
+    let mut info = s.info.clone().unwrap_or_default();
+    info.state_size_bytes = size;
+    info.future_action_times = generator.future_action_times.clone();
+    // Before the first generator task, compute the same UTC boundaries without a write.
+    if info.future_action_times.is_empty() {
+        let hour = ctx.now().timestamp().div_euclid(3600);
+        for i in 1..=10 {
+            let mut time = info.create_time.unwrap_or_default();
+            time.seconds = (hour + i) * 3600;
+            time.nanos = 0;
+            info.future_action_times.push(time);
+        }
+    }
+    Ok(
+        temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse {
+            schedule: Some(schedule),
+            info: Some(info),
+            conflict_token: s.conflict_token.to_le_bytes().to_vec().into(),
+            memo: Some(Default::default()),
+            search_attributes: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+}

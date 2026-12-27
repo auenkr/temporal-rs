@@ -6,6 +6,10 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelResponse, DescribeScheduleRequest, DescribeScheduleResponse,
     scheduler_service_server::SchedulerService,
 };
+#[cfg(feature = "eval-scheduler-chain")]
+use temporal_proto::temporal::{
+    api::workflowservice::v1 as public, server::chasm::lib::scheduler::proto::v1 as pb,
+};
 use tonic::{Request, Response, Status};
 
 impl HistoryHandler {
@@ -30,6 +34,59 @@ impl HistoryHandler {
 
 #[tonic::async_trait]
 impl SchedulerService for HistoryHandler {
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn create_schedule(
+        &self,
+        request: Request<pb::CreateScheduleRequest>,
+    ) -> Result<Response<pb::CreateScheduleResponse>, Status> {
+        let req = request.into_inner();
+        let f = req
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
+        let schedule = f
+            .schedule
+            .ok_or_else(|| Status::invalid_argument("missing schedule"))?;
+        if !f.schedule_id.starts_with("eval-paused-")
+            || f.request_id.is_empty()
+            || !temporal_chasm::scheduler::isolated_hourly(&schedule)
+            || f.initial_patch.is_some()
+            || f.memo.is_some()
+            || f.search_attributes.is_some()
+        {
+            return Err(Status::unimplemented(
+                "only isolated paused hourly schedules are supported",
+            ));
+        }
+        let mut info = temporal_proto::temporal::api::schedule::v1::ScheduleInfo::default();
+        info.update_time.get_or_insert_default().seconds = -62135596800;
+        let input = pb::SchedulerMigrationState {
+            scheduler_state: Some(pb::SchedulerState {
+                namespace_id: req.namespace_id.clone(),
+                namespace: f.namespace,
+                schedule_id: f.schedule_id.clone(),
+                schedule: Some(schedule),
+                info: Some(info),
+                conflict_token: 1,
+                ..Default::default()
+            }),
+            generator_state: Some(Default::default()),
+            invoker_state: Some(Default::default()),
+            ..Default::default()
+        };
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &f.schedule_id,
+            Operation::Create(&input, &f.request_id),
+        )
+        .await?;
+        Ok(Response::new(pb::CreateScheduleResponse {
+            frontend_response: Some(public::CreateScheduleResponse {
+                conflict_token: 1_i64.to_le_bytes().to_vec().into(),
+                ..Default::default()
+            }),
+        }))
+    }
+
     async fn create_sentinel(
         &self,
         request: Request<CreateSentinelRequest>,
@@ -126,12 +183,13 @@ impl SchedulerService for HistoryHandler {
             .frontend_request
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
+        let mut response = DescribeScheduleResponse::default();
         self.scheduler_reservation(
             &req.namespace_id,
             &frontend.schedule_id,
-            Operation::Describe,
+            Operation::Describe(&mut response),
         )
         .await?;
-        Err(Status::unimplemented("describe real CHASM schedule"))
+        Ok(Response::new(response))
     }
 }

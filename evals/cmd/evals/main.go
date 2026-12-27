@@ -540,7 +540,16 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_create" {
+		selected = scenarios.SchedulerCreate()
+		iterations = 1
+	}
 	for _, scenario := range selected {
+		if scenario.Name == "scheduler_replay" {
+			if err := c.SwapHistory(ctx, impl["history"]); err != nil {
+				return err
+			}
+		}
 		if os.Getenv("EVALS_SCENARIO") == "matching_cassandra" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" && scenario.Name != "restart_matching" && scenario.Name != "restart_matching_with_backlog" {
 			continue
 		}

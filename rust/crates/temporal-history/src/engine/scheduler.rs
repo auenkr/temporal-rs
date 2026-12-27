@@ -7,7 +7,7 @@ use temporal_persistence::{
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
-    CreateSentinelRequest, SchedulerMigrationState,
+    CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
 
 pub(crate) enum Operation<'a> {
@@ -15,7 +15,9 @@ pub(crate) enum Operation<'a> {
     Migrate(&'a SchedulerMigrationState),
     #[cfg(feature = "eval-scheduler-chain")]
     Trigger(&'a str, i32),
-    Describe,
+    #[cfg(feature = "eval-scheduler-chain")]
+    Create(&'a SchedulerMigrationState, &'a str),
+    Describe(&'a mut DescribeScheduleResponse),
 }
 
 impl WorkflowApi {
@@ -61,6 +63,8 @@ impl WorkflowApi {
             Operation::Reserve(req) if !req.request_id.is_empty() => {
                 format!("schedule-sentinel:{}", req.request_id)
             }
+            #[cfg(feature = "eval-scheduler-chain")]
+            Operation::Create(_, id) => id.to_owned(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
         let previous = match current {
@@ -95,16 +99,22 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 let repeated = state.has_request_id(&request_id);
-                if running || repeated || matches!(op, Operation::Describe) {
+                if let Operation::Describe(response) = op {
+                    if sentinel || !running {
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
+                    }
+                    state.describe_paused_schedule(response, &shard.services().metrics)?;
+                    lease.release()?;
+                    return pointer.release();
+                }
+                if running || repeated {
                     lease.release()?;
                     pointer.release()?;
                     return match op {
-                        Operation::Describe if sentinel => Err(Error::not_found(format!(
-                            "scheduler not found for ID: {id}"
-                        ))),
-                        Operation::Describe => {
-                            Err(Error::NotPorted("describe real CHASM schedule"))
-                        }
+                        #[cfg(feature = "eval-scheduler-chain")]
+                        Operation::Create(..) if repeated && !sentinel => Ok(()),
                         Operation::Reserve(_) if sentinel || repeated => Ok(()),
                         Operation::Migrate(_) if sentinel => Err(Error::unavailable(
                             "schedule is a sentinel; please retry after sentinel expires",
@@ -136,15 +146,21 @@ impl WorkflowApi {
                 state.reserve_schedule(req, &request_id, &shard.services().metrics)?
             }
             Operation::Migrate(input) => {
-                state.migrate_paused_schedule(input, &shard.services().metrics)?
+                state.initialize_paused_schedule(input, None, &shard.services().metrics)?
             }
+            #[cfg(feature = "eval-scheduler-chain")]
+            Operation::Create(input, request_id) => state.initialize_paused_schedule(
+                input,
+                Some(request_id),
+                &shard.services().metrics,
+            )?,
             #[cfg(feature = "eval-scheduler-chain")]
             Operation::Trigger(..) => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
                 )));
             }
-            Operation::Describe => {
+            Operation::Describe(_) => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
                 )));
