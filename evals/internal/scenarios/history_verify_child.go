@@ -45,6 +45,10 @@ func verificationParent(ctx workflow.Context, childID string) (string, error) {
 }
 
 func historyVerifyChild(ctx context.Context, env *Env) error {
+	return historyChildFixture(ctx, env, nil)
+}
+
+func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions postgres")
 	}
@@ -93,6 +97,9 @@ func historyVerifyChild(ctx context.Context, env *Env) error {
 		return fmt.Errorf("child SQL row does not link to parent initiation %d: %v", pending.InitiatedEventId, err)
 	}
 	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+	if race != nil {
+		return race.run(ctx, env, ns, parent, child, &pending, storedChild.info)
+	}
 	if os.Getenv("EVALS_SCENARIO") == historyRecordChildName {
 		return recordChildRetries(ctx, env, ns, parent, child, &pending, storedChild.info, childRow)
 	}

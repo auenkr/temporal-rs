@@ -22,7 +22,7 @@ import (
 
 const historyRecordChildName = "history_record_child"
 
-var HistoryRecordChild = Scenario{Name: historyRecordChildName, Once: true, Run: historyVerifyChild}
+var HistoryRecordChild = Scenario{Name: historyRecordChildName, Once: true, Run: recordChildCloseRace}
 
 func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child client.WorkflowRun, pending *persistencepb.ChildExecutionInfo, info *persistencepb.WorkflowExecutionInfo, childRow func() (string, error)) error {
 	type request = h.RecordChildExecutionCompletedRequest
