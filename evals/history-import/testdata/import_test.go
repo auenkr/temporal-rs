@@ -435,6 +435,7 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 						t.Fatalf("unexpected admin response %v", adminResp)
 					}
 					duplicate(err)
+					host = client
 					got := read(target)
 					if !slices.Equal(got.HistoryNodeIds, raw.HistoryNodeIds) || len(got.HistoryBatches) != 4 {
 						t.Fatalf("unexpected replay nodes %v", got.HistoryNodeIds)
