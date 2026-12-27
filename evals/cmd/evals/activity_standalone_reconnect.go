@@ -25,9 +25,9 @@ type reconnectTrace struct {
 	pressure map[string]int64
 	blocked  int64
 	drop     chan struct{}
-	loss chan struct{}
-	lost bool
-	unsafe bool
+	loss     chan struct{}
+	lost     bool
+	unsafe   bool
 }
 type reconnectFrame struct {
 	stream int64
@@ -53,21 +53,33 @@ func (r *outboundActivityTrace) record(stream int64, task *rep.ReplicationTask) 
 }
 
 func (r *outboundActivityTrace) lose(ctx context.Context, stream int64, task *rep.ReplicationTask) bool {
- r.mu.Lock()
- if r.loss==nil || r.lost || len(r.frames)!=2 || r.frames[1].stream!=stream || task.SourceTaskId!=r.frames[1].task.SourceTaskId {r.mu.Unlock();return false}
- r.lost=true;release:=r.loss;r.mu.Unlock()
- fmt.Printf("predelivery withheld stream=%d task=%d before SendMsg\n",stream,task.SourceTaskId)
- select {case <-ctx.Done():case <-release:}
- return true
+	r.mu.Lock()
+	if r.loss == nil || r.lost || len(r.frames) != 2 || r.frames[1].stream != stream || task.SourceTaskId != r.frames[1].task.SourceTaskId {
+		r.mu.Unlock()
+		return false
+	}
+	r.lost = true
+	release := r.loss
+	r.mu.Unlock()
+	fmt.Printf("predelivery withheld stream=%d task=%d before SendMsg\n", stream, task.SourceTaskId)
+	select {
+	case <-ctx.Done():
+	case <-release:
+	}
+	return true
 }
 
 // Hold the first covering ack until the test disconnects or stops History.
 func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) bool {
 	r.mu.Lock()
-	index:=1
-	if r.loss!=nil {
-	 if r.lost && r.frames[1].stream==stream && ack>r.frames[1].task.SourceTaskId {r.unsafe=true;r.mu.Unlock();return true}
-	 index=3
+	index := 1
+	if r.loss != nil {
+		if r.lost && r.frames[1].stream == stream && ack > r.frames[1].task.SourceTaskId {
+			r.unsafe = true
+			r.mu.Unlock()
+			return true
+		}
+		index = 3
 	}
 	if r.drop == nil || r.blocked != 0 || len(r.frames) <= index || r.frames[index].stream != stream || ack <= r.frames[index].task.SourceTaskId {
 		r.mu.Unlock()
@@ -86,10 +98,13 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 
 func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, name, ns string, held *failoverActivity) (func(context.Context, *restoreCluster) error, error) {
 	r := source.outbound
-	predelivery:=os.Getenv("FAILBACK_PREDELIVERY")=="true"
-	blockedStep:=int64(2)
+	predelivery := os.Getenv("FAILBACK_PREDELIVERY") == "true"
+	blockedStep := int64(2)
 	r.mu.Lock()
-	if predelivery {r.loss=make(chan struct{});blockedStep=3}
+	if predelivery {
+		r.loss = make(chan struct{})
+		blockedStep = 3
+	}
 	r.drop = make(chan struct{})
 	r.pressure = make(map[string]int64)
 	r.mu.Unlock()
@@ -157,7 +172,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 		if err := awaitRestore(ctx, fmt.Sprintf("reconnect observed step %d", step), func(context.Context) error {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			if len(r.frames) == 0 || (step == blockedStep && r.blocked == 0) || (predelivery && step==2 && !r.lost) {
+			if len(r.frames) == 0 || (step == blockedStep && r.blocked == 0) || (predelivery && step == 2 && !r.lost) {
 				return fmt.Errorf("waiting for frame or ack")
 			}
 			f = r.frames[len(r.frames)-1]
@@ -168,7 +183,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 		}); err != nil {
 			return nil, err
 		}
-		if step != blockedStep && !(predelivery && step==2) {
+		if step != blockedStep && !(predelivery && step == 2) {
 			if err := ack(); err != nil {
 				return nil, err
 			}
@@ -193,7 +208,12 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			return nil, fmt.Errorf("unexpected base %v at %d", base, step)
 		}
 		if step == 1 {
-			if predelivery {initial,err=standaloneRows(ctx,"global_active",run);if err!=nil{return nil,err}}
+			if predelivery {
+				initial, err = standaloneRows(ctx, "global_active", run)
+				if err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		path := "LastHeartbeat"
@@ -215,16 +235,40 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 				return nil, fmt.Errorf("invalid outcome")
 			}
 		}
-		if predelivery && step==2 {
-		 rows,err:=standaloneRows(ctx,"global_standby",run);if err!=nil{return nil,err};if err:=checkOutboundRow(rows,path,node);err!=nil{return nil,err}
-		 got,err:=standaloneRows(ctx,"global_active",run);if err!=nil || got!=initial{return nil,fmt.Errorf("receiver changed before delivery: %v",err)}
-		 fmt.Printf("predelivery source committed receiver unchanged run=%s\n",run)
-		 close(r.loss)
-		 if err:=ack();err!=nil{return nil,err}
-		 r.mu.Lock();frames:=append([]reconnectFrame(nil),r.frames...);unsafe:=r.unsafe;r.mu.Unlock()
-		 if unsafe || len(frames)!=3 || frames[2].stream==stream || frames[2].task.SourceTaskId!=previous {return nil,fmt.Errorf("predelivery replay unsafe=%t frames=%d",unsafe,len(frames))}
-		 stream=frames[2].stream;replay:=frames[2].task
-		 if rust {a:=replay.GetSyncVersionedTransitionTaskAttributes();if a.GetRunId()!=t.ActivityRunId || !proto.Equal(a.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()[path],node){return nil,fmt.Errorf("missing recovery snapshot")}} else if replay.GetVerifyVersionedTransitionTaskAttributes().GetRunId()!=t.ActivityRunId{return nil,fmt.Errorf("missing recovery verify")}
+		if predelivery && step == 2 {
+			rows, err := standaloneRows(ctx, "global_standby", run)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkOutboundRow(rows, path, node); err != nil {
+				return nil, err
+			}
+			got, err := standaloneRows(ctx, "global_active", run)
+			if err != nil || got != initial {
+				return nil, fmt.Errorf("receiver changed before delivery: %v", err)
+			}
+			fmt.Printf("predelivery source committed receiver unchanged run=%s\n", run)
+			close(r.loss)
+			if err := ack(); err != nil {
+				return nil, err
+			}
+			r.mu.Lock()
+			frames := append([]reconnectFrame(nil), r.frames...)
+			unsafe := r.unsafe
+			r.mu.Unlock()
+			if unsafe || len(frames) != 3 || frames[2].stream == stream || frames[2].task.SourceTaskId != previous {
+				return nil, fmt.Errorf("predelivery replay unsafe=%t frames=%d", unsafe, len(frames))
+			}
+			stream = frames[2].stream
+			replay := frames[2].task
+			if rust {
+				a := replay.GetSyncVersionedTransitionTaskAttributes()
+				if a.GetRunId() != t.ActivityRunId || !proto.Equal(a.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()[path], node) {
+					return nil, fmt.Errorf("missing recovery snapshot")
+				}
+			} else if replay.GetVerifyVersionedTransitionTaskAttributes().GetRunId() != t.ActivityRunId {
+				return nil, fmt.Errorf("missing recovery verify")
+			}
 		}
 		before = map[string]string{}
 		for _, db := range []string{"global_active", "global_standby"} {
@@ -238,15 +282,31 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			before[db] = rows
 		}
 		if step == blockedStep {
-			index:=2
+			index := 2
 			if predelivery {
-			 index=4
-			 old:=receiver.peers[0];fmt.Printf("restart committed run=%s task=%d stopping Go History pid=%d\n",run,previous,old.Process.Pid)
-			 if err:=old.Process.Kill();err!=nil{return nil,err};if err:=old.Wait();err==nil || old.ProcessState==nil || old.ProcessState.Success(){return nil,fmt.Errorf("receiver did not crash")};receiver.peers[0]=nil
-			 got,err:=standaloneRows(ctx,"global_active",run);if err!=nil || got!=before["global_active"]{return nil,fmt.Errorf("receiver changed while down: %v",err)}
-			 restarted,err:=receiver.launch(ctx,os.Getenv("GO_SERVER"),"history-after-crash","history");if err!=nil{return nil,err};receiver.peers[0]=restarted
-			 fmt.Printf("restart durable while down replacement Go History pid=%d\n",restarted.Process.Pid)
-			} else {close(r.drop)}
+				index = 4
+				old := receiver.peers[0]
+				fmt.Printf("restart committed run=%s task=%d stopping Go History pid=%d\n", run, previous, old.Process.Pid)
+				if err := old.Process.Kill(); err != nil {
+					return nil, err
+				}
+				if err := old.Wait(); err == nil || old.ProcessState == nil || old.ProcessState.Success() {
+					return nil, fmt.Errorf("receiver did not crash")
+				}
+				receiver.peers[0] = nil
+				got, err := standaloneRows(ctx, "global_active", run)
+				if err != nil || got != before["global_active"] {
+					return nil, fmt.Errorf("receiver changed while down: %v", err)
+				}
+				restarted, err := receiver.launch(ctx, os.Getenv("GO_SERVER"), "history-after-crash", "history")
+				if err != nil {
+					return nil, err
+				}
+				receiver.peers[0] = restarted
+				fmt.Printf("restart durable while down replacement Go History pid=%d\n", restarted.Process.Pid)
+			} else {
+				close(r.drop)
+			}
 			if err := ack(); err != nil {
 				return nil, err
 			}
