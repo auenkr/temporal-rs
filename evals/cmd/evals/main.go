@@ -291,6 +291,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_unbind_session" {
 		selected = []scenarios.Scenario{scenarios.HistoryUnbindSession(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_expiration" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityExpiration}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_timeout_first" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTimeoutFirst}
 	}

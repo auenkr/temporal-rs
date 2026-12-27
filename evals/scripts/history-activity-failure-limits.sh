@@ -4,7 +4,10 @@ set -euo pipefail
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=history_activity_failure_limits
 records=28
-if [[ ${1:-} == final ]]; then
+if [[ ${1:-} == expiration ]]; then
+  export EVALS_SCENARIO=history_activity_expiration
+  records=14
+elif [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12
 elif [[ ${1:-} == timeout ]]; then
