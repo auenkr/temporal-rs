@@ -4,4 +4,6 @@
 
 While started and again after verified completion, issue one direct Matching activity poll per captured partition with distinct worker and poll IDs and the existing three-second bound. Reject nonempty successful responses and unexpected errors. Log empty versus DeadlineExceeded separately. Recheck the committed attempt sequence after these probes. No existing deadline changes.
 
-These probes target the observed partition entry points, not individual SQL rows. Matching may forward polls. A deadline is not evidence of physical deletion or successful draining. No claim about future deliveries, unobserved partitions or other interleavings. Paired Actions evidence pending; the parent comparison is independent.
+These probes target the observed partition entry points, not individual SQL rows. Matching may forward polls. A deadline is not evidence of physical deletion or successful draining. No claim about future deliveries, unobserved partitions or other interleavings.
+
+Paired Actions run 52124543569 passed at 76919d66e2ae60e686b28b800bd85d31be07494e. Across three Go restarts and Rust restart, Rust to Go and Go to Rust, no nonempty response was observed in the targeted probes while started or after completion. The final audit still required one committed start and completion. This does not imply that the two rows landed on distinct partitions. For M2 pick 76919d66e after the verified lost-ack base f8c236d5d. Cancellation is separate.
