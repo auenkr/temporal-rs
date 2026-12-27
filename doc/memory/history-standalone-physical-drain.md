@@ -99,3 +99,13 @@ This covers observed shared and distinct partition placements without
 claiming every routing outcome or future cleanup. For M2 the branch caller
 is optional. The selection delta is in the reusable workflow and pending
 swap scenario on top of `6855dfc25`.
+
+## Matching replacement between public polls
+
+The earlier spaced cross-owner fixture kept Matching alive. Commit `4f39afa501045ee9c960357d3a64da2f5162aec2` adds an opt-in receiver to that fixture. [Actions run 52185771330](https://github.com/auenkr/temporal-rs/actions/runs/52185771330) passed on default routing with pinned Go `6f1263af4e13f70502187053004d4680d582e043` and the existing lost-success overlay. Job `161373583048` restarted Go Matching and job `161373583341` replaced Go Matching with Rust. Each exercised Go to Rust and Rust to Go History on separate databases.
+
+After the first public pickup and the existing 16-second interval, each case gracefully replaced Matching, verified the new PID and executable and checked that History, Frontend and Worker retained their PIDs. The second public poll had its own three-second deadline and returned no duplicate token. Completion with the first token preserved the exact result and the audit recorded one start and one completion at attempt one.
+
+The independent SQL gate passed in all four cases. Two durable deliveries preceded pickup. One remained before replacement and the identical key and bytes survived replacement. Both completion and immediate recheck showed zero rows across `tasks` and `tasks_v2`. No extra drain poll was issued.
+
+This samples one default routing draw per combination. It covers sequential polls with a Go sender and graceful replacement only. It does not establish crash behavior, concurrent polling, Rust-origin acknowledgement loss or every partition placement. No service change was indicated.
