@@ -117,6 +117,10 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
     diff -u "$RESULTS/history-peers/"{go,rust}/nexus.jsonl.comparable
     exit 0
   fi
+  if [[ ${EVALS_SCENARIO:-} == history_eager_peers ]]; then
+    python3 scripts/history-eager.py "$RESULTS"
+    exit 0
+  fi
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi
