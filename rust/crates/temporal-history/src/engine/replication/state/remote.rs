@@ -34,7 +34,7 @@ impl RootBatch {
                 if attrs.continued_execution_run_id.is_empty()
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
-                    || status != WorkflowExecutionStatus::Completed
+                    || (status != WorkflowExecutionStatus::Completed && expected_successor.is_empty())
                 {
                     return Err(invalid());
                 }
@@ -132,6 +132,18 @@ impl RootBatch {
     }
 }
 
+fn valid_successor(start: &WorkflowExecutionStartedEventAttributes, info: &WorkflowExecutionInfo, run: &str) -> bool {
+    let previous = &start.continued_execution_run_id;
+    if uuid::Uuid::parse_str(previous).is_err() || previous == run || previous == &info.new_execution_run_id || start.attempt != info.attempt {
+        return false;
+    }
+    match start.initiator() {
+        ContinueAsNewInitiator::Retry => start.attempt >= 2 && start.continued_failure.is_some(),
+        ContinueAsNewInitiator::Workflow => start.attempt == 1,
+        _ => false,
+    }
+}
+
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
         &self,
@@ -153,7 +165,7 @@ impl WorkflowApi {
             linked || successor || execution.status() == WorkflowExecutionStatus::ContinuedAsNew;
         if chain
             && (fork
-                || linked == successor
+                || (!linked && execution.status() != WorkflowExecutionStatus::Completed)
                 || !info.transition_history.is_empty()
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || info.original_execution_run_id != execution.run_id
@@ -161,12 +173,12 @@ impl WorkflowApi {
                 || (linked
                     && (uuid::Uuid::parse_str(&info.new_execution_run_id).is_err()
                         || info.new_execution_run_id == execution.run_id
+                        || info.new_execution_run_id == info.first_execution_run_id
                         || !matches!(
                             execution.status(),
                             WorkflowExecutionStatus::Failed
                                 | WorkflowExecutionStatus::ContinuedAsNew
-                        )))
-                || (successor && execution.status() != WorkflowExecutionStatus::Completed))
+                        ))))
         {
             return Err(Error::NotPorted("unsupported snapshot successor chain"));
         }
@@ -309,7 +321,7 @@ impl WorkflowApi {
         if start.workflow_id != info.workflow_id
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
-            || (successor && start.continued_execution_run_id != info.first_execution_run_id)
+            || (successor && !valid_successor(start, info, &execution.run_id))
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -321,7 +333,14 @@ impl WorkflowApi {
         } else {
             let time = crate::time::time_value(execution.start_time.as_ref());
             let settings = (self.settings)(&info.namespace_id);
-            let mut rebuilt = if successor {
+            if linked {
+                let key = WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
+                if let Some(late) = backfill::current_successor(shard.as_ref(), &key, &info.first_execution_run_id, last.version, None).await?
+                    && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id) {
+                    return Err(Error::invalid_argument("snapshot successor link mismatch"));
+                }
+            }
+            let prior = if successor {
                 let prior = WorkflowKeyRequest {
                     shard_id: shard.shard_id(),
                     namespace_id: info.namespace_id.clone(),
@@ -329,7 +348,15 @@ impl WorkflowApi {
                     run_id: start.continued_execution_run_id.clone(),
                     archetype_id: workflow_archetype_id(),
                 };
-                let record = shard.get_workflow_execution(prior).await?;
+                match shard.get_workflow_execution(prior).await {
+                    Ok(record) => Some(record),
+                    Err(error) if is_not_found(&error) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            let mut rebuilt = if let Some(record) = prior {
                 let predecessor = MutableState::from_record(
                     shard.clone(),
                     settings,
@@ -342,11 +369,10 @@ impl WorkflowApi {
                 let valid_start = match predecessor.execution_state().status() {
                     WorkflowExecutionStatus::Failed => {
                         start.initiator() == ContinueAsNewInitiator::Retry
-                            && start.attempt == 2
-                            && start.continued_failure.is_some()
+                            && previous.attempt.checked_add(1) == Some(start.attempt)
                     }
                     WorkflowExecutionStatus::ContinuedAsNew => {
-                        start.initiator() == ContinueAsNewInitiator::Workflow && start.attempt == 1
+                        start.initiator() == ContinueAsNewInitiator::Workflow
                     }
                     _ => false,
                 };
@@ -411,6 +437,22 @@ mod tests {
             attributes: Some(attributes.into_attributes()),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn reject_cyclic_and_malformed_successor_starts() {
+        let run = "11111111-1111-4111-8111-111111111111";
+        let child = "22222222-2222-4222-8222-222222222222";
+        let info = WorkflowExecutionInfo { attempt: 1, new_execution_run_id: child.into(), ..Default::default() };
+        let mut start = WorkflowExecutionStartedEventAttributes { initiator: ContinueAsNewInitiator::Workflow as i32, attempt: 1, ..Default::default() };
+        for previous in ["", "bad", run, child] {
+            start.continued_execution_run_id = previous.into();
+            assert!(!valid_successor(&start, &info, run));
+        }
+        start.continued_execution_run_id = "33333333-3333-4333-8333-333333333333".into();
+        assert!(valid_successor(&start, &info, run));
+        start.initiator = ContinueAsNewInitiator::Retry as i32;
+        assert!(!valid_successor(&start, &info, run));
     }
 
     #[test]
