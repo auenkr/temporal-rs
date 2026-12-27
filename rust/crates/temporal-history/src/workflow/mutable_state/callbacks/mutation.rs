@@ -274,7 +274,7 @@ impl MutableState {
             }
             let status = self.execution_state().status();
             if status != Status::Completed
-                && !(status == Status::Failed
+                && !(matches!(status, Status::Failed | Status::TimedOut)
                     && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
             {
                 return Err(unsupported());

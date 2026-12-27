@@ -222,6 +222,9 @@ impl MutableState {
             retry_state: retry_state as i32,
             new_execution_run_id,
         })?;
+        if self.execution_info.new_execution_run_id.is_empty() {
+            self.prepare_callback_workflow_task()?;
+        }
         Ok(())
     }
 
