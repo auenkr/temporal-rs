@@ -1,7 +1,7 @@
 name: Unsent standalone transfer across History replacement
 on:
   push:
-    branches: [t3/history-standalone-unsent-swap, wip/m2-unsent-swap]
+    branches: [t3/history-standalone-unsent-swap, wip/m2-unsent-swap, wip/m2-lost-ack]
 permissions:
   contents: read
 jobs:

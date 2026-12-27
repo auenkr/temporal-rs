@@ -1,7 +1,7 @@
 name: Lost standalone Matching acknowledgement across History replacement
 on:
   push:
-    branches: [t3/history-standalone-lost-ack]
+    branches: [t3/history-standalone-lost-ack, wip/m2-lost-ack]
 permissions:
   contents: read
 jobs:
