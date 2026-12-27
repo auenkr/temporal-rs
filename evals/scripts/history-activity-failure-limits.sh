@@ -4,7 +4,10 @@ set -euo pipefail
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=history_activity_failure_limits
 records=28
-if [[ ${1:-} == overdue ]]; then
+if [[ ${1:-} == overdue_poll ]]; then
+  export EVALS_SCENARIO=history_activity_overdue_poll
+  records=4
+elif [[ ${1:-} == overdue ]]; then
   export EVALS_SCENARIO=history_activity_overdue
   records=4
 elif [[ ${1:-} == expiration ]]; then
@@ -36,6 +39,10 @@ dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
+if [[ ${1:-} == overdue_poll ]]; then
+  printf '\nmatching.numTaskqueueReadPartitions:\n  - value: 1\nmatching.numTaskqueueWritePartitions:\n  - value: 1\n' >> "$dir/config.yaml"
+  export DYNAMIC_CONFIG="$dir/config.yaml"
+fi
 if [[ ${1:-} == timeout_first ]]; then
   cp config/activity-timeout-first.yaml "$dir/config.yaml"
   export DYNAMIC_CONFIG="$dir/config.yaml"
@@ -59,8 +66,12 @@ for side in go rust; do
       .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
   ' "$dir/$side.json"
   expected=go
-  if [[ ${1:-} == overdue ]]; then
+  if [[ ${1:-} == overdue || ${1:-} == overdue_poll ]]; then
     expected="$side go"
+  fi
+  if [[ ${1:-} == overdue_poll ]]; then
+    test "$(grep -c '^overdue outcome=' "$dir/$side.log")" -eq 1
+    grep '^overdue outcome=' "$dir/$side.log" | sed "s/^/$side: /" >> "$GITHUB_STEP_SUMMARY"
   fi
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
   if [[ $actual != "$expected" ]]; then

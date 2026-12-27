@@ -1,7 +1,7 @@
-name: History activity expiration combined
+name: History activity overdue public poll
 on:
   push:
-    branches: [t3/history-activity-expiration-combined]
+    branches: [t3/history-activity-overdue-public-poll]
 permissions:
   contents: read
 jobs:
@@ -51,25 +51,13 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
-      - name: Compare retry admission and unpolled expiration across Go takeover
+      - name: Observe public delivery and durable start across restart and Go takeover
         working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh expiration
-      - name: Compare duration updates and persisted retry expiration
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh duration
-      - name: Verify shortened deadline delivery during admitted backoff
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh shortened
-      - name: Compare overdue retry and expiration on restart and Go takeover
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh overdue
+        run: bash scripts/history-activity-failure-limits.sh overdue_poll
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-expiration-combined
+          name: history-activity-overdue-public-poll
           path: |
             results/revision.txt
             results/*/config.yaml

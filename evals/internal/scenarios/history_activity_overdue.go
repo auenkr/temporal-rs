@@ -17,7 +17,15 @@ import (
 )
 
 func HistoryActivityOverdue(impl string) Scenario {
-	return Scenario{Name: "history_activity_overdue", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return overdueScenario(impl, "history_activity_overdue", false)
+}
+
+func HistoryActivityOverduePoll(impl string) Scenario {
+	return overdueScenario(impl, "history_activity_overdue_poll", true)
+}
+
+func overdueScenario(impl, name string, poll bool) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil {
 			return err
@@ -56,6 +64,9 @@ func HistoryActivityOverdue(impl string) Scenario {
 			return fmt.Errorf("expected unchanged overdue retry and close tasks")
 		}
 		fmt.Println("failure limit overdue=retry,close unchanged=true")
+		if poll {
+			return probe.pollOverdue(ctx, impl)
+		}
 		if err := env.Cluster.StartStoppedHistory(ctx, impl); err != nil {
 			return err
 		}

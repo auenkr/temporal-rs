@@ -9,4 +9,12 @@ For an ordinary unversioned activity, a late start is possible by inspection, no
 
 The missing observation is a raw public PollActivityTaskQueue response on the isolated queue with nonempty token, matching workflow/run/activity, attempt 2 and **server StartedTime after first schedule + budget**. A late response timestamp alone is insufficient. Correlate with attempt-2 ActivityTaskStarted and terminal timeout after Go takeover; retry starts can be transient until timeout (`mutable_state_impl.go:5121`). A persisted start without a returned token is not proof of worker delivery. A token does not establish that completion would be accepted.
 
-For a future paired probe, arm a poll while History is down and keep it live through restart. Record delivery and durable start independently, without completing the activity. Treat poll cancellation, transport loss or a single empty poll as inconclusive for rejection. Compare each outcome against its own terminal history, not identical race winners across implementations. A deterministic acceptance comparison would require controlling the timeout commit relative to start on both sides; the current fixture has no such barrier.
+## Isolated `overdue_poll` pair (prepared, not run)
+
+Reuse the stopped-History persistence checks. With one Matching read/write partition on both sides, register a distinct public poller after both deadlines and require its identity in DescribeTaskQueue before restarting the original binary. Repoll empty responses and allow three seconds after terminal history for an in-flight response. Unexpected poll errors fail the observation. Do not heartbeat or complete the attempt.
+
+- `late-delivery`: decode the token and verify namespace, workflow, run, event, activity ID/type and attempt. Require the matching public response and server StartedTime strictly after the original deadline, identical to the durable attempt-two start timestamp.
+- `durable-only`: the terminal history materializes attempt two but no token was observed within the window. This does not establish rejection.
+- `no-start-observed`: no token or durable second start. This does not say whether Matching received a dispatch.
+
+Fail delivery without a matching durable start. Independently check the timeout linkage, original failure, next workflow task, cleared pending activity and byte-equivalent protobuf semantics on Go takeover. Diff only invariant records; report each leg’s outcome separately in the Actions summary. A pass without `late-delivery` does not prove worker acceptance. A deterministic winner would require controlling the timeout commit relative to start on both sides; there is no such barrier.
