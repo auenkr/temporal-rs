@@ -234,3 +234,28 @@ for node 4. The logical traversal is exactly 5, 4, 3, 2, 1 and the saved
 suffix is 3, 2, 1. Compare entire event protos including the original
 task IDs and timestamps. Require termination and reject extra events.
 This fixture exercises direct History RPCs for an explicit PostgreSQL run.
+
+## Reverse pagination with an omitted run ID
+
+[Pinned Go control](https://github.com/auenkr/temporal-rs/actions/runs/52075267643)
+at `a1e30bd4665d9271b646e91b0f67a9aaf6630280` used Go
+`6f1263af4e13f70502187053004d4680d582e043` before running mixed swaps.
+[Actions matrix](https://github.com/auenkr/temporal-rs/actions/runs/52077377584)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`5d5bc5ac02d6d79ba7b9f52d8be02ace062f048e` using the same assertions.
+
+* With just a workflow ID and maximum page size 1, the first page returns
+  the current run's started task (event 3). Decode HistoryContinuation and
+  verify the SQL owner's run ID, branch token from raw history, version
+  history tip (3, 1), first ID 1, next ID 2 and nonempty persistence token.
+* Save the wire bytes before signaling. Resume with no run ID after each
+  cold loser retry, on the History process committing version 11, and
+  again after switching back. Each resume returns the original version 1
+  events 2 and 1, then ends. The displaced run's newly appended failure,
+  signals and termination do not enter the saved traversal.
+* The same cursor paired with the new explicit run ID fails InvalidArgument
+  with `RunId in the request does not match the NextPageToken.` A fresh
+  omitted-run read selects the new owner at (3, 11). Its cursor also works
+  after swapping back. Both suffixes are compared to fully decoded events
+  from the corresponding explicit run. These are direct History RPCs on
+  PostgreSQL with client-held tokens across History process restarts.
