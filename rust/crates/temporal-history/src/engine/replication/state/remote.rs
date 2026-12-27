@@ -377,10 +377,21 @@ impl WorkflowApi {
             let time = crate::time::time_value(execution.start_time.as_ref());
             let settings = (self.settings)(&info.namespace_id);
             if linked && !successor {
-                if batches.last().and_then(|batch| batch.last()).map(|event| event.task_id) != Some(info.last_running_clock) {
+                if batches
+                    .last()
+                    .and_then(|batch| batch.last())
+                    .map(|event| event.task_id)
+                    != Some(info.last_running_clock)
+                {
                     return Err(Error::invalid_argument("snapshot close clock mismatch"));
                 }
-                let older = newer_closed_owner(shard.as_ref(), info, last.version, namespace.failover_version()).await?;
+                let older = newer_closed_owner(
+                    shard.as_ref(),
+                    info,
+                    last.version,
+                    namespace.failover_version(),
+                )
+                .await?;
                 if !older && last.version != namespace.failover_version() {
                     return Err(Error::NotPorted("stale snapshot without newer owner"));
                 }
