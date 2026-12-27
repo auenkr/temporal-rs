@@ -29,3 +29,8 @@ are used as evidence. Require both markers on each owner, one acknowledged
 token, the namespace deadline, two persisted signals and no outbound row.
 This tests History to Matching, not public gateway filtering, authentication,
 background timer provenance or tracing. Keep separate from rollout probes.
+
+Baseline requested on top of 1eaa4d81. Require both Go markers before building
+Rust. Each leg emits four `metadata_check` boolean results even on a mismatch;
+missing, repeated or contradictory Matching flags fail. Retain only those flags,
+owner status and run identifiers as comparison evidence. No pass implied yet.

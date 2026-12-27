@@ -221,10 +221,14 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		return fmt.Errorf("eligible=%t Matching dispatches=%d", eligible, sends)
 	}
 	if checkMetadata {
+		passed := true
 		for _, field := range []string{"client", "version", "features", "unlisted_absent"} {
-			if bytes.Count(log, []byte("WHN_META "+field+" true\n")) != 1 {
-				return fmt.Errorf("Matching metadata check failed: %s", field)
-			}
+			ok := bytes.Count(log, []byte("WHN_META "+field+" true\n")) == 1 && !bytes.Contains(log, []byte("WHN_META "+field+" false\n"))
+			fmt.Printf("metadata_check=%s passed=%t\n", field, ok)
+			passed = passed && ok
+		}
+		if !passed {
+			return fmt.Errorf("Matching synthetic metadata checks failed")
 		}
 		fmt.Println("metadata=allowlist synthetic=3 unlisted=absent")
 	}

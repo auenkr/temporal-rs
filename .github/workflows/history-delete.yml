@@ -110,6 +110,11 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
+          if [[ '${{ inputs.heartbeat_metadata }}' == true ]]; then
+            test "$WHN_METADATA" = 1
+            test "$(grep -Fxc 'metadata=allowlist synthetic=3 unlisted=absent' ../results/go.trace)" = 1
+            test "$(grep -Fxc 'namespace=whn-metadata capable=true sends=1 signals=2 outbound=0' ../results/go.trace)" = 1
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
