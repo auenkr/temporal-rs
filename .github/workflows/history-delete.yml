@@ -2,7 +2,7 @@ name: History deletion
 on:
   workflow_call:
   push:
-    branches: [t3/history-delete-records]
+    branches: [t3/history-delete-records, t3/history-force-delete]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-delete.yml']
   workflow_dispatch:
 permissions:
