@@ -99,7 +99,16 @@ pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<()
         return Err(invalid());
     }
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
-    period(schedule).ok_or_else(invalid)?;
+    // A paused migration can be closed without enabling its spec for dispatch.
+    let paused = schedule.state.as_ref().is_some_and(|state| state.paused)
+        && schedule.spec.is_some()
+        && schedule.action.as_ref().is_some_and(|a| a.action.is_some())
+        && s.info
+            .as_ref()
+            .is_some_and(|info| info.running_workflows.is_empty() && info.buffer_size == 0);
+    if !paused {
+        period(schedule).ok_or_else(invalid)?;
+    }
     let invoker = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
     let i = ctx.data(invoker)?;
     if !i.buffered_starts.is_empty()
