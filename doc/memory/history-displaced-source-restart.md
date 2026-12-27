@@ -43,3 +43,19 @@ Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed fo
 | Start, heartbeat slots, termination | 1048606, 1048608, 1048610, 1048614 | 1048604, 1048606, 1048608, 1048610 |
 
 Rust read Go's queue and regenerated four count 4 terminal snapshots. Go read Rust's queue and sent a mutation from count zero followed by verification of 2, 3 and 4. Each matched its own restart control. Both reached exclusive 2097152 without stale base reuse. Exactly one repair from version 2 count 1 occurred through original-token completion. The loser retained the exact heartbeat and termination at record 3 across downtime and replay. The winner's pointer including xmin and rows stayed unchanged until completion. No production fix was needed. This pair covers one source replacement with a live Rust receiver and surviving PostgreSQL. It does not exercise a fixed Go receiver or concurrent crashes.
+
+## Cross-language source replacement with continuous Go History
+
+Branch `wip/m5-displaced-source-swap-go-receiver` extends `2c54c95fc`. Actions 52167994520 passed at `9166c12dd768f4a54e3001f2ac886c7db5cffe59` with `fixture=displaced-source-swap-go`. Only these two jobs ran the comparison. The receiver executable and PID were checked before conflict, during source downtime and after completion. Same-language controls came from 52162912475.
+
+| Observation | Go → Rust job 161316161810 | Rust → Go job 161316161429 |
+| --- | --- | --- |
+| Continuous Go receiver PID | 23721 | 23922 |
+| Source PID | 23825 → 24377 | 24005 → 24616 |
+| Stream | 7 → 16 | 7 → 9 |
+| Withheld exclusive watermark | 1048622 | 1048593 |
+| Start, heartbeat slots, termination | 1048617, 1048619, 1048621, 1048625 | 1048588, 1048590, 1048592, 1048594 |
+
+Rust regenerated four count 4 terminal snapshots from Go's queue. Go rebuilt from count zero and verified counts 2, 3 and 4 from Rust's queue. Both matched the corresponding restart control without stale base reuse. Each reached exclusive 2097152 with one repair from version 2 count 1 through original-token completion. Exact heartbeat and conflict termination persisted at record 3 before, during and after replacement. The winning pointer including xmin and ordered rows remained unchanged until completion.
+
+Together with 52166395415 this covers both source swap directions for each fixed receiver. No production change was needed. These cases use surviving PostgreSQL and one source crash. Concurrent process loss and database loss remain outside this comparison.
