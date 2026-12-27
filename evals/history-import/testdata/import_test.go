@@ -409,27 +409,75 @@ func TestHistoryImport(t *testing.T) {
 	}
 	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
 	var owner *commonpb.WorkflowExecution
+	var ownerVersion int64
+	var ownerRunning bool
+	checkRun := func(run *commonpb.WorkflowExecution, version, terminatedBy int64, open bool) {
+		t.Helper()
+		page := read(run)
+		want := 2
+		if open {
+			want = 1
+		}
+		if len(page.HistoryBatches) != want || page.HistoryNodeIds[0] != 1 {
+			t.Fatalf("run %s nodes %v, want %d", run.RunId, page.HistoryNodeIds, want)
+		}
+		for index, blob := range page.HistoryBatches {
+			got, expected := &historypb.History{}, &historypb.History{}
+			check(proto.Unmarshal(blob.Data, got))
+			check(proto.Unmarshal(raw.HistoryBatches[index].Data, expected))
+			for _, event := range expected.Events {
+				event.Version = version
+			}
+			if index == 0 || terminatedBy == 0 {
+				if !proto.Equal(got, expected) {
+					t.Fatalf("changed imported events: %v", got)
+				}
+				continue
+			}
+			if len(got.Events) != 1 || page.HistoryNodeIds[index] != 3 {
+				t.Fatalf("bad suppression batch: %v", got)
+			}
+			event := got.Events[0]
+			attr := event.GetWorkflowExecutionTerminatedEventAttributes()
+			payloads := attr.GetDetails().GetPayloads()
+			if event.EventId != 3 || event.Version != version || attr.GetIdentity() != "history-service" || attr.GetReason() != "Terminate Workflow Due To Version Conflict." || len(payloads) != 1 || string(payloads[0].Metadata["encoding"]) != "json/plain" || string(payloads[0].Data) != fmt.Sprintf(`"terminated by version: %d"`, terminatedBy) {
+				t.Fatalf("bad suppression event: %v", event)
+			}
+		}
+	}
 	for _, test := range []struct {
 		version int64
 		running bool
 	}{{1, true}, {1, true}, {11, true}, {1, false}, {21, false}, {1, true}, {31, true}} {
 		stageRun(test.version, test.running)
 		swap(second)
-		request.HistoryBatches = nil
-		_, err := host.ImportWorkflowExecution(ctx, request)
-		t.Logf("running probe %d %v: %v SQL=%s", test.version, test.running, err, stored())
+		commit(request.Token)
+		wins := test.version > ownerVersion
+		open := wins && test.running
+		want := "1|2"
+		if open {
+			want = "1|1"
+		}
+		verify(want)
 		swap(first)
-		_, again := host.ImportWorkflowExecution(ctx, request)
-		t.Logf("running retry %d %v: %v SQL=%s", test.version, test.running, again, stored())
-		if owner != nil {
-			page := read(owner)
-			last := &historypb.History{}
-			check(proto.Unmarshal(page.HistoryBatches[len(page.HistoryBatches)-1].Data, last))
-			t.Logf("former %s: nodes=%v terminal=%v", owner.RunId, page.HistoryNodeIds, last.Events[len(last.Events)-1])
+		var terminatedBy int64
+		if wins {
+			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
+			if ownerRunning {
+				checkRun(owner, ownerVersion, test.version, false)
+			} else if owner != nil {
+				checkRun(owner, ownerVersion, 0, false)
+			}
+			owner, ownerVersion, ownerRunning = target, test.version, open
+		} else {
+			retry(request.Token, codes.OK, "")
+			checkRun(owner, ownerVersion, 0, ownerRunning)
+			if test.running {
+				terminatedBy = ownerVersion
+			}
 		}
-		if err == nil && status.Code(again) == codes.AlreadyExists {
-			owner = target
-			currentRun(owner, test.version)
-		}
+		currentRun(owner, ownerVersion)
+		checkRun(target, test.version, terminatedBy, open)
+		t.Logf("running %s -> %s version=%d open=%v owner=%d SQL=%s", first, second, test.version, open, ownerVersion, stored())
 	}
 }

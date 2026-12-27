@@ -2,9 +2,11 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use temporal_persistence::manager::execution::WorkflowMutableState;
+use temporal_persistence::manager::execution::{UpdateWorkflowExecutionRequest, WorkflowMutableState};
 use temporal_persistence::manager::history::AppendHistoryNodesRequest;
 use temporal_persistence::manager::history_branch::parse_history_branch;
+use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
+use temporal_proto::temporal::api::enums::v1::{WorkflowExecutionStatus, WorkflowTaskFailedCause};
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
 #[derive(Deserialize, Serialize)]
@@ -76,6 +78,38 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
 }
 
 impl WorkflowApi {
+    fn suppress_import(&self, loser: &mut MutableState, winner: &MutableState) -> Result<TransactionPolicy> {
+        if !loser.is_running() {
+            return Ok(TransactionPolicy::Passive);
+        }
+        let shard = self.shard()?;
+        let version = loser.last_write_version()?;
+        if shard.cluster_name_for_failover_version(true, version) != shard.current_cluster_name() {
+            loser.update_state_status(State::Zombie, WorkflowExecutionStatus::Running)?;
+            return Ok(TransactionPolicy::Passive);
+        }
+        loser.update_current_version(version, true)?;
+        if let Some(task) = loser.started_workflow_task() {
+            loser.force_fail_workflow_task(task, WorkflowTaskFailedCause::FailoverCloseCommand)?;
+        }
+        let winner_version = clock(winner)?.0;
+        let details = Payloads {
+            payloads: vec![Payload {
+                metadata: [("encoding".to_owned(), b"json/plain".to_vec().into())].into(),
+                data: format!(r#""terminated by version: {winner_version}""#).into_bytes().into(),
+                ..Default::default()
+            }],
+        };
+        loser.terminate_workflow(
+            "Terminate Workflow Due To Version Conflict.",
+            Some(details),
+            "history-service",
+            false,
+            Vec::new(),
+        )?;
+        Ok(TransactionPolicy::Active)
+    }
+
     async fn lock_import(
         &self,
         key: &WorkflowKey,
@@ -283,28 +317,26 @@ impl WorkflowApi {
                         }
                         let mut mode = ConflictResolveWorkflowMode::UpdateCurrent;
                         let mut mutation = None;
+                        let mut previous = Vec::new();
+                        let mut policy = TransactionPolicy::Passive;
+                        state
+                            .refresh_tasks(&updates::loader(shard.as_ref()), false)
+                            .await?;
                         if let Some(prior) = incumbent.as_mut() {
                             let old = prior.state().expect("loaded");
                             if wins(&state, old)? {
-                                let (change, events) = old.close_transaction_as_mutation(
-                                    TransactionPolicy::Passive,
-                                    None,
-                                )?;
-                                if !events.is_empty() {
-                                    return Err(Error::internal("unexpected competing run events"));
-                                }
+                                let old_policy = self.suppress_import(old, &state)?;
+                                let (change, events) = old.close_transaction_as_mutation(old_policy, None)?;
+                                previous = events;
                                 mutation = Some(change);
                             } else {
+                                policy = self.suppress_import(&mut state, old)?;
                                 mode = ConflictResolveWorkflowMode::BypassCurrent;
                             }
                         } else if !is_current {
                             return Err(Error::unavailable("import current run missing"));
                         }
-                        state
-                            .refresh_tasks(&updates::loader(shard.as_ref()), false)
-                            .await?;
-                        let (snapshot, _) = state
-                            .close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+                        let (snapshot, events) = state.close_transaction_as_snapshot(policy, None)?;
                         shard
                             .conflict_resolve_workflow_execution(
                                 ConflictResolveWorkflowExecutionRequest {
@@ -313,11 +345,11 @@ impl WorkflowApi {
                                     archetype_id: workflow_archetype_id(),
                                     mode,
                                     reset_workflow_snapshot: snapshot,
-                                    reset_workflow_events: Vec::new(),
+                                    reset_workflow_events: events,
                                     new_workflow_snapshot: None,
                                     new_workflow_events: Vec::new(),
                                     current_workflow_mutation: mutation,
-                                    current_workflow_events: Vec::new(),
+                                    current_workflow_events: previous,
                                 },
                             )
                             .await?;
@@ -334,16 +366,38 @@ impl WorkflowApi {
             }
             let events = updates::loader(shard.as_ref());
             state.refresh_tasks(&events, false).await?;
+            let mut policy = TransactionPolicy::Passive;
             let (mode, previous_run_id, previous_last_write_version) = match incumbent.as_mut() {
                 Some(prior) => {
                     let old = prior.state().expect("loaded");
                     if wins(&state, old)? {
+                        if old.is_running() {
+                            let old_policy = self.suppress_import(old, &state)?;
+                            let (mutation, previous) = old.close_transaction_as_mutation(old_policy, None)?;
+                            let (snapshot, events) = state.close_transaction_as_snapshot(policy, None)?;
+                            shard.update_workflow_execution(UpdateWorkflowExecutionRequest {
+                                shard_id: shard.shard_id(),
+                                range_id: 0,
+                                archetype_id: workflow_archetype_id(),
+                                mode: UpdateWorkflowMode::UpdateCurrent,
+                                check_run_already_exists: true,
+                                update_workflow_mutation: mutation,
+                                update_workflow_events: previous,
+                                new_workflow_snapshot: Some(snapshot),
+                                new_workflow_events: events,
+                            }).await?;
+                            prior.notify();
+                            lease.install(state)?;
+                            lease.notify();
+                            return Ok(Default::default());
+                        }
                         (
                             CreateWorkflowMode::UpdateCurrent,
                             old.workflow_key().run_id,
                             old.last_write_version()?,
                         )
                     } else {
+                        policy = self.suppress_import(&mut state, old)?;
                         (CreateWorkflowMode::BypassCurrent, String::new(), 0)
                     }
                 }
@@ -360,7 +414,7 @@ impl WorkflowApi {
                 .persist(
                     shard.as_ref(),
                     write,
-                    TransactionPolicy::Passive,
+                    policy,
                     None,
                     WriteEffects::default(),
                 )
@@ -447,18 +501,16 @@ impl WorkflowApi {
     }
 }
 
-fn wins(incoming: &MutableState, current: &MutableState) -> Result<bool> {
-    if incoming.execution_state().state() != State::Completed
-        || current.execution_state().state() != State::Completed
-    {
-        return Err(Error::NotPorted("import competing running executions"));
-    }
-    let clock = |state: &MutableState| -> Result<(i64, i64)> {
-        Ok((
-            state.close_version()?,
-            state.execution_info().last_running_clock,
-        ))
+fn clock(state: &MutableState) -> Result<(i64, i64)> {
+    let version = if state.is_running() {
+        state.last_write_version()?
+    } else {
+        state.close_version()?
     };
+    Ok((version, state.execution_info().last_running_clock))
+}
+
+fn wins(incoming: &MutableState, current: &MutableState) -> Result<bool> {
     Ok(clock(incoming)? > clock(current)?)
 }
 

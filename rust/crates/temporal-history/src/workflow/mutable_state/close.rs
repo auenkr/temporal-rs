@@ -173,7 +173,7 @@ impl MutableState {
     // Functions of `util.go`
 
     /// Fails the workflow task on behalf of the server.
-    pub(super) fn force_fail_workflow_task(
+    pub(crate) fn force_fail_workflow_task(
         &mut self,
         mut task: WorkflowTask,
         cause: WorkflowTaskFailedCause,
