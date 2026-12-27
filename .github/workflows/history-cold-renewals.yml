@@ -1,7 +1,7 @@
 name: Cold and warm repeated heartbeat promotion
 on:
   push:
-    branches: [t3/history-cold-renewals]
+    branches: [t3/history-cold-renewals, t3/m2-standby-renewal-swap]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-cold-renewals.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [repeated-heartbeat, cold-repeated-heartbeat]
+        fixture: [repeated-heartbeat, cold-repeated-heartbeat, swap-repeated-heartbeat]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}

@@ -175,6 +175,21 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 			impl = "rust"
 		}
 		old := standby.peers[0]
+		timerRows := func() (string, error) {
+			return db.sql(ctx, fmt.Sprintf(`SELECT shard_id,visibility_timestamp,task_id,data_encoding,encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0 ORDER BY shard_id,visibility_timestamp,task_id`, run))
+		}
+		timers, err := timerRows()
+		if err != nil || timers == "" {
+			return fmt.Errorf("missing pre-restart timer rows: %v", err)
+		}
+		next := impl
+		if os.Getenv("FAILBACK_SWAP_RENEWALS") == "true" {
+			if impl == "go" {
+				next = "rust"
+			} else {
+				next = "go"
+			}
+		}
 		if _, err := verifiedExecutable(old.Process.Pid, impl); err != nil {
 			return err
 		}
@@ -185,7 +200,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if err := old.Wait(); err == nil || old.ProcessState.Success() {
 			return fmt.Errorf("standby History did not crash")
 		}
-		restarted, err := standby.launch(ctx, old.Path, "history-cold-renewals", "history")
+		restarted, err := standby.launch(ctx, os.Getenv(strings.ToUpper(next)+"_SERVER"), "history-cold-renewals", "history")
 		if err != nil {
 			return err
 		}
@@ -193,7 +208,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if restarted.Process.Pid == old.Process.Pid {
 			return fmt.Errorf("unchanged standby History PID")
 		}
-		if _, err := verifiedExecutable(restarted.Process.Pid, impl); err != nil {
+		if _, err := verifiedExecutable(restarted.Process.Pid, next); err != nil {
 			return err
 		}
 		if err := awaitRestore(ctx, "cold checkpoint readable before promotion", func(ctx context.Context) error {
@@ -209,6 +224,9 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		if current, err := standaloneRows(ctx, "global_"+standby.name, run); err != nil || current != before {
 			return fmt.Errorf("cold restart changed CHASM or record version: %v", err)
 		}
+		if current, err := timerRows(); err != nil || current != timers {
+			return fmt.Errorf("cold restart changed physical timer rows: %v", err)
+		}
 		if current, err := pendingTimer(); err != nil || current != timerHex {
 			return fmt.Errorf("cold restart changed final timer: %v", err)
 		}
@@ -217,7 +235,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 				return fmt.Errorf("cold superseded timer %d count %q: %v", index, count, err)
 			}
 		}
-		fmt.Printf("cold renewal impl=%s pid=%d->%d run=%s count=2 checkpoint=%s timers=3 rows=unchanged\n", impl, old.Process.Pid, restarted.Process.Pid, run, recorded)
+		fmt.Printf("cold renewal impl=%s->%s pid=%d->%d run=%s count=2 checkpoint=%s timers=3 rows=unchanged\n", impl, next, old.Process.Pid, restarted.Process.Pid, run, recorded)
 	}
 	if overdue {
 		before := map[*restoreCluster]string{}
@@ -297,12 +315,17 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		fmt.Printf("renewed attempt still running run=%s after deadline %d by %s count=%d\n", run, n, time.Since(stale), len(offsets))
 	}
+	var timeoutClose time.Time
 	check := func(ctx context.Context) error {
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 		info, outcome := desc.GetInfo(), desc.GetOutcome()
 		if err != nil || info.GetRunId() != start.RunId || info.GetAttempt() != 1 || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetCloseTime().AsTime().Before(due) || info.GetCloseTime().AsTime().Before(promotion) || outcome.GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(outcome.GetFailure(), want) {
 			return fmt.Errorf("promoted outcome %v: %v", desc, err)
 		}
+		if !timeoutClose.IsZero() && !info.CloseTime.AsTime().Equal(timeoutClose) {
+			return fmt.Errorf("timeout close time changed from %s to %s", timeoutClose, info.CloseTime.AsTime())
+		}
+		timeoutClose = info.CloseTime.AsTime()
 		row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('Outcome','UTF8')`, run[:]))
 		if err != nil {
 			return err
