@@ -18,4 +18,4 @@ original implementation takes back the closed run. Baseline replaces Go
 with Go. This does not exercise continue-as-new or concurrent requests.
 
 Actions workflow `History remove signal mutable state`, branch-specific
-artifact `history-signal-with-start`. Runtime result pending.
+artifact `history-signal-with-start`. Coordinator confirmed 52064469634 passed at 76a392e8.

@@ -18,10 +18,9 @@ delivery. The test checks this distinction rather than assuming permanent
 deduplication. No force-reload probe between warm retries.
 
 Actions: History direct ReapplyEvents, history-direct-reapply-{go,rust}.
-Runtime evidence pending. Scope: running global workflow, signals only,
+Coordinator confirmed 52065354283 passed at c4277bd0. Scope: running global workflow, signals only,
 transition history disabled. No replication implementation changes.
 
 Schedule job 52064921525 at 0fee4f2a uses the older workflow title but its
 branch selects history_schedule_task, asserts the sole manifest scenario,
-and names the artifact history-schedule-task. This is source verification,
-not a claim that the queued run passed.
+and names the artifact history-schedule-task. The coordinator confirmed its pass.

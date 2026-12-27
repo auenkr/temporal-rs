@@ -16,4 +16,4 @@ preserve the SQL record on retry and complete task 5 with correct event
 links. This does not simulate parent transfer processing or delayed starts.
 
 Actions: History remove signal mutable state, artifact `history-schedule-task`.
-Runtime confirmation pending. Branch is stacked on 76a392e8, not CHASM mode.
+Coordinator confirmed 52064921525 passed at 0fee4f2a, stacked on 76a392e8, not CHASM mode.
