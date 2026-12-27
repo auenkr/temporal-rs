@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,7 +13,9 @@ import (
 	"go.temporal.io/sdk/converter"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -39,7 +42,7 @@ func legacyOwner(ctx context.Context, ns, id string) (string, error) {
 	return fields[0], nil
 }
 
-func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) error {
+func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed, crash *schedulerpb.CreateFromMigrationStateRequest) error {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	seed.State.SchedulerState.ConflictToken = 37
 	wid := "temporal-sys-scheduler:" + id
@@ -109,6 +112,11 @@ func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(strin
 			if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
 				return fmt.Errorf("legacy changed %s %v", current, err)
 			}
+			if phase == 1 {
+				if err := crashReverse(ctx, env, c, crash); err != nil {
+					return err
+				}
+			}
 			return schedulerTargetCount(ctx, ns, id, 0)
 		})
 		if err != nil {
@@ -116,4 +124,141 @@ func checkToWorkflow(ctx context.Context, env *Env, owner string, run func(strin
 		}
 	}
 	return nil
+}
+
+// Stop only the closing transaction. The legacy workflow must already be visible
+// to another connection, while the source still owns a durable pending transfer.
+func crashReverse(ctx context.Context, env *Env, c schedulerpb.SchedulerServiceClient, seed *schedulerpb.CreateFromMigrationStateRequest) (result error) {
+	db := os.Getenv("DBNAME")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "scheduler_to_workflow" || (db != "temporal_baseline" && db != "temporal_rust_history") || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("SQL_USER") != "temporal" {
+		return errors.New("reverse crash requires disposable Actions PostgreSQL")
+	}
+	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
+	wid := "temporal-sys-scheduler:" + id
+	if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
+		return err
+	}
+	old, initial, err := migrationRows(ctx, ns, id)
+	if err != nil || old == "" || initial.GetClosed() || initial.GetWorkflowMigration() != nil {
+		return fmt.Errorf("invalid crash source %v %v", initial, err)
+	}
+	if _, err := chainSQL(ctx, id, `SET lock_timeout='5s'; BEGIN;
+CREATE FUNCTION eval_reverse_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN PERFORM pg_advisory_xact_lock(4198,772); RETURN NEW; END $$;
+CREATE TRIGGER eval_reverse_close AFTER UPDATE ON current_chasm_executions
+FOR EACH ROW WHEN (NEW.business_id=:'wid' AND OLD.status<>NEW.status)
+EXECUTE FUNCTION eval_reverse_pause(); COMMIT;`); err != nil {
+		return err
+	}
+	remove := func() error {
+		_, err := chainSQL(ctx, id, `SET lock_timeout='5s'; DROP TRIGGER eval_reverse_close ON current_chasm_executions; DROP FUNCTION eval_reverse_pause();`)
+		return err
+	}
+	defer func() {
+		if remove != nil {
+			result = errors.Join(result, remove())
+		}
+	}()
+	holder := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "-d", db)
+	holder.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	holder.Stderr = os.Stderr
+	input, err := holder.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err = holder.Start(); err != nil {
+		return err
+	}
+	release := func() error { _ = input.Close(); return holder.Wait() }
+	defer func() {
+		if release != nil {
+			result = errors.Join(result, release())
+		}
+	}()
+	if _, err := fmt.Fprintln(input, "SELECT pg_advisory_lock(4198,772);"); err != nil {
+		return err
+	}
+	wait := func(expected string) error {
+		return eventually(ctx, 10*time.Second, func() error {
+			locks, err := chainSQL(ctx, id, `SELECT count(*) FILTER (WHERE granted),count(*) FILTER (WHERE NOT granted)
+ FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+ AND locktype='advisory' AND classid=4198 AND objid=772 AND objsubid=2;`)
+			if err != nil {
+				return err
+			}
+			return equal("reverse close barrier", locks, expected)
+		})
+	}
+	if err = wait("1|0"); err != nil {
+		return err
+	}
+	req := &schedulerpb.MigrateToWorkflowRequest{NamespaceId: ns, ScheduleId: id}
+	if _, err = c.MigrateToWorkflow(ctx, req); err != nil {
+		return err
+	}
+	if err = wait("1|1"); err != nil {
+		return err
+	}
+	rid, pending, err := migrationRows(ctx, ns, id)
+	saved := pending.GetWorkflowMigration()
+	if err != nil || rid != old || pending.GetClosed() || !saved.GetPreMigrationPaused() || saved.GetPreMigrationNotes() != "keep original" || !pending.GetSchedule().GetState().GetPaused() {
+		return fmt.Errorf("missing pending transfer %v %v", pending, err)
+	}
+	legacy, err := legacyOwner(ctx, ns, wid)
+	if err != nil || legacy == "" {
+		return fmt.Errorf("missing committed legacy %s %v", legacy, err)
+	}
+	pid := env.Cluster.PIDs()["history"]
+	fmt.Printf("reverse crash pending=%s legacy=%s pid=%d\n", old, legacy, pid)
+	if err = env.Cluster.CrashService("history"); err != nil {
+		return err
+	}
+	err = release()
+	release = nil
+	if err != nil {
+		return err
+	}
+	err = remove()
+	remove = nil
+	if err != nil {
+		return err
+	}
+	if rid, s, err := migrationRows(ctx, ns, id); err != nil || rid != old || !proto.Equal(s, pending) {
+		return fmt.Errorf("pending transfer changed on crash %v %v", s, err)
+	}
+	if err = env.Cluster.StartService(ctx, "history"); err != nil {
+		return err
+	}
+	next := env.Cluster.PIDs()["history"]
+	if next == 0 || next == pid {
+		return errors.New("History did not restart")
+	}
+	var closed *schedulerpb.SchedulerState
+	if err = eventually(ctx, 30*time.Second, func() error {
+		rid, s, err := migrationRows(ctx, ns, id)
+		if err != nil || rid != old || !s.GetClosed() || s.GetWorkflowMigration() != nil {
+			return fmt.Errorf("pending after restart %v %v", s, err)
+		}
+		closed = s
+		return nil
+	}); err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = schedulerpb.NewSchedulerServiceClient(conn).MigrateToWorkflow(ctx, req)
+	fmt.Printf("reverse recovered source=%s legacy=%s pid=%d replay=%v\n", old, legacy, next, err)
+	if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "schedule closed" {
+		return fmt.Errorf("unexpected recovered replay %v", err)
+	}
+	if rid, s, err := migrationRows(ctx, ns, id); err != nil || rid != old || !proto.Equal(s, closed) {
+		return fmt.Errorf("replay changed recovered source %v %v", s, err)
+	}
+	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+		return fmt.Errorf("changed legacy after crash %s %v", current, err)
+	}
+	return schedulerTargetCount(ctx, ns, id, 0)
 }

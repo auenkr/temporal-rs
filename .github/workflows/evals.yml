@@ -323,17 +323,11 @@ jobs:
           gofmt -d ../evals/internal/scenarios/scheduler_once.go
           test -z "$(gofmt -l ../evals/internal/scenarios/scheduler_once.go)"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-chasm/src/scheduler{.rs,/active.rs,/start.rs,/listing.rs,/generator.rs,/invoker.rs,/outbound.rs,/buffer.rs} crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs crates/temporal-server/src/services/history/{background,transfer}.rs
-      - name: Prepare scheduler migration formatting patch
+      - name: Check reverse migration formatting
         if: inputs.scenario == 'scheduler_to_workflow'
         run: |
-          rustfmt --edition 2024 --config skip_children=true rust/crates/temporal-chasm/src/scheduler{.rs,/active.rs,/listing.rs,/reverse.rs} rust/crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs rust/crates/temporal-server/src/services/history/transfer.rs
-          gofmt -w evals/internal/scenarios/scheduler_to_workflow.go
-          git diff -- rust evals > "$RUNNER_TEMP/format.patch"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.scenario == 'scheduler_to_workflow'
-        with:
-          name: reverse-format
-          path: ${{ runner.temp }}/format.patch
+          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-chasm/src/scheduler{.rs,/active.rs,/listing.rs,/reverse.rs} rust/crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs rust/crates/temporal-server/src/services/history/transfer.rs
+          test -z "$(gofmt -l evals/internal/scenarios/scheduler_to_workflow.go)"
       - name: Build the Rust server
         working-directory: rust
         run: |

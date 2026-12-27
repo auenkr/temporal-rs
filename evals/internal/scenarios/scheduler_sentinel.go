@@ -82,7 +82,7 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_to_workflow" {
-			return checkToWorkflow(ctx, env, original, run, migrate(real))
+			return checkToWorkflow(ctx, env, original, run, migrate(real), migrate(reserved))
 		}
 		if name == "scheduler_id_reuse" || name == "scheduler_public_id_reuse" {
 			return run(original, func(c schedulerpb.SchedulerServiceClient) error {
