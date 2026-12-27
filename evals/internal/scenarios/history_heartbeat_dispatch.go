@@ -3,7 +3,9 @@ package scenarios
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,8 @@ import (
 	workerpb "go.temporal.io/api/worker/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -70,6 +74,40 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			}
 		}
 	}
+	if os.Getenv("WHN_METADATA") == "1" {
+		peer, err := setupNamespace(ctx, env.Cluster, "whn-metadata", false)
+		if err != nil {
+			return err
+		}
+		defer peer.Close()
+		return probeHeartbeatDelivery(ctx, peer, logs[0], true, "")
+	}
+	return nil
+}
+
+func signalHeartbeatMetadata(ctx context.Context, env *Env, execution *commonpb.WorkflowExecution) error {
+	desc, err := env.Client.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(io.Discard))
+	conn, err := historyConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"client-name", "whn-fixture", "client-version", "1.2.3",
+		"supported-features", "whn-probe", "x-whn-unlisted", "drop-me",
+	))
+	_, err = hs.NewHistoryServiceClient(conn).SignalWorkflowExecution(ctx, &hs.SignalWorkflowExecutionRequest{
+		NamespaceId: desc.GetNamespaceInfo().GetId(), SignalRequest: &ws.SignalWorkflowExecutionRequest{
+			Namespace: env.Namespace, WorkflowExecution: execution, SignalName: "first", RequestId: uuid.NewString(),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("direct metadata probe signal failed")
+	}
 	return nil
 }
 
@@ -108,9 +146,15 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		return err
 	}
 	probe := resetWorkflow{env: env, id: id, queue: id}
-	eligible := env.Namespace == "whn-enabled" && capable
+	checkMetadata := env.Namespace == "whn-metadata"
+	eligible := (env.Namespace == "whn-enabled" || checkMetadata) && capable
 	started := time.Now()
-	if err := probe.signal(ctx, run.GetRunID(), "first"); err != nil {
+	if checkMetadata {
+		err = signalHeartbeatMetadata(ctx, env, task.WorkflowExecution)
+	} else {
+		err = probe.signal(ctx, run.GetRunID(), "first")
+	}
+	if err != nil {
 		return err
 	}
 	if fault != "" {
@@ -175,6 +219,14 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	}
 	if (eligible && sends != 1) || (!eligible && sends != 0) {
 		return fmt.Errorf("eligible=%t Matching dispatches=%d", eligible, sends)
+	}
+	if checkMetadata {
+		for _, field := range []string{"client", "version", "features", "unlisted_absent"} {
+			if bytes.Count(log, []byte("WHN_META "+field+" true\n")) != 1 {
+				return fmt.Errorf("Matching metadata check failed: %s", field)
+			}
+		}
+		fmt.Println("metadata=allowlist synthetic=3 unlisted=absent")
 	}
 	if _, err := api.RespondWorkflowTaskCompleted(ctx, &ws.RespondWorkflowTaskCompletedRequest{Namespace: env.Namespace, Identity: id, TaskToken: task.TaskToken}); err != nil {
 		return err

@@ -3,11 +3,17 @@ system.enableCancelActivityWorkerCommand:
 history.workflowHeartbeatNotificationRolloutPercent:
   - value: 100
     constraints:
+      namespace: whn-metadata
+  - value: 100
+    constraints:
       namespace: whn-enabled
   - value: 0
     constraints:
       namespace: whn-disabled
 history.workflowHeartbeatNotificationDispatchTimeout:
+  - value: 2s
+    constraints:
+      namespace: whn-metadata
   - value: 2s
     constraints:
       namespace: whn-enabled

@@ -6,6 +6,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_metadata:
+        type: boolean
+        default: false
       scenario:
         type: string
         default: history_delete
@@ -65,8 +68,12 @@ jobs:
           test "$DYNAMIC_CONFIG" = config/history-heartbeat-dispatch.yaml
           test "$RETEST" != true
           echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
-          sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
+          if [[ '${{ inputs.heartbeat_metadata }}' == true ]]; then
+            echo 'WHN_METADATA=1' >> "$GITHUB_ENV"
+          fi
+          sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"; "google.golang.org/grpc/metadata"' \
               -e '/^func (h \*Handler) DispatchNexusTask(/i\ var whnDropped sync.Map' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ if strings.HasPrefix(request.GetTaskQueue().GetName(), "temporal-sys/worker-commands/whn-metadata/") { matches := func(key, want string) bool { values := metadata.ValueFromIncomingContext(ctx, key); return len(values) == 1 && values[0] == want }; println("WHN_META client", matches(headers.ClientNameHeaderName, "whn-fixture")); println("WHN_META version", matches(headers.ClientVersionHeaderName, "1.2.3")); println("WHN_META features", matches(headers.SupportedFeaturesHeaderName, "whn-probe")); println("WHN_META unlisted_absent", len(metadata.ValueFromIncomingContext(ctx, "x-whn-unlisted")) == 0) }' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if name := request.GetTaskQueue().GetName(); strings.HasPrefix(name, "temporal-sys/worker-commands/whn-enabled/recover-") { if _, seen := whnDropped.LoadOrStore(name, true); !seen { println("WHN_DROP", name); return nil, status.Error(codes.Unavailable, "one-shot WHN outage") }; println("WHN_RESTORED", name) }' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ queue := request.GetTaskQueue().GetName(); if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/stall-") { started := time.Now(); <-ctx.Done(); println("WHN_STALL", queue, time.Since(started).Milliseconds()); return nil, ctx.Err() }; if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/unavailable-") { println("WHN_UNAVAILABLE", queue); return nil, status.Error(codes.Unavailable, "injected WHN failure") }' \
@@ -154,6 +161,10 @@ jobs:
             once 'fault=stall sends=1 signals=2 outbound=0'
             once 'fault=unavailable sends=1 signals=2 outbound=0'
             once 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0'
+            if [[ '${{ inputs.heartbeat_metadata }}' == true ]]; then
+              once 'metadata=allowlist synthetic=3 unlisted=absent'
+              once 'namespace=whn-metadata capable=true sends=1 signals=2 outbound=0'
+            fi
           done
       - name: Verify heartbeat suppression across reload and rollback
         id: heartbeat_regressions

@@ -1,6 +1,11 @@
 name: History heartbeat notification delivery
 on:
   workflow_dispatch:
+    inputs:
+      heartbeat_metadata:
+        description: Check synthetic client fields on detached dispatch
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -8,6 +13,7 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
+      heartbeat_metadata: ${{ inputs.heartbeat_metadata || false }}
   require-heartbeat-evidence:
     needs: paired
     if: always()
