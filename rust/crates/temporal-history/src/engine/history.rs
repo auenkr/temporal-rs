@@ -145,6 +145,7 @@ impl WorkflowApi {
                 token.persistence_token = page.next_page_token.into();
                 if close {
                     events = events.pop().into_iter().collect();
+                    token.persistence_token = Default::default();
                 } else if token.persistence_token.is_empty() {
                     let request = api::GetMutableStateRequest {
                         namespace_id: key.namespace_id.clone(),

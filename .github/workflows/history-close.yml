@@ -1,0 +1,12 @@
+name: History close-event wakeup
+on:
+  push:
+    branches: [wip/history-close-paired]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  close:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_close
