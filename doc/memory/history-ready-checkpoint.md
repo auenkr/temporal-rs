@@ -46,3 +46,18 @@ redundant default in CreateScheduleResponse. Removing just that line gave
   token 4, respectively. Remaining actions reached zero in both cases.
 * 52060620146 passed all four buffered import swaps, 52060617404 passed
   History compatibility and 52060646842 passed history_handoff.
+* 52060637512 scheduler_public_trace passed. Strict scheduler_restart
+  52060628766 job 160972589455 observed three immediate and three settled
+  replacements each on Go and Rust. All twelve reported readiness and
+  membership in 5.31–5.57 seconds, then a single successful CreateSchedule.
+
+## Extended outage
+
+32e22be08 adds the unlimited schedule. The strict comparison failed twice,
+52060784186 and 52063446976. Artifacts 17957571031 and 17958472669 show
+respectively two and three peerless CreateSchedule connection refusals
+to 127.0.0.1:7234 on Rust replay after a 31 second outage. Go had none.
+In the first run both sides were serving and in membership after 36.32 s.
+Both caught up the two missed intervals and completed Create, Describe and
+Delete on a connected peer. This leaves first-attempt parity unresolved.
+Do not count those functional results as a green trace.
