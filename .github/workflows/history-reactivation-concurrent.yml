@@ -1,0 +1,97 @@
+name: History concurrent reactivation
+on:
+  push:
+    branches: [t3/history-reactivation-concurrent]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-reactivation-concurrent.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DYNAMIC_CONFIG: config/matrix.yaml
+      RESULTS: ${{ github.workspace }}/logs
+      HISTORY_TRACE: 'true'
+      EVALS_SCENARIO: history_reactivation_concurrent
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
+          python3 ../evals/scripts/history-options-transport.py "$RUNNER_TEMP"
+          jq 'del(.Replace[] | select(endswith("/reactivation-client.go")))' "$RUNNER_TEMP/history.json" > "$RUNNER_TEMP/barrier.json"
+          go build -overlay "$RUNNER_TEMP/barrier.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: evals
+        run: |
+          gofmt -d internal/scenarios/history_reactivation_concurrent.go cmd/evals/main.go internal/cluster/cluster.go
+          test -z "$(gofmt -l internal/scenarios/history_reactivation_concurrent.go cmd/evals/main.go internal/cluster/cluster.go)"
+          go build -o ../bin/evals ./cmd/evals
+      - working-directory: rust
+        run: |
+          git restore -- crates/temporal-history/src/engine/reset_versions.rs
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - working-directory: evals
+        shell: bash
+        run: |
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_concurrent_$side" VISIBILITY_DBNAME="visibility_concurrent_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+            jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_reactivation_concurrent"]' "$RESULTS/$side.json"
+            dir="$RESULTS/history-peers/$side"
+            grep '^CONCURRENT ' "$RESULTS/$side.log" > "$dir/readback.txt"
+            test "$(wc -l < "$dir/readback.txt")" = 3
+            for wave in 0 1 2; do
+              jq -se 'all(.[]; .peer=="127.0.0.1:7234" and .code=="OK") and
+                (map(select(.method|endswith("/UpdateWorkflowExecutionOptions")))|length)==6 and
+                (map(select(.method|endswith("/SignalWorkflowExecution")))|length)==6' "$dir/wave-$wave.jsonl"
+              jq -sc 'sort_by(.method)' "$dir/wave-$wave.jsonl" >> "$dir/calls-sorted.jsonl"
+            done
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          for file in calls-sorted.jsonl readback.txt; do
+            diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-reactivation-concurrent
+          path: logs
+          retention-days: 3

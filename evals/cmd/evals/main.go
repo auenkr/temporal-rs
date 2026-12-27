@@ -264,6 +264,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	selected := scenarios.All
 	var writes scenarios.HistoryTimeWrites
 	var options scenarios.HistoryOptions
+	var concurrent scenarios.ConcurrentReactivation
+	if os.Getenv("EVALS_SCENARIO") == "history_reactivation_concurrent" {
+		selected = []scenarios.Scenario{{Name: "history_reactivation_concurrent", Run: concurrent.Write}}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_options" {
 		selected = []scenarios.Scenario{{Name: "history_options", Run: options.Write}}
 	}
@@ -632,10 +636,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
-		if (s.Name == "history_time_write" || s.Name == "history_options") && s.Status == report.Passed {
+		if (s.Name == "history_time_write" || s.Name == "history_options" || s.Name == "history_reactivation_concurrent") && s.Status == report.Passed {
 			readBack := writes.ReadBack
 			if s.Name == "history_options" {
 				readBack = options.ReadBack
+			}
+			if s.Name == "history_reactivation_concurrent" {
+				readBack = concurrent.Wave
 			}
 			readCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
