@@ -20,14 +20,17 @@ import (
 )
 
 type reconnectTrace struct {
-	next     atomic.Int64
-	frames   []reconnectFrame
-	pressure map[string]int64
-	blocked  int64
-	drop     chan struct{}
-	loss     chan struct{}
-	lost     bool
-	unsafe   bool
+	lossIndex int
+	repaired  string
+	syncs     int
+	next      atomic.Int64
+	frames    []reconnectFrame
+	pressure  map[string]int64
+	blocked   int64
+	drop      chan struct{}
+	loss      chan struct{}
+	lost      bool
+	unsafe    bool
 }
 type reconnectFrame struct {
 	stream int64
@@ -54,7 +57,8 @@ func (r *outboundActivityTrace) record(stream int64, task *rep.ReplicationTask) 
 
 func (r *outboundActivityTrace) lose(ctx context.Context, stream int64, task *rep.ReplicationTask) bool {
 	r.mu.Lock()
-	if r.loss == nil || r.lost || len(r.frames) != 2 || r.frames[1].stream != stream || task.SourceTaskId != r.frames[1].task.SourceTaskId {
+	i := r.lossIndex
+	if r.loss == nil || r.lost || len(r.frames) != i+1 || r.frames[i].stream != stream || task.SourceTaskId != r.frames[i].task.SourceTaskId {
 		r.mu.Unlock()
 		return false
 	}
@@ -74,12 +78,16 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 	r.mu.Lock()
 	index := 1
 	if r.loss != nil {
-		if r.lost && r.frames[1].stream == stream && ack > r.frames[1].task.SourceTaskId {
+		i := r.lossIndex
+		if r.lost && r.frames[i].stream == stream && ack > r.frames[i].task.SourceTaskId {
 			r.unsafe = true
 			r.mu.Unlock()
 			return true
 		}
-		index = 3
+		index = i + 2
+		if i == 0 {
+			index = 1 // Hold the verification that repaired initial state.
+		}
 	}
 	if r.drop == nil || r.blocked != 0 || len(r.frames) <= index || r.frames[index].stream != stream || ack <= r.frames[index].task.SourceTaskId {
 		r.mu.Unlock()
@@ -99,11 +107,19 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, name, ns string, held *failoverActivity) (func(context.Context, *restoreCluster) error, error) {
 	r := source.outbound
 	predelivery := os.Getenv("FAILBACK_PREDELIVERY") == "true"
+	lossStep := int64(2)
+	if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" {
+		lossStep = 1
+	}
 	blockedStep := int64(2)
 	r.mu.Lock()
 	if predelivery {
 		r.loss = make(chan struct{})
-		blockedStep = 3
+		r.lossIndex = int(lossStep - 1)
+		blockedStep = lossStep + 1
+		if lossStep == 1 {
+			blockedStep = 1
+		}
 	}
 	r.drop = make(chan struct{})
 	r.pressure = make(map[string]int64)
@@ -172,7 +188,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 		if err := awaitRestore(ctx, fmt.Sprintf("reconnect observed step %d", step), func(context.Context) error {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			if len(r.frames) == 0 || (step == blockedStep && r.blocked == 0) || (predelivery && step == 2 && !r.lost) {
+			if len(r.frames) == 0 || (step == blockedStep && step != 1 && r.blocked == 0) || (predelivery && step == lossStep && !r.lost) {
 				return fmt.Errorf("waiting for frame or ack")
 			}
 			f = r.frames[len(r.frames)-1]
@@ -183,7 +199,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 		}); err != nil {
 			return nil, err
 		}
-		if step != blockedStep && !(predelivery && step == 2) {
+		if step != blockedStep && !(predelivery && step == lossStep) {
 			if err := ack(); err != nil {
 				return nil, err
 			}
@@ -207,7 +223,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 		} else if base == nil || base.GetTransitionCount() != step-1 || (step > 1 && base.GetNamespaceFailoverVersion() != 2) || (step == 4 && rust) {
 			return nil, fmt.Errorf("unexpected base %v at %d", base, step)
 		}
-		if step == 1 {
+		if step == 1 && lossStep != 1 {
 			if predelivery {
 				initial, err = standaloneRows(ctx, "global_active", run)
 				if err != nil {
@@ -217,14 +233,20 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			continue
 		}
 		path := "LastHeartbeat"
-		if step == 5 {
+		if step == 1 {
+			path = "LastAttempt"
+		} else if step == 5 {
 			path = "Outcome"
 		}
 		node := nodes[path]
 		if node == nil || !proto.Equal(node.GetMetadata().GetLastUpdateVersionedTransition(), f.task.VersionedTransition) {
 			return nil, fmt.Errorf("invalid %s transition", path)
 		}
-		if step < 5 {
+		if step == 1 {
+			if nodes[""] == nil {
+				return nil, fmt.Errorf("missing initial root")
+			}
+		} else if step < 5 {
 			var beat activitypb.ActivityHeartbeatState
 			if proto.Unmarshal(node.GetData().GetData(), &beat) != nil || beat.TotalHeartbeatCount != step-1 || !proto.Equal(beat.Details, payload) {
 				return nil, fmt.Errorf("invalid heartbeat %d", step)
@@ -235,7 +257,7 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 				return nil, fmt.Errorf("invalid outcome")
 			}
 		}
-		if predelivery && step == 2 {
+		if predelivery && step == lossStep {
 			rows, err := standaloneRows(ctx, "global_standby", run)
 			if err != nil {
 				return nil, err
@@ -243,24 +265,39 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			if err := checkOutboundRow(rows, path, node); err != nil {
 				return nil, err
 			}
-			got, err := standaloneRows(ctx, "global_active", run)
+			got, err := readStandaloneRows(ctx, "global_active", run, step == 1)
 			if err != nil || got != initial {
 				return nil, fmt.Errorf("receiver changed before delivery: %v", err)
 			}
 			fmt.Printf("predelivery source committed receiver unchanged run=%s\n", run)
 			close(r.loss)
-			if err := ack(); err != nil {
+			if step == 1 {
+				if err := awaitRestore(ctx, "initial repair covering ack", func(context.Context) error {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					if r.blocked == 0 {
+						return fmt.Errorf("waiting for initial repair")
+					}
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+			} else if err := ack(); err != nil {
 				return nil, err
 			}
 			r.mu.Lock()
 			frames := append([]reconnectFrame(nil), r.frames...)
 			unsafe := r.unsafe
+			repaired := r.repaired
 			r.mu.Unlock()
-			if unsafe || len(frames) != 3 || frames[2].stream == stream || frames[2].task.SourceTaskId != previous {
+			if step == 1 && repaired != t.ActivityRunId {
+				return nil, fmt.Errorf("missing initial SyncWorkflowState for %s", run)
+			}
+			if unsafe || len(frames) != int(step)+1 || frames[step].stream == stream || frames[step].task.SourceTaskId != previous {
 				return nil, fmt.Errorf("predelivery replay unsafe=%t frames=%d", unsafe, len(frames))
 			}
-			stream = frames[2].stream
-			replay := frames[2].task
+			stream = frames[step].stream
+			replay := frames[step].task
 			if rust {
 				a := replay.GetSyncVersionedTransitionTaskAttributes()
 				if a.GetRunId() != t.ActivityRunId || !proto.Equal(a.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()[path], node) {
@@ -280,11 +317,18 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 				return nil, err
 			}
 			before[db] = rows
+			if step == 1 {
+				for key, expected := range nodes {
+					if err := checkOutboundRow(rows, key, expected); err != nil {
+						return nil, fmt.Errorf("initial %s: %w", db, err)
+					}
+				}
+			}
 		}
 		if step == blockedStep {
 			index := 2
 			if predelivery {
-				index = 4
+				index = int(blockedStep) + 1
 				old := receiver.peers[0]
 				binary := os.Getenv("GO_SERVER")
 				if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" {
@@ -319,7 +363,14 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			}
 			r.mu.Lock()
 			frames := append([]reconnectFrame(nil), r.frames...)
+			syncs := r.syncs
 			r.mu.Unlock()
+			if step == 1 && (syncs != 1 || len(frames) != 3 ||
+				!proto.Equal(frames[0].task.VersionedTransition, frames[1].task.VersionedTransition) ||
+				!proto.Equal(frames[1].task.VersionedTransition, frames[2].task.VersionedTransition) ||
+				!proto.Equal(frames[1].task.GetVerifyVersionedTransitionTaskAttributes(), frames[2].task.GetVerifyVersionedTransitionTaskAttributes())) {
+				return nil, fmt.Errorf("initial replay frames=%d syncs=%d", len(frames), syncs)
+			}
 			if len(frames) != index+1 || frames[index].stream == stream || frames[index].task.SourceTaskId != previous {
 				return nil, fmt.Errorf("missing reconnect replay frames=%d", len(frames))
 			}

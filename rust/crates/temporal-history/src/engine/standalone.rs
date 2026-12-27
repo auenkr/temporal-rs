@@ -61,6 +61,8 @@ impl WorkflowApi {
     ) -> Result<()> {
         use temporal_chasm::transition_history::{StalenessError, check_staleness};
         if verify.archetype_id != archetype()
+            || verify.workflow_id.is_empty()
+            || verify.run_id.is_empty()
             || !verify.new_run_id.is_empty()
             || !verify.event_version_history.is_empty()
             || verify.next_event_id != EMPTY_EVENT_ID
@@ -81,26 +83,34 @@ impl WorkflowApi {
         {
             return Err(Error::unavailable("invalid activity verification source"));
         }
-        let mut lease = self.any_run(&shard, &key, archetype()).await?;
-        let history = &lease
-            .state()
-            .expect("loaded")
-            .execution_info()
-            .transition_history;
-        match check_staleness(history, &expected) {
-            Ok(()) => {
-                tracing::info!(run_id=%key.run_id, count=expected.transition_count,"verified covered standalone transition");
-                return lease.release();
+        let base = match self.any_run(&shard, &key, archetype()).await {
+            Ok(mut lease) => {
+                let history = &lease
+                    .state()
+                    .expect("loaded")
+                    .execution_info()
+                    .transition_history;
+                match check_staleness(history, &expected) {
+                    Ok(()) => {
+                        tracing::info!(run_id=%key.run_id, count=expected.transition_count,"verified covered standalone transition");
+                        return lease.release();
+                    }
+                    Err(StalenessError::StaleState(_)) => (),
+                    Err(_) => {
+                        return Err(Error::unavailable(
+                            "incompatible activity verification history",
+                        ));
+                    }
+                }
+                let base = history.last().copied();
+                lease.release()?;
+                base
             }
-            Err(StalenessError::StaleState(_)) => (),
-            Err(_) => {
-                return Err(Error::unavailable(
-                    "incompatible activity verification history",
-                ));
-            }
-        }
-        let base = history.last().copied();
-        lease.release()?;
+            // Go verification requests full state when even the first frame was lost.
+            // Creation still checks ownership, current run and the complete eager tree.
+            Err(Error::Persistence(PersistenceError::NotFound(_))) => None,
+            Err(err) => return Err(err),
+        };
         let request = SyncWorkflowStateRequest {
             namespace_id: key.namespace_id.clone(),
             execution: Some(WorkflowExecution {
