@@ -65,7 +65,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts'
+        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Instrument pinned Matching for heartbeat dispatch only
         if: inputs.scenario == 'history_heartbeat_dispatch'
@@ -177,6 +177,18 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Verify eager heartbeat takeover directions
+        if: inputs.scenario == 'history_eager_takeover'
+        run: |
+          set -euo pipefail
+          once() {
+            test "$(grep -Fxc "eager takeover=$2 obsolete=running renewed=Heartbeat terminal=1 attempt=1 stale=NotFound" results/$1.trace)" = 1
+          }
+          once go 'go->go'
+          once rust 'rust->go'
+          once rust 'go->rust'
+          test "$(grep -c '^eager takeover=' results/go.trace)" = 1
+          test "$(grep -c '^eager takeover=' results/rust.trace)" = 2
       - name: Verify eager timeouts on both owners
         if: inputs.scenario == 'history_eager_timeouts'
         run: |

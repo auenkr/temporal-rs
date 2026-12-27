@@ -364,6 +364,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	case "history_wft_failure":
 		selected = []scenarios.Scenario{scenarios.HistoryWFTFailure()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_takeover" {
+		selected = []scenarios.Scenario{scenarios.HistoryEagerTakeover}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}

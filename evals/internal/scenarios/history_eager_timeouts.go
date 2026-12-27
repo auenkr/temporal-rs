@@ -22,7 +22,7 @@ var HistoryEagerTimeouts = Scenario{Name: "history_eager_timeouts", Once: true, 
 func historyEagerTimeouts(ctx context.Context, env *Env) error {
 	var failures []error
 	for _, kind := range []enums.TimeoutType{enums.TIMEOUT_TYPE_START_TO_CLOSE, enums.TIMEOUT_TYPE_HEARTBEAT} {
-		if err := eagerTimeout(ctx, env, kind); err != nil {
+		if err := eagerTimeout(ctx, env, kind, nil); err != nil {
 			fmt.Printf("eager timeout=%s failed: %v\n", kind, err)
 			failures = append(failures, fmt.Errorf("%s: %w", kind, err))
 		}
@@ -30,10 +30,13 @@ func historyEagerTimeouts(ctx context.Context, env *Env) error {
 	return errors.Join(failures...)
 }
 
-func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
+func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType, swap *eagerTimerSwap) error {
 	api := env.Client.WorkflowService()
 	id := uuid.NewString()
-	const window = 4 * time.Second
+	window := 4 * time.Second
+	if swap != nil {
+		window = 40 * time.Second
+	}
 	request := &wf.StartActivityExecutionRequest{
 		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "eager-worker",
 		ActivityType: &common.ActivityType{Name: "eager-timeout"}, TaskQueue: &queue.TaskQueue{Name: id},
@@ -43,6 +46,10 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 	if kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		request.StartToCloseTimeout = durationpb.New(40 * time.Second)
 		request.HeartbeatTimeout = durationpb.New(window)
+		if swap != nil {
+			request.StartToCloseTimeout = durationpb.New(2 * time.Minute)
+			request.ScheduleToCloseTimeout = durationpb.New(3 * time.Minute)
+		}
 	}
 	start, err := api.StartActivityExecution(ctx, request)
 	task := start.GetEagerActivityTask()
@@ -57,10 +64,17 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 	base := task.StartedTime.AsTime()
 	var details *common.Payloads
 	if kind == enums.TIMEOUT_TYPE_HEARTBEAT {
+		delay := window / 2
+		if swap != nil {
+			if err := swap.capture(ctx, id, start.RunId, base.Add(window)); err != nil {
+				return err
+			}
+			delay = 12 * time.Second
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(window / 2):
+		case <-time.After(delay):
 		}
 		details = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 		_, err = api.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: request.Identity, Details: details})
@@ -72,6 +86,11 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 			return fmt.Errorf("heartbeat checkpoint: %v", err)
 		}
 		base = beat.Info.LastHeartbeatTime.AsTime()
+		if swap != nil {
+			if err := swap.takeover(ctx, env, query, beat, base.Add(window)); err != nil {
+				return err
+			}
+		}
 	}
 	var terminal *wf.DescribeActivityExecutionResponse
 	if err := eventually(ctx, 20*time.Second, func() error {
@@ -109,6 +128,9 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 	again, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || again.GetInfo().GetLastFailure() != nil || again.GetInfo().GetHeartbeatDetails() != nil || !proto.Equal(again.GetOutcome(), outcome) || !proto.Equal(again.GetInfo().GetCloseTime(), info.CloseTime) || again.GetInfo().GetStateTransitionCount() != info.GetStateTransitionCount() {
 		return fmt.Errorf("changed after stale response: %v", err)
+	}
+	if swap != nil {
+		return swap.verify(ctx, start.RunId, info.CloseTime.AsTime())
 	}
 	fmt.Printf("eager timeout=%s attempt=1 retry=%s stale=NotFound\n", kind, outcome.GetRetryState())
 	return nil
