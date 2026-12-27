@@ -1,0 +1,14 @@
+name: History non-eager pickup to renewal takeover
+on:
+  push:
+    branches: [t3/history-non-eager-renewal-swap]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      non_eager_heartbeat: true
+      renewal_swap: true
