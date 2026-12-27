@@ -1,5 +1,7 @@
 name: History heartbeat notification delivery
 on:
+  push:
+    branches: [t3/history-heartbeat-metrics-recheck-run]
   workflow_dispatch:
     inputs:
       heartbeat_recheck:
@@ -13,7 +15,7 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
-      heartbeat_recheck: ${{ inputs.heartbeat_recheck || false }}
+      heartbeat_recheck: ${{ github.event_name == 'push' || inputs.heartbeat_recheck || false }}
   require-heartbeat-evidence:
     needs: paired
     if: always()
