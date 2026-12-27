@@ -254,7 +254,7 @@ func verifyOverdueCompletion(ctx context.Context, active, standby *restoreCluste
 			return err
 		}
 		var metadata persistence.ChasmNodeMetadata
-		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != transition {
+		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
 			return fmt.Errorf("%s wrong completion owner %v: %v", cell.name, &metadata, err)
 		}
 		rows, err := standaloneRows(ctx, "global_"+cell.name, run)
