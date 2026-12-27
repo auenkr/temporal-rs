@@ -150,7 +150,7 @@ var HistoryActivityValidity = Scenario{Name: "history_activity_validity", Once: 
 	if err != nil {
 		return err
 	}
-	if err := check("standalone/missing", r, false, codes.NotFound, "component not found"); err != nil {
+	if err := check("standalone/missing", r, false, codes.NotFound, "activity not found for ID: "+id); err != nil {
 		return err
 	}
 	current, err := api.DescribeActivityExecution(ctx, query)
