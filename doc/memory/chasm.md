@@ -1666,3 +1666,40 @@ had no root or targets before or after deletion. The original root stayed
 closed with one action and one target through tick two plus three seconds.
 The earlier red run 52091349406 remains the regression evidence. This
 focused comparison does not exercise a sentinel or concurrent migration.
+
+### Sentinel collision and concurrent migration delete guards
+
+Dispatch `scheduler_delete_guards` with one iteration, Go peers and Rust
+History. This compares direct scheduler RPCs on pinned Go and Rust History
+with separate databases. No production config changes or fallback retries.
+The first paired run 52095647391 passed the sentinel collision on both
+owners. Go deleted the paused migration winner and both replays returned
+FailedPrecondition (`schedule closed`). Rust failed the initial delete with
+`unsupported fixed interval schedule state`. The winner was paused with
+SKIP, so `active::close` rejected it via `period`, which selects active
+ALLOW_ALL schedules. Pinned Go Scheduler.Delete checks closed, sentinel
+and pending workflow migration before setting Closed, without asking if
+the schedule can dispatch.
+
+Separate Rust change `dab6520206e3c7ab6fa0160011bd69029cc4da81` permits
+closure for paused schedules with a spec, action and info showing no
+running or buffered work. Existing invoker checks still reject any retained
+buffered starts, cancellations or terminations. Active period checks,
+sentinel, closed and pending migration guards are unchanged. The original
+`4d52650f1` History handoff is unchanged.
+
+Actions 52097460675 passed at dab652020 on both owners. A simultaneous
+sentinel delete and import returned NotFound and Unavailable with the
+expected messages. The sentinel run and decoded root stayed identical.
+Two distinct imports released together for a fresh ID yielded one OK and
+one AlreadyExists. The sole paused row retained the winning notes. After
+one successful delete, both concurrent replay calls returned exact
+FailedPrecondition (`schedule closed`). The closed run and root were
+unchanged and neither case created targets. Actions 52099527331 passed
+`scheduler_delete_loss` at the same SHA, preserving the active delete,
+public NotFound, missing-ID control and no second tick.
+
+The barrier synchronizes callers, not server lock ordering. This covers
+V1-to-CHASM import contention, not reverse migration or a delete racing a
+new import after ID reuse. Root equality does not compare every auxiliary
+table. The fixture does not wait for sentinel expiration.
