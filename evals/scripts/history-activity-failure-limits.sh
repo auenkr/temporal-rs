@@ -10,6 +10,9 @@ if [[ ${1:-} == expiration ]]; then
 elif [[ ${1:-} == duration ]]; then
   export EVALS_SCENARIO=history_activity_duration
   records=16
+elif [[ ${1:-} == shortened ]]; then
+  export EVALS_SCENARIO=history_activity_shortened
+  records=10
 elif [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12

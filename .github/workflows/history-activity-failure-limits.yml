@@ -1,7 +1,7 @@
 name: History activity expiration precedence
 on:
   push:
-    branches: [t3/history-activity-expiration-paired, t3/history-activity-duration-update]
+    branches: [t3/history-activity-shortened-expiry]
 permissions:
   contents: read
 jobs:
@@ -58,6 +58,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh duration
+      - name: Verify shortened deadline delivery during admitted backoff
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh shortened
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

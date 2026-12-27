@@ -76,21 +76,25 @@ func runActivityDuration(ctx context.Context, env *Env) error {
 			}
 		}
 		for _, probe := range pending {
-			probe.input = &failurepb.Failure{Message: probe.label, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
-				ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
-			}}
-			_, err := env.Client.WorkflowService().RespondActivityTaskFailed(ctx, &ws.RespondActivityTaskFailedRequest{
-				Namespace: env.Namespace, TaskToken: probe.token, Identity: "expiry-worker", Failure: probe.input,
-			})
-			if err != nil {
-				return fmt.Errorf("%s failure: %w", probe.label, err)
-			}
-			if err := probe.checkAdmission(ctx, takeover); err != nil {
+			if err := probe.failUpdatedActivity(ctx, takeover); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (probe *durationProbe) failUpdatedActivity(ctx context.Context, takeover bool) error {
+	probe.input = &failurepb.Failure{Message: probe.label, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+		ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
+	}}
+	_, err := probe.env.Client.WorkflowService().RespondActivityTaskFailed(ctx, &ws.RespondActivityTaskFailedRequest{
+		Namespace: probe.env.Namespace, TaskToken: probe.token, Identity: "expiry-worker", Failure: probe.input,
+	})
+	if err != nil {
+		return fmt.Errorf("%s failure: %w", probe.label, err)
+	}
+	return probe.checkAdmission(ctx, takeover)
 }
 
 func (probe *durationProbe) updateRunning(ctx context.Context) error {
@@ -103,6 +107,10 @@ func (probe *durationProbe) updateRunning(ctx context.Context) error {
 		ActivityId: "expiry", ActivityType: &commonpb.ActivityType{Name: "expiry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: probe.queue},
 		ScheduleToCloseTimeout: durationpb.New(probe.budget), ScheduleToStartTimeout: durationpb.New(time.Minute), StartToCloseTimeout: durationpb.New(2 * time.Minute),
 		RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(durationRetryDelay), MaximumInterval: durationpb.New(durationRetryDelay), MaximumAttempts: probe.maximum},
+	}
+	if probe.unpolled {
+		schedule.ScheduleToStartTimeout = durationpb.New(20 * time.Second)
+		schedule.StartToCloseTimeout = durationpb.New(25 * time.Second)
 	}
 	if err := probe.sendCommands(ctx, probe.runID, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
