@@ -261,7 +261,7 @@ mod tests {
             for (sample, stage) in stages.iter().zip(["start", "complete"]) {
                 assert_eq!(sample.tags["stage"], stage);
                 assert_eq!(sample.value, RecordedValue::Counter(1));
-                assert!(!sample.tags.contains_key("event_type"));
+                assert_eq!(sample.tags.len(), 1);
             }
             let latency = capture.named("workflow_heartbeat_notification_dispatch_latency");
             let results = capture.named("workflow_heartbeat_notification_results");

@@ -80,7 +80,7 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			}
 		}
 	}
-	return nil
+	return verifyHeartbeatMetrics(ctx)
 }
 
 func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool, fault string) error {

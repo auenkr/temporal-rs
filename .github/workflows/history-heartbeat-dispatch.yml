@@ -17,6 +17,8 @@ jobs:
         env:
           RESULT: ${{ needs.paired.result }}
           VERIFIED: ${{ needs.paired.outputs.heartbeat_verified }}
+          CASES: ${{ needs.paired.outputs.heartbeat_cases_per_owner }}
         run: |
           test "$RESULT" = success
           test "$VERIFIED" = history_heartbeat_dispatch
+          test "$CASES" = 21
