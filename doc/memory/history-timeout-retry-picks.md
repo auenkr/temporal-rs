@@ -1,6 +1,8 @@
 # Timeout retry M2 handoff — pending verification
 
-No integration yet. Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
+No integration until verification. Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
+Corrected SHA `d008686d699e5b348609a0869ba8150cbdf41001` supersedes the
+five-file proposal. All three runs below were confirmed queued, not passed.
 
 ## Minimal order
 
@@ -13,35 +15,39 @@ No integration yet. Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
    `persist_standalone_dispatch(attempt.stamp, true, due)`. Keep M7's timer
    category, background route, engine checks and legacy pure reader. Keep
    retry pickup timer arming inside `!duplicate` in `standalone/dispatch.rs`.
-   The exact resolved Rust delta is `git diff c05b27011 8c9b1e622 -- rust`
-   (five files); prefer that delta over replaying the conflict.
-3. Evals: `d49d47d3b` then `a230512f9`. Omit verification trigger commit
-   `3314454c3`; remove the baseline caller's branch push trigger for M2.
-   Preserve both timeout inputs and exact gates, plus M7's original
-   `standalone_retry` selector, restart variable, swap branch and Rust build
-   for either Rust owner. Keep four failure jobs, but only two initial-owner
-   jobs per timeout caller: omit the extra restart dimension for timeout
-   modes (or give it one neutral value). Both takeover jobs build Rust.
-   Do not replace M7's `activity_standalone_retry.go` or duplicate its timer.
-4. Notes `a3b8b5e2` and the takeover note in `a230512f9` need final evidence
-   before handoff. These instructions are provisional, not verified picks.
+3. Apply eager admission `87903658d` (same change as `ca5107b47`, not both).
+   Prefer the already resolved six-file delta `git diff c05b27011 d008686d6 -- rust`
+   instead of steps 2–3. The engine delta is admission only; M7's scheduled
+   dispatch handler remains unchanged. Non-eager retryable heartbeats remain guarded.
+4. Evals: take only `activity_timeout_retry.go`, `activity_timeout_budget.go`
+   and the two `standalone_timeout_retry` selector changes in `global_restore.go`
+   under `evals/cmd/evals` from `d008686d6`. Do not apply a whole-tree diff:
+   it would remove M7's failure swap checks in `activity_standalone_retry.go`.
+5. Merge the three timeout inputs, kind selection, pin and exact gates from
+   `history-standalone-retry.yml`. Keep M7's restart axis and `RETRY_RESTART`
+   for failure jobs only. Timeout modes use one neutral restart value, two
+   initial owners and two kinds with fail-fast disabled; build Rust for either
+   Rust owner and every takeover. Retain four failure jobs. Take the three
+   timeout callers as manual-only, without the verification push triggers.
 
 ## Evidence required
 
 - Baseline `52121273449` at `d49d47d3b`: Go job `161166478534` passed.
-  Rust `161166478795` pending; distinguish a backoff failure by kind from
-  compilation, formatting, startup or harness failure.
-- Candidate `52121663825` at `3314454c3`: require both jobs, the pin check,
-  formatting, locked build and `cargo test --locked -p temporal-history --lib
-  standalone_retry` on Rust. Check both existing tests plus
-  `timeout_replay_cannot_schedule_a_second_retry` and
-  `timeout_retry_deadline_preserves_distinct_attempt_and_outcome` actually ran.
-- Takeover `52122238340` at `8c9b1e622`: require both jobs. Go-first must
-  swap Go → Rust for heartbeat, Rust → Go for start-to-close; Rust-first
-  reverses both. Require exactly two takeover markers per job, unchanged
-  persisted rows and the original deadline before pickup, and both final
-  retry markers per job. A successful restart alone is insufficient.
-- Every timeout leg checks stamp two, delivery no earlier than due, previous
+  Rust `161166478795` failed heartbeat admission and stayed Started on
+  attempt one for StartToClose. Candidate `52121663825` at `3314454c3` Rust
+  `161167722835` passed four focused tests but reported Heartbeat Unimplemented;
+  the marker gate was skipped. Earlier takeover `52122238340` and budget
+  `52122741538` also predate the admission correction.
+- Same-owner `52123298060`: four jobs, one exact retry marker each.
+- Takeover `52123297999`: four jobs, one exact takeover and one retry marker
+  each. Both directions for each kind must retain rows and deadline before pickup.
+- Budget `52123298021`: four jobs, each with one budget marker and no retry
+  marker. Require attempt one, retry Timeout, ScheduleToClose outcome distinct
+  from LastFailure, and no delivery until five seconds beyond rejected due.
+- Require the Go pin and all applicable formatting, locked build and four
+  `standalone_retry` tests, including `timeout_replay_cannot_schedule_a_second_retry`
+  and `timeout_retry_deadline_preserves_distinct_attempt_and_outcome`.
+- Same-owner and takeover legs check stamp two, delivery no earlier than due, previous
   failure as cause, checkpoint on heartbeat, maximum-attempt exhaustion,
   stale completion rejection without row changes and a five-second quiet
   poll. No claim about unbounded suppression or cross-cluster failover.
