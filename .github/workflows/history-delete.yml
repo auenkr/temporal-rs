@@ -20,7 +20,7 @@ jobs:
     outputs:
       heartbeat_verified: ${{ steps.heartbeat_regressions.outputs.verified }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
+    timeout-minutes: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 120 || (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
     services:
       postgres:
         image: postgres:17.5
@@ -92,6 +92,18 @@ jobs:
             go build -o "$GO_SERVER" ./cmd/server
           fi
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Check pinned Go heartbeat capture assertions without the Matching overlay
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          tests='TestBuildWorkflowHeartbeatNotificationRecordsResult|TestHandleWorkflowHeartbeatNotification|TestSendWorkflowHeartbeatNotification|TestRecordWorkflowHeartbeatNotificationAsyncSuccess|TestSendWorkflowHeartbeatNotificationDisabled'
+          go test -count=1 -v -run "^($tests)$" ./service/history/workflow | tee ../results/go-metrics.trace
+          for name in ${tests//|/ }; do
+            grep -E "^--- PASS: $name " ../results/go-metrics.trace
+          done
       - name: Go History
         if: env.RETEST != 'true'
         working-directory: evals
@@ -110,6 +122,16 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
+      - name: Check Rust heartbeat capture and bounded result labels
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          prefix=services::history::heartbeat::tests
+          cargo test --locked -p temporal-server --lib "$prefix::" -- --format pretty --color never | tee ../results/rust-metrics.trace
+          for name in dispatch_metrics suppressed_dispatch_metrics bounded_result_labels; do
+            test "$(grep -Fxc "test $prefix::$name ... ok" ../results/rust-metrics.trace)" = 1
+          done
       - name: Rust History
         if: env.RETEST != 'true'
         working-directory: evals

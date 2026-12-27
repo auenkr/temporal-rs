@@ -1376,7 +1376,8 @@ async fn heartbeat_failed_write_rolls_back_before_retry() {
     let shard = host.shard().await;
     let notices = Arc::new(AtomicUsize::new(0));
     let observed = notices.clone();
-    let cache = Cache::new(SHARD, 1, Duration::HOUR).with_heartbeat_notifier(move |state| {
+    let cache = Cache::new(SHARD, 1, Duration::HOUR).with_heartbeat_notifier(move |state, event| {
+        assert_eq!(event, "WorkflowExecutionSignaled");
         assert!(state.has_started_workflow_task());
         observed.fetch_add(1, Ordering::SeqCst);
     });
@@ -1469,7 +1470,32 @@ async fn heartbeat_failed_write_rolls_back_before_retry() {
             assert_eq!(host.store.rows().buffered_events.len(), 1);
         }
         assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+        for suffix in ["buffered_input", "estimated_first_buffered_input"] {
+            let samples = host.metrics.named(&format!("workflow_heartbeat_notification_{suffix}"));
+            assert_eq!(samples.len(), if conflict { 0 } else { 1 });
+            for sample in samples {
+                assert_eq!(sample.value, RecordedValue::Counter(1));
+                assert_eq!(sample.tags["operation"], "WorkflowContext");
+                assert_eq!(sample.tags["event_type"], "WorkflowExecutionSignaled");
+            }
+        }
     }
+    let mut lease = cache.acquire(key(LOCAL_NS), 0, Priority::High).await.unwrap()
+        .load_ready(shard.clone(), Settings::default()).await.unwrap();
+    for signal in ["later", "last"] {
+        lease.state().unwrap().add_workflow_execution_signaled(
+            WorkflowExecutionSignaledEventAttributes {
+                signal_name: signal.into(),
+                ..Default::default()
+            },
+            Vec::new(),
+        ).unwrap();
+    }
+    lease.persist(shard.as_ref(), update(), TransactionPolicy::Active, None, WriteEffects::default())
+        .await.unwrap().release().unwrap();
+    assert_eq!(notices.load(Ordering::SeqCst), 1);
+    assert_eq!(host.metrics.named("workflow_heartbeat_notification_buffered_input").len(), 3);
+    assert_eq!(host.metrics.named("workflow_heartbeat_notification_estimated_first_buffered_input").len(), 1);
 }
 
 /// Exercise the shard, execution manager and cache with real encoded columns.
