@@ -541,19 +541,22 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	for _, seeded := range []bool{false, true} {
-		run, err := start()
+	for _, probe := range []struct {
+		kind   string
+		seeded bool
+	}{
+		{"pending", false}, {"pending", true},
+		{"workflow", false}, {"workflow", true},
+		{"activity", false}, {"activity", true},
+	} {
+		seeded := probe.seeded
+		run, events, finish, err := openSnapshotTask(local, active.workflow, name, ns, probe.kind)
 		if err != nil {
 			return err
 		}
-		events, err := fullLocalHistory(local, active.workflow, name, run)
-		if err != nil || len(events.GetEvents()) != 2 || events.Events[1].EventType != enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
-			return fmt.Errorf("open snapshot start: %v %v", events, err)
-		}
 		state, err := read(ctx, source, run)
-		if err != nil || state.GetExecutionState().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || state.NextEventId != 3 ||
-			state.ExecutionInfo.WorkflowTaskScheduledEventId != 2 || state.ExecutionInfo.WorkflowTaskStartedEventId != 0 {
-			return fmt.Errorf("expected pending source task for %s: %v", run.RunId, err)
+		if err != nil || !openTaskMatches(state, probe.kind) {
+			return fmt.Errorf("expected %s source task for %s: %v", probe.kind, run.RunId, err)
 		}
 		if seeded {
 			if err := deliverOwnerBatch(ctx, target, ns, run, events.Events, nil); err != nil {
@@ -587,7 +590,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if err != nil || rows != baseline || relay.stateReads.Load() != reads {
 					return fmt.Errorf("open snapshot changed rows or fetched history: %q -> %q: %v", baseline, rows, err)
 				}
-				fmt.Printf("open snapshot seeded=%t force=%t Internal unchanged\n", seeded, force)
+				live, err := read(ctx, source, run)
+				if err != nil || !proto.Equal(live, state) {
+					return fmt.Errorf("source %s state changed: %v", probe.kind, err)
+				}
+				fmt.Printf("open snapshot seeded=%t force=%t Internal unchanged kind=%s\n", seeded, force, probe.kind)
 			}
 			return nil
 		}
@@ -595,6 +602,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 		takeover = append(takeover, check)
+		if finish != nil {
+			takeover = append(takeover, finish)
+		}
 	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
 		return err
