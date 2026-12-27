@@ -422,6 +422,23 @@ elif family == 'stream':
     wrong[stream_key]['rust']['identity']['GITHUB_SHA'] = other
 else:
     wrong['history-import-go-rust', 'global-direct/ImportWorkflowExecution/target.json']['commit'] = other
+    folder = 'global-direct/ReplicateEventsV2/'
+    for side in sides:
+        name = f'history-import-go-{side}'
+        key = name, folder + 'target.json'
+        bad = copy.deepcopy(files)
+        bad[name, folder + 'calls.jsonl'][0]['peer'] = '127.0.0.1:7234'
+        reject(bad, 'ReplicateEventsV2')
+        bad = copy.deepcopy(files)
+        bad[key]['listener']['inode'] = '0'
+        reject(bad, 'listener')
+        bad = copy.deepcopy(files)
+        services = bad[key]['services']
+        services['history']['pid'] = services['frontend']['pid']
+        reject(bad, 'combined standby' if side == 'go' else 'unexpected shared process')
+        bad = copy.deepcopy(files)
+        bad[key]['services']['history']['executable'] = binaries['rust' if side == 'go' else 'go']
+        reject(bad, 'history')
 if family != 'reapply':
     reject(wrong, 'revision')
 report = dict(family=family, revision=revision, pin=pin, run=run_id, attempt=1, workflow=workflows[family],
