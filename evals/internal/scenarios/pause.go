@@ -12,12 +12,14 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -97,6 +99,15 @@ func (w pausedWorkflow) scheduleRetry(ctx context.Context) error {
 	return w.failActivity(ctx)
 }
 
+func requireActivityPauseConflict(requestID string, err error) error {
+	actual := serviceerror.ToStatus(err)
+	if actual.Code() != codes.FailedPrecondition || actual.Message() != "activity is already paused" {
+		return fmt.Errorf("pause %s: expected already-paused conflict, got %s: %q", requestID, actual.Code(), actual.Message())
+	}
+	fmt.Printf("activity pause conflict request=%s code=%s message=%q\n", requestID, actual.Code(), actual.Message())
+	return nil
+}
+
 func (w pausedWorkflow) activityRequests(ctx context.Context, original string) error {
 	service := w.env.Client.WorkflowService()
 	execution := w.execution(w.runID)
@@ -124,8 +135,8 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := pause("pause-1"); err != nil {
 		return fmt.Errorf("repeated pause: %w", err)
 	}
-	if err := pause("pause-2"); err == nil {
-		return fmt.Errorf("another pause of a paused activity succeeded")
+	if err := requireActivityPauseConflict("pause-2", pause("pause-2")); err != nil {
+		return err
 	}
 	change := func(options *activitypb.ActivityOptions, paths ...string) (*activitypb.ActivityOptions, error) {
 		response, err := service.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
@@ -196,8 +207,8 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := pause("pause-3"); err != nil {
 		return fmt.Errorf("repeated pause: %w", err)
 	}
-	if err := pause("pause-4"); err == nil {
-		return fmt.Errorf("another pause of a paused activity succeeded")
+	if err := requireActivityPauseConflict("pause-4", pause("pause-4")); err != nil {
+		return err
 	}
 	if options, err = change(nil); err != nil {
 		return err
