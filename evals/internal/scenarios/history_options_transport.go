@@ -39,17 +39,19 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 	defer proxy.mu.Unlock()
 	proxy.attempts++
 	revision := 17
-	if proxy.attempts == 4 {
+	if proxy.attempts > 4 {
 		revision = 18
 	}
 	want := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision))).String()
 	signal := request.GetSignalRequest()
-	if proxy.attempts > 4 || request.GetNamespaceId() != proxy.namespace || signal.GetWorkflowExecution().GetWorkflowId() != "temporal-sys-worker-deployment-version:fleet:member" || signal.GetRequestId() != want || signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
+	if proxy.attempts > 6 || request.GetNamespaceId() != proxy.namespace || signal.GetWorkflowExecution().GetWorkflowId() != "temporal-sys-worker-deployment-version:fleet:member" || signal.GetRequestId() != want || signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
 		proxy.failure = fmt.Errorf("unexpected outbound attempt %d: %v", proxy.attempts, request)
 		return nil, proxy.failure
 	}
 	var response *history.SignalWorkflowExecutionResponse
-	if proxy.attempts != 1 {
+	forward := proxy.attempts == 3 || proxy.attempts == 4 || proxy.attempts == 6
+	drop := proxy.attempts != 4 && proxy.attempts != 6
+	if forward {
 		var err error
 		response, err = proxy.client.SignalWorkflowExecution(ctx, request)
 		if err != nil {
@@ -57,7 +59,7 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 			return nil, proxy.failure
 		}
 	}
-	if proxy.attempts <= 2 {
+	if drop {
 		remote, ok := peer.FromContext(ctx)
 		if !ok || remote.Addr == nil {
 			proxy.failure = fmt.Errorf("missing sender address")
@@ -73,7 +75,7 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 			return nil, err
 		}
 	}
-	fmt.Printf("TRANSPORT attempt=%d revision=%d forwarded=%t dropped=%t\n", proxy.attempts, revision, response != nil, proxy.attempts <= 2)
+	fmt.Printf("TRANSPORT attempt=%d revision=%d forwarded=%t dropped=%t\n", proxy.attempts, revision, response != nil, drop)
 	return &history.SignalWorkflowExecutionResponse{}, nil
 }
 
@@ -106,8 +108,8 @@ func startSignalProxy(ctx context.Context, namespace string) (*signalProxy, func
 }
 
 func (proxy *signalProxy) verify(ctx context.Context, index int) error {
-	receipts := []string{"17 error\n", "17 error\n", "17 ok\n", "18 ok\n"}
-	count := []int{1, 2, 3, 3, 3, 4}[index]
+	receipts := []string{"17 error\n", "17 ok\n", "18 ok\n"}
+	count := []int{1, 2, 2, 2, 3, 3}[index]
 	want := ""
 	for _, receipt := range receipts[:count] {
 		want += receipt
@@ -119,7 +121,7 @@ func (proxy *signalProxy) verify(ctx context.Context, index int) error {
 			return proxy.failure
 		}
 		actual, err := os.ReadFile(filepath.Join(os.Getenv("HISTORY_PEERS"), "sender.txt"))
-		if err != nil || string(actual) != want || proxy.attempts != count {
+		if err != nil || string(actual) != want || proxy.attempts != 2*count {
 			return fmt.Errorf("pin %d: %d sends, receipts %q, want %q: %v", index, proxy.attempts, actual, want, err)
 		}
 		return nil

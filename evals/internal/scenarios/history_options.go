@@ -149,7 +149,7 @@ func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client hi
 	revisions := []int64{17, 17, 16, 18}
 	firstDelivery := 0
 	if proxy != nil {
-		revisions = []int64{17, 17, 17, 17, 16, 18}
+		revisions = []int64{17, 17, 17, 16, 18, 18}
 		firstDelivery = 1
 	}
 	for index, revision := range revisions {
@@ -181,13 +181,13 @@ func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client hi
 			if err != nil || (response.GetUpdateTime() != nil) != (attempt == 0) || !proto.Equal(response.GetWorkflowExecutionOptions(), request.UpdateRequest.WorkflowExecutionOptions) {
 				return fmt.Errorf("pin %s attempt %d: %v %v", queue, attempt, response, err)
 			}
-		}
-		if proxy != nil {
-			if err := proxy.verify(ctx, index); err != nil {
-				return err
+			if proxy != nil {
+				if err := proxy.verify(ctx, index); err != nil {
+					return err
+				}
 			}
 		}
-		if index == firstDelivery || revision == 18 {
+		if index == firstDelivery || revision == 18 && len(probe.requests) == 1 {
 			id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision)))
 			probe.requests = append(probe.requests, id.String())
 		}

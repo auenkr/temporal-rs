@@ -4,7 +4,10 @@ mod callback;
 mod dispatch;
 use std::sync::Arc;
 
+use temporal_client::Retryable;
+use temporal_common::backoff::policies;
 use temporal_common::clock::RealTimeSource;
+use temporal_common::error::ServiceError;
 use temporal_config::ARCHIVAL_ENABLED;
 use temporal_dynamicconfig::keys;
 use temporal_history::events::EventCache;
@@ -172,10 +175,16 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         &shared.config.namespace_defaults.archival,
     )?;
     let matching = shared.matching().map_err(|e| e.to_string())?;
+    let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(dynamic);
+    let reactivation_client = Retryable::new(
+        shared.clients.history(),
+        policies::history_client(move || extended.get()),
+        ServiceError::is_client_transient,
+    );
     let reset_versions = Arc::new(
         temporal_history::engine::reset_versions::ResetVersions::new(
             matching.clone(),
-            shared.clients.history(),
+            Arc::new(reactivation_client),
             dynamic,
             &shared.metrics,
         ),

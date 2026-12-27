@@ -16,19 +16,9 @@ def replace(text, old, new):
 
 
 source = root / 'go/service/worker/workerdeployment/client.go'
-text = replace(source.read_text(), 'import (', '''import (
-    "os"
-    "google.golang.org/grpc"
-    "google.golang.org/grpc/credentials/insecure"''')
+text = replace(source.read_text(), 'import (', 'import (\n    "os"')
 text = replace(text, '_, err := d.historyClient.SignalWorkflowExecution(ctx, signalRequest)', '''
-    transport := d.historyClient
     if dir := os.Getenv("HISTORY_FAULT_DIR"); dir != "" && workflowID == "temporal-sys-worker-deployment-version:fleet:member" {
-        address, err := os.ReadFile(dir + "/address")
-        if err != nil { panic(err) }
-        conn, err := grpc.NewClient(string(address), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
-        if err != nil { panic(err) }
-        defer conn.Close()
-        transport = historyservice.NewHistoryServiceClient(conn)
         defer func() {
             result := "ok"
             if retErr != nil { result = "error" }
@@ -38,11 +28,23 @@ text = replace(text, '_, err := d.historyClient.SignalWorkflowExecution(ctx, sig
             if _, err := fmt.Fprintln(file, revisionNumber, result); err != nil { panic(err) }
         }()
     }
-    _, err := transport.SignalWorkflowExecution(ctx, signalRequest)''')
+    _, err := d.historyClient.SignalWorkflowExecution(ctx, signalRequest)''')
 dest = tmp / 'reactivation-client.go'
 dest.write_text(text)
 overlay = tmp / 'history.json'
 mapping = json.loads(overlay.read_text())
+mapping['Replace'][str(source)] = str(dest)
+source = root / 'go/client/history/client_gen.go'
+text = replace(source.read_text(), 'import (', 'import (\n    "os"')
+send = 'response, err = client.SignalWorkflowExecution(ctx, request, opts...)'
+text = replace(text, send, '''if dir := os.Getenv("HISTORY_FAULT_DIR"); dir != "" && request.GetSignalRequest().GetWorkflowExecution().GetWorkflowId() == "temporal-sys-worker-deployment-version:fleet:member" {
+            address, err := os.ReadFile(dir + "/address")
+            if err != nil { panic(err) }
+            client = c.connections.getOrCreateClientConn(rpcAddress(address)).grpcClient
+        }
+        ''' + send)
+dest = tmp / 'routed-history.go'
+dest.write_text(text)
 mapping['Replace'][str(source)] = str(dest)
 overlay.write_text(json.dumps(mapping))
 
@@ -51,10 +53,7 @@ text = replace(rust.read_text(), '''match history
                 .signal_workflow_execution(Request::new(request))
                 .await
             {''', '''let fault = fault_directory(&key.1);
-            let result = match &fault {
-                Some(dir) => fault_signal(dir, request).await,
-                None => history.signal_workflow_execution(Request::new(request)).await,
-            };
+            let result = history.signal_workflow_execution(Request::new(request)).await;
             let success = result.is_ok();
             match result {''')
 text = replace(text, '        });\n    }\n}', '''            if let Some(dir) = fault {
@@ -64,3 +63,13 @@ text = replace(text, '        });\n    }\n}', '''            if let Some(dir) = 
     }
 }''')
 rust.write_text(text + '\n' + (root / 'rust/evals/history_options_transport.rs').read_text())
+
+rust = root / 'rust/crates/temporal-client/src/history.rs'
+send = 'unary(&connection, method, call, timeout).await'
+route = (root / 'rust/evals/history_options_route.rs').read_text()
+text = replace(rust.read_text(), send, '''let connection = match fault_address(call.message.as_ref()) {
+                    Some(address) => self.redirector.pool.get(&address)?,
+                    None => connection,
+                };
+                ''' + send)
+rust.write_text(text + '\n' + route)
