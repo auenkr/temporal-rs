@@ -230,6 +230,11 @@ impl WorkflowApi {
                     && ns.failover_version() == transition.namespace_failover_version;
                 let delayed = ns.active_cluster_name() == local
                     && ns.failover_version() > transition.namespace_failover_version
+                    && ns
+                        .replication_config()
+                        .failover_history
+                        .iter()
+                        .any(|entry| entry.failover_version == transition.namespace_failover_version)
                     && history.last() == Some(&base)
                     && base.namespace_failover_version == transition.namespace_failover_version
                     && base.transition_count.checked_add(1) == Some(transition.transition_count);

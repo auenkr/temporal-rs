@@ -217,6 +217,9 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 				return err
 			}
 			pickup = &hs.RecordActivityTaskStartedRequest{NamespaceId: ns, ComponentRef: queued.ComponentRef, Stamp: queued.Stamp, RequestId: uuid.NewString(), PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: q, Identity: "promoted-worker"}}
+			if err := rejectFormerPickup(ctx, clients[0], pickup, run); err != nil {
+				return err
+			}
 			resp, err := clients[1].RecordActivityTaskStarted(ctx, pickup)
 			fmt.Printf("promoted held pickup err=%v\n", err)
 			if resp != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "stale state, please retry" {

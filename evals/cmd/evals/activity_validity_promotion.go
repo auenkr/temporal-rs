@@ -58,6 +58,27 @@ func promoteValidity(ctx context.Context, active, standby *restoreCluster, clien
 	})
 }
 
+func rejectFormerPickup(ctx context.Context, former hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID) error {
+	before, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	resp, err := former.RecordActivityTaskStarted(ctx, req)
+	fmt.Printf("former owner pickup err=%v\n", err)
+	if resp != nil || status.Code(err) != codes.FailedPrecondition || len(status.Convert(err).Details()) != 1 {
+		return fmt.Errorf("former owner pickup: %v", err)
+	}
+	d, ok := status.Convert(err).Details()[0].(*errorpb.NamespaceNotActiveFailure)
+	if !ok || d.Namespace != req.PollRequest.Namespace || d.CurrentCluster != "active" || d.ActiveCluster != "standby" {
+		return fmt.Errorf("former owner detail: %v", d)
+	}
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil || before != after {
+		return fmt.Errorf("former owner pickup changed storage: %v", err)
+	}
+	return nil
+}
+
 func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID) error {
 	started, err := client.RecordActivityTaskStarted(ctx, req)
 	fmt.Printf("promoted pickup run=%s attempt=%d start=%v err=%v\n", started.GetActivityRunId(), started.GetAttempt(), started.GetStartedTime(), err)
