@@ -1,10 +1,11 @@
-name: Promotion during History join
+name: Completion before History demotion
 on:
   push:
     paths:
       - .github/workflows/history-delayed-failover.yml
       - evals/cmd/evals/delayed_failover.go
       - evals/cmd/evals/promotion_join.go
+      - evals/cmd/evals/before_demotion.go
       - evals/cmd/evals/activity_failback.go
   workflow_dispatch:
 permissions:

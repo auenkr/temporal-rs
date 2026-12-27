@@ -43,10 +43,14 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	// M2's missing-execution signal observes ownership without consuming a token.
 	move := func(owner int, version int64) error {
 		target := cells[owner].name
+		sent := time.Now()
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
 			return err
 		}
 		if during != nil {
+			if err := during.completeOnce(ctx, clients[1], ns, rejected, sent, time.Now()); err != nil {
+				return err
+			}
 			if err := during.first(ctx); err != nil {
 				return err
 			}
@@ -118,6 +122,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	if during != nil {
+		if during.race.accepted {
+			return during.verifyAccepted(ctx, cells, clients, ns)
+		}
 		if err := during.recoverRead(ctx, cells); err != nil {
 			return err
 		}
