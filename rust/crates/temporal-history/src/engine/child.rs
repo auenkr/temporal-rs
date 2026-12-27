@@ -382,15 +382,12 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;
-        if req.is_first_workflow_task && !state.had_or_has_workflow_task() {
+        if req.is_first_workflow_task && state.had_or_has_workflow_task() {
+            lease.release()?;
+        } else {
             let event = loader(shard.as_ref()).start_event(state).await?;
             state.add_first_workflow_task_scheduled(req.parent_clock, &event, false)?;
             persist(lease, shard.as_ref()).await?;
-        } else if !req.is_first_workflow_task && !state.has_pending_workflow_task() {
-            state.schedule_workflow_task()?;
-            persist(lease, shard.as_ref()).await?;
-        } else {
-            lease.release()?;
         }
         Ok(api::ScheduleWorkflowTaskResponse {})
     }
