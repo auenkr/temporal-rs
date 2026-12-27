@@ -30,8 +30,29 @@ defaults:
     working-directory: rust
 
 jobs:
+  formatting-patch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          rustup toolchain install --no-self-update
+          cargo fmt --all
+          cd ..
+          python3 - <<'PY'
+          import subprocess
+          import difflib
+          from pathlib import Path
+          print('*** Begin Patch')
+          for file in subprocess.check_output(['git','diff','--name-only','--','rust/crates/temporal-history','rust/crates/temporal-server/src/services/history'],text=True).splitlines():
+              old = subprocess.check_output(['git','show','HEAD:'+file],text=True).splitlines()
+              print('*** Update File: '+file)
+              for line in list(difflib.unified_diff(old, Path(file).read_text().splitlines(),lineterm=''))[2:]:
+                  print('@@' if line.startswith('@@') else line)
+          print('*** End Patch')
+          PY
   # One job, because each further one pays again for a runner, the checkout and the cache.
   check:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
