@@ -1,7 +1,7 @@
 name: History non-eager heartbeat takeover
 on:
   push:
-    branches: [t3/history-non-eager-renewal-swap, t3/history-non-eager-backoff]
+    branches: [t3/history-non-eager-renewal-swap, t3/history-non-eager-backoff, t3/history-non-eager-success]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-*.yml']
   workflow_dispatch:
 permissions:
@@ -12,5 +12,6 @@ jobs:
     with:
       timeout_retries: true
       non_eager_heartbeat: true
-      renewal_swap: ${{ github.ref_name != 't3/history-non-eager-backoff' }}
-      timeout_takeover: ${{ github.ref_name == 't3/history-non-eager-backoff' }}
+      renewal_swap: ${{ github.ref_name == 't3/history-non-eager-renewal-swap' }}
+      timeout_takeover: ${{ github.ref_name != 't3/history-non-eager-renewal-swap' }}
+      retry_success: ${{ github.ref_name == 't3/history-non-eager-success' }}

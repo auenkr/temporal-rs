@@ -202,6 +202,46 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 			return fmt.Errorf("replacement checkpoint %v: %v", info, err)
 		}
 		secondBase = info.LastHeartbeatTime.AsTime()
+		if os.Getenv("RETRY_SUCCESS") == "true" {
+			result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("attempt two succeeded")}}}
+			expiry := secondBase.Add(window)
+			if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: req.Identity, Result: result}); err != nil {
+				return fmt.Errorf("replacement completion: %w", err)
+			}
+			completed := func() error {
+				resp, err := client.DescribeActivityExecution(ctx, desc)
+				info := resp.GetInfo()
+				if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetAttempt() != 2 || !info.GetCloseTime().AsTime().Before(expiry) || info.GetCloseTime().AsTime().Before(secondBase) || !proto.Equal(resp.GetOutcome().GetResult(), result) || !proto.Equal(info.GetLastFailure(), prior) || info.GetTotalHeartbeatCount() != 2 || !info.GetLastHeartbeatTime().AsTime().Equal(secondBase) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) {
+					return fmt.Errorf("completed replacement %v: %v", resp, err)
+				}
+				return nil
+			}
+			if err := completed(); err != nil {
+				return err
+			}
+			rows, err := standaloneRows(ctx, "global_active", run)
+			if err != nil {
+				return err
+			}
+			if err := observeRetryQueue(ctx, cell, poll, time.Until(expiry.Add(5*time.Second))); err != nil {
+				return err
+			}
+			for _, late := range [][]byte{first.TaskToken, second.TaskToken} {
+				if err := stale(late); err != nil {
+					return err
+				}
+			}
+			if err := completed(); err != nil {
+				return err
+			}
+			after, err := standaloneRows(ctx, "global_active", run)
+			if err != nil || rows != after {
+				return fmt.Errorf("completed rows changed after heartbeat deadline: %v", err)
+			}
+			fmt.Printf("replacement expiry=%s observed=%s\n", expiry, time.Now())
+			fmt.Println("non-eager backoff checkpoint=2 result=preserved stale=NotFound duplicate=0")
+			return nil
+		}
 	}
 	want.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
 	if err := awaitRestoreFor(ctx, window+18*time.Second, "retry exhaustion", func(call context.Context) error {
@@ -220,12 +260,20 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	if err := stale(second.TaskToken); err != nil {
 		return err
 	}
-	quiet, stop := context.WithTimeout(ctx, 30*time.Second)
+	if err := observeRetryQueue(ctx, cell, poll, 5*time.Second); err != nil {
+		return err
+	}
+	fmt.Printf("timeout-retry=%s stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0\n", kind)
+	return nil
+}
+
+func observeRetryQueue(ctx context.Context, cell *restoreCluster, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
+	quiet, stop := context.WithTimeout(ctx, duration+25*time.Second)
 	defer stop()
-	timer := time.AfterFunc(5*time.Second, stop)
+	timer := time.AfterFunc(duration, stop)
 	defer timer.Stop()
 	for quiet.Err() == nil {
-		extra, err := client.PollActivityTaskQueue(quiet, poll)
+		extra, err := cell.workflow.PollActivityTaskQueue(quiet, poll)
 		if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
 			return fmt.Errorf("duplicate delivery or poll error: %v", err)
 		}
@@ -233,7 +281,6 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	if ctx.Err() != nil || quiet.Err() != context.Canceled {
 		return fmt.Errorf("duplicate observation interrupted")
 	}
-	fmt.Printf("timeout-retry=%s stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0\n", kind)
 	return nil
 }
 
