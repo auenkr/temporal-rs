@@ -65,7 +65,7 @@ for suffix in ('mod', 'sum'):
 subprocess.run(['go', 'mod', 'edit', '-modfile=' + str(root / 'trace.mod'), '-replace=' + module + '=' + str(grpc)], check=True)
 main = Path('cmd/evals/main.go').resolve()
 text = main.read_text()
-inject('dir := os.Getenv("MATCHING_TRACE_DIR")\n\t\twindow :=', 'dir := os.Getenv("FRONTEND_TRACE_DIR")\n\t\twindow :=')
+inject('dir := os.Getenv("MATCHING_TRACE_DIR")', 'dir := os.Getenv("FRONTEND_TRACE_DIR")')
 inject('"os"', '"os"\n "os/exec"')
 inject('s := runScenario(ctx, env, scenario, n)', '''proof := func() error {
     cmd := exec.Command("python3", "scripts/frontend-proof.py", dir, scenario.Name, fmt.Sprint(c.PIDs()["frontend"]))
