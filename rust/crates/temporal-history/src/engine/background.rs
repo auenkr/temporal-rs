@@ -75,8 +75,13 @@ impl WorkflowApi {
                 event_id,
                 ..
             } => state.time_out_due_activities(*timeout_type, *event_id, task.visibility_time)?,
-            TaskKind::TimeSkippingFastForward{versioned_transition,archetype_id} if *archetype_id==temporal_persistence::types::workflow_archetype_id()=>state.expire_forward(*versioned_transition),
- TaskKind::UserTimer { .. } => {
+            TaskKind::TimeSkippingFastForward {
+                versioned_transition,
+                archetype_id,
+            } if *archetype_id == temporal_persistence::types::workflow_archetype_id() => {
+                state.expire_forward(*versioned_transition)
+            }
+            TaskKind::UserTimer { .. } => {
                 let fired = state.fire_due_user_timers(task.visibility_time)?;
                 if fired && !state.has_pending_workflow_task() {
                     state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;

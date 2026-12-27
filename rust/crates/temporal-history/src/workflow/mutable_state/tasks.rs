@@ -38,7 +38,10 @@ impl MutableState {
             tracing::info!(?task, "Dropped long duration scheduled task.");
             return;
         }
-        if category.category_type==CategoryType::Scheduled && self.skipped()!=Duration::ZERO {task.visibility_time=time::add(task.visibility_time,-self.skipped());} self.insert_tasks.entry(category).or_default().push(task);
+        if category.category_type == CategoryType::Scheduled && self.skipped() != Duration::ZERO {
+            task.visibility_time = time::add(task.visibility_time, -self.skipped());
+        }
+        self.insert_tasks.entry(category).or_default().push(task);
     }
 
     pub(super) fn new_task(&self, visibility_time: Time, kind: TaskKind) -> Task {

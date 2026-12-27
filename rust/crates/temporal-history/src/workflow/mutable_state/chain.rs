@@ -187,7 +187,10 @@ impl MutableState {
 
     /// Closes this run and starts the next one, which is returned. Like every close, this needs the
     /// entry of the run's own namespace.
-    pub fn add_continued_as_new(&mut self, input: ContinueAsNew) -> Result<(HistoryEvent, Self)> {if self.execution_info.time_skipping_info.is_some(){return Err(Error::NotPorted("time skipping continuation"))}
+    pub fn add_continued_as_new(&mut self, input: ContinueAsNew) -> Result<(HistoryEvent, Self)> {
+        if self.execution_info.time_skipping_info.is_some() {
+            return Err(Error::NotPorted("time skipping continuation"));
+        }
         self.check_mutability(CONTINUE_AS_NEW)?;
         let attributes = factory::workflow_execution_continued_as_new(
             input.workflow_task_completed_event_id,

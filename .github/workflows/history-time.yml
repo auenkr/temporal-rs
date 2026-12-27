@@ -60,7 +60,7 @@ jobs:
       - working-directory: rust
         run: |
           cargo build --locked -p temporal-server
-          cargo test --locked -p temporal-history --lib time_skipping_precedence
+          cargo test --locked -p temporal-history --lib time_skipping
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -101,6 +101,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
+            jq -se 'map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK")) | (map(select(.method|endswith("/StartWorkflowExecution")))|length)==2 and (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")))|length)>=2' "$RESULTS/history-peers/$side/calls.jsonl"
             grep '^TIME_WRITE ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
             test "$(wc -l < "$RESULTS/$side.txt")" = 4
           done

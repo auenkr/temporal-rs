@@ -13,8 +13,7 @@ fn current(state: &MutableState) -> WorkflowExecutionOptions {
     WorkflowExecutionOptions {
         versioning_override: versioning.and_then(|info| info.versioning_override.clone()),
         priority: info.priority.clone(),
-        // Runs with time skipping are not loaded.
-        ..Default::default()
+        time_skipping_config: info.time_skipping_info.as_ref().and_then(|ts|ts.config.clone()),
     }
 }
 
