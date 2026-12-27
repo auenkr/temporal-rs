@@ -19,12 +19,14 @@ import (
 )
 
 type deliveredOperation struct {
+	at time.Time
 	path    string
 	headers http.Header
 	body    []byte
 }
 
 type deliveryReceiver struct {
+	retryDue time.Time
 	server   *httptest.Server
 	received chan deliveredOperation
 }
@@ -46,7 +48,7 @@ func newDeliveryReceiver() (*deliveryReceiver, error) {
 	d.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		select {
-		case d.received <- deliveredOperation{r.URL.Path, r.Header.Clone(), body}:
+		case d.received <- deliveredOperation{time.Now(), r.URL.Path, r.Header.Clone(), body}:
 		default:
 			w.WriteHeader(500)
 			return
@@ -122,6 +124,10 @@ func (d *deliveryReceiver) verify(ctx context.Context, cases map[enumspb.NexusOp
 				return fmt.Errorf("wrong callback state %s for %v", h.Get("Nexus-Operation-State"), state)
 			}
 			seen[state]++
+			if !d.retryDue.IsZero() {
+				if seen[state]==1 && !delivery.at.Before(d.retryDue) || seen[state]==2 && delivery.at.Before(d.retryDue) { return fmt.Errorf("attempt %d at %s violates retry deadline %s",seen[state],delivery.at,d.retryDue) }
+				fmt.Printf("callback attempt=%d received=%s due=%s\n",seen[state],delivery.at.UTC(),d.retryDue)
+			}
 			fmt.Printf("standalone delivery %s attempt %d\n", state, seen[state])
 			if seen[state] > deliveryAttempts(state) {
 				return fmt.Errorf("extra delivery %v", state)

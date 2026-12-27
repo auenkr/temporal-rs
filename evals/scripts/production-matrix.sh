@@ -96,6 +96,10 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == nexus_backoff ]]; then
+  run_candidate rust_history history
+  exit 0
+fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   run_candidate rust_history history
   python3 scripts/history-peers.py report "$RESULTS"

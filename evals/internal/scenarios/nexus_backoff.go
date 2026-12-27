@@ -1,0 +1,107 @@
+package scenarios
+
+import (
+ "context"
+ "encoding/hex"
+ "fmt"
+ "os"
+ "strings"
+ "time"
+
+ enums "go.temporal.io/api/enums/v1"
+ "go.temporal.io/api/workflowservice/v1"
+ serverenums "go.temporal.io/server/api/enums/v1"
+ h "go.temporal.io/server/api/historyservice/v1"
+ p "go.temporal.io/server/api/persistence/v1"
+ callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+ "google.golang.org/grpc/codes"
+ "google.golang.org/grpc/status"
+ "google.golang.org/protobuf/proto"
+
+ "github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+func NexusBackoff(owner string) Scenario {
+ return Scenario{Name:"nexus_backoff",Once:true,Run:func(ctx context.Context,env *Env)error{
+ if os.Getenv("GITHUB_ACTIONS")!="true" || os.Getenv("DBNAME")!="temporal_baseline"&&os.Getenv("DBNAME")!="temporal_rust_history"{return fmt.Errorf("requires disposable History databases")}
+ if err:=backoffRound(ctx,env,owner,cluster.Go);err!=nil{return fmt.Errorf("%s to Go: %w",owner,err)}
+ if owner!=cluster.Go{return backoffRound(ctx,env,cluster.Go,owner)}
+ return nil
+ }}
+}
+
+func retryTimer(ctx context.Context,key nexusSyncKey,due time.Time)(string,error){
+ rows,err:=chainSQL(ctx,key.run,timersInQueue);if err!=nil{return "",err}
+ var found string
+ for _,raw:=range strings.Fields(rows){
+ data,err:=hex.DecodeString(raw);if err!=nil{return "",err}
+ var t p.TimerTaskInfo;if err:=proto.Unmarshal(data,&t);err!=nil{return "",err}
+ if t.TaskType!=serverenums.TASK_TYPE_CHASM_PURE||t.RunId!=key.run||t.WorkflowId!=key.id||t.NamespaceId!=key.ns{continue}
+ if t.VisibilityTime.AsTime().UnixMilli()!=due.UnixMilli()+1{continue}
+ if found!=""||t.TaskId<=0{return "",fmt.Errorf("duplicate or invalid callback timer")}
+ found=raw
+ }
+ if found==""{return "",fmt.Errorf("missing persisted timer for %s",due)}
+ return found,nil
+}
+
+func awaitBackoff(ctx context.Context,q *nexusSyncProbe)(nexusSyncRow,time.Time,error){
+ wait,cancel:=context.WithTimeout(ctx,12*time.Second);defer cancel()
+ for{
+ row,err:=q.key.read(wait);if err!=nil{return row,time.Time{},err}
+ for path,node:=range row.Nodes{
+ if !strings.HasPrefix(path,"Callbacks#"){continue}
+ cb,err:=decodeCallback(node.Data);if err!=nil{return row,time.Time{},err}
+ if cb.Status!=callbackpb.CALLBACK_STATUS_BACKING_OFF{continue}
+ if cb.Attempt!=1||cb.LastAttemptFailure==nil||cb.LastAttemptCompleteTime==nil||cb.NextAttemptScheduleTime==nil||row.Version!=q.before.Version+2||row.transition.TransitionCount!=q.before.transition.TransitionCount+2{return row,time.Time{},fmt.Errorf("invalid first persisted backoff version=%d attempt=%d",row.Version,cb.Attempt)}
+ due:=cb.NextAttemptScheduleTime.AsTime()
+ if !due.After(cb.LastAttemptCompleteTime.AsTime()){return row,due,fmt.Errorf("retry deadline precedes failure")}
+ return row,due,nil
+ }
+ select{case <-wait.Done():return row,time.Time{},fmt.Errorf("missing callback backoff: %w",wait.Err());case <-time.After(100*time.Millisecond):}
+ }
+}
+
+func backoffRound(ctx context.Context,env *Env,from,to string)error{
+ if err:=env.Cluster.SwapHistory(ctx,from);err!=nil{return err}
+ receiver,err:=newDeliveryReceiver();if err!=nil{return err};defer receiver.server.Close()
+ const completed=enums.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED
+ const failed=enums.NEXUS_OPERATION_EXECUTION_STATUS_FAILED
+ req,err:=standaloneRequest(ctx,env,completed,nil,receiver.callbacks(completed),true);if err!=nil{return err}
+ sibling,err:=standaloneRequest(ctx,env,failed,nil,nil,true);if err!=nil{return err}
+ conn,err:=historyConn(ctx);if err!=nil{return err};defer conn.Close()
+ svc:=h.NewHistoryServiceClient(conn)
+ q,err:=beginNexusSync(ctx,svc,req,map[enums.NexusOperationExecutionStatus]*h.CompleteNexusOperationChasmRequest{completed:req,failed:sibling});if err!=nil{return err}
+ if _,err:=svc.CompleteNexusOperationChasm(ctx,req);err!=nil{return err}
+ row,due,err:=awaitBackoff(ctx,q);if err!=nil{return err}
+ timer,err:=retryTimer(ctx,q.key,due);if err!=nil{return err}
+ if len(receiver.received)!=1{return fmt.Errorf("expected one HTTP request before takeover")}
+ old:=env.Cluster.PIDs()["history"]
+ if err:=env.Cluster.SwapHistory(ctx,to);err!=nil{return err}
+ next:=env.Cluster.PIDs()["history"]
+ if old==next||next<=0{return fmt.Errorf("History process did not change")}
+ fresh,err:=historyConn(ctx);if err!=nil{return err};defer fresh.Close()
+ svc=h.NewHistoryServiceClient(fresh)
+ if err:=q.key.snapshots(ctx,svc,row);err!=nil{return err}
+ resumed,err:=q.key.read(ctx);if err!=nil{return err}
+ physical,err:=retryTimer(ctx,q.key,due);if err!=nil{return err}
+ if !time.Now().Before(due)||physical!=timer||resumed.raw!=row.raw||len(receiver.received)!=1{return fmt.Errorf("backoff changed or elapsed during takeover due=%s",due)}
+ fmt.Printf("Nexus retry owner=%s->%s pid=%d->%d db=%d transition=%d timer=identical due=%s\n",from,to,old,next,row.Version,row.transition.TransitionCount,due)
+ receiver.retryDue=due
+ if err:=receiver.verify(ctx,map[enums.NexusOperationExecutionStatus]*h.CompleteNexusOperationChasmRequest{completed:req});err!=nil{return err}
+ if err:=q.finishDelivery(ctx,svc,2);err!=nil{return err}
+ end,err:=q.key.read(ctx);if err!=nil{return err}
+ if end.transition.TransitionCount!=row.transition.TransitionCount+2{return fmt.Errorf("unexpected final transition")}
+ if err:=env.Cluster.SwapHistory(ctx,cluster.Go);err!=nil{return err}
+ goConn,err:=historyConn(ctx);if err!=nil{return err};defer goConn.Close()
+ if _,err:=h.NewHistoryServiceClient(goConn).CompleteNexusOperationChasm(ctx,req);status.Code(err)!=codes.FailedPrecondition{return fmt.Errorf("duplicate completion: %v",err)}
+ for _,rid:=range []string{q.key.run,""}{
+ desc,err:=env.Client.WorkflowService().DescribeNexusOperationExecution(ctx,&workflowservice.DescribeNexusOperationExecutionRequest{Namespace:env.Namespace,OperationId:q.key.id,RunId:rid,IncludeOutcome:true});if err!=nil{return err}
+ cbs:=desc.GetCompletionCallbacks()
+ if desc.RunId!=q.key.run||desc.GetInfo().GetStatus()!=completed||!proto.Equal(desc.GetResult(),req.GetSuccess())||len(cbs)!=1||cbs[0].GetInfo().GetState()!=enums.CALLBACK_STATE_SUCCEEDED||cbs[0].GetInfo().GetAttempt()!=2{return fmt.Errorf("Go readback failed")}
+ }
+ select{case extra:=<-receiver.received:return fmt.Errorf("duplicate after Go reload: %s",extra.path);case <-ctx.Done():return ctx.Err();case <-time.After(3*time.Second):}
+ final,err:=q.key.read(ctx);if err!=nil||final.raw!=end.raw{return fmt.Errorf("post-retry row changed: %v",err)}
+ fmt.Printf("Nexus backoff %s->%s db=%d->%d->%d requests=2 duplicate=0 Go reload stable\n",from,to,q.before.Version,row.Version,final.Version)
+ return nil
+}
