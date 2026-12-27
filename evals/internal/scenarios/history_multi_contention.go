@@ -30,7 +30,10 @@ func multiContention(ctx context.Context, env *Env, service history.HistoryServi
 		return err
 	}
 	defer callbacks.Close()
-	for _, mode := range []string{"replace", "retry", "twice", "multi-no-retry", "multi-no-conversion"} {
+	if _, err := chainSQL(ctx, "", observeChain); err != nil {
+		return err
+	}
+	for _, mode := range []string{"replace", "retry", "twice", "multi-no-retry", "multi-no-conversion", "started"} {
 		target, namespace := env, ns
 		if mode == "replace" || mode == "retry" {
 			target = callbacks
@@ -97,6 +100,11 @@ func contendMulti(ctx context.Context, env *Env, service history.HistoryServiceC
 		update.RequestId = uuid.NewString()
 		update.CompletionCallbacks = []*common.Callback{{Variant: &common.Callback_Nexus_{Nexus: &common.Callback_Nexus{Url: server.URL + "/multi"}}}}
 	}
+	if mode == "started" {
+		start := req.Operations[0].GetStartWorkflow().StartRequest
+		start.WorkflowIdConflictPolicy = enums.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+		start.TaskQueue.Name = options.TaskQueue
+	}
 	if mode == "replace" {
 		req.Operations[0].GetStartWorkflow().StartRequest.WorkflowIdConflictPolicy = enums.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
 		bad := proto.Clone(req).(*history.ExecuteMultiOperationRequest)
@@ -131,16 +139,36 @@ func contendMulti(ctx context.Context, env *Env, service history.HistoryServiceC
 		})
 	}
 	if mode != "replace" {
-		if err := admitted(old); err != nil {
-			return err
-		}
 		current := old
-		if mode == "twice" || mode == "multi-no-conversion" {
-			options.WorkflowIDConflictPolicy = enums.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
-			current, err = env.Client.ExecuteWorkflow(ctx, options, "updateWorkflow")
-			if err != nil {
+		if mode == "started" {
+			if err := eventually(ctx, 3*time.Second, func() error {
+				desc, err := env.Client.DescribeWorkflowExecution(ctx, req.WorkflowId, "")
+				id := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+				if err != nil || id == "" || id == old.GetRunID() {
+					return fmt.Errorf("replacement not current: %v", err)
+				}
+				current = env.Client.GetWorkflow(ctx, req.WorkflowId, id)
+				return nil
+			}); err != nil {
 				return err
 			}
+		}
+		if err := admitted(current); err != nil {
+			return err
+		}
+		if mode == "twice" || mode == "multi-no-conversion" {
+			replace := proto.Clone(req).(*history.ExecuteMultiOperationRequest)
+			start := replace.Operations[0].GetStartWorkflow().StartRequest
+			start.RequestId, start.TaskQueue.Name = uuid.NewString(), options.TaskQueue
+			start.WorkflowIdConflictPolicy = enums.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+			other := replace.Operations[1].GetUpdateWorkflow().Request
+			other.Request.Meta.UpdateId = "replacement"
+			other.WaitPolicy.LifecycleStage = enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED
+			response, err := service.ExecuteMultiOperation(ctx, replace)
+			if err != nil || len(response.GetResponses()) != 2 || !response.Responses[0].GetStartWorkflow().GetStarted() {
+				return fmt.Errorf("concurrent replacement %v: %v", response, err)
+			}
+			current = env.Client.GetWorkflow(ctx, req.WorkflowId, response.Responses[0].GetStartWorkflow().RunId)
 			if err := admitted(current); err != nil {
 				return fmt.Errorf("second %w", err)
 			}
@@ -148,8 +176,26 @@ func contendMulti(ctx context.Context, env *Env, service history.HistoryServiceC
 		if err := env.Client.TerminateWorkflow(ctx, req.WorkflowId, current.GetRunID(), "close during admission"); err != nil {
 			return err
 		}
+		if err := env.wantEvents(ctx, current, enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 1); err != nil {
+			return err
+		}
 	}
 	answer := <-ready
+	if mode != "retry" {
+		wantRuns, wantSwitches := 2, 1
+		if mode == "multi-no-retry" {
+			wantRuns, wantSwitches = 1, 0
+		}
+		rows, err := chainSQL(ctx, req.WorkflowId, `
+SELECT (SELECT count(*) FROM executions WHERE workflow_id=:'wid'), count(*),
+       count(*) FILTER (WHERE EXISTS (SELECT FROM eval_chain_writes p WHERE p.wid=s.wid AND p.xid=s.xid AND p.source='executions' AND p.operation='UPDATE' AND p.run=s.previous)
+                         AND EXISTS (SELECT FROM eval_chain_writes n WHERE n.wid=s.wid AND n.xid=s.xid AND n.source='executions' AND n.operation='INSERT' AND n.run=s.run))
+FROM eval_chain_writes s JOIN current_executions c ON c.workflow_id=s.wid AND c.run_id=s.run
+WHERE s.wid=:'wid' AND s.source='current_executions';`)
+		if err != nil || rows != fmt.Sprintf("%d|%d|%d", wantRuns, wantSwitches, wantSwitches) {
+			return fmt.Errorf("runs/switches/atomic=%s: %v", rows, err)
+		}
+	}
 	if err := env.wantEvents(ctx, old, enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, 1); err != nil {
 		return err
 	}
@@ -166,7 +212,11 @@ func contendMulti(ctx context.Context, env *Env, service history.HistoryServiceC
 			return fmt.Errorf("expected %s: %v %v", want, answer.response, answer.err)
 		}
 		failure, ok := st.Details()[0].(*details.MultiOperationExecutionFailure)
-		if !ok || len(failure.Statuses) != 2 || failure.Statuses[0].Code != int32(codes.Aborted) || failure.Statuses[1].Code != int32(want) || failure.Statuses[1].Message != "workflow update was aborted by closing workflow" {
+		startCode := codes.Aborted
+		if mode == "started" {
+			startCode = codes.OK
+		}
+		if !ok || len(failure.Statuses) != 2 || failure.Statuses[0].Code != int32(startCode) || failure.Statuses[1].Code != int32(want) || failure.Statuses[1].Message != "workflow update was aborted by closing workflow" {
 			return fmt.Errorf("unexpected statuses %v", st.Proto())
 		}
 		return nil
