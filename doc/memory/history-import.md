@@ -259,3 +259,30 @@ passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
   after swapping back. Both suffixes are compared to fully decoded events
   from the corresponding explicit run. These are direct History RPCs on
   PostgreSQL with client-held tokens across History process restarts.
+
+## Public Frontend and direct reverse history during takeover
+
+[Actions run 52080542079](https://github.com/auenkr/temporal-rs/actions/runs/52080542079)
+passed all four History swaps on `fc8159e865a80fd020154ba3864d01164e0ed590`
+on `t3/history-import-public-reverse`. The direct-only branch remains at
+`8785e8c6c361961f0262d95898bd358c06f69f0a`.
+
+The public WorkflowService and direct History RPC receive the same request.
+Compare complete response protos including opaque continuation bytes, plus
+gRPC codes and messages. Save the public token for subsequent reads. The
+fixture asserts peer addresses for History (7234), Go Frontend (7233) and
+Rust Frontend (9233). Only public Unavailable responses are retried during
+reconnection, with a 20-second deadline per paired read.
+
+Go Frontend stays live throughout every swap. Jobs that build Rust also
+start a separate Rust Frontend before signaling, immediately after takeover
+and after the cold restart. Stop it between phases because the cluster
+helper requires one Frontend member during History replacement. The
+Go→Go control uses only Go Frontend.
+
+Both public implementations preserve the original version 1 cursor and
+its terminal suffix (2, 1). A fresh omitted-run read selects version 11.
+Its cursor survives the swap back. An explicit winner ID paired with the
+old cursor returns the same InvalidArgument message as direct History.
+The test covers PostgreSQL and public gRPC. It does not measure uninterrupted
+availability or keep one Rust Frontend process alive across the swaps.
