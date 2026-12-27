@@ -22,8 +22,19 @@ event links, result, follow-up workflow task and removal of the activity.
 Replay with a different result before and after Go takeover must not overwrite
 the original. A rejected force call skips the dependent success checks.
 
-Require a passing Go leg and the candidate's exact failures before fixing.
-Source hypotheses: early selection may return NotFound for an explicit
-unknown ID without a mask; shared attempt validation may reject an unstarted
-by-ID completion. These are not recorded as observed CI outcomes. No fixture
-corrupts cached events or persistence to manufacture a missing scheduled event.
+## Paired evidence and correction
+
+Run `52060835130`, job `160973235175`, on `bd59e5dc` passed all-Go including
+both replay checks. Rust returned NotFound instead of InvalidArgument for
+`unknown-id-no-mask`, and task NotFound instead of success for `by-id-completion`.
+Rust replay and takeover were consequently untested. The other reported
+validation and unstarted controls matched.
+
+`t3/history-activity-force-fix` keeps the fixture unchanged. Only explicit ID
+selection defers lookup past a missing mask; type/all still need a match.
+By-ID completion alone can bypass the started check, not version validation.
+Use the normal mutable-state start with caller identity, empty request ID and
+no clock, then read the resulting started ID before normal completion in the
+same transaction. A retryable activity may use a transient start internally.
+The paired rerun must verify persisted event links, result and Go takeover.
+No public oversized-payload variant or start-cache follow-up is included.
