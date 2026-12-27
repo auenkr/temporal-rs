@@ -220,7 +220,10 @@ func (c *coldDisplaced) sourceReplay(stream int64, task *rep.ReplicationTask) (b
 	if a.GetRunId() != slots.run && verify.GetRunId() != slots.run {
 		return false, nil
 	}
-	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+	// Check the wire format of the replacement, even when the persisted
+	// queue was written by the other implementation.
+	startedRust := os.Getenv("RESTORE_RUST_PEERS") == "receiver"
+	if startedRust != (os.Getenv("DISPLACED_SWAP") == "true") {
 		ok, err := c.regenerated(stream, task)
 		if ok && err == nil {
 			c.coldBase.Store(stream)
