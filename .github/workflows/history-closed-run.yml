@@ -1,0 +1,13 @@
+name: Closed standalone run conflict
+on:
+  push:
+    branches: [wip/history-standalone-closed-conflict]
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: closed-run
+      global_restore: true
+      history_case: activity_failback_closed_run_conflict
