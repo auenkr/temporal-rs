@@ -11,6 +11,8 @@ Distinct observable checks, not run:
 
 This ordering separates timer-driven retry from worker shutdown errors and tests deferred reset consumption by the new owner, unlike takeover after replacement. It does not assert physical timer deletion.
 
-## Isolated candidate on `046cb004`
+## Isolated comparison on `046cb004`
 
-`sdk_expiry` uses three independent queues per leg. All writers return `activity.ErrResultPending` and stop after durable progress. The first pause must finish before the server heartbeat deadline; the same started request and progress must remain at least five seconds past it. Both other attempts must reach persisted HEARTBEAT failure and future attempt-two backoff before pause. The original owner prepares both paused resets. One Go takeover must preserve both deferred states before either unpause. The SDK completion results must decode as `1:original` and `1:absent`, with absence checked via HasHeartbeatDetails. Expect seven matching observations per leg. New progress after replacement is covered separately by the explicit-failure fixtures. Prepared only; no Actions results yet.
+`sdk_expiry` uses three independent queues per leg. All writers return `activity.ErrResultPending` and stop after durable progress. The first pause must finish before the server heartbeat deadline; the same started request and progress must remain at least five seconds past it. Both other attempts must reach persisted HEARTBEAT failure and future attempt-two backoff before pause. The original owner prepares both paused resets. One Go takeover must preserve both deferred states before either unpause. The SDK completion results must decode as `1:original` and `1:absent`, with absence checked via HasHeartbeatDetails. Expect seven matching observations per leg. New progress after replacement is covered separately by the explicit-failure fixtures.
+
+Submitted once via a notes-only push from `6d184d287e2678c6b695bdb12dc6528172477e81` after retention `52075747348` and clearing `52076130929` passed. Expiry results pending.
