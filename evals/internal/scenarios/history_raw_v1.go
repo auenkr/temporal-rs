@@ -78,6 +78,26 @@ func rawHistoryV1(ctx context.Context, client historyservice.HistoryServiceClien
 				return fmt.Errorf("raw V1 disagrees with persisted history at page %d next %d", page, next)
 			}
 			fmt.Printf("raw V1 verified %d pages and %d events byte-for-byte against PostgreSQL\n", page+1, next-1)
+			if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+				// V2 uses exclusive bounds. Omit both for the full current branch.
+				reply, err := client.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{
+					NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 100},
+				})
+				v2 := reply.GetResponse()
+				if err != nil || !proto.Equal(v2.GetVersionHistory(), version) || len(v2.GetNextPageToken()) != 0 || len(v2.GetHistoryNodeIds()) != len(v2.GetHistoryBatches()) {
+					return fmt.Errorf("unexpected raw V2 branch or page: %v", err)
+				}
+				var nodes strings.Builder
+				for i, blob := range v2.HistoryBatches {
+					if blob.GetEncodingType() != enumspb.ENCODING_TYPE_PROTO3 {
+						return fmt.Errorf("unexpected raw V2 encoding at %d", i)
+					}
+					fmt.Fprintf(&nodes, "%d|%s\n", v2.HistoryNodeIds[i], hex.EncodeToString(blob.Data))
+				}
+				if nodes.String() != string(stored) {
+					return fmt.Errorf("raw V2 disagrees with persisted history")
+				}
+			}
 			return nil
 		}
 		token := &tokenspb.RawHistoryContinuation{}
