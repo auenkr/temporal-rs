@@ -51,7 +51,7 @@ func nexusCompletion(name, frontend, history string) Scenario {
 			early := state == "succeeded"
 			id := ""
 			if os.Getenv("NEXUS_WINDOW") == "true" {
-				id = name + "-" + state
+				id = "history-window-" + state
 			}
 			run, _, token, err := startNexusCompletion(ctx, env.Client, env.Namespace, early, id)
 			if err != nil {
