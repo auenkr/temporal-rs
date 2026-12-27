@@ -1,0 +1,62 @@
+name: History archival cross-read
+on:
+  push:
+    paths:
+      - go
+      - evals/archival/**
+      - rust/crates/temporal-common/src/archival.rs
+      - rust/crates/temporal-common/src/archival/**
+      - rust/crates/temporal-common/tests/archival.rs
+      - rust/crates/temporal-persistence/src/archival.rs
+      - rust/crates/temporal-persistence/tests/archival.rs
+      - rust/crates/temporal-history/src/engine/delete/archival.rs
+      - rust/crates/temporal-history/src/engine/delete/archival/**
+      - rust/crates/temporal-history/src/engine/delete.rs
+      - rust/crates/temporal-history/src/engine/replication/raw_history.rs
+      - rust/crates/temporal-history/src/shard/tests/executors.rs
+      - .github/workflows/history-archival.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - run: |
+          export ARCHIVE_DIR=$(mktemp -d)
+          trap 'rm -rf "$ARCHIVE_DIR"' EXIT
+          source="$PWD/evals/archival/testdata/history_test.go"
+          target="$PWD/go/common/archiver/filestore/rust_history_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          compare() {
+            (cd go && go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRust(HistoryPage|Visibility)$' ./common/archiver/filestore)
+          }
+          compare
+          test -s "$ARCHIVE_DIR/go.token"
+          (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-common --test archival -- --ignored)
+          test -s "$ARCHIVE_DIR/rust.token"
+          READ_RUST=rust compare
+          (cd rust && cargo test --locked -p temporal-persistence --test archival -- --include-ignored)
+          test -d "$ARCHIVE_DIR/sqlite"
+          READ_RUST=sqlite compare
+          (cd rust && cargo test --locked -p temporal-history --lib archive_task_guards -- --ignored) | tee "$RUNNER_TEMP/task.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/task.log"
+          test -d "$ARCHIVE_DIR/task"
+          (cd rust && cargo test --locked -p temporal-history --lib raw_history_v1_branch_bounds) | tee "$RUNNER_TEMP/raw.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/raw.log"
+          (cd rust && cargo check --locked -p temporal-server)
+          gofmt -d "$source" evals/internal/scenarios/history_raw_v1.go
+          test -z "$(gofmt -l "$source" evals/internal/scenarios/history_raw_v1.go)"
+          (cd rust && cargo fmt -p temporal-common -p temporal-persistence -p temporal-server -p temporal-history --check)

@@ -112,6 +112,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := updateWithStart(ctx, env); err != nil {
 		return fmt.Errorf("%s public multi-operation: %w", impl, err)
 	}
+	if err := rawHistoryV1(ctx, h, ns, execution, state, before); err != nil {
+		return err
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}

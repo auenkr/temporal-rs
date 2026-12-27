@@ -23,6 +23,7 @@ ryu = "1"
 serde = { workspace = true }
 # Go rounds correctly when it parses numbers.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
 temporal-proto = { workspace = true }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 thiserror = { workspace = true }
