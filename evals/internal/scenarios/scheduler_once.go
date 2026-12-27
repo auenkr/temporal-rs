@@ -189,7 +189,7 @@ func SchedulerOnce(name string) []Scenario {
 			_, err := env.Client.WorkflowService().CreateSchedule(ctx, request)
 			return err
 		}
-		if total > 1 {
+		if total > 1 && !catchup {
 			if err := replay(); err != nil {
 				return err
 			}
@@ -199,6 +199,13 @@ func SchedulerOnce(name string) []Scenario {
 				return err
 			}
 			fmt.Printf("expired=%d recovered=%d before %s runs=%v\n", skipped, 2-skipped, restartBefore, runs[:total-1])
+			// Verify the recovered state before replay can affect it. The separate
+			// scheduler_restart scenario probes immediate first-attempt readiness.
+			if catchup {
+				if err := replay(); err != nil {
+					return err
+				}
+			}
 		}
 		if err := eventually(ctx, 60*time.Second, func() error { return recorded(ctx, total) }); err != nil {
 			return err
