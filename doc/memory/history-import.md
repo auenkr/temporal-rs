@@ -486,3 +486,45 @@ a wait between the second move's acknowledgment and the write. This is a
 behavioral bracket on one shard per run. It does not establish the precise
 cache switch time, a write overlapping the switch itself, or a production
 failure rate. No service code changed.
+
+## Interrupted multi-batch import before the first execution row
+
+M2 handoff `t3/m2-import-interrupted` starts at `wip/m2-id-reuse`
+`aff08d2d325170d1c8efe7a861982754fbf4d5b6`. Take test `9b997c5cf` then
+production fix `25336cd77798ec308f8f3978b9d264950e8e3298`. The prior fresh
+import restarted between two single batches. Duplicate and gap controls used
+existing rows. A fresh continuation can already have a staged branch while
+`ExistsInDB` remains false.
+
+[Baseline 52114886172](https://github.com/auenkr/temporal-rs/actions/runs/52114886172)
+passed Go → Go (161146084734). Go → Rust and Rust → Rust rejected the first
+duplicate with InvalidArgument `event ID mismatch`. Rust → Go resumed and
+handled the gap on Go, then failed on Rust replay of the final two batches.
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` distinguishes fresh
+initialization from restored state in `service/history/ndc/history_importer.go`.
+`branch_manager.go` verifies event order against the common ancestor before
+applying a continuation. Rust now uses that path for token-only branches too.
+Validate batch continuity and version consistency before duplicate handling.
+
+[Fixed run 52116252972](https://github.com/auenkr/temporal-rs/actions/runs/52116252972)
+passed Go → Go 161150427567, Go → Rust 161150427254, Rust → Go 161150426917
+and Rust → Rust 161150427248 at `25336cd77`. Each job ran the focused
+`INTERRUPTED_IMPORT=true` overlay and the existing full import suite on
+PostgreSQL. Pinned Go peers stayed live through each focused trial.
+
+1. Stage nodes 1 and 3 in one request. SIGKILL History and require a new
+   process, correct binary, membership and readiness. Replay node 3 with the
+   returned token. Expect `events_applied=false`, next ID 4, no execution and
+   two physical nodes. Use the duplicate response token for the next calls.
+2. Send node 5 out of order. Require Aborted, exact message and typed
+   RetryReplicationFailure for this execution from (3,1) to (5,1). No extra
+   rows. Resume nodes 4 and 5 together. Expect next ID 6 and four nodes.
+3. SIGKILL again, return to the first implementation and replay both final
+   batches. Expect no application and no new nodes. Commit the returned token
+   once. After a third SIGKILL the other implementation must read node IDs
+   `[1 3 4 5]` and all four original blobs exactly, with one execution row.
+
+Crashes occur between acknowledged RPCs. This does not simulate a torn SQL
+write or a lost response followed by replay with an older token. Other stores,
+mixed-version requests and divergent continuation branches remain outside
+this comparison.
