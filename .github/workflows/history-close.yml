@@ -1,7 +1,7 @@
 name: History close-event wakeup
 on:
   push:
-    branches: [wip/history-close-paired]
+    branches: [wip/history-close-paired, wip/history-close-outcomes]
   workflow_dispatch:
 permissions:
   contents: read

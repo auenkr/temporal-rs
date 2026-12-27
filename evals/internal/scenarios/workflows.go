@@ -23,6 +23,7 @@ func register(w worker.Worker) {
 	w.RegisterActivity(echo)
 	w.RegisterWorkflow(activityWorkflow)
 	w.RegisterWorkflow(waitWorkflow)
+	w.RegisterWorkflow(closeOutcomeWorkflow)
 	w.RegisterWorkflow(updateWorkflow)
 	w.RegisterWorkflow(blockedUpdateWorkflow)
 	w.RegisterWorkflow(timerWorkflow)
@@ -69,6 +70,21 @@ func waitWorkflow(ctx workflow.Context) (string, error) {
 	workflow.GetSignalChannel(ctx, finishSignal).Receive(ctx, &value)
 	state = "finished:" + value
 	return value, nil
+}
+
+func closeOutcomeWorkflow(ctx workflow.Context) (string, error) {
+	outcome, err := waitWorkflow(ctx)
+	if err != nil {
+		return "", err
+	}
+	switch outcome {
+	case "continue":
+		return "", workflow.NewContinueAsNewError(ctx, completeWorkflow, "successor")
+	case "failure":
+		return "", temporal.NewNonRetryableApplicationError("close failure", "CloseProbe", nil, "failure detail")
+	default:
+		return outcome, nil
+	}
 }
 
 func updateWorkflow(ctx workflow.Context) (int, error) {
