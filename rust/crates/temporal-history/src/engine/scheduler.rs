@@ -18,6 +18,7 @@ pub(crate) enum Operation<'a> {
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
     Delete,
+    Reverse,
 }
 
 impl WorkflowApi {
@@ -73,6 +74,21 @@ impl WorkflowApi {
                 let state = lease.state().expect("loaded scheduler");
                 let (sentinel, closed) = state.scheduler_flags()?;
                 let running = state.is_running();
+                if let Operation::Reverse = op {
+                    if sentinel {
+                        return Err(Error::unavailable("schedule is a sentinel; please retry after sentinel expires"));
+                    }
+                    if closed {
+                        return Err(ServiceError::failed_precondition("schedule closed").into());
+                    }
+                    super::child::require_active(state, shard.as_ref())?;
+                    if state.begin_reverse_migration(&shard.services().metrics)? {
+                        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+                    } else {
+                        lease.release()?;
+                    }
+                    return pointer.release();
+                }
                 #[cfg(feature = "eval-scheduler-chain")]
                 if let Operation::Trigger(request_id, policy) = op {
                     if !running || sentinel {
@@ -178,7 +194,7 @@ impl WorkflowApi {
                     "scheduler not found for ID: {id}"
                 )));
             }
-            Operation::Describe(_) | Operation::Delete => {
+            Operation::Describe(_) | Operation::Delete | Operation::Reverse => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
                 )));
@@ -361,5 +377,50 @@ impl WorkflowApi {
             )
             .await?
             .release()
+    }
+}
+
+impl WorkflowApi {
+    pub fn is_schedule_export(task: &Task) -> bool {
+        matches!(&task.kind, crate::tasks::TaskKind::Chasm(c)
+            if c.info.archetype_id == archetype() && c.info.path.is_empty()
+            && c.info.type_id == temporal_chasm::type_id::generate_type_id("scheduler.migrateToWorkflow"))
+    }
+
+    pub async fn export_schedule(&self, task: &Task, history: &dyn temporal_client::HistoryClient) -> Result<()> {
+        let crate::tasks::TaskKind::Chasm(c) = &task.kind else {
+            return Err(Error::invalid_argument("missing scheduler task"));
+        };
+        let key = &task.workflow_key;
+        if !Self::is_schedule_export(task) || key.run_id.is_empty() {
+            return Err(Error::invalid_argument("invalid scheduler export"));
+        }
+        let shard = self.shard()?;
+        let mut lease = self.any_run(&shard, key, archetype()).await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        let pending = state.scheduler_request(c, &shard.services().metrics)?;
+        lease.release()?;
+        let Some(request) = pending else { return Ok(()) };
+        // The same logical task may be redelivered after starting V1 but before
+        // closing CHASM. Reuse the source run ID across shard ownership changes.
+        let mut start = request.clone();
+        start.request_id.clone_from(&key.run_id);
+        let req = temporal_validation::start::history_request(key.namespace_id.clone(), start, None, None, shard.now());
+        shard.assert_ownership().await?;
+        if let Err(status) = history.start_workflow_execution(tonic::Request::new(req)).await {
+            let err = ServiceError::from(status);
+            if !matches!(err.kind(), temporal_common::error::ErrorKind::WorkflowExecutionAlreadyStarted(_)) {
+                return Err(err.into());
+            }
+        }
+        shard.assert_ownership().await?;
+        let mut lease = self.any_run(&shard, key, archetype()).await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        let Some(current) = state.scheduler_request(c, &shard.services().metrics)? else { return lease.release() };
+        if current != request { return Err(Error::unavailable("scheduler export changed")); }
+        state.finish_reverse_migration(&shard.services().metrics)?;
+        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()
     }
 }

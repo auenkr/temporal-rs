@@ -95,7 +95,10 @@ fn invalid() -> ServiceError {
 
 pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<(), ServiceError> {
     let s = ctx.data(root)?;
-    if s.closed || s.sentinel || s.workflow_migration.is_some() {
+    if s.workflow_migration.is_some() {
+        return Err(ServiceError::unavailable("schedule has a pending migration to workflow; please retry later"));
+    }
+    if s.closed || s.sentinel {
         return Err(invalid());
     }
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
