@@ -23,8 +23,36 @@ run, imports to new workflow and run IDs, and checks the following:
 not populate the transaction's namespace lookup. Supply the resolved
 namespace before applying events or refreshing tasks, including on resume.
 
-This covers fresh single-branch imports, not merging into an existing run,
-competing current executions, branch conflict resolution, or duplicate
-commit recovery. Existing-run imports fail explicitly rather than replacing
-mutable state. The proof does not exercise open-run dispatch, arbitrary
-CHASM trees, mixed-version batches, or alternate persistence backends.
+That first trial covered only fresh single-branch imports.
+
+## Existing executions and conflicts
+
+Actions `52044765166` passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`82fcadfd830baca417a3ece8ded3e64f760f3fc7` on `t3/codex-history-import-existing`.
+
+Pinned Go control `52043180045` established the behavior for a closed run
+with a shared prefix through event 2 at version 1. The follow-up uses the
+same `TestHistoryImport` overlay and disposable PostgreSQL topology. Only
+History changes; each swap starts a new process, even for same-language pairs.
+
+- An existing-run stage returns `ExistsInDB`, the original DB record version
+  and history size. A duplicate returns a token with `events_applied=false`.
+  A gap at event 4 returns `Aborted` with `Resend events due to out of order
+  delivery`. Neither changes the execution or inserts another node.
+- New branches replay the shared prefix and persist only the new terminal
+  node. The execution record version, next ID, last write version and hashes
+  of both execution blobs stay unchanged until commit on the replacement.
+- Import terminal versions 21, 11, 31 in order. Equal tips skip the write;
+  losing tips add a history to the database snapshot without switching;
+  winning tips refresh tasks and replace the current snapshot. A winner
+  requires the same base record version, prior histories and current run.
+- Restart again after each commit. Check V1 default selection and explicitly
+  read every earlier version, comparing the decoded terminal event with the
+  source except for its version. SQL `(record version, next ID, last write)`
+  progresses `(3,4,21)`, `(4,4,21)`, `(5,4,31)` with five nodes at the end.
+  Replay version 11 after 31 wins to exercise duplicate lookup off current.
+
+Limits: no competing run IDs, concurrent stale-writer recovery, open-run
+dispatch, divergent continuation tokens, arbitrary CHASM trees, mixed-version
+batches or other persistence backends. Rust propagates set-write failures;
+pinned Go logs them in the losing-branch path. No failure injection here.
