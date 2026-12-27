@@ -23,12 +23,11 @@ fn invalid_token() -> Error {
     Error::invalid_argument("Invalid import token.")
 }
 
-fn decode_state(token: &[u8], key: &WorkflowKey) -> Result<WorkflowMutableState> {
-    let token: ImportToken = serde_json::from_slice(token).map_err(|_| invalid_token())?;
-    if token.exists || token.version != 1 || token.size != 0 {
-        return Err(Error::NotPorted("import into an existing workflow"));
+fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutableState> {
+    if token.version < 1 || token.size < 0 || (!token.exists && (token.version != 1 || token.size != 0)) {
+        return Err(invalid_token());
     }
-    let bytes = STANDARD.decode(token.row).map_err(|_| invalid_token())?;
+    let bytes = STANDARD.decode(&token.row).map_err(|_| invalid_token())?;
     let row = pb::WorkflowMutableState::decode(bytes.as_slice()).map_err(|_| invalid_token())?;
     let info = row.execution_info.ok_or_else(invalid_token)?;
     let state = row.execution_state.ok_or_else(invalid_token)?;
@@ -44,9 +43,8 @@ fn decode_state(token: &[u8], key: &WorkflowKey) -> Result<WorkflowMutableState>
     let histories = info.version_histories.as_ref().ok_or_else(invalid_token)?;
     let current = version_history::current(histories)?;
     let branch = parse_history_branch(&current.branch_token)?;
-    if histories.histories.len() != 1
+    if (!token.exists && (histories.histories.len() != 1 || !branch.ancestors.is_empty()))
         || branch.tree_id != key.run_id
-        || !branch.ancestors.is_empty()
         || version_history::last_item(current)?.event_id != row.next_event_id - 1
     {
         return Err(invalid_token());
@@ -103,20 +101,18 @@ impl WorkflowApi {
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
-        match shard
-            .get_workflow_execution(WorkflowKeyRequest {
-                shard_id: shard.shard_id(),
-                namespace_id: key.namespace_id.clone(),
-                workflow_id: key.workflow_id.clone(),
-                run_id: key.run_id.clone(),
-                archetype_id: workflow_archetype_id(),
-            })
-            .await
-        {
-            Err(error) if is_not_found(&error) => {}
+        let lookup = WorkflowKeyRequest {
+            shard_id: shard.shard_id(),
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+            archetype_id: workflow_archetype_id(),
+        };
+        let mut record = match shard.get_workflow_execution(lookup.clone()).await {
+            Err(error) if is_not_found(&error) => None,
             Err(error) => return Err(error),
-            Ok(_) => return Err(Error::NotPorted("import into an existing workflow")),
-        }
+            Ok(record) => Some(record),
+        };
         let mut batches = Vec::new();
         for mut blob in request.history_batches {
             if blob.encoding_type == 0 {
@@ -128,7 +124,36 @@ impl WorkflowApi {
             }
             batches.push(batch);
         }
-        let mut state = if request.token.is_empty() {
+        let token = if request.token.is_empty() {
+            ImportToken {
+                exists: record.is_some(),
+                version: record.as_ref().map_or(1, |db| db.db_record_version),
+                size: record.as_ref().map_or(0, |db| history_size(&db.state.execution_info)),
+                row: String::new(),
+            }
+        } else {
+            serde_json::from_slice(&request.token).map_err(|_| invalid_token())?
+        };
+        if token.exists != record.is_some() {
+            return Err(invalid_token());
+        }
+        let mut state = if !request.token.is_empty() {
+            MutableState::from_record(
+                shard.clone(),
+                settings.clone(),
+                namespace.clone(),
+                decode_state(&token, &key)?,
+                token.version,
+            )?
+        } else if let Some(db) = record.take() {
+            MutableState::from_record(
+                shard.clone(),
+                settings.clone(),
+                namespace.clone(),
+                db.state,
+                db.db_record_version,
+            )?
+        } else {
             let first = &batches[0][0];
             if first.event_type() != EventType::WorkflowExecutionStarted {
                 return Err(Error::internal(
@@ -137,26 +162,62 @@ impl WorkflowApi {
             }
             MutableState::new(
                 shard.clone(),
-                settings,
+                settings.clone(),
                 namespace.clone(),
                 &key.workflow_id,
                 &key.run_id,
                 crate::time::time_value(first.event_time.as_ref()),
             )
-        } else {
-            MutableState::from_record(
-                shard.clone(),
-                settings,
-                namespace.clone(),
-                decode_state(&request.token, &key)?,
-                1,
-            )?
         };
         state.provide_namespace(
             crate::error::NamespaceKey::Id(key.namespace_id.clone()),
-            Ok(namespace),
+            Ok(namespace.clone()),
         )?;
         if batches.is_empty() {
+            if let Some(mut db) = record {
+                let incoming = version_history::current(state.execution_info().version_histories.as_ref().ok_or_else(invalid_token)?)?;
+                let histories = db.state.execution_info.version_histories.as_mut().ok_or_else(invalid_token)?;
+                match version_history::compare(incoming, version_history::current(histories)?)? {
+                    std::cmp::Ordering::Equal => return Ok(Default::default()),
+                    std::cmp::Ordering::Less => {
+                        version_history::add(histories, incoming.clone())?;
+                        let delta = history_size(state.execution_info()).checked_sub(token.size).filter(|size| *size >= 0).ok_or_else(invalid_token)?;
+                        history_size(&db.state.execution_info).checked_add(delta).ok_or_else(invalid_token)?;
+                        state = MutableState::from_record(shard.clone(), settings, namespace.clone(), db.state, db.db_record_version)?;
+                        state.provide_namespace(crate::error::NamespaceKey::Id(key.namespace_id.clone()), Ok(namespace))?;
+                        state.add_history_size(delta);
+                        let (snapshot, _) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+                        shard.set_workflow_execution(temporal_persistence::manager::execution::SetWorkflowExecutionRequest {
+                            shard_id: shard.shard_id(),
+                            range_id: 0,
+                            archetype_id: workflow_archetype_id(),
+                            set_workflow_snapshot: snapshot,
+                        }).await?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if db.db_record_version != token.version || shard.get_current_execution(lookup).await?.run_id != key.run_id {
+                            return Err(Error::unavailable("import base changed"));
+                        }
+                        state.refresh_tasks(&updates::loader(shard.as_ref()), false).await?;
+                        let (snapshot, _) = state.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+                        shard.conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
+                            shard_id: shard.shard_id(),
+                            range_id: 0,
+                            archetype_id: workflow_archetype_id(),
+                            mode: ConflictResolveWorkflowMode::UpdateCurrent,
+                            reset_workflow_snapshot: snapshot,
+                            reset_workflow_events: Vec::new(),
+                            new_workflow_snapshot: None,
+                            new_workflow_events: Vec::new(),
+                            current_workflow_mutation: None,
+                            current_workflow_events: Vec::new(),
+                        }).await?;
+                    }
+                }
+                lease.install(state)?;
+                lease.notify();
+                return Ok(Default::default());
+            }
             let events = updates::loader(shard.as_ref());
             state.refresh_tasks(&events, false).await?;
             lease.install(state)?;
@@ -179,6 +240,29 @@ impl WorkflowApi {
             return Ok(Default::default());
         }
         let history = request.version_history.ok_or_else(invalid_token)?;
+        if token.exists {
+            let histories = state.execution_info().version_histories.as_ref().ok_or_else(invalid_token)?;
+            let (ancestor, index) = version_history::find_lca_item_and_index(
+                histories.histories.iter().map(|branch| branch.items.as_slice()),
+                &history.items,
+            )?;
+            let first = &batches[0][0];
+            if first.event_id <= ancestor.event_id {
+                return staged(&state, token, false);
+            }
+            if first.event_id != ancestor.event_id + 1 {
+                return Err(backfill::gap(&key, ancestor.event_id, ancestor.version, first));
+            }
+            let local = &histories.histories[index as usize];
+            if version_history::copy_until_lca(local, &ancestor)?.items != version_history::copy_until_lca(&history, &ancestor)?.items || state.has_buffered_events() {
+                return Err(Error::NotPorted("incompatible import prefix"));
+            }
+            if request.token.is_empty() {
+                state = self.rebuild_fork(&state, local, ancestor).await?;
+            } else if index != histories.current_version_history_index || state.next_event_id() != first.event_id {
+                return Err(Error::NotPorted("divergent import continuation"));
+            }
+        }
         let mut next = state.next_event_id();
         let version = batches[0][0].version;
         for event in batches.iter().flatten() {
@@ -213,18 +297,21 @@ impl WorkflowApi {
                 .await?;
             state.add_history_size(size as i64);
         }
-        let mut row = describe::record_to_proto(state.to_record());
-        row.chasm_nodes.clear();
-        let token = ImportToken {
-            exists: false,
-            version: 1,
-            size: 0,
-            row: STANDARD.encode(row.encode_to_vec()),
-        };
-        let token = serde_json::to_vec(&token).map_err(|err| Error::internal(err.to_string()))?;
-        Ok(api::ImportWorkflowExecutionResponse {
-            token: token.into(),
-            events_applied: true,
-        })
+        staged(&state, token, true)
     }
+}
+
+fn history_size(info: &pb::WorkflowExecutionInfo) -> i64 {
+    info.execution_stats.as_ref().map_or(0, |stats| stats.history_size)
+}
+
+fn staged(state: &MutableState, mut token: ImportToken, events_applied: bool) -> Result<api::ImportWorkflowExecutionResponse> {
+    let mut row = describe::record_to_proto(state.to_record());
+    row.chasm_nodes.clear();
+    token.row = STANDARD.encode(row.encode_to_vec());
+    let token = serde_json::to_vec(&token).map_err(|err| Error::internal(err.to_string()))?;
+    Ok(api::ImportWorkflowExecutionResponse {
+        token: token.into(),
+        events_applied,
+    })
 }
