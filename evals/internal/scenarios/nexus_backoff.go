@@ -30,16 +30,16 @@ func NexusBackoff(owner, scenario string) Scenario {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
 			return fmt.Errorf("requires disposable History databases")
 		}
-		if err := backoffRound(ctx, env, owner, cluster.Go, scenario == "nexus_overdue"); err != nil {
+		if err := backoffRound(ctx, env, owner, cluster.Go, scenario); err != nil {
 			return fmt.Errorf("%s to Go: %w", owner, err)
 		}
 		if owner != cluster.Go {
-			if scenario == "nexus_overdue" {
-				if err := backoffRound(ctx, env, owner, owner, true); err != nil {
+			if scenario == "nexus_overdue" || scenario == "nexus_cancel_pending" {
+				if err := backoffRound(ctx, env, owner, owner, scenario); err != nil {
 					return fmt.Errorf("%s to %s: %w", owner, owner, err)
 				}
 			}
-			return backoffRound(ctx, env, cluster.Go, owner, scenario == "nexus_overdue")
+			return backoffRound(ctx, env, cluster.Go, owner, scenario)
 		}
 		return nil
 	}}
@@ -113,7 +113,9 @@ func awaitBackoff(ctx context.Context, q *nexusSyncProbe) (nexusSyncRow, time.Ti
 	}
 }
 
-func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) error {
+func backoffRound(ctx context.Context, env *Env, from, to, scenario string) error {
+	overdue := scenario == "nexus_overdue"
+	cancelPending := scenario == "nexus_cancel_pending"
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -155,6 +157,11 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	}
 	if len(receiver.received) != 1 {
 		return fmt.Errorf("expected one HTTP request before takeover")
+	}
+	if cancelPending {
+		if err := rejectPendingCancel(ctx, env.Namespace, conn, q.key, row, timer, due, from); err != nil {
+			return err
+		}
 	}
 	old := env.Cluster.PIDs()["history"]
 	if overdue {
@@ -202,6 +209,11 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	}
 	defer fresh.Close()
 	svc = h.NewHistoryServiceClient(fresh)
+	if cancelPending {
+		if err := rejectPendingCancel(ctx, env.Namespace, fresh, q.key, row, timer, due, to); err != nil {
+			return err
+		}
+	}
 	if !overdue {
 		if err := q.key.snapshots(ctx, svc, row); err != nil {
 			return err
@@ -249,7 +261,7 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
 	fmt.Printf("Nexus reload %d direct duplicate=FailedPrecondition\n", time.Now().UnixNano())
-	if overdue {
+	if overdue || cancelPending {
 		if err := env.Cluster.WaitForHistoryDial(ctx, stopped); err != nil {
 			return err
 		}
@@ -291,5 +303,35 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 		return fmt.Errorf("post-retry row changed: %v", err)
 	}
 	fmt.Printf("Nexus backoff %s->%s db=%d->%d->%d requests=2 duplicate=0 Go reload stable\n", from, to, q.before.Version, row.Version, final.Version)
+	return nil
+}
+
+// A terminal operation can still have a live callback. Replay the same cancel
+// across the swap and also try a distinct request against the explicit run.
+func rejectPendingCancel(ctx context.Context, namespace string, conn grpc.ClientConnInterface, key nexusSyncKey, row nexusSyncRow, timer string, due time.Time, owner string) error {
+	client := nexuspb.NewNexusOperationServiceClient(conn)
+	for _, run := range []string{"", key.run} {
+		_, err := client.RequestCancelNexusOperation(ctx, &nexuspb.RequestCancelNexusOperationRequest{
+			NamespaceId: key.ns,
+			FrontendRequest: &workflowservice.RequestCancelNexusOperationExecutionRequest{
+				Namespace: namespace, OperationId: key.id, RunId: run, RequestId: "late-" + key.id + run, Reason: cancelReason,
+			},
+		})
+		if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "operation already completed" {
+			return fmt.Errorf("%s pending cancel explicit=%t: %v", owner, run != "", err)
+		}
+		after, err := key.read(ctx)
+		if err != nil {
+			return err
+		}
+		physical, err := retryTimer(ctx, key, due)
+		if err != nil {
+			return err
+		}
+		if after.raw != row.raw || physical != timer || !time.Now().Before(due) {
+			return fmt.Errorf("%s pending cancel rowEqual=%t timerEqual=%t due=%s", owner, after.raw == row.raw, physical == timer, due)
+		}
+		fmt.Printf("Nexus pending cancel owner=%s explicit=%t FailedPrecondition operation already completed row=identical timer=identical\n", owner, run != "")
+	}
 	return nil
 }
