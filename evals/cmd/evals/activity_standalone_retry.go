@@ -146,11 +146,12 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		"reset-timeout-retain", "reset-timeout-clear", "reset-heartbeat-retain", "reset-heartbeat-clear", "reset-heartbeat-two-retain", "reset-heartbeat-two-clear":
 		return runningReset(ctx, cell, req, first, desc, outcome)
 	}
-	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+	workerFailure := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 	fail := func(token []byte) error {
-		_, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Failure: cause})
+		_, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Failure: workerFailure})
 		return err
 	}
+	cause := workerFailure
 	if heartbeat {
 		cause = &failure.Failure{Message: "activity Heartbeat timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_HEARTBEAT}}}
 	} else if err := fail(first.TaskToken); err != nil {
