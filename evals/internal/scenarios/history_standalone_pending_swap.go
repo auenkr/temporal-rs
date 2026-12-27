@@ -32,6 +32,10 @@ func HistoryStandaloneUnsentSwap(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_unsent_swap")
 }
 
+func HistoryStandaloneLostAckPartitions(original string) Scenario {
+	return standaloneReplacement(original, "history_standalone_lost_ack_partitions")
+}
+
 func HistoryStandaloneLostAck(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_lost_ack")
 }
@@ -92,9 +96,22 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return fmt.Errorf("not scheduled before replacement %v: %v", before, err)
 	}
 	previous := env.Cluster.PIDs()
+	var partitions []pollProbe
+	partitionCheck := scenario == "history_standalone_lost_ack_partitions"
 	if gated {
-		if err := replaceGated(ctx, env, query, to, scenario == "history_standalone_lost_ack"); err != nil {
+		if err := replaceGated(ctx, env, query, to, scenario == "history_standalone_lost_ack" || partitionCheck); err != nil {
 			return err
+		}
+		if partitionCheck {
+			matchingConn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+			if err != nil {
+				return err
+			}
+			defer matchingConn.Close()
+			partitions, err = deliveryPartitions(ctx, query, matchingConn)
+			if err != nil {
+				return err
+			}
 		}
 	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
@@ -138,6 +155,9 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	if ctx.Err() != nil || len(duplicate.GetTaskToken()) != 0 || (duplicateErr != nil && status.Code(duplicateErr) != codes.DeadlineExceeded) {
 		return fmt.Errorf("second poll %v: %v", duplicate, duplicateErr)
 	}
+	if err := rejectPartitionDelivery(ctx, partitions, "started"); err != nil {
+		return err
+	}
 	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("finished-" + id)}}}
 	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
 		return err
@@ -145,6 +165,9 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	closed, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || closed.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("completion %v: %v", closed, err)
+	}
+	if err := rejectPartitionDelivery(ctx, partitions, "completed"); err != nil {
+		return err
 	}
 	if err := pendingAttemptAudit(ctx, query, task); err != nil {
 		return err
