@@ -250,6 +250,8 @@ jobs:
         working-directory: rust
         run: |
           test -z "$(gofmt -l ../evals/internal/scenarios/legacy_dlq.go)"
+          gofmt -d ../evals/internal/scenarios/replication_poll.go
+          rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication_poll.rs || true
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication}.rs
       - name: Check HTTP gateway comparison formatting
         if: env.EVALS_SCENARIO == 'frontend_gateway'

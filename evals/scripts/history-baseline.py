@@ -76,7 +76,7 @@ def report():
             outcome = 'unobserved'
         elif m == 'DeepHealthCheck' and dispatch == 'default' and go == [('OK', '')] and [c for c, _ in rust] == ['Unimplemented']:
             outcome = 'observed-default-gap'
-        elif m == 'GetDLQReplicationMessages' and go == rust == [('Unavailable', 'The cluster has global namespace disabled. The operation is not supported.')]:
+        elif m in ('GetDLQReplicationMessages', 'GetReplicationMessages') and go == rust == [('Unavailable', 'The cluster has global namespace disabled. The operation is not supported.')]:
             outcome = 'disabled-exact-error'
         elif go == rust and ('OK', '') in go:
             outcome = 'success' if len(go) == 1 else 'success+exact-error'

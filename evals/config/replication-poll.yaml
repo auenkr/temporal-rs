@@ -1,0 +1,6 @@
+history.shardUpdateMinInterval:
+  - value: 0s
+history.shardFirstUpdateInterval:
+  - value: 0s
+history.replicatorTaskBatchSize:
+  - value: 1

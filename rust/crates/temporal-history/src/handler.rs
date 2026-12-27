@@ -5,6 +5,7 @@ pub(crate) mod dlq;
 mod legacy_dlq;
 mod nexus;
 mod replication;
+mod replication_poll;
 mod scheduler;
 use std::sync::Arc;
 
@@ -219,6 +220,10 @@ macro_rules! workflow_methods {
 
             async fn merge_dlq_messages(&self, request: Request<MergeDlqMessagesRequest>) -> std::result::Result<Response<MergeDlqMessagesResponse>, Status> {
                 self.legacy_merge(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn get_replication_messages(&self, request: Request<GetReplicationMessagesRequest>) -> std::result::Result<Response<GetReplicationMessagesResponse>, Status> {
+                self.replication_poll(request.into_inner()).await.map(Response::new)
             }
 
             async fn get_dlq_replication_messages(&self, request: Request<GetDlqReplicationMessagesRequest>) -> std::result::Result<Response<GetDlqReplicationMessagesResponse>, Status> {

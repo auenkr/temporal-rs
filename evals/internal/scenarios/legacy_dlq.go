@@ -88,6 +88,9 @@ func legacyDLQ(ctx context.Context, service history.HistoryServiceClient, shard 
 		return fmt.Errorf("legacy DLQ missing first batch: %v", stored)
 	}
 	version := stored.Events[0].Version
+	if err := replicationPoll(ctx, service, shard, ns, execution, stored); err != nil {
+		return err
+	}
 	data, err := proto.Marshal(&persistence.ReplicationTaskInfo{NamespaceId: ns, WorkflowId: execution.WorkflowId, RunId: execution.RunId, TaskType: enums.TASK_TYPE_REPLICATION_HISTORY, FirstEventId: 1, NextEventId: 3, Version: version})
 	if err != nil {
 		return err
