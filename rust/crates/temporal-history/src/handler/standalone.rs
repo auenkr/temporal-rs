@@ -5,6 +5,7 @@ use temporal_proto::temporal::server::api::token::v1::Task;
 use temporal_proto::temporal::server::chasm::lib::activity::proto::v1 as svc;
 
 type Reply<T> = std::result::Result<Response<T>, Status>;
+pub(super) use crate::workflow::mutable_state::standalone::Update;
 
 impl HistoryHandler {
     pub(super) async fn standalone_heartbeat(
@@ -12,11 +13,15 @@ impl HistoryHandler {
         token: Task,
         input: RecordActivityTaskHeartbeatRequest,
     ) -> Reply<RecordActivityTaskHeartbeatResponse> {
+        self.standalone_write(token, &input.namespace_id, Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details))).await
+    }
+
+    pub(super) async fn standalone_write<T:Default>(&self,token:Task, namespace:&str, update:Update)->Reply<T>{
         let reference = ComponentRef::deserialize(&token.component_ref).map_err(Status::from)?;
         if !reference.path.is_empty()
             || reference.archetype_id != crate::workflow::mutable_state::standalone::archetype()
-            || reference.key.namespace_id != input.namespace_id
-            || token.namespace_id != input.namespace_id
+            || reference.key.namespace_id != namespace
+            || token.namespace_id != namespace
             || !token.workflow_id.is_empty()
             || token.activity_id != reference.key.business_id
             || token.run_id != reference.key.run_id
@@ -26,13 +31,13 @@ impl HistoryHandler {
             ));
         }
         let engine = self
-            .engine(&input.namespace_id, &token.activity_id)
+            .engine(namespace, &token.activity_id)
             .await
             .map_err(|e| self.status(e))?;
         let api = engine
             .workflows()
             .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-        api.heartbeat_standalone(token, input)
+        api.update_standalone(token, update)
             .await
             .map_err(|e| self.status(e))?;
         Ok(Response::new(Default::default()))
@@ -51,6 +56,15 @@ macro_rules! activity_service {
                 let response = api.start_standalone(&input.namespace_id, start).await.map_err(|e| self.status(e))?;
                 Ok(Response::new(svc::StartActivityExecutionResponse { frontend_response: Some(response) }))
             }
+            async fn request_cancel_activity_execution(&self, request:Request<svc::RequestCancelActivityExecutionRequest>)->Reply<svc::RequestCancelActivityExecutionResponse>{
+                let input=request.into_inner();
+                let req=input.frontend_request.ok_or_else(||Status::invalid_argument("missing cancel request"))?;
+                let engine=self.engine(&input.namespace_id,&req.activity_id).await.map_err(|e|self.status(e))?;
+                let api=engine.workflows().ok_or_else(||Status::unavailable("History engine unavailable"))?;
+                let token=Task{namespace_id:input.namespace_id,activity_id:req.activity_id.clone(),run_id:req.run_id.clone(),..Default::default()};
+                api.update_standalone(token,Update::RequestCancel(req)).await.map_err(|e|self.status(e))?;
+                Ok(Response::new(Default::default()))
+            }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let input = request.into_inner();
                 let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
@@ -68,7 +82,6 @@ macro_rules! activity_service {
 activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
-    request_cancel_activity_execution: RequestCancelActivityExecutionRequest => RequestCancelActivityExecutionResponse,
     delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
     pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
     unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
