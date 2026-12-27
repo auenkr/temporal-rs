@@ -215,6 +215,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let controller = shard_controller(shared, Arc::new(factory))?;
     schedulers.follow_shards(controller.shard_count(), count)?;
     let handler = HistoryHandler {
+        visibility: visibility.clone(),
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),

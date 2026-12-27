@@ -29,6 +29,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: history_delete
+      DYNAMIC_CONFIG: config/matrix.yaml
       WORKER_IMPL: go
       MATCHING_IMPL: go
     steps:

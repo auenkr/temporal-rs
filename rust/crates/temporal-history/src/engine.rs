@@ -110,7 +110,7 @@ fn key(namespace: String, execution: Option<WorkflowExecution>) -> Result<Workfl
     ))
 }
 
-fn validate_namespace(id: &str) -> Result<()> {
+pub(crate) fn validate_namespace(id: &str) -> Result<()> {
     if id.is_empty() {
         return Err(Error::invalid_argument("Missing namespace UUID."));
     }

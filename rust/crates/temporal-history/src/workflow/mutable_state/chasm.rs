@@ -169,7 +169,7 @@ use temporal_chasm::concurrency;
 use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::ConcurrencyState;
 
 impl MutableState {
-    pub(super) fn root_archetype(&self) -> u32 {
+    pub(crate) fn root_archetype(&self) -> u32 {
         self.chasm_nodes
             .get("")
             .and_then(|root| match &root.metadata.attributes {

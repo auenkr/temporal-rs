@@ -95,8 +95,28 @@ impl WorkflowApi {
                 return Ok(api::DeleteWorkflowExecutionResponse {});
             }
         }
-        let task = Task {
-            workflow_key: state.workflow_key(),
+        self.enqueue_delete(&shard,lease,archetype_id).await?;
+        Ok(api::DeleteWorkflowExecutionResponse {})
+    }
+
+    pub(crate) async fn delete_chasm_execution(&self,input:api::DeleteExecutionRequest)->Result<()>{
+        let shard=self.shard()?;
+        let target=key(input.namespace_id,Some(input.execution.unwrap_or_default()))?;
+        let mut lease=self.cache.acquire_run(shard.as_ref(),target.clone(),input.archetype_id,Priority::High).await?.load_ready(shard.clone(),(self.settings)(&target.namespace_id)).await?;
+        let state=lease.state().expect("loaded");
+        let archetype_id=state.root_archetype();
+        if archetype_id!=input.archetype_id{return Err(Error::not_found("execution archetype mismatch"));}
+        if state.is_running() && state.namespace().active_cluster_name()==shard.current_cluster_name(){
+            state.terminate_for_delete(input.identity,input.reason,&shard.services().metrics)?;
+            state.add_task(Self::delete_task(state.workflow_key(),archetype_id));
+            return lease.persist(shard.as_ref(),Write::Update(UpdateWorkflowMode::UpdateCurrent),TransactionPolicy::Active,None,WriteEffects::default()).await?.release();
+        }
+        self.enqueue_delete(&shard,lease,archetype_id).await
+    }
+
+    fn delete_task(workflow_key:WorkflowKey,archetype_id:u32)->Task {
+        Task {
+            workflow_key,
             // The shard sets both.
             visibility_time: ZERO,
             task_id: 0,
@@ -104,7 +124,11 @@ impl WorkflowApi {
                 archetype_id,
                 stage: DeleteStage::default(),
             },
-        };
+        }
+    }
+
+    async fn enqueue_delete(&self,shard:&Arc<dyn ShardContext>,mut lease:Lease,archetype_id:u32)->Result<()> {
+        let task=Self::delete_task(lease.state().expect("loaded").workflow_key(),archetype_id);
         // The write leaves the run as it is, so its lease can end first.
         lease.release()?;
         shard
@@ -114,8 +138,7 @@ impl WorkflowApi {
                 archetype_id,
                 tasks: [(Category::TRANSFER, vec![task])].into(),
             })
-            .await?;
-        Ok(api::DeleteWorkflowExecutionResponse {})
+            .await
     }
 
     /// Writes a termination and tells the callers that wait for updates of the run.
@@ -240,7 +263,7 @@ impl WorkflowApi {
             } else {
                 state.last_write_version()?
             },
-            branch_token: state.current_branch_token()?.to_vec(),
+            branch_token: if state.execution_info().version_histories.is_none() && archetype_id!=workflow_archetype_id(){Vec::new()}else{state.current_branch_token()?.to_vec()},
             close_visibility_task_id: state.execution_info().close_visibility_task_id,
             close_time,
             start_time,

@@ -13,6 +13,24 @@ use super::*;
 use crate::tasks::Chasm;
 
 impl MutableState {
+    pub(crate) fn terminate_for_delete(&mut self,identity:String,reason:String,metrics:&Handler)->Result<()>{
+        let archetype=self.root_archetype();
+        if archetype==temporal_chasm::type_id::workflow_archetype_id(){return Err(Error::internal("workflow root Terminate should not be called"));}
+        if archetype==temporal_chasm::concurrency::archetype(){
+            let limiter=self.limiter()?;
+            self.store_limiter(&limiter,None)?;
+            self.update_state_status(State::Completed,Status::Terminated)?;
+        }else{
+            if archetype!=schedule::archetype() && archetype!=temporal_chasm::type_id::generate_type_id("nexusoperation.operation"){return Err(Error::NotPorted("unsupported CHASM deletion archetype"));}
+            let (mut tree,mut backend)=self.operation_tree(metrics)?;
+            tree.set_delete_after_close(true);
+            tree.terminate(&mut backend,&temporal_chasm::component::TerminateRequest{identity,reason,..Default::default()},"delete_execution")?;
+            Self::commit_tree(tree,&mut backend)?;
+        }
+        self.execution_info.close_time=Some(to_proto_timestamp(self.now()));
+        Ok(())
+    }
+
     pub(crate) fn complete_chasm_operation(
         &mut self,
         reference: &ComponentRef,
