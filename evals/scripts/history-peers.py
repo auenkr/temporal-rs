@@ -75,7 +75,7 @@ def overlay(tmp):
         for path, anchor, event in [
             ('common/rpc/grpc.go', 'dtrace.endNetworkDial(ndt, dialErr)',
              'if s == "127.0.0.1:7234" { fmt.Fprintf(os.Stderr, "peer-timing %d dial %v\\n", time.Now().UnixNano(), dialErr) }'),
-            ('client/history/connections.go', 'if v, ok := c.conns.LoadAndDelete(addr); ok {',
+            ('client/history/connections.go', 'if now.Before(deadline) {\n\t\t\tcontinue\n\t\t}\n\t\tif v, ok := c.conns.LoadAndDelete(addr); ok {',
              'fmt.Fprintf(os.Stderr, "peer-timing %d evict %s\\n", time.Now().UnixNano(), addr)'),
         ]:
             source = root / 'go' / path
