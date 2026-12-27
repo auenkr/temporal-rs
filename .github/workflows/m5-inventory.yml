@@ -28,12 +28,26 @@ jobs:
           def get(path):return sp.check_output(['gh','api','repos/{owner}/{repo}/actions/'+path])
           def run(n):
               r=json.loads(get(f'runs/{n}')); assert r['conclusion']=='success',n
+              pairs={}
               log=[str(n)+' '+r['head_sha'][:9]+' '+r['name']]; ok=set();err=set()
               for a in json.loads(get(f'runs/{n}/artifacts'))['artifacts']:
                   log.append(str(a['id'])+' '+a['name']);
                   if a['size_in_bytes']>50000000:continue
                   z=zipfile.ZipFile(io.BytesIO(get('artifacts/'+str(a['id'])+'/zip')))
                   for f in z.namelist():
+                      if f.endswith(('.trace','.jsonl','/go.log','/rust.log')):
+                          side=re.search(r'(?:^|/|-)(go|rust)(?=/|\.|$)',a['name']+'/'+f)
+                          if not side:continue
+                          k=re.sub(r'(?<=/)(go|rust)(?=/|\.|$)','owner','/'+f)
+                          for l in z.read(f).decode(errors='ignore').splitlines():
+                              if not l.startswith('{'):continue
+                              try:d=json.loads(l)
+                              except ValueError:continue
+                              if not isinstance(d,dict):continue
+                              m=d.get('method','');prefix='/temporal.server.api.historyservice.v1.HistoryService/'
+                              if not m.startswith(prefix) or d.get('peer') not in ('127.0.0.1:7234','127.0.0.1:8234'):continue
+                              assert m[len(prefix):] in methods
+                              pairs.setdefault((k,d.get('scenario'),d.get('caller'),m[len(prefix):],d['code'],d.get('message')),set()).add(side[1])
                       if f.endswith('/inventory.tsv') and n in [52051242246,52051252090,52051266755]:
                           rows=list(csv.DictReader(z.read(f).decode().splitlines(),delimiter='\t'));assert {row['method'] for row in rows}==set(methods)
                           hits=[]
@@ -42,15 +56,13 @@ jobs:
                               if row.get('paired_outcome','').startswith('success') or json.loads(row.get('paired_success','[]')):hits.append(row['method'])
                               elif row.get('paired_outcome','unobserved')!='unobserved':err.add(row['method'])
                           log.append(f+' '+str(len(hits))+' '+' '.join(hits));ok.update(hits)
-                  if n not in [52051242246,52051252090,52051266755]:
-                      files=[f for f in z.namelist() if f.endswith(('.trace','.jsonl','.tsv','.txt','.json')) and 'schema' not in f];log.append(str(files[:5]))
-                      for f in files:
-                          if f.endswith(('.trace','.jsonl','.tsv')) and 'rust' in f:
-                              lines=z.read(f).decode(errors='ignore').splitlines();log.append(str([l[:170] for l in lines if any(m in l for m in methods)][:2]));break
+              for (_,_,_,m,c,_),sides in pairs.items():
+                  if len(sides)==2:(ok if c=='OK' else err).add(m)
+              log.append('OK '+' '.join(sorted(ok))+' ERR '+' '.join(sorted(err)))
               return log,ok,err
           ok=set();err=set()
           with concurrent.futures.ThreadPoolExecutor(5) as pool:
-              for log,h,e in pool.map(run,[52051242246,52051252090,52051266755,52068719585,52065238300,52068719623,52068719587,52060752720,52062569385,52051239582,52051239555,52051239543,52051269715,52051278316,52051239534,52094371947,52108908130]):
+              for log,h,e in pool.map(run,[52051242246,52051252090,52051266755,52068719585,52065238300,52068719623,52068719587,52060752720,52062569385,52051239582,52051239555,52051239543,52051269715,52051278316,52051239534,52094371947,52108908130,52062569343,52062569311,52068719570,52060793453,52051255070,52064958659,52075515608,52072929388,52072361421,52072361307,52072361370,52076550221,52108874902,52108874908]):
                   print(*log,sep='\n');ok.update(h);err.update(e)
           print('CORE',len(ok),'ERROR',err-ok,'REMAIN',sorted(set(methods)-ok))
           PY
