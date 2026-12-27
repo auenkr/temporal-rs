@@ -33,34 +33,6 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		return fmt.Errorf("initial namespace: %v %v", desc, err)
 	}
 	ns := desc.NamespaceInfo.Id
-	r := smokeStartRequest(name)
-	r.WorkflowExecutionTimeout = durationpb.New(8 * time.Minute)
-	var start *wf.StartWorkflowExecutionResponse
-	if err := awaitRestore(ctx, "started global workflow", func(ctx context.Context) error {
-		start, err = active.workflow.StartWorkflowExecution(ctx, r)
-		return err
-	}); err != nil {
-		return err
-	}
-	ex := &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: start.RunId}
-	w, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity})
-	if err != nil || !proto.Equal(w.GetWorkflowExecution(), ex) {
-		return fmt.Errorf("workflow poll: %v", err)
-	}
-	a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "a", ActivityType: &common.ActivityType{Name: "failover"}, TaskQueue: r.TaskQueue, StartToCloseTimeout: durationpb.New(4 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(35 * time.Second), MaximumAttempts: 2}}
-	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: w.TaskToken, Commands: []*cmd.Command{{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}}})
-	if err != nil {
-		return err
-	}
-	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity}
-	first, err := active.workflow.PollActivityTaskQueue(ctx, poll)
-	if err != nil || first.GetAttempt() != 1 || !proto.Equal(first.GetWorkflowExecution(), ex) {
-		return fmt.Errorf("first activity: %v %v", first, err)
-	}
-	beat := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("resume-offset-47")}}}
-	if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: first.TaskToken, Details: beat, Identity: r.Identity}); err != nil {
-		return err
-	}
 	var clients []hs.HistoryServiceClient
 	for _, addr := range []string{"127.0.0.1:7234", "127.0.0.1:8234"} {
 		conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
@@ -70,17 +42,17 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		defer conn.Close()
 		clients = append(clients, hs.NewHistoryServiceClient(conn))
 	}
-	read := func(ctx context.Context, i int) (*pb.WorkflowMutableState, error) {
+	read := func(ctx context.Context, i int, ex *common.WorkflowExecution) (*pb.WorkflowMutableState, error) {
 		d, err := clients[i].DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: ex})
 		return d.GetDatabaseMutableState(), err
 	}
-	check := func(attempt int32) error {
+	check := func(probe *failoverActivity, attempt int32) error {
 		return awaitRestore(ctx, fmt.Sprintf("both databases persisted heartbeat attempt=%d next=6", attempt), func(ctx context.Context) error {
 			var source *pb.ActivityInfo
 			for i := range clients {
-				s, err := read(ctx, i)
+				s, err := read(ctx, i, probe.execution)
 				ai := s.GetActivityInfos()[5]
-				if err != nil || s.GetNextEventId() != 6 || len(s.GetActivityInfos()) != 1 || ai.GetAttempt() != attempt || !proto.Equal(ai.GetLastHeartbeatDetails(), beat) || (ai.StartedEventId == 0) != (attempt == 2) {
+				if err != nil || s.GetNextEventId() != 6 || len(s.GetActivityInfos()) != 1 || ai.GetAttempt() != attempt || !proto.Equal(ai.GetLastHeartbeatDetails(), probe.beat) || (ai.StartedEventId == 0) != (attempt == 2) {
 					return fmt.Errorf("cell=%d next=%d activity=%v err=%v", i, s.GetNextEventId(), ai, err)
 				}
 				if attempt == 2 && ai.GetRetryLastFailure().GetMessage() != "retry-once" {
@@ -94,14 +66,26 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 			return nil
 		})
 	}
-	if err := check(1); err != nil {
+	held, err := beginFailoverActivity(ctx, active, name)
+	if err != nil {
 		return err
 	}
+	if err := check(held, 1); err != nil {
+		return err
+	}
+	retry, err := beginFailoverActivity(ctx, active, name)
+	if err != nil {
+		return err
+	}
+	if err := check(retry, 1); err != nil {
+		return err
+	}
+	first, poll, ex, beat := retry.first, retry.poll, retry.execution, retry.beat
 	failed := &failure.Failure{Message: "retry-once", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}}
-	if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Failure: failed, Identity: r.Identity}); err != nil {
+	if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Failure: failed, Identity: poll.Identity}); err != nil {
 		return err
 	}
-	if err := check(2); err != nil {
+	if err := check(retry, 2); err != nil {
 		return err
 	}
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
@@ -118,6 +102,35 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 	}
+	verify := func(ex *common.WorkflowExecution, beat *common.Payloads, attempt int32) error {
+		s, err := read(ctx, 1, ex)
+		if err != nil || len(s.GetActivityInfos()) != 0 || s.GetNextEventId() != 9 {
+			return fmt.Errorf("final next=%d pending=%d err=%v", s.GetNextEventId(), len(s.GetActivityInfos()), err)
+		}
+		h, err := standby.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: ex})
+		events := h.GetHistory().GetEvents()
+		if err != nil || len(events) != 8 || events[5].GetActivityTaskStartedEventAttributes().GetAttempt() != attempt || events[6].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 || !proto.Equal(events[6].GetActivityTaskCompletedEventAttributes().GetResult(), beat) || events[6].Version != 2 {
+			return fmt.Errorf("unexpected completion history: %v %v", events, err)
+		}
+		return nil
+	}
+	if err := check(held, 1); err != nil {
+		return err
+	}
+	if err := check(retry, 2); err != nil {
+		return err
+	}
+	resume := &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity, Result: held.beat}
+	if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, resume); err != nil {
+		return fmt.Errorf("in-flight token after promotion: %w", err)
+	}
+	if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, resume); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("in-flight replay: %v", err)
+	}
+	if err := verify(held.execution, held.beat, 1); err != nil {
+		return err
+	}
+	fmt.Println("in-flight token completed once after promotion and replay rejected")
 	for n := 1; n <= 3; n++ {
 		second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
 		fmt.Printf("promoted poll %d status=%v attempt=%d\n", n, status.Code(err), second.GetAttempt())
@@ -127,7 +140,10 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		if err != nil || second.GetAttempt() != 2 || !proto.Equal(second.GetWorkflowExecution(), ex) || !proto.Equal(second.GetHeartbeatDetails(), beat) || second.ActivityId != "a" {
 			return fmt.Errorf("retry delivery: %v %v", second, err)
 		}
-		finish := &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: r.Identity, Result: beat}
+		if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: first.TaskToken, Identity: poll.Identity}); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("superseded attempt while retry running: %v", err)
+		}
+		finish := &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: second.TaskToken, Identity: poll.Identity, Result: beat}
 		if _, err := standby.workflow.RespondActivityTaskCompleted(ctx, finish); err != nil {
 			return err
 		}
@@ -139,15 +155,49 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		}
 		break
 	}
-	s, err := read(ctx, 1)
-	if err != nil || len(s.GetActivityInfos()) != 0 || s.GetNextEventId() != 9 {
-		return fmt.Errorf("final next=%d pending=%d err=%v", s.GetNextEventId(), len(s.GetActivityInfos()), err)
-	}
-	h, err := standby.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: ex})
-	events := h.GetHistory().GetEvents()
-	if err != nil || len(events) != 8 || events[5].GetActivityTaskStartedEventAttributes().GetAttempt() != 2 || events[6].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 || !proto.Equal(events[6].GetActivityTaskCompletedEventAttributes().GetResult(), beat) || events[6].Version != 2 {
-		return fmt.Errorf("unexpected completion history: %v %v", events, err)
+	if err := verify(ex, beat, 2); err != nil {
+		return err
 	}
 	fmt.Println("promoted retry completed once, old and replayed tokens rejected, database next=9")
 	return nil
+}
+
+type failoverActivity struct {
+	execution *common.WorkflowExecution
+	poll      *wf.PollActivityTaskQueueRequest
+	first     *wf.PollActivityTaskQueueResponse
+	beat      *common.Payloads
+}
+
+func beginFailoverActivity(ctx context.Context, active *restoreCluster, name string) (*failoverActivity, error) {
+	r := smokeStartRequest(name)
+	r.WorkflowExecutionTimeout = durationpb.New(8 * time.Minute)
+	var start *wf.StartWorkflowExecutionResponse
+	var err error
+	if err := awaitRestore(ctx, "started global workflow", func(ctx context.Context) error {
+		start, err = active.workflow.StartWorkflowExecution(ctx, r)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	ex := &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: start.RunId}
+	w, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity})
+	if err != nil || !proto.Equal(w.GetWorkflowExecution(), ex) {
+		return nil, fmt.Errorf("workflow poll: %v", err)
+	}
+	a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "a", ActivityType: &common.ActivityType{Name: "failover"}, TaskQueue: r.TaskQueue, StartToCloseTimeout: durationpb.New(4 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(35 * time.Second), MaximumAttempts: 2}}
+	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: w.TaskToken, Commands: []*cmd.Command{{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}}})
+	if err != nil {
+		return nil, err
+	}
+	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity}
+	first, err := active.workflow.PollActivityTaskQueue(ctx, poll)
+	if err != nil || first.GetAttempt() != 1 || !proto.Equal(first.GetWorkflowExecution(), ex) {
+		return nil, fmt.Errorf("first activity: %v %v", first, err)
+	}
+	beat := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("resume-" + ex.RunId)}}}
+	if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: first.TaskToken, Details: beat, Identity: r.Identity}); err != nil {
+		return nil, err
+	}
+	return &failoverActivity{ex, poll, first, beat}, nil
 }
