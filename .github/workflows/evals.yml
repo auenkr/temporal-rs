@@ -477,6 +477,9 @@ jobs:
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
         run: bash scripts/production-matrix.sh
+      - name: Compare watcher history at equal persisted heartbeat ages
+        if: ${{ !cancelled() && inputs.scheduler_long_outage && steps.selection.outcome != 'skipped' }}
+        run: python3 evals/scripts/watcher-ages.py >> "$GITHUB_STEP_SUMMARY" && cat "$GITHUB_STEP_SUMMARY"
       - name: Compare Frontend Nexus calls and listener proofs
         if: env.EVALS_SCENARIO == 'frontend_nexus'
         run: |

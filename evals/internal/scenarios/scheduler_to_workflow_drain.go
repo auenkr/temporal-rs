@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -98,26 +99,36 @@ func awaitWatcher(ctx context.Context, env *Env, wid, target string) error {
 	return fmt.Errorf("missing watcher of %s", target)
 }
 
-func traceWatcher(ctx context.Context, wid, phase string) {
+func traceWatcher(ctx context.Context, wid, phase string) *persistencepb.ActivityInfo {
 	rows, err := chainSQL(ctx, wid, `SELECT encode(data,'hex') FROM activity_info_maps WHERE workflow_id=:'wid'`)
 	if err != nil || rows == "" {
 		fmt.Printf("watcher phase=%s empty or unavailable: %v\n", phase, err)
-		return
+		return nil
 	}
+	var watcher *persistencepb.ActivityInfo
 	for _, row := range strings.Fields(rows) {
 		data, err := hex.DecodeString(row)
 		var a persistencepb.ActivityInfo
 		if err != nil || proto.Unmarshal(data, &a) != nil {
 			fmt.Printf("watcher phase=%s invalid activity row\n", phase)
-			continue
+			return nil
+		}
+		if a.GetActivityType().GetName() == "WatchWorkflow" {
+			if watcher != nil {
+				return nil
+			}
+			watcher = &a
 		}
 		fmt.Printf("watcher phase=%s event=%d type=%s attempt=%d started=%v heartbeat=%v timeout=%v failure=%s\n", phase, a.ScheduledEventId, a.GetActivityType().GetName(), a.Attempt, a.GetStartedTime().AsTime(), a.GetLastHeartbeatUpdateTime().AsTime(), a.GetHeartbeatTimeout().AsDuration(), a.GetRetryLastFailure().GetMessage())
 	}
+	return watcher
 }
 
 func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus, replacement string) error {
 	wid := "temporal-sys-scheduler:" + id
 	longOutage := os.Getenv("SCHEDULER_LONG_OUTAGE") == "true"
+	var watcher *persistencepb.ActivityInfo
+	var heartbeat, waitStart, restarted, second time.Time
 	block := i.BufferedStarts[0]
 	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
 	if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
@@ -314,7 +325,11 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			case <-time.After(time.Until(due.Add(late))):
 			}
 			if longOutage {
-				traceWatcher(ctx, wid, "offline")
+				watcher = traceWatcher(ctx, wid, "offline")
+				if watcher.GetAttempt() != 1 || watcher.GetLastHeartbeatUpdateTime() == nil || watcher.GetHeartbeatTimeout().AsDuration() != 65*time.Second {
+					return fmt.Errorf("missing original V1 watcher heartbeat")
+				}
+				heartbeat = watcher.LastHeartbeatUpdateTime.AsTime()
 			}
 			// Inspect PostgreSQL before a new owner can consume the overdue timer.
 			if err := checkPending(ctx); err != nil {
@@ -426,6 +441,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			}
 			return nil
 		}
+		if longOutage && n == 1 {
+			waitStart = time.Now()
+		}
 		if err := eventually(ctx, 30*time.Second, lookup); err != nil {
 			if !longOutage || n != 1 {
 				return err
@@ -445,7 +463,11 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				if err != nil {
 					return err
 				}
-				if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+				if a := e.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == watcher.ScheduledEventId {
+					if !restarted.IsZero() || a.Attempt != 2 || a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT {
+						return fmt.Errorf("unexpected recovery of watcher %d on attempt %d", a.ScheduledEventId, a.Attempt)
+					}
+					restarted = e.EventTime.AsTime()
 					fmt.Printf("watcher history event=%d started=%v attempt=%d failure=%s timeout=%v\n", a.ScheduledEventId, e.EventTime.AsTime(), a.Attempt, a.GetLastFailure().GetMessage(), a.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
 				}
 			}
@@ -477,6 +499,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				return fmt.Errorf("deferred target %s started before terminal close or missing start: %v %v", target, first, err)
 			}
 			fmt.Printf("retry terminal close=%s target=%d started=%s\n", closeEvent.EventTime.AsTime(), n+1, first.GetEventTime().AsTime())
+			if longOutage && n == 1 {
+				second = first.EventTime.AsTime()
+			}
 		}
 		task := resetWorkflow{env: env, id: target, queue: "sentinel-test"}
 		if err := task.completeTask(ctx, run.String(), true); err != nil {
@@ -528,5 +553,15 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		}
 	}
 	fmt.Printf("reverse drain schedule=%s blocker=%s callbacks=1 targets=2 completed=2\n", id, outcome)
+	if longOutage {
+		if watcher == nil || restarted.Before(heartbeat.Add(watcher.GetHeartbeatTimeout().AsDuration())) || second.Before(restarted) {
+			return fmt.Errorf("invalid watcher sequence heartbeat=%v retry=%v target=%v", heartbeat, restarted, second)
+		}
+		row := fmt.Sprintf("%d %d %d %d %d %t\n", heartbeat.UnixNano(), watcher.GetHeartbeatTimeout().AsDuration().Nanoseconds(), waitStart.UnixNano(), restarted.UnixNano(), second.UnixNano(), missed == nil)
+		path := filepath.Join(os.Getenv("RESULTS"), os.Getenv("DBNAME")+"-watcher.txt")
+		if err := os.WriteFile(path, []byte(row), 0600); err != nil {
+			return err
+		}
+	}
 	return missed
 }
