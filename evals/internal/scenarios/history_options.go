@@ -146,13 +146,12 @@ func startOptionsRun(ctx context.Context, env *Env, id, queue string) (*common.W
 }
 
 func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client history.HistoryServiceClient, matcher matching.MatchingServiceClient, proxy *signalProxy) error {
-	revisions := []int64{17, 17, 16, 18}
-	firstDelivery := 0
+	pins := []drainedPin{{revision: 17, delivered: true}, {revision: 17}, {revision: 16}, {revision: 18, delivered: true}}
 	if proxy != nil {
-		revisions = []int64{17, 17, 17, 16, 18, 18}
-		firstDelivery = 1
+		pins = faultPins
 	}
-	for index, revision := range revisions {
+	for index, pin := range pins {
+		revision := pin.revision
 		queue := fmt.Sprintf("drained-%d", index)
 		sender, err := startOptionsRun(ctx, env, queue, queue)
 		if err != nil {
@@ -187,7 +186,7 @@ func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client hi
 				}
 			}
 		}
-		if index == firstDelivery || revision == 18 && len(probe.requests) == 1 {
+		if pin.delivered {
 			id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision)))
 			probe.requests = append(probe.requests, id.String())
 		}
