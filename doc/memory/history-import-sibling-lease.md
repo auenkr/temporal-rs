@@ -4,4 +4,19 @@ M2 `8c47d4de2` predates both lines. They diverge at `b601dc86d`: do not replace 
 
 Prior sibling coverage published once after sequential swaps. Prior concurrent publication had no sibling ancestry. In the existing sibling window, after v21 continuation replay, hold the first finalization inside its execution insert. Require a second independent client to send the same token while both results are outstanding, no execution or current row is visible and seven physical nodes are unchanged. Release the insert, require empty OK and exact duplicate AlreadyExists, then check the current row and node digest and retain cold reads of root, v11 and v21 on the other implementation.
 
-Pending Actions. This exercises absent-to-current publication, not replacement of a different current run, a third fork, or live Ringpop discovery. The outbound payload and SQL gate prove overlap, not the exact instant of the second server lookup.
+Actions `52162861164` passed at `49bfed96089939cfd88407f0d7fc3c27adc5cb99`. All four jobs logged a nil winner error, `AlreadyExists: duplicate task, completing it`, unchanged seven nodes and the cold middle branch `(3,v1),(5,v11)` at lines 639, 648 and 688.
+
+| Owner pair | Job |
+| --- | --- |
+| Go → Go | 161299639316 |
+| Go → Rust | 161299639683 |
+| Rust → Go | 161299639739 |
+| Rust → Rust | 161299639842 |
+
+This exercises absent-to-current publication, not replacement of a different current run, a third fork, or live Ringpop discovery. The outbound payload and SQL gate prove overlap, not the exact instant of the second server lookup.
+
+M2: with `d64523b3d` and one lease recheck present, take `49bfed960` for the fixture. Three-fork `78313a4e1` inserts its staging block immediately before finalization and a separate workflow invocation above the sibling case. Preserve both: set `SIBLING_LEASE_IMPORT=true` only on the ordinary sibling invocation, never on `THIRD_FORK_IMPORT=true` (which also sets `SIBLING_IMPORT=true`). Keep the third fork on the ordinary commit path. Its bound change `719dd6891` is separate from the lease recheck. This run did not test the combined tree.
+
+## Combined matrix (pending Actions)
+
+Base `6a887d725` includes the verified third fork, not pending stale-token work. `b729cd078` is the sole copy of `f7e1c24ea`. The combined fixture explicitly disables the opposite selector for each invocation and rejects a lease race on the third fork. Require the seven-node concurrent result and cold v11 read separately from the eight-node ordinary publication, four cold branches and `6|31|31` execution/current check.
