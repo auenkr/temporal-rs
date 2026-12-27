@@ -108,7 +108,10 @@ func mutableWait(ctx context.Context, ns string, execution *commonpb.WorkflowExe
 	token := []byte("wrong-branch")
 	_, getErr := history.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution, VersionHistoryItem: bad, CurrentBranchToken: token})
 	_, pollErr := history.PollMutableState(ctx, &historyservice.PollMutableStateRequest{NamespaceId: ns, Execution: execution, VersionHistoryItem: bad, CurrentBranchToken: token})
-	want := servererror.NewCurrentBranchChanged(base.CurrentBranchToken, token, nil, nil)
+	want, ok := servererror.NewCurrentBranchChanged(base.CurrentBranchToken, token, nil, nil).(*servererror.CurrentBranchChanged)
+	if !ok {
+		return nil, fmt.Errorf("pinned Go returned an unexpected branch error type")
+	}
 	if transitions := base.GetTransitionHistory(); len(transitions) > 0 {
 		want.CurrentVersionedTransition = transitions[len(transitions)-1]
 	}
