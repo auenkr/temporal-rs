@@ -1462,3 +1462,45 @@ Keep scheduler_unlimited as the default control. No extra sleep, retry,
 backoff reset or health change is used. Zero delay is for this single-host
 fixture with ownership caching disabled and no in-flight calls to drain.
 It relies on a pool sweep during absence and is not a production default.
+
+### Default reconnect across five paired outages
+
+Actions 52076082960 (evals artifact 17964757596), tested commit
+`e8a9d972b9c9ff89ef3499579d5e3009fbe834bd`, finished red. The fixed
+`scheduler_timing` sample alternated owner order with fresh processes and
+Postgres databases, Go peers, default scheduler config and 31s down per
+sample. No readiness change, caller retry or replacement sample. Times in
+ms from History launch, rounded to nearest ms. Each sequence is one public
+replay and shows all internal CreateSchedule attempts in order (U means
+Unavailable, O means OK). Only O alone passes.
+
+|Pair|Owner|Healthy and joined|Public replay|First invoke|TCP connected|Attempts|
+|---|---|---:|---:|---:|---:|---|
+|1|Go|5316|5354|5354|4328|O|
+|1|Rust|5312|5350|5352|5598|UUUO|
+|2|Rust|5311|5349|5350|7888|UUUU|
+|2|Go|5312|5350|5351|6495|UUUU|
+|3|Go|5312|5351|5352|4362|O|
+|3|Rust|5309|5346|5348|5375|UO|
+|4|Rust|5310|5346|5346|5347|UO|
+|4|Go|5314|5353|5353|7015|UUUU|
+|5|Go|5314|5355|5356|5966|UUUU|
+|5|Rust|5314|5352|5353|5346|O|
+
+All three READY first invocations passed. All seven TRANSIENT_FAILURE
+first invocations preceded the successful TCP dial and failed. Rust pair 4
+missed by just 0.351 ms. The existing Frontend attempts recovered three
+Rust calls but each still failed strict acceptance. In Go pairs 2, 4, 5
+and Rust pair 2 the public call failed and fallback DeleteSchedule did
+not establish cleanup. Passive observation captured the later dial without
+reissuing replay. These disposable samples cannot certify settled deletion
+for those four cases. Both owners reproduce the cached channel race.
+Five pairs cannot establish relative failure rates.
+
+Use pair-N/{go,rust}-events.json for raw nanoseconds. Ignore the four
+positive last-refusal entries in this run's timing.md. The initial filter
+also matched public-result text echoing an earlier refusal. For example,
+Go pair 2 last actually refused at -3086 ms, then reported the cached
+error at +5637 ms. The follow-up restricts this field to dial events.
+Connection, invoke and verdict fields use independent filters. No samples
+were repeated to regenerate the report.

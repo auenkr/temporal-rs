@@ -39,7 +39,7 @@ def sample(pair, folder, side):
     ready, = [t for t, msg in events if msg.startswith('healthy ')]
     public, = [t for t, msg in events if msg == 'public-create']
     connected = min(t for t, msg in events if t >= launch and msg == 'dial <nil>')
-    refused = max(t for t, msg in events if stop - 1_000_000_000 <= t < connected and 'connection refused' in msg)
+    refused = max(t for t, msg in events if stop - 1_000_000_000 <= t < connected and msg.startswith('dial ') and 'connection refused' in msg)
     creates = [(t, msg.split()[1:3]) for t, msg in events if msg.endswith('/CreateSchedule')]
     first, (channel, state) = creates[1]
     calls = (folder / 'history-peers' / side / 'calls.jsonl').read_text().splitlines()
