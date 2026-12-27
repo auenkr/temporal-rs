@@ -251,6 +251,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         shared.metrics.clone(),
     );
     let handler = HistoryHandler {
+        non_user_lock_timeout: keys::HISTORY_CACHE_NON_USER_CONTEXT_LOCK_TIMEOUT
+            .get(dynamic)
+            .get()
+            .to_std(),
         deep,
         grpc_health: Box::new(move || {
             let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());

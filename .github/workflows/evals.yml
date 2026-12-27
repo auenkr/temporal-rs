@@ -338,6 +338,7 @@ jobs:
         if: inputs.scenario == 'scheduler_to_workflow_drain'
         run: |
           test -z "$(gofmt -l evals/internal/scenarios/scheduler_{sentinel,termination_race}.go)"
+          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{workflow/cache,handler}.rs rust/crates/temporal-server/src/services/history.rs
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/{callback,nexus_completion,scheduler},workflow/mutable_state/{scheduler,chasm,callbacks/mutation}}.rs rust/crates/temporal-server/src/services/history/transfer.rs rust/crates/temporal-chasm/src/scheduler/completion.rs
       - name: Check reverse migration formatting
         if: inputs.scenario == 'scheduler_to_workflow' || inputs.scenario == 'scheduler_to_workflow_cross' || inputs.scenario == 'scheduler_to_workflow_active' || inputs.scenario == 'scheduler_to_workflow_drain'

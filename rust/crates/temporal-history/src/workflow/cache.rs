@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use temporal_common::cache::{Lru, Options};
 use temporal_common::clock::{RealTimeSource, TimeSource};
+use temporal_common::error::ServiceError;
+use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 
 use crate::shard::ShardContext;
 use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
@@ -21,6 +23,10 @@ use super::mutable_state::{MutableState, Settings, TransactionPolicy};
 use super::update::{LimitsFn, Registry, StoredUpdates};
 use crate::error::{Error, Result};
 use crate::tasks::WorkflowKey;
+
+tokio::task_local! {
+    pub(crate) static LOCK_TIMEOUT: Option<std::time::Duration>;
+}
 
 #[derive(Default)]
 struct Context {
@@ -183,7 +189,17 @@ impl Cache {
             entries: self.entries.clone(),
             key: identity.clone(),
         };
-        let permit = entry.lock.acquire(priority, 1).await?;
+        let acquire = entry.lock.acquire(priority, 1);
+        let permit = match LOCK_TIMEOUT.try_with(|timeout| *timeout).ok().flatten() {
+            Some(timeout) => tokio::time::timeout(timeout, acquire).await.map_err(|_| {
+                ServiceError::resource_exhausted(
+                    ResourceExhaustedCause::BusyWorkflow,
+                    ResourceExhaustedScope::Namespace,
+                    "Workflow is busy.",
+                )
+            })??,
+            None => acquire.await?,
+        };
         let context =
             std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
         let (archetype_id, key) = identity;
