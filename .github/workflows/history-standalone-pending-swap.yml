@@ -1,0 +1,11 @@
+name: Standalone pending dispatch across History replacement
+on:
+  push:
+    branches: [t3/history-standalone-pending-swap]
+permissions:
+  contents: read
+jobs:
+  pending:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_pending_swap

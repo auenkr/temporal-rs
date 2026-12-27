@@ -1,0 +1,179 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	tokenpb "go.temporal.io/server/api/token/v1"
+	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+func HistoryStandalonePendingSwap(original string) Scenario {
+	return Scenario{Name: "history_standalone_pending_swap", Once: true, Run: func(ctx context.Context, env *Env) error {
+		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		api := wf.NewWorkflowServiceClient(conn)
+		_, err = chainSQL(ctx, "", `CREATE TABLE pending_attempt_audit(seq bigserial PRIMARY KEY, activity text, run bytea, attempt bytea);
+CREATE FUNCTION capture_pending_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='INSERT' OR NEW.data IS DISTINCT FROM OLD.data THEN
+  INSERT INTO pending_attempt_audit(activity,run,attempt) VALUES(NEW.workflow_id,NEW.run_id,NEW.data);
+ END IF;
+ RETURN NEW;
+END; $$;
+CREATE TRIGGER pending_attempt AFTER INSERT OR UPDATE ON chasm_node_maps FOR EACH ROW
+WHEN (NEW.workflow_id LIKE 'pending-swap-%' AND NEW.chasm_path=convert_to('LastAttempt','UTF8')) EXECUTE FUNCTION capture_pending_attempt();`)
+		if err != nil {
+			return err
+		}
+		from := original
+		for _, to := range []string{original, cluster.Go, original} {
+			if err := pendingSwapCase(ctx, env, api, from, to); err != nil {
+				return fmt.Errorf("pending %s -> %s: %w", from, to, err)
+			}
+			from = to
+		}
+		return nil
+	}}
+}
+
+func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, from, to string) error {
+	id := "pending-swap-" + uuid.NewString()
+	queue := &taskqueuepb.TaskQueue{Name: id}
+	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(id)}}}
+	start, err := api.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
+		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "pending-submitter",
+		TaskQueue: queue, ActivityType: &commonpb.ActivityType{Name: "pending"}, Input: input,
+		StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
+	})
+	if err != nil || !start.GetStarted() || start.GetRunId() == "" || start.GetEagerActivityTask() != nil {
+		return fmt.Errorf("start %v: %v", start, err)
+	}
+	query := &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: start.GetRunId(), IncludeOutcome: true}
+	if err := wantStoredTask(ctx, queue.Name); err != nil {
+		return fmt.Errorf("Matching backlog: %w", err)
+	}
+	before, err := api.DescribeActivityExecution(ctx, query)
+	if err != nil || !pendingScheduled(before, query) {
+		return fmt.Errorf("not scheduled before replacement %v: %v", before, err)
+	}
+	previous := env.Cluster.PIDs()
+	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+		return err
+	}
+	current := env.Cluster.PIDs()
+	for _, service := range []string{"history", "frontend", "matching", "worker"} {
+		if previous[service] <= 0 || current[service] <= 0 || (current[service] != previous[service]) != (service == "history") {
+			return fmt.Errorf("unexpected replacement %v -> %v", previous, current)
+		}
+	}
+	var after *wf.DescribeActivityExecutionResponse
+	if err := eventually(ctx, 15*time.Second, func() error {
+		var probeErr error
+		after, probeErr = api.DescribeActivityExecution(ctx, query)
+		return probeErr
+	}); err != nil {
+		return err
+	}
+	if !pendingScheduled(after, query) || !proto.Equal(before.GetInfo().GetScheduleTime(), after.GetInfo().GetScheduleTime()) {
+		return fmt.Errorf("scheduled state changed %v -> %v", before, after)
+	}
+	fmt.Printf("pending %s->%s run=%s stored=1 history=%d->%d scheduled=true\n", from, to, query.RunId, previous["history"], current["history"])
+	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
+	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	task, err := api.PollActivityTaskQueue(pollCtx, poll)
+	cancel()
+	if err != nil || task.GetActivityId() != id || task.GetActivityRunId() != query.RunId || task.GetAttempt() != 1 || task.GetStartedTime() == nil || !proto.Equal(task.GetInput(), input) {
+		return fmt.Errorf("pickup %v: %v", task, err)
+	}
+	var token tokenpb.Task
+	if err := proto.Unmarshal(task.GetTaskToken(), &token); err != nil || len(token.GetComponentRef()) == 0 || token.GetActivityAttemptStamp() != 1 || token.GetActivityId() != id {
+		return fmt.Errorf("invalid poll token: %v", err)
+	}
+	started, err := api.DescribeActivityExecution(ctx, query)
+	if err != nil || started.GetInfo().GetRunState() != enumspb.PENDING_ACTIVITY_STATE_STARTED || !proto.Equal(started.GetInfo().GetLastStartedTime(), task.GetStartedTime()) || started.GetInfo().GetLastWorkerIdentity() != poll.Identity {
+		return fmt.Errorf("pickup state %v: %v", started, err)
+	}
+	duplicateCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	duplicate, duplicateErr := api.PollActivityTaskQueue(duplicateCtx, &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "second-worker"})
+	stop()
+	if ctx.Err() != nil || len(duplicate.GetTaskToken()) != 0 || (duplicateErr != nil && status.Code(duplicateErr) != codes.DeadlineExceeded) {
+		return fmt.Errorf("second poll %v: %v", duplicate, duplicateErr)
+	}
+	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("finished-" + id)}}}
+	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
+		return err
+	}
+	closed, err := api.DescribeActivityExecution(ctx, query)
+	if err != nil || closed.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
+		return fmt.Errorf("completion %v: %v", closed, err)
+	}
+	if err := pendingAttemptAudit(ctx, query, task); err != nil {
+		return err
+	}
+	fmt.Printf("pending %s->%s run=%s starts=1 completions=1 duplicate=false result=verified\n", from, to, query.RunId)
+	return nil
+}
+
+func pendingScheduled(saved *wf.DescribeActivityExecutionResponse, query *wf.DescribeActivityExecutionRequest) bool {
+	info := saved.GetInfo()
+	return info.GetRunId() == query.RunId && info.GetActivityId() == query.ActivityId && info.GetScheduleTime() != nil &&
+		info.GetRunState() == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED && info.GetAttempt() == 1 && info.GetLastStartedTime() == nil && !info.GetEagerExecutionAccepted()
+}
+
+func pendingAttemptAudit(ctx context.Context, query *wf.DescribeActivityExecutionRequest, task *wf.PollActivityTaskQueueResponse) error {
+	rows, err := executionRows(ctx, "", query.ActivityId, query.RunId, `SELECT encode(attempt,'hex') FROM pending_attempt_audit WHERE activity=:'wid' AND run=uuid_send(:'rid'::uuid) ORDER BY seq;`)
+	if err != nil {
+		return err
+	}
+	changes := strings.Fields(rows)
+	if len(changes) != 3 {
+		return fmt.Errorf("expected scheduled, started and completed attempt writes, got %d", len(changes))
+	}
+	var requestID string
+	for index, encoded := range changes {
+		data, err := hex.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+		var attempt activitypb.ActivityAttemptState
+		if err := proto.Unmarshal(data, &attempt); err != nil {
+			return err
+		}
+		if attempt.GetCount() != 1 || attempt.GetStamp() != 1 || (attempt.GetCompleteTime() != nil) != (index == 2) {
+			return fmt.Errorf("unexpected attempt change %d: %v", index, &attempt)
+		}
+		if index == 0 {
+			if attempt.GetStartedTime() != nil || attempt.GetStartedStamp() != 0 || attempt.GetStartRequestId() != "" {
+				return fmt.Errorf("started before poll: %v", &attempt)
+			}
+			continue
+		}
+		if index == 1 {
+			requestID = attempt.GetStartRequestId()
+		}
+		if requestID == "" || attempt.GetStartRequestId() != requestID || attempt.GetStartedStamp() != 1 || !proto.Equal(attempt.GetStartedTime(), task.GetStartedTime()) {
+			return fmt.Errorf("pickup changed at %d: %v", index, &attempt)
+		}
+	}
+	return nil
+}
