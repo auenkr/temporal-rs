@@ -440,6 +440,9 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_direct_reapply" {
+		return directHistoryReapply(ctx, active, name)
+	}
 	if os.Getenv("NATIVE_STREAM") == "true" {
 		return nativeStream(ctx, active, standby, name)
 	}
