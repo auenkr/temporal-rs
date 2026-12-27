@@ -87,8 +87,17 @@ func TestHistoryImport(t *testing.T) {
 	}
 	host := connect(first)
 	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
-		result, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}})
+		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}}
+		result, err := host.GetWorkflowExecutionRawHistory(ctx, query)
 		check(err)
+		for len(result.Response.NextPageToken) != 0 {
+			query.Request.NextPageToken = result.Response.NextPageToken
+			page, err := host.GetWorkflowExecutionRawHistory(ctx, query)
+			check(err)
+			result.Response.HistoryBatches = append(result.Response.HistoryBatches, page.Response.HistoryBatches...)
+			result.Response.HistoryNodeIds = append(result.Response.HistoryNodeIds, page.Response.HistoryNodeIds...)
+			result.Response.NextPageToken = page.Response.NextPageToken
+		}
 		return result.Response
 	}
 	raw := read(source)
@@ -341,33 +350,50 @@ func TestHistoryImport(t *testing.T) {
 	older := compete(11)
 	newer := compete(71)
 	target, request.Execution = primary, primary
-	for _, version := range []int64{61, 81} {
+	versions = append(versions, 41, 51)
+	for _, version := range []int64{61, 81, 101} {
+		var late []byte
+		if version == 101 {
+			late = stage(91, 3, true)
+		}
 		token := stage(version, 3, true)
 		swap(second)
 		commit(token)
+		if late != nil {
+			commit(late)
+			versions = append(versions, 91)
+		}
 		swap(first)
 		retry(token, codes.OK, "")
 		if version == 61 {
 			currentRun(newer, 71)
 			verify("1|9")
-		} else {
+		} else if version == 81 {
 			currentRun(primary, 81)
 			verify("1|10")
+		} else {
+			currentRun(primary, 101)
+			verify("1|12")
 		}
 		for index, run := range []*commonpb.WorkflowExecution{primary, older, newer} {
 			page := read(run)
 			items := page.VersionHistory.Items
 			if len(page.HistoryBatches) != 2 || items[len(items)-1].Version != []int64{version, 11, 71}[index] {
-				t.Fatalf("compete %d run=%s history=%v", version, run.RunId, items)
+				t.Fatalf("compete %d run=%s nodes=%v history=%v", version, run.RunId, page.HistoryNodeIds, items)
 			}
 		}
 		versions = append(versions, version)
-		for _, previous := range append(versions, 41, 51) {
+		for _, previous := range versions {
 			page, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: primary, StartEventId: 3, StartEventVersion: previous, EndEventId: 3, EndEventVersion: previous, MaximumPageSize: 100}})
 			check(err)
-			got := &historypb.History{}
+			if len(page.Response.HistoryBatches) != 1 {
+				t.Fatalf("missing branch %d after %d", previous, version)
+			}
+			got, expected := &historypb.History{}, &historypb.History{}
 			check(proto.Unmarshal(page.Response.HistoryBatches[0].Data, got))
-			if len(got.Events) != 1 || got.Events[0].Version != previous || got.Events[0].EventId != 3 {
+			check(proto.Unmarshal(raw.HistoryBatches[1].Data, expected))
+			expected.Events[0].Version = previous
+			if !proto.Equal(got, expected) {
 				t.Fatalf("lost branch %d after %d: %v", previous, version, got)
 			}
 		}

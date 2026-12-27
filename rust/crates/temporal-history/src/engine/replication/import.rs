@@ -83,7 +83,10 @@ impl WorkflowApi {
         commit: bool,
     ) -> Result<(Lease, Option<Lease>, bool)> {
         let shard = self.shard()?;
-        let acquire = |id| self.cache.acquire(id, workflow_archetype_id(), Priority::High);
+        let acquire = |id| {
+            self.cache
+                .acquire(id, workflow_archetype_id(), Priority::High)
+        };
         if !commit {
             return Ok((acquire(key.clone()).await?, None, false));
         }
@@ -216,7 +219,9 @@ impl WorkflowApi {
         if batches.is_empty() {
             if !token.exists && record.is_some() {
                 if is_current {
-                    return Err(ServiceError::already_exists("duplicate task, completing it").into());
+                    return Err(
+                        ServiceError::already_exists("duplicate task, completing it").into(),
+                    );
                 }
                 if let Some(prior) = incumbent.as_mut()
                     && !wins(&state, prior.state().expect("loaded"))?
@@ -281,8 +286,10 @@ impl WorkflowApi {
                         if let Some(prior) = incumbent.as_mut() {
                             let old = prior.state().expect("loaded");
                             if wins(&state, old)? {
-                                let (change, events) = old
-                                    .close_transaction_as_mutation(TransactionPolicy::Passive, None)?;
+                                let (change, events) = old.close_transaction_as_mutation(
+                                    TransactionPolicy::Passive,
+                                    None,
+                                )?;
                                 if !events.is_empty() {
                                     return Err(Error::internal("unexpected competing run events"));
                                 }
@@ -447,7 +454,10 @@ fn wins(incoming: &MutableState, current: &MutableState) -> Result<bool> {
         return Err(Error::NotPorted("import competing running executions"));
     }
     let clock = |state: &MutableState| -> Result<(i64, i64)> {
-        Ok((state.close_version()?, state.execution_info().last_running_clock))
+        Ok((
+            state.close_version()?,
+            state.execution_info().last_running_clock,
+        ))
     };
     Ok(clock(incoming)? > clock(current)?)
 }
