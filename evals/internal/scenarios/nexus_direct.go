@@ -50,7 +50,7 @@ func NexusDirect() Scenario {
 			return err
 		}
 		defer conn.Close()
-		if err := directStandalone(ctx, env, id, operationpb.NewNexusOperationServiceClient(conn)); err != nil {
+		if err := directStandalone(ctx, env, id, operationpb.NewNexusOperationServiceClient(conn), historyservice.NewHistoryServiceClient(conn)); err != nil {
 			return err
 		}
 		client := historyservice.NewHistoryServiceClient(conn)
@@ -143,14 +143,14 @@ func NexusDirect() Scenario {
 	}}
 }
 
-func directStandalone(ctx context.Context, env *Env, ns string, client operationpb.NexusOperationServiceClient) error {
+func directStandalone(ctx context.Context, env *Env, ns string, client operationpb.NexusOperationServiceClient, system historyservice.HistoryServiceClient) error {
 	id := uuid.NewString()
 	queue := "standalone-" + id
 	worker, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
 	if err != nil {
 		return err
 	}
-	var run, endpoint string
+	var run, endpoint, token string
 	err = func() error {
 		defer worker.Stop()
 		list, err := env.Client.OperatorService().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{Name: queue})
@@ -194,10 +194,39 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 		if err != nil || poll.GetFrontendResponse().GetOperationToken() != "async-token" || poll.GetFrontendResponse().GetRunId() != run {
 			return fmt.Errorf("standalone poll: %v", err)
 		}
+		token = poll.GetFrontendResponse().GetOperationToken()
 		return nil
 	}()
 	if err != nil {
 		return err
+	}
+	// The worker endpoint and the system registry are different dispatch paths.
+	// Probe both registry lookups with the actual token while the operation is open.
+	key := nexusSyncKey{ns: ns, id: id, run: run}
+	before, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	for _, target := range []struct{ service, operation, message string }{
+		{"completion", "capture", "handler error (NOT_FOUND): service completion not found"},
+		{workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName, "SignalWithStartWorkflowExecution", "handler error (NOT_IMPLEMENTED): not implemented"},
+	} {
+		for range 2 {
+			_, err := system.CancelNexusOperation(ctx, &historyservice.CancelNexusOperationRequest{
+				NamespaceId: ns, ShardId: common.WorkflowIDToHistoryShard(ns, id, 4),
+				Request: &nexuspb.CancelOperationRequest{Service: target.service, Operation: target.operation, OperationToken: token},
+			})
+			if status.Code(err) != codes.Unknown || status.Convert(err).Message() != target.message {
+				return fmt.Errorf("system cancellation for %s: %v", target.operation, err)
+			}
+			after, err := key.read(ctx)
+			if err != nil {
+				return err
+			}
+			if after.raw != before.raw {
+				return fmt.Errorf("system cancellation mutated the outstanding operation")
+			}
+		}
 	}
 	cancel := &operationpb.RequestCancelNexusOperationRequest{NamespaceId: ns, FrontendRequest: &workflowservice.RequestCancelNexusOperationExecutionRequest{
 		Namespace: env.Namespace, OperationId: id, RunId: run, RequestId: "cancel-control", Reason: cancelReason,
@@ -215,7 +244,26 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 	if err := answerCancel(ctx, env, id, 1, false); err != nil {
 		return err
 	}
-	return persistedCancellation(ctx, ns, id, run, endpoint)
+	if err := persistedCancellation(ctx, ns, id, run, endpoint); err != nil {
+		return err
+	}
+	accepted, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	cancel.FrontendRequest.RequestId = "cancel-control"
+	cancel.FrontendRequest.RunId = ""
+	if _, err := client.RequestCancelNexusOperation(ctx, cancel); err != nil {
+		return fmt.Errorf("replay accepted cancellation: %w", err)
+	}
+	replayed, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	if replayed.raw != accepted.raw {
+		return fmt.Errorf("accepted cancellation replay changed persisted state")
+	}
+	return nil
 }
 
 func persistedCancellation(ctx context.Context, ns, id, run, endpoint string) error {
