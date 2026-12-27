@@ -240,5 +240,13 @@ func SchedulerOnce(name string) []Scenario {
 		return recorded(ctx, total)
 	}
 	observe := func() { observeScheduler(ns, id, run, fire, period) }
+	if unlimited && os.Getenv("SCHEDULER_DELETE_LOSS") == "true" {
+		return []Scenario{{Name: "scheduler_delete_loss", Once: true, Run: func(ctx context.Context, env *Env) error {
+			if err := create(ctx, env); err != nil {
+				return err
+			}
+			return schedulerDeleteLoss(ctx, env.Namespace, ns, id, run, fire.Add(period), recorded)
+		}}}
+	}
 	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveScheduler: observe}}
 }

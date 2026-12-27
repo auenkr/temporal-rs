@@ -7,6 +7,44 @@ import subprocess
 import sys
 import traceback
 
+def delete_loss(folder):
+    folder.mkdir()
+    outcomes = {}
+    for side in ('go', 'rust'):
+        try:
+            outcomes[side] = sample(1, folder, side)
+        except Exception:
+            traceback.print_exc()
+    print('delete loss outcomes', outcomes, flush=True)
+    (folder / 'comparison.json').write_text(json.dumps(outcomes, indent=2))
+    assert len(outcomes) == 2 and outcomes['go'] == outcomes['rust']
+
+
+def delete_result(folder, side, label, console, returncode):
+    text = console.read_text()
+    print(side, text[-3000:], flush=True)
+    assert returncode == 0 and text.count('delete-loss upstream=OK committed=true') == 1
+    assert text.count('closed=true actions=1 targets=1') == 1
+    replay, = re.findall(r'delete-loss client=Unavailable replay=(\w+)', text)
+    assert replay in ('OK', 'NotFound', 'FailedPrecondition')
+    run = json.loads((folder / (label + '.json')).read_text())
+    peers = folder / 'history-peers' / side
+    proof = json.loads((peers / 'scheduler_delete_loss' / 'history-baseline' / side / 'target.json').read_text())
+    assert proof['commit'] == run['commit'] == os.environ['GITHUB_SHA']
+    assert proof['listener']['address'] == '127.0.0.1:7234'
+    for name in ('frontend', 'history', 'worker', 'matching'):
+        assert proof['services'][name]['impl'] == (side if name == 'history' else 'go')
+        assert proof['services'][name]['pid'] == run['services'][name]['pid']
+    calls = [c for c in map(json.loads, (peers / 'calls.jsonl').read_text().splitlines())
+             if c['method'].endswith('/DeleteSchedule')]
+    print(side, calls, flush=True)
+    assert len(calls) == 2 and calls[0]['code'] == 'OK'
+    assert all(c['scenario'] == 'scheduler_delete_loss' and c['caller'] == 'frontend'
+               and c['peer'] == '127.0.0.1:7234' for c in calls)
+    return dict(client='Unavailable', replay=replay, history=[c['code'] for c in calls],
+                closed=True, actions=1, targets=1)
+
+
 def cleanup_report(folder, side, events, calls, launch, connected, returncode):
     from datetime import datetime, timedelta
     submitted = [t for t, msg in events if msg == 'public-delete']
@@ -58,6 +96,8 @@ def sample(pair, folder, side):
         result = subprocess.run(['../bin/evals', 'run', '-label', label, '-iterations', '1',
                                  '-out', folder / (label + '.json'), '-logs', logs],
                                 env=env, stdout=out, stderr=subprocess.STDOUT)
+    if os.getenv("SCHEDULER_DELETE_LOSS") == "true":
+        return delete_result(folder, side, label, console, result.returncode)
     if os.getenv("SCHEDULER_CLEANUP_OBSERVE") == "true" or (os.getenv("SCHEDULER_DURABLE") == "true" and "public-result connection error" in console.read_text()):
         snapshots = [json.loads(line[8:]) for line in console.read_text().splitlines() if line.startswith("durable ")]
         (folder / f"{side}-durable.json").write_text(json.dumps(snapshots, indent=2))
@@ -102,6 +142,9 @@ if __name__ == "__main__":
     assert os.environ["DYNAMIC_CONFIG"] == "config/scheduler-create.yaml"
     assert os.environ["HISTORY_TRACE"] == "true" and os.environ["EVALS_SCENARIO"] == "scheduler_unlimited"
     root = Path(os.environ["RESULTS"])
+    if os.getenv("SCHEDULER_DELETE_LOSS") == "true":
+        delete_loss(root / "delete-loss")
+        sys.exit(0)
     failed = False
     for pair in range(1, 6):
         folder = root / f'pair-{pair}'
