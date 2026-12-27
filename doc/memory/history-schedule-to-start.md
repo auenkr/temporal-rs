@@ -68,6 +68,15 @@ the expiry duration `wait` collided with the fresh poll context. Rename
 only the duration to `expiryWait`; no assertion or time limit changed.
 Neither direction reached the comparison in that run.
 
+`52133891984` Go job `161206885189` found logical=1 physical=0 before
+replacement. The fixture compared physical visibility to the unrounded
+logical deadline. Pinned `go/service/history/shard/task_key_generator.go:76`
+and `rust/crates/temporal-history/src/shard/keys.rs:108` both add one
+millisecond then truncate to milliseconds for a future scheduled key.
+Require that exact physical timestamp (even on a millisecond boundary),
+the original logical timestamp, stamp, task type, run, activity ID and
+archetype. This corrects the selector, not production timer behavior.
+
 Separate `t3/history-schedule-to-start-swap` fixture: keep Go
 peers alive, stop only History while Scheduled, and decode the root logical
 timer and the matching physical `TimerTaskInfo` from PostgreSQL while stopped.

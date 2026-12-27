@@ -46,13 +46,17 @@ func checkPickupTimers(ctx context.Context, cell *restoreCluster, query *wf.Desc
 		return err
 	}
 	physical := 0
+	physicalDue := due.Add(time.Millisecond).Truncate(time.Millisecond)
 	for _, row := range strings.Fields(rows) {
 		blob, err := hex.DecodeString(row)
 		var task persistence.TimerTaskInfo
 		if err != nil || proto.Unmarshal(blob, &task) != nil {
 			return fmt.Errorf("invalid persisted timer")
 		}
-		if task.GetTaskType() == serverenums.TASK_TYPE_CHASM_PURE && task.GetRunId() == query.RunId && task.GetWorkflowId() == query.ActivityId && task.GetVisibilityTime().AsTime().Equal(due) && task.GetChasmTaskInfo().GetArchetypeId() == chasm.GenerateTypeID("activity.activity") {
+		if task.GetTaskType() == serverenums.TASK_TYPE_CHASM_PURE && task.GetRunId() == query.RunId && task.GetWorkflowId() == query.ActivityId && task.GetChasmTaskInfo().GetArchetypeId() == chasm.GenerateTypeID("activity.activity") {
+			if !task.GetVisibilityTime().AsTime().Equal(physicalDue) {
+				return fmt.Errorf("pickup physical deadline drift=%s", task.GetVisibilityTime().AsTime().Sub(physicalDue))
+			}
 			physical++
 		}
 	}
