@@ -268,24 +268,42 @@ func TestHistoryImport(t *testing.T) {
 		check(servers.SwapHistory(ctx, impl))
 		host = connect(impl)
 	}
-	probe := func(label string, token []byte) {
+	currentRun := func(run *commonpb.WorkflowExecution, version int64) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT run_id=uuid_send(:'rid'::uuid),last_write_version FROM current_executions WHERE workflow_id=:'wid';`)
+		output, err := cmd.CombinedOutput()
+		check(err)
+		if strings.TrimSpace(string(output)) != fmt.Sprintf("t|%d", version) {
+			t.Fatalf("wrong current run: expected %s version %d, got %s", run.RunId, version, output)
+		}
+	}
+	retry := func(token []byte, code codes.Code, message string) {
+		t.Helper()
+		before := stored()
 		request.Token, request.HistoryBatches = token, nil
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		_, err := host.ImportWorkflowExecution(attempt, request)
-		t.Logf("probe %s: %v SQL=%s", label, err, stored())
+		if status.Code(err) != code || status.Convert(err).Message() != message || stored() != before {
+			t.Fatalf("retry: %v before=%s after=%s", err, before, stored())
+		}
 	}
 	left := stage(41, 3, true)
 	right := stage(51, 3, true)
 	swap(second)
 	commit(left)
-	before = stored()
-	probe("stale", right)
+	const stale = "lockAndCheckExecution failed. DBRecordVersion expected: 5, actually 6."
+	retry(right, codes.Unavailable, stale)
+	currentRun(target, 41)
 	swap(first)
-	probe("stale-retry", right)
-	if stored() == before {
-		commit(stage(51, 3, true))
-	}
+	retry(right, codes.Unavailable, stale)
+	verify("1|7")
+	currentRun(target, 41)
+	commit(stage(51, 3, true))
+	currentRun(target, 51)
+	verify("1|8")
 	primary := target
 	compete := func(version int64) *commonpb.WorkflowExecution {
 		target = &commonpb.WorkflowExecution{WorkflowId: primary.WorkflowId, RunId: uuid.NewString()}
@@ -310,7 +328,14 @@ func TestHistoryImport(t *testing.T) {
 		commit(request.Token)
 		verify("1|2")
 		swap(first)
-		probe(fmt.Sprintf("create-retry-%d", version), request.Token)
+		if version == 11 {
+			retry(request.Token, codes.OK, "")
+			currentRun(primary, 51)
+		} else {
+			retry(request.Token, codes.AlreadyExists, "duplicate task, completing it")
+			currentRun(target, version)
+		}
+		verify("1|2")
 		return target
 	}
 	older := compete(11)
@@ -321,8 +346,31 @@ func TestHistoryImport(t *testing.T) {
 		swap(second)
 		commit(token)
 		swap(first)
-		for _, run := range []*commonpb.WorkflowExecution{primary, older, newer} {
-			t.Logf("compete %d run=%s history=%v", version, run.RunId, read(run).VersionHistory.Items)
+		retry(token, codes.OK, "")
+		if version == 61 {
+			currentRun(newer, 71)
+			verify("1|9")
+		} else {
+			currentRun(primary, 81)
+			verify("1|10")
 		}
+		for index, run := range []*commonpb.WorkflowExecution{primary, older, newer} {
+			page := read(run)
+			items := page.VersionHistory.Items
+			if len(page.HistoryBatches) != 2 || items[len(items)-1].Version != []int64{version, 11, 71}[index] {
+				t.Fatalf("compete %d run=%s history=%v", version, run.RunId, items)
+			}
+		}
+		versions = append(versions, version)
+		for _, previous := range append(versions, 41, 51) {
+			page, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: primary, StartEventId: 3, StartEventVersion: previous, EndEventId: 3, EndEventVersion: previous, MaximumPageSize: 100}})
+			check(err)
+			got := &historypb.History{}
+			check(proto.Unmarshal(page.Response.HistoryBatches[0].Data, got))
+			if len(got.Events) != 1 || got.Events[0].Version != previous || got.Events[0].EventId != 3 {
+				t.Fatalf("lost branch %d after %d: %v", previous, version, got)
+			}
+		}
+		t.Logf("compete %s -> %s version=%d SQL=%s", first, second, version, stored())
 	}
 }

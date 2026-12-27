@@ -76,6 +76,42 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
 }
 
 impl WorkflowApi {
+    async fn lock_import(
+        &self,
+        key: &WorkflowKey,
+        lookup: &WorkflowKeyRequest,
+        commit: bool,
+    ) -> Result<(Lease, Option<Lease>, bool)> {
+        let shard = self.shard()?;
+        let acquire = |id| self.cache.acquire(id, workflow_archetype_id(), Priority::High);
+        if !commit {
+            return Ok((acquire(key.clone()).await?, None, false));
+        }
+        let current = match shard.get_current_execution(lookup.clone()).await {
+            Ok(current) => current.run_id,
+            Err(error) if is_not_found(&error) => String::new(),
+            Err(error) => return Err(error),
+        };
+        if current.is_empty() || current == key.run_id {
+            return Ok((acquire(key.clone()).await?, None, current == key.run_id));
+        }
+        let other = WorkflowKey::new(&key.namespace_id, &key.workflow_id, &current);
+        let (target, mut incumbent) = if *key < other {
+            (acquire(key.clone()).await?, acquire(other).await?)
+        } else {
+            let prior = acquire(other).await?;
+            (acquire(key.clone()).await?, prior)
+        };
+        if shard.get_current_execution(lookup.clone()).await?.run_id != current {
+            return Err(Error::unavailable("import current run changed"));
+        }
+        let settings = (self.settings)(&key.namespace_id);
+        if !matches!(incumbent.load(shard, settings).await?, Start::Ready) {
+            return Err(Error::unavailable("import current run needs failover"));
+        }
+        Ok((target, Some(incumbent), false))
+    }
+
     pub async fn import_workflow_execution(
         &self,
         request: api::ImportWorkflowExecutionRequest,
@@ -100,10 +136,6 @@ impl WorkflowApi {
         }
         let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
         let settings = (self.settings)(&key.namespace_id);
-        let mut lease = self
-            .cache
-            .acquire(key.clone(), workflow_archetype_id(), Priority::High)
-            .await?;
         let lookup = WorkflowKeyRequest {
             shard_id: shard.shard_id(),
             namespace_id: key.namespace_id.clone(),
@@ -111,6 +143,9 @@ impl WorkflowApi {
             run_id: key.run_id.clone(),
             archetype_id: workflow_archetype_id(),
         };
+        let (mut lease, mut incumbent, is_current) = self
+            .lock_import(&key, &lookup, request.history_batches.is_empty())
+            .await?;
         let mut record = match shard.get_workflow_execution(lookup.clone()).await {
             Err(error) if is_not_found(&error) => None,
             Err(error) => return Err(error),
@@ -139,7 +174,7 @@ impl WorkflowApi {
         } else {
             serde_json::from_slice(&request.token).map_err(|_| invalid_token())?
         };
-        if token.exists != record.is_some() {
+        if token.exists != record.is_some() && (token.exists || !batches.is_empty()) {
             return Err(invalid_token());
         }
         let mut state = if !request.token.is_empty() {
@@ -179,6 +214,17 @@ impl WorkflowApi {
             Ok(namespace.clone()),
         )?;
         if batches.is_empty() {
+            if !token.exists && record.is_some() {
+                if is_current {
+                    return Err(ServiceError::already_exists("duplicate task, completing it").into());
+                }
+                if let Some(prior) = incumbent.as_mut()
+                    && !wins(&state, prior.state().expect("loaded"))?
+                {
+                    return Ok(Default::default());
+                }
+                return Err(Error::unavailable("import run already exists"));
+            }
             if let Some(mut db) = record {
                 let staged_histories = state
                     .execution_info()
@@ -225,11 +271,27 @@ impl WorkflowApi {
                         }).await?;
                     }
                     std::cmp::Ordering::Greater => {
-                        if db.db_record_version != token.version
-                            || !staged_histories.histories.starts_with(&histories.histories)
-                            || shard.get_current_execution(lookup).await?.run_id != key.run_id
+                        if db.db_record_version == token.version
+                            && !staged_histories.histories.starts_with(&histories.histories)
                         {
-                            return Err(Error::unavailable("import base changed"));
+                            return Err(invalid_token());
+                        }
+                        let mut mode = ConflictResolveWorkflowMode::UpdateCurrent;
+                        let mut mutation = None;
+                        if let Some(prior) = incumbent.as_mut() {
+                            let old = prior.state().expect("loaded");
+                            if wins(&state, old)? {
+                                let (change, events) = old
+                                    .close_transaction_as_mutation(TransactionPolicy::Passive, None)?;
+                                if !events.is_empty() {
+                                    return Err(Error::internal("unexpected competing run events"));
+                                }
+                                mutation = Some(change);
+                            } else {
+                                mode = ConflictResolveWorkflowMode::BypassCurrent;
+                            }
+                        } else if !is_current {
+                            return Err(Error::unavailable("import current run missing"));
                         }
                         state
                             .refresh_tasks(&updates::loader(shard.as_ref()), false)
@@ -242,16 +304,21 @@ impl WorkflowApi {
                                     shard_id: shard.shard_id(),
                                     range_id: 0,
                                     archetype_id: workflow_archetype_id(),
-                                    mode: ConflictResolveWorkflowMode::UpdateCurrent,
+                                    mode,
                                     reset_workflow_snapshot: snapshot,
                                     reset_workflow_events: Vec::new(),
                                     new_workflow_snapshot: None,
                                     new_workflow_events: Vec::new(),
-                                    current_workflow_mutation: None,
+                                    current_workflow_mutation: mutation,
                                     current_workflow_events: Vec::new(),
                                 },
                             )
                             .await?;
+                        if let Some(prior) = incumbent.as_mut()
+                            && mode == ConflictResolveWorkflowMode::UpdateCurrent
+                        {
+                            prior.notify();
+                        }
                     }
                 }
                 lease.install(state)?;
@@ -260,11 +327,26 @@ impl WorkflowApi {
             }
             let events = updates::loader(shard.as_ref());
             state.refresh_tasks(&events, false).await?;
+            let (mode, previous_run_id, previous_last_write_version) = match incumbent.as_mut() {
+                Some(prior) => {
+                    let old = prior.state().expect("loaded");
+                    if wins(&state, old)? {
+                        (
+                            CreateWorkflowMode::UpdateCurrent,
+                            old.workflow_key().run_id,
+                            old.last_write_version()?,
+                        )
+                    } else {
+                        (CreateWorkflowMode::BypassCurrent, String::new(), 0)
+                    }
+                }
+                None => (CreateWorkflowMode::BrandNew, String::new(), 0),
+            };
             lease.install(state)?;
             let write = Write::Create {
-                mode: CreateWorkflowMode::BrandNew,
-                previous_run_id: String::new(),
-                previous_last_write_version: 0,
+                mode,
+                previous_run_id,
+                previous_last_write_version,
                 check_run_already_exists: true,
             };
             lease
@@ -356,6 +438,18 @@ impl WorkflowApi {
         }
         staged(&state, token, true)
     }
+}
+
+fn wins(incoming: &MutableState, current: &MutableState) -> Result<bool> {
+    if incoming.execution_state().state() != State::Completed
+        || current.execution_state().state() != State::Completed
+    {
+        return Err(Error::NotPorted("import competing running executions"));
+    }
+    let clock = |state: &MutableState| -> Result<(i64, i64)> {
+        Ok((state.close_version()?, state.execution_info().last_running_clock))
+    };
+    Ok(clock(incoming)? > clock(current)?)
 }
 
 fn history_size(info: &pb::WorkflowExecutionInfo) -> i64 {

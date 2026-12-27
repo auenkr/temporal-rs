@@ -18,6 +18,9 @@ jobs:
       matrix:
         include:
           - {first: go, second: go}
+          - {first: go, second: rust}
+          - {first: rust, second: go}
+          - {first: rust, second: rust}
     services:
       postgres:
         image: postgres:17.5
