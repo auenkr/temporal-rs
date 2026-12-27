@@ -1,4 +1,4 @@
-name: History displaced Rust source
+name: History displaced Rust source and snapshot replay
 on:
   push:
     paths:
