@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -77,9 +78,10 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
+	concurrent := os.Getenv("CONCURRENT_IMPORT") == "true"
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
-	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	interrupted := concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -88,9 +90,9 @@ func TestHistoryImport(t *testing.T) {
 	}
 	_, err = service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, Reason: "import"})
 	check(err)
-	connect := func(side string) historyservice.HistoryServiceClient {
+	connect := func(side string, extra ...grpc.DialOption) historyservice.HistoryServiceClient {
 		connectedPID := servers.PIDs()["history"]
-		conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		options := append(extra, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			var remote peer.Peer
 			err := invoke(ctx, method, req, reply, cc, append(opts, grpc.Peer(&remote))...)
 			if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7234" {
@@ -99,6 +101,7 @@ func TestHistoryImport(t *testing.T) {
 			t.Log(side, connectedPID, remote.Addr, method, status.Code(err), status.Convert(err).Message())
 			return err
 		}))
+		conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", options...)
 		check(err)
 		t.Cleanup(func() { conn.Close() })
 		return historyservice.NewHistoryServiceClient(conn)
@@ -174,7 +177,7 @@ func TestHistoryImport(t *testing.T) {
 			request.Token = resp.Token
 		}
 		stage(0, 2, true, 4, "0|2")
-		if handlerCrash || lost {
+		if concurrent || handlerCrash || lost {
 			drop := func(rows string, applied bool) {
 				t.Helper()
 				old := bytes.Clone(request.Token)
@@ -231,7 +234,7 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				t.Logf("stored %s", out)
 				return string(out)
 			}
-			if handlerCrash {
+			if concurrent || handlerCrash {
 				stage(2, 4, true, 6, "0|4")
 				request.HistoryBatches = nil
 				original := bytes.Clone(request.Token)
@@ -250,6 +253,95 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 				staged := sql(state)
 				if !strings.HasPrefix(staged, "0|") {
 					t.Fatal(staged)
+				}
+				if concurrent {
+					// Hold the first insert open long enough to observe both outgoing
+					// payloads. No process is stopped until both callers have returned.
+					sql(`CREATE FUNCTION import_overlap() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(827361, 492153);
+  PERFORM pg_sleep(2);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER import_overlap AFTER INSERT ON executions FOR EACH ROW
+WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
+					defer sql(`DROP TRIGGER import_overlap ON executions; DROP FUNCTION import_overlap();`)
+					type result struct {
+						caller int
+						resp   *historyservice.ImportWorkflowExecutionResponse
+						err    error
+					}
+					attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					start := make(chan struct{})
+					results := make(chan result, 2)
+					var sent [2]chan struct{}
+					for i := range sent {
+						sent[i] = make(chan struct{}, 1)
+						client := connect(first, grpc.WithStatsHandler(importSent{sent[i]}))
+						input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+						go func() {
+							<-start
+							resp, err := client.ImportWorkflowExecution(attempt, input)
+							results <- result{i, resp, err}
+						}()
+					}
+					close(start)
+					for _, signal := range sent {
+						select {
+						case <-signal:
+						case <-attempt.Done():
+							t.Fatal(attempt.Err())
+						}
+					}
+					const overlap = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
+					for sql(overlap) != "1" {
+						if attempt.Err() != nil {
+							t.Fatal("no concurrent insert marker")
+						}
+						time.Sleep(25 * time.Millisecond)
+					}
+					verify("0|4")
+					if sql(state) != staged || sql(overlap) != "1" || len(results) != 0 {
+						t.Fatal("both calls must be outstanding during uncommitted insert")
+					}
+					t.Log("both final payloads sent, insert open, zero replies, SQL 0|4")
+					wins := 0
+					for range 2 {
+						r := <-results
+						t.Logf("caller %d: %v", r.caller, r.err)
+						if r.err == nil && r.resp != nil && !r.resp.EventsApplied && len(r.resp.Token) == 0 {
+							wins++
+						} else if r.resp != nil || status.Code(r.err) != codes.AlreadyExists || status.Convert(r.err).Message() != "duplicate task, completing it" {
+							t.Fatalf("unexpected concurrent result %v %v", r.resp, r.err)
+						}
+					}
+					if wins != 1 || sql(state) != "1|"+strings.TrimPrefix(staged, "0|") {
+						t.Fatalf("wins=%d or changed physical history", wins)
+					}
+					verify("1|4")
+					before := snapshot()
+					for index, side := range []string{first, second} {
+						_, err := host.ImportWorkflowExecution(ctx, request)
+						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
+							t.Fatalf("%s replay %v", side, err)
+						}
+						if index == 0 {
+							crash(second)
+						}
+					}
+					got := read(target)
+					if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n1,3,4,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+						t.Fatalf("unexpected state %s nodes %v", before, got.HistoryNodeIds)
+					}
+					for i, batch := range got.HistoryBatches {
+						if !proto.Equal(batch, raw.HistoryBatches[i]) {
+							t.Fatalf("cold batch %d changed", i)
+						}
+					}
+					verify("1|4")
+					t.Logf("concurrent commits %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
+					return
 				}
 				// A transaction-scoped marker proves entry into this run's AFTER INSERT.
 				// Even if the observer disappears, the blocked insert can never commit.
@@ -1301,4 +1393,22 @@ func (r *importRelay) ImportWorkflowExecution(ctx context.Context, req *historys
 	}
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+type importSent struct{ sent chan struct{} }
+
+func (s importSent) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+func (s importSent) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (s importSent) HandleConn(context.Context, stats.ConnStats) {}
+func (s importSent) HandleRPC(_ context.Context, event stats.RPCStats) {
+	if _, ok := event.(*stats.OutPayload); ok {
+		select {
+		case s.sent <- struct{}{}:
+		default:
+		}
+	}
 }
