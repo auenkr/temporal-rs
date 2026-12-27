@@ -1,0 +1,26 @@
+# Second History integration
+
+The runtime and evaluation revision is 68ee3ba3cefa0f70068e454047a03b6a1b0c14d7, from 19f61b497 with the original notes preserved. Pinned Go is 6f1263af4e13f70502187053004d4680d582e043. Run the fixed-owner comparisons against all Go with only History replaced, one iteration, Go Frontend, Matching and Worker. Direct calls use 127.0.0.1:7234. The separate multi-cluster controls use 7234 and 8234. Keep the three PostgreSQL windows distinct. The default window includes namespace-scoped multi-operation settings. The DLQ window uses fresh database pairs with global replication enabled. The sync window enables global replication in the standard disposable pair.
+
+## Former defaults
+
+| Method | Owner | Evidence and limits |
+| --- | --- | --- |
+| SyncActivity | M5 | Enabled persisted heartbeat, retry task, gaps, duplicates and stale updates. Disabled returns Unavailable. |
+| SyncShardStatus | M5 | Monotonic remote clock and processor notifications. Invalid local source matches Go Internal. |
+| RebuildMutableState | M6 | Open and completed workflow replay under the run lock. |
+| GenerateLastHistoryReplicationTasks | M6 | Persisted migration task checks and repeated calls. |
+| SyncWorkflowState | M6 | Workflow snapshots, transition deltas and exact event bytes. Standalone CHASM and optional cache behavior outside this revision. |
+| ForceDeleteWorkflowExecution | M7 | Isolated destructive SQL checks and same-ID isolation. |
+| ReplicateWorkflowState | M7 | Closed snapshots, replay and stale errors. Remote history backfill, changed legacy HSM and transition conflicts remain guarded. |
+| ImportWorkflowExecution | M9 | Existing runs, divergent closed runs and stale writers. Competing running executions and incompatible prefixes remain guarded. |
+| GetReplicationMessages | M8 | Enabled polling and durable checkpoints. Disabled returns Unavailable. |
+| InvokeStateMachineMethod | M8 | Three exact Unknown rejections from the empty remote registry and unchanged persisted state. No successful remote executor. |
+
+Artifact 17953635461 from 52051242246 has 79 explicit handlers and zero default methods. Of 24 unique successful direct methods, the enabled DLQ window repeats 12 and adds GetReplicationMessages, GetDLQReplicationMessages and GetReplicationStatus. The enabled sync inventory 17953412838 from 52051252090 adds SyncActivity. The peer inventory 17954240104 from 52051266755 adds 12 of 14 after excluding GetMutableState and GetWorkflowExecutionHistory. That yields 40 unique successes across those inventories. An override alone gives no execution evidence. Disabled GetDLQReplicationMessages is a separate Unavailable check. HistoryService CancelNexusOperation matches expected rejections only. CHASM cancellation and scheduler calls are separate services.
+
+Job 160942558185 logged replace, retry, twice, multi-no-retry, multi-no-conversion and started on both sides. Keep the callback allowlist in the multi fixture only. The original scheduler overlay tried to compile History-only request types inside the generated SchedulerService package (52049027836). Workflow ID extraction now applies only to History. The earlier combined check 52048960779 failed Clippy. The corrected build preserves the guard against event ID overflow.
+
+## Promotion timing
+
+Run 52051286730 failed first on the Rust receiver in job 160942702728, artifact 17952189217. Both namespace reads returned version 2 and both database rows were correct. The original token still saw the former owner. A failed-only Actions rerun on the same revision passed in 160953345607. Go dispatched attempt 2 about 33.928 seconds before its persisted deadline. Rust returned an empty poll, a cancellation, then attempt 2 about 12.6 milliseconds after the deadline. Token and persisted state checks passed on rerun. Timing parity is unresolved. The isolated observation branch does not alter the original control.
