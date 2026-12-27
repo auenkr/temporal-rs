@@ -243,7 +243,7 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 			}
 			crash(second)
 			got := read(target)
-			if !strings.HasPrefix(before, "1|6|1|") || !strings.Contains(before, "\n1,3,4,4,5,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+			if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n1,3,4,4,5,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 				t.Fatalf("unexpected durable state %s logical nodes %v", before, got.HistoryNodeIds)
 			}
 			for i, batch := range got.HistoryBatches {
