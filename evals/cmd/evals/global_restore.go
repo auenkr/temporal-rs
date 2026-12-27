@@ -250,7 +250,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
-	if offset != 0 && (os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
+	if offset != 0 && (os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -429,6 +429,9 @@ func globalRestore() (err error) {
 			observer.forkActivity = newActivityFork(2, 3)
 			if os.Getenv("DISPLACED_COLD") == "true" {
 				observer.cold = &coldDisplaced{disconnected: make(chan struct{})}
+				if os.Getenv("DISPLACED_SOURCE_RESTART") == "true" {
+					observer.cold.sourceDown = make(chan struct{})
+				}
 				if os.Getenv("DISPLACED_REPEAT") == "true" {
 					observer.cold.secondDown = make(chan struct{})
 				}

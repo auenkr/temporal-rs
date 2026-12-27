@@ -22,6 +22,8 @@ type displacedSlots struct {
 }
 
 type coldDisplaced struct {
+	sourceDown   chan struct{}
+	coldBase     atomic.Int64
 	beat         atomic.Pointer[pb.ChasmNode]
 	outcome      atomic.Pointer[pb.ChasmNode]
 	original     atomic.Pointer[displacedSlots]
@@ -98,11 +100,15 @@ func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 
 func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string, checkDown func() error, second bool) error {
 	slots := c.original.Load()
-	if os.Getenv("GITHUB_ACTIONS") != "true" || len(receiver.peers) != 2 || receiver.name != "active" || slots == nil || slots.run != run.String() || c.syncs.Load() != 1 || rows == "" {
+	cell := "active"
+	if c.sourceDown != nil {
+		cell = "standby"
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || len(receiver.peers) != 2 || receiver.name != cell || slots == nil || slots.run != run.String() || c.syncs.Load() != 1 || rows == "" {
 		return fmt.Errorf("invalid displaced repair boundary slots=%v syncs=%d", slots, c.syncs.Load())
 	}
 	impl := "go"
-	if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" {
+	if os.Getenv("RESTORE_RUST_PEERS") == "receiver-reverse" || (c.sourceDown != nil && os.Getenv("RESTORE_RUST_PEERS") == "receiver") {
 		impl = "rust"
 	}
 	disconnected, label := c.disconnected, "history-displaced-cold"
@@ -124,6 +130,10 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 	receiver.peers[0] = nil
 	if err := old.Wait(); err == nil || old.ProcessState == nil || old.ProcessState.Success() {
 		return fmt.Errorf("displaced receiver did not crash")
+	}
+	if c.sourceDown != nil {
+		close(c.sourceDown)
+		label = "history-source-restarted"
 	}
 	select {
 	case <-disconnected:
@@ -151,7 +161,7 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 	if _, err := verifiedExecutable(next.Process.Pid, replacement); err != nil || next.Process.Pid == old.Process.Pid {
 		return fmt.Errorf("invalid receiver replacement: %v", err)
 	}
-	fmt.Printf("displaced repair durable while down run=%s impl=%s->%s pid=%d->%d\n", run, impl, replacement, old.Process.Pid, next.Process.Pid)
+	fmt.Printf("displaced repair durable while down run=%s impl=%s->%s pid=%d->%d cell=%s\n", run, impl, replacement, old.Process.Pid, next.Process.Pid, cell)
 	return nil
 }
 
@@ -197,4 +207,54 @@ func (r *gapRelay) repeatedDisplaced(task *rep.ReplicationTask) bool {
 	}
 	fmt.Printf("forwarding regenerated outbound slot %s/%d at verified termination 4\n", key, prior)
 	return true
+}
+
+// A restarted source must establish its own base before any verification.
+func (c *coldDisplaced) sourceReplay(stream int64, task *rep.ReplicationTask) (bool, error) {
+	slots := c.original.Load()
+	if slots == nil || stream == slots.stream {
+		return false, nil
+	}
+	a := task.GetSyncVersionedTransitionTaskAttributes()
+	verify := task.GetVerifyVersionedTransitionTaskAttributes()
+	if a.GetRunId() != slots.run && verify.GetRunId() != slots.run {
+		return false, nil
+	}
+	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+		ok, err := c.regenerated(stream, task)
+		if ok && err == nil {
+			c.coldBase.Store(stream)
+		}
+		return ok, err
+	}
+	id := task.SourceTaskId
+	vt := task.GetVersionedTransition()
+	if verify != nil {
+		if c.coldBase.Load() != stream || (id != slots.first && id != slots.last && id != c.terminal.Load()) {
+			return true, fmt.Errorf("verification without cold base or unknown slot %d", id)
+		}
+		if !c.replayed(stream, task) && id == c.terminal.Load() {
+			return true, fmt.Errorf("incomplete source replay at %d", id)
+		}
+		return true, nil
+	}
+	art := a.GetVersionedTransitionArtifact()
+	mutation := art.GetSyncWorkflowStateMutationAttributes()
+	base := mutation.GetExclusiveStartVersionedTransition()
+	nodes := art.GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()
+	if mutation != nil {
+		if base == nil || base.NamespaceFailoverVersion != 2 || base.TransitionCount != 0 || id >= slots.first {
+			return true, fmt.Errorf("stale source base %v task=%d", base, id)
+		}
+		nodes = mutation.GetStateMutation().GetUpdatedChasmNodes()
+	}
+	if id > slots.first || vt.GetNamespaceFailoverVersion() != 2 || !proto.Equal(nodes["LastHeartbeat"], c.beat.Load()) || !proto.Equal(nodes["Outcome"], c.outcome.Load()) {
+		return true, fmt.Errorf("invalid cold Go artifact task=%d transition=%v", id, vt)
+	}
+	fmt.Printf("displaced cold Go base stream=%d task=%d transition=%v base=%v\n", stream, id, vt, base)
+	c.coldBase.Store(stream)
+	if id == slots.first {
+		c.replay.Store(stream)
+	}
+	return true, nil
 }
