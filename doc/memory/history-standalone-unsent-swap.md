@@ -1,0 +1,9 @@
+# History transfer before Matching acceptance
+
+The pending-swap control (`0b5ef39b4`, run `52119059598`) starts with one task already in Matching. This separate `history_standalone_unsent_swap` scenario starts with zero. Apply the new fixture after the pending-swap fixture. Candidate `04bfb24b6e044a9088334bfd7eb5722d448d0b95` is awaiting Actions evidence.
+
+Only this caller builds pinned Go `6f1263af4` with a disposable Matching overlay. For unique scenario queues the handler records the AddActivityTask request and returns Unavailable **before** invoking the Matching engine. This models an unaccepted transfer, not a network packet that was never sent. The first observation must match the scheduled activity, run, namespace, root and stamp. Before stopping History, decode the physical `activity.dispatch` transfer and match the logical root task by payload, versioned transition and offset. Both Matching stores must be empty for this queue.
+
+Only after History exits does the fixture mark the replacement phase. Start the next binary, require another rejected request, repeat the empty-store and live logical task checks, and compare the entire decoded transfer including task ID. Only then release the barrier. Decode the resulting Matching row before polling. The unchanged pending-swap checks require a different History PID, unchanged Go peers, the same scheduled execution, no second poll token and exactly three committed LastAttempt changes: scheduled, started and completed with one start request ID and the original timestamp. The public result must match.
+
+The six cases are three Go restarts and a Rust restart, Rust → Go and Go → Rust. There are no client write retry loops or extended deadlines. Server transfer retries are the behavior under test. The audit counts committed starts and completions, not physical send attempts or arbitrary future redelivery.
