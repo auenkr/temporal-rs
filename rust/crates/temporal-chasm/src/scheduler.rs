@@ -14,6 +14,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     Event, EventLog, SchedulerIdleTask, SchedulerState,
 };
 
+pub mod active;
 mod start;
 #[cfg(feature = "eval-scheduler-dispatch")]
 pub use start::dispatch;
@@ -28,7 +29,6 @@ mod generator;
 mod listing;
 mod migration;
 pub use listing::list_info;
-#[cfg(feature = "eval-scheduler-chain")]
 pub use listing::{describe_hourly, isolated_hourly};
 pub use migration::{can_migrate, initialize_migration};
 pub mod invoker;
@@ -39,16 +39,15 @@ pub fn archetype() -> u32 {
 pub fn library() -> Library {
     let library = Library::new("scheduler");
     #[cfg(feature = "eval-scheduler-chain")]
-    let library = library
-        .task(crate::task::TaskType::pure(
-            "processBuffer",
-            buffer::Process,
-        ))
+    let library = library.task(crate::task::TaskType::pure(
+        "processBuffer",
+        buffer::Process,
+    ));
+    library
         .task(crate::task::TaskType::side_effect(
             "execute",
-            outbound::Execute,
-        ));
-    library
+            active::Execute,
+        ))
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
         .component(ComponentType::new::<generator::Generator>("generator"))

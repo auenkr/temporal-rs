@@ -152,7 +152,6 @@ pub fn list_info(
     }))
 }
 
-#[cfg(feature = "eval-scheduler-chain")]
 pub fn isolated_hourly(schedule: &temporal_proto::temporal::api::schedule::v1::Schedule) -> bool {
     schedule.state.as_ref().is_some_and(|s| s.paused && !s.limited_actions)
         && schedule.policies.as_ref().is_none_or(|p| p.catchup_window.is_none())
@@ -165,7 +164,6 @@ pub fn isolated_hourly(schedule: &temporal_proto::temporal::api::schedule::v1::S
         })
 }
 
-#[cfg(feature = "eval-scheduler-chain")]
 pub fn describe_hourly(
     ctx: &Context<'_>,
     root: Handle<Scheduler>,
@@ -180,15 +178,21 @@ pub fn describe_hourly(
         .schedule
         .clone()
         .ok_or_else(|| ServiceError::internal("missing schedule"))?;
-    if !isolated_hourly(&schedule)
+    let period = active::period(&schedule);
+    let isolated = cfg!(feature = "eval-scheduler-chain")
+        && s.schedule_id.starts_with("eval-paused-")
+        && isolated_hourly(&schedule);
+    if (period.is_none() && !isolated)
         || s.closed
-        || s.conflict_token != 1
-        || !invoker.buffered_starts.is_empty()
+        || s.sentinel
+        || s.workflow_migration.is_some()
+        || (isolated && (s.conflict_token != 1 || !invoker.buffered_starts.is_empty()))
     {
         return Err(ServiceError::failed_precondition(
             "unsupported scheduler state",
         ));
     }
+    let fresh = active::fresh(&schedule);
     let policy = schedule.policies.get_or_insert_default();
     if policy.overlap_policy == 0 {
         policy.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
@@ -198,7 +202,16 @@ pub fn describe_hourly(
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();
     // Before the first generator task, compute the same UTC boundaries without a write.
-    if info.future_action_times.is_empty() {
+    if let Some(period) = period {
+        info.buffer_size = invoker
+            .buffered_starts
+            .iter()
+            .filter(|b| b.run_id.is_empty())
+            .count() as i64;
+        if fresh && info.future_action_times.is_empty() {
+            info.future_action_times = active::upcoming(s, period, ctx.now())?;
+        }
+    } else if info.future_action_times.is_empty() {
         let hour = ctx.now().timestamp().div_euclid(3600);
         for i in 1..=10 {
             let mut time = info.create_time.unwrap_or_default();

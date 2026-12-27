@@ -171,7 +171,7 @@ impl Background {
                     && c.destination == "http://127.0.0.1:7233"
                     && c.info.path == ["Invoker"] =>
             {
-                api.process_scheduler_outbound(task).await?
+                api.process_scheduler_outbound(task, None).await?
             }
             TaskKind::Chasm(chasm)
                 if chasm.category == Category::OUTBOUND

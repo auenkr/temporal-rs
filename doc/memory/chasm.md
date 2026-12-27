@@ -1307,3 +1307,93 @@ including formatting. Go History changed PID 13561 → 13719 and Rust History
 outcomes. The Rust restart also recorded four peerless refusals before the
 first successful replay, versus none on Go. Recovery passed, but immediate
 post-restart connectivity was not identical.
+
+### First attempts after History replacement
+
+Evals `scheduler_restart`, `history_trace=true`, one iteration, only History
+set to Rust. Each side uses one Go Frontend for six same-address History
+replacements. Three immediate checks alternate with three checks delayed
+three seconds after health and membership converge. Each uses a single
+public CreateSchedule replay on a fresh client with retries disabled.
+The pinned Go Frontend has its own internal retry policy. The overlay logs
+each of those attempts in order, including attempts with no connected peer.
+A separate direct Describe and PostgreSQL read check the same original
+schedule run and token. Neither read substitutes for a public success.
+
+Control 52046288758 at 251243709 observed Go first-attempt success 3/3
+immediate and 3/3 settled. Rust was 0/3 immediate and 3/3 settled. Its
+immediate windows recorded four refusals, four refusals, then two refusals
+followed by a connected OK. Thus the public results were Unavailable twice
+and OK once. All fresh direct reads worked. The evidence distinguishes a
+peer reconnect window from a scheduler rejection. Go's replacement reached
+readiness in 5.33–5.59 seconds and Rust in 0.28–0.79 seconds. Pinned
+`go/service/history/service.go` waits five seconds after shard acquisition
+before publishing SERVING. The Rust readiness task now does the same for
+both health names, concurrently with replication. Draining cancels the
+task. This changes readiness timing for all Rust History starts.
+
+### Default-build public limited ALLOW_ALL schedules
+
+Evals `scheduler_once` uses the same pinned Go Frontend routing configuration
+as `scheduler_create`, with legacy workflow sentinels disabled. The Rust
+server is built without scheduler evaluation features. History creates a
+new CHASM schedule with one remaining action, one zero-phase whole-second
+interval from 5 through 86400 seconds and explicit ALLOW_ALL. No initial
+patch, custom schedule memo/search fields or versioning override is accepted.
+The evaluation uses a random schedule ID and private target queue. The
+production path has no fixture URL, namespace or target-name dependency.
+
+The first UTC boundary uses the initial conflict token to derive Go's
+deterministic start ID. The timer transaction consumes the limit, increments
+the conflict token, records the pending action and enqueues scheduler.execute
+as a transfer. History releases the lease for the configured Frontend RPC,
+then rechecks shard ownership and rebuilds the exact pending request before
+recording the result. ALLOW_ALL records a start without a completion callback.
+The target workflow result is checked separately. This does not implement
+recurring schedules, active tracked overlap policies, V1 sentinel bridging,
+idle deletion, or general dispatch failure reconciliation.
+
+52046934731 passed the first active comparison at 30518c085. Run 52048214737
+at ad9d1345b also verified formatting and the actual target start event,
+including scheduler identity, private queue, payload and both scheduled search
+attributes. Both sides replaced History before the first fire, retained a
+single schedule run, started one workflow, returned the expected result,
+replayed creation and crossed a second boundary with one target execution,
+token 2, no remaining actions and no pending work.
+
+Regression 52048273397 at ad9d1345b retained all 24 public patch successes
+on each side with the evaluation feature enabled. Strict restart run
+52049225377 at 02cc9dd731bb695eecf9a60183357bdf19e1915e required exactly
+one connected OK per restart. Both sides passed all three immediate and
+three delayed checks with zero internal retries or peerless errors. Rust
+replacements reached serving health and membership in 5.32–5.58 seconds.
+
+Default-build scheduler_once 52049325722 passed at that same 02cc9dd73
+revision. Both public windows on both implementations traced one successful
+CreateSchedule and DescribeSchedule each. Each side completed exactly one
+disposable target and retained token 2 with zero actions remaining.
+
+### Recurring limited ALLOW_ALL intervals
+
+Actions [52055867497](https://github.com/auenkr/temporal-rs/actions/runs/52055867497)
+passed scheduler_recurring at 0adc4f9c572498dd38f2f84601617161a187ad3e
+against Go 6f1263af4e13f70502187053004d4680d582e043. Use history_trace=true,
+history=rust, frontend=go, matching=go and worker=go with the default build.
+Only History changed PID after the first persisted start. Rust reached
+serving health and membership in 5.30 seconds. Both windows on each side
+had one connected OK each for CreateSchedule and DescribeSchedule.
+
+The timer consumes one action and increments the token. Until the transfer
+is acknowledged, the persisted action count still identifies the same UTC
+boundary and pre-consumption token for reconstructing the start request.
+Acknowledgement advances the count and schedules generation again. Keep
+the full count independent of the ten-entry recent action list.
+
+The test replays creation before the second 15-second boundary. Both sides
+kept the original schedule run and the first target run, returned all three
+private-queue results, and matched start histories and scheduled attributes.
+After the fourth boundary PostgreSQL still held exactly three targets and
+the root and public description agreed on token 4 and zero remaining actions.
+This covers finite limits and one outstanding start RPC at a time. It does
+not establish unlimited recurrence, multi-boundary outage parity, lost RPC
+reply recovery, or tracked overlap policies.

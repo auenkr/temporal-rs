@@ -1,10 +1,10 @@
-//! Request shared by the isolated dispatcher and the opt-in History poller.
+//! Workflow start shared by History and the isolated scheduler dispatcher.
 use super::*;
 #[cfg(feature = "eval-scheduler-dispatch")]
 use prost::Message;
 use temporal_proto::temporal::{
     api::{
-        enums::v1::{IndexedValueType, WorkflowIdReusePolicy},
+        enums::v1::{IndexedValueType, ScheduleOverlapPolicy, WorkflowIdReusePolicy},
         schedule::v1::schedule_action::Action,
         workflowservice::v1::StartWorkflowExecutionRequest,
     },
@@ -43,11 +43,15 @@ pub fn start_request(
         request_id: b.request_id.clone(),
         identity: format!("temporal-scheduler-{}-{}", s.namespace, s.schedule_id),
         workflow_id_reuse_policy: WorkflowIdReusePolicy::RejectDuplicate as i32,
-        completion_callbacks: vec![crate::nexus::generate_callback(
-            reference,
-            &b.request_id,
-            true,
-        )],
+        completion_callbacks: if b.overlap_policy == ScheduleOverlapPolicy::AllowAll as i32 {
+            Vec::new()
+        } else {
+            vec![crate::nexus::generate_callback(
+                reference,
+                &b.request_id,
+                true,
+            )]
+        },
         search_attributes: Some(attrs),
         workflow_type: target.workflow_type.clone(),
         task_queue: target.task_queue.clone(),

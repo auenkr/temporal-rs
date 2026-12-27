@@ -15,7 +15,6 @@ pub(crate) enum Operation<'a> {
     Migrate(&'a SchedulerMigrationState),
     #[cfg(feature = "eval-scheduler-chain")]
     Trigger(&'a str, i32),
-    #[cfg(feature = "eval-scheduler-chain")]
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
 }
@@ -63,7 +62,6 @@ impl WorkflowApi {
             Operation::Reserve(req) if !req.request_id.is_empty() => {
                 format!("schedule-sentinel:{}", req.request_id)
             }
-            #[cfg(feature = "eval-scheduler-chain")]
             Operation::Create(_, id) => id.to_owned(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
@@ -105,7 +103,7 @@ impl WorkflowApi {
                             "scheduler not found for ID: {id}"
                         )));
                     }
-                    state.describe_paused_schedule(response, &shard.services().metrics)?;
+                    state.describe_schedule(response, &shard.services().metrics)?;
                     lease.release()?;
                     return pointer.release();
                 }
@@ -113,7 +111,6 @@ impl WorkflowApi {
                     lease.release()?;
                     pointer.release()?;
                     return match op {
-                        #[cfg(feature = "eval-scheduler-chain")]
                         Operation::Create(..) if repeated && !sentinel => Ok(()),
                         Operation::Reserve(_) if sentinel || repeated => Ok(()),
                         Operation::Migrate(_) if sentinel => Err(Error::unavailable(
@@ -146,14 +143,11 @@ impl WorkflowApi {
                 state.reserve_schedule(req, &request_id, &shard.services().metrics)?
             }
             Operation::Migrate(input) => {
-                state.initialize_paused_schedule(input, None, &shard.services().metrics)?
+                state.initialize_schedule(input, None, &shard.services().metrics)?
             }
-            #[cfg(feature = "eval-scheduler-chain")]
-            Operation::Create(input, request_id) => state.initialize_paused_schedule(
-                input,
-                Some(request_id),
-                &shard.services().metrics,
-            )?,
+            Operation::Create(input, request_id) => {
+                state.initialize_schedule(input, Some(request_id), &shard.services().metrics)?
+            }
             #[cfg(feature = "eval-scheduler-chain")]
             Operation::Trigger(..) => {
                 return Err(Error::not_found(format!(
@@ -222,12 +216,14 @@ impl WorkflowApi {
     }
 }
 
-#[cfg(feature = "eval-scheduler-chain")]
 impl WorkflowApi {
-    /// Run the SDK call outside the scheduler lease. Both reads validate the
+    /// Run the start RPC outside the scheduler lease. Both reads validate the
     /// logical task and rebuild the request from the exact persisted run.
-    pub async fn process_scheduler_outbound(&self, task: &Task) -> Result<()> {
-        use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
+    pub async fn process_scheduler_outbound(
+        &self,
+        task: &Task,
+        frontend: Option<&dyn temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>,
+    ) -> Result<()> {
         let crate::tasks::TaskKind::Chasm(c) = &task.kind else {
             return Err(Error::NotPorted("scheduler task"));
         };
@@ -245,51 +241,80 @@ impl WorkflowApi {
         let Some(request) = pending else {
             return Ok(());
         };
-        if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
-            eprintln!(
-                "scheduler blocked dispatch {} {}",
-                request.request_id, request.workflow_id
-            );
-            return Err(Error::unavailable("injected scheduler dispatch barrier"));
-        }
-        // The lease is released across the RPC. Check the current owner on
-        // each side, retaining the range-conditional write as the final fence.
-        shard.assert_ownership().await?;
-        let result = dispatch(DESTINATION, &request)
-            .await
-            .map_err(|err| Error::unavailable(err.to_string()))?;
-        if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
-            eprintln!(
-                "scheduler held reply {} {} {}",
-                result.request_id, result.workflow_id, result.run_id
-            );
-            eprintln!(
-                "scheduler held range {} {}",
-                request.request_id,
-                shard.range_id()
-            );
-            let path = std::path::Path::new(&path);
-            tokio::time::timeout(std::time::Duration::from_secs(100), async {
-                while !path.exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .map_err(|_| Error::unavailable("scheduler acknowledgment barrier timed out"))?;
-        }
-        if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
-            eprintln!(
-                "scheduler dropped reply {} {} {}",
-                result.request_id, result.workflow_id, result.run_id
-            );
-            return Err(Error::unavailable("injected lost scheduler reply"));
-        }
-        if let Err(err) = shard.assert_ownership().await {
-            if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
-                eprintln!("scheduler stale rejection {} {}", request.request_id, err);
+        let result = if request.completion_callbacks.is_empty() {
+            use temporal_proto::temporal::server::api::schedule::v1::BufferedStart;
+            let frontend =
+                frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
+            shard.assert_ownership().await?;
+            let run = frontend
+                .start_workflow_execution(tonic::Request::new(request.clone()))
+                .await
+                .map_err(ServiceError::from)?
+                .into_inner();
+            shard.assert_ownership().await?;
+            BufferedStart {
+                request_id: request.request_id.clone(),
+                workflow_id: request.workflow_id.clone(),
+                run_id: run.run_id,
+                start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
+                ..Default::default()
             }
-            return Err(err);
-        }
+        } else {
+            #[cfg(not(feature = "eval-scheduler-chain"))]
+            return Err(Error::NotPorted("tracked scheduler transfer"));
+            #[cfg(feature = "eval-scheduler-chain")]
+            {
+                use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
+                if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
+                    eprintln!(
+                        "scheduler blocked dispatch {} {}",
+                        request.request_id, request.workflow_id
+                    );
+                    return Err(Error::unavailable("injected scheduler dispatch barrier"));
+                }
+                // The lease is released across the RPC. Check the current owner on
+                // each side, retaining the range-conditional write as the final fence.
+                shard.assert_ownership().await?;
+                let result = dispatch(DESTINATION, &request)
+                    .await
+                    .map_err(|err| Error::unavailable(err.to_string()))?;
+                if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
+                    eprintln!(
+                        "scheduler held reply {} {} {}",
+                        result.request_id, result.workflow_id, result.run_id
+                    );
+                    eprintln!(
+                        "scheduler held range {} {}",
+                        request.request_id,
+                        shard.range_id()
+                    );
+                    let path = std::path::Path::new(&path);
+                    tokio::time::timeout(std::time::Duration::from_secs(100), async {
+                        while !path.exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| {
+                        Error::unavailable("scheduler acknowledgment barrier timed out")
+                    })?;
+                }
+                if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
+                    eprintln!(
+                        "scheduler dropped reply {} {} {}",
+                        result.request_id, result.workflow_id, result.run_id
+                    );
+                    return Err(Error::unavailable("injected lost scheduler reply"));
+                }
+                if let Err(err) = shard.assert_ownership().await {
+                    if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
+                        eprintln!("scheduler stale rejection {} {}", request.request_id, err);
+                    }
+                    return Err(err);
+                }
+                result
+            }
+        };
         let mut lease = self
             .any_run(&shard, &task.workflow_key, archetype())
             .await?;

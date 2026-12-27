@@ -350,11 +350,17 @@ impl Service for History {
         let replication = self.replication.clone();
         *self.readiness.lock().await = Some(tokio::spawn(async move {
             if controller.initial_shards_acquired().await.is_ok() {
-                health.set_serving::<Rpc>().await;
-                health
-                    .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
-                    .await;
-                replication.run(controller).await;
+                // Match Go History's post-acquisition stabilization window. Keep
+                // serving RPCs and replication while peers reconnect. Draining
+                // aborts this task before setting both health names NotServing.
+                let ready = async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    health.set_serving::<Rpc>().await;
+                    health
+                        .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
+                        .await;
+                };
+                tokio::join!(ready, replication.run(controller));
             }
         }));
         Ok(())

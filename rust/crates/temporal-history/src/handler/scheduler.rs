@@ -6,7 +6,6 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelResponse, DescribeScheduleRequest, DescribeScheduleResponse,
     scheduler_service_server::SchedulerService,
 };
-#[cfg(feature = "eval-scheduler-chain")]
 use temporal_proto::temporal::{
     api::workflowservice::v1 as public, server::chasm::lib::scheduler::proto::v1 as pb,
 };
@@ -34,7 +33,6 @@ impl HistoryHandler {
 
 #[tonic::async_trait]
 impl SchedulerService for HistoryHandler {
-    #[cfg(feature = "eval-scheduler-chain")]
     async fn create_schedule(
         &self,
         request: Request<pb::CreateScheduleRequest>,
@@ -46,15 +44,17 @@ impl SchedulerService for HistoryHandler {
         let schedule = f
             .schedule
             .ok_or_else(|| Status::invalid_argument("missing schedule"))?;
-        if !f.schedule_id.starts_with("eval-paused-")
+        let paused_fixture = cfg!(feature = "eval-scheduler-chain")
+            && f.schedule_id.starts_with("eval-paused-")
+            && temporal_chasm::scheduler::isolated_hourly(&schedule);
+        if !(paused_fixture || temporal_chasm::scheduler::active::fresh(&schedule))
             || f.request_id.is_empty()
-            || !temporal_chasm::scheduler::isolated_hourly(&schedule)
             || f.initial_patch.is_some()
             || f.memo.is_some()
             || f.search_attributes.is_some()
         {
             return Err(Status::unimplemented(
-                "only isolated paused hourly schedules are supported",
+                "unsupported scheduler creation options",
             ));
         }
         let mut info = temporal_proto::temporal::api::schedule::v1::ScheduleInfo::default();

@@ -62,6 +62,9 @@ impl PureTaskHandler for Generate {
             .state
             .as_ref()
             .ok_or_else(|| ServiceError::internal("missing schedule state"))?;
+        if active::period(schedule).is_some() {
+            return active::generate(ctx, root, h, invoker);
+        }
         #[cfg(feature = "eval-scheduler-chain")]
         if !state.paused {
             return super::outbound::generate(ctx, root, h, invoker);
