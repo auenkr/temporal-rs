@@ -2,7 +2,7 @@ name: History snapshot backfill
 on:
   workflow_call:
   push:
-    branches: [t3/history-state-backfill, t3/history-state-closed-roots]
+    branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
 permissions:
@@ -65,6 +65,8 @@ jobs:
         if: matrix.peers == 'receiver'
         run: |
           rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history -- --check
+          cargo test --locked -p temporal-history --lib reject_broken_links_and_boundaries_after_many_tasks
           cargo build --locked -p temporal-server
       - working-directory: evals
         run: |
