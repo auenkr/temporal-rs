@@ -18,3 +18,46 @@ M2: apply `dab82dce707cbd89d250c2ed5552345d0f001a28` on `d79274d96` plus this no
 | Rust → Rust | 161222614584 | 11 | 0 | 7.429s |
 
 Each trace alternated 7334 Aborted (owner 7234) and 7234 Unavailable until 7334 returned one empty OK and one AlreadyExists `duplicate task, completing it`. Both owner payloads were outstanding with the target insert open, no execution/current row and four staged nodes. Owner process death left the survivor PID intact; shard 2 advanced range 1→2. Each pair had one execution and current owner, record version 2, next event ID 6, write version 1 and unchanged physical history digest. Frontend duplicate replay preserved the state/data hashes and all four raw blobs `[1 3 4 5]`. The inherited cold-nodes marker here is a read on the live survivor, not a restart. Timing includes the two-second insert gate and SQL checks; these observations are not latency guarantees.
+
+## Default production retry policy during takeover
+
+M2 pick `68592862925e8fa4d2b840dbda4d89e59834e414` on `4cbf6e742`.
+[Actions 52141591388](https://github.com/auenkr/temporal-rs/actions/runs/52141591388)
+passed all four jobs, including the separate bounded `AUTO_IMPORT` case and
+prior regression suite. No production or timeout changes.
+
+`DEFAULT_IMPORT` mirrors pinned Go `common/resource/fx.go:328–333` using
+`common.CreateHistoryClientRetryPolicy` with the default dynamic setting
+`RetryUnboundedOnSystemResourceExhausted` and `common.IsServiceClientTransientError`.
+`common/util.go` sets a 50 ms initial interval and two ordinary attempts.
+Each attempt includes the redirect in `client/history/client_gen.go`.
+All eight original calls returned nil response and Unavailable after exactly
+`7334/Aborted → 7234/Unavailable → 7334/Aborted → 7234/Unavailable`.
+The final description in every job was `connection error: desc = "transport: Error while dialing: dial tcp 127.0.0.1:7234: connect: connection refused"`.
+The fixture asserts status and exact trace, recording OS text for diagnosis.
+
+| Owner → survivor | Job | Caller 0 / 1 exhaustion (ms) | Explicit winner | Explicit recovery (s) | Bounded automatic (s) |
+| --- | --- | --- | --- | --- | --- |
+| Go → Go | 161231630194 | 225.4 / 222.7 | 0 | 8.070 | 7.472 |
+| Go → Rust | 161231630647 | 183.5 / 180.6 | 1 | 7.687 | 7.379 |
+| Rust → Go | 161231630745 | 236.7 / 236.7 | 0 | 8.093 | 7.609 |
+| Rust → Rust | 161231630615 | 198.2 / 202.0 | 1 | 7.712 | 7.406 |
+
+Elapsed times start before client setup. Exhaustion is captured when each
+call returns, even though results are logged after convergence. Recovery
+includes the insert gate and SQL checks. These are individual observations.
+
+After shard 2 advanced range 1→2 on the surviving PID, the transaction marker
+was gone, zero execution/current rows existed and all four staged nodes had
+their original digest. Only then did each original client explicitly retry
+the identical final token once within the original 90s deadline. Each added
+one 7334 invocation. One returned empty OK, the other AlreadyExists `duplicate
+task, completing it`. The bounded case recovered without application retry.
+Both paths verified one durable execution and current owner, record version
+2, next ID 6, write version 1, unchanged history digest and stable execution
+hashes after Frontend duplicate replay. Raw blobs matched `[1 3 4 5]` exactly.
+
+Unavailable alone cannot establish rollback. The explicit retry here depends
+on independently verified state and ownership. This exercise uses a static
+resolver seed with live server membership and PostgreSQL. It does not test
+resource exhaustion, dynamic client discovery or ambiguous post-commit loss.
