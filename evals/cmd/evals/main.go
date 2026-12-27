@@ -356,6 +356,14 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_timeouts" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerTimeouts}
 	}
+	switch os.Getenv("EVALS_SCENARIO") {
+	case "history_direct_reset":
+		selected = []scenarios.Scenario{scenarios.HistoryDirectReset}
+	case "history_workflow_pause":
+		selected = []scenarios.Scenario{scenarios.HistoryWorkflowPause(impl["history"])}
+	case "history_wft_failure":
+		selected = []scenarios.Scenario{scenarios.HistoryWFTFailure()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}
