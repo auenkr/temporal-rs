@@ -118,3 +118,31 @@ and SQL. The same cancellation ID succeeds after closure. After that replay,
 worker replay returns NotFound and CHASM rows remain byte-identical through a
 45s poll without delivery. This tests ordered requests, not simultaneous races
 or a second restart after closure.
+
+## Natural start-to-close timeout during pending reset
+
+`t3/history-standalone-retry-reset-timeout` from `15b577406`, verified at
+`fb09fa4604e8f00aac5ee5084a1500613da4b16d`. Actions `52146035789` passed 8/8
+on the same pinned Go, PostgreSQL and History-only swaps. Rust jobs checked
+formatting, seven focused tests and the locked server build. Job IDs in Go→Go,
+Go→Rust, Rust→Go, Rust→Rust order:
+
+- `reset-timeout-retain`: 161245770129, 161245770177, 161245770176, 161245770117.
+- `reset-timeout-clear`: 161245769753, 161245770161, 161245770104, 161245770082.
+
+No worker failure or clock injection. Eager attempt 1 has a 25s start-to-close
+timeout, maximum attempts 2 and a 40s retry interval. Rust previously skipped
+this timer for retryable policies and ignored ResetRequested on expiry. Arm a
+missing timer from the original start when accepting reset, not from reset or
+restart. On timeout record the same StartToClose failure as Go without embedded
+heartbeat details and reuse deferred reset dispatch. Clear spent attempt timers.
+
+Dispatch equaled the previous completion time, no earlier than the original
+deadline; poll had to return within 20s of that deadline, before ordinary retry.
+Go→Rust clear dispatched 3.85ms after due, Rust→Go retain 2.83ms (observations,
+not guarantees). SQL, Describe and poll agreed on clearing versus retaining the
+second checkpoint; total heartbeat count stayed 2. Replacement count/stamps
+were 1/2/2. Old token failed NotFound, no CHASM change or duplicate over 5s,
+fresh token completed, then no delivery through dispatch +45s. Unit coverage
+also checks early and duplicate timer callbacks. This is initial eager attempt
+start-to-close expiry, not heartbeat expiry, schedule-to-close or repeated resets.
