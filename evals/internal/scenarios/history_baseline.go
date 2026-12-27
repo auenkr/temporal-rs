@@ -133,6 +133,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 			if err := signalWithStartProbe(ctx, env, true); err != nil {
 				return fmt.Errorf("%s direct signals: %w", impl, err)
 			}
+			if err := directSystemNexus(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct system Nexus: %w", impl, err)
+			}
 			if err := sessionProbe(ctx, env, impl, true); err != nil {
 				return fmt.Errorf("%s direct session: %w", impl, err)
 			}
