@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"time"
 
 	common "go.temporal.io/api/common/v1"
@@ -65,6 +69,12 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}
 	defer conn.Close()
 	source := history.NewHistoryServiceClient(conn)
+	var bounds []int64
+	if !defaults {
+		if err := streamProof(ctx, "before", active, nil, nil); err != nil {
+			return err
+		}
+	}
 	read := func() (*replication.ReplicationTask, error) {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -87,6 +97,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 				if attrs.GetWorkflowId() != run.WorkflowId || attrs.GetRunId() != run.RunId || attrs.GetNamespaceId() != desc.NamespaceInfo.Id || task.SourceTaskId < next || task.SourceTaskId >= frame.GetMessages().ExclusiveHighWatermark {
 					return nil, fmt.Errorf("unexpected direct task %d at checkpoint %d", task.SourceTaskId, next)
 				}
+				bounds = append(bounds, frame.GetMessages().ExclusiveHighWatermark)
 				return task, nil
 			}
 		}
@@ -116,7 +127,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	start := time.Now()
-	var durable int64
+	var durable, ackEpoch int64
+	var delivered proto.Message
 	if err := awaitRestoreFor(local, limit, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || len(want.Events) != 2 || !proto.Equal(want, got) {
@@ -127,10 +139,30 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, first.SourceTaskId, err)
 		}
 		durable = ack
+		ackEpoch, delivered = owner, got
 		fmt.Printf("native ack epoch=%d next=%d task=%d events=%d elapsed=%s\n", owner, ack, first.SourceTaskId, len(got.Events), time.Since(start))
 		return nil
-	}); err != nil || !defaults {
+	}); err != nil {
 		return err
+	}
+	if !defaults {
+		trace := map[string]any{
+			"method": history.HistoryService_StreamWorkflowReplicationMessages_FullMethodName,
+			"peer":   address,
+		}
+		trace["reader"] = 2<<32 | 1
+		trace["namespace"], trace["workflow"], trace["run"] = desc.NamespaceInfo.Id, run.WorkflowId, run.RunId
+		trace["task"], trace["bounds"], trace["events"] = first.SourceTaskId, bounds, len(want.Events)
+		trace["epochs"] = []int64{epoch, current, ackEpoch}
+		trace["checkpoints"] = []int64{next, cursor, durable}
+		for key, message := range map[string]proto.Message{"first": first, "replay": replay, "source": want, "delivered": delivered} {
+			data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(message)
+			if err != nil {
+				return err
+			}
+			trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
+		}
+		return streamProof(ctx, "after", active, standby, trace)
 	}
 	if err := standby.close(); err != nil {
 		return err
@@ -170,4 +202,18 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		}
 		return nil
 	})
+}
+
+func streamProof(ctx context.Context, phase string, active, standby *restoreCluster, trace map[string]any) error {
+	args := []string{"scripts/native-stream.py", phase, fmt.Sprint(active.peers[0].Process.Pid)}
+	if standby != nil {
+		args = append(args, fmt.Sprint(standby.peers[0].Process.Pid))
+	}
+	data, err := json.Marshal(trace)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "python3", args...)
+	cmd.Stdin, cmd.Stderr = bytes.NewReader(data), os.Stderr
+	return cmd.Run()
 }
