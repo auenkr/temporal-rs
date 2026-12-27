@@ -11,7 +11,14 @@ The missing observation is a raw public PollActivityTaskQueue response on the is
 
 ## Isolated `overdue_poll` pair
 
-Coordinator confirmed original expiration control run `52070429641` passed at `3dd7270e5e54da359feb993cddeccfe076e3c666`. Combined run `52071563936` was running when the isolated comparison was submitted from `ffd6dafc714a346b1fc5e00a18ccc4a49d6e2031`. Neither control establishes public delivery. Report the isolated job status and each side's observed outcome separately; both observations are pending.
+Coordinator confirmed original expiration control run `52070429641` passed at `3dd7270e5e54da359feb993cddeccfe076e3c666`. Neither the original nor combined controls establish public delivery.
+
+Coordinator confirmed rerun `52074020894` passed at `9cae36a66f3f5cfc09a5edec589c054b23903d75`.
+
+- All-Go: `outcome=no-start-observed durable=false poll-start=<nil>`.
+- Rust History with Go peers: `outcome=no-start-observed durable=false poll-start=<nil>`.
+
+Neither observation showed worker delivery or a durable second start in that run. This does not prove that the race is impossible, that Matching never received a dispatch or that a particular timer ran first.
 
 Coordinator confirmed combined run `52071563936` passed at `661d572e27d3502b94f74b29798db2ce8f425629`. Isolated run `52072123177`, job `161009163842` at `a6547483`, failed before producing any outcome: `poll inconclusive during shutdown: context canceled`. Neither side has delivery evidence from that job. The fixture canceled an outstanding SDK poll after three seconds, shorter than Matching's default one-minute poll. The returned cancellation did not match either accepted error check; its concrete type was not logged.
 
