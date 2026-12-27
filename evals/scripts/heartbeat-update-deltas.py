@@ -26,7 +26,7 @@ for suffix, definition, marker in [
     ("EstimatedFirstBufferedInput", "ESTIMATED_FIRST_BUFFERED_INPUT", "WHN_UPDATE_FIRST"),
 ]:
     go = after(go, f"metrics.WorkflowHeartbeatNotification{suffix}.With(handler).Record(1)",
-               'if namespaceName == "whn-enabled" { println("' + marker + '") }')
+               'if namespaceName == "whn-enabled" || namespaceName == "whn-withdraw" || namespaceName == "whn-deadline" { println("' + marker + '") }')
     start = "defs::WORKFLOW_HEARTBEAT_NOTIFICATION_" + definition
     if rust.count(start) != 1:
         raise RuntimeError("unexpected counter definition count: " + start)
@@ -35,7 +35,7 @@ for suffix, definition, marker in [
     anchor = rust[offset:rust.index(end, offset) + len(end)]
     if "".join(anchor.split()) != start + ".with(metrics).record_with(1,&tags);":
         raise RuntimeError("unexpected counter call: " + start)
-    rust = after(rust, anchor, 'if event == "UpdateAdmitted" && state.namespace().name() == "whn-enabled" { eprintln!("' + marker + '"); }')
+    rust = after(rust, anchor, 'if event == "UpdateAdmitted" && matches!(state.namespace().name(), "whn-enabled" | "whn-withdraw" | "whn-deadline") { eprintln!("' + marker + '"); }')
 
 patched.write_text(go)
 mapping["Replace"][str(original)] = str(patched)

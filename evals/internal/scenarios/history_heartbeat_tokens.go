@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +35,9 @@ func heartbeatTaskTokens(ctx context.Context, env *Env, logPath string) error {
 		return err
 	}
 	defer conn.Close()
+	if env.Namespace == "whn-withdraw" || env.Namespace == "whn-deadline" {
+		return heartbeatTokenCase(ctx, env, hs.NewHistoryServiceClient(conn), desc.GetNamespaceInfo().GetId(), logPath, "inline", "update")
+	}
 	for _, kind := range []string{"inline", "speculative"} {
 		for _, first := range []string{"update", "signal"} {
 			if err := heartbeatTokenCase(ctx, env, hs.NewHistoryServiceClient(conn), desc.GetNamespaceInfo().GetId(), logPath, kind, first); err != nil {
@@ -186,13 +190,23 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 	if err != nil {
 		return err
 	}
-	select {
-	case err := <-received:
-		if err != nil {
+	withdraw := env.Namespace == "whn-withdraw"
+	deadline := env.Namespace == "whn-deadline"
+	wantSends := 1
+	if withdraw {
+		wantSends = 0
+		if err := verifyUpdateBoundary(logs[0], true); err != nil {
 			return err
 		}
-	case <-time.After(5 * time.Second):
-		return fmt.Errorf("no heartbeat for first input")
+	} else {
+		select {
+		case err := <-received:
+			if err != nil {
+				return err
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("no heartbeat for first input")
+		}
 	}
 	if first == "signal" {
 		if err := admit("a", 1, 0); err != nil {
@@ -205,7 +219,9 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 	if err := admit("b", 1, 0); err != nil {
 		return err
 	}
-	fmt.Printf("deltas=%s first=%s buffered=1,0,1 duplicate_first=0\n", kind, first)
+	if !withdraw && !deadline {
+		fmt.Printf("deltas=%s first=%s buffered=1,0,1 duplicate_first=0\n", kind, first)
+	}
 	if first == "update" {
 		if err := unchanged(); err != nil {
 			return err
@@ -263,14 +279,51 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 		}
 	}
 	log, err := os.ReadFile(logPath)
-	if err != nil || bytes.Count(log, []byte("WHN_SEND "+control+" ")) != 1 || bytes.Contains(log, []byte("WHN_SEND "+control+"-ignored ")) {
-		return fmt.Errorf("expected one send on original queue: %v", err)
+	if err != nil || bytes.Count(log, []byte("WHN_SEND "+control+" ")) != wantSends || bytes.Contains(log, []byte("WHN_SEND "+control+"-ignored ")) {
+		return fmt.Errorf("expected %d sends on original queue: %v", wantSends, err)
 	}
 	rows, err := chainSQL(ctx, id, `SELECT count(*) FROM eval_whn_outbound WHERE position(convert_to(:'wid','UTF8') IN data)>0;`)
 	if err != nil || rows != "0" {
 		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
 	}
+	if withdraw || deadline {
+		if err := verifyUpdateBoundary(logs[0], withdraw); err != nil {
+			return err
+		}
+		if deadline {
+			_, rest, found := strings.Cut(string(log), "WHN_SEND "+control+" ")
+			var remaining int64
+			if _, err := fmt.Sscan(rest, &remaining); !found || err != nil || remaining < 2500 || remaining > 4100 {
+				return fmt.Errorf("expected detached 4s deadline at Matching, got %dms", remaining)
+			}
+			fmt.Println("update=deadline rollout=100,100 detached=4s sends=1 duplicate=0 outcomes=2 signals=1 outbound=0")
+		} else {
+			fmt.Println("update=withdraw rollout=100,0 timeout_reads=0 sends=0 duplicate=0 outcomes=2 signals=1 outbound=0")
+		}
+		return nil
+	}
 	fmt.Printf("token=%s first=%s sends=1 duplicate=0 updates=2 signals=1 outbound=0\n", kind, first)
+	return nil
+}
+
+func verifyUpdateBoundary(path string, withdraw bool) error {
+	log, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var markers []string
+	for _, line := range strings.Split(string(log), "\n") {
+		if strings.HasPrefix(line, "WHN_RECHECK ") || strings.HasPrefix(line, "WHN_DEADLINE") || line == "WHN_WITHDRAW_TIMEOUT" {
+			markers = append(markers, line)
+		}
+	}
+	want := "WHN_RECHECK 100,WHN_RECHECK 0"
+	if !withdraw {
+		want += ",WHN_DEADLINE_ROLLOUT 100,WHN_DEADLINE_ROLLOUT 100,WHN_DEADLINE 4"
+	}
+	if strings.Join(markers, ",") != want {
+		return fmt.Errorf("Update dispatch boundary markers %v, want %s", markers, want)
+	}
 	return nil
 }
 

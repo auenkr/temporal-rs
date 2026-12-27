@@ -39,6 +39,19 @@ CREATE TRIGGER eval_whn_capture AFTER INSERT ON history_immediate_tasks
 FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); err != nil {
 		return err
 	}
+	if os.Getenv("WHN_UPDATE_BOUNDARY") == "1" {
+		for _, namespace := range []string{"whn-withdraw", "whn-deadline"} {
+			peer, err := setupNamespace(ctx, env.Cluster, namespace, false)
+			if err != nil {
+				return err
+			}
+			defer peer.Close()
+			if err := heartbeatTaskTokens(ctx, peer, logs[0]); err != nil {
+				return fmt.Errorf("%s: %w", namespace, err)
+			}
+		}
+		return nil
+	}
 	for _, namespace := range []string{"whn-disabled", "whn-enabled"} {
 		peer, err := setupNamespace(ctx, env.Cluster, namespace, false)
 		if err != nil {
