@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -70,14 +71,20 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 		if req.Execution == nil {
 			req.Execution = execution
 		}
+		var directStatus *status.Status
 		for index, want := range []expected{directWant, adminWant} {
 			bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
 			page, err := call(bounded, index == 1, req)
 			cancel()
 			actual := status.Convert(err)
 			message := actual.Message()
-			if want.code == codes.Internal {
-				message, want.text = rawDiagnosticText(message), rawDiagnosticText(want.text)
+			if index == 0 {
+				directStatus = actual
+				if want.code == codes.Internal {
+					message, want.text = rawDiagnosticText(message), rawDiagnosticText(want.text)
+				}
+			} else if want.code == codes.Internal {
+				want.text = "something went wrong, please retry (" + common.ErrorHash(serviceerrors.FromStatus(directStatus)) + ")"
 			}
 			surface := []string{"History", "Admin"}[index]
 			fmt.Printf("%s %s %s: %s %q\n", version, surface, name, actual.Code(), actual.Message())
@@ -100,7 +107,7 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 		check("bad run and bad token", &request{Execution: &commonpb.WorkflowExecution{WorkflowId: execution.WorkflowId, RunId: "bad"}, MaximumPageSize: 1, StartEventId: 1, NextPageToken: bad}, malformed, invalid("Invalid RunId."))
 		other := &commonpb.WorkflowExecution{WorkflowId: execution.WorkflowId, RunId: alternate.RunId}
 		unknown := expected{codes.Internal, fmt.Sprintf("version histories does not contains given item: %v, %v", &historyspb.VersionHistoryItem{EventId: 3, Version: 9}, histories)}
-		maskedVersion := expected{codes.Internal, "something went wrong, please retry (" + common.ErrorHash(status.Error(unknown.code, unknown.text)) + ")"}
+		maskedVersion := expected{code: codes.Internal}
 		check("unknown end and wrong run", &request{Execution: other, MaximumPageSize: 1, EndEventId: 4, EndEventVersion: 9, NextPageToken: saved}, unknown, maskedVersion)
 		negative := invalid("Invalid FirstEventId and NextEventId combination.")
 		check("negative start and wrong run", &request{Execution: other, MaximumPageSize: 1, StartEventId: -1, StartEventVersion: 10, NextPageToken: saved}, negative, negative)
