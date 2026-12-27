@@ -114,3 +114,39 @@ and the import token survive replacement of the History process.
   `duplicate task, completing it` for the owner and OK for a loser.
   This tests pending, not started, workflow tasks. Remote-cluster zombie
   suppression, buffered events and started-task failover are not verified.
+
+## Started workflow tasks and buffered signals
+
+[Actions run 52057502454](https://github.com/auenkr/temporal-rs/actions/runs/52057502454)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust on
+`c7008981b70f7d501489059a7cfa64e4b93de771` with Go pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. The first History stages
+and replays, the second commits. Frontend, Matching and Worker stay Go.
+
+The follow-up fixture polls a real task through Go Frontend and Matching
+and imports its two batches (nodes 1 and 3) into distinct runs of one
+workflow. Use a fresh History connection for signaling after the swap.
+Frontend can briefly retain a connection to the stopped History process.
+Source creation retries Unavailable with the same request ID. The import
+replays use a single direct RPC each.
+
+* Open version 1 owns the workflow. One signal is persisted in PostgreSQL
+  buffered_events while the started task remains open. A tied version 1
+  loses without changing the owner's buffer. Its node 4 contains task
+  failure (scheduled ID 2, started ID 3, FAILOVER_CLOSE_COMMAND) followed
+  by conflict termination at event 5.
+* Version 11 takes ownership. The displaced version 1 gets the same task
+  failure, the original signal at event 5 and termination at 6, all in
+  node 4 at version 1. The signal retains its buffered timestamp and
+  request ID. The SQL buffer is empty after suppression.
+* The replaying History implementation determines physical row count.
+  Go leaves four history_node rows for the tied loser after retry. Rust
+  returns OK early with three. Both expose nodes 1, 3 and 4. Compare
+  decoded events separately from SQL counts. The fixture checks generated
+  task IDs and timestamps for validity, compares the entire imported
+  prefix and uses the saved signal protobuf for the flush comparison.
+  The cold replay must leave the execution row hash and version unchanged.
+
+This covers local active versions, one buffered signal and competing new
+runs. It does not cover remote zombie suppression, multiple buffered
+events or a fork of the same run with buffered events.
