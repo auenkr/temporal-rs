@@ -371,7 +371,7 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 					historyservice.RegisterHistoryServiceServer(withheld, relay)
 					defer withheld.Stop()
 					go withheld.Serve(listener)
-					route := &importRoute{original: proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest), relay: listener.Addr().String()}
+					route := &importRoute{original: proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest), relay: listener.Addr().String(), discovery: discovery}
 					client := route.client(t, true)
 					attempt, cancel := context.WithTimeout(ctx, 90*time.Second)
 					defer cancel()
@@ -423,10 +423,32 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 					err = <-done
 					t.Logf("lost OK shard=%d range=%d->%d result=%v wire=%v", shardID, old, epoch(), err, route.trace)
 					want := []string{"127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable", "127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable"}
+					if discover {
+						want = []string{"127.0.0.1:7234/Unavailable", "127.0.0.1:7234/Unavailable"}
+						assertDiscovery(t, discovery, shardID, 1, "127.0.0.1:7334")
+					}
 					if epoch() <= old || status.Code(err) != codes.Unavailable || !slices.Equal(route.trace, want) {
 						t.Fatal("missing default exhaustion or takeover")
 					}
 					unchanged()
+					checkHistory := func() {
+						t.Helper()
+						got := read(target)
+						if !slices.Equal(got.HistoryNodeIds, []int64{1, 3, 4, 5}) || !slices.Equal(got.HistoryNodeIds, raw.HistoryNodeIds) || len(got.HistoryBatches) != 4 {
+							t.Fatalf("unexpected replay nodes %v", got.HistoryNodeIds)
+						}
+						for i, batch := range got.HistoryBatches {
+							if !proto.Equal(batch, raw.HistoryBatches[i]) {
+								t.Fatalf("changed replay batch %d", i)
+							}
+						}
+						unchanged()
+					}
+					host = client
+					if discover {
+						checkHistory()
+						t.Log("live discovery lost OK cold before replay exact nodes [1 3 4 5]")
+					}
 					duplicate := func(err error) {
 						t.Helper()
 						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" {
@@ -440,7 +462,7 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 					}
 					duplicate(serviceerror.ToStatus(err).Err())
 					route.verify(t, 0, codes.AlreadyExists)
-					if len(route.trace) != 5 {
+					if len(route.trace) != len(want)+1 {
 						t.Fatal("extra survivor call")
 					}
 					adminResp, err := adminservice.NewAdminServiceClient(frontend).ImportWorkflowExecution(attempt, &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: original})
@@ -448,18 +470,8 @@ SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,','
 						t.Fatalf("unexpected admin response %v", adminResp)
 					}
 					duplicate(err)
-					host = client
-					got := read(target)
-					if !slices.Equal(got.HistoryNodeIds, raw.HistoryNodeIds) || len(got.HistoryBatches) != 4 {
-						t.Fatalf("unexpected replay nodes %v", got.HistoryNodeIds)
-					}
-					for i, batch := range got.HistoryBatches {
-						if !proto.Equal(batch, raw.HistoryBatches[i]) {
-							t.Fatalf("changed replay batch %d", i)
-						}
-					}
-					unchanged()
-					t.Logf("lost OK takeover single commit %s -> %s exact nodes %v", first, second, got.HistoryNodeIds)
+					checkHistory()
+					t.Logf("lost OK takeover single commit %s -> %s exact nodes %v", first, second, raw.HistoryNodeIds)
 					return
 				}
 				if concurrent {
