@@ -852,6 +852,7 @@ impl MutableState {
                 if let Some(FailureInfo::TimeoutFailureInfo(timeout)) = &mut failure.failure_info {
                     timeout.last_heartbeat_details = self.standalone_info(true)?.heartbeat_details;
                 }
+                failure.cause = info.last_failure.map(Box::new);
                 attempt.complete_time = now;
                 attempt.current_retry_interval = None;
                 attempt.current_retry_interval_source = 0;

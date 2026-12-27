@@ -457,6 +457,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	wantStatus := enums.ACTIVITY_EXECUTION_STATUS_FAILED
 	if heartbeat {
 		wantStatus = enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT
+		cause.Cause = proto.Clone(cause).(*failure.Failure)
 		expiry := second.StartedTime.AsTime().Add(req.HeartbeatTimeout.AsDuration())
 		if err := awaitRestoreFor(ctx, time.Until(expiry)+20*time.Second, "heartbeat exhaustion", func(call context.Context) error {
 			resp, err := client.DescribeActivityExecution(call, desc)
@@ -471,7 +472,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return err
 	}
 	final, err := client.DescribeActivityExecution(ctx, desc)
-	if err != nil || final.GetInfo().GetStatus() != wantStatus || final.GetInfo().GetAttempt() != 2 || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), cause) {
+	if err != nil || final.GetInfo().GetStatus() != wantStatus || final.GetInfo().GetAttempt() != 2 || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), cause) || (heartbeat && !proto.Equal(final.GetInfo().GetLastFailure(), cause)) {
 		return fmt.Errorf("exhaustion %v: %v", final, err)
 	}
 	rows, err = standaloneRows(ctx, "global_active", run)
