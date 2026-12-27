@@ -1,7 +1,7 @@
-name: History raw V2 cursors
+name: History raw V1 and V2 cursors
 on:
   push:
-    branches: [wip/history-raw-v2-paired, wip/history-raw-v2-switch]
+    branches: [wip/history-raw-v2-paired, wip/history-raw-v2-switch, wip/history-raw-v1-switch]
   workflow_dispatch:
 permissions:
   contents: read
