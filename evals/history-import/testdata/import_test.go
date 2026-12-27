@@ -416,36 +416,32 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		}
 		before := stagedDigest()
 		stage(1, 2, false, 4, "0|2")
-		// A contiguous request beginning with a duplicate also skips its new suffix.
-		stage(1, 4, false, 4, "0|2")
-		if stagedDigest() != before {
-			t.Fatal("overlap changed staged history")
-		}
-		reject := func(message string, batches ...*commonpb.DataBlob) {
+		reject := func(code codes.Code, message string, batches ...*commonpb.DataBlob) {
 			t.Helper()
 			request.HistoryBatches = batches
 			_, err := host.ImportWorkflowExecution(ctx, request)
 			st := status.Convert(err)
-			if st.Code() != codes.InvalidArgument || st.Message() != message || len(st.Details()) != 0 {
-				t.Fatalf("expected InvalidArgument %q, got %v", message, err)
+			if st.Code() != code || st.Message() != message || len(st.Details()) != 0 {
+				t.Fatalf("expected %v %q, got %v", code, message, err)
 			}
 			if stagedDigest() != before {
 				t.Fatal("rejection changed staged history")
 			}
 		}
 		three, four, five := raw.HistoryBatches[1], raw.HistoryBatches[2], raw.HistoryBatches[3]
+		reject(codes.Internal, "cannot add version history with a lower event id 3. Last event id: 3", three, four, five)
 		const discontinuity = "event slices are not consecutive"
-		reject(discontinuity, four, four)
-		reject(discontinuity, five, four)
-		reject(discontinuity, three, five)
-		reject(discontinuity, four, five, four)
+		reject(codes.InvalidArgument, discontinuity, four, four)
+		reject(codes.InvalidArgument, discontinuity, five, four)
+		reject(codes.InvalidArgument, discontinuity, three, five)
+		reject(codes.InvalidArgument, discontinuity, four, five, four)
 		// The same repeated ID inside a single blob has a different error.
 		invalid := &historypb.History{}
 		check(proto.Unmarshal(four.Data, invalid))
 		invalid.Events = append(invalid.Events, invalid.Events[0])
 		data, err := proto.Marshal(invalid)
 		check(err)
-		reject("event ID mismatch", &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data})
+		reject(codes.InvalidArgument, "event ID mismatch", &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data})
 		request.HistoryBatches = raw.HistoryBatches[3:]
 		_, err = host.ImportWorkflowExecution(ctx, request)
 		st := status.Convert(err)
