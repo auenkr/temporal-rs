@@ -23,6 +23,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	details "go.temporal.io/server/api/errordetails/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
@@ -75,6 +76,13 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
+	interrupted := os.Getenv("INTERRUPTED_IMPORT") == "true"
+	if interrupted {
+		for _, signal := range []string{"before-crash", "after-resume"} {
+			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
+			check(err)
+		}
+	}
 	_, err = service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, Reason: "import"})
 	check(err)
 	connect := func(side string) historyservice.HistoryServiceClient {
@@ -107,7 +115,7 @@ func TestHistoryImport(t *testing.T) {
 		return result.Response
 	}
 	raw := read(source)
-	if len(raw.HistoryBatches) != 2 {
+	if !interrupted && len(raw.HistoryBatches) != 2 {
 		t.Fatalf("unexpected source: %v", raw)
 	}
 	target := &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
@@ -125,6 +133,79 @@ func TestHistoryImport(t *testing.T) {
 		if strings.TrimSpace(string(output)) != want {
 			t.Fatalf("execution|nodes: want %s got %s", want, output)
 		}
+	}
+	if interrupted {
+		if len(raw.HistoryBatches) != 4 || fmt.Sprint(raw.HistoryNodeIds) != "[1 3 4 5]" {
+			t.Fatalf("unexpected source nodes %v", raw.HistoryNodeIds)
+		}
+		crash := func(side string) {
+			t.Helper()
+			pid := servers.PIDs()["history"]
+			check(servers.CrashService("history"))
+			check(servers.StartStoppedHistory(ctx, side))
+			if servers.PIDs()["history"] == pid {
+				t.Fatal("History PID unchanged")
+			}
+			host = connect(side)
+		}
+		stage := func(lo, hi int, applied bool, next int64, rows string) {
+			t.Helper()
+			request.HistoryBatches = raw.HistoryBatches[lo:hi]
+			resp, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			var token struct {
+				MutableStateRow []byte
+				DBRecordVersion int64
+				DBHistorySize   int64
+				ExistsInDB      bool
+			}
+			check(json.Unmarshal(resp.Token, &token))
+			state := &persistencepb.WorkflowMutableState{}
+			check(proto.Unmarshal(token.MutableStateRow, state))
+			if resp.EventsApplied != applied || token.ExistsInDB || token.DBRecordVersion != 1 || token.DBHistorySize != 0 || state.NextEventId != next || state.GetExecutionState().GetRunId() != target.RunId {
+				t.Fatalf("bad stage [%d,%d) applied=%t next=%d", lo, hi, resp.EventsApplied, state.NextEventId)
+			}
+			verify(rows)
+			t.Logf("stage [%d,%d) applied=%t next=%d execution|nodes=%s", lo, hi, applied, next, rows)
+			request.Token = resp.Token
+		}
+		stage(0, 2, true, 4, "0|2")
+		crash(second)
+		stage(1, 2, false, 4, "0|2")
+		request.HistoryBatches = raw.HistoryBatches[3:]
+		_, err := host.ImportWorkflowExecution(ctx, request)
+		st := status.Convert(err)
+		if st.Code() != codes.Aborted || st.Message() != "Resend events due to out of order delivery" || len(st.Details()) != 1 {
+			t.Fatalf("unexpected gap: %v", err)
+		}
+		gap, ok := st.Details()[0].(*details.RetryReplicationFailure)
+		if !ok || gap.NamespaceId != ns || gap.WorkflowId != target.WorkflowId || gap.RunId != target.RunId || gap.StartEventId != 3 || gap.EndEventId != 5 || gap.StartEventVersion != 1 || gap.EndEventVersion != 1 {
+			t.Fatalf("wrong retry range %v", st.Details())
+		}
+		verify("0|2")
+		stage(2, 4, true, 6, "0|4")
+		crash(first)
+		stage(2, 4, false, 6, "0|4")
+		request.HistoryBatches = nil
+		commit, err := host.ImportWorkflowExecution(ctx, request)
+		check(err)
+		if commit.EventsApplied || len(commit.Token) != 0 {
+			t.Fatalf("invalid commit %v", commit)
+		}
+		verify("1|4")
+		crash(second)
+		got := read(target)
+		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+			t.Fatalf("cold nodes %v", got.HistoryNodeIds)
+		}
+		for i, batch := range got.HistoryBatches {
+			if !proto.Equal(batch, raw.HistoryBatches[i]) {
+				t.Fatalf("cold batch %d changed", i)
+			}
+		}
+		verify("1|4")
+		t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
+		return
 	}
 	for index, batch := range raw.HistoryBatches {
 		if index == 1 {
