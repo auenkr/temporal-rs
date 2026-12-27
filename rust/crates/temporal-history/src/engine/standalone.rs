@@ -35,7 +35,10 @@ impl WorkflowApi {
             Some(StateAttributes::SyncWorkflowStateMutationAttributes(delta)) => {
                 let base = delta
                     .exclusive_start_versioned_transition
-                    .filter(|v| v.transition_count >= 0 && (v.transition_count == 0) == artifact.is_first_sync)
+                    .filter(|v| {
+                        v.transition_count >= 0
+                            && (v.transition_count == 0) == artifact.is_first_sync
+                    })
                     .ok_or_else(|| Error::invalid_argument("invalid standalone mutation base"))?;
                 if base.transition_count > 0 {
                     incremental = Some(base);
@@ -46,8 +49,15 @@ impl WorkflowApi {
                 let mut info = m
                     .execution_info
                     .ok_or_else(|| Error::invalid_argument("missing standalone info"))?;
-                if temporal_chasm::transition_history::check_staleness(&info.transition_history, &base).is_err()
-                    || info.transition_history.last().is_none_or(|t| t.transition_count <= base.transition_count)
+                if temporal_chasm::transition_history::check_staleness(
+                    &info.transition_history,
+                    &base,
+                )
+                .is_err()
+                    || info
+                        .transition_history
+                        .last()
+                        .is_none_or(|t| t.transition_count <= base.transition_count)
                     || !m.updated_sub_state_machines.is_empty()
                     || !m.updated_update_infos.is_empty()
                     || m.sub_state_machine_tombstone_batches
@@ -134,22 +144,38 @@ impl WorkflowApi {
                     lease.release()?;
                     return pointer.release();
                 }
-                let base = incremental.ok_or(Error::NotPorted("standalone snapshot replacement"))?;
-                if ns.active_cluster_name() != source || ns.failover_version() != transition.namespace_failover_version
+                let base =
+                    incremental.ok_or(Error::NotPorted("standalone snapshot replacement"))?;
+                if ns.active_cluster_name() != source
+                    || ns.failover_version() != transition.namespace_failover_version
                     || check_staleness(history, &base).is_err()
-                    || history.iter().any(|t|check_staleness(&info.transition_history,t).is_err())
-                    || !state.is_running() {
+                    || history
+                        .iter()
+                        .any(|t| check_staleness(&info.transition_history, t).is_err())
+                    || !state.is_running()
+                {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
                 }
                 state.import_standalone(snapshot, true)?;
-                lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Passive, None, WriteEffects::default()).await?.release()?;
+                lease
+                    .persist(
+                        shard.as_ref(),
+                        Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                        TransactionPolicy::Passive,
+                        None,
+                        WriteEffects::default(),
+                    )
+                    .await?
+                    .release()?;
                 return pointer.release();
             }
             Ok(_) => return Err(Error::NotPorted("standalone current run conflict")),
             Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
             Err(err) => return Err(err),
         }
-        if incremental.is_some(){return Err(Error::NotPorted("standalone mutation without local base"))}
+        if incremental.is_some() {
+            return Err(Error::NotPorted("standalone mutation without local base"));
+        }
         if ns.active_cluster_name() != source
             || ns.failover_version() != transition.namespace_failover_version
         {

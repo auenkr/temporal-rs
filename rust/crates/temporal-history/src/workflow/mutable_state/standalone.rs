@@ -64,9 +64,11 @@ impl MutableState {
             .execution_info
             .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
         if incremental {
-            let batches=std::mem::take(&mut info.sub_state_machine_tombstone_batches);
-            state_sync::merge_execution_info(&mut self.execution_info,info,false);
-            self.execution_info.sub_state_machine_tombstone_batches.extend(batches);
+            let batches = std::mem::take(&mut info.sub_state_machine_tombstone_batches);
+            state_sync::merge_execution_info(&mut self.execution_info, info, false);
+            self.execution_info
+                .sub_state_machine_tombstone_batches
+                .extend(batches);
             self.limit_tombstones();
         } else {
             info.task_generation_shard_clock_timestamp =
