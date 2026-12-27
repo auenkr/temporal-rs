@@ -7,6 +7,39 @@ import subprocess
 import sys
 import traceback
 
+def cleanup_report(folder, side, events, calls, launch, connected, returncode):
+    from datetime import datetime, timedelta
+    submitted = [t for t, msg in events if msg == 'public-delete']
+    results = [(t, msg) for t, msg in events if msg.startswith('delete-result ')]
+    invokes = [t for t, msg in events if msg.endswith('/DeleteSchedule')]
+    deletes = [c for c in map(json.loads, calls) if c['scenario'] == 'scheduler_unlimited_replay'
+               and c['method'].endswith('/DeleteSchedule')]
+    snapshots = json.loads((folder / f'{side}-durable.json').read_text())
+    observations = []
+    for snap in snapshots:
+        first = datetime.fromisoformat(snap['first'])
+        ticks = []
+        for key, runs in snap['targets'].items():
+            at = datetime.fromisoformat(key.split('-target-')[1])
+            if len(runs) == 1 and runs == snap['recorded'].get(key):
+                ticks.append(1 + (at - first) // timedelta(seconds=15))
+        observations.append(dict(at=snap['at'], original=snap['roots'] == [snap['seed']],
+                                 closed=snap['closed'] if snap['roots'] else None,
+                                 actions=snap['actions'], matched_ticks=sorted(ticks),
+                                 duplicates=snap['duplicates']))
+    evidence = dict(submitted=submitted, results=results, invokes=invokes, attempts=deletes,
+                    launch=launch, connected=connected, observations=observations)
+    (folder / f'{side}-cleanup.json').write_text(json.dumps(evidence, indent=2))
+    print('cleanup', folder.name, side, evidence, flush=True)
+    assert len(submitted) == len(results) == 1 and len(invokes) == len(deletes)
+    assert all(submitted[0] <= t <= results[0][0] for t in invokes)
+    assert len(observations) == (3 if returncode else 1)
+    assert all(o['original'] and not o['duplicates'] for o in observations)
+    if not returncode:
+        assert observations[0]['closed'] and observations[0]['matched_ticks'] == [1, 2, 3, 4]
+        assert any(c['code'] == 'OK' and c['peer'] == '127.0.0.1:7234' for c in deletes)
+
+
 summary = ['|Pair|History|Last refused dial ms|Connected ms|Ready ms|Public create ms|First invoke ms|Channel|Attempts|Strict|',
            '|---|---|---:|---:|---:|---:|---:|---|---|---|']
 
@@ -25,12 +58,12 @@ def sample(pair, folder, side):
         result = subprocess.run(['../bin/evals', 'run', '-label', label, '-iterations', '1',
                                  '-out', folder / (label + '.json'), '-logs', logs],
                                 env=env, stdout=out, stderr=subprocess.STDOUT)
-    if os.getenv("SCHEDULER_DURABLE") == "true" and "public-result connection error" in console.read_text():
+    if os.getenv("SCHEDULER_CLEANUP_OBSERVE") == "true" or (os.getenv("SCHEDULER_DURABLE") == "true" and "public-result connection error" in console.read_text()):
         snapshots = [json.loads(line[8:]) for line in console.read_text().splitlines() if line.startswith("durable ")]
         (folder / f"{side}-durable.json").write_text(json.dumps(snapshots, indent=2))
         for snap in snapshots:
             print("durable", pair, side, snap, flush=True)
-        if len(snapshots) != 2:
+        if os.getenv("SCHEDULER_CLEANUP_OBSERVE") != "true" and len(snapshots) != 2:
             print("Missing durable observations", pair, side, flush=True)
     return analyze(pair, folder, side, logs, console, result.returncode)
 
@@ -59,6 +92,8 @@ def analyze(pair, folder, side, logs, console, returncode):
     offsets = '|'.join(f'{(t-launch)/1e6:.3f}' for t in (refused, connected, ready, public, first))
     summary.append(f'|{pair}|{side}|{offsets}|{state}|{", ".join(codes)}|{"PASS" if passed else "FAIL"}|')
     print(summary[-1], flush=True)
+    if os.getenv("SCHEDULER_CLEANUP_OBSERVE") == "true":
+        cleanup_report(folder, side, events, calls, launch, connected, returncode)
     return passed
 
 

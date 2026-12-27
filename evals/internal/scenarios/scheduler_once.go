@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -144,15 +145,18 @@ func SchedulerOnce(name string) []Scenario {
 		return nil
 	}
 	verify := func(ctx context.Context, env *Env) error {
-		deleted := false
+		deleted, submitted := false, false
 		cleanup := func(ctx context.Context) error {
+			submitted = true
+			fmt.Printf("peer-timing %d public-delete\n", time.Now().UnixNano())
 			_, err := env.Client.WorkflowService().DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
 			deleted = err == nil
+			fmt.Printf("peer-timing %d delete-result %v\n", time.Now().UnixNano(), err)
 			return err
 		}
 		if unlimited {
 			defer func() {
-				if !deleted {
+				if !deleted && !(submitted && os.Getenv("SCHEDULER_CLEANUP_OBSERVE") == "true") {
 					stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
 					fmt.Printf("fallback cleanup %v\n", cleanup(stop))
@@ -236,5 +240,5 @@ func SchedulerOnce(name string) []Scenario {
 		return recorded(ctx, total)
 	}
 	observe := func() { observeScheduler(ns, id, run, fire, period) }
-	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveFailure: observe}}
+	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveScheduler: observe}}
 }

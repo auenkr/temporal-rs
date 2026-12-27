@@ -647,17 +647,24 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
+		if scenario.Name == "scheduler_unlimited_replay" && s.Status == report.Passed && os.Getenv("SCHEDULER_CLEANUP_OBSERVE") == "true" {
+			scenario.ObserveScheduler()
+		}
 		if scenario.Name == "scheduler_unlimited_replay" && s.Status != report.Passed && os.Getenv("SCHEDULER_TIMING") == "1" {
 			// The verdict and cleanup attempt are final. Leave processes alive
 			// to observe a late automatic dial without issuing another RPC.
 			deadline := time.Now().Add(12 * time.Second)
-			observe := scenario.ObserveFailure != nil && os.Getenv("SCHEDULER_DURABLE") == "true"
+			observe := scenario.ObserveScheduler != nil && os.Getenv("SCHEDULER_DURABLE") == "true"
 			if observe {
-				scenario.ObserveFailure()
+				scenario.ObserveScheduler()
 			}
 			time.Sleep(time.Until(deadline))
 			if observe {
-				scenario.ObserveFailure()
+				scenario.ObserveScheduler()
+				if os.Getenv("SCHEDULER_CLEANUP_OBSERVE") == "true" {
+					time.Sleep(time.Until(deadline.Add(20 * time.Second)))
+					scenario.ObserveScheduler()
+				}
 			}
 		}
 		if (s.Name == "history_time_write" || s.Name == "history_options") && s.Status == report.Passed {
