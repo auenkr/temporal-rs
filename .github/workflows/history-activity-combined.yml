@@ -1,7 +1,7 @@
 name: Combined History activity validation
 on:
   push:
-    branches: [t3/history-activity-combined-validation]
+    branches: [t3/history-activity-combined-validation, t3/history-activity-validity]
     paths: ['.github/workflows/history-activity-combined.yml', 'evals/scripts/history-activity-combined.sh']
 permissions:
   contents: read
@@ -52,15 +52,20 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
+      - name: Direct activity validity and takeover
+        if: github.ref_name == 't3/history-activity-validity'
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_validity
       - name: Administration
+        if: github.ref_name == 't3/history-activity-combined-validation'
         working-directory: evals
         run: bash scripts/history-activity-combined.sh history_activity_admin
       - name: By-ID heartbeat and completion
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref_name == 't3/history-activity-combined-validation' }}
         working-directory: evals
         run: bash scripts/history-activity-combined.sh history_activity_by_id
       - name: By-ID failure and cancellation
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref_name == 't3/history-activity-combined-validation' }}
         working-directory: evals
         run: bash scripts/history-activity-combined.sh history_activity_terminal
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

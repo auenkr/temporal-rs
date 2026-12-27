@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=$1
 case "$EVALS_SCENARIO" in
-  history_activity_admin|history_activity_by_id|history_activity_terminal) ;;
+  history_activity_admin|history_activity_by_id|history_activity_terminal|history_activity_validity) ;;
   *) exit 2 ;;
 esac
 dir="../results/$EVALS_SCENARIO"
@@ -25,7 +25,7 @@ for side in go rust; do
   ' "$dir/$side.json"
   case "$EVALS_SCENARIO" in
     history_activity_admin) expected="go $side" ;;
-    history_activity_by_id) expected="go $side go" ;;
+    history_activity_by_id|history_activity_validity) expected="go $side go" ;;
     history_activity_terminal) expected=go ;;
   esac
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
@@ -34,4 +34,11 @@ for side in go rust; do
     exit 1
   fi
 done
+if [[ $EVALS_SCENARIO == history_activity_validity ]]; then
+  for side in go rust; do
+    grep '^activity validity stage=' "$dir/$side.log" > "$dir/$side-probes.log"
+    test "$(wc -l < "$dir/$side-probes.log")" -eq 27
+  done
+  diff -u "$dir/go-probes.log" "$dir/rust-probes.log"
+fi
 ../bin/evals compare "$dir/go.json" "$dir/rust.json" | tee "$dir/comparison.md" >> "$GITHUB_STEP_SUMMARY"

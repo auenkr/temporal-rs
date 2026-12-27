@@ -576,6 +576,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_admin" {
 		selected = []scenarios.Scenario{scenarios.ActivityAdmin(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_validity" {
+		selected = []scenarios.Scenario{scenarios.ActivityValidity(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_create" {
 		selected = scenarios.SchedulerCreate()
 		iterations = 1
@@ -748,7 +751,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("LEGACY_DLQ_CONFIG") == "" {
 		dynamicConfig, err = filepath.Abs("config/history-multi.yaml")
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "pause_handoff" || focus == "history_activity_admin" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "pause_handoff" || focus == "history_activity_admin" || focus == "history_activity_validity" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {

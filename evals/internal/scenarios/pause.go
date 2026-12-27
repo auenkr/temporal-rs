@@ -51,6 +51,9 @@ func pauseScenario(name, original string) Scenario {
 			resetWorkflow: resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: run.GetID(), queue: queue},
 			runID:         run.GetRunID(),
 		}
+		if name == "history_activity_validity" {
+			return w.activityValidity(ctx, original)
+		}
 		if name == "history_activity_admin" {
 			return w.directActivityAdmin(ctx, original)
 		}
