@@ -76,6 +76,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	defer conn.Close()
 	h := historyservice.NewHistoryServiceClient(conn)
 	execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+	if err := pollWithoutForward(ctx, h, ns, execution); err != nil {
+		return err
+	}
 	state, err := h.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution})
 	if err != nil || !proto.Equal(state.GetExecution(), execution) || state.GetNextEventId() != before.next || before.next != 6 {
 		return fmt.Errorf("%s mutable state disagrees with execution: %v", impl, err)

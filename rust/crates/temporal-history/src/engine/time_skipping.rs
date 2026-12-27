@@ -78,10 +78,20 @@ impl WorkflowApi {
                 State::Created | State::Running
             );
             if !running && key.run_id.is_empty() {
-                let current = self.cache.current_run_id(shard.as_ref(), key.clone(), workflow_archetype_id(), Priority::Low).await?;
+                let current = self
+                    .cache
+                    .current_run_id(
+                        shard.as_ref(),
+                        key.clone(),
+                        workflow_archetype_id(),
+                        Priority::Low,
+                    )
+                    .await?;
                 if current != lookup.run_id {
                     lease.release()?;
-                    return Err(Error::unavailable("unable to locate current workflow execution"));
+                    return Err(Error::unavailable(
+                        "unable to locate current workflow execution",
+                    ));
                 }
             }
             lease.release()?;

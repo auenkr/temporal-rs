@@ -105,11 +105,26 @@ func SeedHistoryTime(ctx context.Context, c *cluster.Cluster, impl string) (Scen
 		}
 		probes = append(probes, timeProbe{req, r, started.RunId, stored, data})
 	}
+	ordinary, err := e.start(ctx, completeWorkflow, "ready")
+	if err != nil {
+		return Scenario{}, err
+	}
+	var result string
+	if err := ordinary.Get(ctx, &result); err != nil || result != "completed:ready" {
+		return Scenario{}, fmt.Errorf("ordinary run %q %v", result, err)
+	}
 	if err := c.SwapHistory(ctx, impl); err != nil {
 		return Scenario{}, err
 	}
+	// Ring membership can precede reconnection by the existing Go client.
+	if err := eventually(ctx, 15*time.Second, func() error {
+		_, err := e.Client.DescribeWorkflowExecution(ctx, ordinary.GetID(), ordinary.GetRunID())
+		return err
+	}); err != nil {
+		return Scenario{}, err
+	}
 	return Scenario{Name: "history_time", Once: true, Run: func(ctx context.Context, env *Env) error {
-		return pollHistoryTime(ctx, env, nsid, probes)
+		return pollHistoryTime(ctx, env, nsid, probes, &common.WorkflowExecution{WorkflowId: ordinary.GetID(), RunId: ordinary.GetRunID()})
 	}}, nil
 }
 
@@ -143,7 +158,7 @@ type timeProbe struct {
 	data    string
 }
 
-func pollHistoryTime(ctx context.Context, env *Env, ns string, probes []timeProbe) error {
+func pollHistoryTime(ctx context.Context, env *Env, ns string, probes []timeProbe, ordinary *common.WorkflowExecution) error {
 	f, err := os.Create(filepath.Join(os.Getenv("HISTORY_PEERS"), "direct.jsonl"))
 	if err != nil {
 		return err
@@ -156,6 +171,9 @@ func pollHistoryTime(ctx context.Context, env *Env, ns string, probes []timeProb
 	defer conn.Close()
 	h := history.NewHistoryServiceClient(conn)
 	svc := env.Client.WorkflowService()
+	if err := pollWithoutForward(ctx, h, ns, ordinary); err != nil {
+		return err
+	}
 	for _, p := range probes {
 		id := p.request.WorkflowExecution.WorkflowId
 		for _, token := range []string{"forward", "different"} {
@@ -209,5 +227,19 @@ func pollHistoryTime(ctx context.Context, env *Env, ns string, probes []timeProb
 		return fmt.Errorf("disabled %v", err)
 	}
 	fmt.Println("HISTORY_TIME disabled PermissionDenied")
+	return nil
+}
+
+func pollWithoutForward(ctx context.Context, h history.HistoryServiceClient, ns string, execution *common.WorkflowExecution) error {
+	r, err := h.PollWorkflowExecutionTimeSkipping(ctx, &history.PollWorkflowExecutionTimeSkippingRequest{
+		NamespaceId: ns, Request: &wf.PollWorkflowExecutionTimeSkippingRequest{WorkflowExecution: execution, FastForwardId: "absent"},
+	})
+	want := &wf.PollWorkflowExecutionTimeSkippingResponse{
+		FastForwardPollingResult: enums.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+		FailedReason:             "the requested fast_forward_id does not match the execution's current fast-forward",
+	}
+	if err != nil || !proto.Equal(r.GetResponse(), want) {
+		return fmt.Errorf("ordinary run poll %v %v", r, err)
+	}
 	return nil
 }
