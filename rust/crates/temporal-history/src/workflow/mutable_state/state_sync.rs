@@ -55,10 +55,14 @@ impl MutableState {
         if !snapshot.chasm_nodes.is_empty()
             && (snapshot.chasm_nodes.len() != 1
                 || self.chasm_nodes.len() != 1
-                || !self.chasm_nodes.get("").zip(snapshot.chasm_nodes.get("")).is_some_and(|(local, remote)| {
-                    remote.metadata.as_ref() == Some(&*local.metadata)
-                        && remote.data == local.data.clone().map(Into::into)
-                }))
+                || !self
+                    .chasm_nodes
+                    .get("")
+                    .zip(snapshot.chasm_nodes.get(""))
+                    .is_some_and(|(local, remote)| {
+                        remote.metadata.as_ref() == Some(&*local.metadata)
+                            && remote.data == local.data.clone().map(Into::into)
+                    }))
         {
             return Err(Error::NotPorted("a run with CHASM nodes"));
         }

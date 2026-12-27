@@ -2,20 +2,30 @@ use super::*;
 use crate::workflow::mutable_state::PartialRefresh;
 use temporal_chasm::transition_history;
 use temporal_common::error::ErrorKind;
-use temporal_proto::temporal::server::api::errordetails::v1::{RetryReplicationFailure, SyncStateFailure};
-use temporal_proto::temporal::server::api::persistence::v1::{VersionedTransition, WorkflowExecutionInfo};
+use temporal_proto::temporal::server::api::errordetails::v1::{
+    RetryReplicationFailure, SyncStateFailure,
+};
+use temporal_proto::temporal::server::api::persistence::v1::{
+    VersionedTransition, WorkflowExecutionInfo,
+};
 
 fn transition_list(history: &[VersionedTransition]) -> String {
-    let entries = history.iter().map(|item| {
-        let mut fields = Vec::new();
-        if item.namespace_failover_version != 0 {
-            fields.push(format!("namespace_failover_version:{}", item.namespace_failover_version));
-        }
-        if item.transition_count != 0 {
-            fields.push(format!("transition_count:{}", item.transition_count));
-        }
-        fields.join(" ")
-    }).collect::<Vec<_>>();
+    let entries = history
+        .iter()
+        .map(|item| {
+            let mut fields = Vec::new();
+            if item.namespace_failover_version != 0 {
+                fields.push(format!(
+                    "namespace_failover_version:{}",
+                    item.namespace_failover_version
+                ));
+            }
+            if item.transition_count != 0 {
+                fields.push(format!("transition_count:{}", item.transition_count));
+            }
+            fields.join(" ")
+        })
+        .collect::<Vec<_>>();
     format!("[{}]", entries.join(" "))
 }
 
