@@ -1,0 +1,16 @@
+name: Replicated completion before overdue timer promotion
+on:
+  push:
+    branches: [wip/m2-overdue-completion]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-overdue-completion.yml', '.github/workflows/namespace-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: overdue-completion
+      global_restore: true
+      history_case: activity_failback_promoted_timeout

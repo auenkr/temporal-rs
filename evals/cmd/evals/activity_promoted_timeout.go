@@ -53,6 +53,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		return err
 	}
 	matched := 0
+	var timerHex string
 	for _, row := range strings.Fields(rows) {
 		data, err := hex.DecodeString(row)
 		if err != nil {
@@ -65,6 +66,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		fmt.Printf("passive timer %v due=%s\n", &timer, due)
 		if timer.TaskType == serverenums.TASK_TYPE_CHASM_PURE && timer.GetChasmTaskInfo().GetArchetypeId() == activity.ArchetypeID && timer.NamespaceId == namespaceID && timer.WorkflowId == id && timer.RunId == start.RunId && timer.VisibilityTime.AsTime().Equal(visibility) {
 			matched++
+			timerHex = row
 		}
 	}
 	if matched != 1 {
@@ -97,6 +99,24 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 				return fmt.Errorf("overdue rows changed on %s: %v", cell.name, err)
 			}
 			fmt.Printf("overdue run=%s cell=%s running unchanged after %s\n", run, cell.name, time.Since(due))
+		}
+		if os.Getenv("FAILBACK_OVERDUE_COMPLETION") == "true" {
+			pending := func() error {
+				count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, timerHex))
+				if err != nil || count != "1" {
+					return fmt.Errorf("overdue standby timer count %q: %v", count, err)
+				}
+				return nil
+			}
+			if err := pending(); err != nil {
+				return err
+			}
+			result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("completed-" + start.RunId)}}}
+			_, err := active.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: held.poll.Identity, TaskToken: task.TaskToken, Result: result})
+			if err != nil {
+				return fmt.Errorf("complete overdue attempt: %w", err)
+			}
+			return verifyOverdueCompletion(ctx, active, standby, query, result, due, pending, promote)
 		}
 	}
 	promotion := time.Now()
@@ -147,5 +167,72 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		return fmt.Errorf("duplicate timeout write for %s: %v", run, err)
 	}
 	fmt.Printf("overdue run=%s single outcome stable for 12s\n", run)
+	return nil
+}
+
+func verifyOverdueCompletion(ctx context.Context, active, standby *restoreCluster, query *wf.DescribeActivityExecutionRequest, result *common.Payloads, due time.Time, pending, promote func() error) error {
+	run := uuid.MustParse(query.RunId)
+	var closed time.Time
+	baseline := map[*restoreCluster]string{}
+	check := func(ctx context.Context, cell *restoreCluster) error {
+		desc, err := cell.workflow.DescribeActivityExecution(ctx, query)
+		info := desc.GetInfo()
+		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 1 || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(desc.GetOutcome().GetResult(), result) || desc.GetOutcome().GetFailure() != nil {
+			return fmt.Errorf("%s expected single completion: %v %v", cell.name, desc, err)
+		}
+		at := info.GetCloseTime().AsTime()
+		if at.Before(due) || (!closed.IsZero() && !at.Equal(closed)) {
+			return fmt.Errorf("%s close %s due %s prior %s", cell.name, at, due, closed)
+		}
+		db := workerCluster{restoreCluster: cell}
+		row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('Outcome','UTF8')`, run[:]))
+		if err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(row)
+		if err != nil {
+			return err
+		}
+		var metadata persistence.ChasmNodeMetadata
+		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
+			return fmt.Errorf("%s wrong completion owner %v: %v", cell.name, &metadata, err)
+		}
+		rows, err := standaloneRows(ctx, "global_"+cell.name, run)
+		if err != nil {
+			return err
+		}
+		if prior, ok := baseline[cell]; ok && rows != prior {
+			return fmt.Errorf("%s changed completed rows or record version for %s", cell.name, run)
+		}
+		closed, baseline[cell] = at, rows
+		fmt.Printf("overdue completion run=%s cell=%s due=%s closed=%s transition=%v\n", run, cell.name, due, closed, metadata.LastUpdateVersionedTransition)
+		return nil
+	}
+	if err := check(ctx, active); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "overdue completion replicated", func(ctx context.Context) error { return check(ctx, standby) }); err != nil {
+		return err
+	}
+	if err := pending(); err != nil {
+		return err
+	}
+	fmt.Printf("overdue timer still stored after replicated completion run=%s before promotion\n", run)
+	if err := promote(); err != nil {
+		return err
+	}
+	for _, delay := range []time.Duration{0, 12 * time.Second} {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		for _, cell := range []*restoreCluster{active, standby} {
+			if err := check(ctx, cell); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Printf("overdue completion run=%s single outcome and both record versions stable 12s after promotion\n", run)
 	return nil
 }
