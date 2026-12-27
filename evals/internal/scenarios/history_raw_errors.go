@@ -12,6 +12,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -56,7 +57,8 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 		text string
 	}
 	invalid := func(text string) expected { return expected{codes.InvalidArgument, text} }
-	malformed := expected{codes.Unknown, "proto: cannot parse invalid wire-format data"}
+	malformed := expected{codes.Unknown, "proto:\u00a0cannot parse invalid wire-format data"}
+	masked := expected{codes.Unknown, "something went wrong, please retry (8ebadbc7)"}
 	missing, err := proto.Marshal(&tokenspb.RawHistoryContinuation{RunId: execution.RunId})
 	if err != nil {
 		return err
@@ -84,8 +86,8 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 			}
 		}
 	}
-	check("truncated varint", &request{MaximumPageSize: 1, StartEventId: 1, NextPageToken: bad}, malformed, malformed)
-	check("truncated field", &request{MaximumPageSize: 1, StartEventId: 1, NextPageToken: []byte{0x0a, 3, 'x'}}, malformed, malformed)
+	check("truncated varint", &request{MaximumPageSize: 1, StartEventId: 1, NextPageToken: bad}, malformed, masked)
+	check("truncated field", &request{MaximumPageSize: 1, StartEventId: 1, NextPageToken: []byte{0x0a, 3, 'x'}}, malformed, masked)
 	noHistory := invalid("Invalid version histories.")
 	check("missing histories", &request{MaximumPageSize: 1, StartEventId: 1, NextPageToken: missing}, noHistory, noHistory)
 	pageSize, noRange := invalid("Invalid PageSize."), invalid("Invalid event query range.")
@@ -98,7 +100,8 @@ func rawTokenPrecedence(ctx context.Context, ns string, execution, alternate *co
 		check("bad run and bad token", &request{Execution: &commonpb.WorkflowExecution{WorkflowId: execution.WorkflowId, RunId: "bad"}, MaximumPageSize: 1, StartEventId: 1, NextPageToken: bad}, malformed, invalid("Invalid RunId."))
 		other := &commonpb.WorkflowExecution{WorkflowId: execution.WorkflowId, RunId: alternate.RunId}
 		unknown := expected{codes.Internal, fmt.Sprintf("version histories does not contains given item: %v, %v", &historyspb.VersionHistoryItem{EventId: 3, Version: 9}, histories)}
-		check("unknown end and wrong run", &request{Execution: other, MaximumPageSize: 1, EndEventId: 4, EndEventVersion: 9, NextPageToken: saved}, unknown, unknown)
+		maskedVersion := expected{codes.Internal, "something went wrong, please retry (" + common.ErrorHash(status.Error(unknown.code, unknown.text)) + ")"}
+		check("unknown end and wrong run", &request{Execution: other, MaximumPageSize: 1, EndEventId: 4, EndEventVersion: 9, NextPageToken: saved}, unknown, maskedVersion)
 		negative := invalid("Invalid FirstEventId and NextEventId combination.")
 		check("negative start and wrong run", &request{Execution: other, MaximumPageSize: 1, StartEventId: -1, StartEventVersion: 10, NextPageToken: saved}, negative, negative)
 		mismatch := invalid("Invalid pagination token.")
