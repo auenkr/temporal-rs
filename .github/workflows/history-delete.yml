@@ -6,7 +6,7 @@ on:
         type: string
         default: history_delete
   push:
-    branches: [t3/history-delete-records, t3/history-force-delete, t3/history-fixture-retest, wip/m2-history-fixtures, wip/m2-hc-direct-*]
+    branches: [t3/history-delete-records, t3/history-force-delete, t3/history-fixture-retest, wip/m2-history-fixtures, wip/m2-history-ten, wip/m2-hc-direct-*]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-delete.yml']
   workflow_dispatch:
 permissions:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   paired:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures') && 120 || 50 }}
+    timeout-minutes: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten') && !inputs.scenario && 120 || 50 }}
     services:
       postgres:
         image: postgres:17.5
@@ -24,6 +24,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      RETEST: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten') && !inputs.scenario }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
       SQL_USER: temporal
@@ -60,7 +61,7 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Go History
-        if: github.ref_name != 't3/history-fixture-retest' && github.ref_name != 'wip/m2-history-fixtures'
+        if: env.RETEST != 'true'
         working-directory: evals
         env:
           HISTORY_IMPL: go
@@ -78,7 +79,7 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
       - name: Rust History
-        if: github.ref_name != 't3/history-fixture-retest' && github.ref_name != 'wip/m2-history-fixtures'
+        if: env.RETEST != 'true'
         working-directory: evals
         env:
           HISTORY_IMPL: rust
@@ -99,10 +100,10 @@ jobs:
             ' "../results/$side.json"
           done
       - name: Retest shared History scenarios on one build
-        if: (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures')
+        if: env.RETEST == 'true'
         working-directory: evals
         run: bash scripts/history-fixture-retest.sh
-      - if: always() && (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures')
+      - if: always() && env.RETEST == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: history-fixture-retest
