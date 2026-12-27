@@ -129,6 +129,11 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		if os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+			if err := baselineActivities(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct activities: %w", impl, err)
+			}
+		}
 		if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
 			return err
 		}
