@@ -17,7 +17,7 @@ The runtime and evaluation revision is 68ee3ba3cefa0f70068e454047a03b6a1b0c14d7,
 | GetReplicationMessages | M8 | Enabled polling and durable checkpoints. Disabled returns Unavailable. |
 | InvokeStateMachineMethod | M8 | Three exact Unknown rejections from the empty remote registry and unchanged persisted state. No successful remote executor. |
 
-Artifact 17953635461 from 52051242246 has 79 explicit handlers and zero default methods. Of 24 unique successful direct methods, the enabled DLQ window repeats 12 and adds GetReplicationMessages, GetDLQReplicationMessages and GetReplicationStatus. The enabled sync inventory 17953412838 from 52051252090 adds SyncActivity. The peer inventory 17954240104 from 52051266755 adds 12 of 14 after excluding GetMutableState and GetWorkflowExecutionHistory. That yields 40 unique successes across those inventories. An override alone gives no execution evidence. Disabled GetDLQReplicationMessages is a separate Unavailable check. HistoryService CancelNexusOperation matches expected rejections only. CHASM cancellation and scheduler calls are separate services.
+Artifact 17953635461 from 52051242246 has 79 trait overrides and zero inherited defaults. The HistoryService implementation in handler.rs writes 41 async methods individually. The 38 workflow_methods! entries expand into async methods in that same implementation and delegate through api.$method. Neither count establishes successful runtime coverage. Of 24 unique successful direct methods, the enabled DLQ window repeats 12 and adds GetReplicationMessages, GetDLQReplicationMessages and GetReplicationStatus. The enabled sync inventory 17953412838 from 52051252090 adds SyncActivity. The peer inventory 17954240104 from 52051266755 adds 12 of 14 after excluding GetMutableState and GetWorkflowExecutionHistory. That yields 40 unique successes across those inventories. An override alone gives no execution evidence. Disabled GetDLQReplicationMessages is a separate Unavailable check. HistoryService CancelNexusOperation matches expected rejections only. CHASM cancellation and scheduler calls are separate services.
 
 Job 160942558185 logged replace, retry, twice, multi-no-retry, multi-no-conversion and started on both sides. Keep the callback allowlist in the multi fixture only. The original scheduler overlay tried to compile History-only request types inside the generated SchedulerService package (52049027836). Workflow ID extraction now applies only to History. The earlier combined check 52048960779 failed Clippy. The corrected build preserves the guard against event ID overflow.
 
@@ -32,3 +32,14 @@ The other focused successes were timed writes and chains 52051239534, archival c
 Separate b07327c3a comparison 52054737771 passed on both implementations. The ownership probe signals a random missing workflow on each relevant shard via 7234 and 8234. Require the typed old-owner failure naming the new owner and a new-owner NotFound before the original token is used once. Go job 160953784143 checked shard 1, Rust receiver 160953783844 checked shards 2 and 4. Replay was rejected on both. Go attempt 2 arrived 33.891 seconds early and Rust 13.231 milliseconds late. The observer leaves this timing difference visible.
 
 Global restore 52051290072 job 160942714286 verified reset gap duplicate delivery before a v2 workflow poll was canceled. Artifact 17953723883 shows the same queue smoke-c102c71a-8c11-42a1-b432-5f49a1975e18 unloaded by Go Matching for NamespaceStateChange at 04:15:07.612 UTC, the same millisecond Go Frontend reported cancellation. Poll budget and receiver guards remain unchanged.
+
+## Final frozen result
+
+CI 52051239063 passed, including broad PostgreSQL evaluation job
+160955627758 and its eight Worker controls. Global restore 52051290072
+finished green after the failed-only retry of gap-receiver in job
+160960152791 at the same SHA. Thus all 22 workflows have green outcomes,
+20 on first attempt. Retain the two first-attempt failures above. Neither
+the stale owner nor canceled poll is resolved by a retry. Subsequent
+ownership probes are separate observations, including 52058587718 where
+both Rust trials saw about a second of stale ownership before completion.
