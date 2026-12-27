@@ -295,6 +295,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_unbind_session" {
 		selected = []scenarios.Scenario{scenarios.HistoryUnbindSession(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_sdk_expiry" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivitySDKExpiry}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_sdk_checkpoint_clear" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivitySDKCheckpointClear}
 	}
