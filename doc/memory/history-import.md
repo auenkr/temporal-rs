@@ -317,3 +317,40 @@ This verifies process continuity and recovery on PostgreSQL. Health and
 membership are sampled at swap boundaries. Reverse reads run after ring
 convergence and can retry Unavailable for up to 20 seconds. The test does
 not establish uninterrupted RPC availability or a single TCP connection.
+
+## First public reverse read at replacement History health
+
+[Actions 52086120815](https://github.com/auenkr/temporal-rs/actions/runs/52086120815)
+passed all four jobs at `4ab85dc9e5496aaaa8d3f3e9a921418328be2d7d` on
+`t3/history-reverse-first-read`. The separate `history-reverse-first-read`
+workflow overlays only the diagnostic files under `evals/history-reverse-first-read`.
+It leaves the verified live import fixture unchanged.
+
+Each job kept the same Go and Rust Frontend PIDs and warmed public channels
+through three replacements (second, first, second). Both had to observe an
+empty History ring before relaunch. After the first direct History SERVING
+observation, both calls started within 12–100 microseconds, before the
+explicit convergence wait. Both membership views had to converge afterward.
+The test records each public call in `first-read.jsonl` with peer, PID,
+status, message, timing relative to health and full protobuf equality.
+
+| History transition | Go Frontend first OK | Rust Frontend first OK | Unavailable recovery completion in ms since health |
+| --- | --- | --- | --- |
+| Go → Go | 3/3 | 3/3 | none needed |
+| Rust → Go | 3/3 | 3/3 | none needed |
+| Go → Rust | 1/3 | 3/3 | Go 429.746, 427.644 |
+| Rust → Rust | 0/3 | 2/3 | Go 417.394, 610.518, 435.316 and Rust 293.747 |
+
+Of 24 first calls, 18 returned the exact suffix immediately on attempt one.
+Four Go Frontend failures reported connection refused at 127.0.0.1:7234.
+In Rust → Rust round two both reported `Not enough hosts to serve the request`.
+All six Unavailable calls recovered on attempt two, issued 100 ms after the
+error. Every successful response matched the Go baseline for the omitted-run
+cursor after event 3, including events 2 and 1 and no further token.
+
+Direct health alone did not guarantee first-call availability. These are
+observations from one PostgreSQL matrix with a terminated workflow and no
+concurrent import ownership change. Membership may already have converged
+naturally at sampling. The client disables configured retries, but internal
+Frontend retries can affect timing. This does not isolate the root cause or
+establish failure rates for production.
