@@ -272,6 +272,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_force" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityForce}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_start" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityStart}
 	}
