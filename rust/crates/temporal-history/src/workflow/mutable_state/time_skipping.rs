@@ -87,7 +87,6 @@ impl MutableState {
             }),
             fast_forward_info_last_update_versioned_transition: Some(stamp),
             last_update_versioned_transition: self.transition_history_enabled.then_some(stamp),
-            ..Default::default()
         });
         self.restore_clock();
         if config.enabled {

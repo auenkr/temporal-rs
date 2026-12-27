@@ -336,7 +336,6 @@ impl WorkflowApi {
                         identity: pause.identity.clone(),
                         reason: pause.reason.clone(),
                     }),
-                ..Default::default()
             }),
             ..Default::default()
         };

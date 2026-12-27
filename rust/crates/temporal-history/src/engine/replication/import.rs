@@ -409,9 +409,8 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("divergent import continuation"));
             }
         }
-        let mut next = state.next_event_id();
         let version = batches[0][0].version;
-        for event in batches.iter().flatten() {
+        for (next, event) in (state.next_event_id()..=i64::MAX).zip(batches.iter().flatten()) {
             if event.event_id != next || next == i64::MAX {
                 return Err(Error::invalid_argument("event ID mismatch"));
             }
@@ -420,7 +419,6 @@ impl WorkflowApi {
             {
                 return Err(Error::invalid_argument("event version mismatch"));
             }
-            next += 1;
         }
         state.apply_events(
             &uuid::Uuid::new_v4().to_string(),

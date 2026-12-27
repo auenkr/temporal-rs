@@ -774,7 +774,6 @@ impl WorkflowApi {
     ) -> Result<()> {
         let shard = self.shard()?;
         let old = lease.state().expect("loaded");
-        let key = old.workflow_key();
         let info = old.execution_info();
         let histories = info
             .version_histories
@@ -940,7 +939,7 @@ impl WorkflowApi {
             .fork_history_branch(&ForkHistoryBranchRequest {
                 shard_id: shard.shard_id(),
                 fork_branch_token: read.branch_token,
-                fork_node_id: fork_node_id,
+                fork_node_id,
                 info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
             })
             .await?;

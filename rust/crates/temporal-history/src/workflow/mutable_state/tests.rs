@@ -726,7 +726,6 @@ fn time_skipping_bounds_and_physical_deadline() {
             StartTimerCommandAttributes {
                 timer_id: "timer".to_owned(),
                 start_to_fire_timeout: Some(to_proto_duration(Duration::from_secs(40))),
-                ..Default::default()
             },
         )
         .unwrap();
