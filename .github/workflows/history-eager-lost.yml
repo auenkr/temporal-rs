@@ -1,7 +1,7 @@
 name: Lost eager workflow activity grant
 on:
   push:
-    branches: [wip/m2-eager-lost-response]
+    branches: [wip/m2-eager-lost-response, wip/m2-eager-lost-replay]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-eager-lost.yml']
   workflow_dispatch:
 permissions:
