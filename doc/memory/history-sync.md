@@ -82,3 +82,24 @@ Actions 52058587718 passed four jobs at 8c7e71d6a73da89abb13c678e3a62bea7e15bf68
 | 160966083067 | Rust repeat | 3 | 20.958s | retry 1048596 | +7.679ms | +14.646ms |
 
 Before readiness, the first Rust probe in each job returned FailedPrecondition naming the old owner even though the old owner already named standby. The same probes returned NotFound about one second later. Go passed on the first observation per shard. The earlier three held-token failures in 52055446161 remain separate failed observations without attribution. This run used fresh workflows. It shows that waiting for ownership can permit single-shot completion while both transfer and timer outcomes remain possible. It cannot establish which task would have won in the three failed jobs or why a particular transfer survived.
+
+### Ownership propagation and first supported write
+
+Run namespace-smoke.yml with global_restore=true and history_case=activity_propagation. Actions 52061793872 passed all eight jobs on 9830e2eae2105325189a88ac4eb6635c9efbeb87. The prior 52059765970 was superseded after the verifier lacked its dispatch hooks. Exclude it. This control leaves M2's integration and the original controls alone. It installs evals/scripts/activity-propagation.py, its Go fragment and rust/evals/activity-cache.rs only in disposable builds. Go 6f1263af4e13f70502187053004d4680d582e043 supplies all peers except the swapped standby History. Both standby Histories now run alone so the cache line can be attributed to the correct process.
+
+After the 12s delay, timestamp the promotion send and acknowledgement. From the acknowledgement observe both Frontends and direct History ownership on every affected shard concurrently, with 25ms between observations. Use M2's missing execution signal and typed rejection from the previous owner. M5_CACHE records version 2 immediately after registry publication, before callbacks, with the configured interval and Unix nanoseconds. Subtract promotion_send on the same runner. M5_PROP measures elapsed time from promotion. History below is the last affected standby shard. All ready includes the former owner. The existing database rereads precede the single held write. No failed write is retried. Intentional replay must fail. Times in milliseconds, rounded.
+
+| Job | History | Interval | Standby Describe | Cache | History | All ready | Write sent | Write OK |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 160976423337 | Go | 1000 | 803 | 878 | 886 | 911 | 956 | 967 |
+| 160976423029 | Go | 1000 | 735 | 956 | 970 | 995 | 1037 | 1043 |
+| 160976423231 | Rust | 1000 | 409 | 1013 | 1025 | 1025 | 1050 | 1059 |
+| 160976423265 | Rust | 1000 | 836 | 978 | 999 | 999 | 1026 | 1035 |
+| 160976423180 | Go | 200 | 61 | 174 | 192 | 192 | 239 | 247 |
+| 160976423361 | Go | 200 | 669 | 819 | 835 | 835 | 865 | 872 |
+| 160976423364 | Rust | 200 | 190 | 366 | 373 | 373 | 392 | 398 |
+| 160976423159 | Rust | 200 | 296 | 354 | 376 | 376 | 393 | 399 |
+
+The standby Describe observation can precede History cache publication by hundreds of milliseconds. Go common/namespace/nsregistry/registry.go runPollingLoop and Rust temporal-namespace/src/registry.rs Registry::start periodically reload persistence in this fixture. With the one-second setting the observed Describe-to-cache gap was 75–604ms. At 200ms it was 58–177ms. Direct ownership followed publication within 7–23ms in all jobs, inside one observation interval. Completion took 5.8–10.9ms once sent. All original heartbeat, retry, completion, duplicate and dispatch checks passed. The earlier one-second sampling could round a short stale interval up to a full second.
+
+This supports independent periodic cache refresh after namespace propagation as the source of the stale view. No extra Rust-only delay after publication was demonstrated. The interval intervention affects all services and the upstream replication time varies, so do not treat it as a production tuning recommendation. Describe is an observation rather than a commit timestamp. Two runs per setting cannot establish latency distributions or the earliest possible successful write. Keep the older unguarded failures separate. No production change was made.
