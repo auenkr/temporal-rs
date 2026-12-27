@@ -458,7 +458,9 @@ func (w pausedWorkflow) wantActivity(ctx context.Context, attempt int32, paused 
 	var activity *persistencepb.ActivityInfo
 	for _, activity = range activities {
 	}
-	if activity.GetAttempt() != attempt || activity.GetPaused() != paused ||
+	if activity.GetActivityId() != "a" || activity.GetAttempt() != attempt || activity.GetPaused() != paused ||
+		(activity.GetPauseInfo() != nil) != paused || activity.GetRetryInitialInterval().AsDuration() != time.Hour ||
+		activity.GetHeartbeatTimeout().AsDuration() != 0 ||
 		activity.GetStartToCloseTimeout().AsDuration() != startToClose || activity.GetRetryMaximumAttempts() != maximumAttempts {
 		return fmt.Errorf("activity is %v, want attempt %d of %d, paused %t, timeout %v", activity, attempt, maximumAttempts, paused, startToClose)
 	}

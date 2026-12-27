@@ -16,3 +16,10 @@ Failing it again should leave attempt two, unpaused, with original options.
 This is a single pending activity and graceful process replacement, not
 multi-activity selection, crash recovery, replication or failover. The checks
 are expected behavior, not a passing result until Actions confirms both legs.
+
+Run `52058875312` was reported queued for `b3369277b` (original fixture).
+The subsequent source audit adds a distinct-ID pause conflict check against
+`go/service/history/workflow/activity.go` (`FailedPrecondition`, `activity is
+already paused`), validates restoration before unpause, and checks database
+pause-info presence, activity ID and unmasked retry/heartbeat settings. Use
+the new head's run for these assertions, not the earlier queued run.

@@ -55,9 +55,9 @@ func (w pausedWorkflow) adminRound(ctx context.Context) error {
 	defer conn.Close()
 	service := history.NewHistoryServiceClient(conn)
 	execution := w.execution(w.runID)
-	pause := func(id string) error {
+	pause := func(id, requestID string) error {
 		_, err := service.PauseActivity(ctx, &history.PauseActivityRequest{NamespaceId: w.namespaceID, FrontendRequest: &ws.PauseActivityRequest{
-			Namespace: w.env.Namespace, Execution: execution, Identity: "eval", Reason: "eval", RequestId: "admin",
+			Namespace: w.env.Namespace, Execution: execution, Identity: "eval", Reason: "eval", RequestId: requestID,
 			Activity: &ws.PauseActivityRequest_Id{Id: id},
 		}})
 		return err
@@ -83,7 +83,8 @@ func (w pausedWorkflow) adminRound(ctx context.Context) error {
 		name string
 		run  func(string) error
 	}{
-		{"pause", pause}, {"reset", reset}, {"update", update},
+		{"pause", func(id string) error { return pause(id, "missing") }},
+		{"reset", reset}, {"update", update},
 		{"unpause", func(id string) error { return w.directUnpause(ctx, service, id) }},
 	} {
 		err := call.run("missing")
@@ -94,11 +95,17 @@ func (w pausedWorkflow) adminRound(ctx context.Context) error {
 	if err := w.wantActivity(ctx, 2, false, time.Minute, 5); err != nil {
 		return err
 	}
-	if err := pause("a"); err != nil {
+	if err := pause("a", "admin"); err != nil {
 		return err
 	}
-	if err := pause("a"); err != nil {
+	if err := pause("a", "admin"); err != nil {
 		return fmt.Errorf("pause replay: %w", err)
+	}
+	if err := pause("a", "conflict"); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "activity is already paused" {
+		return fmt.Errorf("conflicting pause: %v", err)
+	}
+	if err := w.wantActivity(ctx, 2, true, time.Minute, 5); err != nil {
+		return fmt.Errorf("after pause conflict: %w", err)
 	}
 	if err := update("a"); err != nil {
 		return err
@@ -134,6 +141,9 @@ func (w pausedWorkflow) resumeAndFail(ctx context.Context) error {
 	}
 	if err := wantOptions(response.GetActivityOptions(), time.Minute, 5); err != nil {
 		return err
+	}
+	if err := w.wantActivity(ctx, 1, true, time.Minute, 5); err != nil {
+		return fmt.Errorf("restore before unpause: %w", err)
 	}
 	if err := w.directUnpause(ctx, service, "a"); err != nil {
 		return err
