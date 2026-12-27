@@ -57,3 +57,32 @@ The narrow addition in `75d7d1706502d3bcdd5f66bc2e16499263f3d79f` uses only the 
 `wip/m5-history-direct-evidence` starts at `c85e82c20` (M2 `962e52754` plus the existing checker). Pick `75d7d1706` for the two fixture changes only. Evals `52149183939`, job `161255849193`, artifact `17992877773` passed on that commit with `scenario=history_handoff`, `iterations=1`, tracing off, Rust History and Go peers against all Go. Both `history-baseline/{go,rust}/calls.jsonl` files contain one empty-message OK per added method at `127.0.0.1:7234`. Legacy DLQ reports both unobserved as intended.
 
 Unchanged checker discovery `52152368994`, artifact `17992518347`, accepted both rows as `success history_handoff` with zero unmatched rows. HANDOFF alone yielded 29 successes, two rejection-only and 48 unobserved. PEERS and SYNC are missing on this exact SHA. Do not combine this partial result with the historical 40 or infer a fresh three-window total. No other service suite was dispatched.
+
+## Eight additional direct successes in the default HANDOFF window
+
+From `aaab252fb`, take `2fd2e475f0c3645dcf6fe8aa25925d02ea1d3e43` for
+fixture changes only. [Evals 52153014604](https://github.com/auenkr/temporal-rs/actions/runs/52153014604)
+job `161268113603`, artifact `17994482123`, compared all Go with Rust History
+and Go peers using `history_handoff`, one iteration, tracing off. The existing
+listener and process proofs enclose all three workflows on the original owner.
+No swap occurs inside the new calls. The legacy DLQ inventory leaves all eight
+unobserved. The checker and production services are unchanged.
+
+- PauseActivity, UpdateActivityOptions, ResetActivity and UnpauseActivity reuse
+  the admin round and resume path. They check missing IDs, pause replay and
+  conflict, applied and restored options, attempts and paused state.
+- RecordActivityTaskHeartbeat uses a by-ID token before nonretryable failure.
+  Read the persisted checkpoint, timestamp and attempt before finishing.
+- RespondActivityTaskFailed and RespondActivityTaskCanceled reuse the initial
+  terminal cases including premature cancellation, both token replay forms,
+  removal from persisted activity state and exact terminal history events.
+- TerminateWorkflowExecution cleans up all three runs. Check each response
+  and the final history event's reason and identity.
+
+[Unchanged checker discovery 52155557005](https://github.com/auenkr/temporal-rs/actions/runs/52155557005)
+artifact `17994059507` accepted all eight as paired successes, including
+matching errors for the four admin and two terminal methods. HANDOFF alone
+now has 37 successes, two rejection-only and 40 unobserved across 79 methods.
+PEERS and SYNC were absent on this revision. Do not add other revisions to
+this count. Dedicated takeover, SDK and broader termination cases were not
+rerun. The new capture establishes only the original owner phase.
