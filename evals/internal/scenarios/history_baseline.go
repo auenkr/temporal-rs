@@ -115,6 +115,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := rawHistoryV1(ctx, h, ns, execution, state, before); err != nil {
 		return err
 	}
+	if err := legacyDLQ(ctx, h, before.shard, ns, execution); err != nil {
+		return err
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}

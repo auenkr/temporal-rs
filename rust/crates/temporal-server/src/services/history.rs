@@ -262,6 +262,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             .persistence
             .nexus_endpoint_manager()
             .map_err(|e| e.to_string())?,
+        clients: shared.clients.clone(),
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),

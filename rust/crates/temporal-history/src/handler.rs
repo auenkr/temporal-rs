@@ -4,6 +4,7 @@ pub mod concurrency;
 mod deletion;
 pub(crate) mod dlq;
 pub mod health;
+mod legacy_dlq;
 mod nexus;
 mod replication;
 mod scheduler;
@@ -88,6 +89,7 @@ pub struct HistoryHandler {
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     pub nexus_endpoints: temporal_persistence::manager::NexusEndpointManager,
+    pub clients: Arc<dyn temporal_client::Bean>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -234,6 +236,24 @@ macro_rules! workflow_methods {
                 self.deep.observe("CloseShardRequest", false, async {
                     self.controller.close_shard(request.into_inner().shard_id).await;
                     Ok(Response::new(CloseShardResponse {}))
+                }).await
+            }
+
+            async fn get_dlq_messages(&self, request: Request<GetDlqMessagesRequest>) -> std::result::Result<Response<GetDlqMessagesResponse>, Status> {
+                self.legacy_read(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn purge_dlq_messages(&self, request: Request<PurgeDlqMessagesRequest>) -> std::result::Result<Response<PurgeDlqMessagesResponse>, Status> {
+                self.legacy_purge(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn merge_dlq_messages(&self, request: Request<MergeDlqMessagesRequest>) -> std::result::Result<Response<MergeDlqMessagesResponse>, Status> {
+                self.legacy_merge(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn get_dlq_replication_messages(&self, request: Request<GetDlqReplicationMessagesRequest>) -> std::result::Result<Response<GetDlqReplicationMessagesResponse>, Status> {
+                self.deep.observe("GetDLQReplicationMessagesRequest", false, async {
+                    self.legacy_replication(request.into_inner()).await.map(Response::new)
                 }).await
             }
 

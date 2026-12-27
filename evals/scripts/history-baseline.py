@@ -82,6 +82,8 @@ def report():
             raise RuntimeError((m, dispatch, go, rust))
         if not go and not rust:
             outcome = 'unobserved'
+        elif m == 'GetDLQReplicationMessages' and go == rust == [('Unavailable', 'The cluster has global namespace disabled. The operation is not supported.')]:
+            outcome = 'disabled-exact-error'
         elif go == rust and ('OK', '') in go:
             outcome = 'success' if len(go) == 1 else 'success+exact-error'
         else:
