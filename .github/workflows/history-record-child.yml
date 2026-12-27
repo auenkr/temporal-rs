@@ -1,7 +1,7 @@
 name: History record child retries
 on:
   push:
-    branches: [t3/history-record-child]
+    branches: [t3/history-record-child, wip/history-inventory-success]
   workflow_dispatch:
 permissions:
   contents: read
