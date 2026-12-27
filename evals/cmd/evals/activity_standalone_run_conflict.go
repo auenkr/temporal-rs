@@ -189,10 +189,25 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 					return err
 				}
 			}
+			if cold := round.loser.activityRelay.cold; cold != nil {
+				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows); err != nil {
+					return err
+				}
+			}
 			close(fork.terminal)
 		}
 		if err := ack(round.winner); err != nil {
 			return err
+		}
+		if cold := round.loser.activityRelay.cold; cold != nil {
+			slots := cold.original.Load()
+			fmt.Printf("cold displaced replay stream=%d exclusive=%d syncs=%d\n", cold.replay.Load(), cold.covered.Load(), cold.syncs.Load())
+			if cold.covered.Load() <= slots.last || cold.replay.Load() == 0 || cold.syncs.Load() != 1 {
+				return fmt.Errorf("missing covered heartbeat verification replay or repeated repair")
+			}
+			if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {
+				return err
+			}
 		}
 		wantFailure := &failure.Failure{Message: "Terminate Workflow Due To Version Conflict.", FailureInfo: &failure.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failure.TerminatedFailureInfo{Identity: "history-service"}}}
 		terminated := func(cell *restoreCluster) (string, error) {

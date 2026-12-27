@@ -4,6 +4,8 @@ on:
     paths:
       - .github/workflows/history-displaced-order.yml
       - evals/cmd/evals/activity_standalone_run_conflict.go
+      - evals/cmd/evals/displaced_cold.go
+      - evals/cmd/evals/replication_backfill.go
       - rust/crates/temporal-history/src/engine/standalone.rs
   workflow_dispatch:
 permissions:
@@ -11,8 +13,12 @@ permissions:
   actions: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [displaced-order, displaced-cold]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: displaced-order
+      fixture: ${{ matrix.fixture }}
       global_restore: true
       history_case: activity_failback_displaced
