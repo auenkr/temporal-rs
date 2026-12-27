@@ -85,7 +85,14 @@ def report(results):
             m = r['method'].removeprefix('/temporal.server.api.historyservice.v1.HistoryService/')
             if create:
                 prefix = '/temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService/'
-                assert r['method'].startswith(prefix) and r['caller'] == 'frontend' and r['peer'] == '127.0.0.1:7234', r
+                assert r['method'].startswith(prefix) and r['caller'] == 'frontend', r
+                if not r['peer']:
+                    assert r['scenario'] == 'scheduler_replay' and not outcomes['scheduler_replay'], r
+                    assert r['method'] == prefix + 'CreateSchedule' and r['code'] == 'Unavailable', r
+                    assert '127.0.0.1:7234: connect: connection refused' in r['message'], r
+                    print(side, 'pre-connection refusal', r)
+                    continue
+                assert r['peer'] == '127.0.0.1:7234', r
                 outcomes[r['scenario']].append((r['method'][len(prefix):], r['code']))
                 if r['code'] == 'AlreadyExists':
                     assert re.fullmatch(r'schedule "eval-paused-[a-f0-9-]{36}" is already registered', r['message']), r

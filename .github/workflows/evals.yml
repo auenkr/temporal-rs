@@ -268,15 +268,12 @@ jobs:
         run: |
           cargo fmt -p temporal-frontend --check
           test -z "$(gofmt -l ../evals/internal/scenarios/frontend_start*.go)"
-      - name: Export formatted scheduler sources
+      - name: Check scheduler creation formatting
         if: inputs.scenario == 'scheduler_create'
+        working-directory: rust
         run: |
-          mkdir -p "$RESULTS/formatted"
-          for f in rust/crates/temporal-chasm/src/scheduler{.rs,/listing.rs,/migration.rs} rust/crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs; do
-            mkdir -p "$RESULTS/formatted/$(dirname "$f")"
-            rustfmt --edition 2024 --config skip_children=true --emit stdout < "$f" > "$RESULTS/formatted/$f"
-          done
-          gofmt evals/internal/scenarios/scheduler_create.go > "$RESULTS/formatted/scheduler_create.go"
+          test -z "$(gofmt -l ../evals/internal/scenarios/scheduler_create.go)"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-chasm/src/scheduler{.rs,/listing.rs,/migration.rs} crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs
       - name: Build the Rust server
         working-directory: rust
         run: |

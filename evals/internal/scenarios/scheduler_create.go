@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,7 +39,17 @@ func SchedulerCreate() []Scenario {
 		}}
 		token := []byte{1, 0, 0, 0, 0, 0, 0, 0}
 		for n := 0; n < 2; n++ {
+			deadline := time.Now().Add(8 * time.Second)
 			created, err := c.CreateSchedule(ctx, request)
+			for original != nil && n == 0 && serviceerror.ToStatus(err).Code() == codes.Unavailable && strings.Contains(err.Error(), "127.0.0.1:7234: connect: connection refused") && time.Now().Before(deadline) {
+				fmt.Printf("waiting for Frontend to reconnect to History: %v\n", err)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(200 * time.Millisecond):
+				}
+				created, err = c.CreateSchedule(ctx, request)
+			}
 			if err != nil || !bytes.Equal(created.GetConflictToken(), token) {
 				return fmt.Errorf("create/replay %d: %v %v", n, created, err)
 			}
