@@ -1372,3 +1372,28 @@ Default-build scheduler_once 52049325722 passed at that same 02cc9dd73
 revision. Both public windows on both implementations traced one successful
 CreateSchedule and DescribeSchedule each. Each side completed exactly one
 disposable target and retained token 2 with zero actions remaining.
+
+### Recurring limited ALLOW_ALL intervals
+
+Actions [52055867497](https://github.com/auenkr/temporal-rs/actions/runs/52055867497)
+passed scheduler_recurring at 0adc4f9c572498dd38f2f84601617161a187ad3e
+against Go 6f1263af4e13f70502187053004d4680d582e043. Use history_trace=true,
+history=rust, frontend=go, matching=go and worker=go with the default build.
+Only History changed PID after the first persisted start. Rust reached
+serving health and membership in 5.30 seconds. Both windows on each side
+had one connected OK each for CreateSchedule and DescribeSchedule.
+
+The timer consumes one action and increments the token. Until the transfer
+is acknowledged, the persisted action count still identifies the same UTC
+boundary and pre-consumption token for reconstructing the start request.
+Acknowledgement advances the count and schedules generation again. Keep
+the full count independent of the ten-entry recent action list.
+
+The test replays creation before the second 15-second boundary. Both sides
+kept the original schedule run and the first target run, returned all three
+private-queue results, and matched start histories and scheduled attributes.
+After the fourth boundary PostgreSQL still held exactly three targets and
+the root and public description agreed on token 4 and zero remaining actions.
+This covers finite limits and one outstanding start RPC at a time. It does
+not establish unlimited recurrence, multi-boundary outage parity, lost RPC
+reply recovery, or tracked overlap policies.
