@@ -56,6 +56,9 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 			if err := closeShard(id); err != nil {
 				return err
 			}
+			if err := checkShardRow(ctx, info); err != nil {
+				return fmt.Errorf("close changed unowned shard %d: %w", id, err)
+			}
 		}
 	}
 	_, err = history.DescribeHistoryHost(ctx, &historyservice.DescribeHistoryHostRequest{ShardId: 2147483647})
@@ -67,19 +70,38 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 		if err != nil || !slices.Contains(host.GetShardIds(), 1) || int(host.GetShardsNumber()) != len(host.GetShardIds()) {
 			return nil, fmt.Errorf("ownership: %v, %v", host, err)
 		}
-		var info *persistencepb.ShardInfo
-		err = eventually(ctx, 30*time.Second, func() error {
+		for _, id := range host.GetShardIds() {
+			if id <= 0 || id == 2147483647 {
+				return nil, fmt.Errorf("unowned shard listed by controller: %d", id)
+			}
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		for {
 			response, err := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: 1})
 			if err != nil {
-				return err
+				return nil, err
 			}
-			info = response.GetShardInfo()
-			if info.GetShardId() != 1 || info.Owner == "" || info.Owner == previous.GetOwner() || info.RangeId <= previous.GetRangeId() {
-				return fmt.Errorf("expected new owner and range: %v -> %v", previous, info)
+			info := response.GetShardInfo()
+			if info.GetShardId() != 1 || info.RangeId < previous.GetRangeId() || info.UpdateTime == nil {
+				return nil, fmt.Errorf("invalid shard during acquisition: %v", info)
 			}
-			return checkShardRow(ctx, info)
-		})
-		return info, err
+			if info.RangeId == previous.GetRangeId() && info.Owner == previous.GetOwner() {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			if info.Owner == "" || info.Owner == previous.GetOwner() || info.RangeId == previous.GetRangeId() {
+				return nil, fmt.Errorf("inconsistent ownership transition: %v -> %v", previous, info)
+			}
+			if err := checkShardRow(ctx, info); err != nil {
+				latest, readErr := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: 1})
+				if readErr != nil || latest.GetShardInfo().GetOwner() != info.Owner || latest.ShardInfo.RangeId != info.RangeId || proto.Equal(latest.ShardInfo, info) {
+					return nil, fmt.Errorf("shard mismatch (recheck %v): %w", readErr, err)
+				}
+				return latest.ShardInfo, checkShardRow(ctx, latest.ShardInfo)
+			}
+			return info, nil
+		}
 	}
 	before, err := acquire(nil)
 	if err != nil {
@@ -89,7 +111,7 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 		return err
 	}
 	read, err := history.GetShard(ctx, &historyservice.GetShardRequest{ShardId: 1})
-	if err != nil || read.GetShardInfo().GetShardId() != 1 || read.ShardInfo.RangeId < before.RangeId {
+	if err != nil || read.GetShardInfo().GetShardId() != 1 {
 		return fmt.Errorf("post-close persisted read: %v, %v", read, err)
 	}
 	after, err := acquire(before)
@@ -98,6 +120,10 @@ func historyShardAdmin(ctx context.Context, _ *Env) error {
 	}
 	if after.RangeId != before.RangeId+1 {
 		return fmt.Errorf("unexpected range transition %d -> %d", before.RangeId, after.RangeId)
+	}
+	if !(read.ShardInfo.RangeId == before.RangeId && read.ShardInfo.Owner == before.Owner ||
+		read.ShardInfo.RangeId == after.RangeId && read.ShardInfo.Owner == after.Owner) {
+		return fmt.Errorf("post-close read returned unrelated ownership: %v", read.ShardInfo)
 	}
 	fmt.Printf("shard 1 persisted owner/range %s/%d -> %s/%d\n", before.Owner, before.RangeId, after.Owner, after.RangeId)
 	return nil

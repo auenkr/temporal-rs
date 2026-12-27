@@ -16,3 +16,10 @@ background acquisition can race the first read after close, so do not require
 an observable interval without ownership. The test does not simulate failover
 between hosts or a database outage. These are source-derived expectations,
 not a passing Actions result; check the final branch run before relying on it.
+
+Run 52058887211 targets the earlier dd0ef8c1 fixture, which did not upload
+artifacts and could retry failed RPCs. The revised job retains `history-shard-admin`
+with both service manifests and stdout traces. Require both manifests to pass,
+the Rust side to swap only History, and both traces to show the ownership
+transition. Only unchanged ownership is polled; a racing queue update permits
+one more SQL comparison if the RPC payload changed within the same generation.
