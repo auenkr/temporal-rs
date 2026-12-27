@@ -34,6 +34,11 @@ func NexusBackoff(owner, scenario string) Scenario {
 			return fmt.Errorf("%s to Go: %w", owner, err)
 		}
 		if owner != cluster.Go {
+			if scenario == "nexus_overdue" {
+				if err := backoffRound(ctx, env, owner, owner, true); err != nil {
+					return fmt.Errorf("%s to %s: %w", owner, owner, err)
+				}
+			}
 			return backoffRound(ctx, env, cluster.Go, owner, scenario == "nexus_overdue")
 		}
 		return nil
