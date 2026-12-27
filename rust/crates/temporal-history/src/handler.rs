@@ -250,11 +250,15 @@ macro_rules! workflow_methods {
             }
 
             async fn list_tasks(&self, request: Request<ListTasksRequest>) -> std::result::Result<Response<ListTasksResponse>, Status> {
-                self.list_persisted_tasks(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("ListTasksRequest", false, async {
+                    self.list_persisted_tasks(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn remove_task(&self, request: Request<RemoveTaskRequest>) -> std::result::Result<Response<RemoveTaskResponse>, Status> {
-                self.remove_persisted_task(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RemoveTaskRequest", false, async {
+                    self.remove_persisted_task(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn add_tasks(&self, request: Request<AddTasksRequest>) -> std::result::Result<Response<AddTasksResponse>, Status> {
