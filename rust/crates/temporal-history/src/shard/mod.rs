@@ -93,6 +93,9 @@ impl ToHistoryTask for Task {
 /// acquired until the shard stops.
 #[async_trait]
 pub trait Engine: Send + Sync {
+    fn replication_poll_end(&self, high: i64, _now: Time, _refresh: Time) -> i64 {
+        high
+    }
     fn max_replication_task(&self) -> Option<(i64, Time)> {
         None
     }

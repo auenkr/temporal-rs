@@ -147,6 +147,9 @@ func (c *Cluster) launch(service string) error {
 	defer logFile.Close()
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
+	if config := os.Getenv("LEGACY_DLQ_CONFIG"); config != "" && os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("GITHUB_ACTIONS") == "true" {
+		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
+	}
 	cmd.Env = c.cfg.Env
 	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && service != "history" && impl == Go {
 		cmd.Env = append(append([]string{}, cmd.Env...), "HISTORY_PEERS="+dir, "HISTORY_CALLER="+service)

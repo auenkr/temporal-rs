@@ -329,7 +329,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	var relay *gapRelay
-	if os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" {
+	if os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" {
 		if os.Getenv("REMOTE_NAMESPACE") == "true" {
 			active.adminRounds = make(chan *adminRound)
 		}
@@ -428,6 +428,12 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if os.Getenv("NATIVE_STREAM") == "true" {
+		return nativeStream(ctx, active, standby, name)
+	}
+	if os.Getenv("REPLICATION_POLL_LIVE") == "true" {
+		return liveReplicationPoll(ctx, active, standby, name, relay)
 	}
 	if os.Getenv("MATCHING_XDC") == "true" {
 		return matchingXDC(ctx, active, standby, name)

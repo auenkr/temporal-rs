@@ -101,6 +101,9 @@ func HistoryHandoff(original string) Scenario {
 			return fmt.Errorf("initial result %q", result)
 		}
 		var taskCheck taskReadback
+		if os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("LEGACY_DLQ_CONFIG") != "" {
+			return historyBaseline(ctx, env, original, id, run, result, &taskCheck)
+		}
 		if os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
 			if err := historyBaseline(ctx, env, original, id, run, result, &taskCheck); err != nil {
 				return err

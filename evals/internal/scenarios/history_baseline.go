@@ -47,6 +47,9 @@ func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
 
 func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.WorkflowRun, result string, taskCheck *taskReadback) error {
 	dir := filepath.Join(os.Getenv("RESULTS"), "history-baseline", impl)
+	if os.Getenv("LEGACY_DLQ_CONFIG") != "" {
+		dir = filepath.Join(os.Getenv("RESULTS"), "history-dlq", impl)
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
@@ -119,7 +122,7 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := rawHistoryV1(ctx, h, ns, execution, state, before); err != nil {
 		return err
 	}
-	if err := legacyDLQ(ctx, h, before.shard, ns, execution); err != nil {
+	if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
 		return err
 	}
 	if err := historyRepair(ctx, env, h, ns, run); err != nil {

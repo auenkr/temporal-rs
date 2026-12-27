@@ -250,6 +250,12 @@ jobs:
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
+      - name: Check legacy History DLQ formatting
+        if: env.EVALS_SCENARIO == 'history_handoff'
+        working-directory: rust
+        run: |
+          test -z "$(gofmt -l ../evals/internal/scenarios/{legacy_dlq,replication_poll}.go)"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/handler/{legacy_dlq,replication,replication_poll}.rs
       - name: Check HTTP gateway comparison formatting
         if: env.EVALS_SCENARIO == 'frontend_gateway'
         working-directory: rust

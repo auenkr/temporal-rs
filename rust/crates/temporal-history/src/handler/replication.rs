@@ -22,7 +22,7 @@ use temporal_proto::temporal::server::api::{
 };
 use tonic::{Streaming, codegen::BoxStream};
 
-fn end(shard: &dyn ShardContext) -> i64 {
+pub(super) fn end(shard: &dyn ShardContext) -> i64 {
     shard
         .queue_exclusive_high_read_watermark(Category::REPLICATION)
         .task_id
@@ -134,7 +134,7 @@ fn reader_position(shard: &dyn ShardContext, reader: i64) -> Result<Option<i64>>
     Ok(Some(key.task_id))
 }
 
-fn checkpoint(id: i64) -> pb::QueueReaderState {
+pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
     pb::QueueReaderState {
         scopes: vec![pb::QueueSliceScope {
             range: Some(pb::QueueSliceRange {
