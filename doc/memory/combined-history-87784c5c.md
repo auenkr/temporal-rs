@@ -43,3 +43,18 @@ Caveat: the collector parses only `*.jsonl` method rows and `*-probes.log` `stag
 - Probe pairs compare stage and code only. `inFlight` and `takeover` are dropped.
 - The ReapplyEvents run is `success` but emits no RPC code, so the run passing does not count as evidence for ReapplyEvents.
 - CI `52068720921` failed. Its cause was not investigated here, and it contributes nothing to this result.
+
+## Two-run comparison on the frozen revision
+
+Frozen History revision `87784c5c`. Both runs are green and on branch `audit/combined-history-87784c5c`.
+
+| run | collector commit | states (success / success+rejection / missing) | new vs previous |
+| --- | --- | --- | --- |
+| 52074957026 | 0e2e48c | 4 / 1 / 74 | baseline, no probe parsing |
+| 52076054528 | 79c3b06 | 4 / 3 / 72 | adds Terminate `NotFound`, UnbindSession `InvalidArgument` and `NotFound` from probe logs |
+
+Covered by structured evidence (7 RPCs): paired success for `StartWorkflowExecution`, `GetMutableState`, `DescribeWorkflowExecution`, `GetWorkflowExecutionHistory`. Expected rejections for `UpdateWorkflowExecutionOptions` (`FailedPrecondition`, `InvalidArgument`), `TerminateWorkflowExecution` (`NotFound`), `UnbindSession` (`InvalidArgument`, `NotFound`).
+
+Not covered by these two runs: 72 RPCs, including every workflow-task and activity completion path. Two open disagreements from the earlier peer trace (run `52051266755`) are also not resolved here: `UpdateWorkflowExecution` and `RespondWorkflowTaskCompleted` (close-race error text differs).
+
+Next highest-impact uncovered behavior: `CancelNexusOperation`. The Rust handler is explicit and returns `Unknown "handler error (NOT_IMPLEMENTED): not implemented"` after validating the service and operation (dispatch run `52068874876`). It has 5 production Go callers (`chasm/lib`, `client/history`, `service/history`). No structured run covers it, so the Go peer's behavior is unobserved. This is a prediction until a Go and Rust probe pair runs in CI: if Go succeeds, any Nexus cancel through Rust fails. The probe should send a valid cancel and an invalid one to both sides, then compare codes.
