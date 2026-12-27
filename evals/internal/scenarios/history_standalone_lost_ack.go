@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -75,7 +76,7 @@ func physicalSnapshot(ctx context.Context, query *wf.DescribeActivityExecutionRe
 		return 0, err
 	}
 	for _, row := range rows {
-		if row != before[0] && row != before[1] {
+		if !slices.Contains(before, row) {
 			return 0, fmt.Errorf("unexpected physical delivery %s", row.Key)
 		}
 		fmt.Printf("physical run=%s phase=%s remaining=%s\n", query.RunId, phase, row.Key)
