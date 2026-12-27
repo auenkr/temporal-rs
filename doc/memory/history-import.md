@@ -354,3 +354,49 @@ concurrent import ownership change. Membership may already have converged
 naturally at sampling. The client disables configured retries, but internal
 Frontend retries can affect timing. This does not isolate the root cause or
 establish failure rates for production.
+
+## Why the first reverse call can return Unavailable
+
+The original [run 52086120815](https://github.com/auenkr/temporal-rs/actions/runs/52086120815)
+showed Go dial failures during shutdown preceding later refused responses.
+In Rust → Rust round 2 both resolvers added History after their public RPCs
+failed. To distinguish these paths, `t3/history-reverse-transport` adds UTC
+health timestamps, Go gRPC connectivity logging and passive `ss` snapshots
+of port 7234 with process IDs. No RPCs, retries or deadline changes were
+added. The first tracing run failed formatting. After indentation correction,
+[run 52089097137](https://github.com/auenkr/temporal-rs/actions/runs/52089097137)
+passed all four jobs at `56fd07fb87466ba3878a54cbfe4d62c17ebf0306`.
+20/24 first calls matched exactly. The four failures below all returned
+Unavailable and recovered exactly on attempt two. Times are UTC on December
+27, 2026, within each job. Durations start at observed direct SERVING.
+
+* **Resolver lag on Go.** Go → Rust round 1 observed health at 09:43:40.834.
+  Rust had added History at 40.791 and succeeded in 20 ms. Go returned
+  insufficient hosts at 41.117, added History at 41.147 and recovered at
+  +389 ms.
+* **Resolver lag on Rust.** Rust → Rust round 1 observed health at
+  09:45:01.548. Rust returned insufficient hosts at +193 ms and added
+  History at 01.875. Go added it at 01.706 and succeeded at +221 ms.
+  Rust recovered at +491 ms.
+* **Previous dial error on Go.** Rust → Rust round 3 lost the member at
+  09:45:03.107. Go dialed 7234 at 03.108, received connection refused and
+  entered TRANSIENT_FAILURE on channel 8, subchannel 9. The last shard
+  acquisition logged at 03.521, health at 03.634, Rust resolver addition at
+  03.695 and Go addition at 03.724. Rust succeeded at +186 ms. At 03.828
+  and 03.866 History PID 31876 was listening and Rust PID 31516 had an
+  established socket. Go PID 31360 had none. Go surfaced the earlier refusal
+  at 03.891 with no intervening new dial failure. The same subchannel then
+  moved through IDLE and CONNECTING to READY. Go recovered at +573 ms.
+* **Go → Rust round 3** showed the same ordering. Go dial failed at
+  09:43:46.665, health succeeded at 47.348, Go added the member at 47.403,
+  Rust succeeded at +190 ms, Go returned refusal at 47.622 and recovered
+  at +379 ms.
+
+Rust History publishes health after initial shard acquisition in
+`rust/crates/temporal-server/src/services/history.rs`. Peer resolvers and
+existing gRPC channels converge independently. A refused status can carry a
+previous transport error even after the member returns and the listener is
+serving. Socket snapshots can miss short connections and Go core logs have
+second precision, so use their ordering alongside timestamped dial and
+resolver logs. The trace does not measure every network attempt or establish
+why startup timing differs. No service behavior changed.
