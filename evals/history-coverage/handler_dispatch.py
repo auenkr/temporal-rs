@@ -20,6 +20,8 @@ HANDLER = 'rust/crates/temporal-history/src/handler.rs'
 MARKER = re.compile(r'NotPorted|not ported|unimplemented|NOT_IMPLEMENTED|not implemented|todo!|unreachable!',
                     re.I)
 GUARD = 'workflow engine not configured'
+# engine.workflows().ok_or_else(...)?.method(...) reaches the workflow API without an `api` binding.
+CHAINED = re.compile(r'ok_or_else\([^;]*?\)\s*\?\s*\.(\w+)\(')
 TEST_PARTS = ('/tests', 'tests.rs', '/examples/', '/benches/', 'testing.rs', '/mock')
 NON_TYPES = {'Option', 'Arc', 'Box', 'Result', 'Send', 'Sync', 'Self', 'Rc', 'Pin', 'Vec', 'Ref', 'RefMut'}
 CLAIM = {'explicit': 41, 'macro': 38}
@@ -127,7 +129,12 @@ def markers_in(text, depth, o, c):
         line = ' '.join(text[start:len(text) if end < 0 else end].split())
         if GUARD in line:
             continue
-        (direct if depth[pos] == base else conditional).append(line[:140])
+        if depth[pos] == base:
+            direct.append(line[:140])
+        else:
+            prev_start = text.rfind('\n', 0, max(start - 1, 0)) + 1
+            prev = ' '.join(text[prev_start:start].split())
+            conditional.append((prev[-90:] + ' >> ' + line[:110]).strip())
     return direct, conditional
 
 
@@ -146,8 +153,10 @@ def members(text, masked, depth, open_idx, close_idx):
             continue
         o, c = extent
         direct, conditional = markers_in(text, depth, o, c)
+        calls = set(re.findall(r'\bapi\.(\w+)\(', masked[o:c + 1]))
+        calls |= set(CHAINED.findall(masked[o:c + 1]))
         found.append({'name': m.group(1), 'body': True, 'direct': direct, 'conditional': conditional,
-                      'calls': set(re.findall(r'\bapi\.(\w+)\(', masked[o:c + 1])),
+                      'calls': calls, 'span': (o, c),
                       'delegates': bool(re.search(r'\bengine\b|\bapi\.', masked[o:c + 1]))})
     return found
 
@@ -195,7 +204,7 @@ def handler_structure(root):
     io, ic = invocation[0]
     entries = re.findall(r'^\s*([a-z][a-z0-9_]*)\s+[A-Za-z0-9]+Request\s+[A-Za-z0-9]+Response',
                          masked[io:ic], re.M)
-    return {'explicit': explicit, 'macro': entries, 'macro_generic': generic}
+    return {'explicit': explicit, 'macro': entries, 'macro_generic': generic, 'text': text}
 
 
 NON_TYPES_SET = NON_TYPES
@@ -284,6 +293,7 @@ def build(root):
     explicit = {m['name']: m for m in handler['explicit']}
     macro = set(handler['macro'])
     rows = []
+    dumps = {}
     for rpc in rpcs:
         snake = camel_to_snake(rpc)
         if snake in explicit:
@@ -293,6 +303,9 @@ def build(root):
             handler_direct = h['direct']
             handler_conditional = h['conditional']
             delegates = h['delegates']
+            if handler_conditional:
+                o, c = h['span']
+                dumps[rpc] = ' '.join(handler['text'][o:c + 1].split())[:900]
         else:
             require(snake in macro, ('RPC not in handler', rpc))
             handler_kind = 'macro'
@@ -322,7 +335,7 @@ def build(root):
                      'handler_conditional': ' | '.join(handler_conditional[:2])[:200],
                      'verdict': verdict, 'api_files': ';'.join(files)[:400],
                      'api_markers': ' | '.join(snippets)[:300]})
-    return rpcs, rows, handler, f'{api_kind}:{api_name}', hits
+    return rpcs, rows, handler, f'{api_kind}:{api_name}', hits, dumps
 
 
 def main():
@@ -332,7 +345,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    rpcs, rows, handler, api, hits = build(args.repo)
+    rpcs, rows, handler, api, hits, dumps = build(args.repo)
     counts = {'explicit': sum(r['handler_kind'] == 'explicit' for r in rows),
               'macro': sum(r['handler_kind'] == 'macro' for r in rows)}
     require(counts['explicit'] + counts['macro'] == 79, counts)
@@ -350,6 +363,7 @@ def main():
         'claim': CLAIM, 'claim_matches': counts == CLAIM,
         'macro_generic_forwarding_verified': handler['macro_generic'],
         'workflow_api': api, 'workflows_accessors_all_files': hits,
+        'handler_conditional_bodies': dumps,
         'verdicts': verdicts,
     }
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
