@@ -251,3 +251,12 @@ All four Actions runs passed on this revision. Strict pickup `52130167384` check
 `wip/m2-import-timeout` at `962e527541c65470598d63ffd9f33c0238916ff4` includes `9b997c5cf`, `25336cd77` and `dde761298` in order. A continuation token identifies the staged branch even before an execution row exists. Preserve batch validation before classifying duplicates and gaps. The timeout assertions already matched `b8f31ad81`, so only the manual caller and notes were reconciled before `07122a3ba`. Initial pickup evidence matches `e0b23f7ee`. No timer production changes were repeated.
 
 Actions import `52139799790` passed all four Go/Rust pairs with duplicate replay, gap recovery and cold nodes `[1 3 4 5]` after process termination between acknowledged calls. This does not cover torn writes or lost responses. Eager timeout `52139816801` passed both owners for StartToClose and Heartbeat, including the late completion check. Full CI `52139820504` passed workspace checks, service swaps and isolated Worker comparisons.
+
+### Direct History calls and standalone recovery
+
+`4b3cdab51d4aa69080b29b2d1b780bbb1ab78991` on `wip/m2-recovery-pair` and `wip/m2-recovery-divergence` passed all four Actions runs below. The two refs keep namespace comparisons in separate concurrency groups. The shared verification and reconnect changes from `e9ae74a85..8c9254f30` were integrated once before combining `88b595c0e` and `fc674425f`.
+
+- `52150152306` withheld the initial transition. Both receivers verified the missing run, recovered from a full snapshot, replayed verification after a crash before acknowledgment and converged through failback.
+- `52150155606` recorded winners at version 2 count 2 and version 11 count 3 on both databases. Each pair acknowledged stale deliveries without changing records and completed from the winning state.
+- `52150159209` (artifact `17993135306`) passed the combined direct reset, pause, unpause and workflow task failure comparison from `a844d2a07..6ba6d2975`. The malformed protobuf error now matches Go. These four methods were already counted indirectly. With direct child receipt, historical direct success evidence now covers at least 76 of 79 distinct methods across revisions. Keep the frozen inventory and narrower HANDOFF totals separate.
+- Full CI `52150163060` passed workspace checks, service swaps and Worker comparisons. Lost snapshot response injection was outside this batch.
