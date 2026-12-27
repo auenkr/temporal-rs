@@ -260,6 +260,12 @@ macro_rules! workflow_methods {
                 }))
             }
 
+            async fn invoke_state_machine_method(&self, request: Request<InvokeStateMachineMethodRequest>) -> std::result::Result<Response<InvokeStateMachineMethodResponse>, Status> {
+                let input = request.into_inner();
+                let _engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|error| self.status(error))?;
+                Err(Status::unknown(format!("executor for remote method {}: not registered", input.method_name)))
+            }
+
             async fn start_nexus_operation(&self, request: Request<StartNexusOperationRequest>) -> std::result::Result<Response<StartNexusOperationResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
                 temporal_common::headers::scope::scope(headers, self.start_system_operation(input)).await.map(Response::new)

@@ -72,6 +72,8 @@ def report():
             outcome = 'unobserved'
         elif m == 'DeepHealthCheck' and dispatch == 'default' and go == [('OK', '')] and [c for c, _ in rust] == ['Unimplemented']:
             outcome = 'observed-default-gap'
+        elif m == 'InvokeStateMachineMethod' and dispatch == 'override' and go == rust and len(go) == 3 and all(code == 'Unknown' for code, _ in go):
+            outcome = 'exact-rejections-only'
         elif go == rust and ('OK', '') in go:
             outcome = 'success' if len(go) == 1 else 'success+exact-error'
         else:
