@@ -395,6 +395,8 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	return e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
 }
 
+var UpdateClose = Scenario{Name: "history_update_close", Run: speculativeTimeout}
+
 // speculativeTimeout does not answer the workflow task of an update. That task is only in memory
 // until it times out.
 func speculativeTimeout(ctx context.Context, e *Env) error {

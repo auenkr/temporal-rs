@@ -1,0 +1,12 @@
+name: History stale task and pending update
+on:
+  push:
+    branches: [wip/m2-update-close-pair]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  update-close:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_update_close
