@@ -179,7 +179,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		}
 		deliveryWait += time.Until(deadline)
 		failure = &failurepb.Failure{Message: "operation exceeded internal timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{}}}
-		fmt.Printf("reverse timeout standby run=%s deadline=%s\n", block.RunId, deadline.UTC().Format(time.RFC3339Nano))
+		fmt.Printf("reverse timeout standby run=%s deadline=%s\n", terminal, deadline.UTC().Format(time.RFC3339Nano))
 	} else if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_FAILED {
 		failure = &failurepb.Failure{Message: "failed blocker " + block.RunId, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "DrainBlocker", NonRetryable: true}}}
 		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
@@ -272,6 +272,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err != nil {
 			return err
 		}
+		if checkPrevious != nil {
+			first, err := env.Client.GetWorkflowHistory(ctx, target, run.String(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+			if err != nil || first.GetWorkflowExecutionStartedEventAttributes() == nil || first.GetEventTime().AsTime().Before(closeEvent.EventTime.AsTime()) {
+				return fmt.Errorf("deferred target %s started before final timeout or missing start: %v %v", target, first, err)
+			}
+			fmt.Printf("retry terminal close=%s target=%d started=%s\n", closeEvent.EventTime.AsTime(), n+1, first.GetEventTime().AsTime())
+		}
 		task := resetWorkflow{env: env, id: target, queue: "sentinel-test"}
 		if err := task.completeTask(ctx, run.String(), true); err != nil {
 			return fmt.Errorf("complete deferred %d: %w", n, err)
@@ -304,6 +311,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return err
 	}
 	if checkPrevious != nil {
+		if cb.LastAttemptCompleteTime.AsTime().Before(closeEvent.EventTime.AsTime()) {
+			return fmt.Errorf("callback completed before retry closed: %v", cb)
+		}
 		if err := checkPrevious(); err != nil {
 			return err
 		}
