@@ -264,4 +264,65 @@ func TestHistoryImport(t *testing.T) {
 	if stored() != before {
 		t.Fatal("replaying a noncurrent branch changed the execution")
 	}
+	swap := func(impl string) {
+		check(servers.SwapHistory(ctx, impl))
+		host = connect(impl)
+	}
+	probe := func(label string, token []byte) {
+		request.Token, request.HistoryBatches = token, nil
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, err := host.ImportWorkflowExecution(attempt, request)
+		t.Logf("probe %s: %v SQL=%s", label, err, stored())
+	}
+	left := stage(41, 3, true)
+	right := stage(51, 3, true)
+	swap(second)
+	commit(left)
+	before = stored()
+	probe("stale", right)
+	swap(first)
+	probe("stale-retry", right)
+	if stored() == before {
+		commit(stage(51, 3, true))
+	}
+	primary := target
+	compete := func(version int64) *commonpb.WorkflowExecution {
+		target = &commonpb.WorkflowExecution{WorkflowId: primary.WorkflowId, RunId: uuid.NewString()}
+		request.Execution = target
+		request.Token = nil
+		request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: version}}}
+		for _, blob := range raw.HistoryBatches {
+			batch := &historypb.History{}
+			check(proto.Unmarshal(blob.Data, batch))
+			for _, event := range batch.Events {
+				event.Version = version
+			}
+			data, err := proto.Marshal(batch)
+			check(err)
+			request.HistoryBatches = []*commonpb.DataBlob{{EncodingType: blob.EncodingType, Data: data}}
+			resp, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			request.Token = resp.Token
+		}
+		verify("0|2")
+		swap(second)
+		commit(request.Token)
+		verify("1|2")
+		swap(first)
+		probe(fmt.Sprintf("create-retry-%d", version), request.Token)
+		return target
+	}
+	older := compete(11)
+	newer := compete(71)
+	target, request.Execution = primary, primary
+	for _, version := range []int64{61, 81} {
+		token := stage(version, 3, true)
+		swap(second)
+		commit(token)
+		swap(first)
+		for _, run := range []*commonpb.WorkflowExecution{primary, older, newer} {
+			t.Logf("compete %d run=%s history=%v", version, run.RunId, read(run).VersionHistory.Items)
+		}
+	}
 }
