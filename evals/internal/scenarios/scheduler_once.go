@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -161,15 +162,18 @@ func SchedulerOnce(name string) []Scenario {
 		return nil
 	}
 	verify := func(ctx context.Context, env *Env) error {
-		deleted := false
+		deleted, submitted := false, false
 		cleanup := func(ctx context.Context) error {
+			submitted = true
+			fmt.Printf("peer-timing %d public-delete\n", time.Now().UnixNano())
 			_, err := env.Client.WorkflowService().DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
 			deleted = err == nil
+			fmt.Printf("peer-timing %d delete-result %v\n", time.Now().UnixNano(), err)
 			return err
 		}
 		if unlimited {
 			defer func() {
-				if !deleted {
+				if !deleted && !(submitted && os.Getenv("SCHEDULER_CLEANUP_OBSERVE") == "true") {
 					stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
 					fmt.Printf("fallback cleanup %v\n", cleanup(stop))
@@ -186,7 +190,9 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		defer w.Stop()
 		replay := func() error {
+			fmt.Printf("peer-timing %d public-create\n", time.Now().UnixNano())
 			_, err := env.Client.WorkflowService().CreateSchedule(ctx, request)
+			fmt.Printf("peer-timing %d public-result %v\n", time.Now().UnixNano(), err)
 			return err
 		}
 		if total > 1 && !catchup {
@@ -260,5 +266,14 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		return recorded(ctx, total)
 	}
-	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify}}
+	observe := func() { observeScheduler(ns, id, run, fire, period) }
+	if unlimited && os.Getenv("SCHEDULER_DELETE_LOSS") == "true" {
+		return []Scenario{{Name: "scheduler_delete_loss", Once: true, Run: func(ctx context.Context, env *Env) error {
+			if err := create(ctx, env); err != nil {
+				return err
+			}
+			return schedulerDeleteLoss(ctx, env.Namespace, ns, id, run, fire.Add(period), recorded)
+		}}}
+	}
+	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveScheduler: observe}}
 }

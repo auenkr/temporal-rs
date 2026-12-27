@@ -1,0 +1,12 @@
+history.enableCHASMSchedulerCreation:
+  - value: true
+history.chasmSchedulerCreationRolloutPercent:
+  - value: 100
+history.enableCHASMSchedulerRouting:
+  - value: true
+history.enableCHASMSchedulerSentinels:
+  - value: false
+# Single-host disposable outage only. Allow Go's 30s pool sweep to retire
+# the departed address before it returns. Ownership caching is disabled.
+history.connectionCloseDelay:
+  - value: 0s

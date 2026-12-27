@@ -46,8 +46,9 @@ type Scenario struct {
 	// Once marks scenarios that are too disruptive or slow to repeat.
 	Once bool
 	// Pause follows each iteration and is not part of its latency.
-	Pause time.Duration
-	Run   func(context.Context, *Env) error
+	Pause          time.Duration
+	Run            func(context.Context, *Env) error
+	ObserveScheduler func()
 }
 
 var All = []Scenario{

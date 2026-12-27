@@ -1443,3 +1443,285 @@ Verify persisted catch-up before replaying creation in scheduler_catchup.
 Earlier immediate replays failed before connecting on Rust (52060648129)
 and Go (52062866629). Keep scheduler_unlimited and scheduler_restart as
 separate immediate-readiness controls. This pass does not resolve that race.
+### M2 immediate replay and the Go Frontend channel
+
+At 32e22be08, run 52063446976 artifact 17958472669 shows Rust History
+rejoined at 05:59:46.351 UTC on December 27, 2026. Health and membership
+passed at 05:59:51.415. Go Frontend still logged refusals at 51.458 and
+51.507. Three peerless CreateSchedule attempts preceded one connected OK.
+Run 52060784186 had two. Both fail strict acceptance. The same symptom
+occurred on the Go baseline in 52062866629. Short restart control 52060628766
+passed all twelve first attempts. Health alone cannot establish that a
+separate process's cached gRPC channel has reconnected.
+
+Pinned Go caches internode connections by address. Its History pools delay
+close by 60s, sweep every 30s and cancel pending eviction on rejoin. The
+31s outage can therefore preserve the original channel through restart.
+The Go dialer uses exponential backoff with a 10s cap before jitter. The
+server's five-second stabilization period can end before the next dial.
+Peerless RPC errors alone do not count actual network dials.
+
+On 4ee668cd67e086aa134afb9e886001ee4823fa02 use history_trace=true,
+history=rust and all other services Go. The passive overlay logs Unix ns
+for TCP dial results, pool evictions, scheduler channel addresses and state.
+Compare launch and health timestamps with Frontend logs on the same runner.
+
+* [Default control](https://github.com/auenkr/temporal-rs/actions/runs/52068778786)
+  retained each channel through seven failed dials. The first successful
+  post-launch dial was +3.162s Go and +1.097s Rust. [Repeat](https://github.com/auenkr/temporal-rs/actions/runs/52071963661)
+  saw +3.252s and +4.235s. Both passed strict scheduler_unlimited. Neither
+  instrumented control reproduced a late dial, so the precise TCP timing
+  of earlier failures remains inferred.
+* [scheduler_reconnect](https://github.com/auenkr/temporal-rs/actions/runs/52068775866)
+  changes only history.connectionCloseDelay to 0s in the disposable config.
+  Go Frontend evicted the departed address on each side. New channels dialed
+  at +289ms Go and +131ms Rust. Health and membership passed at +5.298s and
+  +5.302s. Immediate CreateSchedule arrived on READY channels at +5.331s and
+  +5.337s respectively. Each public call had exactly one connected OK.
+  Both sides completed four targets and deletion held across tick five.
+
+Keep scheduler_unlimited as the default control. No extra sleep, retry,
+backoff reset or health change is used. Zero delay is for this single-host
+fixture with ownership caching disabled and no in-flight calls to drain.
+It relies on a pool sweep during absence and is not a production default.
+
+### Default reconnect across five paired outages
+
+Actions 52076082960 (evals artifact 17964757596), tested commit
+`e8a9d972b9c9ff89ef3499579d5e3009fbe834bd`, finished red. The fixed
+`scheduler_timing` sample alternated owner order with fresh processes and
+Postgres databases, Go peers, default scheduler config and 31s down per
+sample. No readiness change, caller retry or replacement sample. Times in
+ms from History launch, rounded to nearest ms. Each sequence is one public
+replay and shows all internal CreateSchedule attempts in order (U means
+Unavailable, O means OK). Only O alone passes.
+
+|Pair|Owner|Healthy and joined|Public replay|First invoke|TCP connected|Attempts|
+|---|---|---:|---:|---:|---:|---|
+|1|Go|5316|5354|5354|4328|O|
+|1|Rust|5312|5350|5352|5598|UUUO|
+|2|Rust|5311|5349|5350|7888|UUUU|
+|2|Go|5312|5350|5351|6495|UUUU|
+|3|Go|5312|5351|5352|4362|O|
+|3|Rust|5309|5346|5348|5375|UO|
+|4|Rust|5310|5346|5346|5347|UO|
+|4|Go|5314|5353|5353|7015|UUUU|
+|5|Go|5314|5355|5356|5966|UUUU|
+|5|Rust|5314|5352|5353|5346|O|
+
+All three READY first invocations passed. All seven TRANSIENT_FAILURE
+first invocations preceded the successful TCP dial and failed. Rust pair 4
+missed by just 0.351 ms. The existing Frontend attempts recovered three
+Rust calls but each still failed strict acceptance. In Go pairs 2, 4, 5
+and Rust pair 2 the public call failed and fallback DeleteSchedule did
+not establish cleanup. Passive observation captured the later dial without
+reissuing replay. These disposable samples cannot certify settled deletion
+for those four cases. Both owners reproduce the cached channel race.
+Five pairs cannot establish relative failure rates.
+
+Use pair-N/{go,rust}-events.json for raw nanoseconds. Ignore the four
+positive last-refusal entries in this run's timing.md. The initial filter
+also matched public-result text echoing an earlier refusal. For example,
+Go pair 2 last actually refused at -3086 ms, then reported the cached
+error at +5637 ms. The follow-up restricts this field to dial events.
+Connection, invoke and verdict fields use independent filters. No samples
+were repeated to regenerate the report.
+
+### Frozen trace audit and persistence limits
+
+Actions 52082230484 passed at `ff420b13717ff56c42ea1fe3a34a6c886c69ac15`.
+`scheduler_timing_audit` only downloaded the original evals artifact from
+52076082960 and analyzed its logs. No cluster or replacement samples ran.
+All ten reconstructed event arrays matched the originals. An independent
+literal TCP refusal check agreed with the corrected filter in every row.
+Only four last-refusal offsets changed, in ms relative to History launch.
+
+|Pair|Owner|Cached public error formerly counted|Actual last refused dial|
+|---|---|---:|---:|
+|2|Rust|5609.277|-3441.314|
+|2|Go|5636.722|-3086.076|
+|4|Go|5634.580|-3071.282|
+|5|Go|5616.226|-5600.778|
+
+All other fields match, including seven strict failures and four public
+failures. The audit's success validates the measurement only.
+
+For each public failure, the passed pre-outage scenario required a durable
+scheduler root, one recorded action with a run ID and one matching target
+via `recorded(ctx, 1)` in evals/internal/scenarios/scheduler_once.go.
+Replacement History logged schedule-specific work (Go start errors and
+Rust CHASM transfer errors). This supports resumption of work but does
+not establish a committed target or a final action count. Each replay
+trace has four peerless Unavailable creates followed by four peerless
+Unavailable deletes. No connected delete or subsequent describe appears.
+The verifier returned before the post-restart database and target history
+checks. The artifact has no database snapshot, and target.json records
+service identity and listener metadata. The late TCP connection provides
+no state read. Post-failure catch-up, uniqueness, final scheduler state
+and settled cleanup remain unknown for all four samples.
+
+### Independent durable observations after public failure
+
+Dispatch `scheduler_durable` with history_trace=true, Go Frontend,
+Matching and Worker, Rust candidate History and iterations=1. This is a
+separate fixed five-pair diagnostic. It preserves the 31s outage, default
+channel, immediate single public replay, existing fallback delete, and
+strict first-attempt verdict. No API polling or additional retry. After a
+failed verdict, two read-only PostgreSQL statements bracket the existing
+12s passive window. Each joins executions to the CHASM root in one snapshot.
+See pair-N/{go,rust}-durable.json and the corresponding console logs.
+
+Build 52082646444 failed before trials due to a misspelled harness field.
+Actions 52083166296 at `e0617e92405f40e45d494377c1c639baa61f006f`
+(evals artifact 17966927778) ran all ten samples. Seven passed immediately.
+Three failed publicly and kept the run red. Each had four Unavailable
+internal create attempts and a failed fallback delete. Times in ms from
+launch, and counts at first and second snapshots.
+
+|Pair|History|Public call|TCP connected|Actions|Missed ticks with matching run IDs|Extra runs per target ID|Closed|
+|---|---|---:|---:|---|---|---|---|
+|1|Go|5325.731|6907.254|1 → 4|0 → 2|0 → 0|false → false|
+|1|Rust|5326.119|6403.024|1 → 4|0 → 2|0 → 0|false → false|
+|5|Go|5324.996|6001.526|1 → 4|0 → 2|0 → 0|false → false|
+
+Each snapshot had exactly the original root run. By the second snapshot
+both missed ticks had one retained target each with a run ID matching the
+scheduler record. The window also crossed the fourth tick. Catch-up was
+visible despite public failure, and cleanup had not settled. Counts cover
+retained executions grouped by deterministic workflow ID, not attempted
+starts, worker completion or future ticks. Two snapshots cannot establish
+exact catch-up time or ordering relative to tick four. These results do
+not fill the missing snapshots for the four failures in 52076082960.
+
+### One-shot cleanup and tick five
+
+`scheduler_cleanup_observe` uses the same dispatch settings as
+`scheduler_durable`. Actions 52087284096, artifact 17968491547, tested
+`64907ad4eb8c4dd7c85dc5aaedc5f27285f536ec`. The run remains red. Four
+first replays passed, Go pair 5 recovered inside the original Frontend
+call after Unavailable (still strict FAIL), and five failed publicly.
+The strict peer report rejected failed scenarios and the recovered first
+attempt. No replacement trials. Default config, 31s outage, readiness
+and immediate replay unchanged. No second public delete in this diagnostic.
+
+Each pair-N/{go,rust}-cleanup.json links one public delete to Frontend
+invocations, peer results and SQL observations. See *-durable.json for
+raw retained runs. All ten submitted a delete to Frontend. No sample had
+an absent public submission.
+
+|History|Public replay and fallback delete failed|Connected delete OK|
+|---|---|---|
+|Go|1, 4|2, 3, 5|
+|Rust|1, 2, 4|3, 5|
+
+In each failed case all four internal delete attempts were peerless
+Unavailable. The public delete returned before the first successful
+post-launch TCP dial (even Rust pair 4 by about 48 ms). There is no
+observed delivery to History. The original root stayed open at verdict,
++12s and +32s with 1, 4 and 5 recorded actions respectively. Tick five
+had a matching retained run in every case. Thus no closure was visible
+through the last snapshot, and activity continued beyond catch-up.
+
+Each connected delete had a History peer and OK. After tick five the
+original root was closed with only ticks 1–4 recorded and matched to
+retained runs. All samples had zero extra retained executions per target
+ID. This split tracks Frontend transport on both owners. There was no
+connected fallback delete after a failed public replay, so these data
+cannot test that specific path or ambiguous lost delete replies. Peer
+traces do not replace a server ingress audit. Snapshots bound conclusions
+to the observed period and do not establish worker completion, physical
+row removal, or the state of any prior trial.
+
+### Lost public delete reply after confirmed closure
+
+Actions 52091349406, evals artifact 17968219959, tested
+`6c99f6d07a7e34260887a37078d8f17058511a0f` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Dispatch Evals with
+`scheduler_delete_loss`, history_trace=true, iterations=1, frontend=go,
+history=rust, matching=go, worker=go. One independent pair with fresh
+Postgres databases. No outage or backoff manipulation. Earlier failed
+trials are unchanged. See delete-loss/comparison.json, go.log, rust.log
+and history-peers/{go,rust}/calls.jsonl in the artifact.
+
+After the first action of an unlimited 15s schedule, an eval-only loopback
+gRPC proxy forwarded one public DeleteSchedule to Go Frontend. It received
+OK, checked the original persisted closed root, action and target, then
+closed the downstream socket before sending a response. The raw client
+had configured retries disabled. The harness required one proxy call and
+Unavailable, read closure again, submitted exactly one explicit replay of
+the same request directly to Frontend and checked persistence again before
+tick two and three seconds after its boundary. Each side traced exactly
+two connected History deletes at 127.0.0.1:7234 and verified service PIDs.
+
+|History|Initial History|Client after cut|Replay History|Replay public|After tick two|
+|---|---|---|---|---|---|
+|Go|OK|Unavailable|FailedPrecondition (schedule closed)|NotFound|closed, one action and target|
+|Rust|OK|Unavailable|NotFound (scheduler not found)|NotFound|closed, one action and target|
+
+Both retained the original schedule and action run IDs. No second target
+was visible. The strict comparison failed on the History replay status.
+Go Frontend exposed the same legacy scheduler workflow NotFound to both
+clients. Rust engine/scheduler.rs handles a closed schedule as missing in
+Operation::Delete. Keep missing and closed cases distinct when investigating
+compatibility. No server behavior or config was changed. This covers a
+lost reply downstream of Frontend, not a lost History-to-Frontend reply,
+SDK retry policy, worker completion or long-term retention.
+
+### Closed delete replay parity and absent-ID control
+
+Rust-only integration commit `4d52650f180f5560f95ce83150142a215421f63c`
+reads the persisted sentinel and closed flags in one decode. As in pinned
+Go `Scheduler.Delete`, a closed root returns FailedPrecondition with the
+exact message `schedule closed` before mutation. The missing execution
+path remains NotFound. Do not infer closure from non-running status alone.
+Go Frontend routes both statuses to its legacy fallback, which returns
+public NotFound in this fixture without a legacy schedule.
+
+Actions 52093324708 passed at `bd56d1f099d26de9ed4fac5d6630f59aec5e395b`
+(artifact 17970496054, delete-loss/comparison.json). Same dispatch as
+above, including Go peers and pinned Go 6f1263af4. Both sides now require
+exactly three connected History deletes in order, OK on initial commit,
+FailedPrecondition with `schedule closed` on explicit replay and NotFound
+for a never-created ID. Both clients still saw Unavailable after the cut
+and public NotFound on replay and on the absent control. The missing ID
+had no root or targets before or after deletion. The original root stayed
+closed with one action and one target through tick two plus three seconds.
+The earlier red run 52091349406 remains the regression evidence. This
+focused comparison does not exercise a sentinel or concurrent migration.
+
+### Sentinel collision and concurrent migration delete guards
+
+Dispatch `scheduler_delete_guards` with one iteration, Go peers and Rust
+History. This compares direct scheduler RPCs on pinned Go and Rust History
+with separate databases. No production config changes or fallback retries.
+The first paired run 52095647391 passed the sentinel collision on both
+owners. Go deleted the paused migration winner and both replays returned
+FailedPrecondition (`schedule closed`). Rust failed the initial delete with
+`unsupported fixed interval schedule state`. The winner was paused with
+SKIP, so `active::close` rejected it via `period`, which selects active
+ALLOW_ALL schedules. Pinned Go Scheduler.Delete checks closed, sentinel
+and pending workflow migration before setting Closed, without asking if
+the schedule can dispatch.
+
+Separate Rust change `dab6520206e3c7ab6fa0160011bd69029cc4da81` permits
+closure for paused schedules with a spec, action and info showing no
+running or buffered work. Existing invoker checks still reject any retained
+buffered starts, cancellations or terminations. Active period checks,
+sentinel, closed and pending migration guards are unchanged. The original
+`4d52650f1` History handoff is unchanged.
+
+Actions 52097460675 passed at dab652020 on both owners. A simultaneous
+sentinel delete and import returned NotFound and Unavailable with the
+expected messages. The sentinel run and decoded root stayed identical.
+Two distinct imports released together for a fresh ID yielded one OK and
+one AlreadyExists. The sole paused row retained the winning notes. After
+one successful delete, both concurrent replay calls returned exact
+FailedPrecondition (`schedule closed`). The closed run and root were
+unchanged and neither case created targets. Actions 52099527331 passed
+`scheduler_delete_loss` at the same SHA, preserving the active delete,
+public NotFound, missing-ID control and no second tick.
+
+The barrier synchronizes callers, not server lock ordering. This covers
+V1-to-CHASM import contention, not reverse migration or a delete racing a
+new import after ID reuse. Root equality does not compare every auxiliary
+table. The fixture does not wait for sentinel expiration.

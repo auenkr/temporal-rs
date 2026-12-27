@@ -493,7 +493,7 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	}
 	if name := os.Getenv("EVALS_SCENARIO"); name == "scheduler_unlimited" || name == "scheduler_catchup" {
 		// Miss two 15-second ticks with no History process listening.
-		fmt.Printf("History stopped at %s for 31s\n", time.Now().UTC())
+		fmt.Printf("peer-timing %d stopped for 31s\n", time.Now().UnixNano())
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -527,8 +527,14 @@ func (c *Cluster) StartStoppedHistory(ctx context.Context, impl string) error {
 		return err
 	}
 	c.cfg.Impl["history"] = impl
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+		fmt.Printf("peer-timing %d launch %s\n", time.Now().UnixNano(), impl)
+	}
 	if err := c.StartService(ctx, "history"); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+		fmt.Printf("peer-timing %d healthy and joined %s\n", time.Now().UnixNano(), impl)
 	}
 	pid := c.PIDs()["history"]
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
