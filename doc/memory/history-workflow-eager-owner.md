@@ -22,4 +22,16 @@ the Go→Go duplicate assertion after original completion. Pinned Go
 `service/history/consts/const.go:45`. The SDK exposes a typed service error,
 not the raw gRPC status expected by the first fixture. Require the concrete
 NotFound type, converted NotFound code and exact pinned message. This is
-a fixture correction, not evidence of Rust divergence. Rerun pending.
+a fixture correction, not evidence of Rust divergence.
+
+Corrected Actions run `52175232180` at `8d214565c34f6ddc055071a7842b7687e9aa5ab0`
+passed job `161339539250`, artifact `18002062995`. Go→Go, Rust→Go and
+Go→Rust each logged `recovered original token attempt=1 duplicate=NotFound backlog=0`
+exactly once. In all three cases the replacement recovered the stored grant
+and accepted the original worker's completion. No production change was
+needed. Rust→Rust was not exercised; the backlog check is a final snapshot.
+
+M2: on `ff79cb84c` or equivalent workflow eager support, pick `1fba71447`
+then `8d214565c` together. Preserve the `history_eager_owner` selector and
+three direction gates in the shared History workflow. This is independent
+of the mixed-grant and same-task cancellation fixtures.
