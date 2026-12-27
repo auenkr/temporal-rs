@@ -25,15 +25,17 @@ pub(super) fn notifier(
     move |state| {
         let namespace = state.namespace().name();
         let info = state.execution_info();
-        let percent = rollout.value(namespace);
-        if percent <= 0
-            || namespace.is_empty()
-            || info.workflow_id.is_empty()
-            || !gradual::rollout_accepts(
-                format!("{namespace}\0{}", info.workflow_id).as_bytes(),
-                percent,
-            )
-        {
+        let enabled = || {
+            let percent = rollout.value(namespace);
+            percent > 0
+                && !namespace.is_empty()
+                && !info.workflow_id.is_empty()
+                && gradual::rollout_accepts(
+                    format!("{namespace}\0{}", info.workflow_id).as_bytes(),
+                    percent,
+                )
+        };
+        if !enabled() {
             return;
         }
         let record = {
@@ -76,6 +78,9 @@ pub(super) fn notifier(
                 run_id: key.run_id,
             }),
         };
+        if !enabled() {
+            return;
+        }
         let command = WorkerCommand {
             r#type: Some(worker_command::Type::WorkflowHeartbeatNotification(
                 notification,
@@ -86,9 +91,11 @@ pub(super) fn notifier(
             &info.workflow_task_worker_control_queue,
             &[command],
         ));
-        let timeout = deadline.value(namespace).to_std();
+        let deadline = deadline.clone();
+        let namespace = namespace.to_owned();
         let matching = matching.clone();
         tokio::spawn(async move {
+            let timeout = deadline.value(&namespace).to_std();
             request.set_timeout(timeout);
             let send = matching.dispatch_nexus_task(request);
             let result = match tokio::time::timeout(timeout, send).await {

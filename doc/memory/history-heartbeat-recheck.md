@@ -26,3 +26,20 @@ timeout changes after spawn. Ordinary file reload has a separate fixture.
 When combining with the reload branch, reconcile the caller inputs and run
 these probes separately: reload changes the namespace constraints and the
 two probes have different timing budgets.
+
+## Confirmed baseline and isolated fix
+
+Coordinator confirmed Actions 52076051319 job 161021586884 at a764d7a7:
+Go History passed. Rust failed before the second signal with reads=[100]
+and sends=1 instead of [100 0] and zero sends. This confirms a missing
+dispatch veto, not a file refresh failure.
+
+Recheck the same namespace/workflow rollout after constructing a valid
+notification and before scheduling any dispatch. Clone the timeout property,
+not its value: resolve it inside the detached task immediately before setting
+the RPC deadline and local timeout. Go does this inside Send's goroutine.
+The unchanged paired fixture tests the veto and existing timeout controls,
+not a deterministic timeout configuration change between spawn and poll.
+Keep the sender pick separate from the branch-only trigger. When combining
+with the metrics sender, put the veto before inflight and result accounting
+for dispatch; preserve the pre-build eligibility and capability checks.
