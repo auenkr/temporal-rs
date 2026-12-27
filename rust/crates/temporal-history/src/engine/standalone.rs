@@ -935,6 +935,7 @@ impl WorkflowApi {
         };
         lease.release()?;
         Ok(wf::DescribeActivityExecutionResponse {
+            run_id: info.run_id.clone(),
             info: Some(info),
             outcome,
             ..Default::default()
