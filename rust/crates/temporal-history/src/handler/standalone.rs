@@ -123,6 +123,11 @@ macro_rules! activity_service {
                 let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing unpause request"))?;
                 self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Unpause(req)).await
             }
+            async fn reset_activity_execution(&self, request: Request<svc::ResetActivityExecutionRequest>) -> Reply<svc::ResetActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing reset request"))?;
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Reset(req)).await
+            }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let input = request.into_inner();
                 let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
@@ -141,6 +146,5 @@ activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
     delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
-    reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,
     update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
 }

@@ -26,6 +26,10 @@ import (
 )
 
 func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.Time, stamp, started int32) error {
+	return checkAttempt(ctx, db, run, due, 2, stamp, started)
+}
+
+func checkAttempt(ctx context.Context, db *workerCluster, run uuid.UUID, due time.Time, count, stamp, started int32) error {
 	row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('LastAttempt','UTF8')`, run[:]))
 	if err != nil {
 		return err
@@ -35,8 +39,11 @@ func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.
 		return err
 	}
 	var attempt activity.ActivityAttemptState
-	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != 2 || attempt.Stamp != stamp || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
+	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != count || attempt.Stamp != stamp || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
 		return fmt.Errorf("stored retry attempt %v: %v", &attempt, err)
+	}
+	if count == 1 && (attempt.CurrentRetryInterval != nil || attempt.CurrentRetryIntervalSource != 0) {
+		return fmt.Errorf("reset retained backoff: %v", &attempt)
 	}
 	fmt.Printf("durable retry count=%d stamp=%d started=%d dispatch=%s\n", attempt.Count, attempt.Stamp, attempt.StartedStamp, due)
 	return nil
@@ -211,6 +218,60 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return err
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity}
+	if os.Getenv("RETRY_OUTCOME") == "reset" {
+		reset := &wf.ResetActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString()}
+		before := time.Now()
+		if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
+			return fmt.Errorf("reset backoff: %w", err)
+		}
+		ack := time.Now()
+		if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
+			return fmt.Errorf("reset replay: %w", err)
+		}
+		pending, err := client.DescribeActivityExecution(ctx, desc)
+		info := pending.GetInfo()
+		if err != nil || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetAttempt() != 1 || info.GetCurrentRetryInterval() != nil || info.GetNextAttemptScheduleTime() != nil || !proto.Equal(info.GetLastFailure(), cause) || pending.GetOutcome() != nil {
+			return fmt.Errorf("reset pending %v: %v", pending, err)
+		}
+		wait, cancel := context.WithDeadline(ctx, due)
+		defer cancel()
+		fresh, err := client.PollActivityTaskQueue(wait, poll)
+		if err != nil {
+			return fmt.Errorf("reset poll before %s: %w", due, err)
+		}
+		dispatch := fresh.CurrentAttemptScheduledTime.AsTime()
+		started := fresh.StartedTime.AsTime()
+		var token tokens.Task
+		if err := proto.Unmarshal(fresh.TaskToken, &token); err != nil || fresh.ActivityRunId != first.ActivityRunId || fresh.Attempt != 1 || token.ActivityAttemptStamp != 3 || dispatch.Before(before) || dispatch.After(ack) || started.Before(dispatch) || !started.Before(due) {
+			return fmt.Errorf("reset delivery %v token %v reset=[%s,%s] due=%s: %v", fresh, &token, before, ack, due, err)
+		}
+		if err := checkAttempt(ctx, db, run, dispatch, 1, 3, 3); err != nil {
+			return err
+		}
+		rows, err = standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
+			return err
+		}
+		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+			return err
+		}
+		if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
+			return err
+		}
+		result := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("reset completed")}}
+		if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: fresh.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
+			return fmt.Errorf("complete reset: %w", err)
+		}
+		closed, err := client.DescribeActivityExecution(ctx, desc)
+		if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
+			return fmt.Errorf("reset completion %v: %v", closed, err)
+		}
+		fmt.Printf("reset dispatch=%s started=%s old due=%s no duplicate through %s\n", dispatch, started, due, time.Now())
+		return checkAttempt(ctx, db, run, dispatch, 1, 3, 3)
+	}
 	if os.Getenv("RETRY_OUTCOME") == "cancel" {
 		request := &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(), Reason: "stop <retry> & wait"}
 		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil || !time.Now().Before(due) {

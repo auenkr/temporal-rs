@@ -17,6 +17,7 @@ pub(crate) enum Update {
     RequestCancel(wf::RequestCancelActivityExecutionRequest),
     Pause(wf::PauseActivityExecutionRequest),
     Unpause(wf::UnpauseActivityExecutionRequest),
+    Reset(wf::ResetActivityExecutionRequest),
     Complete(Option<Payloads>, String),
     Fail(Option<Box<Failure>>, String),
     Cancel(Option<Payloads>, String),
@@ -578,6 +579,11 @@ impl MutableState {
         }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         match &update {
+            Update::Reset(req)
+                if !req.request_id.is_empty() && root.last_reset_request_id == req.request_id =>
+            {
+                return Ok(WriteResult::Duplicate);
+            }
             Update::Pause(req)
                 if !req.request_id.is_empty()
                     && root
@@ -597,7 +603,7 @@ impl MutableState {
         let idle = matches!(root.status(), Phase::Scheduled | Phase::Paused);
         let operator = matches!(
             update,
-            Update::RequestCancel(_) | Update::Pause(_) | Update::Unpause(_)
+            Update::RequestCancel(_) | Update::Pause(_) | Update::Unpause(_) | Update::Reset(_)
         );
         if !self.is_running()
             || (idle && !operator)
@@ -627,6 +633,33 @@ impl MutableState {
             })
         };
         let (phase, identity) = match update {
+            Update::Reset(req) => {
+                if root.status() != Phase::Scheduled
+                    || attempt.current_retry_interval.is_none()
+                    || req.restore_original_options
+                    || req.reset_heartbeat
+                    || req
+                        .jitter
+                        .is_some_and(|jitter| jitter != Default::default())
+                {
+                    return Err(Error::NotPorted("expected default scheduled retry reset"));
+                }
+                if !req.request_id.is_empty() {
+                    root.last_reset_request_id = req.request_id;
+                }
+                attempt.count = 1;
+                attempt.stamp = attempt
+                    .stamp
+                    .checked_add(1)
+                    .ok_or_else(|| Error::internal("stamp overflow"))?;
+                attempt.current_retry_interval = None;
+                attempt.current_retry_interval_source = 0;
+                attempt.dispatch_time = now;
+                self.activity_node("", Some(archetype()), &root);
+                self.activity_node("LastAttempt", None, &attempt);
+                self.enqueue_standalone_dispatch(attempt.stamp, false)?;
+                return Ok(WriteResult::Applied);
+            }
             Update::Pause(req) => {
                 if root.status() != Phase::Scheduled || attempt.current_retry_interval.is_none() {
                     return Err(Error::NotPorted("pause outside standalone retry"));

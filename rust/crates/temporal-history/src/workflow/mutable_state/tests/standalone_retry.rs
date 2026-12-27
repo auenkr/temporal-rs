@@ -83,6 +83,28 @@ fn override_survives_policy_cap_and_due_replay() {
 }
 
 #[test]
+fn reset_replaces_backoff_with_one_immediate_dispatch() {
+    let (mut state, shard) = after_failure(Duration::HOUR);
+    let token = Token::default();
+    state
+        .apply_standalone(&token, Update::Reset(Default::default()))
+        .unwrap();
+    let info = state.standalone_info(false).unwrap();
+    assert_eq!(info.attempt, 1);
+    assert!(info.last_failure.is_some());
+    assert!(info.current_retry_interval.is_none());
+    assert!(info.next_attempt_schedule_time.is_none());
+    assert!(!state.standalone_valid(2).unwrap());
+    assert!(state.standalone_valid(3).unwrap());
+    for seconds in [60, 62] {
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(seconds);
+        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+    }
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+}
+
+#[test]
 fn paused_retry_waits_for_later_of_resume_and_backoff() {
     for seconds in [30, 70] {
         let (mut state, shard) = after_failure(Duration::HOUR);
