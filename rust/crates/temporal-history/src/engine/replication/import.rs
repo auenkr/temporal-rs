@@ -466,7 +466,19 @@ impl WorkflowApi {
             return Ok(Default::default());
         }
         let history = request.version_history.ok_or_else(invalid_token)?;
-        if token.exists {
+        // A resumed import already has a branch in its token, even before the
+        // first execution row exists. Validate the batch before treating its
+        // first event as a duplicate or reporting a gap.
+        let first = &batches[0][0];
+        for (next, event) in (first.event_id..=i64::MAX).zip(batches.iter().flatten()) {
+            if event.event_id != next || next == i64::MAX {
+                return Err(Error::invalid_argument("event ID mismatch"));
+            }
+            if event.version != first.version {
+                return Err(Error::invalid_argument("event version mismatch"));
+            }
+        }
+        if token.exists || !request.token.is_empty() {
             let histories = state
                 .execution_info()
                 .version_histories
@@ -479,7 +491,6 @@ impl WorkflowApi {
                     .map(|branch| branch.items.as_slice()),
                 &history.items,
             )?;
-            let first = &batches[0][0];
             if first.event_id <= ancestor.event_id {
                 return staged(&state, token, false);
             }
@@ -506,14 +517,11 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("divergent import continuation"));
             }
         }
-        let version = batches[0][0].version;
-        for (next, event) in (state.next_event_id()..=i64::MAX).zip(batches.iter().flatten()) {
-            if event.event_id != next || next == i64::MAX {
-                return Err(Error::invalid_argument("event ID mismatch"));
-            }
-            if event.version != version
-                || version_history::event_version(&history, next)? != version
-            {
+        if first.event_id != state.next_event_id() {
+            return Err(Error::invalid_argument("event ID mismatch"));
+        }
+        for event in batches.iter().flatten() {
+            if version_history::event_version(&history, event.event_id)? != first.version {
                 return Err(Error::invalid_argument("event version mismatch"));
             }
         }
