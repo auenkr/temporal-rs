@@ -2,6 +2,7 @@
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
 pub(crate) mod dlq;
+mod legacy_dlq;
 mod nexus;
 mod replication;
 mod scheduler;
@@ -80,6 +81,7 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub clients: Arc<dyn temporal_client::Bean>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -205,6 +207,22 @@ macro_rules! workflow_methods {
             async fn close_shard(&self, request: Request<CloseShardRequest>) -> std::result::Result<Response<CloseShardResponse>, Status> {
                 self.controller.close_shard(request.into_inner().shard_id).await;
                 Ok(Response::new(CloseShardResponse {}))
+            }
+
+            async fn get_dlq_messages(&self, request: Request<GetDlqMessagesRequest>) -> std::result::Result<Response<GetDlqMessagesResponse>, Status> {
+                self.legacy_read(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn purge_dlq_messages(&self, request: Request<PurgeDlqMessagesRequest>) -> std::result::Result<Response<PurgeDlqMessagesResponse>, Status> {
+                self.legacy_purge(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn merge_dlq_messages(&self, request: Request<MergeDlqMessagesRequest>) -> std::result::Result<Response<MergeDlqMessagesResponse>, Status> {
+                self.legacy_merge(request.into_inner()).await.map(Response::new)
+            }
+
+            async fn get_dlq_replication_messages(&self, request: Request<GetDlqReplicationMessagesRequest>) -> std::result::Result<Response<GetDlqReplicationMessagesResponse>, Status> {
+                self.legacy_replication(request.into_inner()).await.map(Response::new)
             }
 
             async fn get_dlq_tasks(&self, request: Request<GetDlqTasksRequest>) -> std::result::Result<Response<GetDlqTasksResponse>, Status> {

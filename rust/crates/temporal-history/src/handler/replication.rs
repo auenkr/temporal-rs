@@ -275,6 +275,26 @@ impl Sender {
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
+        HistoryReader { shard: &*self.shard }
+            .read(key, history, task.task_id, task.visibility_time)
+            .await
+            .map(Some)
+    }
+}
+
+pub(super) struct HistoryReader<'a> {
+    pub(super) shard: &'a dyn ShardContext,
+}
+
+impl HistoryReader<'_> {
+    pub(super) async fn read(
+        &self,
+        key: crate::tasks::WorkflowKey,
+        history: crate::tasks::HistoryReplication,
+        task_id: i64,
+        visibility_time: crate::time::Time,
+    ) -> Result<ReplicationTask> {
+        let services = self.shard.services();
         let shard_id = self.shard.shard_id();
         let state = self
             .shard
@@ -440,13 +460,13 @@ impl Sender {
             },
             events_batches: batches,
         };
-        Ok(Some(ReplicationTask {
+        Ok(ReplicationTask {
             task_type: ReplicationTaskType::HistoryV2Task as i32,
-            source_task_id: task.task_id,
-            visibility_time: Some(to_proto_timestamp(task.visibility_time)),
+            source_task_id: task_id,
+            visibility_time: Some(to_proto_timestamp(visibility_time)),
             attributes: Some(Attributes::HistoryTaskAttributes(attributes)),
             ..Default::default()
-        }))
+        })
     }
 }
 
