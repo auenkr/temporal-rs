@@ -154,7 +154,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_sync" {
-		if os.Getenv("GITHUB_ACTIONS") != "true" || (os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history") {
+		// The registry negative control launches an unimplemented service in its own DB pair.
+		db := os.Getenv("DBNAME")
+		if os.Getenv("GITHUB_ACTIONS") != "true" || (db != "temporal_baseline" && db != "temporal_rust_history" && db != "temporal_negative") ||
+			os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_"+strings.TrimPrefix(db, "temporal_") {
 			return errors.New("history_sync requires disposable Actions databases")
 		}
 		template, err := os.ReadFile("../rust/crates/temporal-config/src/config_template_embedded.yaml")
