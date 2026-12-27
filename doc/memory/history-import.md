@@ -563,3 +563,33 @@ Unavailable with nil response and unchanged request token. Retries are disabled.
 This covers downstream transport loss after successful upstream completion
 on PostgreSQL. It does not exercise partial SQL writes, a crash inside the
 History handler, concurrent retries or other persistence backends.
+
+## Interrupting a live execution commit after staging
+
+M2 handoff `t3/m2-import-handler-crash` extends preserved `166ccd2ca`.
+[Actions 52122581692](https://github.com/auenkr/temporal-rs/actions/runs/52122581692)
+passed at `378cd7959c2241efc6acc860b3fec99768577405` for Go→Go, Go→Rust,
+Rust→Go and Rust→Rust including lost replies, interrupted staging and the
+full import suite. No production changes. Go pin `6f1263af4e13f70502187053004d4680d582e043`
+stages in `service/history/ndc/history_importer.go` lines 278–317 and creates
+the execution in a separate commit RPC at lines 318–349.
+
+`IMPORT_HANDLER_CRASH=true` stages four nodes and retains the final token.
+An Actions-only PostgreSQL AFTER INSERT trigger restricted to this run holds
+a transaction advisory lock and sleeps, raising on expiry. The observer checks
+the lock on both sides of independent SQL reads showing zero execution rows,
+zero current owners and the same four physical nodes. Only then does it
+SIGKILL History. Go job 161170648139 logged PID 27015 inside the gate at
+14:36:15.718 UTC and Unavailable (EOF) at 14:36:15.727 UTC on 2026-12-27.
+
+After client failure the harness explicitly terminates the sleeping database
+backend if it still holds the marker, verifies rollback and removes the gate.
+This tests takeover after rollback, not autonomous PostgreSQL disconnect
+detection or takeover while an old transaction still holds locks. A fresh
+History process commits the unchanged token once with no applied events or
+returned token. The physical node digest stays unchanged and one owner exists.
+After another SIGKILL the original implementation returns AlreadyExists with
+`duplicate task, completing it` on replay. Record version 2, next ID 6, write
+version 1, execution hashes and physical rows remain stable. Cold raw nodes
+`[1 3 4 5]` match all four source blobs. Other stores and crashes during the
+staging RPC itself are outside this test.
