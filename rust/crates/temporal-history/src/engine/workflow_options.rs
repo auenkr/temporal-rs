@@ -1,8 +1,10 @@
 //! Changes of the options of a running workflow (`updateworkflowoptions`).
 use super::activity_options::Fields;
+use super::reset_versions::ResetVersions;
 use super::*;
 use crate::time::to_proto_timestamp;
 use crate::workflow::versioning_info;
+use temporal_dynamicconfig::keys;
 use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
 use temporal_proto::temporal::api::history::v1::WorkflowExecutionOptionsUpdatedEventAttributes;
 use temporal_proto::temporal::api::workflow::v1::versioning_override::Override;
@@ -150,7 +152,7 @@ impl WorkflowApi {
         req: api::UpdateWorkflowExecutionOptionsRequest,
     ) -> Result<api::UpdateWorkflowExecutionOptionsResponse> {
         let shard = self.shard()?;
-        Self::active_namespace(&shard, &req.namespace_id).await?;
+        let namespace = Self::active_namespace(&shard, &req.namespace_id).await?;
         let request = req.update_request.unwrap_or_default();
         let mut requested = request.workflow_execution_options.unwrap_or_default();
         let key = key(req.namespace_id, request.workflow_execution)?;
@@ -176,7 +178,17 @@ impl WorkflowApi {
                 .as_ref()
                 .map(temporal_worker_versioning::version::external_from_deployment);
         }
-        validate(&requested)?;
+        let eligibility = match (&self.reset_versions, &requested.versioning_override) {
+            (Some(versions), Some(value)) => {
+                versions
+                    .eligibility(namespace.id(), &state.execution_info().task_queue, value)
+                    .await?
+            }
+            _ => {
+                validate(&requested)?;
+                Default::default()
+            }
+        };
         let (options, changed) = merge_and_apply(
             state,
             &requested,
@@ -195,6 +207,15 @@ impl WorkflowApi {
         let schedule =
             state.session_worker_queue().is_empty() && state.has_pending_session_activities();
         Self::persist_request(shard.as_ref(), lease, schedule).await?;
+        if let Some(versions) = &self.reset_versions
+            && keys::ENABLE_VERSION_REACTIVATION_SIGNALS
+                .get(&self.dynamic)
+                .get()
+            && let Some(value) = &options.versioning_override
+            && let Some((id, revision)) = ResetVersions::signal_target(eligibility, value)
+        {
+            versions.reactivate(namespace.id(), namespace.name(), id, revision);
+        }
         Ok(api::UpdateWorkflowExecutionOptionsResponse {
             workflow_execution_options: Some(options),
             update_time,

@@ -69,7 +69,7 @@ jobs:
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_options"]' "$RESULTS/$side.json"
             dir="$RESULTS/history-peers/$side"
-            jq -se 'map(.code)==["OK","OK","OK","InvalidArgument","FailedPrecondition"] and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
+            jq -se 'map(.code)==["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
             grep '^OPTIONS ' "$RESULTS/$side.log" > "$dir/readback.txt"
             test "$(wc -l < "$dir/readback.txt")" = 3
           done
