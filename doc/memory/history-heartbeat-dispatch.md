@@ -45,7 +45,10 @@ the coordinator reported that pinned Go History passed. Rust History failed
 `whn-enabled` with capability true: missing eligible heartbeat notification.
 Each of the other three Rust controls had zero sends, two signals and zero
 outbound tasks. Verification combines sender 06888350 and write regression
-1cb2db6f with unchanged comparison assertions. Candidate result pending.
+1cb2db6f with unchanged comparison assertions. The coordinator confirmed
+Go History, Rust History, reload and rollback steps passed in Actions
+52070859606 at c3548f66. This does not establish the later fault, recovery
+or additional buffered-input cells.
 
 The candidate uses the successful active Lease::persist update as its commit
 boundary. HistoryBuilder::finish appends newly buffered events after the old
@@ -75,7 +78,7 @@ with persisted worker commands. No cancellation setting, retry loop, SQL task
 or eager-start changes. A focused Rust test also exercises multiple buffered
 signals, cache reload and flush. The paired scenario and assertions are unchanged.
 
-## Failed-write regression (prepared, not run)
+## Failed-write regression (passed in 52070859606)
 
 `t3/history-heartbeat-write-regression` builds on 06888350 without changing
 production code. `heartbeat_failed_write_rolls_back_before_retry` uses the

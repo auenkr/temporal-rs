@@ -1,11 +1,13 @@
 # M2 heartbeat integration order
 
-Candidate `t3/history-heartbeat-m2-candidate` is a single skipped commit on
+Candidate `t3/history-heartbeat-m2-candidate` comprises 90a50a79 and deacedc6 on
 1861715e363d7651d98ee6a60a53970962307800. Use its delta **instead of**
 replaying the historical steps below. That base already includes 57a01519
 and namespace cancellation gating. No change to ordinary starts, readiness,
 reactivation retries, cancellation or activity size settings. Only source
-inspection has been performed; hold verification for individual evidence.
+inspection was performed locally. `t3/history-heartbeat-m2-run` adds one
+branch-specific push trigger for the unchanged deacedc6 checks. The combined
+result is pending; the candidate itself retains its manual-only caller.
 
 Do not merge the run branches wholesale. Recovery and input
 coverage diverge at c3548f66; neither tip contains the other's complete suite.
@@ -71,7 +73,9 @@ isolated runs; verify the final integrated tree only after authorization.
 
 - Capability 52069212306 passed. Baseline 52069684680 passed Go and missed
   the eligible Rust notification. These are not sender verification results.
-- Await independent outcomes: sender/rollback 52070859606 (c3548f66),
-  faults 52071197225 (4e64a7d1), recovery 52071734801 (cc833a14), inputs
+- Coordinator confirmed Go History, Rust History, reload and rollback steps
+  passed in 52070859606 (c3548f66). This establishes the original signal
+  comparison and both Rust regressions, not the expanded 13-case suite.
+- Await independent outcomes: faults 52071197225 (4e64a7d1), recovery 52071734801 (cc833a14), inputs
   52072256295 (93b536fd). The last was confirmed queued. Incorporate any
   proven follow-up fixes at the relevant step before integration.
