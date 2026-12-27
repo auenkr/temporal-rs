@@ -41,6 +41,7 @@ func TestFirstReverseRead(t *testing.T) {
 	check(os.MkdirAll(filepath.Join(logs, "namespace-logs"), 0700))
 	config, err := filepath.Abs("../../../rust/crates/temporal-config/src/config_template_embedded.yaml")
 	check(err)
+	env = append(env, "GRPC_GO_LOG_SEVERITY_LEVEL=info", "GRPC_GO_LOG_VERBOSITY_LEVEL=2")
 	env = append(env, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
@@ -99,6 +100,7 @@ func TestFirstReverseRead(t *testing.T) {
 		Code, Message       string
 		StartUS, EndUS      int64
 		Exact               bool
+	ReadyUTC            string
 	}
 	from := first
 	for round, to := range []string{second, first, second} {
@@ -121,7 +123,7 @@ func TestFirstReverseRead(t *testing.T) {
 				begin := time.Since(ready)
 				page, err := clients[i].GetWorkflowExecutionHistoryReverse(call, request, grpc.Peer(&remote))
 				end := time.Since(ready)
-				s := sample{Round: round + 1, Attempt: attempt, PID: pids[i], From: from, To: to, Frontend: addresses[i], Code: status.Code(err).String(), Message: status.Convert(err).Message(), StartUS: begin.Microseconds(), EndUS: end.Microseconds(), Exact: proto.Equal(page, want)}
+				s := sample{ReadyUTC: ready.UTC().Format(time.RFC3339Nano), Round: round + 1, Attempt: attempt, PID: pids[i], From: from, To: to, Frontend: addresses[i], Code: status.Code(err).String(), Message: status.Convert(err).Message(), StartUS: begin.Microseconds(), EndUS: end.Microseconds(), Exact: proto.Equal(page, want)}
 				if remote.Addr == nil || remote.Addr.String() != addresses[i] {
 					s.Code = "WrongPeer"
 				}

@@ -72,8 +72,17 @@ jobs:
           printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
             "$PWD/cmd/evals/first_read_test.go" "$dir/first_read_test.go" \
             "$PWD/internal/cluster/first_read.go" "$dir/first_read.go" > "$RUNNER_TEMP/overlay.json"
+          mkdir -p "$RESULTS"
+          (while true; do
+            date -u +%FT%T.%NZ
+            ss -Hntap "( dport = :7234 or sport = :7234 )"
+            sleep 0.025
+          done) > "$RESULTS/history-sockets.log" &
+          sampler=$!
+          trap 'kill "$sampler"' EXIT
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestFirstReverseRead$' ./cmd/evals | tee "$RUNNER_TEMP/paired.log"
           grep -F -- '--- PASS: TestFirstReverseRead' "$RUNNER_TEMP/paired.log"
+          grep -q LISTEN "$RESULTS/history-sockets.log"
           test -z "$(gofmt -l "$dir"/*.go)"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
