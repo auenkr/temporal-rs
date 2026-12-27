@@ -21,7 +21,9 @@ use temporal_dynamicconfig::keys;
 
 mod multi;
 
-fn update_identity(input: &public::UpdateWorkflowExecutionRequest) -> Result<(&UpdateRequest, &str)> {
+fn update_identity(
+    input: &public::UpdateWorkflowExecutionRequest,
+) -> Result<(&UpdateRequest, &str)> {
     let request = input
         .request
         .as_ref()
