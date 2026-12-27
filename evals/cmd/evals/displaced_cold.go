@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	pb "go.temporal.io/server/api/persistence/v1"
 	rep "go.temporal.io/server/api/replication/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type displacedSlots struct {
@@ -106,10 +109,38 @@ func (r *gapRelay) repeatedDisplaced(task *rep.ReplicationTask) bool {
 	if run == "" || task.VersionedTransition == nil {
 		return false
 	}
-	key := fmt.Sprintf("%s/%d/%d/%d", run, task.SourceTaskId, task.VersionedTransition.NamespaceFailoverVersion, task.VersionedTransition.TransitionCount)
-	_, seen := r.seenDisplaced.LoadOrStore(key, struct{}{})
-	if seen {
-		fmt.Printf("forwarding repeated outbound slot %s\n", key)
+	vt := task.VersionedTransition
+	key := fmt.Sprintf("%s/%d/%d", run, task.SourceTaskId, vt.NamespaceFailoverVersion)
+	prior, seen := r.seenDisplaced.LoadOrStore(key, vt.TransitionCount)
+	if seen && prior == vt.TransitionCount {
+		fmt.Printf("forwarding repeated outbound slot %s/%d\n", key, vt.TransitionCount)
+		return true
 	}
-	return seen
+	// A cold sender can regenerate the first round's old slots from its
+	// latest snapshot. Require the original termination before classifying
+	// that snapshot as replay. The relay still forwards it to the peer.
+	a := task.GetSyncVersionedTransitionTaskAttributes()
+	if vt.NamespaceFailoverVersion != 1 || vt.TransitionCount != 4 || !strings.HasPrefix(a.GetWorkflowId(), "split-runs-1-") {
+		return false
+	}
+	art := a.GetVersionedTransitionArtifact()
+	snap := art.GetSyncWorkflowStateSnapshotAttributes()
+	nodes := art.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetUpdatedChasmNodes()
+	if snap != nil {
+		nodes = snap.GetState().GetChasmNodes()
+	}
+	outcome := nodes["Outcome"]
+	if outcome.GetData() == nil || !proto.Equal(outcome.GetMetadata().GetLastUpdateVersionedTransition(), vt) {
+		return false
+	}
+	if !seen {
+		r.seenDisplaced.Store(run, proto.Clone(outcome))
+		return false
+	}
+	original, ok := r.seenDisplaced.Load(run)
+	if !ok || snap == nil || !proto.Equal(original.(*pb.ChasmNode).GetData(), outcome.Data) {
+		return false
+	}
+	fmt.Printf("forwarding regenerated outbound slot %s/%d at verified termination 4\n", key, prior)
+	return true
 }
