@@ -9,6 +9,9 @@ fi
 if (( $# == 0 )); then
   export EVALS_SCENARIO=history_activity_failure_limits
   records=28
+elif [[ $1 == reset_timer ]]; then
+  export EVALS_SCENARIO=history_activity_reset_timer
+  records=6
 elif [[ ${1:-} == overdue ]]; then
   export EVALS_SCENARIO=history_activity_overdue
   records=4
@@ -44,6 +47,10 @@ dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
+if [[ ${1:-} == reset_timer ]]; then
+  printf '\nmatching.numTaskqueueReadPartitions:\n  - value: 1\nmatching.numTaskqueueWritePartitions:\n  - value: 1\n' >> "$dir/config.yaml"
+  export DYNAMIC_CONFIG="$dir/config.yaml"
+fi
 if [[ ${1:-} == timeout_first ]]; then
   cp config/activity-timeout-first.yaml "$dir/config.yaml"
   export DYNAMIC_CONFIG="$dir/config.yaml"
