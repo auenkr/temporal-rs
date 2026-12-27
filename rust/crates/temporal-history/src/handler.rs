@@ -224,6 +224,42 @@ macro_rules! workflow_methods {
                 Ok(Response::new(self.deep.check((self.grpc_health)().await)))
             }
 
+            async fn sync_shard_status(&self, request: Request<SyncShardStatusRequest>) -> std::result::Result<Response<SyncShardStatusResponse>, Status> {
+                let input = request.into_inner();
+                if input.source_cluster.is_empty() {
+                    return Err(Status::invalid_argument("Source Cluster not set on request."));
+                }
+                if input.shard_id == 0 {
+                    return Err(Status::invalid_argument("ShardId not set on request."));
+                }
+                let time = crate::time::time_value(input.status_time.as_ref());
+                if crate::time::is_zero(time) {
+                    return Err(Status::invalid_argument("Timestamp not set on request."));
+                }
+                let shard = self.controller.shard(input.shard_id).map_err(|e| self.status(e))?;
+                shard.sync_remote_time(&input.source_cluster, time).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(SyncShardStatusResponse {}))
+            }
+
+            async fn sync_activity(&self, request: Request<SyncActivityRequest>) -> std::result::Result<Response<SyncActivityResponse>, Status> {
+                if !self.controller.services().clusters.is_global_namespace_enabled() {
+                    return Err(Status::unavailable("The cluster has global namespace disabled. The operation is not supported."));
+                }
+                let input = request.into_inner();
+                if uuid::Uuid::parse_str(&input.namespace_id).is_err() {
+                    return Err(Status::invalid_argument("Namespace not set on request."));
+                }
+                if input.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("WorkflowId is not set on request."));
+                }
+                if uuid::Uuid::parse_str(&input.run_id).is_err() {
+                    return Err(Status::invalid_argument("RunId is not valid UUID."));
+                }
+                let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|e| self.status(e))?;
+                engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?.sync_activity(input).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(SyncActivityResponse {}))
+            }
+
             async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {
                 self.deep.observe("GetReplicationStatusRequest", false, async {
                     self.replication_status(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))

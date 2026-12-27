@@ -952,10 +952,19 @@ async fn time_of_clusters() {
     let shard = host.shard().await;
     assert_eq!(shard.current_time(ACTIVE), start_time());
     let later = add(start_time(), Duration::HOUR);
-    shard.set_current_time(STANDBY, later);
-    assert_eq!(shard.current_time(STANDBY), later);
-    shard.set_current_time(STANDBY, start_time());
-    assert_eq!(shard.current_time(STANDBY), later);
+    for report in [later, start_time()] {
+        shard.sync_remote_time(STANDBY, report).await.unwrap();
+        assert_eq!(shard.current_time(STANDBY), later);
+        let notifications = host.engines.last().take();
+        assert_eq!(notifications.len(), 1);
+        let wake = &notifications[0];
+        assert!(!wake.is_empty());
+        for category in shard.services().categories.iter() {
+            assert!(wake[&category].is_empty());
+        }
+    }
+    assert!(shard.sync_remote_time(ACTIVE, later).await.is_err());
+    assert!(host.engines.last().take().is_empty());
 }
 
 // Shard info

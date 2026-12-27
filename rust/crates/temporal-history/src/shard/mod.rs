@@ -284,6 +284,25 @@ pub trait ShardContext: Shard {
     fn current_time(&self, cluster: &str) -> Time;
     /// Panics for the current cluster.
     fn set_current_time(&self, cluster: &str, time: Time);
+    /// Advance the remote clock and wake standby processors even on a stale report.
+    async fn sync_remote_time(&self, cluster: &str, time: Time) -> Result<()> {
+        let engine = self.engine().await?;
+        if cluster == self.services().clusters.current_cluster_name() {
+            // Match the Go service error interceptor without panicking under the shard lock.
+            return Err(Error::internal(
+                "panic: Cannot set current time for current cluster",
+            ));
+        }
+        self.set_current_time(cluster, time);
+        let wake = self
+            .services()
+            .categories
+            .iter()
+            .map(|category| (category, Vec::new()))
+            .collect();
+        engine.notify_new_tasks(&wake);
+        Ok(())
+    }
     fn update_remote_cluster_info(&self, cluster: &str, ack_task_id: i64, ack_time: Time);
     fn update_remote_reader_info(
         &self,
