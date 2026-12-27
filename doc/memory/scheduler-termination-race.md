@@ -1,0 +1,9 @@
+# Competing live scheduler blocker terminations
+
+Base `e84a4005b` tested sequential duplicates after delivery. Set reusable evals input `race_termination: true` on `scheduler_to_workflow_drain` without `duplicate_termination` for just the live race. Two direct History RPCs share a start barrier, distinct identities, reasons and details, one explicit run, API caller headers and a 15 s deadline. A disposable PostgreSQL trigger pauses the blocker's event-advancing update for 2 s. Both distinct outbound gRPC payloads and zero replies must be observed while its transaction holds the advisory marker. This proves overlapping outstanding calls, not simultaneous execution inside the workflow lock.
+
+Run `52160960756` without caller metadata stopped in Go: caller B returned ResourceExhausted `Workflow is busy.` after about 500 ms. Pinned `service/history/workflow/cache/cache.go` gives non-API callers a shorter lock budget. The corrected comparison uses API metadata on both sides, not a relaxed loser assertion. Background contention remains unpaired.
+
+Run `52163410456`, job `161301414739`, commit `f62a0c934`: pinned Go A won (24734.7 ms scenario); mixed Go → Rust → Go History B won (26553.4 ms). Each loser got NotFound `workflow execution already completed`. The terminal event matched the successful caller's identity, reason and both details. The retained scheduler failure matched Go and callback delivery succeeded on attempt 1. Full four-event history and callback protobuf stayed unchanged before and after handback and after drain. Target execution counts 1/1/2, two ordered completions. One race per lane, no fairness claim.
+
+M2: use `e59464b19` excluding the branch trigger plus `f62a0c934`. No production delta for API callers. The five-case loop and sequential replay were not rerun.
