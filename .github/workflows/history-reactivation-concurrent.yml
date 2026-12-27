@@ -1,7 +1,7 @@
 name: History concurrent reactivation
 on:
   push:
-    branches: [t3/history-reactivation-concurrent]
+    branches: [t3/history-reactivation-concurrent, wip/m2-history-concurrent]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-reactivation-concurrent.yml']
   workflow_dispatch:
 permissions:
