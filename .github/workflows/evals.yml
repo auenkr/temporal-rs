@@ -284,6 +284,11 @@ jobs:
             python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/history.json")
           fi
+          if [[ "$SCHEDULER_LONG_OUTAGE" == true ]]; then
+            test "${#overlay[@]}" = 0
+            python3 ../evals/scripts/blocker-transport.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/blocker.json")
+          fi
           go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Check exact Matching descriptor comparison

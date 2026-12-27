@@ -151,6 +151,9 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if service == "frontend" && impl == Go && os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCKER_TRACE=1")
+	}
 	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && service != "history" && impl == Go {
 		cmd.Env = append(append([]string{}, cmd.Env...), "HISTORY_PEERS="+dir, "HISTORY_CALLER="+service)
 	}
