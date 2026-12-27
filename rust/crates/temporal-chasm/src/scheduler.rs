@@ -39,11 +39,10 @@ pub fn archetype() -> u32 {
 pub fn library() -> Library {
     let library = Library::new("scheduler");
     #[cfg(feature = "eval-scheduler-chain")]
-    let library = library
-        .task(crate::task::TaskType::pure(
-            "processBuffer",
-            buffer::Process,
-        ));
+    let library = library.task(crate::task::TaskType::pure(
+        "processBuffer",
+        buffer::Process,
+    ));
     library
         .task(crate::task::TaskType::side_effect(
             "execute",

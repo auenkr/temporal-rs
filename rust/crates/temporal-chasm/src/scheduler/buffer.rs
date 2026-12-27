@@ -1,5 +1,5 @@
 //! Paused manual SKIP and BUFFER_ONE batches carried across migration.
-use super::{invoker::Invoker, active::Execute, *};
+use super::{active::Execute, invoker::Invoker, *};
 use temporal_proto::temporal::{
     api::enums::v1::ScheduleOverlapPolicy,
     server::{

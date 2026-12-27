@@ -1,12 +1,12 @@
 //! Opt-in one-shot scheduler. The buffered request and physical outbound task
 //! are committed together. Retries derive the same request from the live tree.
+use super::active::Execute;
 use super::{
     generator::Generator,
     invoker::{INVOKER, Invoker},
     *,
 };
 use crate::component_ref::ComponentRef;
-use super::active::Execute;
 use temporal_common::go::strconv;
 use temporal_proto::temporal::{
     api::{

@@ -179,8 +179,13 @@ pub fn describe_hourly(
         .clone()
         .ok_or_else(|| ServiceError::internal("missing schedule"))?;
     let period = active::period(&schedule);
-    let isolated = cfg!(feature = "eval-scheduler-chain") && s.schedule_id.starts_with("eval-paused-") && isolated_hourly(&schedule);
-    if (period.is_none() && !isolated) || s.closed || s.sentinel || s.workflow_migration.is_some()
+    let isolated = cfg!(feature = "eval-scheduler-chain")
+        && s.schedule_id.starts_with("eval-paused-")
+        && isolated_hourly(&schedule);
+    if (period.is_none() && !isolated)
+        || s.closed
+        || s.sentinel
+        || s.workflow_migration.is_some()
         || (isolated && (s.conflict_token != 1 || !invoker.buffered_starts.is_empty()))
     {
         return Err(ServiceError::failed_precondition(
@@ -198,9 +203,15 @@ pub fn describe_hourly(
     info.future_action_times = generator.future_action_times.clone();
     // Before the first generator task, compute the same UTC boundaries without a write.
     if let Some(period) = period {
-        info.buffer_size = invoker.buffered_starts.iter().filter(|b| b.run_id.is_empty()).count() as i64;
+        info.buffer_size = invoker
+            .buffered_starts
+            .iter()
+            .filter(|b| b.run_id.is_empty())
+            .count() as i64;
         if fresh && info.future_action_times.is_empty() {
-            let mut next = info.create_time.ok_or_else(|| ServiceError::internal("missing schedule creation time"))?;
+            let mut next = info
+                .create_time
+                .ok_or_else(|| ServiceError::internal("missing schedule creation time"))?;
             next.seconds = (next.seconds.div_euclid(period) + 1) * period;
             next.nanos = 0;
             info.future_action_times.push(next);

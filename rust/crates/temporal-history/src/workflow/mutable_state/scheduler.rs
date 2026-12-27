@@ -170,25 +170,35 @@ impl MutableState {
         _response: &mut temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::DescribeScheduleResponse,
         _metrics: &Handler,
     ) -> Result<()> {
-        let state = self.chasm_nodes.get("").and_then(|n| n.data.as_ref()).ok_or_else(|| Error::internal("missing scheduler root"))?;
+        let state = self
+            .chasm_nodes
+            .get("")
+            .and_then(|n| n.data.as_ref())
+            .ok_or_else(|| Error::internal("missing scheduler root"))?;
         let root = Stored::<SchedulerState>::from_blob(state)?;
-        if root.schedule.as_ref().and_then(scheduler::active::period).is_none()
-            && !(cfg!(feature = "eval-scheduler-chain") && self.workflow_key().workflow_id.starts_with("eval-paused-")) {
+        if root
+            .schedule
+            .as_ref()
+            .and_then(scheduler::active::period)
+            .is_none()
+            && !(cfg!(feature = "eval-scheduler-chain")
+                && self.workflow_key().workflow_id.starts_with("eval-paused-"))
+        {
             return Err(Error::NotPorted("describe real CHASM schedule"));
         }
-            let nodes = self.chasm_nodes.clone();
-            let size = self.approximate_persisted_size();
-            let backend = Backend {
-                state: self,
-                metrics: _metrics,
-                tasks: Vec::new(),
-            };
-            let tree = Tree::load(registry()?, &backend, nodes)?;
-            _response.frontend_response = Some(tree.read::<scheduler::Scheduler, _>(
-                &backend,
-                &ComponentRef::default(),
-                |ctx, root| scheduler::describe_hourly(ctx, root, size),
-            )?);
+        let nodes = self.chasm_nodes.clone();
+        let size = self.approximate_persisted_size();
+        let backend = Backend {
+            state: self,
+            metrics: _metrics,
+            tasks: Vec::new(),
+        };
+        let tree = Tree::load(registry()?, &backend, nodes)?;
+        _response.frontend_response = Some(tree.read::<scheduler::Scheduler, _>(
+            &backend,
+            &ComponentRef::default(),
+            |ctx, root| scheduler::describe_hourly(ctx, root, size),
+        )?);
         Ok(())
     }
 
@@ -198,7 +208,13 @@ impl MutableState {
         create_id: Option<&str>,
         metrics: &Handler,
     ) -> Result<()> {
-        let supported = scheduler::can_migrate(input) || (create_id.is_some() && input.scheduler_state.as_ref().and_then(|s| s.schedule.as_ref()).is_some_and(scheduler::active::fresh));
+        let supported = scheduler::can_migrate(input)
+            || (create_id.is_some()
+                && input
+                    .scheduler_state
+                    .as_ref()
+                    .and_then(|s| s.schedule.as_ref())
+                    .is_some_and(scheduler::active::fresh));
         #[cfg(feature = "eval-scheduler-chain")]
         let supported = supported || scheduler::outbound::can_start(input);
         if !supported {
@@ -285,10 +301,20 @@ impl MutableState {
             &ComponentRef::default(),
             |ctx, root: temporal_chasm::component::Handle<scheduler::Scheduler>| {
                 #[cfg(feature = "eval-scheduler-chain")]
-                if ctx.data(root)?.schedule.as_ref().and_then(scheduler::active::period).is_none() {
+                if ctx
+                    .data(root)?
+                    .schedule
+                    .as_ref()
+                    .and_then(scheduler::active::period)
+                    .is_none()
+                {
                     return scheduler::outbound::request(ctx, root, transfer);
                 }
-                if !transfer { return Err(temporal_common::error::ServiceError::failed_precondition("expected transfer task")); }
+                if !transfer {
+                    return Err(temporal_common::error::ServiceError::failed_precondition(
+                        "expected transfer task",
+                    ));
+                }
                 scheduler::active::request(ctx, root)
             },
         )?))
