@@ -16,9 +16,16 @@ started activity, require the corresponding history event in both modes and
 zero disabled / one enabled WorkerCommands task. Check destination, identity,
 positive task ID and exact polled token. Compare four normalized observations.
 This measures task generation, not receipt, retries, live flag reload or
-standby behavior. Source mismatch identified; Actions evidence pending.
+standby behavior.
 
 Run 52067993491 job 160996004432 failed at compilation before either lane.
 The exported SetupNamespace takes three arguments; only its private helper
 accepts the worker toggle. Use the exported wrapper; the SDK worker polls a
 different queue from each raw UUID queue. Assertions and Rust are unchanged.
+
+Coordinator confirmed Actions 52068822448 passed on the corrected fixture
+b5c6553352dccd12dfe17f96933bb02801d722e0. Both History owners passed the
+four generation cells. Production-only pick for M2: 4f5a9c94ec8081075e39a4efa4b3f3ff17eb22e4
+on t3/history-cancel-production, extracted from 584a7071 on the same base.
+The extracted commit was not separately run. For the full fixture use
+584a7071 then b5c65533 instead of also picking the production-only commit.
