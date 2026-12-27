@@ -1879,7 +1879,15 @@ async fn run_workflow(with_activity: bool) {
             Box::pin(api.record_activity_task_started(poll))
                 .await
                 .unwrap(),
-            started
+            api::RecordActivityTaskStartedResponse {
+                scheduled_event: started.scheduled_event.clone(),
+                current_attempt_scheduled_time: started.current_attempt_scheduled_time,
+                started_time: started.started_time,
+                attempt: started.attempt,
+                clock: started.clock,
+                priority: started.priority.clone(),
+                ..Default::default()
+            }
         );
         assert!(
             api.prepare_activity_transfer(&activity)

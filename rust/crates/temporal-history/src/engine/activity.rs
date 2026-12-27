@@ -200,19 +200,25 @@ impl WorkflowApi {
         let poll = req
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
-        let mut lease = self
-            .running(
-                &shard,
-                key(req.namespace_id, req.workflow_execution)?,
-                req.clock,
-            )
-            .await?;
-        let state = lease.state().expect("loaded");
         let id = req.scheduled_event_id;
-        let ai = state
-            .pending()
-            .activity(id)
-            .ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let key = key(req.namespace_id, req.workflow_execution)?;
+        let mut lease = self.running(&shard, key.clone(), req.clock).await?;
+        let state = lease.state().expect("loaded");
+        if id >= state.next_event_id() && state.pending().activity(id).is_none() {
+            drop(lease);
+            lease = self.running(&shard, key, req.clock).await?;
+        }
+        let state = lease.state().expect("loaded");
+        let Some(ai) = state.pending().activity(id) else {
+            if id >= state.next_event_id() {
+                return Err(
+                    ServiceError::unknown("cached mutable state could potentially be stale").into(),
+                );
+            }
+            return Err(Error::not_found(
+                "invalid activityID or activity already timed out or invoking workflow is completed",
+            ));
+        };
         let duplicate = ai.started_event_id != EMPTY_EVENT_ID;
         if duplicate && ai.request_id != req.request_id {
             return Err(ServiceError::task_already_started("Activity").into());
@@ -317,36 +323,42 @@ impl WorkflowApi {
             })?;
         }
         let ai = state.pending().activity(id).expect("activity started");
-        let response = api::RecordActivityTaskStartedResponse {
+        let mut response = api::RecordActivityTaskStartedResponse {
             scheduled_event: Some((*event).clone()),
             current_attempt_scheduled_time: ai.scheduled_time,
             started_time: ai.started_time,
             attempt: ai.attempt,
             clock: ai.started_clock,
-            heartbeat_details: ai.last_heartbeat_details.clone(),
-            version: ai.version,
-            start_version: ai.start_version,
-            workflow_type: Some(WorkflowType {
+            priority: priorities::merge(
+                state.execution_info().priority.as_ref(),
+                ai.priority.as_ref(),
+            ),
+            ..Default::default()
+        };
+        if duplicate {
+            if response.clock.is_none() {
+                response.clock = Some(shard.new_vector_clock()?);
+            }
+        } else {
+            response.heartbeat_details = ai.last_heartbeat_details.clone();
+            response.version = ai.version;
+            response.start_version = ai.start_version;
+            response.workflow_type = Some(WorkflowType {
                 name: state.execution_info().workflow_type_name.clone(),
-            }),
-            workflow_namespace: state.namespace().name().to_owned(),
-            priority: ai
-                .priority
-                .clone()
-                .or_else(|| state.execution_info().priority.clone()),
-            retry_policy: Some(RetryPolicy {
+            });
+            response.workflow_namespace = state.namespace().name().to_owned();
+            response.retry_policy = Some(RetryPolicy {
                 initial_interval: ai.retry_initial_interval,
                 backoff_coefficient: ai.retry_backoff_coefficient,
                 maximum_interval: ai.retry_maximum_interval,
                 maximum_attempts: ai.retry_maximum_attempts,
                 non_retryable_error_types: ai.retry_non_retryable_error_types.clone(),
-            }),
-            nexus_serialization_context: state
+            });
+            response.nexus_serialization_context = state
                 .execution_info()
                 .propagated_nexus_serialization_context
-                .clone(),
-            ..Default::default()
-        };
+                .clone();
+        }
         // Go commits the workflow update even on a same-request replay. The
         // activity itself retains its original clock, routing and start time.
         persist_active(lease, shard.as_ref()).await?.release()?;
