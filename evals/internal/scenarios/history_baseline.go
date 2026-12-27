@@ -130,6 +130,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		if os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+			if err := historyDeleteProbe(ctx, env, true); err != nil {
+				return fmt.Errorf("%s direct deletion: %w", impl, err)
+			}
 			if err := signalWithStartProbe(ctx, env, true); err != nil {
 				return fmt.Errorf("%s direct signals: %w", impl, err)
 			}
