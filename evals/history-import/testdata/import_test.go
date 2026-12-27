@@ -283,9 +283,13 @@ func TestHistoryImport(t *testing.T) {
 	if stored() != before {
 		t.Fatal("replaying a noncurrent branch changed the execution")
 	}
+	var checkLiveFrontend func(string)
 	swap := func(impl string) {
 		check(servers.SwapHistory(ctx, impl))
 		host = connect(impl)
+		if checkLiveFrontend != nil {
+			checkLiveFrontend("history-" + impl)
+		}
 	}
 	currentRun := func(run *commonpb.WorkflowExecution, version int64) {
 		t.Helper()
@@ -664,23 +668,35 @@ func TestHistoryImport(t *testing.T) {
 	// Keep the original wire bytes so a restart cannot refresh the cursor.
 	public := service
 	publicLabel := "go"
+	// One process and one public channel span both retries and the takeover.
+	const rustAddress = "127.0.0.1:9233"
+	check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
+	extra := &restoreCluster{name: "active", config: config, env: append(environment[:len(environment):len(environment)],
+		"FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")}
+	process, err := extra.launch(ctx, binaries[cluster.Rust], "reverse-live", "frontend")
+	check(err)
+	defer func() { check(stopRestoreServer(process)) }()
+	check(servers.ExpectSecondFrontend(ctx, rustAddress))
+	rustConn, err := grpc.NewClient("passthrough:///"+rustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	check(err)
+	defer rustConn.Close()
+	rustPublic := wf.NewWorkflowServiceClient(rustConn)
+	pid := process.Process.Pid
+	executable, err := os.Stat(binaries[cluster.Rust])
+	check(err)
+	checkLiveFrontend = func(phase string) {
+		t.Helper()
+		actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+		check(err)
+		if !os.SameFile(actual, executable) {
+			t.Fatalf("unexpected Frontend executable at PID %d", pid)
+		}
+		t.Logf("live Rust Frontend pid=%d phase=%s History pid=%d", pid, phase, servers.PIDs()["history"])
+	}
 	withRustFrontend := func(phase string, compare func()) {
 		t.Helper()
-		if first == cluster.Go && second == cluster.Go {
-			return
-		}
-		// Keep the original Go Frontend alive for History membership checks.
-		// Stop the extra listener before the next membership convergence check.
-		check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
-		extra := &restoreCluster{name: "active", config: config, env: append(environment[:len(environment):len(environment)],
-			"FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")}
-		process, err := extra.launch(ctx, binaries[cluster.Rust], "reverse-"+phase, "frontend")
-		check(err)
-		defer func() { check(stopRestoreServer(process)) }()
-		conn, err := grpc.NewClient("passthrough:///127.0.0.1:9233", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
-		check(err)
-		defer conn.Close()
-		public, publicLabel = wf.NewWorkflowServiceClient(conn), "rust"
+		checkLiveFrontend(phase)
+		public, publicLabel = rustPublic, "rust"
 		defer func() { public, publicLabel = service, "go" }()
 		compare()
 	}
@@ -701,7 +717,7 @@ func TestHistoryImport(t *testing.T) {
 		}
 		address := cluster.FrontendAddress
 		if publicLabel == "rust" {
-			address = "127.0.0.1:9233"
+			address = rustAddress
 		}
 		if remote.Addr == nil || remote.Addr.String() != address || status.Code(err) != status.Code(directErr) || status.Convert(err).Message() != status.Convert(directErr).Message() || !proto.Equal(page, out.GetResponse()) {
 			t.Fatalf("%s Frontend peer=%v page=%v err=%v, direct page=%v err=%v", publicLabel, remote.Addr, page, err, out.GetResponse(), directErr)
@@ -809,6 +825,7 @@ func TestHistoryImport(t *testing.T) {
 			}
 			checkStarted(target, version, 1, nil)
 			resumeCurrent(incumbent, oldCursor)
+			withRustFrontend(fmt.Sprintf("retry-%d", attempt), func() { resumeCurrent(incumbent, oldCursor) })
 			page := read(target)
 			if !proto.Equal(page.VersionHistory, loser.VersionHistory) || !proto.Equal(page.HistoryBatches[0], loser.HistoryBatches[0]) || !proto.Equal(page.HistoryBatches[1], loser.HistoryBatches[1]) {
 				t.Fatal("retry changed branch or prefix")

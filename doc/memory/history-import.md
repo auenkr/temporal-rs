@@ -286,3 +286,34 @@ Its cursor survives the swap back. An explicit winner ID paired with the
 old cursor returns the same InvalidArgument message as direct History.
 The test covers PostgreSQL and public gRPC. It does not measure uninterrupted
 availability or keep one Rust Frontend process alive across the swaps.
+
+## One live Rust Frontend across History takeover
+
+[Actions run 52082688028](https://github.com/auenkr/temporal-rs/actions/runs/52082688028)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`017c70c6501eddc024280bfbfa57d22a7874f7ef` on `t3/history-import-live-frontend`.
+The previous comparison stays on `t3/history-import-public-reverse` at
+`c72fe534527767d4253b447e057ccd63d57ba0c7`.
+
+All four jobs leave Go Frontend running and start one Rust Frontend before
+the started-task import sequence. Reuse one Rust client channel and check
+the original PID's executable after each swap and at each comparison.
+In [Go→Rust](https://github.com/auenkr/temporal-rs/actions/runs/52082688028/job/161042935113),
+Rust Frontend PID 29736 served the initial cursor, both cold retries,
+the version 11 commit and the swap back. The corresponding History PIDs
+were 29813, 29984, 30101, 30194 and 30261.
+
+`ExpectSecondFrontend` opts into a two-listener topology. Both public
+endpoints must report WorkflowService health SERVING and independently
+return the expected ring counts and identities via DescribeCluster.
+Require Frontends 7233 and 9233, Matching 7235 and Worker 7239 on loopback.
+Both must report the History ring present and empty before port reuse,
+then exactly one member at 7234. Other fixtures keep the single-member
+checks. The paired public and direct assertions still compare full pages,
+cursor bytes and error codes and messages. Both live Frontends preserved
+the old run's suffix and selected the new owner on fresh reads.
+
+This verifies process continuity and recovery on PostgreSQL. Health and
+membership are sampled at swap boundaries. Reverse reads run after ring
+convergence and can retry Unavailable for up to 20 seconds. The test does
+not establish uninterrupted RPC availability or a single TCP connection.
