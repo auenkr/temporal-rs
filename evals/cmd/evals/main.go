@@ -564,6 +564,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
 		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_workflow_pause" {
+		selected = []scenarios.Scenario{scenarios.HistoryWorkflowPause(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
