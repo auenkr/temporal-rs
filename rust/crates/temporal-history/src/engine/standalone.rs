@@ -1,5 +1,5 @@
 use super::*;
-use crate::workflow::mutable_state::standalone::archetype;
+use crate::workflow::mutable_state::standalone::{WriteResult, archetype};
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
@@ -435,7 +435,7 @@ impl WorkflowApi {
         &self,
         token: Task,
         update: crate::workflow::mutable_state::standalone::Update,
-    ) -> Result<bool> {
+    ) -> Result<WriteResult> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(&token.namespace_id, &token.activity_id, &token.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
@@ -456,11 +456,10 @@ impl WorkflowApi {
             lease.release()?;
             return Err(ServiceError::namespace_not_active(ns.name(), &cluster, &owner).into());
         }
-        use crate::workflow::mutable_state::standalone::WriteResult;
         let result = state.apply_standalone(&token, update)?;
         if matches!(result, WriteResult::Duplicate) {
             lease.release()?;
-            return Ok(false);
+            return Ok(result);
         }
         lease
             .persist(
@@ -472,6 +471,6 @@ impl WorkflowApi {
             )
             .await?
             .release()?;
-        Ok(matches!(result, WriteResult::CancelRequested))
+        Ok(result)
     }
 }

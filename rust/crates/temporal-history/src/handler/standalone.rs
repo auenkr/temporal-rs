@@ -6,6 +6,7 @@ use temporal_proto::temporal::server::chasm::lib::activity::proto::v1 as svc;
 
 type Reply<T> = std::result::Result<Response<T>, Status>;
 pub(super) use crate::workflow::mutable_state::standalone::Update;
+use crate::workflow::mutable_state::standalone::WriteResult;
 
 impl HistoryHandler {
     async fn standalone_operator<T: Default>(
@@ -39,7 +40,7 @@ impl HistoryHandler {
         token: Task,
         input: RecordActivityTaskHeartbeatRequest,
     ) -> Reply<RecordActivityTaskHeartbeatResponse> {
-        let cancel_requested = self
+        let result = self
             .apply_worker_update(
                 token,
                 &input.namespace_id,
@@ -47,7 +48,8 @@ impl HistoryHandler {
             )
             .await?;
         Ok(Response::new(RecordActivityTaskHeartbeatResponse {
-            cancel_requested,
+            cancel_requested: matches!(result, WriteResult::CancelRequested),
+            activity_reset: matches!(result, WriteResult::ResetRequested),
             ..Default::default()
         }))
     }
@@ -67,7 +69,7 @@ impl HistoryHandler {
         mut token: Task,
         namespace: &str,
         update: Update,
-    ) -> std::result::Result<bool, Status> {
+    ) -> std::result::Result<WriteResult, Status> {
         let reference = ComponentRef::deserialize(&token.component_ref).map_err(Status::from)?;
         if !reference.path.is_empty()
             || reference.archetype_id != crate::workflow::mutable_state::standalone::archetype()

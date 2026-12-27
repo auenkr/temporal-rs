@@ -131,6 +131,10 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	run := uuid.MustParse(first.ActivityRunId)
 	db := &workerCluster{restoreCluster: cell}
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
+	outcome := os.Getenv("RETRY_OUTCOME")
+	if outcome == "reset-retain" || outcome == "reset-clear" {
+		return runningReset(ctx, cell, req, first, desc, outcome == "reset-clear")
+	}
 	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 	fail := func(token []byte) error {
 		_, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Failure: cause})
@@ -159,7 +163,6 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := backoff(ctx); err != nil {
 		return err
 	}
-	outcome := os.Getenv("RETRY_OUTCOME")
 	early := outcome == "early"
 	keep := outcome == "reset-keep"
 	pausedReset := keep || outcome == "reset-resume"
@@ -192,19 +195,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := duplicateRetryTimer(ctx, db, run); err != nil {
 		return err
 	}
-	restart := os.Getenv("RETRY_RESTART")
-	if restart == "" {
-		restart = os.Getenv("RESTORE_RUST_PEERS")
-	}
-	fmt.Printf("retry ownership %s -> %s\n", os.Getenv("RESTORE_RUST_PEERS"), restart)
-	binary := os.Getenv("GO_SERVER")
-	if restart == "history" {
-		binary = os.Getenv("RUST_SERVER")
-	} else if restart != "go" {
-		return fmt.Errorf("unknown restart owner %q", restart)
-	}
-	cell.peers[0], err = cell.launch(ctx, binary, "retry-restart", "history")
-	if err != nil {
+	if err := launchRetryHistory(ctx, cell); err != nil {
 		return err
 	}
 	if err := awaitRestore(ctx, "restart during backoff", backoff); err != nil {
@@ -464,6 +455,23 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	fmt.Printf("retry %s started=%s stamp=%d exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime(), stamp)
 	return retryStamp(ctx, db, run, due, stamp, stamp)
+}
+
+func launchRetryHistory(ctx context.Context, cell *restoreCluster) error {
+	restart := os.Getenv("RETRY_RESTART")
+	if restart == "" {
+		restart = os.Getenv("RESTORE_RUST_PEERS")
+	}
+	fmt.Printf("retry ownership %s -> %s\n", os.Getenv("RESTORE_RUST_PEERS"), restart)
+	binary := os.Getenv("GO_SERVER")
+	if restart == "history" {
+		binary = os.Getenv("RUST_SERVER")
+	} else if restart != "go" {
+		return fmt.Errorf("unknown restart owner %q", restart)
+	}
+	var err error
+	cell.peers[0], err = cell.launch(ctx, binary, "retry-restart", "history")
+	return err
 }
 
 func quietRetry(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
