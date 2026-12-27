@@ -30,7 +30,7 @@ body = body.replace(frame, frame + r'''
                         if attrs := task.GetHistoryTaskAttributes(); attrs != nil {
                             path := gate+".frames"
                             file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-                            if err != nil { return err }
+                            if err != nil { return }
                             fmt.Fprintln(file, attrs.GetRunId(), task.GetSourceTaskId())
                             file.Close()
                         }
