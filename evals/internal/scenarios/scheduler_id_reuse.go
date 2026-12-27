@@ -3,18 +3,27 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	"go.temporal.io/api/workflowservice/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+func SchedulerPublicIDReuse(owner string) Scenario {
+	return schedulerScenario(owner, "scheduler_public_id_reuse")
+}
 
 func SchedulerIDReuse(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_id_reuse")
@@ -60,10 +69,22 @@ WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND starts_with(e.workflow_id,:'wid'
 	if len(rows) != 2 || !seen || replacement == "" || pointer != replacement {
 		return fmt.Errorf("rows=%d original unchanged=%t replacement=%s current=%s", len(rows), seen, replacement, pointer)
 	}
+	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_public_id_reuse" {
+		return os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%t.tsv", id, deleted)), []byte(strings.ReplaceAll(string(out), "|", "\t")), 0600)
+	}
 	return nil
 }
 
-func checkIDReuse(ctx context.Context, c schedulerpb.SchedulerServiceClient, build func(string) *schedulerpb.CreateFromMigrationStateRequest) error {
+func checkIDReuse(ctx context.Context, c schedulerpb.SchedulerServiceClient, build func(string) *schedulerpb.CreateFromMigrationStateRequest, public bool) error {
+	var frontend workflowservice.WorkflowServiceClient
+	if public {
+		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		frontend = workflowservice.NewWorkflowServiceClient(conn)
+	}
 	for _, order := range []string{"before", "after", "race"} {
 		id := uuid.NewString()
 		seed := build(id)
@@ -72,7 +93,12 @@ func checkIDReuse(ctx context.Context, c schedulerpb.SchedulerServiceClient, bui
 			return err
 		}
 		req := &schedulerpb.DeleteScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.DeleteScheduleRequest{Namespace: seed.State.SchedulerState.Namespace, ScheduleId: id, Identity: "stale-delete"}}
+
 		remove := func() error {
+			if public {
+				_, err := frontend.DeleteSchedule(ctx, req.FrontendRequest)
+				return err
+			}
 			_, err := c.DeleteSchedule(ctx, req)
 			return err
 		}
@@ -116,11 +142,24 @@ func checkIDReuse(ctx context.Context, c schedulerpb.SchedulerServiceClient, bui
 			replay, reuse = pair[0], pair[1]
 		}
 		fmt.Printf("reuse order=%s old=%s import=%v stale=%v\n", order, old, reuse, replay)
-		if reuse != nil || (order == "before" && replay == nil) || (order == "after" && replay != nil) || (replay != nil && (status.Code(replay) != codes.FailedPrecondition || status.Convert(replay).Message() != "schedule closed")) {
+		rejected := status.Code(replay) == codes.FailedPrecondition && status.Convert(replay).Message() == "schedule closed"
+		if public {
+			rejected = status.Code(replay) == codes.NotFound && status.Convert(replay).Message() == "workflow not found for ID: temporal-sys-scheduler:"+id
+		}
+		if reuse != nil || (order == "before" && replay == nil) || (order == "after" && replay != nil) || (replay != nil && !rejected) {
 			return fmt.Errorf("unexpected %s outcome import=%v stale=%v", order, reuse, replay)
 		}
 		if err := verifyReuse(ctx, ns, id, old, closed, notes, replay == nil); err != nil {
 			return fmt.Errorf("%s: %w", order, err)
+		}
+		if public {
+			data, err := json.Marshal(map[string]string{"id": id, "old": old, "replay": status.Code(replay).String(), "winner": notes})
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(os.Getenv("HISTORY_PEERS"), order+".json"), data, 0600); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

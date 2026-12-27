@@ -43,7 +43,7 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 probe = os.environ.get('EVALS_SCENARIO') == 'scheduler_restart'
 active = os.environ.get('EVALS_SCENARIO')
 once = active in ('scheduler_once', 'scheduler_recurring', 'scheduler_unlimited')
-create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
+create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create' or active == 'scheduler_public_id_reuse'
 scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
 
@@ -63,6 +63,8 @@ def overlay(tmp):
     dest = tmp / 'history-grpc.go'
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
+    if active == 'scheduler_public_id_reuse':
+        trace = trace.replace('    f, e :=', '    if r, ok := args.(*DeleteScheduleRequest); ok { row["id"] = r.GetFrontendRequest().GetScheduleId() }\n    f, e :=')
     if create:
         text = text.replace('import (', 'import (\n "go.temporal.io/api/serviceerror"', 1)
         trace = trace.replace('status.Code(err)', 'serviceerror.ToStatus(err).Code()').replace(
@@ -104,6 +106,30 @@ def report(results):
         run = json.loads((results / (label + '.json')).read_text())
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
+        if active == 'scheduler_public_id_reuse':
+            assert names == {active}
+            folder = results / 'history-peers' / side
+            proof = json.loads((folder / active / 'history-baseline' / side / 'target.json').read_text())
+            assert proof['commit'] == run['commit'] and proof['listener']['address'] == '127.0.0.1:7234'
+            for service in ('frontend', 'history', 'matching', 'worker'):
+                assert proof['services'][service]['pid'] == run['services'][service]['pid']
+                assert proof['services'][service]['impl'] == (side if service == 'history' else 'go')
+            calls = [json.loads(line) for line in (folder / 'calls.jsonl').read_text().splitlines()]
+            assert len(calls) == 6
+            for index, order in enumerate(('before', 'after', 'race')):
+                record = json.loads((folder / (order + '.json')).read_text())
+                pair = calls[2*index:2*index+2]
+                assert all(c['caller'] == 'frontend' and c['peer'] == '127.0.0.1:7234'
+                           and c['method'].endswith('/DeleteSchedule') and c['scenario'] == active
+                           and c['id'] == record['id'] for c in pair), pair
+                assert record['replay'] in ('OK', 'NotFound')
+                deleted = record['replay'] == 'OK'
+                assert [c['code'] for c in pair] == ['OK', 'OK' if deleted else 'FailedPrecondition']
+                assert pair[1]['message'] == ('' if deleted else 'schedule closed')
+                snapshot = folder / f"{record['id']}-{str(deleted).lower()}.tsv"
+                assert len(snapshot.read_text().splitlines()) == 2
+                print(side, order, 'public', record['replay'], 'History', pair[1]['code'], 'replacement closed', deleted)
+            continue
         if probe:
             folder = results / 'history-peers' / side
             windows = ['scheduler_create'] + [f'scheduler_probe_{phase}_{n}' for n in range(3) for phase in ('immediate', 'settled')]
@@ -199,7 +225,7 @@ def report(results):
             assert patches == 24, (side, patches)
             print(side, patches, 'successful public patches from Go Frontend to History')
         sides.append(seen)
-    if probe:
+    if probe or active == "scheduler_public_id_reuse":
         return
     if scheduler:
         assert sides[0] == sides[1]
