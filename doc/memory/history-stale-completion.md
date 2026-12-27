@@ -39,3 +39,21 @@ No failed checkpoint write was logged. This is the same dependency window
 as 52049840952, distinct from the checkpoint write failure jitter.
 Retain the original Describe and visibility checks. The isolated
 history_update_close selector runs the same speculativeTimeout function.
+
+## Paired verification
+
+Run 52066137947 job 160990050424 at 8bfa95f2c passed the dedicated
+history_update_close scenario with pinned Go peers and only History
+replaced. The observed errors were "Workflow task not found." and
+"workflow update was aborted by closing workflow" on each side. The two
+runs took 2.060 and 2.091 seconds. Full queue_executors debug run
+52065979049 job 160989594865 at fee9cf947 printed the same pair nine
+times and passed all nine combinations, retaining the 45 second deletion
+budget. The earlier miss remains valid evidence of checkpoint timing.
+
+Nine paired scenarios passed 52065973569 on fee9cf947. All ten including
+signal removal passed 52066596481 job 160991519570 at c25f5ba0f. This
+covers the merged closed-state guard with task validity and completion
+ordering. CI at fee9cf947 failed clone_on_copy and three gofmt checks.
+2ce52da0e removed the redundant history transition clone and formatting
+workflow 52067297354 produced 7c46c8f51.
