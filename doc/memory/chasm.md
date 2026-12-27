@@ -1122,3 +1122,143 @@ response or enable scheduler starts in production.
 
 Full CI 51864905895 passed on 3a7a1aa6, including the production service
 matrix, official SDK comparisons and isolated Worker controls.
+
+### Four-way scheduler replacement
+
+`worker/m1-scheduler-four` combined 39508147 with 04cbaf5f. All 16 Actions
+runs passed on bf97edaa001f71324f10a24cd4427bd5a2c8ab0a, including full CI
+51873509843. Concurrent ownership 51873509190 now gives each Rust-origin
+trial its own schedule for Rust and Go replacement. Four trials per direction
+observed Go→Go and Go→Rust ranges 2→3, Rust→Rust 7→8 and Rust→Go 12→13.
+Ranges reflect trial order. The required invariant is a newer range that
+remains stable while the old owner resumes. All 16 stale owners reported
+range mismatch, with one target and a pending action on both sides of resume.
+The replacements acknowledged the original runs. All 48 delivery, restart and
+Go reread phases preserved the callback payload and single completion.
+
+On that same revision, ownership 51873529963 and reverse 51873540651 passed
+24 phases each, early completion 51873532649 passed 48, and pre-dispatch
+51873535309 and chain 51873538048 passed 36 each. The test retains the Go
+write deadline control described above. Production guards and the separate
+dropped-response experiment are unchanged.
+
+### BUFFER_ONE on paused manual trigger batches
+
+`worker/m1-buffer-one` preserves the four-way evidence in a0250f25. Actions
+verified 408a5c6a11c0f5735dcee81a94508cf07b02f00b with CI 51898371221,
+`scheduler_buffer_one` 51898396624 and `scheduler_concurrent` 51903486996.
+
+Pinned Go's `ProcessBuffer` selects the first non-overlapping start even
+before its run ID is recorded. The first subsequent BUFFER_ONE start survives
+as attempt -1. Further starts increment `OverlapSkipped`. On completion Go
+resets the deferred attempt to zero and sets its desired time to the prior
+close time. The Rust CHASM processBuffer task follows this ordering and puts
+scheduler.execute on the transfer queue for takeover by either implementation.
+Manual starts use AllowDuplicate and pass through the preceding result.
+
+The comparison migrates three pending manual triggers with distinct IDs and
+nominal times while the target worker is stopped. It suspends the initial
+owner with the first reply held, checks both retained entries across stale
+rejection, then restarts the replacement before polling. Four trials each of
+Go→Go, Go→Rust, Rust→Go and Rust→Rust observed one target before release,
+two total actions in order and one skip on final Go describe. All 48 phases
+checked the original inputs, the second history's last completion payload,
+the distinct final result, desired time and SQL execution count. The SKIP
+regression separately passed 16 stale rejections and 48 delivery phases.
+
+This remains behind `eval-scheduler-chain` with `chain-buffer-` schedules,
+`sched-buffer-` request IDs and an isolated target queue. The fixture supplies
+pending entries directly via CreateFromMigrationState. Live PatchSchedule,
+backfiller generation, automatic overlap, retry/backoff, mixed policies and
+arbitrary manual request IDs remain uncovered. The controlled Go SQL deadline
+and delayed acknowledgment are unchanged. Dropped-response instrumentation
+remains on its own branch.
+
+### Mixed SKIP and BUFFER_ONE manual batches
+
+`worker/m1-scheduler-mixed` extends a1a6236f. Pinned Go selects the first
+non-overlapping trigger when idle, even when its policy is SKIP. Once busy,
+the incoming trigger's own policy determines whether to defer it. SKIP cannot
+claim the waiting slot. A later BUFFER_ONE cannot replace an earlier one.
+Rust now applies that rule to explicitly tagged manual entries in the guarded
+BUFFER_ONE migration fixture.
+
+Actions 51908263739 on 21fba972c2f3b24ae1c2373bb674a3446c589bf2 exercised
+two batches (S = SKIP, B = BUFFER_ONE, positions counted from one):
+
+| Input | Started in order | OverlapSkipped |
+| --- | --- | --- |
+| S S B S B | 1, 3 | 3 |
+| B S S B B S | 1, 4 | 4 |
+
+Each batch passed four trials per Go→Go, Go→Rust, Rust→Go and Rust→Rust
+handoff. The 32 stale rejections left the same pending and deferred requests.
+SQL root reads showed the same skip count before and after stale resumption,
+with zero actions acknowledged, one after restart and two after completion.
+All 96 completion, restart and final Go checks preserved both completed entries,
+run order, payloads and two physical executions. Final Go Describe confirmed
+no remaining buffer or running workflows. CI 51908241326, BUFFER_ONE regression
+51908269701 and SKIP regression 51908272480 passed on the same revision.
+
+This covers explicit per-trigger overrides in migrated batches on a paused
+schedule with BUFFER_ONE default. Live patching, unspecified policies, active
+automatic overlap and retry backoff remain outside this comparison.
+
+### Live manual PatchSchedule handoff
+
+`worker/m1-scheduler-patch` starts with an empty paused migration. The eval
+calls the CHASM SchedulerService.PatchSchedule RPC on History for each trigger.
+Pinned Go runs an immediate backfiller. Rust materializes its single entry in
+the patch transaction and uses the existing processBuffer and execute tasks.
+Both use the trigger timestamp, a random backfiller UUID and the time-derived
+UUID computed from the namespace ID, schedule ID, incremented conflict token
+and nominal/actual milliseconds. Go target IDs use whole UTC seconds, so the
+eval separates the two retained triggers by at least one second.
+
+CHASM update request IDs live in the tree request IDs node, independently of
+workflow start IDs. Rust uses the pinned defaults of 50 IDs and seven days.
+Replaying a successful patch returns success without changing the conflict
+token or appending work. The controlled stale write test still holds the
+initial dispatcher and lets a new History process own the shard.
+
+Actions 51917082046 on 8a353ff0b52f3f37a9e45b5bc53855dc6ac37fd6 passed
+four trials per Go→Go, Go→Rust, Rust→Go and Rust→Rust handoff. The initial
+SKIP, SKIP, BUFFER_ONE, SKIP, BUFFER_ONE calls selected positions 1 and 3.
+All initial IDs were retried immediately and on the replacement. After the
+first acknowledgment, another SKIP and BUFFER_ONE could not displace the
+waiting action. Seven distinct patches produced two ordered executions and
+five skips. All 16 stale owners were fenced. The 48 completion, restart and
+Go reread phases checked SQL counts, conflict token, result propagation,
+retained run IDs and replay safety. Final Go Describe confirmed the order
+and empty buffer. CI 51917084999 and regressions for mixed policies
+51920802438, BUFFER_ONE 51920805719 and SKIP 51920808617 passed on that SHA.
+
+The Rust handler is gated by eval-scheduler-chain for isolated paused schedules
+with BUFFER_ONE default, explicit SKIP or BUFFER_ONE immediate triggers and
+nonempty request IDs. This does not cover public Frontend routing, concurrent
+same-second target collisions, general backfiller persistence, range or combined
+patches, dynamic retention settings, or automatic active-schedule overlap.
+
+### Public scheduler patches with a fixed History owner
+
+Use Evals `scheduler_public_trace`, `history_trace=true`, `iterations=1`,
+`history=rust` and all other services `go`. The earlier `scheduler_public`
+trial swaps owners and holds replies. This trace leaves the processes running
+and waits for the first real start acknowledgment before adding more work.
+The Go harness seeds a paused one-hour schedule directly on 7234 through
+CreateFromMigrationState. That setup call is excluded from peer coverage.
+Only the pinned Go server's SchedulerService client is instrumented. This
+service shares the History listener but has a separate RPC inventory.
+
+Five manual patches are each sent twice through the public Go Frontend,
+then replayed before two extra patches. All seven are replayed after
+completion. The trace requires 24 OK PatchSchedule calls to 127.0.0.1:7234
+on each side and unchanged process and listener identities. PostgreSQL
+checks cover the conflict token, selected requests, deferred start, five
+skips, two target executions, callback order and last result. The Go SDK
+reads both workflow histories to check input and result propagation.
+
+The Rust path requires `eval-scheduler-chain` and the isolated `chain-buffer-`
+fixture. This trial does not enable production scheduling, cover public
+creation or general DescribeSchedule, or demonstrate a restart. Keep the
+separate ownership and same-second collision controls for those failure modes.

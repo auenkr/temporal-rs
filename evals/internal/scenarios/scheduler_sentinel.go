@@ -24,6 +24,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func SchedulerPublicTrace(original string) Scenario {
+	return schedulerScenario(original, "scheduler_public_trace")
+}
 func SchedulerSentinel(original string) Scenario {
 	return schedulerScenario(original, "scheduler_sentinel")
 }
@@ -58,8 +61,12 @@ func schedulerScenario(original, name string) Scenario {
 			}, &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)}, &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: id, LastProcessedTime: timestamppb.New(now)}, nil, nil, now)
 		}
 		run := func(owner string, check func(schedulerpb.SchedulerServiceClient) error) error {
-			if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
-				return err
+			if name != "scheduler_public_trace" {
+				if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
+					return err
+				}
+			} else if owner != original {
+				return fmt.Errorf("trace must keep %s History", original)
 			}
 			conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 			if err != nil {
@@ -73,6 +80,23 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
+		}
+		if name == "scheduler_public_trace" {
+			id := "chain-buffer-" + real
+			return checkBufferOne(ctx, env, run, migrate(id), describe(id), original, original, name)
+		}
+		if name == "scheduler_public" || name == "scheduler_collision" || name == "scheduler_patch" || name == "scheduler_buffer_one" || name == "scheduler_mixed_skip" || name == "scheduler_mixed_buffer" {
+			pairs := [][2]string{{cluster.Go, cluster.Go}}
+			if original == cluster.Rust {
+				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust}}
+			}
+			for _, pair := range pairs {
+				id := "chain-buffer-" + uuid.NewString()
+				if err := checkBufferOne(ctx, env, run, migrate(id), describe(id), pair[0], pair[1], name); err != nil {
+					return fmt.Errorf("buffer %s to %s: %w", pair[0], pair[1], err)
+				}
+			}
+			return nil
 		}
 		if name == "scheduler_concurrent" {
 			interval = 5 * time.Second

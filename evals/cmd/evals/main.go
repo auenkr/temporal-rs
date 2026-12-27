@@ -351,6 +351,21 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_public_trace" {
+		selected = []scenarios.Scenario{scenarios.SchedulerPublicTrace(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_public" {
+		selected = scenarios.SchedulerPublic(impl["history"])
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
+		selected = []scenarios.Scenario{scenarios.SchedulerPatch(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_mixed" {
+		selected = scenarios.SchedulerMixed(impl["history"])
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_buffer_one" {
+		selected = []scenarios.Scenario{scenarios.SchedulerBufferOne(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_concurrent" {
 		selected = []scenarios.Scenario{scenarios.SchedulerConcurrent(impl["history"])}
 	}
