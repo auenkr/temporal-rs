@@ -421,22 +421,33 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		if stagedDigest() != before {
 			t.Fatal("overlap changed staged history")
 		}
-		for _, indices := range [][]int{{2, 2}, {3, 2}, {1, 3}, {2, 3, 2}} {
-			request.HistoryBatches = nil
-			for _, i := range indices {
-				request.HistoryBatches = append(request.HistoryBatches, raw.HistoryBatches[i])
-			}
+		reject := func(message string, batches ...*commonpb.DataBlob) {
+			t.Helper()
+			request.HistoryBatches = batches
 			_, err := host.ImportWorkflowExecution(ctx, request)
 			st := status.Convert(err)
-			if st.Code() != codes.InvalidArgument || st.Message() != "event slices are not consecutive" || len(st.Details()) != 0 {
-				t.Errorf("batch indices %v: %v", indices, err)
+			if st.Code() != codes.InvalidArgument || st.Message() != message || len(st.Details()) != 0 {
+				t.Fatalf("expected InvalidArgument %q, got %v", message, err)
 			}
 			if stagedDigest() != before {
-				t.Fatalf("batch indices %v changed staged history", indices)
+				t.Fatal("rejection changed staged history")
 			}
 		}
+		three, four, five := raw.HistoryBatches[1], raw.HistoryBatches[2], raw.HistoryBatches[3]
+		const discontinuity = "event slices are not consecutive"
+		reject(discontinuity, four, four)
+		reject(discontinuity, five, four)
+		reject(discontinuity, three, five)
+		reject(discontinuity, four, five, four)
+		// The same repeated ID inside a single blob has a different error.
+		invalid := &historypb.History{}
+		check(proto.Unmarshal(four.Data, invalid))
+		invalid.Events = append(invalid.Events, invalid.Events[0])
+		data, err := proto.Marshal(invalid)
+		check(err)
+		reject("event ID mismatch", &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data})
 		request.HistoryBatches = raw.HistoryBatches[3:]
-		_, err := host.ImportWorkflowExecution(ctx, request)
+		_, err = host.ImportWorkflowExecution(ctx, request)
 		st := status.Convert(err)
 		if st.Code() != codes.Aborted || st.Message() != "Resend events due to out of order delivery" || len(st.Details()) != 1 {
 			t.Fatalf("unexpected gap: %v", err)
