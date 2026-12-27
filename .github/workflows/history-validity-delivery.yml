@@ -1,7 +1,7 @@
-name: Matching delivery after lost pickup
+name: Competing worker polls after queued takeover
 on:
   push:
-    branches: [wip/m5-rust-queued-takeover]
+    branches: [wip/m5-queued-poll-race]
 permissions:
   contents: read
   actions: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [queued-go, queued-source-go, queued-source-rust]
+        direction: [queued-go-race, queued-rust-race, queued-source-go-race, queued-source-rust-race]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

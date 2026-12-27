@@ -77,10 +77,11 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	origin, from, to := "go", "go", "go"
 	var due time.Time
-	switch os.Getenv("PICKUP_DELIVERY") {
+	selector := strings.TrimSuffix(os.Getenv("PICKUP_DELIVERY"), "-race")
+	switch selector {
 	case "delivery-queued-go", "delivery-queued-rust", "delivery-queued-go-rust",
 		"delivery-queued-source-go", "delivery-queued-source-rust":
-		from = strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-queued-")
+		from = strings.TrimPrefix(selector, "delivery-queued-")
 		if strings.HasPrefix(from, "source-") {
 			if os.Getenv("RESTORE_RUST_PEERS") != "receiver-reverse" {
 				return fmt.Errorf("expected Rust source with Go standby")
@@ -121,6 +122,9 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		pending, err := queuedValidityTask(ctx, q.Name, 2, queued)
 		if after != before || err != nil || pending == nil {
 			return fmt.Errorf("queued takeover changed state rowsEqual=%t queueEqual=%t err=%v", after == before, pending != nil, err)
+		}
+		if strings.HasSuffix(os.Getenv("PICKUP_DELIVERY"), "-race") {
+			return raceQueuedPolls(ctx, cell, query, queued, run, q, due, base)
 		}
 	case "delivery-go":
 	case "delivery-go-rust":
@@ -291,4 +295,108 @@ func queuedDeadline(rows string, queued *pb.TaskInfo) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("unexpected queued retry lineage")
 	}
 	return due, nil
+}
+
+// Hold both real Matching requests before either can commit a start. Leave the
+// losing poll open through completion so a second delivery remains observable.
+func raceQueuedPolls(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, q *tq.TaskQueue, due time.Time, base int64) error {
+	dir := os.Getenv("RESULTS")
+	read := func(name string) string {
+		b, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(b)
+	}
+	type result struct {
+		worker string
+		task   *wf.PollActivityTaskQueueResponse
+		err    error
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, worker := range []string{"race-a", "race-b"} {
+		go func() {
+			<-start
+			task, err := cell.workflow.PollActivityTaskQueue(pollCtx, &wf.PollActivityTaskQueueRequest{
+				Namespace: query.Namespace, TaskQueue: q, Identity: worker,
+			})
+			results <- result{worker, task, err}
+		}()
+	}
+	close(start)
+	gate := time.After(7 * time.Second)
+	for read("race-a") == "" || read("race-b") == "" {
+		select {
+		case <-gate:
+			return fmt.Errorf("missing concurrent pickup a=%q b=%q", read("race-a"), read("race-b"))
+		case r := <-results:
+			return fmt.Errorf("early poll %s attempt=%d err=%v", r.worker, r.task.GetAttempt(), r.err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	a, b := read("race-a"), read("race-b")
+	fmt.Printf("race gated a=%s b=%s\n", a, b)
+	if a == b || a == "" || b == "" {
+		return fmt.Errorf("expected distinct pickup requests")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "race-release"), nil, 0600); err != nil {
+		return err
+	}
+	winner := <-results
+	task := winner.task
+	fmt.Printf("race first worker=%s attempt=%d err=%v\n", winner.worker, task.GetAttempt(), winner.err)
+	var token tokens.Task
+	if winner.err != nil || task.GetActivityRunId() != run.String() || task.GetActivityId() != query.ActivityId || task.GetAttempt() != 2 ||
+		proto.Unmarshal(task.GetTaskToken(), &token) != nil || token.Attempt != 2 || token.ActivityAttemptStamp != 2 || !bytes.Equal(token.ComponentRef, queued.ComponentRef) {
+		return fmt.Errorf("expected one stamp-2 worker token")
+	}
+	loser := "race-a"
+	if winner.worker == loser {
+		loser = "race-b"
+	}
+	if err := awaitRestoreFor(ctx, 5*time.Second, "second pickup obsolete", func(context.Context) error {
+		if read(loser+"-error") != read(loser)+" *serviceerror.ObsoleteMatchingTask invalid transition from Started" {
+			return fmt.Errorf("loser error=%q success=%q", read(loser+"-error"), read(loser+"-success"))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	rows, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	var attempt activity.ActivityAttemptState
+	for _, row := range strings.Fields(rows) {
+		cols := strings.Split(row, "|")
+		if len(cols) == 3 && cols[0] == hex.EncodeToString([]byte("LastAttempt")) {
+			data, err := hex.DecodeString(cols[2])
+			if err != nil || proto.Unmarshal(data, &attempt) != nil {
+				return fmt.Errorf("invalid race start")
+			}
+		}
+	}
+	v, err := pickupVersion(rows)
+	fmt.Printf("race version=%d to %d winner=%s success=%q loser=%q\n", base, v, winner.worker, read(winner.worker+"-success"), read(loser+"-error"))
+	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != winner.worker ||
+		attempt.StartRequestId != read(winner.worker) || read(winner.worker+"-success") != fmt.Sprintf("%s %d", attempt.StartRequestId, cell.peers[1].Process.Pid) ||
+		!proto.Equal(task.StartedTime, attempt.StartedTime) || !bytes.Equal(token.ComponentRef, attempt.ComponentRef) || !attempt.GetDispatchTime().AsTime().Equal(due) || attempt.GetStartedTime().AsTime().Before(due) {
+		return fmt.Errorf("unexpected durable race start")
+	}
+	if err := completeDelivered(ctx, cell, query, run, task.TaskToken, winner.worker, attempt.StartRequestId, 2, 2); err != nil {
+		return err
+	}
+	closed, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	other := <-results
+	fmt.Printf("race second worker=%s attempt=%d tokenBytes=%d err=%v\n", other.worker, other.task.GetAttempt(), len(other.task.GetTaskToken()), other.err)
+	if other.worker != loser || other.err != nil || other.task == nil || proto.Size(other.task) != 0 || read(loser+"-success") != "" {
+		return fmt.Errorf("expected empty losing poll")
+	}
+	if after, err := standaloneRows(ctx, "global_active", run); err != nil || after != closed {
+		return fmt.Errorf("late race write: %v", err)
+	}
+	return nil
 }
