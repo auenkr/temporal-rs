@@ -430,9 +430,21 @@ impl WorkflowApi {
                 ServiceError::unknown("cached mutable state could potentially be stale").into(),
             );
         }
-        let ai = super::activity_failure::find(state, &token)?;
+        let ai = super::activity_failure::find_for_completion(state, &token)?;
+        let scheduled_event_id = ai.scheduled_event_id;
+        if ai.started_event_id == EMPTY_EVENT_ID {
+            state.add_activity_task_started(ActivityStart {
+                scheduled_event_id,
+                identity: request.identity.clone(),
+                ..Default::default()
+            })?;
+        }
+        let ai = state
+            .pending()
+            .activity(scheduled_event_id)
+            .expect("activity started");
         let attributes = ActivityTaskCompletedEventAttributes {
-            scheduled_event_id: ai.scheduled_event_id,
+            scheduled_event_id,
             started_event_id: ai.started_event_id,
             result: request.result,
             identity: request.identity,
@@ -448,8 +460,7 @@ pub(super) fn valid_attempt(
     token: &Token,
     ai: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
 ) -> bool {
-    ai.started_event_id != EMPTY_EVENT_ID
-        && (token.scheduled_event_id == EMPTY_EVENT_ID || ai.attempt == token.attempt)
+    (token.scheduled_event_id == EMPTY_EVENT_ID || ai.attempt == token.attempt)
         && if token.start_version != 0 && ai.start_version != 0 {
             ai.start_version == token.start_version
         } else {

@@ -1,7 +1,7 @@
 name: History activity precedence and forced completion
 on:
   push:
-    branches: [t3/history-activity-force-compare]
+    branches: [t3/history-activity-force-compare, t3/history-activity-force-fix]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-force.yml', '.github/workflows/evals.yml']
   workflow_dispatch:
 permissions:
