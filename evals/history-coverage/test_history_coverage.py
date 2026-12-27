@@ -21,6 +21,11 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(hc.camel_to_snake('PollWorkflowExecutionTimeSkipping'),
                          'poll_workflow_execution_time_skipping')
 
+    def test_normalize_strips_per_run_ids_only(self):
+        text = 'workflow execution not found for workflow ID "5ecd1295-ffc7-4368-b39b-0319c6d7897c"'
+        self.assertEqual(hc.normalize(text), 'workflow execution not found for workflow ID "<uuid>"')
+        self.assertEqual(hc.normalize('Workflow task not found.'), 'Workflow task not found.')
+
     def test_compare_states(self):
         self.assertEqual(hc.compare(None, None, False), ('absent', []))
         self.assertEqual(hc.compare(entry([OK]), None, False)[0], 'one-sided')

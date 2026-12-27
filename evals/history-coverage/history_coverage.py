@@ -109,11 +109,20 @@ def read_jsonl(path, rpcs):
     return rows
 
 
+UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+
+def normalize(message):
+    # Error text embeds per-run workflow and run IDs. Compare the template, not the IDs.
+    return UUID.sub('<uuid>', message)
+
+
 def observe(rows, peer):
     entries = {}
     for row in rows:
         method = row['method'][len(PREFIX):]
-        key = (row['caller'], row['code'], row['message']) if peer else (row['code'], row['message'])
+        message = normalize(row['message'])
+        key = (row['caller'], row['code'], message) if peer else (row['code'], message)
         entry = entries.setdefault(method, {'keys': collections.Counter(),
                                             'labels': collections.Counter(), 'scenarios': set()})
         entry['keys'][key] += 1
@@ -209,7 +218,7 @@ def check_inventory(path, src):
         method, handler, _outcome, go_blob, rust_blob = line.split('\t')
         handler_values[handler] += 1
         for side, blob in (('go', go_blob), ('rust', rust_blob)):
-            want = {tuple(pair) for pair in json.loads(blob)}
+            want = {(code, normalize(message)) for code, message in json.loads(blob)}
             entry = src[side].get(method)
             have = set(entry['keys']) if entry else set()
             if want != have:
@@ -236,7 +245,7 @@ def audit(rpcs, impl, callers, sources):
     rows = []
     for rpc in rpcs:
         successes, rejections, issues, flags, per_source = [], [], [], set(), []
-        codes, scenarios = set(), set()
+        codes, scenarios, divergence = set(), set(), []
         direct_ok = False
         for sid, src in sources.items():
             ge, re_ = src['go'].get(rpc), src['rust'].get(rpc)
@@ -246,6 +255,10 @@ def audit(rpcs, impl, callers, sources):
             per_source.append(f'{sid}:{state}' + (f"[{','.join(sflags)}]" if sflags else ''))
             if state in ('one-sided', 'divergent'):
                 issues.append(f'{sid}:{state}')
+                if state == 'divergent':
+                    gonly = sorted(set(ge['keys']) - set(re_['keys']))
+                    ronly = sorted(set(re_['keys']) - set(ge['keys']))
+                    divergence.append(f'{sid} go-only={gonly} rust-only={ronly}')
                 continue
             flags.update(sflags)
             keys = set(ge['keys'])
@@ -278,7 +291,7 @@ def audit(rpcs, impl, callers, sources):
             'success_sources': ';'.join(successes), 'rejection_sources': ';'.join(rejections),
             'rejection_codes': ';'.join(sorted(codes)), 'issues': ';'.join(issues),
             'flags': ';'.join(sorted(flags)), 'peer_scenarios': ';'.join(sorted(scenarios)),
-            'per_source': ' | '.join(per_source),
+            'divergence': ' | '.join(divergence), 'per_source': ' | '.join(per_source),
         })
     return rows
 
@@ -316,6 +329,7 @@ def render_report(rows, sources, excluded, inventory_notes, scanned):
             lines += ['| rpc | priority | go callers | rejection codes | flags |', '| --- | --- | ---: | --- | --- |']
             lines += [f"| {r['rpc']} | {r['priority']} | {r['go_callers']} | {r['rejection_codes']} | {r['flags']} |"
                       for r in picked]
+            lines += [f"- {r['rpc']}: {r['divergence']}" for r in picked if r['divergence']]
         lines.append('')
     lines += ['## Producer inventory cross-check', '']
     lines += [f'- {sid}: rust_handler values {notes}' for sid, notes in inventory_notes.items()]
