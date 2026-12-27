@@ -86,3 +86,24 @@ bodies. Formatting, Clippy, build, Rust tests, Go harness and protobuf
 comparison passed. This records the check job only. The preceding
 1b84961dc also passed the timer matrix 52078679035 and all four imports
 52078679048. The earlier formatting correction 95940bdf1 passed 52072156453.
+
+## Combined receiver checks
+
+On 255400077 outgoing ownership passed 52083179624 and the standard
+heartbeat gate passed 52083154063. Formatting blocked snapshot 52083154160,
+options 52083154065 and the Go-Go import leg 52083154067. Actions
+52083915358 produced c28c35147 with Rust and Go formatting.
+
+199524fc4 adds continuous Frontends. Snapshot 52084671124, options
+52084671159, four import combinations 52084671142, cross-read 52084671111,
+returning Rust owner 52084705325 and heartbeat 52084671137 passed. The
+heartbeat workflow independently gated 21 withdrawal cases and two Update
+boundary cases per owner. Job 161049404686 confirmed the three default
+stack regressions at 09:08 UTC. These results predate the closed-owner
+safety change and stale heartbeat probes.
+
+The overdue Nexus fixture uses StartStoppedHistory after stopping History
+and retains the running-process guard. The scheduler's 31 second wait
+remains in SwapHistory. WaitForHistoryDial observes a connection from
+the existing Frontend before a single read. Keep raw cursor first-call
+results separate from any Admin reconnection.
