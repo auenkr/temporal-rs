@@ -172,6 +172,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err != nil {
 		return err
 	}
+	if gate := os.Getenv("NATIVE_CRASH"); gate != "" && offset == 0 {
+		c.env = append(c.env, "SOURCE_CRASH_GATE="+gate)
+	}
 	if c.mysqlFixture {
 		c.env = append(c.env, "DB=mysql8", "MYSQL_SEEDS=127.0.0.1", "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
 	} else if os.Getenv("RESET_CUT") == "true" && os.Getenv("SQL_PLUGIN") == "mysql8" {
@@ -245,6 +248,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
+	isolateHistory = isolateHistory || (offset != 0 && os.Getenv("NATIVE_CRASH") != "")
 	goServices := []string{"worker"}
 	if offset != 0 && os.Getenv("MATCHING_XDC") == "true" {
 		worker, err := c.launch(ctx, os.Getenv("GO_SERVER"), "worker-before-lag", "worker")
@@ -436,6 +440,9 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if gate := os.Getenv("NATIVE_CRASH"); gate != "" {
+		return nativeCrash(ctx, active, standby, name, gate)
 	}
 	if os.Getenv("NATIVE_STREAM") == "true" {
 		return nativeStream(ctx, active, standby, name)
