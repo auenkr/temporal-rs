@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,7 +73,19 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 			return nil
 		})
 	}
-	admit := func(updateID string) error {
+	logs, err := filepath.Glob(filepath.Join(filepath.Dir(logPath), "*-history-"+os.Getenv("HISTORY_IMPL")+".log"))
+	if err != nil || len(logs) != 1 {
+		return fmt.Errorf("expected one History log for Update counters: %v", err)
+	}
+	counts := func() ([2]int, error) {
+		log, err := os.ReadFile(logs[0])
+		return [2]int{bytes.Count(log, []byte("WHN_UPDATE_BUFFERED\n")), bytes.Count(log, []byte("WHN_UPDATE_FIRST\n"))}, err
+	}
+	admit := func(updateID string, buffered, estimated int) error {
+		before, err := counts()
+		if err != nil {
+			return err
+		}
 		const admitted = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED
 		reply, err := history.UpdateWorkflowExecution(ctx, &hs.UpdateWorkflowExecutionRequest{
 			NamespaceId: ns, Request: &ws.UpdateWorkflowExecutionRequest{
@@ -83,6 +96,14 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 		ref := reply.GetResponse().GetUpdateRef()
 		if err != nil || reply.GetResponse().GetStage() != admitted || ref.GetUpdateId() != updateID || !proto.Equal(ref.GetWorkflowExecution(), execution) {
 			return fmt.Errorf("admit %s stage=%s: %v", updateID, reply.GetResponse().GetStage(), err)
+		}
+		after, err := counts()
+		if err != nil {
+			return err
+		}
+		delta := [2]int{after[0] - before[0], after[1] - before[1]}
+		if delta != [2]int{buffered, estimated} {
+			return fmt.Errorf("Update %s counter delta %v, want [%d %d]", updateID, delta, buffered, estimated)
 		}
 		return nil
 	}
@@ -124,7 +145,7 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 		if err := wait("WHN_TASK_POLL spec-" + id); err != nil {
 			return err
 		}
-		if err := admit("seed"); err != nil {
+		if err := admit("seed", 0, 0); err != nil {
 			return err
 		}
 		result := <-ready
@@ -158,7 +179,7 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 	}
 	signal := func() error { return probe.signal(ctx, runID, "buffered") }
 	if first == "update" {
-		err = admit("a")
+		err = admit("a", 1, 1)
 	} else {
 		err = signal()
 	}
@@ -174,15 +195,17 @@ func heartbeatTokenCase(ctx context.Context, env *Env, history hs.HistoryService
 		return fmt.Errorf("no heartbeat for first input")
 	}
 	if first == "signal" {
-		if err := admit("a"); err != nil {
+		if err := admit("a", 1, 0); err != nil {
 			return err
 		}
 	}
-	for _, updateID := range []string{"a", "b"} {
-		if err := admit(updateID); err != nil {
-			return err
-		}
+	if err := admit("a", 0, 0); err != nil {
+		return err
 	}
+	if err := admit("b", 1, 0); err != nil {
+		return err
+	}
+	fmt.Printf("deltas=%s first=%s buffered=1,0,1 duplicate_first=0\n", kind, first)
 	if first == "update" {
 		if err := unchanged(); err != nil {
 			return err

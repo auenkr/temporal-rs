@@ -81,6 +81,9 @@ jobs:
             grep -q "$marker" "$RUNNER_TEMP/whn-handler.go"
           done
           printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
+      - name: Observe synchronous Update counter calls in disposable builds
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        run: python3 evals/scripts/heartbeat-update-deltas.py
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -196,12 +199,18 @@ jobs:
             done
             cases=${#markers[@]}
             test "$cases" = 21
+            for kind in inline speculative; do
+              for first in update signal; do
+                once "deltas=$kind first=$first buffered=1,0,1 duplicate_first=0"
+              done
+            done
+            once 'metrics=signals enabled=28 first=12 disabled=4 disabled_first=2 unexpected=0'
             once 'metrics=UpdateAdmitted buffered=8 duplicates=0 first=2 accepted=2 latency=2'
             for event in ActivityTaskCompleted ChildWorkflowExecutionCompleted TimerFired; do
               once "metrics=$event buffered=2 first=2 accepted=1 unsupported=1 latency=1"
             done
             once 'metrics=inflight start=14 complete=14'
-            echo "$side: $cases distinct heartbeat markers and five live metric summaries verified"
+            echo "$side: $cases cases, four Update delta sequences and six live summaries verified"
           done
           echo "cases=$cases" >> "$GITHUB_OUTPUT"
       - name: Verify heartbeat suppression across reload and rollback
