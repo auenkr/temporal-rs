@@ -17,3 +17,9 @@ The follow-up starts at `0197581e8`. [52121055377](https://github.com/auenkr/tem
 [52123308355](https://github.com/auenkr/temporal-rs/actions/runs/52123308355) passed both owners at `1083c8d16`, artifact `17982370874`. Each owner exercised 32 calls to the same RPC, including the earlier 18. The totals are 16 OK (seven true, nine false), five NotFound, three InvalidArgument, five Internal and three Unavailable. These checks use synthetic reference versions on a real scheduled local activity. They do not simulate cross-cluster lag, prove that a reload can catch up, or exhaust child types and cache states. The typed data errors reflect the observed scheduled state after DescribeActivityExecution. Only Outcome was rechecked after reload.
 
 The formatted revision `c411ffc011ed927e9a888e3eac3dcd062612dff1` passed the full pair again in [52124667974](https://github.com/auenkr/temporal-rs/actions/runs/52124667974), job `161177334560`, artifact `17981814276`. Integrate the range after `0197581e8` when the initial validity branch is already included.
+
+## Combined History verification
+
+M2 integrated the initial checks through `0197581e8` and the transition changes through `7d9db36d1`. At `4451f3e5b`, Actions `52177847989` passed. Artifact `18003786235` contains 32 direct calls per owner with matching totals of 16 OK, five NotFound, five Internal, three InvalidArgument and three Unavailable. Strict initial pickup `52177848066` passed with the root-only guard preserved. This adds one method to the historical direct evidence, now at least 77 of 79 across revisions. It does not alter the frozen audit or same-revision trace counts.
+
+Full CI `52177867190` stopped on Go formatting in the earlier child-close fixture. Formatter `52179243788` changed one line of whitespace there. Follow-up CI `52179346266` passed both checks and broad Evals on `c026d6b94`. The validity code and fixtures were unchanged by formatting.
