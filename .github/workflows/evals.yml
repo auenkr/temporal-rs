@@ -420,7 +420,7 @@ jobs:
             grep -H "nexus-wire " "${logs[@]}"
             [[ "$ITERATIONS" =~ ^[1-9][0-9]*$ ]]
             want=$((2 * ITERATIONS))
-            if [[ "$side" == rust_history ]]; then want=$((4 * ITERATIONS)); fi
+            if [[ "$side" == rust_history ]]; then want=$((6 * ITERATIONS)); fi
             test "$(grep -h -c "nexus-wire .* invoke " "${logs[@]}")" = "$want"
             test "$(grep -h -c "nexus-wire .* invoke .* READY" "${logs[@]}")" = "$want"
             test "$(grep -h -c "nexus-wire .* result OK" "${logs[@]}")" = "$want"
