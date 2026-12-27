@@ -21,7 +21,7 @@ use crate::workflow::timer_sequence::{
 };
 
 /// `common.FailureReasonActivityRetryScheduleToCloseTimeout`.
-const NO_TIME_FOR_RETRY: &str = "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying";
+pub(super) const NO_TIME_FOR_RETRY: &str = "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying";
 
 const STARTED: &str = "add-timer-started-event";
 const FIRED: &str = "add-timer-fired-event";
