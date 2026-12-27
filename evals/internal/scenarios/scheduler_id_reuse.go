@@ -26,7 +26,7 @@ func verifyReuse(ctx context.Context, ns, id, old string, closed *schedulerpb.Sc
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"), "PGOPTIONS=-c default_transaction_read_only=on")
 	cmd.Stdin = strings.NewReader(`SELECT e.workflow_id,encode(e.run_id,'hex'),encode(p.run_id,'hex'),encode(c.data,'hex')
-FROM executions e LEFT JOIN current_executions p USING (shard_id,namespace_id,workflow_id)
+FROM executions e LEFT JOIN current_chasm_executions p ON p.shard_id=e.shard_id AND p.namespace_id=e.namespace_id AND p.business_id=e.workflow_id
 LEFT JOIN chasm_node_maps c ON e.shard_id=c.shard_id AND e.namespace_id=c.namespace_id AND e.workflow_id=c.workflow_id AND e.run_id=c.run_id AND octet_length(c.chasm_path)=0
 WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND starts_with(e.workflow_id,:'wid');`)
 	out, err := cmd.CombinedOutput()
