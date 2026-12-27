@@ -1,7 +1,7 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration, wip/m2-history-nexus, wip/m2-history-boundaries]
+    branches: [t3/history-activity-enabled-final-limits, t3/history-activity-timeout-retention, wip/m2-history-settings, wip/m2-history-expiration, wip/m2-history-nexus, wip/m2-history-boundaries, wip/m2-history-reset-token]
 permissions:
   contents: read
 jobs:
