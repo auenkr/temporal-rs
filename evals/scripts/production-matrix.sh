@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == scheduler_id_reuse || ${EVALS_SCENARIO:-} == scheduler_to_workflow || ${EVALS_SCENARIO:-} == scheduler_to_workflow_cross || ${EVALS_SCENARIO:-} == scheduler_to_workflow_active ]]; then
+if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == scheduler_id_reuse || ${EVALS_SCENARIO:-} == scheduler_to_workflow || ${EVALS_SCENARIO:-} == scheduler_to_workflow_cross || ${EVALS_SCENARIO:-} == scheduler_to_workflow_active || ${EVALS_SCENARIO:-} == scheduler_to_workflow_drain ]]; then
   run_candidate rust_history history
   exit 0
 fi
