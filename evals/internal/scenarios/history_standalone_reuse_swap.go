@@ -43,6 +43,28 @@ type reuseDelivery struct {
 	task                    *persistence.TaskInfo
 }
 
+func verifyReuseReference(ctx context.Context, namespace string, query *wf.DescribeActivityExecutionRequest, response *wf.DescribeActivityExecutionResponse) error {
+	row, err := executionRows(ctx, namespace, query.ActivityId, query.RunId, `SELECT encode(data,'hex') FROM executions
+ WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);`)
+	if err != nil {
+		return err
+	}
+	data, err := hex.DecodeString(row)
+	var execution persistence.WorkflowExecutionInfo
+	if err != nil || proto.Unmarshal(data, &execution) != nil || len(execution.GetTransitionHistory()) == 0 {
+		return fmt.Errorf("missing persisted transition for %s", query.RunId)
+	}
+	history := execution.GetTransitionHistory()
+	want := &persistence.ChasmComponentRef{NamespaceId: namespace, BusinessId: query.ActivityId, RunId: query.RunId,
+		ArchetypeId: chasm.GenerateTypeID("activity.activity"), ExecutionVersionedTransition: history[len(history)-1]}
+	var actual persistence.ChasmComponentRef
+	if proto.Unmarshal(response.GetLongPollToken(), &actual) != nil || !proto.Equal(&actual, want) {
+		return fmt.Errorf("Describe token got=%v want=%v", &actual, want)
+	}
+	fmt.Printf("reuse describe run=%s token-transition=%v\n", query.RunId, want.ExecutionVersionedTransition)
+	return nil
+}
+
 func storedReuseTask(ctx context.Context, queue string, query *wf.DescribeActivityExecutionRequest) ([]reuseDelivery, error) {
 	row, err := chainSQL(ctx, queue, `SELECT concat_ws(':',store,encode(task_queue_id,'hex'),range_hash,pass,task_id),encode(data,'hex') FROM (
  SELECT 'priority' AS store,task_queue_id,range_hash,0 AS pass,task_id,data FROM tasks UNION ALL SELECT 'fair',task_queue_id,range_hash,pass,task_id,data FROM tasks_v2
@@ -118,6 +140,9 @@ func retireActivity(ctx context.Context, api wf.WorkflowServiceClient, next *wf.
 		info.GetExecutionDuration().AsDuration() != info.GetCloseTime().AsTime().Sub(info.GetScheduleTime().AsTime()) ||
 		!proto.Equal(info.GetSearchAttributes(), &common.SearchAttributes{}) {
 		return nil, fmt.Errorf("old cancellation projection: %v", info)
+	}
+	if err := verifyReuseReference(ctx, rows[0].task.GetNamespaceId(), query, closed); err != nil {
+		return nil, err
 	}
 	storage, err := canceledRows(ctx, query)
 	if err != nil {
@@ -246,7 +271,7 @@ func (old *retiredActivity) rejectStale(ctx context.Context, api wf.WorkflowServ
 	if err != nil || current.GetRunId() != next.RunId || !pendingScheduled(current, next) {
 		return fmt.Errorf("wrong current run after stale poll %v: %v", current, err)
 	}
-	return nil
+	return verifyReuseReference(ctx, old.newTask.GetNamespaceId(), next, current)
 }
 
 func (old *retiredActivity) checkCompletion(ctx context.Context, api wf.WorkflowServiceClient, next *wf.DescribeActivityExecutionRequest, token *tokenpb.Task, result *common.Payloads) error {
@@ -258,11 +283,17 @@ func (old *retiredActivity) checkCompletion(ctx context.Context, api wf.Workflow
 	if err != nil || current.GetRunId() != next.RunId || current.GetInfo().GetRunId() != next.RunId || !proto.Equal(current.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("wrong latest completion %v: %v", current, err)
 	}
+	if err := verifyReuseReference(ctx, old.newTask.GetNamespaceId(), next, current); err != nil {
+		return err
+	}
 	closed, err := api.DescribeActivityExecution(ctx, old.query)
 	if err != nil || closed.GetInfo() == nil {
 		return fmt.Errorf("old run missing: %v", err)
 	}
 	if err := old.unchangedStorage(ctx, "successor-completed"); err != nil {
+		return err
+	}
+	if err := verifyReuseReference(ctx, old.oldTask.GetNamespaceId(), old.query, closed); err != nil {
 		return err
 	}
 	fmt.Printf("reuse old=%s estimated-bytes=%d->%d\n", old.query.RunId, old.closed.Info.StateSizeBytes, closed.Info.StateSizeBytes)
