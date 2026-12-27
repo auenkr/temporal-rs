@@ -16,7 +16,11 @@ fn root_layout(status: WorkflowExecutionStatus, last: i64, fork: bool) -> Result
     }
 }
 
-fn matches_root_event(event: &HistoryEvent, status: WorkflowExecutionStatus, last: i64) -> Result<bool> {
+fn matches_root_event(
+    event: &HistoryEvent,
+    status: WorkflowExecutionStatus,
+    last: i64,
+) -> Result<bool> {
     let id = event.event_id;
     let kind = event.event_type();
     if id == last {
@@ -24,17 +28,21 @@ fn matches_root_event(event: &HistoryEvent, status: WorkflowExecutionStatus, las
             (WorkflowExecutionStatus::Terminated, EventType::WorkflowExecutionTerminated) => true,
             (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
                 let close = WorkflowExecutionCompletedEventAttributes::of(event)?;
-                close.workflow_task_completed_event_id == id - 1 && close.new_execution_run_id.is_empty()
+                close.workflow_task_completed_event_id == id - 1
+                    && close.new_execution_run_id.is_empty()
             }
             (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
                 let close = WorkflowExecutionFailedEventAttributes::of(event)?;
-                close.workflow_task_completed_event_id == id - 1 && close.new_execution_run_id.is_empty()
+                close.workflow_task_completed_event_id == id - 1
+                    && close.new_execution_run_id.is_empty()
             }
             _ => false,
         });
     }
     Ok(match (id, kind) {
-        (1, EventType::WorkflowExecutionStarted) | (2 | 5, EventType::WorkflowTaskScheduled) => true,
+        (1, EventType::WorkflowExecutionStarted) | (2 | 5, EventType::WorkflowTaskScheduled) => {
+            true
+        }
         (3 | 6, EventType::WorkflowTaskStarted) => {
             WorkflowTaskStartedEventAttributes::of(event)?.scheduled_event_id == id - 1
         }
