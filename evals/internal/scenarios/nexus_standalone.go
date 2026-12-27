@@ -168,6 +168,12 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				return err
 			}
 		}
+		deliverySync := name == "nexus_delivery" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history")
+		if deliverySync {
+			if err := env.Cluster.SwapHistory(ctx, history); err != nil {
+				return err
+			}
+		}
 		var receiver *deliveryReceiver
 		if name == "nexus_delivery" {
 			var err error
@@ -190,7 +196,7 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			if name == "nexus_standalone" && state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED {
 				continue
 			}
-			req, err := standaloneRequest(ctx, env, state, nil, callbacks, false)
+			req, err := standaloneRequest(ctx, env, state, nil, callbacks, deliverySync)
 			if err != nil {
 				return fmt.Errorf("standalone setup: %w", err)
 			}
@@ -298,7 +304,7 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				continue
 			}
 			var probe *nexusSyncProbe
-			if name == "nexus_standalone" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
+			if deliverySync || name == "nexus_standalone" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
 				probe, err = beginNexusSync(ctx, h, req, cases)
 				if err != nil {
 					return fmt.Errorf("%s before completion: %w", state, err)
@@ -317,13 +323,20 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			} else {
 				fmt.Printf("%s standalone duplicate: %v\n", state, err)
 			}
-			if probe != nil {
+			if deliverySync {
+				if err := receiver.verify(ctx, map[enumspb.NexusOperationExecutionStatus]*historyservice.CompleteNexusOperationChasmRequest{state: req}); err != nil {
+					return err
+				}
+				if err := probe.finishDelivery(ctx, h, deliveryAttempts(state)); err != nil {
+					return fmt.Errorf("%s sync after delivery: %w", state, err)
+				}
+			} else if probe != nil {
 				if err := probe.finish(ctx, h); err != nil {
 					return fmt.Errorf("%s after completion: %w", state, err)
 				}
 			}
 		}
-		if receiver != nil {
+		if receiver != nil && !deliverySync {
 			if err := receiver.verify(ctx, cases); err != nil {
 				return err
 			}
