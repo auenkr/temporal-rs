@@ -9,9 +9,18 @@ fi
 if (( $# == 0 )); then
   export EVALS_SCENARIO=history_activity_failure_limits
   records=28
-elif [[ $1 == expiration ]]; then
+elif [[ ${1:-} == overdue ]]; then
+  export EVALS_SCENARIO=history_activity_overdue
+  records=4
+elif [[ ${1:-} == expiration ]]; then
   export EVALS_SCENARIO=history_activity_expiration
   records=14
+elif [[ ${1:-} == duration ]]; then
+  export EVALS_SCENARIO=history_activity_duration
+  records=16
+elif [[ ${1:-} == shortened ]]; then
+  export EVALS_SCENARIO=history_activity_shortened
+  records=10
 elif [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12
@@ -58,6 +67,9 @@ for side in go rust; do
       .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
   ' "$dir/$side.json"
   expected=go
+  if [[ ${1:-} == overdue ]]; then
+    expected="$side go"
+  fi
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
   if [[ $actual != "$expected" ]]; then
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
