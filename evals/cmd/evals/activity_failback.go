@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
+	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
@@ -91,6 +92,29 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := move(0, 11); err != nil {
 		return err
 	}
+	// All three responses use the same live token. Ownership must be checked
+	// before retry scheduling or cancellation-request validation.
+	_, err = clients[1].RespondActivityTaskFailed(ctx, &hs.RespondActivityTaskFailedRequest{
+		NamespaceId: ns, FailedRequest: &wf.RespondActivityTaskFailedRequest{
+			Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity,
+			Failure: &failure.Failure{Message: "stale-owner", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}},
+		},
+	})
+	if !rejected(err, 0) {
+		return fmt.Errorf("previous owner failure response: %v", err)
+	}
+	if err := pending(ctx); err != nil {
+		return err
+	}
+	_, err = clients[1].RespondActivityTaskCanceled(ctx, &hs.RespondActivityTaskCanceledRequest{
+		NamespaceId: ns, CancelRequest: &wf.RespondActivityTaskCanceledRequest{Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity, Details: held.beat},
+	})
+	if !rejected(err, 0) {
+		return fmt.Errorf("previous owner cancellation response: %v", err)
+	}
+	if err := pending(ctx); err != nil {
+		return err
+	}
 	finish := &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity, Result: held.beat}
 	_, err = clients[1].RespondActivityTaskCompleted(ctx, &hs.RespondActivityTaskCompletedRequest{NamespaceId: ns, CompleteRequest: finish})
 	if !rejected(err, 0) {
@@ -99,7 +123,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := pending(ctx); err != nil {
 		return err
 	}
-	fmt.Println("previous owner rejected live token, both cells unchanged")
+	fmt.Println("previous owner rejected failed, canceled and completed responses, both cells unchanged")
 	if _, err := active.workflow.RespondActivityTaskCompleted(ctx, finish); err != nil {
 		return fmt.Errorf("failback completion: %w", err)
 	}

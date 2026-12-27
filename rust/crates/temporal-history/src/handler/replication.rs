@@ -13,10 +13,10 @@ use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
 use temporal_persistence::version_history;
 use temporal_proto::temporal::server::api::{
-    enums::v1::{PredicateType, ReplicationTaskType},
+    enums::v1::{PredicateType, ReplicationTaskType, TaskType},
     persistence::v1 as pb,
     replication::v1::{
-        HistoryTaskAttributes, ReplicationTask, WorkflowReplicationMessages,
+        HistoryTaskAttributes, ReplicationTask, ReplicationTaskInfo, WorkflowReplicationMessages,
         replication_task::Attributes,
     },
 };
@@ -268,6 +268,28 @@ impl Sender {
         let ns = services.namespaces.by_id(&key.namespace_id).await?;
         if !ns.is_global() || !ns.cluster_names().contains(&self.remote) {
             return Ok(None);
+        }
+        if let TaskKind::SyncActivity {
+            version,
+            scheduled_event_id,
+            target_clusters,
+            ..
+        } = task.kind
+        {
+            if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            let info = ReplicationTaskInfo {
+                task_type: TaskType::ReplicationSyncActivity as i32,
+                task_id: task.task_id,
+                namespace_id: key.namespace_id,
+                workflow_id: key.workflow_id,
+                run_id: key.run_id,
+                version,
+                scheduled_event_id,
+                ..Default::default()
+            };
+            return super::replication_sync::convert(&*self.shard, info, task.visibility_time).await;
         }
         let TaskKind::HistoryReplication(history) = task.kind else {
             return Err(Error::NotPorted("outbound non-HistoryV2 replication"));
