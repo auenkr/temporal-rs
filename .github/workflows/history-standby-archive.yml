@@ -1,0 +1,19 @@
+name: Supplemental History standby archive checks
+on:
+  push:
+    branches: [t3/history-standby-archive]
+    paths: [.github/workflows/history-standby-archive.yml, evals/scripts/history-standby-archive.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 evals/scripts/history-standby-archive.py
+        env:
+          GH_TOKEN: ${{ github.token }}
