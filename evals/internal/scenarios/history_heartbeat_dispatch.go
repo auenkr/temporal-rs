@@ -46,16 +46,26 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 		}
 		defer peer.Close()
 		for _, capable := range []bool{false, true} {
-			if err := probeHeartbeatDelivery(ctx, peer, logs[0], capable); err != nil {
+			if err := probeHeartbeatDelivery(ctx, peer, logs[0], capable, ""); err != nil {
 				return fmt.Errorf("namespace=%s capable=%t: %w", namespace, capable, err)
+			}
+		}
+		if namespace == "whn-enabled" && os.Getenv("WHN_FAILURE_CONTROLS") == "1" {
+			for _, fault := range []string{"stall", "unavailable"} {
+				if err := probeHeartbeatDelivery(ctx, peer, logs[0], true, fault); err != nil {
+					return fmt.Errorf("fault=%s: %w", fault, err)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool) error {
+func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool, fault string) error {
 	id := uuid.NewString()
+	if fault != "" {
+		id = fault + "-" + id
+	}
 	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
 	api := env.Client.WorkflowService()
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, waitWorkflow)
@@ -87,10 +97,35 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	}
 	probe := resetWorkflow{env: env, id: id, queue: id}
 	eligible := env.Namespace == "whn-enabled" && capable
+	started := time.Now()
 	if err := probe.signal(ctx, run.GetRunID(), "first"); err != nil {
 		return err
 	}
-	if eligible {
+	if fault != "" {
+		elapsed := time.Since(started)
+		if err := eventually(ctx, 5*time.Second, func() error {
+			log, err := os.ReadFile(logPath)
+			if err != nil {
+				return err
+			}
+			if fault == "unavailable" && bytes.Contains(log, []byte("WHN_UNAVAILABLE "+control+"\n")) {
+				return nil
+			}
+			for _, line := range strings.Split(string(log), "\n") {
+				if rest, ok := strings.CutPrefix(line, "WHN_STALL "+control+" "); ok {
+					var millis int64
+					if _, err := fmt.Sscan(rest, &millis); err != nil || millis < 700 || millis > 2500 || elapsed >= time.Duration(millis)*time.Millisecond {
+						return fmt.Errorf("signal=%s must finish before bounded stall: %s", elapsed, line)
+					}
+					return nil
+				}
+			}
+			return fmt.Errorf("missing Matching fault %s", fault)
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("fault=%s first_signal=%s\n", fault, elapsed)
+	} else if eligible {
 		select {
 		case err := <-received:
 			if err != nil {

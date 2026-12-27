@@ -86,3 +86,29 @@ advance the version once, persist one buffered batch and notify exactly once
 before release, with no additional callback at release. This exercises the
 cache hook, not Matching delivery or an ambiguous post-commit timeout. The
 heartbeat Actions selector checks the named test and captures `rollback.trace`.
+
+## Failure isolation controls (prepared only)
+
+Run 52070859606 at c3548f66 was queued without these controls. The separate
+`t3/history-heartbeat-failure-controls` branch has not been dispatched.
+
+Pinned Go `workflow_heartbeat_notification.go:227` detaches cancellation,
+then bounds the RPC by the namespace timeout. Deadline exceeded and a Matching
+request-timeout response map to `dispatch_timeout`; other RPC failures such as
+Unavailable map to `dispatch_error`. Rust `services/history/heartbeat.rs`
+spawns a detached task with a tonic deadline and local Tokio timeout and maps
+these cases the same way. Neither sender explicitly retries; the Go client
+bean/factory and Rust `temporal-client` bean/factory use routed, metered clients
+without the optional retry wrapper. Count actual Matching ingress independently.
+Go can report `internal_error` obtaining the client in the goroutine; Rust
+obtains the shared client during History startup. Injecting a live handler RPC
+failure does not cover missing resolver/client construction or a peer outage.
+
+The Actions-only Matching overlay reserves two unique enabled control queue
+prefixes. `stall-` waits for RPC context termination; require the signal to
+return faster than the measured stall and verify bounded elapsed time and
+ingress deadline. `unavailable-` returns gRPC Unavailable before engine dispatch.
+After each fault marker, send a second signal on the same started task and
+require just one ingress, no poll completion over 2.5s, both signals in the
+linked completed history and no outbound insert. These are behavioral checks,
+not metrics assertions or coverage of an in-band Nexus timeout response.

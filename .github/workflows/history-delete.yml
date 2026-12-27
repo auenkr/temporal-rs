@@ -95,10 +95,15 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           echo 'EVALS_SCENARIO=history_heartbeat_dispatch' >> "$GITHUB_ENV"
           echo 'DYNAMIC_CONFIG=config/history-heartbeat-dispatch.yaml' >> "$GITHUB_ENV"
-          sed -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
+          echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
+          sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ queue := request.GetTaskQueue().GetName(); if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/stall-") { started := time.Now(); <-ctx.Done(); println("WHN_STALL", queue, time.Since(started).Milliseconds()); return nil, ctx.Err() }; if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/unavailable-") { println("WHN_UNAVAILABLE", queue); return nil, status.Error(codes.Unavailable, "injected WHN failure") }' \
               -e '/^func (h \*Handler) PollNexusTaskQueue(/a\ println("WHN_POLL", request.GetRequest().GetTaskQueue().GetName())' \
               go/service/matching/handler.go > "$RUNNER_TEMP/whn-handler.go"
           grep -q WHN_SEND "$RUNNER_TEMP/whn-handler.go"
+          grep -q WHN_STALL "$RUNNER_TEMP/whn-handler.go"
+          grep -q WHN_UNAVAILABLE "$RUNNER_TEMP/whn-handler.go"
           grep -q WHN_POLL "$RUNNER_TEMP/whn-handler.go"
           printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
       - name: Compile shared History fixtures
