@@ -1,7 +1,50 @@
 use super::*;
 use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowTaskCompletedEventAttributes, WorkflowTaskStartedEventAttributes,
+};
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
+
+fn root_layout(status: WorkflowExecutionStatus, last: i64, fork: bool) -> Result<&'static [usize]> {
+    use WorkflowExecutionStatus::{Completed, Failed, Terminated};
+    match (status, last, fork) {
+        (Terminated, 3, _) => Ok(&[2, 1]),
+        (Completed | Failed, 5, false) => Ok(&[2, 1, 2]),
+        (Completed | Failed, 8, false) => Ok(&[2, 1, 2, 1, 2]),
+        _ => Err(Error::NotPorted("unsupported remote snapshot close")),
+    }
+}
+
+fn matches_root_event(event: &HistoryEvent, status: WorkflowExecutionStatus, last: i64) -> Result<bool> {
+    let id = event.event_id;
+    let kind = event.event_type();
+    if id == last {
+        return Ok(match (status, kind) {
+            (WorkflowExecutionStatus::Terminated, EventType::WorkflowExecutionTerminated) => true,
+            (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
+                let close = WorkflowExecutionCompletedEventAttributes::of(event)?;
+                close.workflow_task_completed_event_id == id - 1 && close.new_execution_run_id.is_empty()
+            }
+            (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
+                let close = WorkflowExecutionFailedEventAttributes::of(event)?;
+                close.workflow_task_completed_event_id == id - 1 && close.new_execution_run_id.is_empty()
+            }
+            _ => false,
+        });
+    }
+    Ok(match (id, kind) {
+        (1, EventType::WorkflowExecutionStarted) | (2 | 5, EventType::WorkflowTaskScheduled) => true,
+        (3 | 6, EventType::WorkflowTaskStarted) => {
+            WorkflowTaskStartedEventAttributes::of(event)?.scheduled_event_id == id - 1
+        }
+        (4 | 7, EventType::WorkflowTaskCompleted) => {
+            let done = WorkflowTaskCompletedEventAttributes::of(event)?;
+            done.scheduled_event_id == id - 2 && done.started_event_id == id - 1
+        }
+        _ => false,
+    })
+}
 
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
@@ -15,6 +58,7 @@ impl WorkflowApi {
         let execution = snapshot.execution_state.as_ref().expect("validated");
         let history = current(info)?.clone();
         let last = version_history::last_item(&history)?;
+        let layout = root_layout(execution.status(), last.event_id, fork)?;
         let shard = self.shard()?;
         let services = shard.services();
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
@@ -55,9 +99,7 @@ impl WorkflowApi {
             || !snapshot.signal_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
-            || execution.status() != WorkflowExecutionStatus::Terminated
-            || snapshot.next_event_id != 4
-            || last.event_id != 3
+            || snapshot.next_event_id != last.event_id + 1
             || history.items.len() != if fork { 2 } else { 1 }
         {
             return Err(Error::NotPorted(
@@ -120,19 +162,14 @@ impl WorkflowApi {
             }
             for blob in page.history_batches {
                 let batch = deserialize_stored_events(&blob.try_into()?)?;
-                if batch.is_empty() {
-                    return Err(Error::unavailable("empty snapshot history batch"));
+                if layout.get(batches.len()) != Some(&batch.len()) {
+                    return Err(Error::unavailable("unexpected snapshot batch boundary"));
                 }
                 for event in &batch {
                     if event.event_id != expected
                         || expected > last.event_id
                         || event.version != version_history::event_version(&history, expected)?
-                        || event.event_type()
-                            != [
-                                EventType::WorkflowExecutionStarted,
-                                EventType::WorkflowTaskScheduled,
-                                EventType::WorkflowExecutionTerminated,
-                            ][(expected - 1) as usize]
+                        || !matches_root_event(event, execution.status(), last.event_id)?
                     {
                         return Err(Error::unavailable("unexpected snapshot event sequence"));
                     }
@@ -145,7 +182,7 @@ impl WorkflowApi {
                 break;
             }
         }
-        if expected != snapshot.next_event_id || batches.len() != 2 || batches[0].len() != 2 {
+        if expected != snapshot.next_event_id || batches.len() != layout.len() {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
