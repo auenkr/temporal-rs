@@ -63,8 +63,12 @@ persists the create and loads via `any_run` for timer processing. The timer
 serializer preserves the archetype. Neither the same-owner public comparison
 nor the direct mutable-state controls prove a cold owner can consume it.
 
-Separate `t3/history-schedule-to-start-swap` fixture, run `52132288405`
-running at `4b46fc9e4` (empty trigger over `be282aa64`): keep Go
+Both jobs of `52132288405` at `4b46fc9e4` failed compiling the fixture:
+the expiry duration `wait` collided with the fresh poll context. Rename
+only the duration to `expiryWait`; no assertion or time limit changed.
+Neither direction reached the comparison in that run.
+
+Separate `t3/history-schedule-to-start-swap` fixture: keep Go
 peers alive, stop only History while Scheduled, and decode the root logical
 timer and the matching physical `TimerTaskInfo` from PostgreSQL while stopped.
 Require exactly one stamp-one pickup timer and one corresponding activity
@@ -99,6 +103,6 @@ This is same-database restart, not passive replication or promotion.
    pickup swap marker on both flags. Keep the terminal marker for both.
    Omit branch triggers `5a2a1d1f2` and `4b46fc9e4` from integration.
 
-Hold integration until both directions of `52132288405` are verified.
+Hold integration until both directions of the corrected swap are verified.
 Neither isolated run is evidence for the merged heartbeat + pickup tree;
 recheck the combined tree separately before claiming integration parity.

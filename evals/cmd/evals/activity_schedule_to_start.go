@@ -62,16 +62,16 @@ func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error 
 		return fmt.Errorf("initial state=%s attempt=%d: %v", info.GetRunState(), info.GetAttempt(), err)
 	}
 	due := info.ScheduleTime.AsTime().Add(window)
-	wait := 25 * time.Second
+	expiryWait := 25 * time.Second
 	if swap {
 		if err := swapWaitingActivity(ctx, cell, query, due, window); err != nil {
 			return err
 		}
-		wait += time.Until(due)
+		expiryWait += time.Until(due)
 	}
 	want := &failure.Failure{Message: "activity ScheduleToStart timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_SCHEDULE_TO_START}}}
 	var terminal *wf.DescribeActivityExecutionResponse
-	if err := awaitRestoreFor(ctx, wait, "unclaimed activity expired", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, expiryWait, "unclaimed activity expired", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, query)
 		state := resp.GetInfo()
 		if err != nil || state.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || state.GetRunState() != enums.PENDING_ACTIVITY_STATE_UNSPECIFIED || state.GetAttempt() != 1 || state.GetRunId() != start.RunId || state.GetCloseTime().AsTime().Before(due.Add(-time.Millisecond)) || state.GetLastStartedTime() != nil || state.GetLastAttemptCompleteTime() != nil || state.GetLastFailure() != nil || state.GetNextAttemptScheduleTime() != nil || state.GetCurrentRetryInterval() != nil || resp.GetOutcome().GetRetryState() != enums.RETRY_STATE_TIMEOUT || !proto.Equal(resp.GetOutcome().GetFailure(), want) {
