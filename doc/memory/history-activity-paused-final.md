@@ -64,5 +64,8 @@ delivered attempt and final history. Compare Go and Rust records unmodified,
 then compare default and enabled per implementation ignoring only the checked
 stamp suffix. No retention or retry-exhaustion difference is expected. This
 is a source prediction, not evidence from the earlier stamp-only run.
-CI remains deferred pending `52067981836`; reconcile parent findings before
-triggering this branch, not the earlier three-pair branch as well.
+Parent run `52067981836` passed on `aa9f98c38042f373a3bad8707545b7f84d5363e9`
+per coordinator. No parent correction is required. This documentation push
+releases the four-pair job on the combined branch only, with unchanged code
+and controls from `2ffa36fd273cf063f50bea37241eb53bead13244`. The new result
+must be matched to the documentation push SHA, not the skipped code commit.

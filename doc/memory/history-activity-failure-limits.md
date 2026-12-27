@@ -22,6 +22,9 @@ limits. Input sizes are checked before sending. Compare every pending retry's
 attempt and complete failure proto to pinned Go helpers in database mutable
 state, then repeat under a fresh Go owner. Require 28 ordered records per leg.
 
-Actions result pending: artifact `history-activity-failure-limits`. This checks
+Coordinator confirmed Actions run `52067981836` passed at
+`aa9f98c38042f373a3bad8707545b7f84d5363e9` (artifact
+`history-activity-failure-limits`). This validates the original namespace
+boundary pair only, not the subsequent four-pair integration. This checks
 retention, not log counts, throttling, metrics, negative config values, live
 reload, replacement of a previous attempt's failure or the default 4 MiB edge.
