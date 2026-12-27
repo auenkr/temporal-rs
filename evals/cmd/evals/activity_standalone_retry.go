@@ -150,9 +150,15 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	quiet, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
-	extra, err := client.PollActivityTaskQueue(quiet, poll)
-	if len(extra.GetTaskToken()) != 0 || status.Code(err) != codes.DeadlineExceeded {
-		return fmt.Errorf("duplicate poll: %v %v", extra, err)
+	for quiet.Err() == nil {
+		extra, err := client.PollActivityTaskQueue(quiet, poll)
+		if len(extra.GetTaskToken()) != 0 || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
+			return fmt.Errorf("duplicate poll: %v %v", extra, err)
+		}
+	}
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil || rows != after {
+		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
 	}
 	fmt.Printf("retry %s started=%s stamp=2 exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime())
 	return nil
