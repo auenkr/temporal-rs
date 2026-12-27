@@ -1,0 +1,12 @@
+# Worker-visible overdue retry acceptance
+
+Source review at `661d572e` with Go `6f1263af`. Run 52071563936 leaves the retry unpolled. It cannot determine whether a worker could receive attempt two after the original ScheduleToClose deadline. No observed implementation divergence or reason to change production code yet.
+
+For an ordinary unversioned activity, a late start is possible by inspection, not guaranteed:
+
+- Go `service/history/timer_queue_active_task_executor.go:615` and Rust `engine/activity.rs:87` pass the activity's ScheduleToStart duration. Go Matching `service/matching/matching_engine.go:1027` computes expiry from **add time**, not first schedule time. In this fixture the retry can therefore have a fresh 48-second Matching lifetime even after the 50-second overall deadline.
+- Matching calls RecordActivityTaskStarted before returning work (`matching_engine.go:1465,1573`). Go `service/history/api/recordactivitytaskstarted/api.go:127` and Rust `engine/activity.rs:181` check pending state, duplicate starts and stamp, but neither independently rejects this start by original wall-clock deadline. If timeout already removed the activity, Matching drops NotFound. If start commits first, the timeout can still commit before the worker receives its token. Enqueue order alone distinguishes neither case.
+
+The missing observation is a raw public PollActivityTaskQueue response on the isolated queue with nonempty token, matching workflow/run/activity, attempt 2 and **server StartedTime after first schedule + budget**. A late response timestamp alone is insufficient. Correlate with attempt-2 ActivityTaskStarted and terminal timeout after Go takeover; retry starts can be transient until timeout (`mutable_state_impl.go:5121`). A persisted start without a returned token is not proof of worker delivery. A token does not establish that completion would be accepted.
+
+For a future paired probe, arm a poll while History is down and keep it live through restart. Record delivery and durable start independently, without completing the activity. Treat poll cancellation, transport loss or a single empty poll as inconclusive for rejection. Compare each outcome against its own terminal history, not identical race winners across implementations. A deterministic acceptance comparison would require controlling the timeout commit relative to start on both sides; the current fixture has no such barrier.
