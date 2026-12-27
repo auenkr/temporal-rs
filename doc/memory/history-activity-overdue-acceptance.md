@@ -9,7 +9,9 @@ For an ordinary unversioned activity, a late start is possible by inspection, no
 
 The missing observation is a raw public PollActivityTaskQueue response on the isolated queue with nonempty token, matching workflow/run/activity, attempt 2 and **server StartedTime after first schedule + budget**. A late response timestamp alone is insufficient. Correlate with attempt-2 ActivityTaskStarted and terminal timeout after Go takeover; retry starts can be transient until timeout (`mutable_state_impl.go:5121`). A persisted start without a returned token is not proof of worker delivery. A token does not establish that completion would be accepted.
 
-## Isolated `overdue_poll` pair (prepared, not run)
+## Isolated `overdue_poll` pair
+
+Coordinator confirmed original expiration control run `52070429641` passed at `3dd7270e5e54da359feb993cddeccfe076e3c666`. Combined run `52071563936` was running when the isolated comparison was submitted from `ffd6dafc714a346b1fc5e00a18ccc4a49d6e2031`. Neither control establishes public delivery. Report the isolated job status and each side's observed outcome separately; both observations are pending.
 
 Reuse the stopped-History persistence checks. With one Matching read/write partition on both sides, register a distinct public poller after both deadlines and require its identity in DescribeTaskQueue before restarting the original binary. Repoll empty responses and allow three seconds after terminal history for an in-flight response. Unexpected poll errors fail the observation. Do not heartbeat or complete the attempt.
 
