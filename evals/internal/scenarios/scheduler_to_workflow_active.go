@@ -363,6 +363,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 					return fmt.Errorf("periodic action changed: %v", action)
 				}
 			}
+		}
 		return equal("periodic action count", matches, 1)
 	}); err != nil {
 		return err
