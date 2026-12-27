@@ -2,10 +2,12 @@
 """Map every HistoryService RPC to the runtime path that serves it.
 
 Verifies the handler claim: explicit `async fn` impls versus the `workflow_methods!`
-macro entries. Follows each handler's `api.<method>(` call into the WorkflowApi
-impls and classifies the target as implemented, default body, unsupported, or
-missing. Structure is read from Rust text with strings and comments masked and braces
-matched. Runs only on a disposable Actions runner.
+macro entries. Follows each handler's `api.<method>(` call into the workflow API impls.
+Each body's unsupported markers are split into direct (unconditional, depth of the
+body) and conditional (nested under a branch). The engine-not-configured guard is
+excluded because it is a runtime wiring check, not a missing feature. Structure is read
+from Rust text with strings and comments masked and braces matched. Runs only on a
+disposable Actions runner.
 """
 import argparse
 import csv
@@ -15,8 +17,11 @@ from pathlib import Path
 
 PROTO = 'go/proto/internal/temporal/server/api/historyservice/v1/service.proto'
 HANDLER = 'rust/crates/temporal-history/src/handler.rs'
-MARKER = re.compile(r'notported|not ported|unimplemented|not implemented|todo!|unreachable!', re.I)
+MARKER = re.compile(r'NotPorted|not ported|unimplemented|NOT_IMPLEMENTED|not implemented|todo!|unreachable!',
+                    re.I)
+GUARD = 'workflow engine not configured'
 TEST_PARTS = ('/tests', 'tests.rs', '/examples/', '/benches/', 'testing.rs', '/mock')
+NON_TYPES = {'Option', 'Arc', 'Box', 'Result', 'Send', 'Sync', 'Self', 'Rc', 'Pin', 'Vec', 'Ref', 'RefMut'}
 CLAIM = {'explicit': 41, 'macro': 38}
 
 
@@ -111,8 +116,23 @@ def fn_extent(masked, start):
     raise ValueError(('no fn extent', start))
 
 
+def markers_in(text, depth, o, c):
+    """Unsupported markers in a body: (direct at body depth, conditional nested deeper)."""
+    base = depth[o + 1]
+    direct, conditional = [], []
+    for m in MARKER.finditer(text[o:c + 1]):
+        pos = o + m.start()
+        start = text.rfind('\n', 0, pos) + 1
+        end = text.find('\n', pos)
+        line = ' '.join(text[start:len(text) if end < 0 else end].split())
+        if GUARD in line:
+            continue
+        (direct if depth[pos] == base else conditional).append(line[:140])
+    return direct, conditional
+
+
 def members(text, masked, depth, open_idx, close_idx):
-    """Direct fn members of a block: name, has_body, body text (raw), body calls."""
+    """Direct fn members of a block with their body facts."""
     base = depth[open_idx + 1]
     found = []
     for m in re.finditer(r'\bfn\s+(\w+)', masked[open_idx + 1:close_idx]):
@@ -121,16 +141,13 @@ def members(text, masked, depth, open_idx, close_idx):
             continue
         extent = fn_extent(masked, open_idx + 1 + m.end())
         if extent is None:
-            found.append({'name': m.group(1), 'body': False, 'markers': [], 'calls': set()})
+            found.append({'name': m.group(1), 'body': False, 'direct': [], 'conditional': [],
+                          'calls': set(), 'delegates': False})
             continue
         o, c = extent
-        raw = text[o:c + 1]
-        markers = []
-        for line in raw.splitlines():
-            if MARKER.search(line):
-                markers.append(' '.join(line.split())[:140])
-        calls = set(re.findall(r'\bapi\.(\w+)\(', masked[o:c + 1]))
-        found.append({'name': m.group(1), 'body': True, 'markers': markers, 'calls': calls,
+        direct, conditional = markers_in(text, depth, o, c)
+        found.append({'name': m.group(1), 'body': True, 'direct': direct, 'conditional': conditional,
+                      'calls': set(re.findall(r'\bapi\.(\w+)\(', masked[o:c + 1])),
                       'delegates': bool(re.search(r'\bengine\b|\bapi\.', masked[o:c + 1]))})
     return found
 
@@ -169,7 +186,6 @@ def handler_structure(root):
     require(len(impls) == 1, ('handler impl count', len(impls)))
     o, c = impls[0]
     explicit = [m for m in members(text, masked, depth, o, c) if m['body']]
-    # Confirm the macro body really forwards every entry through api.$method(input).
     macro_defs = list(block_after(masked, r'macro_rules!\s+workflow_methods\b'))
     require(len(macro_defs) == 1, 'macro definition count')
     mo, mc = macro_defs[0]
@@ -179,10 +195,10 @@ def handler_structure(root):
     io, ic = invocation[0]
     entries = re.findall(r'^\s*([a-z][a-z0-9_]*)\s+[A-Za-z0-9]+Request\s+[A-Za-z0-9]+Response',
                          masked[io:ic], re.M)
-    return {'explicit': explicit, 'macro': entries, 'macro_generic': generic, 'text': text, 'masked': masked}
+    return {'explicit': explicit, 'macro': entries, 'macro_generic': generic}
 
 
-NON_TYPES = {'Option', 'Arc', 'Box', 'Result', 'Send', 'Sync', 'Self', 'Rc', 'Pin', 'Vec', 'Ref', 'RefMut'}
+NON_TYPES_SET = NON_TYPES
 
 
 def workflow_api(root):
@@ -201,13 +217,13 @@ def workflow_api(root):
     dyn = re.search(r'dyn\s+(\w+)', ret)
     if dyn:
         return 'trait', dyn.group(1), all_hits
-    names = [n for n in re.findall(r'\b([A-Z]\w*)\b', ret) if n not in NON_TYPES]
+    names = [n for n in re.findall(r'\b([A-Z]\w*)\b', ret) if n not in NON_TYPES_SET]
     require(names, ('cannot read workflows() return type', sig))
     return 'type', names[0], all_hits
 
 
 def api_index(root, kind, name):
-    """Map method name -> impl definitions, plus trait declarations and defaults when kind is trait."""
+    """Method name -> impl definitions, plus trait declarations and defaults for dyn traits."""
     index = {}
     trait_defs = []
     for rel, text in rust_files(root):
@@ -220,84 +236,93 @@ def api_index(root, kind, name):
                 trait_defs.append((rel, members(text, masked, depth, o, c)))
         for o, c in block_after(masked, rf'\bimpl\b[^;{{]*\b{name}\b[^;{{]*'):
             for m in members(text, masked, depth, o, c):
-                index.setdefault(m['name'], []).append(
-                    {'file': rel, 'body': m['body'], 'markers': m['markers']})
-    if kind == 'trait':
-        require(trait_defs, ('trait not found', name))
-    else:
-        require(index, ('no impl block for type', name))
+                index.setdefault(m['name'], []).append({'file': rel, **m})
+    require(trait_defs or kind == 'type', ('trait not found', name))
+    require(index, ('no impl found for workflow API', name))
     trait_members = {}
     for rel, members_list in trait_defs:
         for m in members_list:
-            trait_members.setdefault(m['name'], []).append(
-                {'file': rel, 'body': m['body'], 'markers': m['markers']})
+            trait_members.setdefault(m['name'], []).append({'file': rel, **m})
     return index, trait_members
 
 
 def status_of(name, index, trait_members):
-    impls = index.get(name, [])
-    if any(d['body'] and not d['markers'] for d in impls):
-        return 'implemented', [d['file'] for d in impls if d['body'] and not d['markers']], []
-    if any(d['body'] and d['markers'] for d in impls):
-        bad = [d for d in impls if d['body'] and d['markers']]
-        return 'unsupported', [d['file'] for d in bad], bad[0]['markers'][:2]
-    defaults = trait_members.get(name, [])
-    if any(d['body'] and not d['markers'] for d in defaults):
-        return 'default-body', [d['file'] for d in defaults if d['body']], []
-    if any(d['body'] for d in defaults):
-        bad = [d for d in defaults if d['body']]
-        return 'unsupported-default', [d['file'] for d in bad], bad[0]['markers'][:2]
-    if defaults or impls:
-        return 'declared-only', [d['file'] for d in defaults + impls], []
+    """Return (status, files, marker snippets) for a workflow API method name."""
+    def summarize(entries, clean_word, cond_word, direct_word):
+        clean = [d for d in entries if d['body'] and not d['direct'] and not d['conditional']]
+        cond = [d for d in entries if d['body'] and not d['direct'] and d['conditional']]
+        direct = [d for d in entries if d['body'] and d['direct']]
+        if clean:
+            return clean_word, [d['file'] for d in clean], []
+        if cond:
+            return cond_word, [d['file'] for d in cond], cond[0]['conditional'][:2]
+        if direct:
+            return direct_word, [d['file'] for d in direct], direct[0]['direct'][:2]
+        return None
+
+    impl = summarize(index.get(name, []), 'implemented', 'implemented-conditional-unsupported',
+                     'unsupported')
+    if impl:
+        return impl
+    default = summarize(trait_members.get(name, []), 'default-body', 'default-conditional-unsupported',
+                        'unsupported-default')
+    if default:
+        return default
+    if trait_members.get(name) or index.get(name):
+        files = [d['file'] for d in trait_members.get(name, []) + index.get(name, [])]
+        return 'declared-only', files, []
     return 'missing', [], []
 
 
 def build(root):
     rpcs = proto_rpcs(root)
     handler = handler_structure(root)
-    kind, trait, hits = workflow_api(root)
-    index, trait_members = api_index(root, kind, trait)
+    require(handler['macro_generic'], 'macro body no longer forwards through api.$method(input)')
+    api_kind, api_name, hits = workflow_api(root)
+    index, trait_members = api_index(root, api_kind, api_name)
 
     explicit = {m['name']: m for m in handler['explicit']}
     macro = set(handler['macro'])
-    require(handler['macro_generic'], 'macro body no longer forwards through api.$method(input)')
-    require(not set(explicit) & {camel_to_snake(r) for r in rpcs if camel_to_snake(r) in macro},
-            'name in both explicit and macro')
-
     rows = []
     for rpc in rpcs:
         snake = camel_to_snake(rpc)
         if snake in explicit:
-            kind = 'explicit'
+            handler_kind = 'explicit'
             h = explicit[snake]
             targets = sorted(h['calls'])
-            handler_markers = h['markers']
+            handler_direct = h['direct']
+            handler_conditional = h['conditional']
             delegates = h['delegates']
         else:
             require(snake in macro, ('RPC not in handler', rpc))
-            kind = 'macro'
+            handler_kind = 'macro'
             targets = [snake]
-            handler_markers = []
+            handler_direct, handler_conditional = [], []
             delegates = True
-        if handler_markers:
-            verdict, files, snippet = 'handler-unsupported', [], handler_markers[:2]
+        if handler_direct:
+            verdict, files, snippets = 'handler-unsupported', [], handler_direct[:2]
         elif not targets:
-            verdict, files, snippet = 'handler-local', [], []
+            verdict, files, snippets = 'handler-local', [], []
         else:
             statuses = {t: status_of(t, index, trait_members) for t in targets}
-            if all(s[0] in ('implemented', 'default-body') for s in statuses.values()):
-                verdict = 'implemented' if all(s[0] == 'implemented' for s in statuses.values()) else 'default-body'
+            states = [s[0] for s in statuses.values()]
+            if all(s in ('implemented', 'default-body') for s in states):
+                verdict = 'implemented' if all(s == 'implemented' for s in states) else 'default-body'
+            elif all(s.startswith(('implemented-conditional', 'default-conditional')) or s in (
+                    'implemented', 'default-body') for s in states):
+                verdict = 'implemented-conditional-unsupported'
             else:
-                worst = [f'{t}:{s[0]}' for t, s in statuses.items() if s[0] not in ('implemented', 'default-body')]
-                verdict = 'api-' + worst[0].split(':')[1]
+                bad = [s for s in states if s not in ('implemented', 'default-body')
+                       and not s.endswith('conditional-unsupported')]
+                verdict = 'api-' + (bad[0] if bad else 'conditional')
             files = sorted({f for s in statuses.values() for f in s[1]})
-            snippet = [marker for _t, st in statuses.items() for marker in st[2]][:2]
-        rows.append({'rpc': rpc, 'snake': snake, 'handler_kind': kind,
+            snippets = [m for s in statuses.values() for m in s[2]][:2]
+        rows.append({'rpc': rpc, 'snake': snake, 'handler_kind': handler_kind,
                      'handler_delegates': str(delegates), 'api_targets': ';'.join(targets),
-                     'handler_markers': ' | '.join(handler_markers[:2]), 'verdict': verdict,
-                     'api_files': ';'.join(files)[:400],
-                     'api_markers': ' | '.join(snippet)[:300]})
-    return rpcs, rows, handler, f'{kind}:{trait}', hits
+                     'handler_conditional': ' | '.join(handler_conditional[:2])[:200],
+                     'verdict': verdict, 'api_files': ';'.join(files)[:400],
+                     'api_markers': ' | '.join(snippets)[:300]})
+    return rpcs, rows, handler, f'{api_kind}:{api_name}', hits
 
 
 def main():
@@ -307,7 +332,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    rpcs, rows, handler, trait, hits = build(args.repo)
+    rpcs, rows, handler, api, hits = build(args.repo)
     counts = {'explicit': sum(r['handler_kind'] == 'explicit' for r in rows),
               'macro': sum(r['handler_kind'] == 'macro' for r in rows)}
     require(counts['explicit'] + counts['macro'] == 79, counts)
@@ -324,7 +349,7 @@ def main():
         'rpc_count': len(rpcs), 'explicit_count': counts['explicit'], 'macro_count': counts['macro'],
         'claim': CLAIM, 'claim_matches': counts == CLAIM,
         'macro_generic_forwarding_verified': handler['macro_generic'],
-        'workflow_api': trait, 'workflows_accessors_all_files': hits,
+        'workflow_api': api, 'workflows_accessors_all_files': hits,
         'verdicts': verdicts,
     }
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
