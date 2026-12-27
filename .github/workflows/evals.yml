@@ -3,6 +3,19 @@ name: Evals
 
 on:
   workflow_call:
+    inputs:
+      scenario:
+        type: string
+      frontend:
+        type: string
+      history:
+        type: string
+      matching:
+        type: string
+      worker:
+        type: string
+      iterations:
+        type: string
   workflow_dispatch:
     inputs:
       history_trace:

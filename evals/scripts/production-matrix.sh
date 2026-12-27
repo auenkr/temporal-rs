@@ -96,6 +96,13 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == history_activity_by_id ]]; then
+  run_candidate rust_history history
+  for label in baseline rust_history; do
+    jq -e '.status == "passed" and (.scenarios | map(.name)) == ["history_activity_by_id"]' "$RESULTS/$label.json"
+  done
+  exit 0
+fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
