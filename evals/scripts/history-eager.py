@@ -7,7 +7,7 @@ import sys
 
 results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
-controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error"]
+controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error", "eager-paused"]
 expected.update(controls)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
@@ -61,4 +61,4 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
     for mode in ('denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
-    print(side, 'verified six inline grants, five fallback starts and eleven completions')
+    print(side, 'verified six inline grants, six fallback starts and twelve completions')

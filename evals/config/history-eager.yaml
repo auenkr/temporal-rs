@@ -1,3 +1,7 @@
+frontend.WorkflowPauseEnabled:
+  - value: true
+    constraints:
+      namespace: eager-paused
 history.transferProcessorUpdateAckInterval:
   - value: 10s
 system.enableActivityEagerExecution:
