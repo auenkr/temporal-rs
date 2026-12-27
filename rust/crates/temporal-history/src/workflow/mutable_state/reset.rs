@@ -118,7 +118,7 @@ impl MutableState {
         self.refresh_tasks(events, false).await
     }
 
-    fn provide_own_namespace(&mut self) -> Result<()> {
+    pub(crate) fn provide_own_namespace(&mut self) -> Result<()> {
         let namespace = Arc::clone(&self.namespace);
         let key = NamespaceKey::Id(namespace.id().to_owned());
         self.provide_namespace(key, Ok(namespace))
@@ -423,10 +423,8 @@ impl MutableState {
         let now = self.now();
         let info = &mut *self.execution_info;
         info.state_transition_count = old.state_transition_count - 1;
-        info.execution_stats.get_or_insert_default().storage_usage = old
-            .execution_stats
-            .as_ref()
-            .and_then(|s| s.storage_usage);
+        info.execution_stats.get_or_insert_default().storage_usage =
+            old.execution_stats.as_ref().and_then(|s| s.storage_usage);
         info.mutable_state_rebuild_time = Some(crate::time::to_proto_timestamp(now));
         Ok(())
     }

@@ -68,6 +68,8 @@ impl WorkflowApi {
             &locked.run_id,
             start,
         );
+        // Applying a close event resolves retention before the first snapshot.
+        run.provide_own_namespace()?;
         let (size, payloads, txn) = read_replay(
             shard.as_ref(),
             &mut run,
