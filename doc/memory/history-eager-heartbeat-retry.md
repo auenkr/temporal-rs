@@ -14,4 +14,16 @@ checkpoint details to the retry delivery separately from the last failure
 Reject the old inline token while attempt two is live and reject duplicate
 completion. Require one linked completion, no other terminal activity event,
 the workflow result and removal of the activity row. Unlike inline-only
-controls this case expects Matching delivery. Actions results pending.
+controls this case expects Matching delivery.
+
+Actions `52178190275` at `4aa92a7323308a4f88bb91853ebc6d946559af04`
+passed job `161349132881`, artifact `18003812736`. Go→Go, Rust→Go and
+Go→Rust each logged `recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1`
+exactly once. All three recovered before the deadline and delivered the
+saved checkpoint on attempt two. Only that attempt completed. No production
+change was needed. This run did not exercise Rust→Rust, lost grants or
+cancellation, and does not establish exact timer firing latency.
+
+M2: pick `4aa92a732` after `3bba3810c` or equivalent. Preserve the distinct
+completion, cancellation and retry selectors and their marker checks in
+the shared workflow. Only the retry selector ran at this revision.
