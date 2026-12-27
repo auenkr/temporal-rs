@@ -65,7 +65,7 @@ func (probe *childCloseProbe) run(ctx context.Context, env *Env, ns string, pare
 	}
 	req := &h.RecordChildExecutionCompletedRequest{
 		NamespaceId: ns, ParentExecution: &commonpb.WorkflowExecution{WorkflowId: parent.GetID(), RunId: parent.GetRunID()},
-		ChildExecution: &commonpb.WorkflowExecution{WorkflowId: child.GetID(), RunId: child.GetRunID()},
+		ChildExecution:    &commonpb.WorkflowExecution{WorkflowId: child.GetID(), RunId: child.GetRunID()},
 		ParentInitiatedId: info.ParentInitiatedId, ParentInitiatedVersion: info.ParentInitiatedVersion,
 		ChildFirstExecutionRunId: child.GetRunID(), Clock: info.ParentClock,
 		CompletionEvent: &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
