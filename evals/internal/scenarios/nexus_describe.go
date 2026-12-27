@@ -54,6 +54,9 @@ func describeSwap(ctx context.Context, client op.NexusOperationServiceClient, na
 	if proto.Unmarshal(desc.LongPollToken, &ref) != nil || ref.NamespaceId != key.ns || ref.BusinessId != key.id || ref.RunId != key.run || !proto.Equal(ref.ExecutionVersionedTransition, row.transition) {
 		return nil, fmt.Errorf("incorrect Describe reference at transition %d", row.transition.TransitionCount)
 	}
+	if info.GetStateTransitionCount() != row.transition.TransitionCount || info.GetStateSizeBytes() <= 0 {
+		return nil, fmt.Errorf("unexpected Describe count=%d size=%d", info.GetStateTransitionCount(), info.GetStateSizeBytes())
+	}
 	ci := info.GetCancellationInfo()
 	if ci.GetAttempt() != 1 || ci.GetState() != enums.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED || ci.GetReason() != cancelReason || ci.GetRequestedTime() == nil || ci.GetLastAttemptCompleteTime() == nil {
 		return nil, fmt.Errorf("missing acknowledged cancellation")

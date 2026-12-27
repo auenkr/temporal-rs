@@ -183,8 +183,6 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if err != nil {
 		return fmt.Errorf("Go control describe: %w", err)
 	}
-	// Approximate memory accounting is local to each loaded History owner.
-	terminal.Info.StateSizeBytes, control.Info.StateSizeBytes = 0, 0
 	if !proto.Equal(terminal, control) {
 		return fmt.Errorf("terminal describe differs from Go after reload: %s", describeDifferences(terminal, control))
 	}

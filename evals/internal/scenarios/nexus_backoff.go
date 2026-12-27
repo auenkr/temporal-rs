@@ -159,6 +159,9 @@ func backoffRound(ctx context.Context, env *Env, from, to, scenario string) erro
 		return fmt.Errorf("expected one HTTP request before takeover")
 	}
 	if cancelPending {
+		if err := describeDelivery(ctx, conn, env.Namespace, q.key, req, due); err != nil {
+			return err
+		}
 		if err := rejectPendingCancel(ctx, env.Namespace, conn, q.key, row, timer, due, from); err != nil {
 			return err
 		}
@@ -210,6 +213,9 @@ func backoffRound(ctx context.Context, env *Env, from, to, scenario string) erro
 	defer fresh.Close()
 	svc = h.NewHistoryServiceClient(fresh)
 	if cancelPending {
+		if err := describeDelivery(ctx, fresh, env.Namespace, q.key, req, due); err != nil {
+			return err
+		}
 		if err := rejectPendingCancel(ctx, env.Namespace, fresh, q.key, row, timer, due, to); err != nil {
 			return err
 		}
@@ -241,6 +247,11 @@ func backoffRound(ctx context.Context, env *Env, from, to, scenario string) erro
 	end, err := q.key.read(ctx)
 	if err != nil {
 		return err
+	}
+	if cancelPending {
+		if err := describeDelivery(ctx, fresh, env.Namespace, q.key, req, time.Time{}); err != nil {
+			return err
+		}
 	}
 	if end.transition.TransitionCount != row.transition.TransitionCount+2 {
 		return fmt.Errorf("unexpected final transition")
@@ -332,6 +343,35 @@ func rejectPendingCancel(ctx context.Context, namespace string, conn grpc.Client
 			return fmt.Errorf("%s pending cancel rowEqual=%t timerEqual=%t due=%s", owner, after.raw == row.raw, physical == timer, due)
 		}
 		fmt.Printf("Nexus pending cancel owner=%s explicit=%t FailedPrecondition operation already completed row=identical timer=identical\n", owner, run != "")
+	}
+	return nil
+}
+
+func describeDelivery(ctx context.Context, conn grpc.ClientConnInterface, namespace string, key nexusSyncKey, req *h.CompleteNexusOperationChasmRequest, due time.Time) error {
+	client := nexuspb.NewNexusOperationServiceClient(conn)
+	for _, include := range []bool{false, true} {
+		response, err := client.DescribeNexusOperation(ctx, &nexuspb.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &workflowservice.DescribeNexusOperationExecutionRequest{
+			Namespace: namespace, OperationId: key.id, IncludeOutcome: include,
+		}})
+		desc := response.GetFrontendResponse()
+		if err != nil || desc.GetRunId() != key.run || desc.GetInfo().GetStatus() != enums.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED || len(desc.GetCompletionCallbacks()) != 1 {
+			return fmt.Errorf("describe delivery: %v", err)
+		}
+		if include && !proto.Equal(desc.GetResult(), req.GetSuccess()) || !include && desc.GetOutcome() != nil {
+			return fmt.Errorf("incorrect outcome projection include=%t", include)
+		}
+		cb := desc.CompletionCallbacks[0]
+		info := cb.GetInfo()
+		if cb.GetTrigger().GetOperationCompleted() == nil || info.GetCallback().GetNexus() == nil || info.GetRegistrationTime() == nil || info.GetLastAttemptCompleteTime() == nil {
+			return fmt.Errorf("missing callback details")
+		}
+		if due.IsZero() {
+			if info.GetState() != enums.CALLBACK_STATE_SUCCEEDED || info.Attempt != 2 || info.NextAttemptScheduleTime != nil {
+				return fmt.Errorf("missing callback success")
+			}
+		} else if info.GetState() != enums.CALLBACK_STATE_BACKING_OFF || info.Attempt != 1 || info.LastAttemptFailure == nil || !info.NextAttemptScheduleTime.AsTime().Equal(due) {
+			return fmt.Errorf("missing callback backoff")
+		}
 	}
 	return nil
 }

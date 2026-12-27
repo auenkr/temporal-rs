@@ -66,7 +66,25 @@ impl MutableState {
         metrics: &Handler,
     ) -> Result<Option<DescribeNexusOperationExecutionResponse>> {
         let transitions = self.execution_info.state_transition_count;
-        let size = self.approximate_persisted_size();
+        // Match a Go reload: standalone operations have no workflow pending maps.
+        // Include each path and the wire framing of ChasmNode and its DataBlob
+        // without cloning the operation's input or result on every long poll.
+        fn field(len: usize) -> usize {
+            1 + prost::length_delimiter_len(len) + len
+        }
+        let mut size = size_of(&self.execution_info, &self.execution_state);
+        for (path, node) in &self.chasm_nodes {
+            size += (path.len() + field(node.metadata.encoded_len())) as i64;
+            if let Some(blob) = &node.data {
+                let encoding = if blob.encoding_type as i32 == 0 { 0 } else { 2 };
+                let data = if blob.data.is_empty() {
+                    0
+                } else {
+                    field(blob.data.len())
+                };
+                size += field(encoding + data) as i64;
+            }
+        }
         let (tree, backend) = self.operation_tree(metrics)?;
         Ok(tree.read::<nexus_operation::Operation, _>(
             &backend,
