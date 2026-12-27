@@ -13,12 +13,13 @@ impl HistoryHandler {
         token: Task,
         input: RecordActivityTaskHeartbeatRequest,
     ) -> Reply<RecordActivityTaskHeartbeatResponse> {
-        let cancel_requested = self.apply_worker_update(
-            token,
-            &input.namespace_id,
-            Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details)),
-        )
-        .await?;
+        let cancel_requested = self
+            .apply_worker_update(
+                token,
+                &input.namespace_id,
+                Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details)),
+            )
+            .await?;
         Ok(Response::new(RecordActivityTaskHeartbeatResponse {
             cancel_requested,
             ..Default::default()

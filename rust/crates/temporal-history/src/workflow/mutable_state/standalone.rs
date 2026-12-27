@@ -354,7 +354,11 @@ impl MutableState {
         }))
     }
 
-    pub(crate) fn apply_standalone(&mut self, token: &Token, update: Update) -> Result<WriteResult> {
+    pub(crate) fn apply_standalone(
+        &mut self,
+        token: &Token,
+        update: Update,
+    ) -> Result<WriteResult> {
         let info = self.standalone_info(false)?;
         let mut root: a::ActivityState = self.activity_data("")?;
         if let Update::RequestCancel(req) = &update
@@ -365,8 +369,10 @@ impl MutableState {
             }
             if root.status() == Phase::CancelRequested {
                 return Err(ServiceError::failed_precondition(format!(
-                    "cancellation already requested with request ID {}", previous.request_id
-                )).into());
+                    "cancellation already requested with request ID {}",
+                    previous.request_id
+                ))
+                .into());
             }
         }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
