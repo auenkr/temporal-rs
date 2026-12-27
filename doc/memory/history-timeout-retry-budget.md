@@ -33,15 +33,21 @@ Info fields, every execution column and every CHASM node column.
 
 ## Confirmed scope
 
-Diagnostic run `52125827056` at `7db68baa4`, Go StartToClose job
-`161181015319`, passed. Both after-stale and after-poll reported exactly
+[Diagnostic run 52125827056](https://github.com/auenkr/temporal-rs/actions/runs/52125827056)
+at `7db68baa4` passed all four jobs. Go StartToClose job `161181015319`
+reported exactly the following both after-stale and after-poll:
 `info=[state_size_bytes:982->1007] outcome=[] sql=[] version=3->3`.
 The 25-byte difference was already present after stale completion; polling
 introduced no further drift. Neither the terminal outcome nor persisted
 execution/CHASM columns changed. Go Heartbeat job `161181015397` reported
 `info=[state_size_bytes:1079->1104] outcome=[] sql=[] version=4->4` at both
 stages. Both Go cases therefore showed only a positive size estimate change,
-not a persisted mutation. Rust diagnostic results remain pending.
+not a persisted mutation. Rust Heartbeat reported `info=[] outcome=[] sql=[]
+version=4->4` and Rust StartToClose `info=[] outcome=[] sql=[] version=3->3`
+at both stages. These are within-owner checks; no absolute size parity is claimed.
+M2 should use `evals/cmd/evals/activity_timeout_budget.go` from `7db68baa4`
+instead of `d008686d6`. The production code is identical at both revisions.
+Keep the caller manual-only; the branch push trigger is verification-only.
 
 At Go `6f1263af4e13f70502187053004d4680d582e043`, `chasm/lib/activity/responses.go:255`
 projects `executionInfo.ApproximateStateSize`; `chasm/context.go:226` obtains
