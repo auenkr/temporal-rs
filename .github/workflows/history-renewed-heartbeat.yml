@@ -1,0 +1,16 @@
+name: Replicated heartbeat renewal before promotion
+on:
+  push:
+    branches: [t3/m1-renewed-heartbeat]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-renewed-heartbeat.yml', '.github/workflows/namespace-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: renewed-heartbeat
+      global_restore: true
+      history_case: activity_failback_promoted_timeout

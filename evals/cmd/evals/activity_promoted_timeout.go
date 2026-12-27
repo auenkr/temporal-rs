@@ -21,12 +21,20 @@ import (
 )
 
 func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name, namespaceID string, held *failoverActivity, promote func() error) error {
-	const interval = 20 * time.Second
+	interval := 20 * time.Second
+	startTimeout := interval
+	var heartbeat *durationpb.Duration
+	renew := os.Getenv("FAILBACK_RENEWED_HEARTBEAT") == "true"
+	if renew {
+		interval = 30 * time.Second
+		startTimeout = 2 * time.Minute
+		heartbeat = durationpb.New(interval)
+	}
 	id := "promote-timeout-" + uuid.NewString()
 	start, err := active.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: held.poll.Identity,
 		ActivityType: &common.ActivityType{Name: "promotion"}, TaskQueue: held.poll.TaskQueue,
-		StartToCloseTimeout: durationpb.New(interval), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+		HeartbeatTimeout: heartbeat, StartToCloseTimeout: durationpb.New(startTimeout), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
 		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 1}, RequestEagerExecution: true,
 	})
 	task := start.GetEagerActivityTask()
@@ -73,6 +81,40 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		return fmt.Errorf("expected one passive pure timer for %s at %s, got %d", run, due, matched)
 	}
 	overdue := os.Getenv("FAILBACK_OVERDUE") == "true"
+	original := due
+	var details *common.Payloads
+	if renew {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(original.Add(-18 * time.Second))):
+		}
+		details = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("renew-" + start.RunId)}}}
+		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: task.TaskToken, Identity: held.poll.Identity, Details: details}); err != nil {
+			return err
+		}
+		query.IncludeHeartbeatDetails = true
+		source, err := active.workflow.DescribeActivityExecution(ctx, query)
+		beat := source.GetInfo().GetLastHeartbeatTime()
+		if err != nil || beat == nil || !beat.AsTime().Before(original) || !proto.Equal(source.GetInfo().GetHeartbeatDetails(), details) {
+			return fmt.Errorf("invalid renewal %v: %v", source, err)
+		}
+		due = beat.AsTime().Add(interval)
+		if err := awaitRestore(ctx, "replicated heartbeat before promotion", func(ctx context.Context) error {
+			desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
+			i := desc.GetInfo()
+			if err != nil || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetLastHeartbeatTime(), beat) || !proto.Equal(i.GetHeartbeatDetails(), details) || desc.GetOutcome() != nil {
+				return fmt.Errorf("invalid replicated renewal %v: %v", desc, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM timer_tasks WHERE data=decode('%s','hex')`, timerHex)); err != nil || count != "1" {
+			return fmt.Errorf("original heartbeat timer count %q: %v", count, err)
+		}
+		fmt.Printf("renewed run=%s original=%s recorded=%s due=%s\n", run, original, beat.AsTime(), due)
+	}
 	if overdue {
 		before := map[*restoreCluster]string{}
 		for _, cell := range []*restoreCluster{active, standby} {
@@ -123,10 +165,28 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	if err := promote(); err != nil {
 		return err
 	}
-	if !overdue && !time.Now().Before(due) {
-		return fmt.Errorf("promotion missed deadline %s", due)
+	if !overdue && !time.Now().Before(original) {
+		return fmt.Errorf("promotion missed deadline %s", original)
 	}
 	want := &failure.Failure{Message: "activity StartToClose timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_START_TO_CLOSE}}}
+	transition := int64(2)
+	if renew {
+		transition = 3
+		want.Message = "activity Heartbeat timeout"
+		want.GetTimeoutFailureInfo().TimeoutType = enums.TIMEOUT_TYPE_HEARTBEAT
+		want.GetTimeoutFailureInfo().LastHeartbeatDetails = details
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(original.Add(5 * time.Second))):
+		}
+		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
+		i := desc.GetInfo()
+		if err != nil || !time.Now().Before(due) || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 1 || !proto.Equal(i.GetHeartbeatDetails(), details) || !i.GetLastHeartbeatTime().AsTime().Add(interval).Equal(due) || i.GetCloseTime() != nil || desc.GetOutcome() != nil {
+			return fmt.Errorf("renewed attempt after stale wake %v: %v", desc, err)
+		}
+		fmt.Printf("renewed attempt still running run=%s after original deadline by %s\n", run, time.Since(original))
+	}
 	check := func(ctx context.Context) error {
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
 		info, outcome := desc.GetInfo(), desc.GetOutcome()
@@ -142,13 +202,13 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 			return err
 		}
 		var metadata persistence.ChasmNodeMetadata
-		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 2 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
+		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 2 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != transition {
 			return fmt.Errorf("wrong timeout owner %v: %v", &metadata, err)
 		}
 		fmt.Printf("promoted timeout run=%s due=%s closed=%s transition=%v retry=%s\n", run, due, info.CloseTime.AsTime(), metadata.LastUpdateVersionedTransition, outcome.RetryState)
 		return nil
 	}
-	if err := awaitRestore(ctx, "promoted StartToClose persisted", check); err != nil || !overdue {
+	if err := awaitRestore(ctx, "promoted timeout persisted", check); err != nil || (!overdue && !renew) {
 		return err
 	}
 	closed, err := standaloneRows(ctx, "global_"+standby.name, run)
@@ -194,7 +254,7 @@ func verifyOverdueCompletion(ctx context.Context, active, standby *restoreCluste
 			return err
 		}
 		var metadata persistence.ChasmNodeMetadata
-		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
+		if err := proto.Unmarshal(data, &metadata); err != nil || metadata.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 || metadata.GetLastUpdateVersionedTransition().GetTransitionCount() != transition {
 			return fmt.Errorf("%s wrong completion owner %v: %v", cell.name, &metadata, err)
 		}
 		rows, err := standaloneRows(ctx, "global_"+cell.name, run)
