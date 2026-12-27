@@ -484,7 +484,7 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
 		// Miss two 15-second ticks with no History process listening.
-		fmt.Printf("History stopped at %s for 31s\n", time.Now().UTC())
+		fmt.Printf("peer-timing %d stopped for 31s\n", time.Now().UnixNano())
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

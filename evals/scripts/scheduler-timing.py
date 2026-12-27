@@ -1,0 +1,77 @@
+"""Fixed sample count, fresh processes and databases, no retry of failed samples."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import traceback
+
+assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['SQL_HOST'] == '127.0.0.1'
+assert os.environ['DYNAMIC_CONFIG'] == 'config/scheduler-create.yaml'
+assert os.environ['HISTORY_TRACE'] == 'true' and os.environ['EVALS_SCENARIO'] == 'scheduler_unlimited'
+root = Path(os.environ['RESULTS'])
+summary = ['|Pair|History|Last refused dial ms|Connected ms|Ready ms|Public create ms|First invoke ms|Channel|Attempts|Strict|',
+           '|---|---|---:|---:|---:|---:|---:|---|---|---|']
+
+
+def sample(pair, folder, side):
+    label = 'baseline' if side == 'go' else 'rust_history'
+    db = f'timing_{pair}_{side}'
+    env = dict(os.environ, RESULTS=str(folder), HISTORY_IMPL=side, FRONTEND_IMPL='go',
+               WORKER_IMPL='go', MATCHING_IMPL='go', SCHEDULER_TIMING='1',
+               DBNAME='temporal_' + db, VISIBILITY_DBNAME='temporal_visibility_' + db)
+    logs = folder / (label + '-logs')
+    console = folder / (side + '.log')
+    with console.open('w') as out:
+        subprocess.run(['bash', 'scripts/setup-evals.sh', env['DBNAME'], env['VISIBILITY_DBNAME']],
+                       env=env, stdout=out, stderr=subprocess.STDOUT, check=True)
+        result = subprocess.run(['../bin/evals', 'run', '-label', label, '-iterations', '1',
+                                 '-out', folder / (label + '.json'), '-logs', logs],
+                                env=env, stdout=out, stderr=subprocess.STDOUT)
+    frontend, = logs.glob('*frontend-go.log')
+    events = sorted((int(t), msg) for path in (console, frontend)
+                    for t, msg in re.findall(r'peer-timing (\d+) (.*)', path.read_text()))
+    print(pair, side, events, flush=True)
+    (folder / (side + '-events.json')).write_text(json.dumps(events, indent=2))
+    launch, = [t for t, msg in events if msg.startswith('launch ')]
+    stop, = [t for t, msg in events if msg.startswith('stopped ')]
+    ready, = [t for t, msg in events if msg.startswith('healthy ')]
+    public, = [t for t, msg in events if msg == 'public-create']
+    connected = min(t for t, msg in events if t >= launch and msg == 'dial <nil>')
+    refused = max(t for t, msg in events if stop - 1_000_000_000 <= t < connected and 'connection refused' in msg)
+    creates = [(t, msg.split()[1:3]) for t, msg in events if msg.endswith('/CreateSchedule')]
+    first, (channel, state) = creates[1]
+    calls = (folder / 'history-peers' / side / 'calls.jsonl').read_text().splitlines()
+    attempts = [row for row in map(json.loads, calls) if row['scenario'] == 'scheduler_unlimited_replay'
+                and row['method'].endswith('/CreateSchedule')]
+    codes = [row['code'] for row in attempts]
+    passed = (result.returncode == 0 and codes == ['OK'] and attempts[0]['peer'] == '127.0.0.1:7234'
+              and channel == creates[0][1][0] and len(creates) == 1 + len(attempts)
+              and launch - stop >= 31_000_000_000 and ready <= public <= first)
+    offsets = '|'.join(f'{(t-launch)/1e6:.3f}' for t in (refused, connected, ready, public, first))
+    summary.append(f'|{pair}|{side}|{offsets}|{state}|{", ".join(codes)}|{"PASS" if passed else "FAIL"}|')
+    print(summary[-1], flush=True)
+    return passed
+
+
+failed = False
+for pair in range(1, 6):
+    folder = root / f'pair-{pair}'
+    folder.mkdir()
+    for side in (('go', 'rust') if pair % 2 else ('rust', 'go')):
+        try:
+            if not sample(pair, folder, side):
+                failed = True
+        except Exception:
+            traceback.print_exc()
+            summary.append(f'|{pair}|{side}| | | | | |incomplete|see artifacts|FAIL|')
+            failed = True
+    # Keep the original strict trace and PID checks in addition to timing.
+    if subprocess.run([sys.executable, 'scripts/history-peers.py', 'report', folder]).returncode:
+        failed = True
+    report = 'Milliseconds from History process launch. Negative times precede launch.\n\n' + '\n'.join(summary) + '\n'
+    (root / 'timing.md').write_text(report)
+with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+    out.write(report)
+sys.exit(int(failed))

@@ -647,6 +647,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
+		if scenario.Name == "scheduler_unlimited_replay" && s.Status != report.Passed && os.Getenv("SCHEDULER_TIMING") == "1" {
+			// The verdict and cleanup attempt are final. Leave processes alive
+			// to observe a late automatic dial without issuing another RPC.
+			time.Sleep(12 * time.Second)
+		}
 		if (s.Name == "history_time_write" || s.Name == "history_options") && s.Status == report.Passed {
 			readBack := writes.ReadBack
 			if s.Name == "history_options" {

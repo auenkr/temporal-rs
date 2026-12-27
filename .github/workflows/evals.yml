@@ -47,7 +47,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, frontend_archive, frontend_nexus, frontend_gateway, frontend_updates, frontend_start, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_polls, matching_poll_restart, matching_combined, matching_coverage, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, history_sync, workflow_activity, update, child_workflow, child_cron_handoff, child_cross, child_cross_disabled, child_versioned, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, scheduler_buffer_one, scheduler_mixed, scheduler_patch, scheduler_public, scheduler_public_trace, scheduler_create, scheduler_restart, scheduler_once, scheduler_unlimited, scheduler_reconnect, scheduler_recurring, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, frontend_archive, frontend_nexus, frontend_gateway, frontend_updates, frontend_start, restarts, restart_frontend, query, workflow_complete, matching_tasks, matching_recovery, matching_stream, matching_force, matching_nexus, matching_nexus_hosts, matching_dispatch, matching_hosts, matching_eviction, matching_polls, matching_poll_restart, matching_combined, matching_coverage, matching_query, matching_replication, build_handoff, build_crash, build_ack, build_redirect, build_forward, build_child, build_fair, build_mysql, build_sql, history_handoff, history_sync, workflow_activity, update, child_workflow, child_cron_handoff, child_cross, child_cross_disabled, child_versioned, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, scheduler_predispatch, scheduler_early, scheduler_ownership, scheduler_concurrent, scheduler_buffer_one, scheduler_mixed, scheduler_patch, scheduler_public, scheduler_public_trace, scheduler_create, scheduler_restart, scheduler_once, scheduler_unlimited, scheduler_reconnect, scheduler_timing, scheduler_recurring, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -167,9 +167,9 @@ jobs:
       ITERATIONS: ${{ inputs.iterations || '10' }}
       MATCHING_SHUTDOWN_CONTROL: ${{ inputs.matching_shutdown_control || 'false' }}
       MATCHING_SDK_REPOLL: ${{ inputs.matching_sdk_repoll || 'false' }}
-      EVALS_SCENARIO: ${{ inputs.scenario == 'scheduler_reconnect' && 'scheduler_unlimited' || matrix.fixture != 'default' && matrix.fixture || inputs.scenario || 'all' }}
+      EVALS_SCENARIO: ${{ (inputs.scenario == 'scheduler_reconnect' || inputs.scenario == 'scheduler_timing') && 'scheduler_unlimited' || matrix.fixture != 'default' && matrix.fixture || inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
-      DYNAMIC_CONFIG: ${{ inputs.scenario == 'scheduler_reconnect' && 'config/scheduler-reconnect.yaml' || (inputs.scenario == 'scheduler_unlimited' || inputs.scenario == 'scheduler_recurring' || inputs.scenario == 'scheduler_once' || inputs.scenario == 'scheduler_create' || inputs.scenario == 'scheduler_restart') && 'config/scheduler-create.yaml' || (inputs.scenario == 'matching_force' || matrix.fixture == 'matching_force') && 'config/matching-force.yaml' || inputs.scenario == 'child_cross' && 'config/child-cross.yaml' || (inputs.scenario == 'scheduler_public' || inputs.scenario == 'scheduler_public_trace') && 'config/scheduler-public.yaml' || inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ inputs.scenario == 'scheduler_reconnect' && 'config/scheduler-reconnect.yaml' || (inputs.scenario == 'scheduler_timing' || inputs.scenario == 'scheduler_unlimited' || inputs.scenario == 'scheduler_recurring' || inputs.scenario == 'scheduler_once' || inputs.scenario == 'scheduler_create' || inputs.scenario == 'scheduler_restart') && 'config/scheduler-create.yaml' || (inputs.scenario == 'matching_force' || matrix.fixture == 'matching_force') && 'config/matching-force.yaml' || inputs.scenario == 'child_cross' && 'config/child-cross.yaml' || (inputs.scenario == 'scheduler_public' || inputs.scenario == 'scheduler_public_trace') && 'config/scheduler-public.yaml' || inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
       EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
       RESULTS: ${{ github.workspace }}/results
     steps:
@@ -202,7 +202,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           overlay=()
-          if [[ "${{ inputs.scenario }}" == scheduler_reconnect ]]; then
+          if [[ "${{ inputs.scenario }}" == scheduler_reconnect || "${{ inputs.scenario }}" == scheduler_timing ]]; then
             [[ "$HISTORY_TRACE" == true ]]
           fi
           if [[ "${{ inputs.matching_trace }}" == true ]]; then
@@ -298,7 +298,7 @@ jobs:
           test -z "$(gofmt -l ../evals/internal/scenarios/scheduler_create.go)"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-chasm/src/scheduler{.rs,/listing.rs,/migration.rs} crates/temporal-history/src/{engine,handler,workflow/mutable_state}/scheduler.rs
       - name: Check active scheduler formatting
-        if: inputs.scenario == 'scheduler_reconnect' || inputs.scenario == 'scheduler_unlimited' || inputs.scenario == 'scheduler_recurring' || inputs.scenario == 'scheduler_once'
+        if: inputs.scenario == 'scheduler_timing' || inputs.scenario == 'scheduler_reconnect' || inputs.scenario == 'scheduler_unlimited' || inputs.scenario == 'scheduler_recurring' || inputs.scenario == 'scheduler_once'
         working-directory: rust
         run: |
           gofmt -d ../evals/internal/scenarios/scheduler_once.go
@@ -370,7 +370,12 @@ jobs:
                         - {Quantile: 0.95, Threshold: 60s}
                       ErrorRatioThreshold: {Threshold: 1.0, BufferSize: 100, WindowSize: 10s}
           YAML
+      - name: Collect five independent default-backoff pairs
+        if: inputs.scenario == 'scheduler_timing'
+        working-directory: evals
+        run: python3 scripts/scheduler-timing.py
       - name: Baseline (all services in Go)
+        if: inputs.scenario != 'scheduler_timing'
         working-directory: evals
         env:
           FRONTEND_IMPL: go
@@ -382,9 +387,11 @@ jobs:
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
       - name: Read production service registry
+        if: inputs.scenario != 'scheduler_timing'
         working-directory: rust
         run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
       - name: Compare individual and combined Rust swaps with the Go baseline
+        if: inputs.scenario != 'scheduler_timing'
         id: selection
         working-directory: evals
         env:
@@ -455,7 +462,7 @@ jobs:
           done
           exit "$failed"
       - name: Show Frontend History reconnects and scheduler channel state
-        if: always() && inputs.history_trace && env.EVALS_SCENARIO == 'scheduler_unlimited'
+        if: always() && inputs.history_trace && inputs.scenario != 'scheduler_timing' && env.EVALS_SCENARIO == 'scheduler_unlimited'
         run: |
           for log in results/{baseline,rust_history}-logs/*frontend-go.log; do
             grep -H 'peer-timing' "$log"

@@ -169,7 +169,9 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		defer w.Stop()
 		replay := func() error {
+			fmt.Printf("peer-timing %d public-create\n", time.Now().UnixNano())
 			_, err := env.Client.WorkflowService().CreateSchedule(ctx, request)
+			fmt.Printf("peer-timing %d public-result %v\n", time.Now().UnixNano(), err)
 			return err
 		}
 		if total > 1 {
