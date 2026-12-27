@@ -243,7 +243,11 @@ impl HistoryHandler {
             };
             use ReplicationTaskType as Kind;
             match (info.task_type(), task.task_type(), task.attributes) {
-                (TaskType::ReplicationHistory, Kind::HistoryV2Task, Some(Attributes::HistoryTaskAttributes(history))) => {
+                (
+                    TaskType::ReplicationHistory,
+                    Kind::HistoryV2Task,
+                    Some(Attributes::HistoryTaskAttributes(history)),
+                ) => {
                     if !matches(&history.namespace_id, &history.workflow_id, &history.run_id) {
                         return Err(mismatch());
                     }
@@ -253,9 +257,16 @@ impl HistoryHandler {
                             .map_err(|err| self.status(err))?;
                     }
                 }
-                (TaskType::ReplicationSyncActivity, Kind::SyncActivityTask, Some(Attributes::SyncActivityTaskAttributes(activity))) => {
-                    if !matches(&activity.namespace_id, &activity.workflow_id, &activity.run_id)
-                        || activity.scheduled_event_id != info.scheduled_event_id
+                (
+                    TaskType::ReplicationSyncActivity,
+                    Kind::SyncActivityTask,
+                    Some(Attributes::SyncActivityTaskAttributes(activity)),
+                ) => {
+                    if !matches(
+                        &activity.namespace_id,
+                        &activity.workflow_id,
+                        &activity.run_id,
+                    ) || activity.scheduled_event_id != info.scheduled_event_id
                         || activity.version != info.version
                     {
                         return Err(mismatch());
@@ -282,11 +293,19 @@ impl HistoryHandler {
                     };
                     match Box::pin(api.sync_activity(request)).await {
                         Ok(()) => {}
-                        Err(Error::Service(err)) if matches!(err.kind(), temporal_common::error::ErrorKind::AlreadyExists) && err.message() == "duplicate task, completing it" => {}
+                        Err(Error::Service(err))
+                            if matches!(
+                                err.kind(),
+                                temporal_common::error::ErrorKind::AlreadyExists
+                            ) && err.message() == "duplicate task, completing it" => {}
                         Err(err) => return Err(self.status(err)),
                     }
                 }
-                (TaskType::ReplicationSyncWorkflowState, Kind::SyncWorkflowStateTask, Some(Attributes::SyncWorkflowStateTaskAttributes(snapshot))) => {
+                (
+                    TaskType::ReplicationSyncWorkflowState,
+                    Kind::SyncWorkflowStateTask,
+                    Some(Attributes::SyncWorkflowStateTaskAttributes(snapshot)),
+                ) => {
                     let state = snapshot.workflow_state.as_ref().ok_or_else(mismatch)?;
                     let execution = state.execution_info.as_ref().ok_or_else(mismatch)?;
                     let run = state.execution_state.as_ref().ok_or_else(mismatch)?;
