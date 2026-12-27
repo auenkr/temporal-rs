@@ -53,8 +53,14 @@ Only the dispatch scenario sets WHN_FAILURE_CONTROLS and the WHN config.
 The shared artifact step retains JSON and traces under the scenario name.
 
 The six-marker check uses the scenario instead of an experimental branch.
-The enabled/capable signal summary occurs three times (normal plus both
-RPC faults), with separate fault markers. Require both owner traces to
+Each owner must emit exactly one of each of 13 success lines (four signal,
+six input, two fault and one recovery). Fault timing is diagnostic only.
+The manual caller requires a successful reusable job and a nonempty exact
+output set only after both literal scenario/owner reports, both traces and
+both fully qualified Rust tests pass. A default deletion run cannot supply it.
+Reload and rollback are Rust-only library checks run once each, not Go RPC
+cases. Their separate traces require the exact named test result. Both owners
+must independently
 show four signal controls, stall and Unavailable, one-shot recovery and six
 input cells. Verify Go peers, fresh PostgreSQL per owner, exact scenario JSON,
 both named Rust regressions and retained traces. Check the combined duration

@@ -1,6 +1,10 @@
 name: History deletion
 on:
   workflow_call:
+    outputs:
+      heartbeat_verified:
+        description: Both heartbeat owner traces and both Rust regressions passed
+        value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
       scenario:
         type: string
@@ -13,6 +17,8 @@ permissions:
   contents: read
 jobs:
   paired:
+    outputs:
+      heartbeat_verified: ${{ steps.heartbeat_regressions.outputs.verified }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
     services:
@@ -55,6 +61,9 @@ jobs:
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: |
           set -euo pipefail
+          test "$EVALS_SCENARIO" = history_heartbeat_dispatch
+          test "$DYNAMIC_CONFIG" = config/history-heartbeat-dispatch.yaml
+          test "$RETEST" != true
           echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
           sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
               -e '/^func (h \*Handler) DispatchNexusTask(/i\ var whnDropped sync.Map' \
@@ -123,32 +132,43 @@ jobs:
             ' "../results/$side.json"
           done
       - name: Require heartbeat delivery, suppression, faults and recovery on both owners
+        id: heartbeat_traces
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: |
           set -euo pipefail
+          test "$WHN_FAILURE_CONTROLS" = 1
+          once() {
+            test "$(grep -Fxc -- "$1" "$trace")" = 1 || { echo "Missing or repeated in $trace: $1"; exit 1; }
+          }
           for side in go rust; do
             trace="results/$side.trace"
-            grep -Fx 'namespace=whn-disabled capable=false sends=0 signals=2 outbound=0' "$trace"
-            grep -Fx 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0' "$trace"
-            grep -Fx 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0' "$trace"
-            test "$(grep -Fxc 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0' "$trace")" = 3
+            jq -e --arg side "$side" '.status == "passed" and .services.history.impl == $side and (.scenarios | map(.name)) == ["history_heartbeat_dispatch"]' "results/$side.json"
+            once 'namespace=whn-disabled capable=false sends=0 signals=2 outbound=0'
+            once 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0'
+            once 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0'
+            once 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0'
             for input in activity child timer; do
-              grep -Fx "input=$input capable=true sends=1 later_signal=0 outbound=0" "$trace"
-              grep -Fx "input=$input capable=false sends=0 later_signal=0 outbound=0" "$trace"
+              once "input=$input capable=true sends=1 later_signal=0 outbound=0"
+              once "input=$input capable=false sends=0 later_signal=0 outbound=0"
             done
-            grep -F 'fault=stall first_signal=' "$trace"
-            grep -F 'fault=unavailable first_signal=' "$trace"
-            grep -Fx 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0' "$trace"
+            once 'fault=stall sends=1 signals=2 outbound=0'
+            once 'fault=unavailable sends=1 signals=2 outbound=0'
+            once 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0'
           done
       - name: Verify heartbeat suppression across reload and rollback
-        if: inputs.scenario == 'history_heartbeat_dispatch'
+        id: heartbeat_regressions
+        if: inputs.scenario == 'history_heartbeat_dispatch' && steps.heartbeat_traces.outcome == 'success'
         working-directory: rust
         run: |
-          set -eo pipefail
-          cargo test --locked -p temporal-history --lib heartbeat_only_for_first_buffered_input_across_reload | tee ../results/reload.trace
-          grep -F 'heartbeat_only_for_first_buffered_input_across_reload ... ok' ../results/reload.trace
-          cargo test --locked -p temporal-history --lib heartbeat_failed_write_rolls_back_before_retry | tee ../results/rollback.trace
-          grep -F 'heartbeat_failed_write_rolls_back_before_retry ... ok' ../results/rollback.trace
+          set -euo pipefail
+          regression() {
+            local name="$1" trace="../results/$2.trace"
+            cargo test --locked -p temporal-history --lib "$name" -- --exact --format pretty --color never | tee "$trace"
+            test "$(grep -Fxc "test $name ... ok" "$trace")" = 1
+          }
+          regression workflow::mutable_state::tests::transaction::heartbeat_only_for_first_buffered_input_across_reload reload
+          regression shard::tests::context::heartbeat_failed_write_rolls_back_before_retry rollback
+          echo 'verified=history_heartbeat_dispatch' >> "$GITHUB_OUTPUT"
       - name: Retest shared History scenarios on one build
         if: env.RETEST == 'true'
         working-directory: evals
