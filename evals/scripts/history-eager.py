@@ -7,6 +7,8 @@ import sys
 
 results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
+controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error"]
+expected.update(controls)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -41,7 +43,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         if method == 'RespondWorkflowTaskCompleted':
             scheduled = row['requests'] or []
             for item in scheduled:
-                assert item['eager'] is True, row
+                assert item['eager'] == (name != 'eager-optout'), row
                 requests.append((name, row['run'], item['id']))
             for grant in row['grants'] or []:
                 assert grant['run'] == row['run'] and grant['id'] in [a['id'] for a in scheduled], row
@@ -51,8 +53,12 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         else:
             completions.append(delivery(name, row))
     print(side, 'requests', requests, 'returned', grants, 'matching', starts, 'completed', completions)
-    assert Counter(key[0] for key in requests) == expected and len(set(requests)) == 6
+    assert Counter(key[0] for key in requests) == expected and len(set(requests)) == sum(expected.values())
     assert Counter(requests) == Counter(key[:3] for key in grants + starts)
     assert Counter(grants + starts) == Counter(completions)
-    print(side, 'verified eager requests', len(requests), 'returned', len(grants),
-          'Matching starts', len(starts), 'completions', len(completions))
+    assert Counter(key[0] for key in starts) == Counter(controls)
+    assert Counter(key[0] for key in grants) == expected - Counter(controls)
+    logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
+    for mode in ('denied', 'malformed', 'error'):
+        assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
+    print(side, 'verified six inline grants, five fallback starts and eleven completions')

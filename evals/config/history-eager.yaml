@@ -1,0 +1,16 @@
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+system.enableActivityEagerExecution:
+  - value: false
+    constraints:
+      namespace: eager-disabled
+system.enableActivityEagerDispatchCheck:
+  - value: true
+    constraints:
+      namespace: eager-denied
+  - value: true
+    constraints:
+      namespace: eager-malformed
+  - value: true
+    constraints:
+      namespace: eager-error

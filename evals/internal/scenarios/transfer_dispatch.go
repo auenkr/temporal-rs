@@ -22,8 +22,27 @@ import (
 // polls their queues until Matching has stored the task, so only a transfer task can have brought it:
 // neither eager execution nor a waiting worker can hide that a dispatch is missing.
 func transferDispatch(ctx context.Context, e *Env) error {
+	return transferActivity(ctx, e, "transfer-act-", false)
+}
+
+func EagerFallbacks() []Scenario {
+	var controls []Scenario
+	for _, name := range []string{"eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error"} {
+		controls = append(controls, Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
+			isolated, err := setupNamespace(ctx, env.Cluster, name, false)
+			if err != nil {
+				return err
+			}
+			defer isolated.Close()
+			return transferActivity(ctx, isolated, name+"-", name != "eager-optout")
+		}})
+	}
+	return controls
+}
+
+func transferActivity(ctx context.Context, e *Env, prefix string, eager bool) error {
 	id := uuid.NewString()
-	workflowQueue, activityQueue := "transfer-wf-"+id, "transfer-act-"+id
+	workflowQueue, activityQueue := "transfer-wf-"+id, prefix+id
 	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:        id,
 		TaskQueue: workflowQueue,
@@ -60,6 +79,7 @@ func transferDispatch(ctx context.Context, e *Env) error {
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
 			ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+                RequestEagerExecution: eager,
 				ActivityId:          "activity",
 				ActivityType:        &commonpb.ActivityType{Name: "transfer"},
 				TaskQueue:           &taskqueuepb.TaskQueue{Name: activityQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},

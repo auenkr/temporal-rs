@@ -75,6 +75,16 @@ def overlay(tmp):
             'status.Convert(err)', 'serviceerror.ToStatus(err)')
     dest.write_text(text + trace)
     replacements = {str(src): str(dest)}
+    if active == "history_eager_peers":
+        handler = root / "go/service/matching/handler.go"
+        source = handler.read_text()
+        anchor = "return h.engine.GrantEagerDispatch(ctx, request)"
+        assert source.count(anchor) == 1
+        source = source.replace("import (", 'import (\n "strings"\n "go.temporal.io/api/serviceerror"', 1)
+        hook = Path(__file__).with_name("history-eager-matching.go.inc").read_text()
+        patched = tmp / "eager-matching.go"
+        patched.write_text(source.replace(anchor, hook + anchor))
+        replacements[str(handler)] = str(patched)
     if active == 'scheduler_catchup':
         frontend = root / 'go/service/frontend/workflow_handler.go'
         handler = frontend.read_text()
