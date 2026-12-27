@@ -1,0 +1,67 @@
+name: History coverage audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [audit/history-coverage-68ee3ba3c]
+    paths: ['.github/workflows/history-coverage-audit.yml', 'evals/history-coverage/**']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: history-coverage-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVIDENCE: ${{ runner.temp }}/evidence
+      OUT: ${{ runner.temp }}/history-coverage
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Guard pinned sources
+        run: |
+          set -euo pipefail
+          pin=68ee3ba3cefa0f70068e454047a03b6a1b0c14d7
+          go_pin=6f1263af4e13f70502187053004d4680d582e043
+          test "$(git rev-parse "$pin^{commit}")" = "$pin"
+          git merge-base --is-ancestor "$pin" HEAD
+          git diff --quiet "$pin" HEAD -- go rust
+          test "$(git ls-tree "$pin" go | awk '{print $3}')" = "$go_pin"
+          test "$(git -C go rev-parse HEAD)" = "$go_pin"
+      - name: Download source-run artifacts
+        run: |
+          set -euo pipefail
+          tail -n +2 evals/history-coverage/sources.csv | python3 -I -c '
+          import csv, sys
+          seen = set()
+          for row in csv.reader(sys.stdin):
+              source, kind, side, run, artifact = row[0], row[1], row[2], row[3], row[4]
+              if kind == "excluded":
+                  continue
+              seen.add((run, artifact))
+          for run, artifact in sorted(seen):
+              print(run, artifact)
+          ' | while read -r run artifact; do
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$artifact" -D "$EVIDENCE/$run/$artifact"
+          done
+      - name: Unit checks
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s evals/history-coverage -p 'test_*.py' -v
+      - name: Audit HistoryService coverage
+        run: |
+          set -euo pipefail
+          python3 -I evals/history-coverage/history_coverage.py --repo "$GITHUB_WORKSPACE" --evidence "$EVIDENCE" --manifest evals/history-coverage/sources.csv --out "$OUT"
+          cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-coverage-report
+          path: ${{ runner.temp }}/history-coverage
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,43 @@
+source,kind,side,run,artifact,path,note
+direct-baseline-242246,calls-direct,go,52051242246,evals,history-baseline/go/calls.jsonl,direct harness all-Go side
+direct-baseline-242246,calls-direct,rust,52051242246,evals,history-baseline/rust/calls.jsonl,direct harness History Rust side
+direct-baseline-242246,control,go,52051242246,evals,baseline.json,pinned all-Go control
+direct-baseline-242246,control,rust,52051242246,evals,rust_history.json,History Rust with Go peers
+direct-baseline-242246,inventory,-,52051242246,evals,history-baseline/inventory.tsv,producer inventory cross-checked against raw rows
+direct-baseline-252090,calls-direct,go,52051252090,evals,history-baseline/go/calls.jsonl,direct harness all-Go side
+direct-baseline-252090,calls-direct,rust,52051252090,evals,history-baseline/rust/calls.jsonl,direct harness History Rust side
+direct-baseline-252090,control,go,52051252090,evals,baseline.json,pinned all-Go control
+direct-baseline-252090,control,rust,52051252090,evals,rust_history.json,History Rust with Go peers
+direct-baseline-255070,calls-direct,go,52051255070,evals,history-baseline/go/calls.jsonl,direct harness all-Go side
+direct-baseline-255070,calls-direct,rust,52051255070,evals,history-baseline/rust/calls.jsonl,direct harness History Rust side
+direct-baseline-255070,control,go,52051255070,evals,baseline.json,pinned all-Go control
+direct-baseline-255070,control,rust,52051255070,evals,rust_history.json,History Rust with Go peers
+direct-dlq-242246,calls-direct,go,52051242246,evals,history-dlq/go/calls.jsonl,legacy DLQ config all-Go side
+direct-dlq-242246,calls-direct,rust,52051242246,evals,history-dlq/rust/calls.jsonl,legacy DLQ config History Rust side
+direct-dlq-242246,control,go,52051242246,evals,dlq_go.json,legacy DLQ all-Go control
+direct-dlq-242246,control,rust,52051242246,evals,dlq_rust.json,legacy DLQ History Rust
+direct-dlq-242246,inventory,-,52051242246,evals,history-dlq/inventory.tsv,producer inventory cross-checked against raw rows
+direct-dlq-255070,calls-direct,go,52051255070,evals,history-dlq/go/calls.jsonl,legacy DLQ config all-Go side
+direct-dlq-255070,calls-direct,rust,52051255070,evals,history-dlq/rust/calls.jsonl,legacy DLQ config History Rust side
+direct-dlq-255070,control,go,52051255070,evals,dlq_go.json,legacy DLQ all-Go control
+direct-dlq-255070,control,rust,52051255070,evals,dlq_rust.json,legacy DLQ History Rust
+direct-time-poll-239534,calls-direct,go,52051239534,history-time,history-peers/go/direct.jsonl,direct harness poll trace all-Go side
+direct-time-poll-239534,calls-direct,rust,52051239534,history-time,history-peers/rust/direct.jsonl,direct harness poll trace History Rust side
+direct-time-poll-239534,control,go,52051239534,history-time,go.json,history-time all-Go control
+direct-time-poll-239534,control,rust,52051239534,history-time,rust.json,history-time History Rust
+peer-time-poll-239534,calls-peer,go,52051239534,history-time,history-peers/go/calls.jsonl,frontend peer trace of poll all-Go side
+peer-time-poll-239534,calls-peer,rust,52051239534,history-time,history-peers/rust/calls.jsonl,frontend peer trace of poll History Rust side
+peer-time-poll-239534,control,go,52051239534,history-time,go.json,history-time all-Go control
+peer-time-poll-239534,control,rust,52051239534,history-time,rust.json,history-time History Rust
+peer-time-writes-239534,calls-peer,go,52051239534,history-time,writes/history-peers/go/calls.jsonl,frontend and matching peer trace of writes all-Go side
+peer-time-writes-239534,calls-peer,rust,52051239534,history-time,writes/history-peers/rust/calls.jsonl,frontend and matching peer trace of writes History Rust side
+peer-time-writes-239534,control,go,52051239534,history-time,go.json,history-time all-Go control
+peer-time-writes-239534,control,rust,52051239534,history-time,rust.json,history-time History Rust
+peer-evals-266755,calls-peer,go,52051266755,evals,history-peers/go/calls.jsonl,frontend and matching peer trace across twelve evals scenarios all-Go side
+peer-evals-266755,calls-peer,rust,52051266755,evals,history-peers/rust/calls.jsonl,frontend and matching peer trace across twelve evals scenarios History Rust side
+peer-evals-266755,control,go,52051266755,evals,baseline.json,pinned all-Go control
+peer-evals-266755,control,rust,52051266755,evals,rust_history.json,History Rust with Go peers
+excluded-scheduler-258352,excluded,-,52051258352,evals,history-peers/go/calls.jsonl,SchedulerService chasm trace not a HistoryService RPC
+excluded-scheduler-261814,excluded,-,52051261814,evals,history-peers/go/calls.jsonl,SchedulerService chasm trace not a HistoryService RPC
+excluded-logs-239543,excluded,-,52051239543,history-import-go-go,-,log-only artifact without structured HistoryService calls
+excluded-logs-290072,excluded,-,52051290072,namespace-frontend-logs,-,log-only artifact without structured HistoryService calls
