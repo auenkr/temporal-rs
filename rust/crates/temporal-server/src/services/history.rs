@@ -214,7 +214,27 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
     schedulers.follow_shards(controller.shard_count(), count)?;
+    let (health, reporter) = health_reporter();
+    // Query the very same in-process health service exposed on the listener.
+    let probe = reporter.clone();
+    let deep = temporal_history::handler::health::DeepHealth::new(
+        shared.dynamic_config.clone(),
+        shared.persistence.health_signals.clone(),
+        shared.metrics.clone(),
+    );
     let handler = HistoryHandler {
+        deep,
+        grpc_health: Box::new(move || {
+            let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());
+            Box::pin(async move {
+                let response = client
+                    .check(tonic_health::pb::HealthCheckRequest {
+                        service: GO_HEALTH.into(),
+                    })
+                    .await?;
+                Ok(response.into_inner().status().as_str_name())
+            })
+        }),
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
@@ -230,7 +250,6 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                 .map(|host| host.address().to_owned())
         }),
     };
-    let (health, reporter) = health_reporter();
     let handler = Arc::new(handler);
     use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::scheduler_service_server::SchedulerServiceServer;
     let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());

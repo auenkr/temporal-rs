@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/client"
+	enums "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -89,8 +91,14 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 		return fmt.Errorf("%s missing namespace: %v", impl, err)
 	}
 	health, err := h.DeepHealthCheck(ctx, &historyservice.DeepHealthCheckRequest{})
-	if (impl == "go" && (err != nil || health.GetState() == 0)) || (impl == "rust" && status.Code(err) != codes.Unimplemented) {
-		return fmt.Errorf("%s unexpected deep health %v: %v", impl, health, err)
+	if err != nil {
+		return fmt.Errorf("%s deep health: %w", impl, err)
+	}
+	if err := verifyHistoryHealth(health); err != nil {
+		return fmt.Errorf("%s deep health: %w", impl, err)
+	}
+	if err := json.NewEncoder(f).Encode(map[string]any{"health": health}); err != nil {
+		return err
 	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
@@ -103,4 +111,41 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 		return err
 	}
 	return proof("after")
+}
+
+func verifyHistoryHealth(h *historyservice.DeepHealthCheckResponse) error {
+	unhealthy := os.Getenv("HISTORY_UNHEALTHY") == "true"
+	want := enums.HEALTH_STATE_SERVING
+	latency, ratio := 500.0, 0.9
+	if unhealthy {
+		want = enums.HEALTH_STATE_NOT_SERVING
+		latency, ratio = -1, -0.25
+	}
+	if h.State != want || h.UnenforcedState != want {
+		return fmt.Errorf("aggregate state mismatch: %v", h)
+	}
+	type expected struct {
+		kind      string
+		threshold float64
+		enforced  bool
+	}
+	checks := []expected{{"grpc_health", 0, true}, {"rpc_latency", latency, true}, {"rpc_error_ratio", 0.9, true}}
+	if unhealthy {
+		checks = append(checks, expected{"rpc_latency_overall_P99.00", 60000, false}, expected{"rpc_error_ratio_overall", -0.5, false}, expected{"rpc_latency_group_reads_P95.00", 60000, true}, expected{"rpc_error_ratio_group_reads", 1, true})
+	}
+	checks = append(checks, expected{"persistence_latency", 500, true}, expected{"persistence_error_ratio", ratio, true})
+	if len(h.Checks) != len(checks) || h.Checks[0].Message != "historyservice gRPC health check: SERVING" {
+		return fmt.Errorf("unexpected checks: %v", h)
+	}
+	for i, spec := range checks {
+		c := h.Checks[i]
+		state := enums.HEALTH_STATE_SERVING
+		if c.Value > spec.threshold {
+			state = enums.HEALTH_STATE_NOT_SERVING
+		}
+		if c.CheckType != spec.kind || c.Threshold != spec.threshold || c.Enforced != spec.enforced || c.State != state || c.Message == "" || c.Value < 0 || math.IsNaN(c.Value) || math.IsInf(c.Value, 0) {
+			return fmt.Errorf("check %d mismatch: %v", i, c)
+		}
+	}
+	return nil
 }

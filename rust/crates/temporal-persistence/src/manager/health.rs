@@ -25,7 +25,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The average of the newest values that are not older than the window.
-struct MovingAverage {
+pub struct MovingAverage {
     window: Duration,
     max_len: usize,
     values: VecDeque<(Instant, i64)>,
@@ -33,7 +33,7 @@ struct MovingAverage {
 }
 
 impl MovingAverage {
-    fn new(window: Duration, buffer_size: usize) -> Self {
+    pub fn new(window: Duration, buffer_size: usize) -> Self {
         Self {
             window,
             // Go's ring buffer has one unused place.
@@ -49,7 +49,7 @@ impl MovingAverage {
         }
     }
 
-    fn record(&mut self, now: Instant, value: i64) {
+    pub fn record(&mut self, now: Instant, value: i64) {
         self.values.push_back((now, value));
         self.sum += value;
         if self.values.len() > self.max_len {
@@ -57,7 +57,7 @@ impl MovingAverage {
         }
     }
 
-    fn average(&mut self, now: Instant) -> f64 {
+    pub fn average(&mut self, now: Instant) -> f64 {
         while let Some((time, _)) = self.values.front()
             && now.duration_since(*time) >= self.window
         {
@@ -74,14 +74,14 @@ impl MovingAverage {
 ///
 /// Go uses t-digests, which estimate quantiles. Whole milliseconds have few distinct values, so
 /// counting them is exact and also small.
-struct LatencyWindows {
+pub struct LatencyWindows {
     window: Duration,
     count: usize,
     windows: VecDeque<(Instant, BTreeMap<i64, u64>)>,
 }
 
 impl LatencyWindows {
-    fn new(window: Duration, count: usize) -> Self {
+    pub fn new(window: Duration, count: usize) -> Self {
         let (window, count) = if window.as_millis() <= 50 || count == 0 {
             tracing::error!("invalid latency windows, falling back to the default");
             (Duration::from_secs(5), 10)
@@ -95,7 +95,7 @@ impl LatencyWindows {
         }
     }
 
-    fn record(&mut self, now: Instant, millis: i64) {
+    pub fn record(&mut self, now: Instant, millis: i64) {
         let current = self
             .windows
             .back()
@@ -111,7 +111,7 @@ impl LatencyWindows {
         }
     }
 
-    fn quantile(&self, q: f64) -> f64 {
+    pub fn quantile(&self, q: f64) -> f64 {
         let mut merged = BTreeMap::<i64, u64>::new();
         for (_, counts) in &self.windows {
             for (millis, count) in counts {
