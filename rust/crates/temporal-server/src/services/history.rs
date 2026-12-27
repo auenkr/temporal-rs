@@ -288,6 +288,7 @@ impl Service for History {
         keys::HISTORY_STARTUP_MEMBERSHIP_JOIN_DELAY
             .get(&self.replication.config)
             .get()
+            .to_std()
     }
 
     async fn start(&self) -> Result<(), String> {
