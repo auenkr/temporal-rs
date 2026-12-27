@@ -317,3 +317,45 @@ This verifies process continuity and recovery on PostgreSQL. Health and
 membership are sampled at swap boundaries. Reverse reads run after ring
 convergence and can retry Unavailable for up to 20 seconds. The test does
 not establish uninterrupted RPC availability or a single TCP connection.
+
+## M2 readiness delta and lifecycle evidence
+
+M2 base `9c74d33794596915116bca8b68db61a21eeb440c` already includes the
+five-second post-acquisition gate and abort-and-join on drain (see
+`02cc9dd73`). The earlier `2a1b4f066` experiment was based on the separate
+transport diagnostic line before that integration. Do not apply its wait
+again. The entire M2 production change is `6f2d020009e36ccb5d8a67df999c722483ccbef7`
+on `t3/m2-history-readiness`, seven lines implementing History `join_delay()`.
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` sets NOT_SERVING and
+waits for acquisition plus five seconds in `go/service/history/service.go:80-100`.
+The independent join path at lines 111-128 honors positive delays before
+monitor startup. `go/service/history/configs/config.go` binds
+`StartupMembershipJoinDelay` to `HistoryStartupMembershipJoinDelay` in
+`go/common/dynamicconfig/constants.go:2222-2227`, the global duration
+`history.startupMembershipJoinDelay` with default zero. Rust reads the
+existing setting and converts nonpositive durations to zero. The existing
+`startup/running.rs` scheduler handles cancellation before monitor startup.
+
+[Actions 52094732169](https://github.com/auenkr/temporal-rs/actions/runs/52094732169)
+passed both lifecycle jobs and both native standby jobs at
+`f94730091728ca2cfa578ad0fa09df58537daa51`. The optional frontend-bootstrap
+comparison was outside this workflow's scope. All jobs used disposable
+PostgreSQL. The stronger lifecycle run superseded the earlier run before
+its replication jobs finished.
+
+* With a two-second configured delay and live Go peers, startup to first
+  bootstrap-host log took 2.006 s on Go and 2.025 s on Rust. This measures
+  local bootstrap, not propagation to every peer.
+* Health Watch initially reported NOT_SERVING. SIGTERM arrived 4.003 s
+  (Go) and 4.000 s (Rust) after the initial-shards-ready log. The Go watch
+  closed 1.006 s beyond the scheduled five-second deadline and both Rust
+  watches (Go alias and native service) closed 1.003 s beyond it. Neither
+  process published a late SERVING update and both exited successfully.
+* In separate default-config global replication jobs, Go and Rust standby
+  receivers replayed unacknowledged task 1048582 across source epoch 1 to 2
+  with next=1048576 unchanged. Both matched the two-event local history,
+  persisted next=2097152 and retained it through restart and epoch 3.
+  The subsequent termination produced exactly the same three-event history
+  with redirection disabled. These jobs do not combine delayed joins with
+  global failover or measure replication during the stabilization window.
