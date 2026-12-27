@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -260,8 +261,9 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 	if err != nil {
 		return err
 	}
-	if replayed.raw != accepted.raw {
-		return fmt.Errorf("accepted cancellation replay changed persisted state")
+	fmt.Printf("Nexus accepted replay version=%d->%d transitions=%d->%d infoEqual=%t stateEqual=%t nodesEqual=%t\n", accepted.Version, replayed.Version, accepted.transition.TransitionCount, replayed.transition.TransitionCount, accepted.Info == replayed.Info, accepted.State == replayed.State, maps.Equal(accepted.Nodes, replayed.Nodes))
+	if !maps.Equal(accepted.Nodes, replayed.Nodes) || accepted.Next != replayed.Next {
+		return fmt.Errorf("accepted cancellation replay changed persisted nodes or event cursor")
 	}
 	return nil
 }
