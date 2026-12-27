@@ -1,4 +1,5 @@
-//! CHASM nodes for a running, eagerly dispatched standalone activity.
+//! CHASM nodes for standalone activities.
+mod dispatch;
 use super::*;
 use a::ActivityExecutionStatus as Phase;
 use prost::Message;
@@ -156,7 +157,7 @@ impl MutableState {
     pub(crate) fn create_standalone(
         &mut self,
         start: wf::StartActivityExecutionRequest,
-    ) -> Result<wf::PollActivityTaskQueueResponse> {
+    ) -> Result<Option<wf::PollActivityTaskQueueResponse>> {
         if !self.transition_history_enabled && self.namespace.cluster_names().len() > 1 {
             return Err(Error::internal(
                 "state-based replication not enabled for chasm execution",
@@ -178,6 +179,7 @@ impl MutableState {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
         });
+        let eager = start.request_eager_execution;
         let token = Token {
             namespace_id: key.namespace_id,
             run_id: key.run_id.clone(),
@@ -208,9 +210,9 @@ impl MutableState {
                 activity_type: start.activity_type.clone(),
                 task_queue: start.task_queue,
                 schedule_time: now,
-                first_attempt_started_time: now,
-                eager_execution_accepted: true,
-                status: a::ActivityExecutionStatus::Started as i32,
+                first_attempt_started_time: now.filter(|_| eager),
+                eager_execution_accepted: eager,
+                status: if eager { Phase::Started } else { Phase::Scheduled } as i32,
                 schedule_to_close_timeout: start.schedule_to_close_timeout,
                 schedule_to_start_timeout: start.schedule_to_start_timeout,
                 start_to_close_timeout: start.start_to_close_timeout,
@@ -227,10 +229,10 @@ impl MutableState {
             &a::ActivityAttemptState {
                 count: 1,
                 stamp: 1,
-                started_stamp: 1,
-                started_time: now,
+                started_stamp: i32::from(eager),
+                started_time: now.filter(|_| eager),
                 dispatch_time: now,
-                start_request_id: start.request_id,
+                start_request_id: if eager { start.request_id } else { String::new() },
                 ..Default::default()
             },
         );
@@ -259,7 +261,11 @@ impl MutableState {
                 &sa,
             );
         }
-        Ok(wf::PollActivityTaskQueueResponse {
+        if !eager {
+            self.enqueue_standalone_dispatch(1, false)?;
+            return Ok(None);
+        }
+        Ok(Some(wf::PollActivityTaskQueueResponse {
             task_token: token.encode_to_vec().into(),
             activity_id: key.workflow_id,
             activity_run_id: key.run_id,
@@ -278,7 +284,7 @@ impl MutableState {
             heartbeat_timeout: start.heartbeat_timeout,
             propagated_nexus_serialization_context: start.propagated_nexus_serialization_context,
             ..Default::default()
-        })
+        }))
     }
 
     pub(crate) fn standalone_info(&self, include: bool) -> Result<ActivityExecutionInfo> {
@@ -292,6 +298,10 @@ impl MutableState {
             Default::default()
         };
         let (status, run_state) = match root.status() {
+            Phase::Scheduled => (
+                ActivityExecutionStatus::Running,
+                PendingActivityState::Scheduled,
+            ),
             Phase::Started => (
                 ActivityExecutionStatus::Running,
                 PendingActivityState::Started,
