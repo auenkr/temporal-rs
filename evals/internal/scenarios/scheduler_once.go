@@ -235,5 +235,6 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		return recorded(ctx, total)
 	}
-	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify}}
+	observe := func() { observeScheduler(ns, id, run, fire, period) }
+	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveFailure: observe}}
 }

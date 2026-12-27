@@ -25,6 +25,13 @@ def sample(pair, folder, side):
         result = subprocess.run(['../bin/evals', 'run', '-label', label, '-iterations', '1',
                                  '-out', folder / (label + '.json'), '-logs', logs],
                                 env=env, stdout=out, stderr=subprocess.STDOUT)
+    if os.getenv("SCHEDULER_DURABLE") == "true" and "public-result connection error" in console.read_text():
+        snapshots = [json.loads(line[8:]) for line in console.read_text().splitlines() if line.startswith("durable ")]
+        (folder / f"{side}-durable.json").write_text(json.dumps(snapshots, indent=2))
+        for snap in snapshots:
+            print("durable", pair, side, snap, flush=True)
+        if len(snapshots) != 2:
+            print("Missing durable observations", pair, side, flush=True)
     return analyze(pair, folder, side, logs, console, result.returncode)
 
 

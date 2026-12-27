@@ -650,7 +650,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if scenario.Name == "scheduler_unlimited_replay" && s.Status != report.Passed && os.Getenv("SCHEDULER_TIMING") == "1" {
 			// The verdict and cleanup attempt are final. Leave processes alive
 			// to observe a late automatic dial without issuing another RPC.
-			time.Sleep(12 * time.Second)
+			deadline := time.Now().Add(12 * time.Second)
+			observe := scenario.ObserveFailure != nil && os.Getenv("SCHEDULER_DURABLE") == "true"
+			if observe {
+				scenario.ObserveFailure()
+			}
+			time.Sleep(time.Until(deadline))
+			if observe {
+				scenario.ObserveFailure()
+			}
 		}
 		if (s.Name == "history_time_write" || s.Name == "history_options") && s.Status == report.Passed {
 			readBack := writes.ReadBack
