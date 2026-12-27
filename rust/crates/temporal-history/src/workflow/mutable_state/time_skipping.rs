@@ -1,0 +1,55 @@
+//! Active, local, single-run workflows with a bounded fast-forward.
+use super::*;
+use crate::tasks::TaskKind;
+use crate::time::{add, sub, from_proto_duration};
+use temporal_proto::temporal::api::common::v1::TimeSkippingConfig;
+use temporal_proto::temporal::server::api::persistence::v1::{TimeSkippingInfo,FastForwardInfo};
+
+impl MutableState {
+ pub(super) fn skipped(&self)->Duration {
+ from_proto_duration(self.execution_info.time_skipping_info.as_ref().and_then(|ts|ts.accumulated_skipped_duration.as_ref()))
+ }
+ pub(super) fn restore_clock(&mut self){
+ let offset=self.skipped();if offset!=Duration::ZERO {let clock=Arc::clone(&self.shard);self.history.set_clock(Arc::new(move ||add(clock.now(),offset)));}
+ }
+ fn skip_stamp(&self)->VersionedTransition {VersionedTransition{namespace_failover_version:self.current_version(),transition_count:self.next_transition_count()}}
+ pub(super) fn start_skipping(&mut self,config:&TimeSkippingConfig)->Result<()> {
+ let ff=config.fast_forward_config.as_ref().ok_or(Error::NotPorted("unbounded time skipping"))?;
+ let duration=from_proto_duration(ff.duration.as_ref());
+ if !self.settings.time_skipping_enabled || self.namespace.is_global() || !config.enabled || config.max_session_skip_count<=0 || ff.id.trim().is_empty() || duration<=Duration::ZERO || duration>self.settings.max_skip {return Err(Error::NotPorted("unsupported time skipping configuration"))}
+ let target=add(self.now(),duration);let stamp=self.skip_stamp();
+ self.execution_info.time_skipping_info=Some(TimeSkippingInfo{config:Some(config.clone()),fast_forward_info:Some(FastForwardInfo{target_time:Some(to_proto_timestamp(target)),has_reached:false}),fast_forward_info_last_update_versioned_transition:Some(stamp),last_update_versioned_transition:self.transition_history_enabled.then_some(stamp),..Default::default()});
+ self.schedule_forward(target);Ok(())
+ }
+ fn schedule_forward(&mut self,target:Time){let versioned_transition=self.execution_info.time_skipping_info.as_ref().unwrap().fast_forward_info_last_update_versioned_transition;
+ self.add_task(self.new_task(target,TaskKind::TimeSkippingFastForward{versioned_transition,archetype_id:temporal_persistence::types::workflow_archetype_id()}));}
+ pub(crate) fn expire_forward(&mut self,stamp:Option<VersionedTransition>)->bool {
+ let Some(ts)=&self.execution_info.time_skipping_info else{return false};
+ if stamp.is_none() || stamp!=ts.fast_forward_info_last_update_versioned_transition || !ts.config.as_ref().is_some_and(|c|c.enabled) || !ts.fast_forward_info.as_ref().is_some_and(|f|!f.has_reached){return false}
+ self.transition_time(None,true);true
+ }
+ fn transition_time(&mut self,target:Option<Time>,reached:bool){
+ let event=self.history.add_time_skipping_transitioned(target,reached);let stamp=self.skip_stamp();let offset=self.skipped();
+ let ts=self.execution_info.time_skipping_info.as_mut().unwrap();let config=ts.config.as_mut().unwrap();
+ if let Some(target)=target {let delta=sub(target,time_value(event.event_time.as_ref())).max(Duration::ZERO);ts.accumulated_skipped_duration=Some(to_proto_duration(Duration(offset.0+delta.0)));}
+ if reached {ts.fast_forward_info.as_mut().unwrap().has_reached=true;ts.fast_forward_info_last_update_versioned_transition=Some(stamp);}
+ ts.session_skip_count+=1;config.enabled=!reached && ts.session_skip_count<config.max_session_skip_count;
+ ts.last_update_versioned_transition=self.transition_history_enabled.then_some(stamp);
+ self.restore_clock();
+ }
+ pub(super) fn advance_time(&mut self)->Result<()> {
+ let Some(ts)=&self.execution_info.time_skipping_info else{return Ok(())};
+ if !self.pending.activities().items().is_empty() || !self.pending.children().items().is_empty() || !self.pending.signals().items().is_empty() || !self.pending.request_cancels().items().is_empty() || self.is_paused(){return Err(Error::NotPorted("external work or pause during time skipping"))}
+ if !ts.config.as_ref().is_some_and(|c|c.enabled) || self.has_pending_workflow_task() || !self.has_completed_any_workflow_task(){return Ok(())}
+ let budget=time_value(ts.fast_forward_info.as_ref().and_then(|ff|ff.target_time.as_ref()));let now=self.now();
+ if budget<=now {self.transition_time(None,true);return Ok(())}
+ let expiration=self.execution_info.workflow_run_expiration_time.as_ref().map(|t|time_value(Some(t)));
+ let next=self.pending.timers().items().values().map(|t|time_value(t.expiry_time.as_ref())).chain(expiration).min().unwrap_or(budget);
+ if next<=now {return Ok(())}
+ let target=next.min(budget);self.transition_time(Some(target),budget<=next);
+ for id in self.pending.timers().items().keys().cloned().collect::<Vec<_>>() {self.pending.set_timer_status(&id,0)?;}
+ if let Some(end)=expiration {self.add_task(self.new_task(end,TaskKind::WorkflowRunTimeout{version:self.start_version()?}));}
+ if target<budget && self.execution_info.time_skipping_info.as_ref().unwrap().config.as_ref().unwrap().enabled {self.schedule_forward(budget);}
+ Ok(())
+ }
+}

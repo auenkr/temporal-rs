@@ -30,7 +30,7 @@ impl MutableState {
         &self.best_effort_delete_tasks
     }
 
-    pub fn add_task(&mut self, task: Task) {
+    pub fn add_task(&mut self, mut task: Task) {
         let category = task.category();
         if category.category_type == CategoryType::Scheduled
             && time::sub(task.visibility_time, self.now()) > MAX_SCHEDULED_TASK_DURATION
@@ -38,7 +38,7 @@ impl MutableState {
             tracing::info!(?task, "Dropped long duration scheduled task.");
             return;
         }
-        self.insert_tasks.entry(category).or_default().push(task);
+        if category.category_type==CategoryType::Scheduled && self.skipped()!=Duration::ZERO {task.visibility_time=time::add(task.visibility_time,-self.skipped());} self.insert_tasks.entry(category).or_default().push(task);
     }
 
     pub(super) fn new_task(&self, visibility_time: Time, kind: TaskKind) -> Task {

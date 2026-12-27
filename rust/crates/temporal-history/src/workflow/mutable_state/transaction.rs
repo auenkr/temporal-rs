@@ -233,7 +233,7 @@ impl MutableState {
             if self.is_running() {
                 self.limit_buffered_events()?;
                 self.schedule_machine_workflow_task()?;
-                self.convert_speculative_workflow_task_to_normal()?;
+                self.convert_speculative_workflow_task_to_normal()?;self.advance_time()?;
             }
         }
         // Finishing the events resets a part of this.
@@ -615,7 +615,7 @@ impl MutableState {
             self.current_version(),
             self.next_event_id_in_db,
             self.buffered_events_in_db.clone(),
-        );
+        );self.restore_clock();
     }
 
     /// The first auto-reset point whose worker binary is now marked as bad.

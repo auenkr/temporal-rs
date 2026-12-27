@@ -2,7 +2,7 @@ name: History time skipping
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-history-time]
+    branches: [wip/m3-history-time, wip/m3-history-time-writes]
     paths: ['.github/workflows/history-time.yml', 'rust/**', 'evals/**']
 permissions:
   contents: read
@@ -50,9 +50,15 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history --check
-          gofmt -d ../evals/internal/scenarios/history_time.go ../evals/internal/scenarios/history_baseline.go ../evals/cmd/evals/main.go
-          test -z "$(gofmt -l ../evals/internal/scenarios/history_time.go ../evals/internal/scenarios/history_baseline.go ../evals/cmd/evals/main.go)"
+          cargo fmt -p temporal-history -p temporal-server
+          gofmt -w ../evals/internal/scenarios/history_time*.go ../evals/cmd/evals/main.go
+          (cd .. && git diff > "$RUNNER_TEMP/format.patch")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: formatting
+          path: ${{ runner.temp }}/format.patch
+      - working-directory: rust
+        run: |
           cargo build --locked -p temporal-server
           cargo test --locked -p temporal-history --lib time_skipping_precedence
       - working-directory: go
@@ -85,6 +91,21 @@ jobs:
           for file in direct.jsonl forwarded.json results.txt; do
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
+      - working-directory: evals
+        shell: bash
+        run: |
+          export EVALS_SCENARIO=history_time_write RESULTS="$RESULTS/writes"
+          mkdir -p "$RESULTS"
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_write_$side" VISIBILITY_DBNAME="visibility_write_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+            jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
+            grep '^TIME_WRITE ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
+            test "$(wc -l < "$RESULTS/$side.txt")" = 4
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          diff -u "$RESULTS/"{go,rust}.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
