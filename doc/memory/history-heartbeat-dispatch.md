@@ -72,3 +72,15 @@ RPC with both request and local deadlines. Only the request encoder is shared
 with persisted worker commands. No cancellation setting, retry loop, SQL task
 or eager-start changes. A focused Rust test also exercises multiple buffered
 signals, cache reload and flush. The paired scenario and assertions are unchanged.
+
+## Failed-write regression (prepared, not run)
+
+`t3/history-heartbeat-write-regression` builds on 06888350 without changing
+production code. `heartbeat_failed_write_rolls_back_before_retry` uses the
+shard fake store's one-shot update conflict before mutation application. It
+requires one rollback, zero notifications and no buffered row, then a fresh
+lease at the original record version. Repeating the same signal ID must
+advance the version once, persist one buffered batch and notify exactly once
+before release, with no additional callback at release. This exercises the
+cache hook, not Matching delivery or an ambiguous post-commit timeout. The
+heartbeat Actions selector checks the named test and captures `rollback.trace`.

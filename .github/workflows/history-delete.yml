@@ -156,13 +156,15 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - name: Verify first-input suppression after cache reload
+      - name: Verify heartbeat suppression across reload and rollback
         if: inputs.heartbeat_dispatch
         working-directory: rust
         run: |
           set -eo pipefail
           cargo test --locked -p temporal-history --lib heartbeat_only_for_first_buffered_input_across_reload | tee ../results/reload.trace
           grep -F 'heartbeat_only_for_first_buffered_input_across_reload ... ok' ../results/reload.trace
+          cargo test --locked -p temporal-history --lib heartbeat_failed_write_rolls_back_before_retry | tee ../results/rollback.trace
+          grep -F 'heartbeat_failed_write_rolls_back_before_retry ... ok' ../results/rollback.trace
       - if: always() && inputs.heartbeat_dispatch
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
