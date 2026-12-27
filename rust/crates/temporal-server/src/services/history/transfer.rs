@@ -42,6 +42,15 @@ impl Transfer {
             )
             .await;
         }
+        if temporal_history::engine::WorkflowApi::is_standalone_dispatch(task) {
+            let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+            let engine = shard.engine().await?;
+            let api = engine.workflows().ok_or(TaskError::Retry)?;
+            if let Some(request) = api.prepare_standalone_dispatch(task).await? {
+                dispatch::activity_task(api, self.matching.as_ref(), request).await?;
+            }
+            return Ok(());
+        }
         if matches!(&task.kind,TaskKind::Chasm(c) if c.info.path == ["Invoker"] && c.destination.is_empty())
         {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;

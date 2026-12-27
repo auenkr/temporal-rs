@@ -8,6 +8,36 @@ use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
+    pub(super) async fn standalone_lease(&self, data: &[u8]) -> Result<Lease> {
+        let reference = temporal_chasm::component_ref::ComponentRef::deserialize(data)?;
+        let shard = self.shard()?;
+        let key = reference.key;
+        Self::active_namespace(&shard, &key.namespace_id).await?;
+        let workflow = WorkflowKey::new(&key.namespace_id, &key.business_id, &key.run_id);
+        self.any_run(&shard, &workflow, archetype()).await
+    }
+
+    pub fn is_standalone_dispatch(task: &crate::tasks::Task) -> bool {
+        matches!(&task.kind, crate::tasks::TaskKind::Chasm(chasm)
+            if chasm.info.archetype_id == archetype() && chasm.info.path.is_empty()
+                && chasm.info.type_id == temporal_chasm::type_id::generate_type_id("activity.dispatch"))
+    }
+
+    pub async fn prepare_standalone_dispatch(
+        &self,
+        task: &crate::tasks::Task,
+    ) -> Result<Option<temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest>> {
+        let crate::tasks::TaskKind::Chasm(chasm) = &task.kind else {
+            return Err(Error::internal("expected activity dispatch"));
+        };
+        let shard = self.shard()?;
+        Self::active_namespace(&shard, &task.workflow_key.namespace_id).await?;
+        let mut lease = self.any_run(&shard, &task.workflow_key, archetype()).await?;
+        let request = lease.state().expect("loaded").standalone_dispatch(&chasm.info)?;
+        lease.release()?;
+        Ok(request)
+    }
+
     /// Apply eventless eager state only along a verified transition history.
     pub async fn apply_standalone_snapshot(
         &self,
