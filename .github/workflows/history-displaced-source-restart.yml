@@ -1,0 +1,16 @@
+name: History displaced source restart
+on:
+  push:
+    paths:
+      - .github/workflows/history-displaced-source-restart.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: displaced-source-restart
+      global_restore: true
+      history_case: activity_failback_displaced
