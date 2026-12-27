@@ -1,6 +1,11 @@
 name: History heartbeat notification delivery
 on:
   workflow_dispatch:
+    inputs:
+      heartbeat_replacement:
+        description: Check retry ownership and stale notification suppression
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -8,6 +13,7 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
+      heartbeat_replacement: ${{ inputs.heartbeat_replacement || false }}
   require-heartbeat-evidence:
     needs: paired
     if: always()

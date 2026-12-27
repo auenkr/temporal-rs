@@ -6,6 +6,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_replacement:
+        type: boolean
+        default: false
       scenario:
         type: string
         default: history_delete
@@ -65,6 +68,9 @@ jobs:
           test "$DYNAMIC_CONFIG" = config/history-heartbeat-dispatch.yaml
           test "$RETEST" != true
           echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
+          if [[ '${{ inputs.heartbeat_replacement }}' == true ]]; then
+            echo 'WHN_REPLACEMENT=1' >> "$GITHUB_ENV"
+          fi
           sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
               -e '/^func (h \*Handler) DispatchNexusTask(/i\ var whnDropped sync.Map' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if name := request.GetTaskQueue().GetName(); strings.HasPrefix(name, "temporal-sys/worker-commands/whn-enabled/recover-") { if _, seen := whnDropped.LoadOrStore(name, true); !seen { println("WHN_DROP", name); return nil, status.Error(codes.Unavailable, "one-shot WHN outage") }; println("WHN_RESTORED", name) }' \
@@ -154,6 +160,14 @@ jobs:
             once 'fault=stall sends=1 signals=2 outbound=0'
             once 'fault=unavailable sends=1 signals=2 outbound=0'
             once 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0'
+            if [[ '${{ inputs.heartbeat_replacement }}' == true ]]; then
+              for reason in failure timeout; do
+                once "retry=$reason support=true stale=NotFound old=0 new=1 signals=2 outbound=0"
+              done
+              for support in false absent; do
+                once "retry=failure support=$support stale=NotFound old=0 new=0 signals=2 outbound=0"
+              done
+            fi
           done
       - name: Verify heartbeat suppression across reload and rollback
         id: heartbeat_regressions

@@ -68,6 +68,15 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			if err := probeHeartbeatRecovery(ctx, peer, logs[0]); err != nil {
 				return fmt.Errorf("Matching recovery: %w", err)
 			}
+			if os.Getenv("WHN_REPLACEMENT") == "1" {
+				for _, test := range []struct{ reason, support string }{
+					{"failure", "true"}, {"failure", "false"}, {"failure", "absent"}, {"timeout", "true"},
+				} {
+					if err := heartbeatReplacement(ctx, peer, logs[0], test.reason, test.support); err != nil {
+						return fmt.Errorf("retry=%s support=%s: %w", test.reason, test.support, err)
+					}
+				}
+			}
 		}
 	}
 	return nil
