@@ -1,5 +1,7 @@
 name: History heartbeat notification delivery
 on:
+  push:
+    branches: [t3/history-heartbeat-update-withdrawal]
   workflow_dispatch:
     inputs:
       heartbeat_recheck:
@@ -13,6 +15,7 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_heartbeat_dispatch
+      heartbeat_update_boundary: ${{ github.event_name == 'push' }}
       heartbeat_recheck: ${{ inputs.heartbeat_recheck || false }}
   require-heartbeat-evidence:
     needs: paired
@@ -27,4 +30,4 @@ jobs:
         run: |
           test "$RESULT" = success
           test "$VERIFIED" = history_heartbeat_dispatch
-          test "$CASES" = 21
+          test "$CASES" = '${{ github.event_name == 'push' && 2 || 21 }}'
