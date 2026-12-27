@@ -2,7 +2,7 @@ name: History standalone retry
 on:
   workflow_call:
   push:
-    branches: [t3/history-standalone-retry, t3/history-standalone-retry-swap, t3/history-standalone-retry-cancel]
+    branches: [t3/history-standalone-retry, t3/history-standalone-retry-swap, t3/history-standalone-retry-cancel, t3/history-standalone-retry-pause]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-standalone-retry.yml']
   workflow_dispatch:
 permissions:
@@ -14,7 +14,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: [go, history]
-        outcome: [cancel, exhaust]
+        outcome: [pause, cancel, exhaust]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:

@@ -83,6 +83,37 @@ fn override_survives_policy_cap_and_due_replay() {
 }
 
 #[test]
+fn paused_retry_waits_for_later_of_resume_and_backoff() {
+    for seconds in [30, 70] {
+        let (mut state, shard) = after_failure(Duration::HOUR);
+        let token = Token::default();
+        state
+            .apply_standalone(&token, Update::Pause(Default::default()))
+            .unwrap();
+        assert!(!state.standalone_valid(2).unwrap());
+        let due = NOW + chrono::Duration::minutes(1);
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        if seconds > 60 {
+            assert!(!state.dispatch_standalone_retry(due).unwrap());
+        }
+        state
+            .apply_standalone(&token, Update::Unpause(Default::default()))
+            .unwrap();
+        assert!(state.standalone_valid(4).unwrap());
+        let info = state.standalone_info(false).unwrap();
+        assert_eq!(info.attempt, 2);
+        assert_eq!(
+            info.next_attempt_schedule_time,
+            (seconds < 60).then(|| to_proto_timestamp(due))
+        );
+        assert_eq!(
+            state.insert_tasks().contains_key(&Category::TRANSFER),
+            seconds > 60
+        );
+    }
+}
+
+#[test]
 fn cancellation_fences_both_retry_timers() {
     let (mut state, shard) = after_failure(Duration::HOUR);
     state

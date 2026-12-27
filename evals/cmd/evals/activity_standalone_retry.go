@@ -25,7 +25,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.Time, started int32) error {
+func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.Time, stamp, started int32) error {
 	row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('LastAttempt','UTF8')`, run[:]))
 	if err != nil {
 		return err
@@ -35,7 +35,7 @@ func retryStamp(ctx context.Context, db *workerCluster, run uuid.UUID, due time.
 		return err
 	}
 	var attempt activity.ActivityAttemptState
-	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
+	if err := proto.Unmarshal(data, &attempt); err != nil || attempt.Count != 2 || attempt.Stamp != stamp || attempt.StartedStamp != started || !attempt.DispatchTime.AsTime().Equal(due) {
 		return fmt.Errorf("stored retry attempt %v: %v", &attempt, err)
 	}
 	fmt.Printf("durable retry count=%d stamp=%d started=%d dispatch=%s\n", attempt.Count, attempt.Stamp, attempt.StartedStamp, due)
@@ -142,10 +142,28 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 		due = next
 		fmt.Printf("retry %s count=2 backoff=%s due=%s\n", run, delay, due)
-		return retryStamp(call, db, run, due, 1)
+		return retryStamp(call, db, run, due, 2, 1)
 	}
 	if err := backoff(ctx); err != nil {
 		return err
+	}
+	paused := os.Getenv("RETRY_OUTCOME") == "pause"
+	pause := &wf.PauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", Reason: "hold retry", RequestId: uuid.NewString()}
+	if paused {
+		if _, err := client.PauseActivityExecution(ctx, pause); err != nil {
+			return fmt.Errorf("pause retry: %w", err)
+		}
+		backoff = func(call context.Context) error {
+			resp, err := client.DescribeActivityExecution(call, desc)
+			info := resp.GetInfo()
+			if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_PAUSED || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_PAUSED || info.GetAttempt() != 2 || info.GetCurrentRetryInterval() != nil || info.GetNextAttemptScheduleTime() != nil || !proto.Equal(info.GetLastFailure(), cause) || resp.GetOutcome() != nil {
+				return fmt.Errorf("paused retry %v: %v", resp, err)
+			}
+			return retryStamp(call, db, run, due, 3, 1)
+		}
+		if err := backoff(ctx); err != nil {
+			return err
+		}
 	}
 	rows, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
@@ -221,7 +239,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 			if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
 				return err
 			}
-			return retryStamp(ctx, db, run, due, 1)
+			return retryStamp(ctx, db, run, due, 2, 1)
 		}
 		if err := check(); err != nil {
 			return err
@@ -235,6 +253,32 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		fmt.Printf("retry %s canceled before %s; both timers fenced through %s\n", run, due, time.Now())
 		return nil
 	}
+	stamp := int32(2)
+	var resumed, acknowledged time.Time
+	if paused {
+		if !time.Now().Before(due) {
+			return fmt.Errorf("missed paused handoff deadline %s", due)
+		}
+		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
+			return err
+		}
+		if err := backoff(ctx); err != nil {
+			return err
+		}
+		resume := &wf.UnpauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: pause.Identity, RequestId: uuid.NewString()}
+		resumed = time.Now()
+		if _, err := client.UnpauseActivityExecution(ctx, resume); err != nil {
+			return fmt.Errorf("resume retry: %w", err)
+		}
+		acknowledged = time.Now()
+		if _, err := client.PauseActivityExecution(ctx, pause); err != nil {
+			return fmt.Errorf("delayed pause replay: %w", err)
+		}
+		if _, err := client.UnpauseActivityExecution(ctx, resume); err != nil {
+			return fmt.Errorf("resume replay: %w", err)
+		}
+		stamp = 4
+	}
 	wait, cancel := context.WithTimeout(ctx, time.Until(due)+45*time.Second)
 	defer cancel()
 	var second *wf.PollActivityTaskQueueResponse
@@ -245,17 +289,25 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 	}
 	var token tokens.Task
-	if err := proto.Unmarshal(second.TaskToken, &token); err != nil || second.ActivityRunId != first.ActivityRunId || second.Attempt != 2 || token.ActivityAttemptStamp != 2 || second.StartedTime.AsTime().Before(due) {
+	if paused {
+		scheduled := second.CurrentAttemptScheduledTime.AsTime()
+		if scheduled.Before(resumed) || scheduled.After(acknowledged) {
+			return fmt.Errorf("resume dispatch %s outside RPC [%s,%s]", scheduled, resumed, acknowledged)
+		}
+		fmt.Printf("retry paused through due=%s resumed=%s scheduled=%s\n", due, resumed, scheduled)
+		due = scheduled
+	}
+	if err := proto.Unmarshal(second.TaskToken, &token); err != nil || second.ActivityRunId != first.ActivityRunId || second.Attempt != 2 || token.ActivityAttemptStamp != stamp || second.StartedTime.AsTime().Before(due) {
 		return fmt.Errorf("retry delivery %v token %v: %v", second, &token, err)
 	}
-	if err := retryStamp(ctx, db, run, due, 2); err != nil {
+	if err := retryStamp(ctx, db, run, due, stamp, stamp); err != nil {
 		return err
 	}
 	rows, err = standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
 	}
-	token.ActivityAttemptStamp = 1
+	token.ActivityAttemptStamp = stamp - 1
 	wrong, err := proto.Marshal(&token)
 	if err != nil {
 		return err
@@ -284,8 +336,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err != nil || rows != after {
 		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
 	}
-	fmt.Printf("retry %s started=%s stamp=2 exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime())
-	return retryStamp(ctx, db, run, due, 2)
+	fmt.Printf("retry %s started=%s stamp=%d exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime(), stamp)
+	return retryStamp(ctx, db, run, due, stamp, stamp)
 }
 
 func quietRetry(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
