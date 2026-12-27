@@ -2,6 +2,12 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      timeout_started_return:
+        type: boolean
+        default: false
+      timeout_roundtrip:
+        type: boolean
+        default: false
       timeout_retries:
         type: boolean
         default: false
@@ -52,6 +58,8 @@ jobs:
       RETRY_OUTCOME: ${{ !inputs.timeout_retries && matrix.outcome || '' }}
       TIMEOUT_KIND: ${{ matrix.kind }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
+      TIMEOUT_ROUNDTRIP: ${{ inputs.timeout_roundtrip }}
+      TIMEOUT_STARTED_RETURN: ${{ inputs.timeout_started_return }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -111,7 +119,19 @@ jobs:
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
-          test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+          if test "$TIMEOUT_ROUNDTRIP" = true; then
+            test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$to->$from persisted=unchanged deadline=preserved" results/retry.trace)" = 1
+            test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 2
+            test "$(grep -Fxc "timeout-roundtrip=$TIMEOUT_KIND owner=$from->$to->$from checkpoint=preserved" results/retry.trace)" = 1
+          else
+            test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+          fi
+      - if: inputs.timeout_started_return
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "timeout-started-return=$TIMEOUT_KIND owner=$to->$from stamp=2 checkpoint=preserved stale=NotFound" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-started-return=' results/retry.trace)" = 1
       - if: inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
