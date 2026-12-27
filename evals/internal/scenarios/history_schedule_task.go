@@ -49,8 +49,8 @@ func historyScheduleTask(ctx context.Context, env *Env) error {
 		RootExecutionInfo:   &workflowpb.RootExecutionInfo{Execution: parent},
 		StartRequest: &ws.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: id, RequestId: uuid.NewString(),
-			TaskQueue:    &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-			WorkflowType: &commonpb.WorkflowType{Name: "schedule-child"},
+			TaskQueue:                &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			WorkflowType:             &commonpb.WorkflowType{Name: "schedule-child"},
 			WorkflowExecutionTimeout: durationpb.New(time.Hour), WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(time.Minute),
 		},
 	})

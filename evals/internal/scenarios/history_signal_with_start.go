@@ -43,8 +43,8 @@ func historySignalWithStart(ctx context.Context, env *Env) error {
 	history := h.NewHistoryServiceClient(conn)
 	request := &ws.SignalWithStartWorkflowExecutionRequest{
 		Namespace: env.Namespace, WorkflowId: id, RequestId: creator, SignalName: "create",
-		WorkflowType: &commonpb.WorkflowType{Name: "signal-replay"},
-		TaskQueue:    &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		WorkflowType:             &commonpb.WorkflowType{Name: "signal-replay"},
+		TaskQueue:                &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		WorkflowExecutionTimeout: durationpb.New(time.Hour), WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(time.Minute),
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
