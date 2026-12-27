@@ -7,6 +7,12 @@ records=28
 if [[ ${1:-} == final ]]; then
   export EVALS_SCENARIO=history_activity_final_failure
   records=12
+elif [[ ${1:-} == timeout ]]; then
+  export EVALS_SCENARIO=history_activity_timeout_retention
+  records=12
+elif [[ ${1:-} == timeout_first ]]; then
+  export EVALS_SCENARIO=history_activity_timeout_first
+  records=18
 elif [[ ${1:-} == paused ]]; then
   export EVALS_SCENARIO=history_activity_paused_final
   records=20
@@ -18,6 +24,10 @@ dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
+if [[ ${1:-} == timeout_first ]]; then
+  cp config/activity-timeout-first.yaml "$dir/config.yaml"
+  export DYNAMIC_CONFIG="$dir/config.yaml"
+fi
 if [[ ${1:-} == enabled ]]; then
   printf '\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$dir/config.yaml"
   export DYNAMIC_CONFIG="$dir/config.yaml"

@@ -1,0 +1,15 @@
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+limit.mutableStateActivityFailureSize.warn:
+  - value: 1
+limit.mutableStateActivityFailureSize.error:
+  - value: 40
+    constraints:
+      namespace: timeout-at
+  - value: 39
+    constraints:
+      namespace: timeout-over
+limit.mutableStateActivityFailureTotalSize.error:
+  - value: 39
+    constraints:
+      namespace: timeout-total
