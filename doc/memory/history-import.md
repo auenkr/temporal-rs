@@ -85,3 +85,32 @@ Follow V1 pagination across the shared prefix before asserting batch counts.
 These are deterministic interleavings of outstanding writers, not a load
 test. Competing running executions requiring suppression or reapplication
 remain unsupported. The exact stale error text is PostgreSQL-specific.
+
+## Competing running imports
+
+Actions `52055137591` passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`860cb93349d0a409e40168b0e3b64d2e65bf46de`, including formatting.
+Only History changes; Go Frontend, Matching and Worker stay up. The
+direct 7234 fixture checks SQL ownership and candidate node counts before
+or after swap, execution hashes across replay, and decoded V1 events
+for both candidate and prior owner after restart.
+
+Pinned Go control `52048732895` on `t3/codex-history-import-running`
+uses a separate workflow ID with no poller. Import just the first batch
+(start and workflow task scheduled) for an open run or both source batches
+for a terminated one. Every candidate has a new run ID. Both the execution
+and the import token survive replacement of the History process.
+
+- An equal version and running clock loses. An open loser whose version
+  belongs to the local cluster is terminated, not parked as a zombie.
+  The termination is event 3 at the *loser's* version, identity
+  `history-service`, reason `Terminate Workflow Due To Version Conflict.`
+  and a JSON string payload naming the winner's version.
+- Open 1, tied open 1, open 11, closed 1, closed 21, open 1, open 31
+  select owners 1, 1, 11, 11, 21, 21, 31. Replacing a running owner
+  writes its termination and the incoming snapshot in one update.
+  A closed loser retains the source terminal event without another close.
+- Replaying the create token after restart returns `AlreadyExists` /
+  `duplicate task, completing it` for the owner and OK for a loser.
+  This tests pending, not started, workflow tasks. Remote-cluster zombie
+  suppression, buffered events and started-task failover are not verified.
