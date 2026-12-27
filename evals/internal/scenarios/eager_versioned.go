@@ -110,5 +110,19 @@ func versionedEager(ctx context.Context, e *Env, mode string) error {
 			return err
 		}
 	}
-	return e.Client.TerminateWorkflow(ctx, run.GetID(), run.GetRunID(), "versioned eager verified")
+	last, err := svc.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: q, Identity: mode, WorkerVersionCapabilities: caps})
+	if err != nil {
+		return err
+	}
+	if err := e.isFirstDelivery(run, last.GetWorkflowExecution(), last.GetAttempt()); err != nil {
+		return err
+	}
+	finish := &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}
+	if _, err := svc.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: e.Namespace, Identity: mode, TaskToken: last.TaskToken, WorkerVersionStamp: stamp, Commands: []*command.Command{finish},
+	}); err != nil {
+		return err
+	}
+	return run.Get(ctx, nil)
 }
