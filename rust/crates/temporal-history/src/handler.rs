@@ -631,7 +631,14 @@ macro_rules! workflow_methods {
                         return Err(Status::invalid_argument("Namespace not set on request."));
                     }
                     $(if !input.$component.is_empty() {
-                        return Err(Status::unimplemented("standalone activity component validation"));
+                        let reference = temporal_chasm::component_ref::ComponentRef::deserialize(&input.$component).map_err(Status::from)?;
+                        if !reference.path.is_empty() || reference.archetype_id != crate::workflow::mutable_state::standalone::archetype()
+                            || reference.key.namespace_id != input.namespace_id || reference.key.business_id.is_empty() || reference.key.run_id.is_empty() {
+                            return Err(Status::invalid_argument("invalid standalone activity component"));
+                        }
+                        let engine = self.engine(&input.namespace_id, &reference.key.business_id).await.map_err(|e| self.status(e))?;
+                        let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+                        return api.$method(input).await.map(Response::new).map_err(|e| self.status(e));
                     })?
                     let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))*.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
