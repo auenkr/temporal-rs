@@ -1,7 +1,7 @@
-name: Competing worker polls after queued takeover
+name: Competing worker polls with lost winning response
 on:
   push:
-    branches: [wip/m5-queued-poll-race]
+    branches: [wip/m5-queued-race-loss]
 permissions:
   contents: read
   actions: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [queued-go-race, queued-rust-race, queued-source-go-race, queued-source-rust-race]
+        direction: [queued-go-race-loss, queued-rust-race-loss, queued-source-go-race-loss, queued-source-rust-race-loss]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
