@@ -241,6 +241,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
+	if offset != 0 && os.Getenv("LEGACY_DLQ_XDC") == "true" {
+		isolateHistory = true
+	}
 	goServices := []string{"worker"}
 	if offset != 0 && os.Getenv("MATCHING_XDC") == "true" {
 		worker, err := c.launch(ctx, os.Getenv("GO_SERVER"), "worker-before-lag", "worker")

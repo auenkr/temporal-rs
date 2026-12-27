@@ -122,7 +122,71 @@ func legacyDLQCrossCluster(ctx context.Context, active, standby *restoreCluster,
 		return err
 	}
 	relay.dlqFail.Store(false)
-	for _, phase := range []string{"apply", "replay"} {
+	if _, err := db.sql(ctx, `CREATE FUNCTION dlq_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(7241, 10);
+  PERFORM pg_sleep(60);
+  RAISE EXCEPTION 'DLQ cut timed out';
+END $$;
+CREATE TRIGGER dlq_cut BEFORE DELETE ON replication_tasks_dlq FOR EACH ROW
+WHEN (OLD.shard_id=1 AND OLD.source_cluster_name='active' AND OLD.task_id=10) EXECUTE FUNCTION dlq_cut()`); err != nil {
+		return err
+	}
+	interrupted := make(chan error, 1)
+	go func() {
+		_, err := client.MergeDLQMessages(ctx, merge)
+		interrupted <- err
+	}()
+	const cut = ` FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=7241 AND objid=10 AND granted`
+	if err := awaitRestore(ctx, "DLQ delete blocked", func(ctx context.Context) error {
+		locked, err := db.sql(ctx, `SELECT count(*)`+cut)
+		if err != nil || locked != "1" {
+			return fmt.Errorf("delete gate %q: %v", locked, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := check("before-kill", "10,11", 9, true); err != nil {
+		return err
+	}
+	old := standby.peers[0]
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	standby.peers[0] = nil
+	if err := old.Wait(); err == nil || old.ProcessState.Success() {
+		return fmt.Errorf("History did not crash")
+	}
+	if err := <-interrupted; status.Code(err) != codes.Unavailable {
+		return fmt.Errorf("unexpected interrupted merge: %v", err)
+	}
+	if _, err := db.sql(ctx, `SELECT pg_terminate_backend(pid)`+cut); err != nil {
+		return err
+	}
+	if _, err := db.sql(ctx, `DROP TRIGGER dlq_cut ON replication_tasks_dlq; DROP FUNCTION dlq_cut()`); err != nil {
+		return err
+	}
+	if err := check("after-kill", "10,11", 9, true); err != nil {
+		return err
+	}
+	restarted, err := standby.launch(ctx, old.Path, "dlq-restart", "history")
+	if err != nil {
+		return err
+	}
+	standby.peers[0] = restarted
+	fmt.Fprintf(trace, "restart\t%s\t%d\t%d\n", old.Path, old.Process.Pid, restarted.Process.Pid)
+	if err := awaitRestore(ctx, "recovered DLQ", func(ctx context.Context) error {
+		page, err := client.GetDLQMessages(ctx, &history.GetDLQMessagesRequest{ShardId: 1, SourceCluster: "active", InclusiveEndMessageId: 11, MaximumPageSize: 2, Type: merge.Type})
+		items := page.GetReplicationTasks()
+		if err != nil || len(items) != 2 || items[0].SourceTaskId != 10 || items[1].SourceTaskId != 11 {
+			return fmt.Errorf("restart page %v: %v", page, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, phase := range []string{"recover", "replay"} {
 		before := relay.dlqReads.Load()
 		resp, err := client.MergeDLQMessages(ctx, merge)
 		if err != nil || len(resp.GetNextPageToken()) != 0 || relay.dlqReads.Load() <= before {
