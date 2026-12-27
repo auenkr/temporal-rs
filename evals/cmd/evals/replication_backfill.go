@@ -273,11 +273,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				a := task.GetSyncVersionedTransitionTaskAttributes()
 				if gate := r.validityLag.Load(); gate != nil && a.GetRunId() == gate.run {
 					select {
-					case gate.held <- task.GetVersionedTransition().GetTransitionCount():
-					default:
+					case gate.held <- task:
+					case <-gate.release:
+					case <-ctx.Done():
+						return ctx.Err()
 					}
 					select {
 					case <-gate.release:
+					case <-gate.advance:
 					case <-ctx.Done():
 						return ctx.Err()
 					}

@@ -20,7 +20,9 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	replication "go.temporal.io/server/api/replication/v1"
 	token "go.temporal.io/server/api/token/v1"
+	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
@@ -31,7 +33,8 @@ import (
 
 type validityGate struct {
 	run     string
-	held    chan int64
+	held    chan *replication.ReplicationTask
+	advance chan struct{}
 	release chan struct{}
 }
 
@@ -102,11 +105,11 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		return rows, err
 	}
 	for attempt := int32(2); attempt <= attempts; attempt++ {
-		before, err := read(attempt-1, enums.PENDING_ACTIVITY_STATE_STARTED)
+		_, err := read(attempt-1, enums.PENDING_ACTIVITY_STATE_STARTED)
 		if err != nil {
 			return err
 		}
-		gate := &validityGate{run: run.String(), held: make(chan int64, 1), release: make(chan struct{})}
+		gate := &validityGate{run: run.String(), held: make(chan *replication.ReplicationTask, 1), advance: make(chan struct{}), release: make(chan struct{})}
 		standby.activityRelay.validityLag.Store(gate)
 		release := sync.OnceFunc(func() {
 			standby.activityRelay.validityLag.Store(nil)
@@ -131,14 +134,48 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		if proto.Unmarshal(queued.ComponentRef, &ref) != nil || ref.GetBusinessId() != id || ref.GetRunId() != run.String() || ref.GetNamespaceId() != ns || ref.GetExecutionVersionedTransition().GetTransitionCount() <= 1 {
 			return fmt.Errorf("unexpected Matching reference: %v", ref.GetExecutionVersionedTransition())
 		}
-		select {
-		case count := <-gate.held:
-			if count != int64(2*attempt-2) || count != ref.ExecutionVersionedTransition.TransitionCount || ref.ExecutionVersionedTransition.NamespaceFailoverVersion != 1 || queued.Stamp != attempt {
-				return fmt.Errorf("held transition %d disagrees with Matching retry %v stamp=%d", count, ref.ExecutionVersionedTransition, queued.Stamp)
+		target := ref.ExecutionVersionedTransition
+		if target.NamespaceFailoverVersion != 1 || queued.Stamp != attempt || (os.Getenv("RESTORE_RUST_PEERS") != "receiver-reverse" && target.TransitionCount != int64(2*attempt-2)) {
+			return fmt.Errorf("unexpected Matching retry %v stamp=%d", target, queued.Stamp)
+		}
+		deadline := time.After(45 * time.Second)
+		for {
+			var event *replication.ReplicationTask
+			select {
+			case event = <-gate.held:
+			case <-deadline:
+				return fmt.Errorf("no replication task held for %v", target)
 			}
-			fmt.Printf("held run=%s transition=%d queued=%v stamp=%d\n", run, count, ref.ExecutionVersionedTransition, queued.Stamp)
-		case <-time.After(45 * time.Second):
-			return fmt.Errorf("no replication task held")
+			artifact := event.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
+			snapshot := artifact.GetSyncWorkflowStateSnapshotAttributes().GetState()
+			nodes := snapshot.GetChasmNodes()
+			info := snapshot.GetExecutionInfo()
+			if m := artifact.GetSyncWorkflowStateMutationAttributes().GetStateMutation(); m != nil {
+				nodes, info = m.GetUpdatedChasmNodes(), m.GetExecutionInfo()
+			}
+			var stored activity.ActivityAttemptState
+			if node := nodes["LastAttempt"]; node != nil {
+				if err := proto.Unmarshal(node.GetData().GetData(), &stored); err != nil {
+					return err
+				}
+			}
+			vt := event.GetVersionedTransition()
+			fmt.Printf("held run=%s task=%d transition=%v queued=%v stamp=%d snapshot=%t history=%v root=%v attempt=%d storedStamp=%d started=%d\n", run, event.GetSourceTaskId(), vt, target, queued.Stamp, snapshot != nil, info.GetTransitionHistory(), nodes[""].GetMetadata().GetLastUpdateVersionedTransition(), stored.Count, stored.Stamp, stored.StartedStamp)
+			if proto.Equal(vt, target) {
+				break
+			}
+			if vt.GetNamespaceFailoverVersion() != 1 || vt.GetTransitionCount() >= target.TransitionCount {
+				return fmt.Errorf("held transition %v disagrees with Matching retry %v", vt, target)
+			}
+			select {
+			case gate.advance <- struct{}{}:
+			case <-deadline:
+				return fmt.Errorf("intermediate task blocked")
+			}
+		}
+		before, err := standaloneRows(ctx, "global_standby", run)
+		if err != nil {
+			return err
 		}
 		req := &hs.IsActivityTaskValidRequest{NamespaceId: ns, ComponentRef: queued.ComponentRef, Stamp: queued.Stamp}
 		check := func(side int, phase string, code codes.Code, valid bool, msg string) error {
@@ -158,6 +195,22 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 			return fmt.Errorf("standby changed before release: %v", err)
 		}
 		release()
+		if err := awaitRestore(ctx, "durable Matching transition", func(ctx context.Context) error {
+			cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_standby", "-Atc", fmt.Sprintf(`SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex')`, run[:]))
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			out, err := cmd.Output()
+			if err != nil {
+				return err
+			}
+			data, err := hex.DecodeString(strings.TrimSpace(string(out)))
+			var info pb.WorkflowExecutionInfo
+			if err != nil || proto.Unmarshal(data, &info) != nil || len(info.TransitionHistory) == 0 || !proto.Equal(info.TransitionHistory[len(info.TransitionHistory)-1], target) {
+				return fmt.Errorf("standby history %v expected %v", info.TransitionHistory, target)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 		after, err := read(attempt, enums.PENDING_ACTIVITY_STATE_SCHEDULED)
 		if err != nil || before == after {
 			return fmt.Errorf("standby failed to advance: %v", err)
