@@ -33,6 +33,7 @@ var HistoryActivityForcePublic = Scenario{Name: "history_activity_force_public",
 		return err
 	}
 	var cases []pausedWorkflow
+	var canceled []pendingCancelProbe
 	var failures []error
 	for _, explicit := range []bool{false, true} {
 		queue := "public-force-" + uuid.NewString()
@@ -48,6 +49,16 @@ var HistoryActivityForcePublic = Scenario{Name: "history_activity_force_public",
 			failures = append(failures, fmt.Errorf("explicit run=%t: %w", explicit, err))
 		}
 		cases = append(cases, workflow)
+		for _, payload := range []string{"result", "cancel", "failure"} {
+			probe, err := newPendingCancelProbe(ctx, env, ns.GetNamespaceInfo().GetId(), explicit, payload)
+			if err != nil {
+				return err
+			}
+			if err := probe.check(ctx, api, false); err != nil {
+				failures = append(failures, fmt.Errorf("explicit run=%t oversized %s: %w", explicit, payload, err))
+			}
+			canceled = append(canceled, probe)
+		}
 	}
 	if len(failures) != 0 {
 		return errors.Join(failures...)
@@ -58,6 +69,11 @@ var HistoryActivityForcePublic = Scenario{Name: "history_activity_force_public",
 	for _, workflow := range cases {
 		if err := workflow.publicForce(ctx, api, true, true); err != nil {
 			return fmt.Errorf("Go takeover for %s: %w", workflow.id, err)
+		}
+	}
+	for _, probe := range canceled {
+		if err := probe.check(ctx, api, true); err != nil {
+			return fmt.Errorf("Go takeover for pending cancellation %s: %w", probe.id, err)
 		}
 	}
 	return nil
@@ -100,6 +116,9 @@ func (w pausedWorkflow) publicForce(ctx context.Context, api ws.WorkflowServiceC
 		}
 		if err := terminalStatus(complete(runID, "a", "force", make([]byte, 2*1024*1024+1)), consts.ErrActivityTaskNotFound); err != nil {
 			return fmt.Errorf("oversized result routed to failure: %w", err)
+		}
+		if err := w.rejectUnstartedPublicFailure(ctx, api, runID); err != nil {
+			return err
 		}
 		after, err := reader.DescribeMutableState(ctx, request)
 		if err != nil {
