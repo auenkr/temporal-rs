@@ -1,7 +1,7 @@
 name: History non-eager heartbeat admission
 on:
   push:
-    branches: [t3/history-non-eager-heartbeat]
+    branches: [t3/history-non-eager-heartbeat-fix]
   workflow_dispatch:
 permissions:
   contents: read

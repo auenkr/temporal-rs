@@ -16,7 +16,16 @@ Run `52125502658` at `f63fc87b3`: Go job `161179991534` emitted all three
 exact admission/pickup markers and the heartbeat retry exhaustion marker.
 The aggregate grep also counted three `non-eager start response` progress
 lines. Restrict the count to `^non-eager attempts=` without changing the
-three exact assertions or the exhaustion gate. Rust result and corrected
-comparison pending. Admission alone cannot establish timer support:
-the candidate also gates pickup timer generation, renewal and expiry on
-`eager_execution_accepted`. No production edits in this probe.
+three exact assertions or the exhaustion gate. Rust job `161179991875`
+passed the two controls and returned Unimplemented for two attempts with
+heartbeat. The independent corrected control is `52126330706` at `a8c7e71c6`.
+
+The fix removes the heartbeat admission restriction while retaining callback,
+link and start-delay restrictions. Pinned Go `applyStarted` in
+`chasm/lib/activity/statemachine.go` arms start-to-close and heartbeat timers
+on Matching pickup. Mirror this on nonduplicate pickup, allow heartbeat
+renewal, and validate expiration with phase, stamp and deadline rather than
+eager origin. The focused Rust test delays pickup beyond one heartbeat window,
+replays pickup, renews, rejects the original wake and schedules one retry at
+the renewed deadline. The paired comparison keeps the corrected controls
+unchanged. Fix verification pending.
