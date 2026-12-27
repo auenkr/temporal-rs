@@ -2,9 +2,14 @@ set -euo pipefail
 
 [[ ${GITHUB_ACTIONS:-} == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 5432 && $SQL_USER == temporal ]]
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
-export EVALS_SCENARIO=history_activity_failure_limits
-records=28
-if [[ ${1:-} == expiration ]]; then
+if (( $# > 1 )); then
+  echo 'Expected at most one activity comparison mode' >&2
+  exit 2
+fi
+if (( $# == 0 )); then
+  export EVALS_SCENARIO=history_activity_failure_limits
+  records=28
+elif [[ $1 == expiration ]]; then
   export EVALS_SCENARIO=history_activity_expiration
   records=14
 elif [[ ${1:-} == final ]]; then
@@ -22,6 +27,9 @@ elif [[ ${1:-} == paused ]]; then
 elif [[ ${1:-} == enabled ]]; then
   export EVALS_SCENARIO=history_activity_paused_stamp
   records=20
+else
+  printf 'Unknown activity comparison mode: %q\n' "$1" >&2
+  exit 2
 fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
