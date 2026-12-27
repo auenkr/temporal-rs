@@ -96,12 +96,18 @@ jobs:
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
-      - if: inputs.timeout_takeover
+      - if: inputs.timeout_takeover && !inputs.schedule_to_start
         run: |
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+      - if: inputs.timeout_takeover && inputs.schedule_to_start
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "pickup-swap=$from->$to stamp=1 physical=1 deadline=preserved" results/retry.trace)" = 1
+          test "$(grep -c '^pickup-swap=' results/retry.trace)" = 1
       - if: inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
