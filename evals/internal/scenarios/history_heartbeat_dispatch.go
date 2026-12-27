@@ -39,12 +39,14 @@ CREATE TRIGGER eval_whn_capture AFTER INSERT ON history_immediate_tasks
 FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); err != nil {
 		return err
 	}
+	var peers []*Env
 	for _, namespace := range []string{"whn-disabled", "whn-enabled"} {
 		peer, err := setupNamespace(ctx, env.Cluster, namespace, false)
 		if err != nil {
 			return err
 		}
 		defer peer.Close()
+		peers = append(peers, peer)
 		for _, capable := range []bool{false, true} {
 			if err := probeHeartbeatDelivery(ctx, peer, logs[0], capable, ""); err != nil {
 				return fmt.Errorf("namespace=%s capable=%t: %w", namespace, capable, err)
@@ -70,19 +72,30 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 			}
 		}
 	}
+	if os.Getenv("WHN_RELOAD") == "1" {
+		return probeHeartbeatReload(ctx, peers, logs[0])
+	}
 	return nil
 }
 
 func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capable bool, fault string) error {
+	task, err := startHeartbeatProbe(ctx, env, capable, fault, time.Minute)
+	if err != nil {
+		return err
+	}
+	return finishHeartbeatProbe(ctx, env, logPath, capable, fault, task, false)
+}
+
+func startHeartbeatProbe(ctx context.Context, env *Env, capable bool, fault string, timeout time.Duration) (*ws.PollWorkflowTaskQueueResponse, error) {
 	id := uuid.NewString()
 	if fault != "" {
 		id = fault + "-" + id
 	}
 	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
 	api := env.Client.WorkflowService()
-	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, waitWorkflow)
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: timeout}, waitWorkflow)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	task, err := api.PollWorkflowTaskQueue(ctx, &ws.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace, Identity: id, WorkerInstanceKey: id, WorkerControlTaskQueue: control,
@@ -90,8 +103,52 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		Capabilities: &ws.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: capable},
 	})
 	if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() || task.GetStartedEventId() != 3 || len(task.GetTaskToken()) == 0 {
-		return fmt.Errorf("ordinary poll: %v", err)
+		return nil, fmt.Errorf("ordinary poll: %v", err)
 	}
+	return task, nil
+}
+
+func probeHeartbeatReload(ctx context.Context, peers []*Env, logPath string) error {
+	path := filepath.Join(os.Getenv("RUNNER_TEMP"), "whn-"+os.Getenv("HISTORY_IMPL")+".yaml")
+	if !filepath.IsAbs(path) || os.Getenv("DYNAMIC_CONFIG") != path {
+		return fmt.Errorf("expected private runner config %s", path)
+	}
+	var tasks []*ws.PollWorkflowTaskQueueResponse
+	for _, peer := range peers {
+		task, err := startHeartbeatProbe(ctx, peer, true, "", 110*time.Second)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, task)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	flipped := strings.NewReplacer("namespace: whn-enabled", "namespace: whn-disabled", "namespace: whn-disabled", "namespace: whn-enabled").Replace(string(original))
+	if err := os.WriteFile(path+".next", []byte(flipped), 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".next", path); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(65 * time.Second):
+	}
+	for index, peer := range peers {
+		if err := finishHeartbeatProbe(ctx, peer, logPath, true, "", tasks[index], true); err != nil {
+			return fmt.Errorf("reload %s: %w", peer.Namespace, err)
+		}
+	}
+	return nil
+}
+
+func finishHeartbeatProbe(ctx context.Context, env *Env, logPath string, capable bool, fault string, task *ws.PollWorkflowTaskQueueResponse, reloaded bool) error {
+	id, runID := task.WorkflowExecution.WorkflowId, task.WorkflowExecution.RunId
+	control := "temporal-sys/worker-commands/" + env.Namespace + "/" + id
+	api := env.Client.WorkflowService()
 	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	received := make(chan error, 1)
@@ -108,9 +165,9 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 		return err
 	}
 	probe := resetWorkflow{env: env, id: id, queue: id}
-	eligible := env.Namespace == "whn-enabled" && capable
+	eligible := (env.Namespace == "whn-enabled") != reloaded && capable
 	started := time.Now()
-	if err := probe.signal(ctx, run.GetRunID(), "first"); err != nil {
+	if err := probe.signal(ctx, runID, "first"); err != nil {
 		return err
 	}
 	if fault != "" {
@@ -147,7 +204,7 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 			return fmt.Errorf("missing eligible heartbeat notification")
 		}
 	}
-	if err := probe.signal(ctx, run.GetRunID(), "second"); err != nil {
+	if err := probe.signal(ctx, runID, "second"); err != nil {
 		return err
 	}
 	select {
@@ -179,10 +236,10 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	if _, err := api.RespondWorkflowTaskCompleted(ctx, &ws.RespondWorkflowTaskCompletedRequest{Namespace: env.Namespace, Identity: id, TaskToken: task.TaskToken}); err != nil {
 		return err
 	}
-	if err := probe.completeTask(ctx, run.GetRunID(), true); err != nil {
+	if err := probe.completeTask(ctx, runID, true); err != nil {
 		return err
 	}
-	events, err := probe.history(ctx, run.GetRunID())
+	events, err := probe.history(ctx, runID)
 	if err != nil || len(events) != 10 || events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first" || events[5].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second" || events[9].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 9 {
 		return fmt.Errorf("unexpected buffered signal history length=%d: %v", len(events), err)
 	}
@@ -190,7 +247,9 @@ func probeHeartbeatDelivery(ctx context.Context, env *Env, logPath string, capab
 	if err != nil || rows != "0" {
 		return fmt.Errorf("unexpected outbound rows=%s: %v", rows, err)
 	}
-	if fault != "" {
+	if reloaded {
+		fmt.Printf("reload=%s sends=%d signals=2 outbound=0\n", env.Namespace, sends)
+	} else if fault != "" {
 		fmt.Printf("fault=%s sends=%d signals=2 outbound=0\n", fault, sends)
 	} else {
 		fmt.Printf("namespace=%s capable=%t sends=%d signals=2 outbound=0\n", env.Namespace, capable, sends)

@@ -6,6 +6,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_reload:
+        type: boolean
+        default: false
       scenario:
         type: string
         default: history_delete
@@ -65,6 +68,9 @@ jobs:
           test "$DYNAMIC_CONFIG" = config/history-heartbeat-dispatch.yaml
           test "$RETEST" != true
           echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
+          if [[ '${{ inputs.heartbeat_reload }}' == true ]]; then
+            echo 'WHN_RELOAD=1' >> "$GITHUB_ENV"
+          fi
           sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
               -e '/^func (h \*Handler) DispatchNexusTask(/i\ var whnDropped sync.Map' \
               -e '/^func (h \*Handler) DispatchNexusTask(/a\ if name := request.GetTaskQueue().GetName(); strings.HasPrefix(name, "temporal-sys/worker-commands/whn-enabled/recover-") { if _, seen := whnDropped.LoadOrStore(name, true); !seen { println("WHN_DROP", name); return nil, status.Error(codes.Unavailable, "one-shot WHN outage") }; println("WHN_RESTORED", name) }' \
@@ -102,6 +108,10 @@ jobs:
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
+          if [[ "$WHN_RELOAD" == 1 ]]; then
+            cp "$DYNAMIC_CONFIG" "$RUNNER_TEMP/whn-go.yaml"
+            export DYNAMIC_CONFIG="$RUNNER_TEMP/whn-go.yaml"
+          fi
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -120,6 +130,10 @@ jobs:
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
+          if [[ "$WHN_RELOAD" == 1 ]]; then
+            cp "$DYNAMIC_CONFIG" "$RUNNER_TEMP/whn-rust.yaml"
+            export DYNAMIC_CONFIG="$RUNNER_TEMP/whn-rust.yaml"
+          fi
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/rust.trace
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
@@ -147,6 +161,11 @@ jobs:
             once 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0'
             once 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0'
             once 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0'
+            if [[ '${{ inputs.heartbeat_reload }}' == true ]]; then
+              test "$WHN_RELOAD" = 1
+              once 'reload=whn-disabled sends=1 signals=2 outbound=0'
+              once 'reload=whn-enabled sends=0 signals=2 outbound=0'
+            fi
             for input in activity child timer; do
               once "input=$input capable=true sends=1 later_signal=0 outbound=0"
               once "input=$input capable=false sends=0 later_signal=0 outbound=0"
