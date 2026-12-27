@@ -10,3 +10,35 @@ The cold fixture isolates Go History from Matching and Worker, as Rust already i
 | Rust | 161246273057 | 26879 → 27469 | 17:47:51.997883959 / 17:48:46.997883959 / 17:48:47.000709476 |
 
 Both promoted before the original deadline. At five seconds past each superseded deadline, attempt one was still running with the second checkpoint intact. Both closed only after the final due time with exact Heartbeat failure details, MaximumAttemptsReached and one Outcome at v2/count 4. The same close time and durable rows remained stable 12s later. Warm jobs Go `161246273106` and Rust `161246273053` also passed. This does not prove individual stale timer dequeues, mixed-binary restart, multiple attempts or stability beyond the observation window.
+
+## Switching standby History implementations before promotion
+
+M2 pick `7c0d7f78541ab2aa7e22b8e91a9cb7ad0e5972e0` on `1e80d8d59`.
+[Actions 52148082027](https://github.com/auenkr/temporal-rs/actions/runs/52148082027)
+passed both `swap-repeated-heartbeat` directions, both same-binary cold
+controls (161252349097 and 161252349402) and both warm controls
+(161252349488 and 161252349365). The pin and deadlines above are unchanged.
+No production changes. Dispatch `history-cold-renewals.yml` for all six.
+
+| Standby | Job | Verified PIDs | Second checkpoint / final due / close UTC, December 27, 2026 |
+| --- | --- | --- | --- |
+| Go → Rust | 161252349426 | 25717 → 26246 | 18:01:18.342356011 / 18:02:13.342356011 / 18:02:13.346020366 |
+| Rust → Go | 161252349371 | 26827 → 27384 | 18:02:42.328412137 / 18:03:37.328412137 / 18:03:37.331299220 |
+
+Only standby History was killed and reaped. Verify both binaries using
+`/proc/<pid>/exe` against the expected executable. Before promotion, the new
+process reported the same running run and attempt one, heartbeat count two,
+exact last heartbeat details and timestamp, no close or outcome. Ordered
+CHASM metadata/data and execution record version matched. Cold cases now
+also compare every matching PostgreSQL timer row across restart, including
+shard, visibility timestamp, task ID, encoding and serialized bytes. Each
+superseded payload remained present once and the final timer matched once.
+
+Both promotions completed before the original deadline. At five seconds
+past each superseded deadline the second checkpoint was still running.
+Only the final deadline produced a Heartbeat timeout carrying the second
+checkpoint and MaximumAttemptsReached, with Outcome version 2/count 4.
+The close timestamp is now checked explicitly alongside unchanged durable
+rows 12 seconds later. These observations cover one attempt and the stated
+window. They do not establish individual timer dequeue order or longer-term
+absence of duplicate work.
