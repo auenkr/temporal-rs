@@ -26,4 +26,17 @@ every child descended from the immediately preceding branch. The candidate
 uses the selected parent for forks and recomputes it from earlier histories
 for each staged child, checking distinct IDs, physical ranges and version
 prefixes. Ordinary continuation still requires the current branch. The
-three-history bound is unchanged. Candidate verification pending.
+three-history bound is unchanged.
+
+Actions `52156113676` at `ffd996971` failed during compilation (E0507),
+not during a comparison. `0af2e9841` clones the branch ID for the uniqueness
+set instead of moving it through `Stored<HistoryBranch>`. No assertions changed.
+Corrected Actions `52157046753` at `0af2e9841` passed all four sequential
+owner pairs: Go→Go `161281024674`, Rust→Go `161281024885`, Go→Rust
+`161281024910`, Rust→Rust `161281025035`. This verifies the staged sibling
+layout, idempotent replay, publication and cold reads described above.
+
+On the nested-fork base `8e12fb2f8` or equivalent, pick `f0bae2368`
+(fixture and initial note), `d2ef26daa` (parent selection and validation),
+`ffd996971` (baseline note), then `0af2e9841` (required ownership fix).
+For production alone take `d2ef26daa` and `0af2e9841` together.
