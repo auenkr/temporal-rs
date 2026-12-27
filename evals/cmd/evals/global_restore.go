@@ -242,7 +242,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 			mode = "history"
 		}
 	}
-	if offset != 0 && os.Getenv("DISPLACED_SOURCE") == "true" {
+	if (offset != 0 && os.Getenv("DISPLACED_SOURCE") == "true") || (offset == 0 && os.Getenv("DISPLACED_RUST_RECEIVER") == "true") {
 		mode = "history"
 	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
