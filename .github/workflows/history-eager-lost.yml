@@ -1,7 +1,7 @@
 name: Lost eager workflow activity grant
 on:
   push:
-    branches: [wip/m2-eager-lost-response, wip/m2-eager-lost-replay, wip/m2-eager-lost-swap, wip/m2-eager-lost-cancel]
+    branches: [wip/m2-eager-lost-response, wip/m2-eager-lost-replay, wip/m2-eager-lost-swap, wip/m2-eager-lost-cancel, wip/m2-eager-lost-cancel-return]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-eager-lost.yml']
   workflow_dispatch:
     inputs:
@@ -19,7 +19,7 @@ jobs:
     uses: ./.github/workflows/evals.yml
     with:
       scenario: >-
-        ${{ (inputs.cancel_before_retry || github.ref_name == 'wip/m2-eager-lost-cancel') && 'history_eager_lost_cancel' ||
+        ${{ (inputs.cancel_before_retry || startsWith(github.ref_name, 'wip/m2-eager-lost-cancel')) && 'history_eager_lost_cancel' ||
             (inputs.swap || github.ref_name == 'wip/m2-eager-lost-swap') && 'history_eager_lost_swap' || 'history_eager_lost' }}
       frontend: go
       history: rust

@@ -61,7 +61,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	}
 	delay := 3 * time.Second
 	if cancelRetry {
-		delay = 10 * time.Second
+		delay = 23 * time.Second
 	}
 	id := uuid.NewString()
 	workflow := resetWorkflow{env: env, id: id, queue: "lost-wf-" + id}
@@ -149,19 +149,15 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
                 AND (SELECT count(*) FROM activity_info_maps a WHERE a.run_id=e.run_id)=%d
                 AND EXISTS (SELECT 1 FROM history_node n WHERE n.tree_id=e.run_id);`, next, pending))
 	}
-	if owner != replacement {
-		baseline, err := snapshot(6, 1)
-		if err != nil || baseline == "" {
-			return fmt.Errorf("missing committed grant: %v", err)
-		}
+	takeover := func(from, to string, next, pending int, baseline string, deadline time.Time) error {
 		before := env.Cluster.PIDs()
 		if err := env.Cluster.CrashService("history"); err != nil {
 			return err
 		}
-		if stopped, err := snapshot(6, 1); err != nil || stopped != baseline {
-			return fmt.Errorf("grant changed while stopped: %v", err)
+		if stopped, err := snapshot(next, pending); err != nil || stopped != baseline {
+			return fmt.Errorf("state changed while stopped next=%d: %v", next, err)
 		}
-		if err := env.Cluster.StartStoppedHistory(ctx, replacement); err != nil {
+		if err := env.Cluster.StartStoppedHistory(ctx, to); err != nil {
 			return err
 		}
 		after := env.Cluster.PIDs()
@@ -174,13 +170,26 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("unchanged History PID")
 		}
 		desc, err := env.Client.DescribeWorkflowExecution(ctx, id, run.GetRunID())
-		if err != nil || len(desc.PendingActivities) != 1 || desc.PendingActivities[0].ActivityId != id || desc.PendingActivities[0].Attempt != 1 || desc.PendingActivities[0].State != enums.PENDING_ACTIVITY_STATE_STARTED {
-			return fmt.Errorf("replacement did not recover running grant: %v", err)
+		if err != nil || len(desc.GetPendingActivities()) != pending {
+			return fmt.Errorf("replacement pending=%d want=%d: %v", len(desc.GetPendingActivities()), pending, err)
 		}
-		if recovered, err := snapshot(6, 1); err != nil || recovered != baseline {
-			return fmt.Errorf("grant changed on takeover: %v", err)
+		if pending == 1 && (desc.PendingActivities[0].ActivityId != id || desc.PendingActivities[0].Attempt != 1 || desc.PendingActivities[0].State != enums.PENDING_ACTIVITY_STATE_STARTED) {
+			return fmt.Errorf("replacement did not recover running grant")
 		}
-		fmt.Printf("lost eager takeover run=%s %s:%d->%s:%d peers stable SQL unchanged remaining=%s\n", run.GetRunID(), owner, before["history"], replacement, after["history"], time.Until(due))
+		if recovered, err := snapshot(next, pending); err != nil || recovered != baseline {
+			return fmt.Errorf("state changed on takeover next=%d: %v", next, err)
+		}
+		fmt.Printf("lost eager takeover run=%s %s:%d->%s:%d peers stable SQL unchanged next=%d pending=%d remaining=%s\n", run.GetRunID(), from, before["history"], to, after["history"], next, pending, time.Until(deadline))
+		return nil
+	}
+	if owner != replacement {
+		baseline, err := snapshot(6, 1)
+		if err != nil || baseline == "" {
+			return fmt.Errorf("missing committed grant: %v", err)
+		}
+		if err := takeover(owner, replacement, 6, 1, baseline, due); err != nil {
+			return err
+		}
 	}
 	replay := func(stage string, next, pending int) error {
 		before, err := snapshot(next, pending)
@@ -241,6 +250,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return err
 		}
 	}
+	var committedCancel string
 	if cancelRetry {
 		if err := workflow.signal(ctx, run.GetRunID(), "cancel-retry"); err != nil {
 			return err
@@ -259,14 +269,27 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err != nil || response == nil || len(response.ActivityTasks) != 0 {
 			return fmt.Errorf("cancel retry grants=%d: %v", len(response.GetActivityTasks()), err)
 		}
+		committedCancel, err = snapshot(13, 0)
+		if err != nil || committedCancel == "" {
+			return fmt.Errorf("missing committed cancellation: %v", err)
+		}
 		if err := replay("canceled", 13, 0); err != nil {
 			return err
 		}
 		if err := noBacklog(); err != nil {
 			return err
 		}
+		if err := takeover(replacement, owner, 13, 0, committedCancel, retryAt); err != nil {
+			return err
+		}
+		if err := replay("recovered-cancel", 13, 0); err != nil {
+			return err
+		}
+		if err := noBacklog(); err != nil {
+			return err
+		}
 		if !time.Now().Before(retryAt) {
-			return fmt.Errorf("cancellation missed retry deadline %v", retryAt)
+			return fmt.Errorf("recovered cancellation replay missed retry deadline %v", retryAt)
 		}
 	} else if attempts == 2 {
 		if err := wantStoredTask(ctx, activityQueue.Name); err != nil {
@@ -296,7 +319,11 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		}
 	}
 	quiet, cancel := context.WithTimeout(ctx, timeout+24*time.Second)
-	timer := time.AfterFunc(timeout+time.Second, cancel)
+	quietFor := timeout + time.Second
+	if cancelRetry {
+		quietFor = max(quietFor, time.Until(retryAt.Add(8*time.Second)))
+	}
+	timer := time.AfterFunc(quietFor, cancel)
 	defer timer.Stop()
 	defer cancel()
 	extra, err := api.PollActivityTaskQueue(quiet, poll)
@@ -315,6 +342,9 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		}
 		if err := replay("past-retry", 13, 0); err != nil {
 			return err
+		}
+		if current, err := snapshot(13, 0); err != nil || current != committedCancel {
+			return fmt.Errorf("committed cancellation changed past retry: %v", err)
 		}
 	}
 	if err := workflow.completeTask(ctx, run.GetRunID(), true); err != nil {
@@ -340,7 +370,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 				}
 			}
 		}
-		fmt.Printf("lost eager canceled run=%s %s->%s canceled=%s retry=%s events=15 Matching=0 quiet=%s\n", run.GetRunID(), owner, replacement, events[10].EventTime.AsTime(), retryAt, timeout+time.Second)
+		fmt.Printf("lost eager canceled run=%s %s->%s->%s canceled=%s retry=%s events=15 Matching=0 SQL unchanged quiet=%s\n", run.GetRunID(), owner, replacement, owner, events[10].EventTime.AsTime(), retryAt, quietFor)
 		return nil
 	}
 	if err != nil || len(events) != 11 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != id || events[7].GetWorkflowTaskScheduledEventAttributes() == nil || events[10].GetWorkflowExecutionCompletedEventAttributes() == nil {
