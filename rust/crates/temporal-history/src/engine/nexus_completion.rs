@@ -103,7 +103,10 @@ impl WorkflowApi {
                 invoked,
             )?;
         }
-        if workflow {
+        if workflow
+            || (reference.archetype_id == temporal_chasm::scheduler::archetype()
+                && !state.is_running())
+        {
             return super::callback::persist(lease, shard.as_ref()).await;
         }
         lease

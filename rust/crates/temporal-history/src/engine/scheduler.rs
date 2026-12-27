@@ -401,14 +401,18 @@ impl WorkflowApi {
 
     pub async fn check_scheduler_reattach(&self, task: &Task) -> Result<()> {
         let shard = self.shard()?;
-        let mut lease = self.any_run(&shard, &task.workflow_key, archetype()).await?;
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
         // Match Go SchedulerCallbacksTaskHandler.Validate on redelivery.
         let invoker = state.scheduler_invoker_state()?;
-        if invoker.buffered_starts.iter().any(|b| {
-            !b.has_callback && !b.run_id.is_empty() && b.completed.is_none()
-        }) {
+        if invoker
+            .buffered_starts
+            .iter()
+            .any(|b| !b.has_callback && !b.run_id.is_empty() && b.completed.is_none())
+        {
             return Err(Error::NotPorted("scheduler callback reattachment"));
         }
         lease.release()

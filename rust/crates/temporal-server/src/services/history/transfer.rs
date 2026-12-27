@@ -46,7 +46,10 @@ impl Transfer {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
             let engine = shard.engine().await?;
             let api = engine.workflows().ok_or(TaskError::Retry)?;
-            return api.check_scheduler_reattach(task).await.map_err(TaskError::from);
+            return api
+                .check_scheduler_reattach(task)
+                .await
+                .map_err(TaskError::from);
         }
         if temporal_history::engine::WorkflowApi::is_schedule_export(task) {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;

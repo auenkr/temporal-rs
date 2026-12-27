@@ -226,9 +226,12 @@ impl MutableState {
                     .execution_state()
                     .request_ids
                     .get(&state.request_id)
-                    .is_some_and(|r| r.event_type == EventType::WorkflowExecutionOptionsUpdated as i32);
+                    .is_some_and(|r| {
+                        r.event_type == EventType::WorkflowExecutionOptionsUpdated as i32
+                    });
                 #[cfg(feature = "eval-scheduler-chain")]
-                let manual = temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
+                let manual =
+                    temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
                 #[cfg(not(feature = "eval-scheduler-chain"))]
                 let manual = false;
                 let enabled = cfg!(feature = "eval-scheduler-delivery")

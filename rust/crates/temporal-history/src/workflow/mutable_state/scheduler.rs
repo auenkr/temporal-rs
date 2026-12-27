@@ -228,17 +228,22 @@ impl MutableState {
         if !self.is_running() {
             // A V1 handoff leaves the original callback attached. Never wake a
             // closed invoker or redirect the completion to a replacement run.
-            if self.scheduler_flags()?.1
+            if !(self.scheduler_flags()?.1
                 && !reference.key.run_id.is_empty()
                 && reference.key.run_id == self.execution_state().run_id
                 && !completion.request_id.is_empty()
-                && self.scheduler_invoker_state()?.buffered_starts.iter().any(|b| {
-                    b.has_callback && !b.run_id.is_empty() && b.request_id == completion.request_id
-                })
+                && self
+                    .scheduler_invoker_state()?
+                    .buffered_starts
+                    .iter()
+                    .any(|b| {
+                        b.has_callback
+                            && !b.run_id.is_empty()
+                            && b.request_id == completion.request_id
+                    }))
             {
-                return Ok(false);
+                return Err(Error::not_found("scheduler not found"));
             }
-            return Err(Error::not_found("scheduler not found"));
         }
         if self
             .chasm_nodes

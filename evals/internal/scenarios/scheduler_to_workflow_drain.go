@@ -95,15 +95,26 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
 		}
 		fmt.Printf("reverse callback status=%s attempt=%d failure=%v\n", cb.Status, cb.Attempt, cb.LastAttemptFailure)
-		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("reverse closed invoker unchanged=%t starts=%d completion=%v\n", proto.Equal(inv, i), len(inv.BufferedStarts), inv.BufferedStarts[0].Completed)
 		return nil
 	}); err != nil {
 		return err
 	}
+	closeEvent, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+	if err != nil || closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil || closeEvent.EventTime == nil {
+		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
+	}
+	want := proto.Clone(i).(*schedulerpb.InvokerState)
+	done := want.BufferedStarts[0]
+	done.Completed = &schedulespb.CompletedResult{Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, CloseTime: closeEvent.EventTime}
+	want.BufferedStarts = append(want.BufferedStarts[1:], done)
+	want.BufferedStarts[0].DesiredTime = closeEvent.EventTime
+	want.BufferedStarts[0].Attempt = 0
+	want.BufferedStarts[1].Attempt = 0
+	if err := verifyInvoker(ctx, ns, id, want); err != nil {
+		return fmt.Errorf("closed scheduler completion: %w", err)
+	}
+	fmt.Printf("reverse recorded blocker=%s closed=%v deferred=2\n", done.RunId, done.Completed.CloseTime)
+
 	for n, start := range i.BufferedStarts[1:] {
 		// Pinned V1 defaults to the version before MigrationHandoffFixes.
 		target := id + "-target-" + start.NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
@@ -156,6 +167,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}
 	cb, err := drainCallback(ctx, ns, w)
 	if err != nil {
+		return err
+	}
+	if err := verifyInvoker(ctx, ns, id, want); err != nil {
 		return err
 	}
 	return verifySuccess(cb, 1)
