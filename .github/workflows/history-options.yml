@@ -63,7 +63,8 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
           git restore -- crates/temporal-history/src/engine/reset_versions.rs crates/temporal-client/src/history.rs
-      - working-directory: evals
+      - name: Establish Go receiver behavior before Rust comparison
+        working-directory: evals
         shell: bash
         run: |
           compare_options() (
