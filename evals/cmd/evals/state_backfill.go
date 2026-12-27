@@ -324,7 +324,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				return err
 			}
 			if test == "disagreement" {
-				relay.alterStart.Store(&common.WorkflowExecution{WorkflowId: owner.run.RunId, RunId: first.RunId})
+				relay.alterStart.Store(&snapshotStartOverride{runID: owner.run.RunId, previous: first.RunId})
 				defer relay.alterStart.Store(nil)
 				owner.events.Events[0].GetWorkflowExecutionStartedEventAttributes().ContinuedExecutionRunId = first.RunId
 			}
@@ -350,24 +350,37 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if err != nil || !proto.Equal(current.GetExecution(), owner.run) {
 					return fmt.Errorf("%s owner changed: %v %v", test, current.GetExecution(), err)
 				}
-				return verify(owner.run, owner.events, 1)
+				if err := verify(owner.run, owner.events, 1); err != nil {
+					return err
+				}
+				if _, err := read(ctx, target, chain[1].run); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("%s unexpected middle: %v", test, err)
+				}
+				return verify(root.run, root.events, 1)
 			}
-			for range 2 {
-				delivery := send(root.state)
-				fmt.Printf("safety %s root=%d owner=%d delivery=%v\n", test, root.events.Events[0].Version, owner.events.Events[0].Version, delivery)
+			before := relay.stateReads.Load()
+			if err := send(root.state); err != nil {
+				return fmt.Errorf("%s initial delivery: %w", test, err)
+			}
+			replay := func() error {
 				if err := check(); err != nil {
 					return err
 				}
-				if delivery == nil {
-					if err := verify(root.run, root.events, 1); err != nil {
-						return err
-					}
-				} else if _, err := read(ctx, target, root.run); status.Code(err) != codes.NotFound {
-					return fmt.Errorf("%s rejected root persisted: %v", test, err)
+				reads := relay.stateReads.Load()
+				if err := send(root.state); err != nil {
+					return err
 				}
+				if relay.stateReads.Load() != reads {
+					return fmt.Errorf("%s duplicate refetch", test)
+				}
+				fmt.Printf("safety %s root=%d owner=%d current=%s\n", test, root.events.Events[0].Version, owner.events.Events[0].Version, owner.run.RunId)
+				return check()
 			}
-			takeover = append(takeover, check)
-			return nil
+			if relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("%s expected one root fetch", test)
+			}
+			takeover = append(takeover, replay)
+			return replay()
 		}
 		if test == "new-owner" || test == "stale" {
 			afterFailover = append(afterFailover, probe)
