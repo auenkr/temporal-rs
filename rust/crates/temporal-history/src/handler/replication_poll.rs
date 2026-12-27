@@ -86,7 +86,8 @@ impl HistoryHandler {
             .get(&self.dynamic_config)
             .get();
         let now = services.time_source.now();
-        let refresh = crate::time::add(now, temporal_common::backoff::jitter(interval, coefficient));
+        let refresh =
+            crate::time::add(now, temporal_common::backoff::jitter(interval, coefficient));
         let high = engine.replication_poll_end(end(shard.as_ref()), now, refresh);
         if token.last_retrieved_message_id >= high {
             return Err(Error::unavailable("replication cursor ahead of shard"));

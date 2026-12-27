@@ -80,7 +80,10 @@ impl Engine for WorkflowEngine {
             .replication_max
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some((max.last_id?, max.visibility.unwrap_or_else(chrono::Utc::now)))
+        Some((
+            max.last_id?,
+            max.visibility.unwrap_or_else(chrono::Utc::now),
+        ))
     }
 
     fn replication_poll_end(
@@ -97,7 +100,8 @@ impl Engine for WorkflowEngine {
             max.refresh = Some(refresh);
             high
         } else {
-            max.last_id.map_or(high, |id| high.min(id.saturating_add(1)))
+            max.last_id
+                .map_or(high, |id| high.min(id.saturating_add(1)))
         };
         max.last_id = Some(end - 1);
         end
