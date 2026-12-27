@@ -15,3 +15,17 @@ The relay delivered heartbeat 3 before 2, held termination and withheld the cove
 Go emitted a start mutation from version 2 count zero carrying the latest heartbeat and termination, then verified counts 2, 3 and 4. Rust regenerated four full count 4 snapshots with the exact heartbeat and outcome. No stale mutation base appeared. Both receivers retained Completed/Terminated record 3, the winning pointer including xmin and the winning rows until completion with the original token. Both ended with exactly one repair. The watermark jump covers the old slots after shard reacquisition and does not count delivered tasks.
 
 No production change was needed. This covers a single process crash with PostgreSQL intact and a live Go receiver. It does not cover simultaneous crashes, database loss, a Rust receiver or wire identity. No application retries or deadline changes were added.
+
+## Continuous Rust receiver
+
+Branch `wip/m5-displaced-source-restart-rust-receiver` extends `5b9e7d719`. Actions 52164525208 passed at `0764c33a95299fee6d5c0340f1b53bcb6660c9db` with `fixture=displaced-source-restart-rust`. Both jobs verified the active Rust History executable and PID before the conflict, during standby source downtime and after original-token completion. The Go receiver controls above were reused.
+
+| Observation | Go source job 161304958816 | Rust source job 161304958463 |
+| --- | --- | --- |
+| Continuous Rust receiver PID | 24563 | 24969 |
+| Source PID | 24643 → 25218 | 25049 → 25651 |
+| Stream | 3 → 6 | 2 → 7 |
+| Withheld exclusive watermark | 1048593 | 1048582 |
+| Start, heartbeat slots, termination | 1048587, 1048590, 1048592, 1048596 | 1048577, 1048579, 1048581, 1048583 |
+
+Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed four full terminal snapshots at count 4. Neither reused a stale base. Each replacement stream reached exclusive 2097152. Both jobs observed one repair from version 2 count 1 through winner completion, exact heartbeat and conflict outcome, Completed/Terminated record 3 throughout recovery and unchanged winning pointer and rows until completion. No production fix was needed. This extends the single source crash case to Rust receivers with surviving PostgreSQL. Simultaneous loss of both processes remains untested here.
