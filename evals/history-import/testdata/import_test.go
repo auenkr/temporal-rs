@@ -18,6 +18,10 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	"github.com/temporalio/ringpop-go"
+	"github.com/temporalio/ringpop-go/discovery/statichosts"
+	"github.com/temporalio/ringpop-go/swim"
+	"github.com/temporalio/tchannel-go"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -37,6 +41,8 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/membership"
+	monitoring "go.temporal.io/server/common/membership/ringpop"
 	"go.temporal.io/server/common/membership/static"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives"
@@ -93,7 +99,8 @@ func TestHistoryImport(t *testing.T) {
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
 	ambiguous := os.Getenv("AMBIGUOUS_IMPORT") == "true"
 	defaults := ambiguous || os.Getenv("DEFAULT_IMPORT") == "true"
-	automatic := defaults || os.Getenv("AUTO_IMPORT") == "true"
+	discover := os.Getenv("DISCOVER_IMPORT") == "true"
+	automatic := defaults || discover || os.Getenv("AUTO_IMPORT") == "true"
 	inFlight := automatic || os.Getenv("TRANSFER_IMPORT") == "true"
 	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
 	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
@@ -146,6 +153,7 @@ func TestHistoryImport(t *testing.T) {
 	target := &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
 	var survivor historyservice.HistoryServiceClient
 	var shardID int32
+	var discovery membership.ServiceResolver
 	var transfer func()
 	var withheld *grpc.Server
 	if multi {
@@ -203,6 +211,11 @@ func TestHistoryImport(t *testing.T) {
 			t.Fatalf("History ownership did not converge, members wanted %d", count)
 		}
 		wait(2)
+		if discover {
+			info, err := admin.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+			check(err)
+			discovery = importDiscovery(t, info.ClusterId, shardID)
+		}
 		for common.WorkflowIDToHistoryShard(ns, target.WorkflowId, 4) != shardID {
 			target.WorkflowId = uuid.NewString()
 		}
@@ -484,7 +497,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						sent[i] = make(chan struct{}, 1)
 						var client historyservice.HistoryServiceClient
 						if automatic {
-							routes[i] = &importRoute{sent: sent[i], original: request}
+							routes[i] = &importRoute{sent: sent[i], original: request, discovery: discovery}
 							client = routes[i].client(t, defaults)
 							callers[i] = client
 							if i == 0 {
@@ -667,6 +680,9 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						t.Fatalf("wins=%d or changed physical history", wins)
 					}
 					verify("1|4")
+					if discover {
+						assertDiscovery(t, discovery, shardID, 1, "127.0.0.1:7334")
+					}
 					before := snapshot()
 					if automatic {
 						if attempt.Err() != nil || !bytes.Equal(request.Token, original) {
@@ -1770,21 +1786,65 @@ func (r *importRelay) ImportWorkflowExecution(ctx context.Context, req *historys
 	return nil, ctx.Err()
 }
 
+func importDiscovery(t *testing.T, clusterID string, shardID int32) membership.ServiceResolver {
+	t.Helper()
+	channel, err := tchannel.NewChannel("import-ringpop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(channel.Close)
+	if err := channel.ListenAndServe("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	ring, err := ringpop.New("temporal-"+clusterID, ringpop.Channel(channel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ring.Destroy() })
+	if _, err := ring.Bootstrap(&swim.BootstrapOptions{JoinSize: 1, ParallelismFactor: 10, MaxJoinDuration: 15 * time.Second, DiscoverProvider: statichosts.New("127.0.0.1:6933")}); err != nil {
+		t.Fatal(err)
+	}
+	resolver := monitoring.NewImportResolver(primitives.HistoryService, 7234, ring, dynamicconfig.RingpopReplicaPoints.Get(dynamicconfig.NewNoopCollection())(), log.NewNoopLogger())
+	resolver.Start()
+	t.Cleanup(resolver.Stop)
+	assertDiscovery(t, resolver, shardID, 2, "127.0.0.1:7234")
+	return resolver
+}
+
+func assertDiscovery(t *testing.T, resolver membership.ServiceResolver, shardID int32, count int, address string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		host, err := resolver.Lookup(strconv.Itoa(int(shardID)))
+		if err == nil && host.GetAddress() == address && resolver.MemberCount() == count {
+			t.Logf("Ringpop History members=%d shard=%d owner=%s", count, shardID, address)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("History discovery wanted %d members and owner %s, got %v", count, address, resolver.Members())
+}
+
 type importRoute struct {
-	relay    string
-	sent     chan struct{}
-	original *historyservice.ImportWorkflowExecutionRequest
-	trace    []string
+	discovery membership.ServiceResolver
+	relay     string
+	sent      chan struct{}
+	original  *historyservice.ImportWorkflowExecutionRequest
+	trace     []string
 }
 
 func (route *importRoute) client(t *testing.T, defaults bool) historyservice.HistoryServiceClient {
-	monitor := static.NewMonitor(map[primitives.ServiceName]static.Hosts{
-		primitives.HistoryService: static.SingleLocalHost("127.0.0.1:7334"),
-	})
-	monitor.Start()
-	resolver, err := monitor.GetResolver(primitives.HistoryService)
-	if err != nil {
-		t.Fatal(err)
+	resolver := route.discovery
+	if resolver == nil {
+		monitor := static.NewMonitor(map[primitives.ServiceName]static.Hosts{
+			primitives.HistoryService: static.SingleLocalHost("127.0.0.1:7334"),
+		})
+		monitor.Start()
+		var err error
+		resolver, err = monitor.GetResolver(primitives.HistoryService)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	raw := historyclient.NewClient(dynamicconfig.NewNoopCollection(), resolver, log.NewNoopLogger(), 4, route, historyclient.DefaultTimeout)
 	t.Cleanup(raw.(interface{ Stop() }).Stop)
@@ -1845,6 +1905,12 @@ func (route *importRoute) verify(t *testing.T, caller int, result codes.Code) {
 	t.Helper()
 	trace := route.trace
 	t.Logf("automatic caller=%d wire=%v", caller, trace)
+	if route.discovery != nil {
+		if len(trace) < 2 || trace[0] != "127.0.0.1:7234/Unavailable" || trace[len(trace)-1] != "127.0.0.1:7334/"+result.String() {
+			t.Fatal("missing direct owner interruption or discovered survivor")
+		}
+		return
+	}
 	if len(trace) < 3 || trace[0] != "127.0.0.1:7334/Aborted" || trace[1] != "127.0.0.1:7234/Unavailable" || trace[len(trace)-1] != "127.0.0.1:7334/"+result.String() {
 		t.Fatal("missing automatic redirect, interruption or recovery")
 	}
