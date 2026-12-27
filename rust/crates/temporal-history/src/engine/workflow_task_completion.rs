@@ -164,10 +164,15 @@ impl WorkflowApi {
         if !state.is_running() {
             return Err(task_not_found());
         }
-        let mut task = started_task(state, &token)?;
-        if token.version != 0 && task.version != token.version {
-            return Err(task_not_found());
-        }
+        let mut task = match started_task(state, &token) {
+            Ok(task) if token.version == 0 || task.version == token.version => task,
+            _ => {
+                // A stale completion has not mutated the run. Preserve the current
+                // task and its update waiters, as Go does with releaseLeaseWithError=false.
+                lease.release()?;
+                return Err(task_not_found());
+            }
+        };
         let original = task.clone();
         let namespace = state.namespace().name().to_owned();
         let sticky = request.sticky_attributes.as_ref();
