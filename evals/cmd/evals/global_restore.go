@@ -432,6 +432,9 @@ func globalRestore() (err error) {
 	if os.Getenv("MATCHING_XDC") == "true" {
 		return matchingXDC(ctx, active, standby, name)
 	}
+	if os.Getenv("ACTIVITY_FAILOVER") == "true" {
+		return activityFailover(ctx, active, standby, name)
+	}
 	if os.Getenv("REMOTE_NAMESPACE") == "true" {
 		return compareRemoteNamespace(ctx, active, standby, name)
 	}

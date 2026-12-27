@@ -16,7 +16,7 @@ use temporal_proto::temporal::server::api::{
     enums::v1::{ReplicationFlowControlCommand, TaskPriority},
     replication::v1::{
         ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
-        replication_task::Attributes::HistoryTaskAttributes,
+        replication_task::Attributes::{HistoryTaskAttributes, SyncActivityTaskAttributes},
     },
 };
 use tokio_stream::StreamExt;
@@ -106,6 +106,17 @@ impl Receiver {
             }
             let ack = progress.advance(&batch)?;
             for task in batch.replication_tasks {
+                if let Some(SyncActivityTaskAttributes(activity)) = task.attributes {
+                    if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
+                        != client.shard_id
+                    {
+                        return Err(Error::invalid_argument(
+                            "replicated activity belongs to another shard",
+                        ));
+                    }
+                    Box::pin(api.apply_stream_activity(activity)).await?;
+                    continue;
+                }
                 let Some(HistoryTaskAttributes(history)) = task.attributes else {
                     return Err(Error::NotPorted("non-history replication task"));
                 };
