@@ -85,3 +85,68 @@ Follow V1 pagination across the shared prefix before asserting batch counts.
 These are deterministic interleavings of outstanding writers, not a load
 test. Competing running executions requiring suppression or reapplication
 remain unsupported. The exact stale error text is PostgreSQL-specific.
+
+## Competing running imports
+
+Actions `52055137591` passed Go→Go, Go→Rust, Rust→Go and Rust→Rust at
+`860cb93349d0a409e40168b0e3b64d2e65bf46de`, including formatting.
+Only History changes; Go Frontend, Matching and Worker stay up. The
+direct 7234 fixture checks SQL ownership and candidate node counts before
+or after swap, execution hashes across replay, and decoded V1 events
+for both candidate and prior owner after restart.
+
+Pinned Go control `52048732895` on `t3/codex-history-import-running`
+uses a separate workflow ID with no poller. Import just the first batch
+(start and workflow task scheduled) for an open run or both source batches
+for a terminated one. Every candidate has a new run ID. Both the execution
+and the import token survive replacement of the History process.
+
+- An equal version and running clock loses. An open loser whose version
+  belongs to the local cluster is terminated, not parked as a zombie.
+  The termination is event 3 at the *loser's* version, identity
+  `history-service`, reason `Terminate Workflow Due To Version Conflict.`
+  and a JSON string payload naming the winner's version.
+- Open 1, tied open 1, open 11, closed 1, closed 21, open 1, open 31
+  select owners 1, 1, 11, 11, 21, 21, 31. Replacing a running owner
+  writes its termination and the incoming snapshot in one update.
+  A closed loser retains the source terminal event without another close.
+- Replaying the create token after restart returns `AlreadyExists` /
+  `duplicate task, completing it` for the owner and OK for a loser.
+  This tests pending, not started, workflow tasks. Remote-cluster zombie
+  suppression, buffered events and started-task failover are not verified.
+
+## Started workflow tasks and buffered signals
+
+[Actions run 52057502454](https://github.com/auenkr/temporal-rs/actions/runs/52057502454)
+passed Go→Go, Go→Rust, Rust→Go and Rust→Rust on
+`c7008981b70f7d501489059a7cfa64e4b93de771` with Go pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. The first History stages
+and replays, the second commits. Frontend, Matching and Worker stay Go.
+
+The follow-up fixture polls a real task through Go Frontend and Matching
+and imports its two batches (nodes 1 and 3) into distinct runs of one
+workflow. Use a fresh History connection for signaling after the swap.
+Frontend can briefly retain a connection to the stopped History process.
+Source creation retries Unavailable with the same request ID. The import
+replays use a single direct RPC each.
+
+* Open version 1 owns the workflow. One signal is persisted in PostgreSQL
+  buffered_events while the started task remains open. A tied version 1
+  loses without changing the owner's buffer. Its node 4 contains task
+  failure (scheduled ID 2, started ID 3, FAILOVER_CLOSE_COMMAND) followed
+  by conflict termination at event 5.
+* Version 11 takes ownership. The displaced version 1 gets the same task
+  failure, the original signal at event 5 and termination at 6, all in
+  node 4 at version 1. The signal retains its buffered timestamp and
+  request ID. The SQL buffer is empty after suppression.
+* The replaying History implementation determines physical row count.
+  Go leaves four history_node rows for the tied loser after retry. Rust
+  returns OK early with three. Both expose nodes 1, 3 and 4. Compare
+  decoded events separately from SQL counts. The fixture checks generated
+  task IDs and timestamps for validity, compares the entire imported
+  prefix and uses the saved signal protobuf for the flush comparison.
+  The cold replay must leave the execution row hash and version unchanged.
+
+This covers local active versions, one buffered signal and competing new
+runs. It does not cover remote zombie suppression, multiple buffered
+events or a fork of the same run with buffered events.
