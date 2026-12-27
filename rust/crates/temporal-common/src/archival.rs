@@ -64,6 +64,131 @@ pub fn decode_history(value: Value) -> Result<History, ServiceError> {
     History::decode(message.encode_to_vec().as_slice()).map_err(internal)
 }
 
+pub struct ArchiveRequest<'a> {
+    pub namespace_id: &'a str,
+    pub workflow_id: &'a str,
+    pub run_id: &'a str,
+    pub close_failover_version: i64,
+    pub next_event_id: i64,
+}
+
+pub fn write_history(
+    directory: &Path,
+    request: &ArchiveRequest<'_>,
+    batches: &[History],
+) -> Result<(), ServiceError> {
+    write_with_modes(directory, request, batches, 0o600, 0o777)
+}
+
+pub fn write_with_modes(
+    directory: &Path,
+    request: &ArchiveRequest<'_>,
+    batches: &[History],
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
+    let ids = [request.namespace_id, request.workflow_id, request.run_id];
+    if directory.as_os_str().is_empty() || ids.contains(&"") || request.next_event_id == 0 {
+        return Err(ServiceError::invalid_argument("invalid archive request"));
+    }
+    let version = request.close_failover_version;
+    let last = batches.last().and_then(|batch| batch.events.last());
+    if !last.is_some_and(|event| {
+        event.version == version && event.event_id.checked_add(1) == Some(request.next_event_id)
+    }) {
+        return Err(ServiceError::invalid_argument("history was mutated"));
+    }
+    let messages = batches
+        .iter()
+        .map(|batch| DynamicMessage::decode(HISTORY.clone(), batch.encode_to_vec().as_slice()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    let name = format!("{}_{version}.history", prefix(ids));
+    publish(directory, directory, name, &messages, file_mode, dir_mode)
+}
+
+static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
+    POOL.get_message_by_name(&VisibilityRecord::full_name())
+        .expect("visibility descriptor")
+});
+
+pub fn write_visibility(
+    directory: &Path,
+    record: &VisibilityRecord,
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
+    let invalid = || ServiceError::invalid_argument("invalid visibility archive request");
+    let namespace = &record.namespace_id;
+    let start = record.start_time.ok_or_else(invalid)?;
+    let close = record.close_time.ok_or_else(invalid)?;
+    if directory.as_os_str().is_empty()
+        || !valid_namespace(namespace)
+        || record.namespace.is_empty()
+        || record.workflow_id.is_empty()
+        || record.workflow_type_name.is_empty()
+        || record.run_id.is_empty()
+        || [start, close]
+            .iter()
+            .any(|time| time.seconds == -62_135_596_800 && time.nanos == 0)
+    {
+        return Err(invalid());
+    }
+    let nanos = close
+        .seconds
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(i64::from(close.nanos));
+    let hash = fingerprint64(record.run_id.as_bytes());
+    let name = format!("{nanos}_{hash}.visibility");
+    let message = DynamicMessage::decode(VISIBILITY.clone(), record.encode_to_vec().as_slice())
+        .map_err(internal)?;
+    publish(
+        directory,
+        &directory.join(namespace),
+        name,
+        &message,
+        file_mode,
+        dir_mode,
+    )
+}
+
+fn publish(
+    staging: &Path,
+    directory: &Path,
+    name: String,
+    messages: &impl Serialize,
+    file_mode: u32,
+    dir_mode: u32,
+) -> Result<(), ServiceError> {
+    let mut directories = std::fs::DirBuilder::new();
+    let mut files = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        directories.mode(dir_mode);
+        files.permissions(std::fs::Permissions::from_mode(file_mode));
+    }
+    directories
+        .recursive(true)
+        .create(directory)
+        .map_err(internal)?;
+    let mut file = files.tempfile_in(staging).map_err(internal)?;
+    serde_json::to_writer(&mut file, &messages).map_err(internal)?;
+    file.as_file().sync_all().map_err(internal)?;
+    file.persist(directory.join(name)).map_err(internal)?;
+    #[cfg(unix)]
+    std::fs::File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(internal)?;
+    #[cfg(unix)]
+    if staging != directory {
+        std::fs::File::open(staging)
+            .and_then(|dir| dir.sync_all())
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
 pub fn file_directory(uri: &str) -> Result<PathBuf, ServiceError> {
     let invalid = || ServiceError::invalid_argument("URI is invalid");
     let url = url::Url::parse(uri).map_err(|_| invalid())?;

@@ -4093,6 +4093,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+ "tempfile",
  "temporal-proto",
  "temporal-sqlparser",
  "thiserror",
