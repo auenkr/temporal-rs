@@ -6,6 +6,10 @@ passed at `c8d670217e82e33d7e936e293062909ee5326470`. Use `history-delete.yml`,
 PostgreSQL pair. Pinned Go `6f1263af4e13f70502187053004d4680d582e043`
 versus Rust History alone, direct 127.0.0.1:7234, Go peers on both sides.
 
+Broader CI `52039949180` passed on that same SHA: check job, default
+PostgreSQL service-swap matrix and isolated Worker against all eight Go
+Worker controls. Optional Matching coverage and acceptance jobs were skipped.
+
 Unlike normal deletion, force deletion resolves an omitted run by archetype,
 locks and evicts that run, reads persistence rather than cached state, deletes
 the matching current pointer and mutable state, attempts each nonempty version
