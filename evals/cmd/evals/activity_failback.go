@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/dgryski/go-farm"
@@ -21,6 +22,12 @@ import (
 
 func activityFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
+	delayed := os.Getenv("DELAYED_HISTORY_FAILOVER") == "true"
+	if delayed {
+		if err := delayedHistoryReady(ctx, cells); err != nil {
+			return err
+		}
+	}
 	rejected := func(err error, owner int) bool {
 		if status.Code(err) != codes.FailedPrecondition {
 			return false
@@ -194,6 +201,22 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	if err := verify(ctx); err != nil {
 		return err
+	}
+	if delayed {
+		if err := awaitRestore(ctx, "both databases persisted failback completion", func(ctx context.Context) error {
+			for i := range cells {
+				s, err := read(ctx, i, ex)
+				if err != nil || s.GetNextEventId() != 9 || len(s.GetActivityInfos()) != 0 {
+					return fmt.Errorf("cell=%d next=%d pending=%d err=%v", i, s.GetNextEventId(), len(s.GetActivityInfos()), err)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := delayedHistoryReads(ctx, cells, name, ex); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("failback run=%s version=11 single completion, replay rejected, no extra delivery, next=9\n", ex.RunId)
 	return nil
