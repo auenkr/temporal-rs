@@ -75,3 +75,22 @@ token gets NotFound, CHASM rows stay unchanged and another poll stays quiet
 through failure acknowledgement +45s. Only the fresh token completes the run.
 This covers failure yield, not timeout yield, option restoration, pending pause,
 or races between a reset and simultaneous worker commands.
+
+## Success wins over pending reset
+
+`t3/history-standalone-retry-reset-success` from `00fe972ab`, verified at
+`189a9041e1a2a760293e7280fb114d20beb02952`. Actions `52140411417` passed 8/8
+using the same pinned Go, disposable PostgreSQL and History-only swaps. No
+runtime changes. Jobs in Go→Go, Go→Rust, Rust→Go, Rust→Rust order:
+
+- `reset-success-retain`: 161227804590, 161227804173, 161227804453, 161227804492.
+- `reset-success-clear`: 161227804381, 161227804425, 161227804489, 161227804483.
+
+Go TransitionCompleted accepts RESET_REQUESTED. Unlike failure, success does
+not apply deferred heartbeat clearing. The original worker completed attempt 1
+after its second heartbeat signaled reset. With either ResetHeartbeat value,
+Describe returned Completed, the exact result and the second checkpoint;
+SQL LastHeartbeat retained the details, exact timestamp and count 2. Replaying
+completion returned NotFound. A 45s poll spanning the 40s retry interval
+returned no replacement, and all CHASM rows remained byte-identical. This is
+a bounded observation, not a concurrent completion/reset race or timeout test.
