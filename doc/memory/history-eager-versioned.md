@@ -11,3 +11,14 @@
 Both implementations recorded eight inline grants, seven Matching starts and fifteen completions per side. The checker joins run, activity ID, scheduled event and attempt across deliveries and completions. Each versioned case additionally checks two scheduled, started and completed events, the worker build stamp, both compatibility flags and exactly one compatible inline grant. The five original fallback controls remain opt-out, disabled, denial, malformed grant and grant RPC failure.
 
 This covers same-queue build-ID eligibility. It does not establish deployment-based versioning, redirection chains, cross-queue eligibility, pause, crash recovery or general PEERS coverage. The dedicated role switches and checker remain independent of the strict History union.
+
+## Cross-queue extension
+
+`wip/m5-eager-cross-queue` extends `8dca745aa`. Actions `52181567143`, job `161360051301`, passed on `66ae3d7cc0f7afcad0cc60f3e34df6b9e79307ba` against the same pinned Go. Artifact `18004768146` contains both `history-peers/{go,rust}/calls.jsonl` traces and listener proofs. Only History changes between sides. One dispatch ran all thirteen scenarios, including the eleven prior controls. No production change was needed.
+
+Both queues have the same build ID installed independently. The workflow worker requests eager execution on a different, uniquely named activity queue. The trace checks the command queue against the actual Matching poll queue by run ID.
+
+- Legacy compatibility sets reject `UseWorkflowBuildId=true` with typed InvalidArgument and exact message `BadScheduleActivityAttributes: Activity with UseCompatibleVersion cannot run on different task queue.` One workflow task failure with the corresponding cause persisted and no activity was scheduled. A separate workflow requesting the default build received no inline grant and completed through the destination poll.
+- Assignment rules permit the compatible command inline (event 6). The default command in the same batch (event 5) was delivered through the destination poll. Both real tokens completed at attempt one, and the next workflow task closed the workflow.
+
+Per side the full checker joined nine inline grants and nine Matching starts to eighteen successful completions. The single legacy rejection is tracked separately. This covers different queue names with the same build, without a deployment, build redirect, different destination build or forced Matching grant check. It does not expand the strict History union.
