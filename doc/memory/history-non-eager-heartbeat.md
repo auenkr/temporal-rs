@@ -28,4 +28,9 @@ renewal, and validate expiration with phase, stamp and deadline rather than
 eager origin. The focused Rust test delays pickup beyond one heartbeat window,
 replays pickup, renews, rejects the original wake and schedules one retry at
 the renewed deadline. The paired comparison keeps the corrected controls
-unchanged. Fix verification pending.
+unchanged. Corrected baseline `52126330706` passed Go and failed Rust
+(`161182638971`, Unimplemented). Both Go and Rust History passed `52128199725`
+at `1b32d3b12`. On the timeout retry base `d008686d6`, pick `38ad53006`
+for production and its focused test. The workflow trigger is not required.
+This establishes same-owner behavior only; renewal takeover `52128976557`
+and pre-pickup timeout `52129648294` are independent checks.
