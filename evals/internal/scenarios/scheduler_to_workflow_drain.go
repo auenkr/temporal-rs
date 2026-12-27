@@ -8,7 +8,9 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
@@ -79,14 +81,26 @@ func awaitWatcher(ctx context.Context, env *Env, wid, target string) error {
 	return fmt.Errorf("missing watcher of %s", target)
 }
 
-func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState) error {
+func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus) error {
 	wid := "temporal-sys-scheduler:" + id
 	block := i.BufferedStarts[0]
 	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
 	if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
 		return err
 	}
-	if err := (resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}).completeTask(ctx, block.RunId, true); err != nil {
+	blocker := resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}
+	var failure *failurepb.Failure
+	if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_FAILED {
+		failure = &failurepb.Failure{Message: "failed blocker " + block.RunId, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "DrainBlocker", NonRetryable: true}}}
+		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{
+				FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{Failure: failure},
+			},
+		}); err != nil {
+			return fmt.Errorf("fail blocker: %w", err)
+		}
+	} else if err := blocker.completeTask(ctx, block.RunId, true); err != nil {
 		return fmt.Errorf("complete blocker: %w", err)
 	}
 	if err := eventually(ctx, 30*time.Second, func() error {
@@ -100,12 +114,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return err
 	}
 	closeEvent, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
-	if err != nil || closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil || closeEvent.EventTime == nil {
+	if err != nil || closeEvent.GetEventTime() == nil || (failure == nil && closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil) || !proto.Equal(closeEvent.GetWorkflowExecutionFailedEventAttributes().GetFailure(), failure) {
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
 	}
 	want := proto.Clone(i).(*schedulerpb.InvokerState)
 	done := want.BufferedStarts[0]
-	done.Completed = &schedulespb.CompletedResult{Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, CloseTime: closeEvent.EventTime}
+	done.Completed = &schedulespb.CompletedResult{Status: outcome, CloseTime: closeEvent.EventTime}
 	want.BufferedStarts = append(want.BufferedStarts[1:], done)
 	want.BufferedStarts[0].DesiredTime = closeEvent.EventTime
 	want.BufferedStarts[0].Attempt = 0
@@ -113,7 +127,20 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	if err := verifyInvoker(ctx, ns, id, want); err != nil {
 		return fmt.Errorf("closed scheduler completion: %w", err)
 	}
-	fmt.Printf("reverse recorded blocker=%s closed=%v deferred=2\n", done.RunId, done.Completed.CloseTime)
+	checkFailure := func() error {
+		if failure == nil {
+			return nil
+		}
+		_, _, last, err := schedulerCallbackRows(ctx, ns, id)
+		if err != nil || !proto.Equal(last, &schedulerpb.LastCompletionResult{Failure: failure}) {
+			return fmt.Errorf("retained blocker failure: %v %v", last, err)
+		}
+		return nil
+	}
+	if err := checkFailure(); err != nil {
+		return err
+	}
+	fmt.Printf("reverse recorded blocker=%s outcome=%s closed=%v deferred=2\n", done.RunId, outcome, done.Completed.CloseTime)
 
 	for n, start := range i.BufferedStarts[1:] {
 		// Pinned V1 defaults to the version before MigrationHandoffFixes.
@@ -172,5 +199,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	if err := verifyInvoker(ctx, ns, id, want); err != nil {
 		return err
 	}
-	return verifySuccess(cb, 1)
+	if err := checkFailure(); err != nil {
+		return err
+	}
+	if err := verifySuccess(cb, 1); err != nil {
+		return err
+	}
+	fmt.Printf("reverse drain schedule=%s blocker=%s callbacks=1 targets=2 completed=2\n", id, outcome)
+	return nil
 }

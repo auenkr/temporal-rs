@@ -81,8 +81,16 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_to_workflow_active" || name == "scheduler_to_workflow_drain" {
-			return checkActiveExport(ctx, env, original, run, migrate(real), name == "scheduler_to_workflow_drain")
+		if name == "scheduler_to_workflow_active" {
+			return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED)
+		}
+		if name == "scheduler_to_workflow_drain" {
+			for _, outcome := range []enumspb.WorkflowExecutionStatus{enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, enumspb.WORKFLOW_EXECUTION_STATUS_FAILED} {
+				if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), outcome); err != nil {
+					return fmt.Errorf("reverse blocker %s: %w", outcome, err)
+				}
+			}
+			return nil
 		}
 		if name == "scheduler_to_workflow_cross" {
 			next := cluster.Rust
