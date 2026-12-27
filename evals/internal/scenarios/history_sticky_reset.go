@@ -24,8 +24,10 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+const historyStickyLossName = "history_sticky_loss"
+
 var HistoryStickyReset = Scenario{Name: "history_sticky_reset", Once: true, Run: historyStickyReset}
-var HistoryStickyLoss = Scenario{Name: "history_sticky_loss", Once: true, Run: historyStickyReset}
+var HistoryStickyLoss = Scenario{Name: historyStickyLossName, Once: true, Run: historyStickyReset}
 
 func historyStickyReset(ctx context.Context, env *Env) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
@@ -127,7 +129,7 @@ func stickyTakeover(ctx context.Context, env *Env, ns, target string) error {
 	if err := bind(task); err != nil {
 		return err
 	}
-	if os.Getenv("EVALS_SCENARIO") == HistoryStickyLoss.Name {
+	if os.Getenv("EVALS_SCENARIO") == historyStickyLossName {
 		return stickyLoss(ctx, env, ns, execution, target, normal, sticky, poll, bind)
 	}
 	reset := func() (string, error) {
