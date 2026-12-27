@@ -269,6 +269,36 @@ impl Sender {
         if !ns.is_global() || !ns.cluster_names().contains(&self.remote) {
             return Ok(None);
         }
+        if let TaskKind::SyncVersionedTransition(ref sync) = task.kind {
+            use temporal_proto::temporal::server::api::replication::v1 as rep;
+            if !sync.target_clusters.is_empty() && !sync.target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            if sync.archetype_id == crate::workflow::mutable_state::standalone::archetype() {
+                let record = self.shard.get_workflow_execution(WorkflowKeyRequest {
+                    shard_id: self.shard.shard_id(), namespace_id: key.namespace_id.clone(),
+                    workflow_id: key.workflow_id.clone(), run_id: key.run_id.clone(), archetype_id: sync.archetype_id,
+                }).await?;
+                let snapshot = crate::engine::describe::record_to_proto(record);
+                let transition = snapshot.execution_info.as_ref().and_then(|info| info.transition_history.last()).copied()
+                    .ok_or_else(|| Error::internal("missing standalone activity transition"))?;
+                let artifact = rep::VersionedTransitionArtifact {
+                    state_attributes: Some(crate::engine::sync_source::state_attributes(snapshot, None)),
+                    is_first_sync: sync.is_first_task, ..Default::default()
+                };
+                let attrs = rep::SyncVersionedTransitionTaskAttributes {
+                    namespace_id: key.namespace_id, workflow_id: key.workflow_id, run_id: key.run_id,
+                    archetype_id: sync.archetype_id, versioned_transition_artifact: Some(artifact),
+                };
+                return Ok(Some(ReplicationTask {
+                    task_type: ReplicationTaskType::SyncVersionedTransitionTask as i32,
+                    source_task_id: task.task_id, priority: sync.priority as i32,
+                    versioned_transition: Some(transition), visibility_time: Some(to_proto_timestamp(task.visibility_time)),
+                    attributes: Some(Attributes::SyncVersionedTransitionTaskAttributes(attrs)),
+                    ..Default::default()
+                }));
+            }
+        }
         if let TaskKind::SyncActivity {
             version,
             scheduled_event_id,

@@ -294,7 +294,7 @@ func beginFailoverActivity(ctx context.Context, active *restoreCluster, name str
 	ex := &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: start.RunId}
 	w, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity})
 	if err != nil || !proto.Equal(w.GetWorkflowExecution(), ex) {
-		return nil, fmt.Errorf("workflow poll: %v", err)
+		return nil, fmt.Errorf("workflow poll queue=%s expected=%v got=%v token_bytes=%d started=%d err=%v", r.TaskQueue.Name, ex, w.GetWorkflowExecution(), len(w.GetTaskToken()), w.GetStartedEventId(), err)
 	}
 	a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "a", ActivityType: &common.ActivityType{Name: "failover"}, TaskQueue: r.TaskQueue, StartToCloseTimeout: durationpb.New(4 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(35 * time.Second), MaximumAttempts: 2}}
 	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: w.TaskToken, Commands: []*cmd.Command{{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}}})

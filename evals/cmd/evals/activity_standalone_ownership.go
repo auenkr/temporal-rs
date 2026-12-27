@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -39,9 +38,6 @@ func prepareStandaloneHeartbeat(ctx context.Context, cell *restoreCluster, name 
 	})
 	if err != nil {
 		fmt.Printf("standalone start code=%v message=%q details=%v\n", status.Code(err), status.Convert(err).Message(), status.Convert(err).Details())
-		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" && status.Code(err) == codes.Unimplemented && status.Convert(err).Message() == "" && len(status.Convert(err).Details()) == 0 {
-			return nil, nil // No Rust ActivityService or live component to probe.
-		}
 		return nil, err
 	}
 	run, err := uuid.Parse(start.RunId)

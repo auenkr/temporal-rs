@@ -14,6 +14,7 @@ mod close;
 mod external;
 mod machines;
 mod nexus_completion;
+pub(crate) mod standalone;
 mod options;
 mod pause;
 mod rebuild;
