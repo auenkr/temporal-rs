@@ -96,6 +96,9 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		return fmt.Errorf("standby namespace: %v", err)
 	}
 	ns := d.GetNamespaceInfo().GetId()
+	if strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") {
+		return unsentTransfer(ctx, active, name, ns)
+	}
 	attempts := int32(2)
 	if os.Getenv("VALIDITY_SOURCE") == "true" {
 		attempts = 3
