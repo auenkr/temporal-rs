@@ -6,7 +6,7 @@ if (( $# > 1 )); then
   echo 'Expected at most one activity comparison mode' >&2
   exit 2
 fi
-sdk_checkpoint_mode=false
+sdk_prefix=''
 if (( $# == 0 )); then
   export EVALS_SCENARIO=history_activity_failure_limits
   records=28
@@ -41,13 +41,21 @@ elif [[ ${1:-} == enabled ]]; then
   export EVALS_SCENARIO=history_activity_paused_stamp
   records=20
 elif [[ $1 == sdk_checkpoint || $1 == sdk_checkpoint_clear || $1 == sdk_expiry ]]; then
-  sdk_checkpoint_mode=true
+  sdk_prefix='sdk checkpoint '
   export EVALS_SCENARIO="history_activity_$1"
   case $1 in
     sdk_checkpoint) records=4 ;;
     sdk_checkpoint_clear) records=5 ;;
     sdk_expiry) records=7 ;;
   esac
+elif [[ $1 == live_reset ]]; then
+  export EVALS_SCENARIO=history_activity_live_reset
+  sdk_prefix='live reset '
+  records=10
+elif [[ $1 == sdk_cause ]]; then
+  export EVALS_SCENARIO=history_activity_sdk_cause
+  sdk_prefix='sdk cause '
+  records=8
 elif [[ $1 == reset_token ]]; then
   export EVALS_SCENARIO=history_activity_reset_token EVALS_RETRY_STAMP=false
   records=8
@@ -58,7 +66,7 @@ fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 [[ $DYNAMIC_CONFIG == config/activity-failure-limits.yaml ]]
-if [[ ${1:-} == reset_token || $sdk_checkpoint_mode == true ]]; then
+if [[ ${1:-} == reset_token || -n $sdk_prefix ]]; then
   export DYNAMIC_CONFIG=config/matrix.yaml
 fi
 cp "$DYNAMIC_CONFIG" "$dir/config.yaml"
@@ -99,8 +107,8 @@ for side in go rust; do
     echo "Unexpected takeover sequence: '$actual', expected '$expected'" >&2
     exit 1
   fi
-  if [[ $sdk_checkpoint_mode == true ]]; then
-    grep '^sdk checkpoint ' "$dir/$side.log" > "$dir/$side-probes.log"
+  if [[ -n $sdk_prefix ]]; then
+    grep "^$sdk_prefix" "$dir/$side.log" > "$dir/$side-probes.log"
     sed "s/^/$side: /" "$dir/$side-probes.log" >> "$GITHUB_STEP_SUMMARY"
   elif [[ ${1:-} == reset_token ]]; then
     probes="$dir/$side-probes.log"

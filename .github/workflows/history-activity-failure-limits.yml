@@ -51,6 +51,8 @@ jobs:
           reject sdk_checkpoint extra
           reject sdk_checkpoint_clear extra
           reject sdk_expiry extra
+          reject live_reset extra
+          reject sdk_cause extra
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -132,6 +134,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh sdk_expiry
+      - name: Compare live SDK reset flags and token versus by-ID completion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh live_reset
+      - name: Compare SDK heartbeat cancellation causes and handler resumption
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh sdk_cause
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
