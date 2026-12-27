@@ -1,6 +1,10 @@
 
 func rejectUnsent(request *matchingservice.AddActivityTaskRequest) error {
-	name := request.GetTaskQueue().GetName()
+	partition, err := tqid.NormalPartitionFromRpcName(request.GetTaskQueue().GetName(), request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	if err != nil {
+		return err
+	}
+	name := partition.TaskQueue().Name()
 	if !strings.HasPrefix(name, "pending-swap-") || filepath.Base(name) != name {
 		return nil
 	}
