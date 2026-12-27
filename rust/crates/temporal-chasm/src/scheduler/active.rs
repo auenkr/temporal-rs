@@ -95,7 +95,10 @@ fn invalid() -> ServiceError {
 
 // The action count advances only after a durable start acknowledgement.
 // Derive the same boundary both before dispatch and when replaying a transfer.
-fn next_fire(s: &SchedulerState, period: i64) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
+fn next_fire(
+    s: &SchedulerState,
+    period: i64,
+) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let created = info.create_time.ok_or_else(invalid)?;
     let seconds = created

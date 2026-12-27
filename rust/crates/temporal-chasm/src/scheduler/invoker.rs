@@ -53,7 +53,11 @@ pub fn record_successes(
     results: &[BufferedStart],
 ) -> Result<Recorded, ServiceError> {
     let scheduler = ctx.data(root)?;
-    let active = scheduler.schedule.as_ref().and_then(active::period).is_some();
+    let active = scheduler
+        .schedule
+        .as_ref()
+        .and_then(active::period)
+        .is_some();
     if scheduler.closed
         || scheduler.sentinel
         || scheduler.workflow_migration.is_some()
