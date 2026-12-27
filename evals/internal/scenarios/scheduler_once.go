@@ -28,9 +28,14 @@ func SchedulerOnce(name string) []Scenario {
 	if name == "scheduler_recurring" {
 		total = 3
 	}
-	unlimited := name == "scheduler_unlimited"
+	catchup := name == "scheduler_catchup"
+	unlimited := name == "scheduler_unlimited" || catchup
+	skipped := 0
+	if catchup {
+		skipped = 1
+	}
 	if unlimited {
-		total = 4
+		total = 4 - skipped
 	}
 	budget := func(count int) (int64, int64, int) {
 		if unlimited {
@@ -46,6 +51,12 @@ func SchedulerOnce(name string) []Scenario {
 	runs := make([]string, total)
 	var request *workflowservice.CreateScheduleRequest
 	var fire, restartBefore time.Time
+	actionTime := func(index int) time.Time {
+		if index > 0 {
+			index += skipped
+		}
+		return fire.Add(time.Duration(index) * period)
+	}
 	describe := func(ctx context.Context, env *Env) (*workflowservice.DescribeScheduleResponse, error) {
 		return env.Client.WorkflowService().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
 	}
@@ -57,12 +68,15 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		token, remaining, _ := budget(count)
 		state := s.GetSchedule().GetState()
+		if count > 1 && s.GetInfo().GetMissedCatchupWindow() != int64(skipped) {
+			return fmt.Errorf("unexpected missed count %v", s.GetInfo())
+		}
 		if scheduleRun != run || s.GetConflictToken() != token || state.GetPaused() || state.GetLimitedActions() == unlimited || state.GetRemainingActions() != remaining || s.GetInfo().GetActionCount() != int64(count) || len(s.GetInfo().GetRecentActions()) != count {
 			return fmt.Errorf("waiting for %d recorded actions %s %v", count, scheduleRun, s)
 		}
 		slices.SortFunc(s.Info.RecentActions, byTime)
 		for j, a := range s.Info.RecentActions {
-			at := fire.Add(time.Duration(j) * period)
+			at := actionTime(j)
 			rid := a.GetStartWorkflowResult().GetRunId()
 			if rid == "" || (runs[j] != "" && runs[j] != rid) || a.GetStartWorkflowResult().GetWorkflowId() != targetID(at) || !a.GetScheduleTime().AsTime().Equal(at) {
 				return fmt.Errorf("wrong action %v", a)
@@ -93,6 +107,9 @@ func SchedulerOnce(name string) []Scenario {
 			State:    &schedulepb.ScheduleState{LimitedActions: !unlimited, RemainingActions: remaining},
 			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "once"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, Input: input}}},
 		}}
+		if catchup {
+			request.Schedule.Policies.CatchupWindow = durationpb.New(12 * time.Second)
+		}
 		created, err := c.CreateSchedule(ctx, request)
 		if err != nil {
 			return err
@@ -178,16 +195,16 @@ func SchedulerOnce(name string) []Scenario {
 			}
 		}
 		if unlimited {
-			if err := eventually(ctx, time.Until(restartBefore), func() error { return recorded(ctx, 3) }); err != nil {
+			if err := eventually(ctx, time.Until(restartBefore), func() error { return recorded(ctx, total-1) }); err != nil {
 				return err
 			}
-			fmt.Printf("caught up two missed intervals before %s runs=%v\n", restartBefore, runs[:3])
+			fmt.Printf("expired=%d recovered=%d before %s runs=%v\n", skipped, 2-skipped, restartBefore, runs[:total-1])
 		}
 		if err := eventually(ctx, 60*time.Second, func() error { return recorded(ctx, total) }); err != nil {
 			return err
 		}
 		for j, rid := range runs {
-			if err := check(ctx, env, fire.Add(time.Duration(j)*period), rid); err != nil {
+			if err := check(ctx, env, actionTime(j), rid); err != nil {
 				return err
 			}
 		}
@@ -205,6 +222,9 @@ func SchedulerOnce(name string) []Scenario {
 			return err
 		}
 		info := d.GetInfo()
+		if info.GetMissedCatchupWindow() != int64(skipped) || (catchup && d.GetSchedule().GetPolicies().GetCatchupWindow().AsDuration() != 12*time.Second) {
+			return fmt.Errorf("wrong catch-up state %v", d)
+		}
 		token, _, future := budget(total)
 		if !bytes.Equal(d.ConflictToken, []byte{byte(token), 0, 0, 0, 0, 0, 0, 0}) || info.GetActionCount() != int64(total) || len(info.GetFutureActionTimes()) != future || len(info.GetRecentActions()) != total || len(info.GetRunningWorkflows()) != 0 || info.GetBufferSize() != 0 || d.GetSchedule().GetState().GetRemainingActions() != 0 || d.GetSchedule().GetState().GetPaused() || d.GetSchedule().GetState().GetLimitedActions() == unlimited {
 			return fmt.Errorf("after replay %v", d)
@@ -218,14 +238,14 @@ func SchedulerOnce(name string) []Scenario {
 		fmt.Printf("active schedule=%s runs=%v token=%d actions=%d remaining=0\n", run, runs, token, total)
 		if unlimited {
 			for j, at := range info.FutureActionTimes {
-				if !at.AsTime().Equal(fire.Add(time.Duration(total+j) * period)) {
+				if !at.AsTime().Equal(actionTime(total + j)) {
 					return fmt.Errorf("wrong next action %v", at)
 				}
 			}
 			if err := cleanup(ctx); err != nil {
 				return err
 			}
-			time.Sleep(time.Until(fire.Add(time.Duration(total)*period + 2*time.Second)))
+			time.Sleep(time.Until(actionTime(total).Add(2 * time.Second)))
 			current, root, err := schedulerRoot(ctx, ns, id, true)
 			if err != nil || current != run || !root.GetClosed() {
 				return fmt.Errorf("cleanup %v %v", root, err)

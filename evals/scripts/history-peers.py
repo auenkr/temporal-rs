@@ -32,7 +32,7 @@ func (c observedHistoryConn) Invoke(ctx context.Context, method string, args, re
 
 probe = os.environ.get('EVALS_SCENARIO') == 'scheduler_restart'
 active = os.environ.get('EVALS_SCENARIO')
-once = active in ('scheduler_once', 'scheduler_recurring', 'scheduler_unlimited')
+once = active in ('scheduler_once', 'scheduler_recurring', 'scheduler_unlimited', 'scheduler_catchup')
 create = once or probe or os.environ.get('EVALS_SCENARIO') == 'scheduler_create'
 scheduler = create or os.environ.get('EVALS_SCENARIO') == 'scheduler_public_trace'
 
@@ -57,7 +57,33 @@ def overlay(tmp):
         trace = trace.replace('status.Code(err)', 'serviceerror.ToStatus(err).Code()').replace(
             'status.Convert(err)', 'serviceerror.ToStatus(err)')
     dest.write_text(text + trace)
-    (tmp / 'history.json').write_text(json.dumps({'Replace': {str(src): str(dest)}}))
+    replacements = {str(src): str(dest)}
+    if active == 'scheduler_catchup':
+        frontend = root / 'go/service/frontend/workflow_handler.go'
+        handler = frontend.read_text()
+        anchor = 'return wh.convertToStartWorkflowExecutionResponse(resp, namespaceName)'
+        assert handler.count(anchor) == 1
+        handler = handler.replace('import (', 'import (\n "os"', 1).replace(anchor, r'''
+        if dir := os.Getenv("HISTORY_PEERS"); dir != "" && strings.HasPrefix(request.GetRequestId(), "sched-auto-") && strings.HasPrefix(request.GetWorkflowId(), "once-") {
+            // History has committed the workflow. Withhold only the first response.
+            row := fmt.Sprintf("%s %s %s\n", request.GetRequestId(), request.GetWorkflowId(), resp.GetRunId())
+            marker, err := os.OpenFile(dir+"/lost-start", os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+            if err == nil {
+                if _, err := marker.WriteString(row); err != nil { panic(err) }
+                if err := marker.Close(); err != nil { panic(err) }
+                return nil, serviceerror.NewUnavailable("eval lost scheduler start reply")
+            }
+            if !os.IsExist(err) { panic(err) }
+            logFile, err := os.OpenFile(dir+"/returned-starts", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+            if err != nil { panic(err) }
+            if _, err := logFile.WriteString(row); err != nil { panic(err) }
+            if err := logFile.Close(); err != nil { panic(err) }
+        }
+        ''' + anchor)
+        patched = tmp / 'scheduler-frontend.go'
+        patched.write_text(handler)
+        replacements[str(frontend)] = str(patched)
+    (tmp / 'history.json').write_text(json.dumps({'Replace': replacements}))
 
 
 def report(results):
@@ -103,6 +129,12 @@ def report(results):
         else:
             assert len(names) == 22
         folder = results / 'history-peers' / side
+        if active == 'scheduler_catchup':
+            lost = (folder / 'lost-start').read_text().split()
+            returned = [line.split() for line in (folder / 'returned-starts').read_text().splitlines()]
+            print(side, 'lost start', lost, 'returned starts', returned)
+            assert len(lost) == 3 and returned[0] == lost and len(returned) == 3
+            assert all(len({row[i] for row in returned}) == 3 for i in range(3))
         seen = set()
         patches = 0
         if create:
@@ -151,7 +183,7 @@ def report(results):
                 print(side, name, calls)
                 if once:
                     expected = [('CreateSchedule', 'OK'), ('DescribeSchedule', 'OK')]
-                    if name == 'scheduler_unlimited_replay':
+                    if name in ('scheduler_unlimited_replay', 'scheduler_catchup_replay'):
                         expected.append(('DeleteSchedule', 'OK'))
                     assert calls == expected
                     continue
