@@ -19,9 +19,10 @@ import (
 )
 
 type taskReadback struct {
-	request *admin.ListHistoryTasksRequest
-	keep    []*admin.Task
-	token   []byte
+	immediate []*taskReadback
+	request   *admin.ListHistoryTasksRequest
+	keep      []*admin.Task
+	token     []byte
 }
 
 func (r *taskReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClient, shard int32, ns string, run *commonpb.WorkflowExecution) error {
@@ -110,7 +111,10 @@ func (r *taskReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClient
 	}
 	r.keep = []*admin.Task{all[0], all[1], all[3], all[4]}
 	fmt.Printf("History task pages 2/2/1, removed %d twice, validated seven InvalidArgument responses\n", victim.TaskId)
-	return r.check(ctx, h, nil, r.keep)
+	if err := r.check(ctx, h, nil, r.keep); err != nil {
+		return err
+	}
+	return r.exerciseImmediate(ctx, h, shard, ns, run)
 }
 
 func (r *taskReadback) page(ctx context.Context, h hsvc.HistoryServiceClient, token []byte) (*admin.ListHistoryTasksResponse, error) {
@@ -157,6 +161,12 @@ func (r *taskReadback) verifyGo(ctx context.Context) error {
 	}
 	if err := r.check(ctx, h, r.token, r.keep[2:]); err != nil {
 		return err
+	}
+	for _, immediate := range r.immediate {
+		if err := immediate.verifyImmediate(ctx, h); err != nil {
+			return err
+		}
+		fmt.Printf("Go History verified immediate category %d survivors and saved token\n", immediate.request.Category)
 	}
 	fmt.Println("Go History verified all four survivors and resumed the original page token")
 	return nil
