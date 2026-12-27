@@ -10,7 +10,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 )
 
-func verifyHeartbeatMetrics(ctx context.Context) error {
+func verifyHeartbeatMetrics(ctx context.Context, recheck, report bool) error {
 	const prefix = "workflow_heartbeat_notification_"
 	want := map[string]float64{"stage/start": 14, "stage/complete": 14}
 	const signal = "WorkflowExecutionSignaled"
@@ -22,6 +22,10 @@ func verifyHeartbeatMetrics(ctx context.Context) error {
 	want[signal+"/results/fault"] = 3
 	want["disabled/"+signal+"/buffered_input"] = 4
 	want["disabled/"+signal+"/estimated_first_buffered_input"] = 2
+	if recheck {
+		want["recheck/"+signal+"/buffered_input"] = 2
+		want["recheck/"+signal+"/estimated_first_buffered_input"] = 1
+	}
 	for _, event := range []string{"ActivityTaskCompleted", "ChildWorkflowExecutionCompleted", "TimerFired"} {
 		want[event+"/buffered_input"] = 2
 		want[event+"/estimated_first_buffered_input"] = 2
@@ -89,10 +93,10 @@ func verifyHeartbeatMetrics(ctx context.Context) error {
 				key := event + "/" + name
 				switch namespace {
 				case "whn_enabled":
-				case "whn_disabled":
-					key = "disabled/" + key
+				case "whn_disabled", "whn_recheck":
+					key = strings.TrimPrefix(namespace, "whn_") + "/" + key
 					if _, allowed := want[key]; !allowed {
-						return fmt.Errorf("unexpected disabled series %s", key)
+						return fmt.Errorf("unexpected suppressed series %s", key)
 					}
 				default:
 					return fmt.Errorf("unexpected or missing namespace on %s", name)
@@ -130,8 +134,11 @@ func verifyHeartbeatMetrics(ctx context.Context) error {
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil || !report {
 		return err
+	}
+	if recheck {
+		fmt.Println("metrics=recheck buffered=2 first=1 results=0 latency=0 inflight_delta=0")
 	}
 	fmt.Println("metrics=UpdateAdmitted buffered=8 duplicates=0 first=2 accepted=2 latency=2")
 	for _, event := range []string{"ActivityTaskCompleted", "ChildWorkflowExecutionCompleted", "TimerFired"} {

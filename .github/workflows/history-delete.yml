@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      heartbeat_recheck:
+        type: boolean
+        default: false
       scenario:
         type: string
         default: history_delete
@@ -84,6 +87,11 @@ jobs:
       - name: Observe synchronous Update counter calls in disposable builds
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: python3 evals/scripts/heartbeat-update-deltas.py
+      - name: Script the rollout property for a single probe namespace
+        if: inputs.heartbeat_recheck
+        run: |
+          python3 evals/scripts/heartbeat-recheck.py
+          echo 'WHN_RECHECK=1' >> "$GITHUB_ENV"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -211,6 +219,11 @@ jobs:
             done
             once 'metrics=inflight start=14 complete=14'
             echo "$side: $cases cases, four Update delta sequences and six live summaries verified"
+            if [[ '${{ inputs.heartbeat_recheck }}' == true ]]; then
+              once 'namespace=whn-recheck capable=true sends=0 signals=2 outbound=0'
+              once 'recheck=100,0 before_second_signal=true'
+              once 'metrics=recheck buffered=2 first=1 results=0 latency=0 inflight_delta=0'
+            fi
           done
           echo "cases=$cases" >> "$GITHUB_OUTPUT"
       - name: Verify heartbeat suppression across reload and rollback
