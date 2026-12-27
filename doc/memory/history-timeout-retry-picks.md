@@ -1,17 +1,23 @@
 # Timeout retry M2 handoff — eager retry and takeover verified
 
-No integration until verification. Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
+Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
 Corrected SHA `d008686d699e5b348609a0869ba8150cbdf41001` supersedes the
 five-file proposal. **8/8 eager retry jobs passed** across same-owner and
-takeover comparisons. Integration remains on hold.
+takeover comparisons. The separate 4/4 budget result uses the same production code.
 
-## Separate, unverified controls
+## Separate budget evidence and exclusion
 
 Budget `52123298021` passed both Rust jobs but failed the terminal response
 comparison in Go jobs `161172919766` and `161172920025`. Diagnostics
-`52125827056` on `7db68baa4` queued. Do not accept a size exception or pick
-the diagnostic changes without field and SQL evidence. Non-eager admission
-`52125502658` is independent and pending. Neither counts toward the 8/8.
+`52125827056` on `7db68baa4` passed 4/4. Only the positive approximate
+state-size estimate changed on Go (Heartbeat 1079→1104, StartToClose
+982→1007). No Rust fields changed. Outcomes and execution/CHASM columns
+were unchanged after stale completion and after polling through rejected
+due +5s, with versions 4→4 and 3→3 respectively on both owners. Keep the
+positive-size-only allowance conditional on these exact stability checks.
+See `a3241b646` for details. Exclude non-eager `38ad53006`: corrected
+control `52126330706` passed Go but Rust `161182638971` rejected retryable
+heartbeat; fix `52128199725` at `1b32d3b12` is pending.
 
 ## Minimal order
 
@@ -28,7 +34,7 @@ the diagnostic changes without field and SQL evidence. Non-eager admission
    Prefer the already resolved six-file delta `git diff c05b27011 d008686d6 -- rust`
    instead of steps 2–3. The engine delta is admission only; M7's scheduled
    dispatch handler remains unchanged. Non-eager retryable heartbeats remain guarded.
-4. Evals: take only `activity_timeout_retry.go`, `activity_timeout_budget.go`
+4. Evals: take `activity_timeout_budget.go` from `7db68baa4`. Take `activity_timeout_retry.go`
    and the two `standalone_timeout_retry` selector changes in `global_restore.go`
    under `evals/cmd/evals` from `d008686d6`. Do not apply a whole-tree diff:
    it would remove M7's failure swap checks in `activity_standalone_retry.go`.
