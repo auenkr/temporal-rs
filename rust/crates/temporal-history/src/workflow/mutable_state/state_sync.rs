@@ -21,8 +21,16 @@ use crate::workflow::pending::SyncedItems;
 use crate::workflow::timer_sequence::changed_timers;
 
 impl MutableState {
+    pub(crate) fn check_backfill_root(&self) -> Result<()> {
+        if self.chasm_nodes.keys().any(|path| !path.is_empty()) {
+            return Err(Error::NotPorted("backfill with CHASM children"));
+        }
+        self.check_chasm_write()
+    }
+
     pub(crate) fn apply_rebuilt_snapshot(&mut self, snapshot: StateSnapshot) -> Result<()> {
-        if !self.chasm_nodes.is_empty() || snapshot.chasm_nodes.len() > 1 {
+        self.check_backfill_root()?;
+        if snapshot.chasm_nodes.keys().any(|path| !path.is_empty()) {
             return Err(Error::NotPorted("backfill with CHASM children"));
         }
         if let Some(root) = snapshot.chasm_nodes.get("") {

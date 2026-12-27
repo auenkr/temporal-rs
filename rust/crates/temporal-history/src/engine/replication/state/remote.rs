@@ -49,6 +49,7 @@ impl WorkflowApi {
             || !snapshot.timer_infos.is_empty()
             || !snapshot.signal_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
+            || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
             || execution.status() != WorkflowExecutionStatus::Terminated
             || snapshot.next_event_id != 4
             || last.event_id != 3
@@ -60,6 +61,7 @@ impl WorkflowApi {
         }
         let local = if fork {
             let old = lease.state().expect("loaded");
+            old.check_backfill_root()?;
             let local = current(old.execution_info())?.clone();
             if old.execution_state().status() != WorkflowExecutionStatus::Terminated
                 || old.next_event_id() != 4
@@ -72,6 +74,9 @@ impl WorkflowApi {
                 || info.transition_history[0].namespace_failover_version != last.version
                 || info.transition_history[0].transition_count <= 0
                 || !old.execution_info().sub_state_machines_by_type.is_empty()
+                || !old.execution_info().parent_workflow_id.is_empty()
+                || !old.execution_info().new_execution_run_id.is_empty()
+                || old.execution_info().base_execution_info.is_some()
             {
                 return Err(Error::NotPorted("unsupported remote snapshot fork"));
             }
