@@ -1,0 +1,13 @@
+name: Reverse drain blocker outcomes
+on:
+  push:
+    branches: [wip/history-scheduler-failed-drain]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: scheduler_to_workflow_drain
+      iterations: '1'
