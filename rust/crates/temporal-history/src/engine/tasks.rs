@@ -168,7 +168,15 @@ impl WorkflowApi {
                 redirect_info: req.build_id_redirect_info,
                 target_deployment_version: req.target_deployment_version,
                 target_revision_number: req.task_dispatch_revision_number,
-                worker_control_queue: poll.worker_control_task_queue.clone(),
+                worker_control_queue: if poll
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.supports_workflow_heartbeat_notification)
+                {
+                    poll.worker_control_task_queue.clone()
+                } else {
+                    String::new()
+                },
                 too_many_updates: updates.suggest_continue_as_new(),
                 ..Default::default()
             })?;

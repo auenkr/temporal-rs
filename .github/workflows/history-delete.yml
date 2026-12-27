@@ -2,6 +2,9 @@ name: History deletion
 on:
   workflow_call:
     inputs:
+      heartbeat_capability:
+        type: boolean
+        default: false
       shard_admin:
         type: boolean
         default: false
@@ -77,6 +80,11 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - name: Select ordinary and inline heartbeat capability checks
+        if: inputs.heartbeat_capability
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          echo 'EVALS_SCENARIO=history_heartbeat_capability' >> "$GITHUB_ENV"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -128,6 +136,14 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - if: always() && inputs.heartbeat_capability
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-heartbeat-capability
+          path: |
+            results/*.json
+            results/*.trace
+          retention-days: 7
       - name: Retest shared History scenarios on one build
         if: github.ref_name == 't3/history-fixture-retest'
         working-directory: evals

@@ -33,3 +33,16 @@ identity, replay the same RecordWorkflowTaskStarted request and require no
 version or queue change. Test inline inheritance separately using a different
 completion queue. None of these cases proves notification dispatch; the
 rollout 0/100 signal and Matching trace probe in 81e9c137 is a separate gate.
+
+## Focused ordinary and inline pair
+
+The follow-up on `t3/history-heartbeat-capability` gates only the ordinary
+start assignment in engine/tasks.rs. `history_heartbeat_capability` uses
+pinned Go peers and an ordinary raw poll, then checks executions.data for
+absent, explicit false, true and capable-empty cases. Replay the same start
+directly on 7234 with a different capable queue; require unchanged SQL record
+version and execution info. Force an inline successor with a third queue on
+completion. Its stored queue must inherit the original gated value, and its
+token must close the same run with exactly eight linked events. No activity
+or cancellation fixture, eager start, timeout retry or notification delivery
+is involved. Actions artifact `history-heartbeat-capability`; result pending.

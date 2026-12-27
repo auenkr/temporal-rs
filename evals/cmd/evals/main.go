@@ -293,6 +293,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_sticky_roundtrip" {
 		selected = []scenarios.Scenario{scenarios.HistoryStickyRoundtrip}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_heartbeat_capability" {
+		selected = []scenarios.Scenario{scenarios.HistoryHeartbeatCapability}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_task_refresh" {
 		selected = []scenarios.Scenario{scenarios.HistoryTaskRefresh}
 	}

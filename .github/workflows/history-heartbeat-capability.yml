@@ -1,0 +1,12 @@
+name: History workflow task heartbeat capability
+on:
+  push:
+    branches: [t3/history-heartbeat-capability]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      heartbeat_capability: true
