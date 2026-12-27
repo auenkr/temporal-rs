@@ -457,9 +457,11 @@ impl WorkflowApi {
                 ));
             }
             let local = &histories.histories[index as usize];
+            // Import rebuilds from the persisted prefix without flushing the live
+            // task. Only a winning reset may discard its buffered events.
             if version_history::copy_until_lca(local, &ancestor)?.items
                 != version_history::copy_until_lca(&history, &ancestor)?.items
-                || (state.has_buffered_events() && !request.token.is_empty())
+                || (state.has_buffered_events() && first.version <= state.last_write_version()?)
             {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }

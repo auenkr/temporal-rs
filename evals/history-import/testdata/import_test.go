@@ -655,13 +655,49 @@ func TestHistoryImport(t *testing.T) {
 	queueSignals(fork)
 	saved = buffer(fork)
 	token := stage(11, 3, true)
+	verify("1|3")
+	currentRun(fork, 1)
+	checkStarted(fork, 1, 0, nil)
 	if buffer(fork) != saved {
 		t.Fatal("fork stage changed buffer")
 	}
+	checkFork := func() {
+		t.Helper()
+		currentRun(fork, 11)
+		verify("1|3")
+		page := read(fork)
+		items := page.VersionHistory.Items
+		if buffer(fork) != "" || fmt.Sprint(page.HistoryNodeIds) != "[1 3]" || len(page.HistoryBatches) != 2 || len(items) != 2 || items[0].EventId != 2 || items[0].Version != 1 || items[1].EventId != 3 || items[1].Version != 11 {
+			t.Fatalf("bad fork nodes=%v items=%v or retained buffer", page.HistoryNodeIds, items)
+		}
+		for i, blob := range []*commonpb.DataBlob{prefix.HistoryBatches[0], raw.HistoryBatches[1]} {
+			got, want := &historypb.History{}, &historypb.History{}
+			check(proto.Unmarshal(blob.Data, want))
+			check(proto.Unmarshal(page.HistoryBatches[i].Data, got))
+			if i == 1 {
+				want.Events[0].Version = 11
+			}
+			if !proto.Equal(got, want) {
+				t.Fatalf("fork batch %d got %v want %v", i, got, want)
+			}
+		}
+		old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: fork, StartEventId: 3, StartEventVersion: 1, EndEventId: 3, EndEventVersion: 1, MaximumPageSize: 100}})
+		check(err)
+		if fmt.Sprint(old.Response.HistoryNodeIds) != "[3]" || len(old.Response.HistoryBatches) != 1 {
+			t.Fatalf("lost original task start: %v", old.Response)
+		}
+		got, want := &historypb.History{}, &historypb.History{}
+		check(proto.Unmarshal(old.Response.HistoryBatches[0].Data, got))
+		check(proto.Unmarshal(prefix.HistoryBatches[1].Data, want))
+		if !proto.Equal(got, want) {
+			t.Fatalf("changed original task start: %v", got)
+		}
+	}
 	swap(second)
 	commit(token)
+	checkFork()
 	swap(first)
 	retry(token, codes.OK, "")
-	currentRun(fork, 11)
-	t.Logf("fork buffer empty=%v history=%v", buffer(fork) == "", read(fork).VersionHistory)
+	checkFork()
+	t.Logf("buffered fork %s -> %s preserved original task and replaced buffer", first, second)
 }
