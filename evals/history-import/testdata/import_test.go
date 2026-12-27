@@ -17,6 +17,8 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	op "go.temporal.io/api/operatorservice/v1"
+	replicationpb "go.temporal.io/api/replication/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -111,8 +113,9 @@ func TestHistoryImport(t *testing.T) {
 	if _, err := host.ImportWorkflowExecution(ctx, request); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "ImportWorkflowExecution cannot import empty history events" {
 		t.Fatalf("empty import: %v", err)
 	}
+	database := "history_import"
 	verify := func(want string) {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+target.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM executions WHERE run_id=uuid_send(:'rid'::uuid)),(SELECT count(*) FROM history_node WHERE tree_id=uuid_send(:'rid'::uuid));`)
 		output, err := cmd.CombinedOutput()
@@ -166,7 +169,7 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatalf("unexpected root %v", imported)
 	}
 	stored := func() string {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+target.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT db_record_version,next_event_id,last_write_version,md5(data),md5(state) FROM executions WHERE run_id=uuid_send(:'rid'::uuid);`)
 		output, err := cmd.CombinedOutput()
@@ -284,7 +287,7 @@ func TestHistoryImport(t *testing.T) {
 	}
 	currentRun := func(run *commonpb.WorkflowExecution, version int64) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT run_id=uuid_send(:'rid'::uuid),last_write_version FROM current_executions WHERE workflow_id=:'wid';`)
 		output, err := cmd.CombinedOutput()
@@ -509,7 +512,7 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatalf("unexpected started nodes %v", prefix.HistoryNodeIds)
 	}
 	buffer := func(run *commonpb.WorkflowExecution) string {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+run.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+run.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM buffered_events WHERE run_id=uuid_send(:'rid'::uuid) ORDER BY id;`)
 		output, err := cmd.CombinedOutput()
@@ -584,7 +587,37 @@ func TestHistoryImport(t *testing.T) {
 		}
 	}
 	primary = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
-	var original, replayed *commonpb.DataBlob
+	var loser *adminservice.GetWorkflowExecutionRawHistoryResponse
+	var copies []*commonpb.DataBlob
+	var cursor []byte
+	pageAt := func(run *commonpb.WorkflowExecution, token []byte) *adminservice.GetWorkflowExecutionRawHistoryV2Response {
+		t.Helper()
+		out, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryV2Request{
+			NamespaceId: ns, Execution: run, StartEventVersion: 1, EndEventId: 6, EndEventVersion: 1, MaximumPageSize: 1, NextPageToken: token,
+		}})
+		check(err)
+		if !proto.Equal(out.Response.VersionHistory, loser.VersionHistory) {
+			t.Fatalf("V2 branch changed: %v", out.Response.VersionHistory)
+		}
+		return out.Response
+	}
+	resume := func(run *commonpb.WorkflowExecution, token []byte, want *commonpb.DataBlob) {
+		t.Helper()
+		seen := false
+		for pages := 0; len(token) > 0 && pages < 8; pages++ {
+			page := pageAt(run, token)
+			if len(page.HistoryBatches) != 0 || len(page.HistoryNodeIds) != 0 {
+				if seen || fmt.Sprint(page.HistoryNodeIds) != "[4]" || len(page.HistoryBatches) != 1 || !proto.Equal(page.HistoryBatches[0], want) {
+					t.Fatalf("duplicate or stale cursor result: %v", page)
+				}
+				seen = true
+			}
+			token = page.NextPageToken
+		}
+		if !seen || len(token) != 0 {
+			t.Fatal("cursor skipped node 4 or failed to terminate")
+		}
+	}
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
@@ -592,7 +625,15 @@ func TestHistoryImport(t *testing.T) {
 		if !wins {
 			verify("1|3")
 			checkStarted(target, version, 1, nil)
-			original = read(target).HistoryBatches[2]
+			loser = read(target)
+			copies = append(copies, loser.HistoryBatches[2])
+			for i, node := range []int64{1, 3} {
+				page := pageAt(target, cursor)
+				if len(page.HistoryNodeIds) != 1 || page.HistoryNodeIds[0] != node || len(page.HistoryBatches) != 1 || !proto.Equal(page.HistoryBatches[0], loser.HistoryBatches[i]) || len(page.NextPageToken) == 0 {
+					t.Fatalf("bad prefix cursor: %v", page)
+				}
+				cursor = page.NextPageToken
+			}
 		}
 		swap(first)
 		if wins {
@@ -600,17 +641,28 @@ func TestHistoryImport(t *testing.T) {
 			currentRun(target, version)
 			verify("1|2")
 			checkStarted(target, version, 0, nil)
-		} else {
+			return target
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			if attempt == 2 {
+				swap(first)
+			}
 			retry(request.Token, codes.OK, "")
 			// Go writes another transaction for node 4 before detecting
 			// the duplicate create. Rust detects the existing run first.
 			if first == cluster.Go {
-				verify("1|4")
+				verify(fmt.Sprintf("1|%d", 3+attempt))
 			} else {
 				verify("1|3")
 			}
 			checkStarted(target, version, 1, nil)
-			replayed = read(target).HistoryBatches[2]
+			page := read(target)
+			if !proto.Equal(page.VersionHistory, loser.VersionHistory) || !proto.Equal(page.HistoryBatches[0], loser.HistoryBatches[0]) || !proto.Equal(page.HistoryBatches[1], loser.HistoryBatches[1]) {
+				t.Fatal("retry changed branch or prefix")
+			}
+			original, replayed := copies[attempt-1], page.HistoryBatches[2]
+			copies = append(copies, replayed)
+			resume(target, cursor, replayed)
 			if proto.Equal(original, replayed) != (first == cluster.Rust) {
 				t.Fatal("unexpected change in raw loser batch on retry")
 			}
@@ -668,7 +720,8 @@ func TestHistoryImport(t *testing.T) {
 	winner := create(11, true)
 	checkStarted(incumbent, 1, 11, signals)
 	checkStarted(tied, 1, 1, nil)
-	if !proto.Equal(replayed, read(tied).HistoryBatches[2]) {
+	resume(tied, cursor, copies[2])
+	if !proto.Equal(copies[2], read(tied).HistoryBatches[2]) {
 		t.Fatal("takeover changed the replayed loser batch")
 	}
 	t.Logf("started %s -> %s owner=%s buffered signals flushed once", first, second, winner.RunId)
@@ -719,4 +772,63 @@ func TestHistoryImport(t *testing.T) {
 	retry(token, codes.OK, "")
 	checkFork()
 	t.Logf("buffered fork %s -> %s preserved original task and replaced buffer", first, second)
+
+	// Redrive the exact source blobs into an independent passive database.
+	// Only the namespace is shared between clusters, so no stream can race
+	// these deliveries of the imported run.
+	t.Chdir("../..")
+	check(os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0700))
+	t.Setenv("RESTORE_RUST_PEERS", "go")
+	if second == cluster.Rust {
+		t.Setenv("RESTORE_RUST_PEERS", "history")
+	}
+	standby := &restoreCluster{name: "standby"}
+	defer standby.close()
+	check(standby.start(ctx, 1000))
+	active := op.NewOperatorServiceClient(frontend)
+	_, err = active.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: standby.address, EnableRemoteClusterConnection: true, EnableReplication: true})
+	check(err)
+	_, err = standby.operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: cluster.FrontendAddress, EnableRemoteClusterConnection: true, EnableReplication: true})
+	check(err)
+	replicaName := "redrive-" + uuid.NewString()
+	check(awaitRestore(ctx, "register redrive namespace", func(ctx context.Context) error {
+		_, err := service.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: replicaName, IsGlobalNamespace: true, ActiveClusterName: "active",
+			Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: "active"}, {ClusterName: "standby"}},
+			WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+		})
+		return err
+	}))
+	check(standby.waitState(ctx, replicaName, enumspb.NAMESPACE_STATE_REGISTERED, ""))
+	desc, err := standby.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: replicaName})
+	check(err)
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	check(err)
+	defer conn.Close()
+	host, ns = historyservice.NewHistoryServiceClient(conn), desc.NamespaceInfo.Id
+	database, target = "global_standby", tied
+	deliver := func(ctx context.Context, blob *commonpb.DataBlob) error {
+		_, err := host.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob})
+		return err
+	}
+	check(awaitRestore(ctx, "passive start", func(ctx context.Context) error { return deliver(ctx, loser.HistoryBatches[0]) }))
+	check(deliver(ctx, loser.HistoryBatches[1]))
+	var passiveRow string
+	var passiveBranch *historyspb.VersionHistory
+	for i, blob := range copies {
+		check(deliver(ctx, blob))
+		currentRun(tied, 1)
+		verify("1|3")
+		checkStarted(tied, 1, 1, nil)
+		page := read(tied)
+		if i == 0 {
+			passiveRow, passiveBranch = stored(), page.VersionHistory
+		} else if stored() != passiveRow || !proto.Equal(passiveBranch, page.VersionHistory) {
+			t.Fatalf("passive retry %d changed execution or branch", i)
+		}
+		if !proto.Equal(page.HistoryBatches[2], copies[0]) {
+			t.Fatalf("passive retry %d replaced original suppression batch", i)
+		}
+	}
+	t.Logf("%s retries -> %s passive retained original events", first, second)
 }

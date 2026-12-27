@@ -184,3 +184,32 @@ Only its event ID and task ID get assigned during the flush.
 Coverage is for active local versions and ordinary started tasks. Remote
 failover, transient tasks, mixed buffered event types and concurrent
 changes between fork staging and commit remain untested here.
+
+## Repeated loser replay, raw cursors and passive delivery
+
+[Actions run 52068706775](https://github.com/auenkr/temporal-rs/actions/runs/52068706775)
+passed all four combinations at `a150c87e94c5dfc8760b67a8538a7c9b76486b2a`
+with Go `6f1263af4e13f70502187053004d4680d582e043`. The first History
+implementation stages and performs both cold retries. The second commits,
+issues the initial cursor and also runs as the separate passive receiver.
+
+* Go→Go adds one node 4 transaction on each retry (3, 4, 5 total rows).
+  Each time, both events get different positive task IDs and valid new
+  timestamps. Rust replay keeps three rows and identical bytes. Preserve
+  the complete failure and termination attribute checks, exact versions,
+  event IDs, prefix bytes, version history including branch token, and
+  unchanged execution row. Never synthesize replacement IDs or times.
+* Save a V2 page-size-one cursor after nodes 1 and 3, before replay.
+  Resuming the same token after either retry and after version 11 takes
+  ownership returns the current V1 node 4 exactly once. Drain even empty
+  continuation pages. The cursor does not pin the old transaction's bytes.
+* Deliver the original prefix and close to a fresh passive namespace via
+  ReplicateEventsV2, then deliver each replayed close without rewriting
+  events. Go and Rust retain the first close bytes, branch, execution hash,
+  owner, empty buffer and three SQL history rows. The passive database
+  contains only the tied run, so its owner differs from the source owner.
+
+No interoperability failure was observed in these paths. Raw bytes still
+differ for consumers comparing separate Go reads. This test covers direct
+redelivery, not automatic stream publication, ACKs, reverse pagination or
+a consumer that receives only the regenerated close first.
