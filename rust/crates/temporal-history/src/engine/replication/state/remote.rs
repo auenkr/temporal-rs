@@ -1,57 +1,86 @@
 use super::*;
 use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowTaskCompletedEventAttributes, WorkflowTaskStartedEventAttributes,
+    WorkflowExecutionTerminatedEventAttributes, WorkflowTaskCompletedEventAttributes,
+    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
 
-fn root_layout(status: WorkflowExecutionStatus, last: i64, fork: bool) -> Result<&'static [usize]> {
-    use WorkflowExecutionStatus::{Completed, Failed, Terminated};
-    match (status, last, fork) {
-        (Terminated, 3, _) => Ok(&[2, 1]),
-        (Completed | Failed, 5, false) => Ok(&[2, 1, 2]),
-        (Completed | Failed, 8, false) => Ok(&[2, 1, 2, 1, 2]),
-        _ => Err(Error::NotPorted("unsupported remote snapshot close")),
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RootBatch {
+    Start,
+    TaskStart,
+    TaskCompletion,
+    Termination,
+    Closed,
 }
 
-fn matches_root_event(
-    event: &HistoryEvent,
-    status: WorkflowExecutionStatus,
-    last: i64,
-) -> Result<bool> {
-    let id = event.event_id;
-    let kind = event.event_type();
-    if id == last {
-        return Ok(match (status, kind) {
-            (WorkflowExecutionStatus::Terminated, EventType::WorkflowExecutionTerminated) => true,
-            (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
-                let close = WorkflowExecutionCompletedEventAttributes::of(event)?;
-                close.workflow_task_completed_event_id == id - 1
-                    && close.new_execution_run_id.is_empty()
+impl RootBatch {
+    fn validate(
+        self,
+        batch: &[Stored<HistoryEvent>],
+        status: WorkflowExecutionStatus,
+        last: i64,
+    ) -> Result<Self> {
+        let invalid = || Error::unavailable("unexpected snapshot task chain");
+        match (self, batch) {
+            (Self::Start, [start, schedule])
+                if start.event_type() == EventType::WorkflowExecutionStarted
+                    && schedule.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                WorkflowExecutionStartedEventAttributes::of(start)?;
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                Ok(if status == WorkflowExecutionStatus::Terminated {
+                    Self::Termination
+                } else {
+                    Self::TaskStart
+                })
             }
-            (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
-                let close = WorkflowExecutionFailedEventAttributes::of(event)?;
-                close.workflow_task_completed_event_id == id - 1
-                    && close.new_execution_run_id.is_empty()
+            (Self::Termination, [close])
+                if close.event_id == last && close.event_type() == EventType::WorkflowExecutionTerminated =>
+            {
+                WorkflowExecutionTerminatedEventAttributes::of(close)?;
+                Ok(Self::Closed)
             }
-            _ => false,
-        });
+            (Self::TaskStart, [start]) if start.event_type() == EventType::WorkflowTaskStarted => {
+                let task = WorkflowTaskStartedEventAttributes::of(start)?;
+                if task.scheduled_event_id != start.event_id - 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::TaskCompletion)
+            }
+            (Self::TaskCompletion, [done, next]) if done.event_type() == EventType::WorkflowTaskCompleted => {
+                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
+                if task.scheduled_event_id != done.event_id - 2 || task.started_event_id != done.event_id - 1 {
+                    return Err(invalid());
+                }
+                if next.event_id < last && next.event_type() == EventType::WorkflowTaskScheduled {
+                    WorkflowTaskScheduledEventAttributes::of(next)?;
+                    return Ok(Self::TaskStart);
+                }
+                if next.event_id != last {
+                    return Err(invalid());
+                }
+                let (completion, successor) = match (status, next.event_type()) {
+                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
+                        let close = WorkflowExecutionCompletedEventAttributes::of(next)?;
+                        (close.workflow_task_completed_event_id, &close.new_execution_run_id)
+                    }
+                    (WorkflowExecutionStatus::Failed, EventType::WorkflowExecutionFailed) => {
+                        let close = WorkflowExecutionFailedEventAttributes::of(next)?;
+                        (close.workflow_task_completed_event_id, &close.new_execution_run_id)
+                    }
+                    _ => return Err(invalid()),
+                };
+                if completion != done.event_id || !successor.is_empty() {
+                    return Err(invalid());
+                }
+                Ok(Self::Closed)
+            }
+            _ => Err(invalid()),
+        }
     }
-    Ok(match (id, kind) {
-        (1, EventType::WorkflowExecutionStarted) | (2 | 5, EventType::WorkflowTaskScheduled) => {
-            true
-        }
-        (3 | 6, EventType::WorkflowTaskStarted) => {
-            WorkflowTaskStartedEventAttributes::of(event)?.scheduled_event_id == id - 1
-        }
-        (4 | 7, EventType::WorkflowTaskCompleted) => {
-            let done = WorkflowTaskCompletedEventAttributes::of(event)?;
-            done.scheduled_event_id == id - 2 && done.started_event_id == id - 1
-        }
-        _ => false,
-    })
 }
 
 impl WorkflowApi {
@@ -66,7 +95,12 @@ impl WorkflowApi {
         let execution = snapshot.execution_state.as_ref().expect("validated");
         let history = current(info)?.clone();
         let last = version_history::last_item(&history)?;
-        let layout = root_layout(execution.status(), last.event_id, fork)?;
+        match execution.status() {
+            WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
+            WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed
+                if !fork && last.event_id >= 5 && last.event_id % 3 == 2 => {}
+            _ => return Err(Error::NotPorted("unsupported remote snapshot close")),
+        }
         let shard = self.shard()?;
         let services = shard.services();
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
@@ -107,7 +141,7 @@ impl WorkflowApi {
             || !snapshot.signal_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
-            || snapshot.next_event_id != last.event_id + 1
+            || last.event_id.checked_add(1) != Some(snapshot.next_event_id)
             || history.items.len() != if fork { 2 } else { 1 }
         {
             return Err(Error::NotPorted(
@@ -157,6 +191,7 @@ impl WorkflowApi {
         };
         let mut batches = Vec::new();
         let mut expected = 1;
+        let mut phase = RootBatch::Start;
         loop {
             let page = remote
                 .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
@@ -170,19 +205,16 @@ impl WorkflowApi {
             }
             for blob in page.history_batches {
                 let batch = deserialize_stored_events(&blob.try_into()?)?;
-                if layout.get(batches.len()) != Some(&batch.len()) {
-                    return Err(Error::unavailable("unexpected snapshot batch boundary"));
-                }
                 for event in &batch {
                     if event.event_id != expected
                         || expected > last.event_id
                         || event.version != version_history::event_version(&history, expected)?
-                        || !matches_root_event(event, execution.status(), last.event_id)?
                     {
                         return Err(Error::unavailable("unexpected snapshot event sequence"));
                     }
                     expected += 1;
                 }
+                phase = phase.validate(&batch, execution.status(), last.event_id)?;
                 batches.push(batch);
             }
             request.next_page_token = page.next_page_token;
@@ -190,7 +222,7 @@ impl WorkflowApi {
                 break;
             }
         }
-        if expected != snapshot.next_event_id || batches.len() != layout.len() {
+        if expected != snapshot.next_event_id || phase != RootBatch::Closed {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
@@ -234,5 +266,68 @@ impl WorkflowApi {
             .release()?;
         }
         Ok(api::ReplicateWorkflowStateResponse {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event<Attrs: EventAttributes>(id: i64, attributes: Attrs) -> Stored<HistoryEvent> {
+        Stored::new(HistoryEvent {
+            event_id: id,
+            event_type: Attrs::TYPE as i32,
+            attributes: Some(attributes.into_attributes()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn reject_broken_links_and_boundaries_after_many_tasks() {
+        let status = WorkflowExecutionStatus::Completed;
+        let schedule = |id| event(id, WorkflowTaskScheduledEventAttributes::default());
+        let start = |id, scheduled| event(id, WorkflowTaskStartedEventAttributes {
+            scheduled_event_id: scheduled,
+            ..Default::default()
+        });
+        let done = |id, scheduled, started| event(id, WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: scheduled,
+            started_event_id: started,
+            ..Default::default()
+        });
+        let last = 3 * 64 + 2;
+        let mut phase = RootBatch::Start.validate(&[
+            event(1, WorkflowExecutionStartedEventAttributes::default()), schedule(2)
+        ], status, last).unwrap();
+        for scheduled in (2..last).step_by(3) {
+            let started = scheduled + 1;
+            let completed = scheduled + 2;
+            assert!(phase.validate(&[start(started, scheduled - 1)], status, last).is_err());
+            phase = phase.validate(&[start(started, scheduled)], status, last).unwrap();
+            let valid = done(completed, scheduled, started);
+            assert!(phase.validate(&[], status, last).is_err());
+            assert!(phase.validate(std::slice::from_ref(&valid), status, last).is_err());
+            for bad in [done(completed, scheduled - 1, started), done(completed, scheduled, started - 1)] {
+                assert!(phase.validate(&[bad, schedule(completed + 1)], status, last).is_err());
+            }
+            let close = |link, successor: &str| event(completed + 1, WorkflowExecutionCompletedEventAttributes {
+                workflow_task_completed_event_id: link,
+                new_execution_run_id: successor.into(),
+                ..Default::default()
+            });
+            if completed + 1 == last {
+                for bad in [schedule(last), close(completed - 1, ""), close(completed, "successor")] {
+                    assert!(phase.validate(&[valid.clone(), bad], status, last).is_err());
+                }
+                let terminal = [valid, close(completed, "")];
+                assert!(phase.validate(&terminal, WorkflowExecutionStatus::Failed, last).is_err());
+                phase = phase.validate(&terminal, status, last).unwrap();
+                assert!(phase.validate(&terminal, status, last).is_err());
+            } else {
+                assert!(phase.validate(&[valid.clone(), close(completed, "")], status, last).is_err());
+                phase = phase.validate(&[valid, schedule(completed + 1)], status, last).unwrap();
+            }
+        }
+        assert_eq!(phase, RootBatch::Closed);
     }
 }

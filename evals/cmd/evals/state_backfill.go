@@ -141,7 +141,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
 	}
 	var takeover []func() error
-	for _, tasks := range []int{1, 2} {
+	for _, tasks := range []int{1, 2, 3, 7, 17} {
 		for _, failed := range []bool{false, true} {
 			run, events, err := closedSnapshotRoot(local, active, name, ns, tasks, failed)
 			if err != nil {
@@ -166,7 +166,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("unexpected remote reads for %s", run.RunId)
 				}
 			}
-			takeover = append(takeover, func() error { return verify(run, events, 1) })
+			takeover = append(takeover, func() error {
+				if err := verify(run, events, 1); err != nil {
+					return err
+				}
+				before := relay.stateReads.Load()
+				if err := send(snapshot); err != nil {
+					return err
+				}
+				if relay.stateReads.Load() != before {
+					return fmt.Errorf("Go refetched existing run %s", run.RunId)
+				}
+				return verify(run, events, 1)
+			})
 		}
 	}
 	fork, err := start()
