@@ -262,6 +262,17 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_peers" {
+		selected = nil
+		for _, scenario := range scenarios.All {
+			switch scenario.Name {
+			case "workflow_activity", "child_workflow", "cancellation", "visibility_list":
+				selected = append(selected, scenario)
+			}
+		}
+		selected = append(selected, scenarios.EagerFallbacks()...)
+		selected = append(selected, scenarios.EagerMixed, scenarios.HistoryEagerCancel)
+	}
 	var writes scenarios.HistoryTimeWrites
 	var options scenarios.HistoryOptions
 	var chain scenarios.OptionsChain

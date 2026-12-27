@@ -253,7 +253,7 @@ impl MutableState {
 
     // Others
 
-    pub(super) fn generate_activity_tasks(&mut self, scheduled_event_id: i64) -> Result<()> {
+    pub(crate) fn generate_activity_tasks(&mut self, scheduled_event_id: i64) -> Result<()> {
         let ai = self.pending.activity(scheduled_event_id).ok_or_else(|| {
             Error::internal(format!(
                 "it could be a bug, cannot get pending activity: {scheduled_event_id}"
