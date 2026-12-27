@@ -36,6 +36,7 @@ type HistoryOptions struct {
 	receiver    *common.WorkflowExecution
 	senders     []*common.WorkflowExecution
 	requests    []string
+	changes     *receiverChanges
 }
 
 func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
@@ -49,18 +50,19 @@ func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
 		return err
 	}
 	probe.namespaceID = ns.GetNamespaceInfo().GetId()
+	probe.receiver, err = startOptionsRun(ctx, env, "temporal-sys-worker-deployment-version:fleet:member", "options-receiver")
+	if err != nil {
+		return err
+	}
 	var proxy *signalProxy
 	if os.Getenv("OPTIONS_TRANSPORT") == "true" {
 		var stop func()
-		proxy, stop, err = startSignalProxy(ctx, probe.namespaceID)
+		proxy, stop, err = startSignalProxy(ctx, probe.namespaceID, env, probe.receiver)
 		if err != nil {
 			return err
 		}
 		defer stop()
-	}
-	probe.receiver, err = startOptionsRun(ctx, env, "temporal-sys-worker-deployment-version:fleet:member", "options-receiver")
-	if err != nil {
-		return err
+		probe.changes = proxy.changes
 	}
 	matchingConn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -148,7 +150,7 @@ func startOptionsRun(ctx context.Context, env *Env, id, queue string) (*common.W
 func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client history.HistoryServiceClient, matcher matching.MatchingServiceClient, proxy *signalProxy) error {
 	pins := []drainedPin{{revision: 17, delivered: true}, {revision: 17}, {revision: 16}, {revision: 18, delivered: true}}
 	if proxy != nil {
-		pins = faultPins
+		pins = proxy.pins
 	}
 	for index, pin := range pins {
 		revision := pin.revision
@@ -185,6 +187,14 @@ func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client hi
 					return err
 				}
 			}
+		}
+		if probe.changes != nil {
+			if revision == 33 {
+				if err := probe.changes.replace(ctx); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		if pin.delivered {
 			id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision)))
@@ -225,6 +235,9 @@ func (probe *HistoryOptions) retrySignals(ctx context.Context, env *Env, client 
 		if err != nil || !proto.Equal(got, probe.override) {
 			return fmt.Errorf("stored pin %s: %v %v", sender.WorkflowId, got, err)
 		}
+	}
+	if probe.changes != nil {
+		return probe.checkReceiverChanges(ctx, env, client)
 	}
 	state, err := client.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: probe.namespaceID, Execution: probe.receiver})
 	ids := state.GetDatabaseMutableState().GetSignalRequestedIds()

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -45,6 +46,8 @@ type signalProxy struct {
 	net.Listener
 	connections sync.Map
 	client      history.HistoryServiceClient
+	pins        []drainedPin
+	changes     *receiverChanges
 	namespace   string
 	mu          sync.Mutex
 	attempts    int
@@ -65,7 +68,7 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 	proxy.attempts++
 	remaining := proxy.attempts
 	var revision int64
-	for _, pin := range faultPins {
+	for _, pin := range proxy.pins {
 		remaining -= pin.attempts
 		if remaining <= 0 {
 			revision = pin.revision
@@ -77,6 +80,13 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 	if revision == 0 || request.GetNamespaceId() != proxy.namespace || signal.GetWorkflowExecution().GetWorkflowId() != "temporal-sys-worker-deployment-version:fleet:member" || signal.GetRequestId() != want || signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
 		proxy.failure = fmt.Errorf("unexpected outbound attempt %d: %v", proxy.attempts, request)
 		return nil, proxy.failure
+	}
+	if proxy.changes != nil {
+		response, err := proxy.changeReceiver(ctx, request, revision)
+		if err != nil && !(revision == 33 && proxy.attempts == 6 && status.Code(err) == codes.NotFound) {
+			proxy.failure = err
+		}
+		return response, err
 	}
 	if revision >= 19 && revision <= 22 {
 		code := []codes.Code{codes.InvalidArgument, codes.PermissionDenied, codes.Canceled, codes.DeadlineExceeded}[revision-19]
@@ -116,17 +126,7 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 		}
 	}
 	if drop {
-		remote, ok := peer.FromContext(ctx)
-		if !ok || remote.Addr == nil {
-			proxy.failure = fmt.Errorf("missing sender address")
-			return nil, proxy.failure
-		}
-		conn, ok := proxy.connections.LoadAndDelete(remote.Addr.String())
-		if !ok {
-			proxy.failure = fmt.Errorf("unknown sender %s", remote.Addr)
-			return nil, proxy.failure
-		}
-		if err := conn.(net.Conn).Close(); err != nil {
+		if err := proxy.disconnect(ctx); err != nil {
 			proxy.failure = err
 			return nil, err
 		}
@@ -135,7 +135,19 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 	return &history.SignalWorkflowExecutionResponse{}, nil
 }
 
-func startSignalProxy(ctx context.Context, namespace string) (*signalProxy, func(), error) {
+func (proxy *signalProxy) disconnect(ctx context.Context) error {
+	remote, ok := peer.FromContext(ctx)
+	if !ok || remote.Addr == nil {
+		return fmt.Errorf("missing sender address")
+	}
+	conn, ok := proxy.connections.LoadAndDelete(remote.Addr.String())
+	if !ok {
+		return fmt.Errorf("unknown sender %s", remote.Addr)
+	}
+	return conn.(net.Conn).Close()
+}
+
+func startSignalProxy(ctx context.Context, namespace string, env *Env, receiver *common.WorkflowExecution) (*signalProxy, func(), error) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("HISTORY_PEERS") == "" {
 		return nil, nil, fmt.Errorf("signal faults require a disposable Actions run")
 	}
@@ -148,7 +160,11 @@ func startSignalProxy(ctx context.Context, namespace string) (*signalProxy, func
 		conn.Close()
 		return nil, nil, err
 	}
-	proxy := &signalProxy{Listener: listener, client: history.NewHistoryServiceClient(conn), namespace: namespace}
+	proxy := &signalProxy{Listener: listener, client: history.NewHistoryServiceClient(conn), namespace: namespace, pins: faultPins}
+	if os.Getenv("OPTIONS_RUN_CHANGE") == "true" {
+		proxy.pins = []drainedPin{{31, true, 2, "OK"}, {32, true, 2, "OK"}, {33, false, 2, "NotFound"}, {34, true, 2, "OK"}}
+		proxy.changes = &receiverChanges{env: env, runs: []*common.WorkflowExecution{receiver}}
+	}
 	server := grpc.NewServer()
 	history.RegisterHistoryServiceServer(server, proxy)
 	if err := os.WriteFile(filepath.Join(os.Getenv("HISTORY_PEERS"), "address"), []byte(listener.Addr().String()), 0600); err != nil {
@@ -166,7 +182,7 @@ func startSignalProxy(ctx context.Context, namespace string) (*signalProxy, func
 func (proxy *signalProxy) verify(ctx context.Context, index int) error {
 	count := 0
 	want := ""
-	for _, pin := range faultPins[:index+1] {
+	for _, pin := range proxy.pins[:index+1] {
 		count += pin.attempts
 		if pin.attempts > 0 {
 			want += fmt.Sprintf("%d %s\n", pin.revision, pin.outcome)
