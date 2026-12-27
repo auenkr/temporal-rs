@@ -1,0 +1,11 @@
+name: Standalone closed request replay and stale token
+on:
+  push:
+    branches: [t3/history-standalone-reuse-token]
+permissions:
+  contents: read
+jobs:
+  token:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_reuse_token
