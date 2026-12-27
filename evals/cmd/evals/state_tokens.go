@@ -75,11 +75,16 @@ func snapshotTokens(ctx, local context.Context, active, standby *restoreCluster,
 				err := finish()
 				fmt.Printf("snapshot token %s %s attempt=%d status=%v\n", mode, kind, attempt, err)
 				want := codes.NotFound
+				message := "Workflow task not found."
 				if mode == "restart" && attempt == 0 {
-					want = codes.OK
+					want, message = codes.OK, ""
+				} else if kind == "activity" && mode == "promote" {
+					want, message = codes.Unknown, "something went wrong, please retry (45d663ae)"
+				} else if kind == "activity" {
+					message = "invalid activityID or activity already timed out or invoking workflow is completed"
 				}
-				if status.Code(err) != want {
-					return fmt.Errorf("expected %v: %v", want, err)
+				if status.Code(err) != want || status.Convert(err).Message() != message {
+					return fmt.Errorf("expected %v %q: %v", want, message, err)
 				}
 				after, err := read(ctx, owner, run)
 				if err != nil || ((attempt != 0 || mode == "promote") && !proto.Equal(before, after)) {
