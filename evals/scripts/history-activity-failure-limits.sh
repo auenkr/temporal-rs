@@ -3,6 +3,11 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 5432 && $SQL_USER == temporal ]]
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=history_activity_failure_limits
+records=28
+if [[ ${1:-} == final ]]; then
+  export EVALS_SCENARIO=history_activity_final_failure
+  records=12
+fi
 dir="../results/$EVALS_SCENARIO"
 mkdir -p "$dir"
 for side in go rust; do
@@ -26,7 +31,7 @@ for side in go rust; do
     exit 1
   fi
   grep '^failure limit ' "$dir/$side.log" > "$dir/$side-probes.log"
-  test "$(wc -l < "$dir/$side-probes.log")" -eq 28
+  test "$(wc -l < "$dir/$side-probes.log")" -eq "$records"
 done
 diff -u "$dir/go-probes.log" "$dir/rust-probes.log"
 ../bin/evals compare "$dir/go.json" "$dir/rust.json" | tee "$dir/comparison.md" >> "$GITHUB_STEP_SUMMARY"

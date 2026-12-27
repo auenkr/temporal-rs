@@ -1,7 +1,7 @@
 name: History activity failure namespace limits
 on:
   push:
-    branches: [t3/history-activity-failure-limits]
+    branches: [t3/history-activity-failure-limits, t3/history-activity-final-failure-limits]
 permissions:
   contents: read
 jobs:
@@ -54,6 +54,9 @@ jobs:
       - name: Compare stored failures across namespaces and Go takeover
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh
+      - name: Compare final failures before and after Go takeover
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh final
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

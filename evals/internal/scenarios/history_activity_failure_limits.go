@@ -77,7 +77,7 @@ func runFailureLimits(ctx context.Context, env *Env) error {
 			return err
 		}
 		probe := failureLimitProbe{pausedWorkflow{workflow, run.GetRunID()}, test.label, make(map[string]*failurepb.Failure)}
-		if err := probe.failAttempts(ctx, test.sizes, test.wrap, test.total); err != nil {
+		if err := probe.failAttempts(ctx, test.sizes, test.wrap, test.total, &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumAttempts: 3}); err != nil {
 			return fmt.Errorf("%s: %w", test.label, err)
 		}
 		probes = append(probes, probe)
@@ -95,12 +95,12 @@ func runFailureLimits(ctx context.Context, env *Env) error {
 	return nil
 }
 
-func (probe failureLimitProbe) failAttempts(ctx context.Context, sizes []int, wrap int, total bool) error {
+func (probe failureLimitProbe) failAttempts(ctx context.Context, sizes []int, wrap int, total bool, policy *commonpb.RetryPolicy) error {
 	var commands []*commandpb.Command
 	for index := range sizes {
 		schedule := &commandpb.ScheduleActivityTaskCommandAttributes{
 			ActivityId: fmt.Sprintf("activity-%d", index), ActivityType: &commonpb.ActivityType{Name: "retry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: probe.queue},
-			StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumAttempts: 3},
+			StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: policy,
 		}
 		commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule}})
