@@ -26,7 +26,7 @@ def delete_result(folder, side, label, console, returncode):
     assert returncode == 0 and text.count('delete-loss upstream=OK committed=true') == 1
     assert text.count('closed=true actions=1 targets=1') == 1
     replay, = re.findall(r'delete-loss client=Unavailable replay=(\w+)', text)
-    assert replay in ('OK', 'NotFound', 'FailedPrecondition')
+    assert replay == 'NotFound' and text.count('delete-loss missing=NotFound ') == 1
     run = json.loads((folder / (label + '.json')).read_text())
     peers = folder / 'history-peers' / side
     proof = json.loads((peers / 'scheduler_delete_loss' / 'history-baseline' / side / 'target.json').read_text())
@@ -38,10 +38,11 @@ def delete_result(folder, side, label, console, returncode):
     calls = [c for c in map(json.loads, (peers / 'calls.jsonl').read_text().splitlines())
              if c['method'].endswith('/DeleteSchedule')]
     print(side, calls, flush=True)
-    assert len(calls) == 2 and calls[0]['code'] == 'OK'
+    assert [c['code'] for c in calls] == ['OK', 'FailedPrecondition', 'NotFound']
+    assert calls[1]['message'] == 'schedule closed'
     assert all(c['scenario'] == 'scheduler_delete_loss' and c['caller'] == 'frontend'
                and c['peer'] == '127.0.0.1:7234' for c in calls)
-    return dict(client='Unavailable', replay=replay, history=[c['code'] for c in calls],
+    return dict(client='Unavailable', replay=replay, missing='NotFound', history=[c['code'] for c in calls],
                 closed=True, actions=1, targets=1)
 
 

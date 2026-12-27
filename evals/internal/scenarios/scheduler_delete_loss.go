@@ -100,5 +100,24 @@ func schedulerDeleteLoss(ctx context.Context, namespace, ns, id, seed string, ne
 		return err
 	}
 	fmt.Printf("delete-loss seed=%s next=%s closed=true actions=1 targets=1\n", seed, next)
+	missing := "missing-" + id
+	checkAbsent := func() error {
+		run, root, err := schedulerRoot(ctx, ns, missing, true)
+		if err != nil || run != "" || root != nil {
+			return fmt.Errorf("expected missing schedule run=%s err=%v", run, err)
+		}
+		return schedulerTargetCount(ctx, ns, missing, 0)
+	}
+	if err := checkAbsent(); err != nil {
+		return err
+	}
+	_, absent := proxy.upstream.DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{Namespace: namespace, ScheduleId: missing, Identity: req.Identity})
+	fmt.Printf("delete-loss missing=%s detail=%v\n", status.Code(absent), absent)
+	if status.Code(absent) != codes.NotFound || status.Code(replay) != codes.NotFound {
+		return fmt.Errorf("unexpected public status replay=%v missing=%v", replay, absent)
+	}
+	if err := checkAbsent(); err != nil {
+		return err
+	}
 	return nil
 }
