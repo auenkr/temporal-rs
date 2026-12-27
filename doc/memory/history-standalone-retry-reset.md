@@ -172,3 +172,33 @@ maximum attempts 2. Rust can renew this imported pending reset despite the
 ordinary timeout policy guard. Rust-origin starts with retryable heartbeat
 timers still return Unimplemented before reset; do not remove that guard until
 ordinary retryable heartbeat expiry is supported. No repeated reset coverage.
+
+## Retryable eager heartbeat starts and replacement expiry
+
+`t3/history-standalone-retry-heartbeat-start` from `f150837d4` supersedes the
+eager startup limit above. Actions `52156689072` at
+`36957f7cd68acc1ed44db626878860d00b8dccc3` passed 12/12 (PostgreSQL, pinned Go
+peers, only History swapped; Rust fmt, eight focused tests and locked build).
+Go→Go, Go→Rust, Rust→Go, Rust→Rust job IDs:
+
+- `reset-heartbeat-two-retain`: 161279891370, 161279891334, 161279891261, 161279891446.
+- `reset-heartbeat-two-clear`: 161279890914, 161279891427, 161279891593, 161279891559.
+- `heartbeat-exhaust`: 161279891289, 161279891520, 161279891368, 161279891472.
+
+Both reset options now run with two allowed attempts, using the same renewal,
+checkpoint, stale token and duplicate checks as above. Reset overrides ordinary
+backoff; Go→Rust clear dispatched 4.44ms after the renewed deadline in this run.
+Without reset or a worker heartbeat, attempt 1 expires after 25s, the next
+dispatch is exactly 40s after completion, and restart plus a duplicate timer
+preserves that SQL deadline and count/stamp/started stamp 2/2/1. Pickup advances
+to 2/2/2. Arm a new heartbeat timer from pickup, not the previous completion:
+CompleteTime still describes the prior attempt. Validate active stamps instead.
+Attempt 2 expires after another 25s with MaximumAttemptsReached and no third task.
+
+In `52155096906` both final Go owners nested the prior timeout as Cause while
+both final Rust owners omitted it. Compare the complete chain in LastFailure
+and Outcome. Stale worker probes must still use application failures, otherwise
+Frontend rejects them before token validation (`52153146654`). Integrate with
+the promoted branch by retaining its passive timer materialization alongside
+this active expiry path and reset override. This matrix does not test promotion,
+non-eager retryable starts, ordinary retryable start-to-close or repeated resets.
