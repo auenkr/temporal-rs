@@ -1,13 +1,17 @@
 name: History concurrent reactivation
 on:
   push:
-    branches: [t3/history-reactivation-concurrent, wip/m2-history-concurrent]
+    branches: [t3/history-reactivation-concurrent, t3/history-reactivation-distinct, wip/m2-history-concurrent, wip/m2-history-mixed]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-reactivation-concurrent.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        callers: [6, 9]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -19,6 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      REACTIVATION_CALLERS: ${{ matrix.callers }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
       SQL_USER: temporal
@@ -67,7 +72,8 @@ jobs:
           git restore -- crates/temporal-history/src/engine/reset_versions.rs
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
-      - working-directory: evals
+      - name: Compare concurrent reactivation across History takeover
+        working-directory: evals
         shell: bash
         run: |
           for side in go rust; do
@@ -79,9 +85,9 @@ jobs:
             grep '^CONCURRENT ' "$RESULTS/$side.log" > "$dir/readback.txt"
             test "$(wc -l < "$dir/readback.txt")" = 3
             for wave in 0 1 2; do
-              jq -se 'all(.[]; .peer=="127.0.0.1:7234" and .code=="OK") and
-                (map(select(.method|endswith("/UpdateWorkflowExecutionOptions")))|length)==6 and
-                (map(select(.method|endswith("/SignalWorkflowExecution")))|length)==6' "$dir/wave-$wave.jsonl"
+              jq -se --argjson callers "$REACTIVATION_CALLERS" 'all(.[]; .peer=="127.0.0.1:7234" and .code=="OK") and
+                (map(select(.method|endswith("/UpdateWorkflowExecutionOptions")))|length)==$callers and
+                (map(select(.method|endswith("/SignalWorkflowExecution")))|length)==$callers' "$dir/wave-$wave.jsonl"
               jq -sc 'sort_by(.method)' "$dir/wave-$wave.jsonl" >> "$dir/calls-sorted.jsonl"
             done
           done
@@ -92,6 +98,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-reactivation-concurrent
+          name: history-reactivation-concurrent-${{ matrix.callers }}
           path: logs
           retention-days: 3
