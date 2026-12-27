@@ -359,3 +359,44 @@ its replication jobs finished.
   The subsequent termination produced exactly the same three-event history
   with redirection disabled. These jobs do not combine delayed joins with
   global failover or measure replication during the stabilization window.
+
+## Delayed membership with global promotion and failback
+
+[Actions 52096582096](https://github.com/auenkr/temporal-rs/actions/runs/52096582096)
+passed both pairs on `t3/m2-delayed-global-failover` at
+`cafea5716bc8af68e0c7f89ccb9b7d2013e0b1d6`, based on the unmodified M2
+handoff `4d02b953`. Only the opt-in eval and workflow changed. Each job used
+two PostgreSQL cells, pinned Go Frontend, Matching and Worker, classic
+replication, default namespace refresh and a two-second History join delay
+on both cells. Each History ran separately, including both Go controls.
+
+| Job | Original active History and bootstrap | Standby History and bootstrap |
+| --- | --- | --- |
+| 161087517112 returning control | Go 2.013 s | Go 2.011 s |
+| 161087516844 returning Rust | Rust 2.038 s | Go 2.004 s |
+| 161087517044 outgoing control | Go 2.003 s | Go 2.007 s |
+| 161087517038 outgoing Rust | Go 2.018 s | Rust 2.041 s |
+
+The measured interval ends at the first local bootstrap-host log. Before
+promotion each cell had to show the expected executable and sole listener
+PID, bootstrap before acquisition, direct History SERVING and a unique
+History member on its own Frontend. Both cells observed global namespace
+versions 1 → 2 → 11. At each ownership move direct missing-execution signals
+on all four shards required NotFound from the new owner and structured
+NamespaceNotActiveFailure from the old owner. Redirection stayed disabled.
+
+Both database mutable states retained the version-2 started activity and
+heartbeat at next event 6 through stale writes. The returning owner completed
+once at version 11, rejected replay and delivered no extra activity. Both
+databases then had next event 9 and no pending activity. Both local public
+forward histories matched in full and both reverse responses reproduced the
+same eight events in reverse with no continuation. Rust returning run
+`01a2b71e-39d3-74c0-a749-ffe5f35e1ce2`, Rust outgoing run
+`fc974b84-3f36-484b-92c7-c8672103c1d9`.
+
+The original ten-minute global deadline, 90-second convergence helper and
+activity deadlines remain unchanged. The new persistence check uses that
+helper within the parent deadline. The final reads run once after replication
+converges. This exercises startup with delayed joins followed by real
+failover, not promotion while a node is still joining, a cold restart or
+availability of the first RPC during ownership propagation.
