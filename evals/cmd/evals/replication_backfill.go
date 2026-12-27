@@ -284,17 +284,34 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var grouped historypb.History
 	var groupedRun string
 	var activityUpdates []*replicationspb.ReplicationTask
+	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
 		if err != nil {
 			return err
 		}
 		if r.forkActivity != nil {
+			// Retain the entire stream prefix, including watermarks, while the
+			// source produces the heartbeat. Release in order after promotion.
+			buffer := len(delayed) != 0
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				if r.forkActivity.displaced(task) {
+					buffer = task.GetVersionedTransition().GetTransitionCount() == 1
+				}
 				if err := r.forkActivity.intercept(ctx, task); err != nil {
 					return err
 				}
 			}
+			if buffer {
+				delayed = append(delayed, resp)
+				continue
+			}
+			for _, frame := range delayed {
+				if err := down.SendMsg(frame); err != nil {
+					return err
+				}
+			}
+			delayed = nil
 		}
 		if r.outbound != nil {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {

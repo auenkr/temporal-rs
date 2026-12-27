@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,9 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	serverenums "go.temporal.io/server/api/enums/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -24,6 +28,32 @@ func activityOwner(ctx context.Context, cell *restoreCluster, ns, id string) (st
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
+func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID, beat *pb.ChasmNode) error {
+	db := "global_" + cell.name
+	rows, err := standaloneRows(ctx, db, run)
+	if err != nil {
+		return err
+	}
+	if err := checkOutboundRow(rows, "LastHeartbeat", beat); err != nil {
+		return err
+	}
+	query := fmt.Sprintf(`SELECT encode(state,'hex'),db_record_version FROM executions WHERE run_id=decode('%x','hex')`, run[:])
+	cmd := exec.CommandContext(ctx, "psql", "-XAtc", query, "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", db)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return err
+	}
+	raw, version, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
+	data, err := hex.DecodeString(raw)
+	var state pb.WorkflowExecutionState
+	if err != nil || proto.Unmarshal(data, &state) != nil || state.State != serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE || state.Status != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || version != "2" {
+		return fmt.Errorf("displaced state=%v status=%v record=%s", state.State, state.Status, version)
+	}
+	fmt.Printf("displaced heartbeat cell=%s run=%s state=%v status=%v record=%s\n", cell.name, run, state.State, state.Status, version)
+	return nil
+}
+
 func differentActivityRuns(ctx context.Context, active, standby *restoreCluster, name, ns string, held *failoverActivity, move func(int, int64) error) error {
 	worker := held.poll.Identity
 	ack := func(target *restoreCluster) error {
@@ -48,6 +78,24 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		old, err := start(round.loser, round.old)
 		if err != nil {
 			return err
+		}
+		fork := round.loser.activityRelay.forkActivity
+		var beat *pb.ChasmNode
+		terminalCount := int64(2)
+		if os.Getenv("FAILBACK_DISPLACED") == "true" {
+			terminalCount++
+			details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("displaced-" + old.ActivityRunId)}}}
+			if _, err := round.loser.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: old.TaskToken, Identity: worker, Details: details}); err != nil {
+				return err
+			}
+			beat, err = fork.next(ctx, old.ActivityRunId, round.old, 2, "LastHeartbeat")
+			if err != nil {
+				return err
+			}
+			var b activitypb.ActivityHeartbeatState
+			if err := proto.Unmarshal(beat.GetData().GetData(), &b); err != nil || b.TotalHeartbeatCount != 1 || b.RecordedTime == nil || !proto.Equal(b.Details, details) {
+				return fmt.Errorf("invalid displaced heartbeat %v: %v", &b, err)
+			}
 		}
 		if owner, err := activityOwner(ctx, round.winner, ns, id); err != nil || owner != "" {
 			return fmt.Errorf("held start escaped %s %v", owner, err)
@@ -97,10 +145,23 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			}
 			before[cell] = r
 		}
-		close(round.loser.activityRelay.forkActivity.release)
-		termination, err := round.loser.activityRelay.forkActivity.next(ctx, old.ActivityRunId, round.old, 2, "Outcome")
+		close(fork.release)
+		termination, err := fork.next(ctx, old.ActivityRunId, round.old, terminalCount, "Outcome")
 		if err != nil {
 			return err
+		}
+		if beat != nil {
+			if err := awaitRestore(ctx, "displaced heartbeat", func(ctx context.Context) error {
+				return displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat)
+			}); err != nil {
+				return err
+			}
+			for cell, prior := range before {
+				if got, err := current(cell, false); err != nil || got != prior {
+					return fmt.Errorf("heartbeat changed current %s: %v", cell.name, err)
+				}
+			}
+			close(fork.terminal)
 		}
 		if err := ack(round.winner); err != nil {
 			return err
@@ -115,6 +176,11 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			rows, err := standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(old.ActivityRunId))
 			if err != nil {
 				return "", err
+			}
+			if beat != nil {
+				if err := checkOutboundRow(rows, "LastHeartbeat", beat); err != nil {
+					return "", err
+				}
 			}
 			return rows, checkOutboundRow(rows, "Outcome", termination)
 		}

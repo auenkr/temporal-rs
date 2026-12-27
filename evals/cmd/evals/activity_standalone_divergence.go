@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -21,10 +22,15 @@ type activityFork struct {
 	version, count int64
 	frames         chan *rep.ReplicationTask
 	release        chan struct{}
+	terminal       chan struct{}
 }
 
 func newActivityFork(version, count int64) *activityFork {
-	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{})}
+	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{}), make(chan struct{})}
+}
+func (g *activityFork) displaced(task *rep.ReplicationTask) bool {
+	a := task.GetSyncVersionedTransitionTaskAttributes()
+	return os.Getenv("FAILBACK_DISPLACED") == "true" && strings.HasPrefix(a.GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) && task.GetVersionedTransition().GetNamespaceFailoverVersion() == g.version
 }
 func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask) error {
 	a := task.GetSyncVersionedTransitionTaskAttributes()
@@ -34,9 +40,16 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	vt := task.GetVersionedTransition()
 	art := a.GetVersionedTransitionArtifact()
 	hold := vt.GetNamespaceFailoverVersion() == g.version && vt.GetTransitionCount() == g.count
+	gate := g.release
 	if strings.HasPrefix(a.GetWorkflowId(), "split-runs-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-runs-%d-", g.version)) && vt.GetTransitionCount() == 1 && vt.GetNamespaceFailoverVersion() == g.version
 		fmt.Printf("run conflict id=%s run=%s\n", a.WorkflowId, a.RunId)
+		if g.displaced(task) {
+			hold = vt.GetTransitionCount() >= 2
+			if vt.GetTransitionCount() == 3 {
+				gate = g.terminal
+			}
+		}
 	}
 	if strings.HasPrefix(a.GetWorkflowId(), "split-close-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", g.version)) && vt.GetTransitionCount() == 2 && vt.GetNamespaceFailoverVersion() == g.version
@@ -49,7 +62,7 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	}
 	if hold {
 		select {
-		case <-g.release:
+		case <-gate:
 			fmt.Printf("split release task=%d\n", task.SourceTaskId)
 		case <-ctx.Done():
 			return ctx.Err()
