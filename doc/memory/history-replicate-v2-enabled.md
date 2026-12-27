@@ -15,3 +15,9 @@ Replay must preserve the branch, node IDs, transaction IDs, bytes and database
 mutable state. The original active/standby local history comparison still runs.
 No import calls, engine changes, failover or divergent-branch claims. Actions
 results pending; the earlier poll run only varied the sender.
+
+Run 52066685092 (5dd6f674) returned startup_failure before tests, without a
+check summary. All three inputs match workflow_call. The caller omitted
+actions: read requested by namespace-smoke's conditional bootstrap-pair job.
+Match frontend-aggregate's read-only permission ceiling even though bootstrap
+is disabled here. Push triggers a fresh run; no test result from the failed run.
