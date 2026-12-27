@@ -1,0 +1,9 @@
+# SDK checkpoint handoff after paused reset
+
+Positive control alongside the original-token replay in 52073822290. The replay showed a delayed heartbeat could overwrite a replacement checkpoint, but did not check a later retry's input after orderly worker shutdown. Existing heartbeat retention probes use explicit RPC payloads rather than SDK activity handlers.
+
+Two separate activity-only SDK workers use `activity.RecordHeartbeat`. Observe each write in database mutable state before pausing and allowing the handler to return a retryable error. Require a paused, unstarted attempt two and wait for `worker.Stop()` to return before continuing. No token replay, direct heartbeat writes, or injected last-heartbeat failure details.
+
+Reset with pause retained and no heartbeat reset. The replacement must receive `original` via SDK heartbeat details as attempt one before writing `replacement`. After that worker stops, swap History to Go, check the paused checkpoint again, unpause without reset and require a third SDK worker's completed result to decode to `2:replacement`. The explicit second pause holds the retry through takeover. The all-Go and Rust History legs compare four invariant observations. Both final reads are under Go, not a claim about a Rust-owned final retry or concurrent shutdown safety.
+
+Prepared on `233a1174` with CI skipped. No execution result yet.
