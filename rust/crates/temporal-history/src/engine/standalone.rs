@@ -5,6 +5,7 @@ use temporal_persistence::{
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
 use temporal_proto::temporal::api::workflowservice::v1 as wf;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::token::v1::Task;
 use temporal_proto::temporal::server::api::{
     adminservice::v1::SyncWorkflowStateRequest, persistence::v1::VersionedTransition,
@@ -273,11 +274,23 @@ impl WorkflowApi {
                             && pair[0].namespace_failover_version
                                 < pair[1].namespace_failover_version
                     });
+                // A closed run can switch to a competing close, never back to
+                // running. Require the winner's outcome in the full snapshot.
+                let replace_closed = replace_fork
+                    && state.execution_state().state() == WorkflowExecutionState::Completed
+                    && snapshot.execution_state.as_ref().is_some_and(|s| {
+                        s.state() == WorkflowExecutionState::Completed
+                    })
+                    && info.close_time.is_some()
+                    && snapshot.chasm_nodes.get("Outcome")
+                        .and_then(|node| node.metadata.as_ref())
+                        .and_then(|meta| meta.last_update_versioned_transition)
+                        == Some(transition);
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || (fork && !replace_fork)
-                    || !state.is_running()
+                    || (!state.is_running() && !replace_closed)
                 {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
                 }
