@@ -17,3 +17,21 @@ The follow-up starts at `0197581e8`. [52121055377](https://github.com/auenkr/tem
 [52123308355](https://github.com/auenkr/temporal-rs/actions/runs/52123308355) passed both owners at `1083c8d16`, artifact `17982370874`. Each owner exercised 32 calls to the same RPC, including the earlier 18. The totals are 16 OK (seven true, nine false), five NotFound, three InvalidArgument, five Internal and three Unavailable. These checks use synthetic reference versions on a real scheduled local activity. They do not simulate cross-cluster lag, prove that a reload can catch up, or exhaust child types and cache states. The typed data errors reflect the observed scheduled state after DescribeActivityExecution. Only Outcome was rechecked after reload.
 
 The formatted revision `c411ffc011ed927e9a888e3eac3dcd062612dff1` passed the full pair again in [52124667974](https://github.com/auenkr/temporal-rs/actions/runs/52124667974), job `161177334560`, artifact `17981814276`. Integrate the range after `0197581e8` when the initial validity branch is already included.
+
+## Real retry replication lag
+
+`wip/m5-validity-lag` builds on `7d9db36d1`. The `history-validity-lag.yml` wrapper calls `namespace-smoke.yml` with `fixture=validity-lag`, `global_restore=true` and `history_case=activity_failback_incremental`. This selects the existing isolated PostgreSQL and loopback Admin relay setup, then runs `activityValidityLag` instead of the failback scenario. The wrapper also calls `history-delete.yml` for the 32 local checks per implementation.
+
+[52126452005](https://github.com/auenkr/temporal-rs/actions/runs/52126452005) proved two issues. Go job `161183040588` passed. Rust standby job `161183040869` returned FailedPrecondition (namespace inactive) while behind. Releasing the relay left the receiver on attempt one. The standby History log recorded `History replication stream stopped before acknowledgement` with `expected initial eager activity snapshot`. The importer had imposed the initial attempt number on every mutation. Commit `cccacaa71` keeps the active namespace guard for pickup and permits read-only validity on the standby. Initial import still requires eager attempt one in Started state. A mutation with a checked transition lineage can advance the attempt count, never decrease it. [52127950548](https://github.com/auenkr/temporal-rs/actions/runs/52127950548) passed both clusters after these changes.
+
+The active side is pinned Go. Only standby History varies. An eager start replicates as Started attempt one. A single retryable failure produces a real Go Matching task. The relay holds that run's next replication batch before forwarding it. The fixture reads the queued task in `global_active`, checks the run and namespace and uses the stored component bytes unchanged. Transition 2 at failover version 1 and stamp 2 identify the retry. The source answers true. Standby History on port 8234 returns Unavailable `stale state, please retry`, and CHASM rows plus DB record version remain unchanged. Releasing the relay advances the standby to Scheduled attempt two. The same direct request now returns true without changing stored state. A real active poll must return the identical component bytes and stamp. After Started attempt two replicates the same request returns false. Only state observation is polled. Validity calls use direct clients with retries disabled.
+
+This demonstrates catch-up between separate RPCs on an eager-origin retry. It does not establish in-call convergence during a reload, promotion safety, non-eager initial snapshot import or Rust as replication source.
+
+Final [52129154254](https://github.com/auenkr/temporal-rs/actions/runs/52129154254) passed at `ae4e93c3b09bcd613210ece627592384b8d974fe` with exact version, count and stamp assertions. Both job logs show the ordered source, held, caught-up and picked-up calls. The unrelated bootstrap job was skipped.
+
+| Control | Job | Artifact | Activity run |
+| --- | --- | --- | --- |
+| Go standby | 161191664358 | 17984083159 | `01a2b822-414d-7038-99ce-a39e206f2191` |
+| Rust standby | 161191664094 | 17983928944 | `01a2b822-327e-7c60-ad3c-275d665ab725` |
+| Local regression pair | 161191663541 | 17984586865 | 32 calls per side |
