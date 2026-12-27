@@ -2,6 +2,8 @@ name: Frontend namespace and workflow interoperability
 on:
   workflow_call:
     inputs:
+      history_case:
+        type: string
       fixture:
         type: string
         required: true

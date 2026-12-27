@@ -363,6 +363,13 @@ impl Service for History {
         Listener::Internode
     }
 
+    fn join_delay(&self) -> std::time::Duration {
+        keys::HISTORY_STARTUP_MEMBERSHIP_JOIN_DELAY
+            .get(&self.replication.config)
+            .get()
+            .to_std()
+    }
+
     async fn start(&self) -> Result<(), String> {
         self.schedulers.start();
         if let Err(error) = self.controller.start() {
