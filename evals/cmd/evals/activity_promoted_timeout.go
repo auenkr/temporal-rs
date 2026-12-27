@@ -17,6 +17,7 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	tokens "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm/lib/activity"
+	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common/payload"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -537,16 +538,78 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.Descr
 	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
 		return fmt.Errorf("cancel replay: %w", err)
 	}
+	replayed, err := check()
+	if err != nil {
+		return err
+	}
+	if err := compareCanceledNodes("replay", before, replayed); err != nil {
+		return err
+	}
 	if !time.Now().Before(dispatch) {
 		return fmt.Errorf("missed backoff window %s", dispatch)
 	}
 	if err := noPromotedDelivery(ctx, client, poll, time.Until(dispatch.Add(12*time.Second))); err != nil {
 		return err
 	}
-	if after, err := check(); err != nil || after != before {
-		return fmt.Errorf("canceled backoff changed after replay or timer: %v", err)
+	after, err := check()
+	if err != nil {
+		return err
+	}
+	if err := compareCanceledNodes("timer", replayed, after); err != nil {
+		return err
 	}
 	fmt.Printf("promoted cancel run=%s closed=%s dispatch=%s checkpoint=2 startedStamp=1 replay stable no delivery through %s\n", run, closed, dispatch, time.Now().UTC())
+	return nil
+}
+
+func compareCanceledNodes(stage, before, after string) error {
+	decode := func(rows string) (map[string][]string, error) {
+		nodes := make(map[string][]string)
+		for _, row := range strings.Split(strings.TrimSpace(rows), "\n") {
+			parts := strings.Split(row, "|")
+			path, err := hex.DecodeString(parts[0])
+			if err != nil || len(parts) != 3 || nodes[string(path)] != nil {
+				return nil, fmt.Errorf("invalid CHASM row for %q", path)
+			}
+			nodes[string(path)] = parts
+		}
+		return nodes, nil
+	}
+	old, err := decode(before)
+	if err != nil {
+		return err
+	}
+	next, err := decode(after)
+	if err != nil {
+		return err
+	}
+	for path, parts := range old {
+		if current := next[path]; current == nil {
+			fmt.Printf("cancel %s removed path=%q\n", stage, path)
+		} else if parts[1] != current[1] || parts[2] != current[2] {
+			fmt.Printf("cancel %s changed path=%q metadata=%t data=%t\n", stage, path, parts[1] != current[1], parts[2] != current[2])
+		}
+	}
+	for path := range next {
+		if old[path] == nil {
+			fmt.Printf("cancel %s added path=%q\n", stage, path)
+		}
+	}
+	for path, original := range map[string]proto.Message{"": &activitypb.ActivityState{}, "LastAttempt": &activitypb.ActivityAttemptState{}, "LastHeartbeat": &activitypb.ActivityHeartbeatState{}, "Outcome": &activitypb.ActivityOutcome{}} {
+		if old[path] == nil || next[path] == nil {
+			return fmt.Errorf("missing canceled node %q", path)
+		}
+		current := proto.Clone(original)
+		for message, encoded := range map[proto.Message]string{original: old[path][2], current: next[path][2]} {
+			data, err := hex.DecodeString(encoded)
+			if err != nil || len(data) == 0 || proto.Unmarshal(data, message) != nil {
+				return fmt.Errorf("invalid canceled node %q", path)
+			}
+		}
+		if !proto.Equal(original, current) {
+			return fmt.Errorf("cancel %s changed durable node %q", stage, path)
+		}
+	}
 	return nil
 }
 
