@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/dgryski/go-farm"
@@ -89,6 +90,14 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := awaitRestore(ctx, "both cells persisted promoted heartbeat", pending); err != nil {
 		return err
 	}
+	implicit := os.Getenv("FAILBACK_IMPLICIT") == "true"
+	var standalone func() error
+	if implicit {
+		standalone, err = prepareStandaloneHeartbeat(ctx, standby, name, held, rejected)
+		if err != nil {
+			return err
+		}
+	}
 	if err := move(0, 11); err != nil {
 		return err
 	}
@@ -103,7 +112,11 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		before[i] = s.GetActivityInfos()[5]
 	}
 	bad := false
-	for _, route := range []string{"token", "id"} {
+	routes := []string{"token", "id"}
+	if implicit {
+		routes = []string{"id-current"}
+	}
+	for _, route := range routes {
 		identity := "stale-" + route
 		details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(identity)}}}
 		var writeErr error
@@ -112,8 +125,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 				Namespace: name, TaskToken: held.first.TaskToken, Identity: identity, Details: details,
 			})
 		} else {
+			runID := ex.RunId
+			if implicit {
+				runID = ""
+			}
 			_, writeErr = standby.workflow.RecordActivityTaskHeartbeatById(ctx, &wf.RecordActivityTaskHeartbeatByIdRequest{
-				Namespace: name, WorkflowId: ex.WorkflowId, RunId: ex.RunId, ActivityId: held.first.ActivityId, Identity: identity, Details: details,
+				Namespace: name, WorkflowId: ex.WorkflowId, RunId: runID, ActivityId: held.first.ActivityId, Identity: identity, Details: details,
 			})
 		}
 		guard := pending(ctx)
@@ -131,6 +148,11 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	// All three responses use the same live token. Ownership must be checked
 	// before retry scheduling or cancellation-request validation.
+	if standalone != nil {
+		if err := standalone(); err != nil {
+			return err
+		}
+	}
 	_, err = clients[1].RespondActivityTaskFailed(ctx, &hs.RespondActivityTaskFailedRequest{
 		NamespaceId: ns, FailedRequest: &wf.RespondActivityTaskFailedRequest{
 			Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity,
