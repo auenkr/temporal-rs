@@ -16,8 +16,9 @@ PEERS or SYNC rows; no historical matrix credit.
 
 ## Producer evidence (audit contract `67b1d9bb0`)
 
-`auenkr/temporal-rs`, `.github/workflows/history-import.yml`, run `52172275731`,
-measured `a2b622ad22c150e99f4d18de75ff443932dfee94`, pinned Go
+Coordinator verified via the Actions API for `auenkr/temporal-rs`:
+`.github/workflows/history-import.yml`, run `52172275731`, attempt `1`,
+conclusion `success`, head `a2b622ad22c150e99f4d18de75ff443932dfee94`. Pinned Go
 `6f1263af4e13f70502187053004d4680d582e043`. Coordinator confirmed all four
 producer jobs passed, including the SQL/blob and bracketed identity gates.
 
@@ -37,7 +38,7 @@ the same exact ordered OK/empty gates. Count each method once, not per pair.
 This records producer success, not independent archive admission. Uploads
 run even on failure and expire after three days. The producer saves one
 target per window, not two snapshots or a cross-job report. Run and attempt
-are not embedded; the relay supplied run/job/artifact IDs but not attempt.
-Confirm a single successful attempt and unique live artifacts externally
-before admission. Do not union with strict `52165116389` at `2c81a2736`
+are not embedded; the external API confirmation binds the four job/artifact
+pairs above to the first successful attempt. Check archive uniqueness,
+availability and contents before admission. Do not union with strict `52165116389` at `2c81a2736`
 or attribute these results to a later notes or integration commit.
