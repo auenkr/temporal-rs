@@ -17,6 +17,17 @@ This exercises absent-to-current publication, not replacement of a different cur
 
 M2: with `d64523b3d` and one lease recheck present, take `49bfed960` for the fixture. Three-fork `78313a4e1` inserts its staging block immediately before finalization and a separate workflow invocation above the sibling case. Preserve both: set `SIBLING_LEASE_IMPORT=true` only on the ordinary sibling invocation, never on `THIRD_FORK_IMPORT=true` (which also sets `SIBLING_IMPORT=true`). Keep the third fork on the ordinary commit path. Its bound change `719dd6891` is separate from the lease recheck. This run did not test the combined tree.
 
-## Combined matrix (pending Actions)
+## Combined matrix
 
 Base `6a887d725` includes the verified third fork, not pending stale-token work. `b729cd078` is the sole copy of `f7e1c24ea`. The combined fixture explicitly disables the opposite selector for each invocation and rejects a lease race on the third fork. Require the seven-node concurrent result and cold v11 read separately from the eight-node ordinary publication, four cold branches and `6|31|31` execution/current check.
+
+Actions `52165842748` passed at `a9f73a99de280c4c9b29d7172cc16a9a9b6f2c7b`. Every job logged the seven-node lease race with OK and AlreadyExists (line 697), cold middle `(3,v1),(5,v11)` (748), and four cold branches with eight nodes (782).
+
+| Owner pair | Job |
+| --- | --- |
+| Go → Go | 161309224412 |
+| Rust → Go | 161309224635 |
+| Go → Rust | 161309224703 |
+| Rust → Rust | 161309224778 |
+
+For M2 on `6a887d725`, add `b729cd078` only if the lease recheck is absent, then `736e4537` and `a9f73a99`. These replace the standalone sibling fixture picks `49bfed960` and `28644042a`; do not apply both sets. The two scenarios ran separately on the same binaries, not as a concurrent eight-node race. No stale-token or integrated M2 build claim.
