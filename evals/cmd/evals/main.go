@@ -153,6 +153,20 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			serverEnv = append(serverEnv, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=archive-fixture", "AWS_SECRET_ACCESS_KEY=archive-fixture-only")
 		}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_sync" {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || (os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history") {
+			return errors.New("history_sync requires disposable Actions databases")
+		}
+		template, err := os.ReadFile("../rust/crates/temporal-config/src/config_template_embedded.yaml")
+		if err != nil {
+			return err
+		}
+		config := filepath.Join(os.Getenv("RUNNER_TEMP"), "history-sync.yaml")
+		if err := os.WriteFile(config, []byte(strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)), 0600); err != nil {
+			return err
+		}
+		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
+	}
 	namespace := "evals-" + uuid.NewString()
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
 	applicationCandidate := application && os.Getenv("APPLICATION_IMPL") != ""
@@ -429,7 +443,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "limiter_dispatch" || focus == "limiter_redrive" {
 		selected = []scenarios.Scenario{scenarios.LimiterDispatch(impl["frontend"], impl["history"], focus == "limiter_redrive")}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_handoff" || focus == "history_sync" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {

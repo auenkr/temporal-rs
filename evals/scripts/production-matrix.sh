@@ -101,7 +101,7 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == history_handoff && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then
+if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history_sync ) && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then
   run_candidate rust_history history
   python3 scripts/history-baseline.py report
   exit 0

@@ -92,6 +92,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if (impl == "go" && (err != nil || health.GetState() == 0)) || (impl == "rust" && status.Code(err) != codes.Unimplemented) {
 		return fmt.Errorf("%s unexpected deep health %v: %v", impl, health, err)
 	}
+	if err := historySync(ctx, env, h, ns, before.shard); err != nil {
+		return fmt.Errorf("%s history sync: %w", impl, err)
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}
