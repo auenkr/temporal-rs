@@ -279,6 +279,18 @@ macro_rules! workflow_methods {
                 }).await
             }
 
+            async fn execute_multi_operation(&self, request: Request<ExecuteMultiOperationRequest>) -> std::result::Result<Response<ExecuteMultiOperationResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, async {
+                    if input.namespace_id.is_empty() {
+                        return Err(Status::invalid_argument("Namespace not set on request."));
+                    }
+                    let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    Box::pin(api.execute_multi_operation(input, self.matching.as_ref())).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
+            }
+
             async fn update_workflow_execution(&self, request: Request<UpdateWorkflowExecutionRequest>) -> std::result::Result<Response<UpdateWorkflowExecutionResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
                 temporal_common::headers::scope::scope(headers, async {

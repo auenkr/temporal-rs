@@ -19,6 +19,18 @@ use temporal_worker_versioning::capabilities::{WorkflowTaskVersioning, workflow_
 
 use temporal_dynamicconfig::keys;
 
+mod multi;
+
+struct PendingUpdate {
+    update: Arc<Update>,
+    reference: UpdateRef,
+    stage: Stage,
+    timeout: std::time::Duration,
+    task: Option<AddWorkflowTaskRequest>,
+    normal_queue: String,
+    written: bool,
+}
+
 /// An update cannot repair a workflow task that keeps failing.
 const FAILED_TASK_ATTEMPTS: i32 = 3;
 
@@ -250,7 +262,18 @@ impl WorkflowApi {
         let input = req
             .request
             .ok_or_else(|| Error::invalid_argument("missing update request"))?;
-        let key = key(req.namespace_id, input.workflow_execution)?;
+        let key = key(req.namespace_id, input.workflow_execution.clone())?;
+        let shard = self.shard()?;
+        let lease = self.request_lease(&shard, key).await?;
+        self.update_locked(&shard, lease, input, client).await
+    }
+
+    async fn prepare_update(
+        &self,
+        shard: &dyn ShardContext,
+        mut lease: Lease,
+        input: public::UpdateWorkflowExecutionRequest,
+    ) -> Result<(Lease, PendingUpdate)> {
         let request = input
             .request
             .ok_or_else(|| Error::invalid_argument("missing update"))?;
@@ -263,10 +286,8 @@ impl WorkflowApi {
         let stage = input
             .wait_policy
             .map_or(Stage::Completed, |p| p.lifecycle_stage());
-        let shard = self.shard()?;
-        let mut lease = self.request_lease(&shard, key).await?;
-        let events = loader(shard.as_ref());
-        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let events = loader(shard);
+        let (state, registry) = self.update_registry(&mut lease, shard, &events);
         let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
             .get(&self.dynamic)
             .value(state.namespace().name())
@@ -295,13 +316,36 @@ impl WorkflowApi {
                 return Err(error);
             }
         };
-        if written {
-            self.persist_update(&shard, lease).await?;
+        Ok((lease, PendingUpdate {
+            update, reference, stage, timeout, task, normal_queue, written,
+        }))
+    }
+
+    async fn update_locked(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        lease: Lease,
+        input: public::UpdateWorkflowExecutionRequest,
+        client: &dyn MatchingService,
+    ) -> Result<api::UpdateWorkflowExecutionResponse> {
+        let (lease, pending) = self.prepare_update(shard.as_ref(), lease, input).await?;
+        if pending.written {
+            self.persist_update(shard, lease).await?;
         } else {
             lease.release()?;
         }
+        self.finish_update(shard.as_ref(), pending, client).await
+    }
+
+    async fn finish_update(
+        &self,
+        shard: &dyn ShardContext,
+        pending: PendingUpdate,
+        client: &dyn MatchingService,
+    ) -> Result<api::UpdateWorkflowExecutionResponse> {
+        let PendingUpdate { update, reference, stage, timeout, task, normal_queue, .. } = pending;
         if let Some(task) = task {
-            self.dispatch_speculative(shard.as_ref(), client, task, normal_queue)
+            self.dispatch_speculative(shard, client, task, normal_queue)
                 .await;
         }
         let status = update.wait_lifecycle_stage(stage, timeout, None).await?;

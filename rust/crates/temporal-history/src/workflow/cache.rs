@@ -263,6 +263,7 @@ pub enum Write {
     Update(UpdateWorkflowMode),
     /// Close the locked run and install its successor under one current-run CAS.
     ContinueAsNew(Box<MutableState>),
+    Replace(Box<Lease>),
 }
 
 impl Lease {
@@ -308,10 +309,14 @@ impl Lease {
                     })
                     .await?
             }
-            update => {
-                let (mode, next, next_events) = match update {
-                    Write::Update(mode) => (mode, None, Vec::new()),
-                    Write::ContinueAsNew(mut next) => {
+            mut update => {
+                let successor = match &mut update {
+                    Write::ContinueAsNew(next) => Some(next.as_mut()),
+                    Write::Replace(lease) => Some(lease.state().expect("installed successor")),
+                    _ => None,
+                };
+                let (mode, next, next_events) = match successor {
+                    Some(next) => {
                         let old = state.workflow_key();
                         let key = next.workflow_key();
                         if old.namespace_id != key.namespace_id
@@ -327,10 +332,13 @@ impl Lease {
                             next.close_transaction_as_snapshot(policy, principal)?;
                         (UpdateWorkflowMode::UpdateCurrent, Some(snapshot), events)
                     }
-                    Write::Create { .. } => unreachable!(),
+                    None => match update {
+                        Write::Update(mode) => (mode, None, Vec::new()),
+                        _ => unreachable!(),
+                    },
                 };
                 let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
-                shard
+                let result = shard
                     .update_workflow_execution(UpdateWorkflowExecutionRequest {
                         shard_id,
                         range_id: 0,
@@ -342,8 +350,14 @@ impl Lease {
                         new_workflow_snapshot: next,
                         new_workflow_events: next_events,
                     })
-                    .await?
-                    .updated
+                    .await?;
+                if let Write::Replace(mut lease) = update {
+                    let written = result.new.ok_or_else(|| Error::internal("missing successor write"))?;
+                    lease.state().expect("installed successor").record_write(&written);
+                    lease.notify();
+                    lease.release()?;
+                }
+                result.updated
             }
         };
         state.record_write(&written);
