@@ -10,7 +10,7 @@ use temporal_persistence::types::{
 };
 use temporal_proto::temporal::server::api::{
     adminservice::v1 as admin,
-    enums::v1::TaskType,
+    enums::v1::{ReplicationTaskType, TaskType},
     replication::v1::{ReplicationTask, ReplicationTaskInfo, replication_task::Attributes},
 };
 
@@ -225,34 +225,88 @@ impl HistoryHandler {
             .into_iter()
             .zip(page.replication_tasks_info)
         {
-            let Some(Attributes::HistoryTaskAttributes(history)) = task.attributes else {
-                return Err(Status::unimplemented("non-history replication task"));
-            };
-            if task.source_task_id != info.task_id
-                || history.namespace_id != info.namespace_id
-                || history.workflow_id != info.workflow_id
-                || history.run_id != info.run_id
-            {
-                return Err(Status::unavailable(
-                    "replication DLQ task identity mismatch",
-                ));
+            let mismatch = || Status::unavailable("replication DLQ task identity mismatch");
+            if task.source_task_id != info.task_id {
+                return Err(mismatch());
             }
             let count = range.shard.services().config.shard_count;
-            if workflow_shard(&history.namespace_id, &history.workflow_id, count) != input.shard_id
-            {
+            if workflow_shard(&info.namespace_id, &info.workflow_id, count) != input.shard_id {
                 return Err(Status::invalid_argument(
                     "replicated workflow belongs to another shard",
                 ));
             }
-            if source == local {
-                continue;
-            }
             let api = engine
                 .workflows()
                 .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-            Box::pin(api.apply_stream_history(source, remote.as_ref(), history))
-                .await
-                .map_err(|err| self.status(err))?;
+            let matches = |ns: &str, workflow: &str, run: &str| {
+                ns == info.namespace_id && workflow == info.workflow_id && run == info.run_id
+            };
+            use ReplicationTaskType as Kind;
+            match (info.task_type(), task.task_type(), task.attributes) {
+                (TaskType::ReplicationHistory, Kind::HistoryV2Task, Some(Attributes::HistoryTaskAttributes(history))) => {
+                    if !matches(&history.namespace_id, &history.workflow_id, &history.run_id) {
+                        return Err(mismatch());
+                    }
+                    if source != local {
+                        Box::pin(api.apply_stream_history(source, remote.as_ref(), history))
+                            .await
+                            .map_err(|err| self.status(err))?;
+                    }
+                }
+                (TaskType::ReplicationSyncActivity, Kind::SyncActivityTask, Some(Attributes::SyncActivityTaskAttributes(activity))) => {
+                    if !matches(&activity.namespace_id, &activity.workflow_id, &activity.run_id)
+                        || activity.scheduled_event_id != info.scheduled_event_id
+                        || activity.version != info.version
+                    {
+                        return Err(mismatch());
+                    }
+                    let request = SyncActivityRequest {
+                        namespace_id: activity.namespace_id,
+                        workflow_id: activity.workflow_id,
+                        run_id: activity.run_id,
+                        version: activity.version,
+                        scheduled_event_id: activity.scheduled_event_id,
+                        scheduled_time: activity.scheduled_time,
+                        started_event_id: activity.started_event_id,
+                        start_version: activity.start_version,
+                        started_time: activity.started_time,
+                        last_heartbeat_time: activity.last_heartbeat_time,
+                        details: activity.details,
+                        attempt: activity.attempt,
+                        last_failure: activity.last_failure,
+                        last_worker_identity: activity.last_worker_identity,
+                        last_started_build_id: activity.last_started_build_id,
+                        last_started_redirect_counter: activity.last_started_redirect_counter,
+                        version_history: activity.version_history,
+                        ..Default::default()
+                    };
+                    match Box::pin(api.sync_activity(request)).await {
+                        Ok(()) => {}
+                        Err(Error::Service(err)) if matches!(err.kind(), temporal_common::error::ErrorKind::AlreadyExists) && err.message() == "duplicate task, completing it" => {}
+                        Err(err) => return Err(self.status(err)),
+                    }
+                }
+                (TaskType::ReplicationSyncWorkflowState, Kind::SyncWorkflowStateTask, Some(Attributes::SyncWorkflowStateTaskAttributes(snapshot))) => {
+                    let state = snapshot.workflow_state.as_ref().ok_or_else(mismatch)?;
+                    let execution = state.execution_info.as_ref().ok_or_else(mismatch)?;
+                    let run = state.execution_state.as_ref().ok_or_else(mismatch)?;
+                    if !matches(&execution.namespace_id, &execution.workflow_id, &run.run_id) {
+                        return Err(mismatch());
+                    }
+                    Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
+                        namespace_id: info.namespace_id,
+                        workflow_state: snapshot.workflow_state,
+                        remote_cluster: source.clone(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .map_err(|err| self.status(err))?;
+                }
+                (TaskType::ReplicationSyncHsm, Kind::SyncHsmTask, _) => {
+                    return Err(Status::invalid_argument("unknown replication task"));
+                }
+                _ => return Err(mismatch()),
+            }
         }
         range.purge().await.map_err(|err| self.status(err))?;
         Ok(MergeDlqMessagesResponse {

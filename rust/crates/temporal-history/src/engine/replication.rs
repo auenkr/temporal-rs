@@ -1,10 +1,12 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod activity_sync;
 mod completion;
 pub(crate) use completion::closing_task;
 mod divergent;
 mod reapply;
 mod reset;
 mod sibling;
+mod state;
 use super::*;
 mod backfill;
 use crate::history_builder::EventAttributes;

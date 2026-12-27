@@ -52,7 +52,18 @@ impl MutableState {
     /// Replaces this state by that of the other cluster, except what is local to a cluster.
     pub fn apply_snapshot(&mut self, snapshot: StateSnapshot) -> Result<()> {
         self.check_chasm_write()?;
-        if !snapshot.chasm_nodes.is_empty() {
+        if !snapshot.chasm_nodes.is_empty()
+            && (snapshot.chasm_nodes.len() != 1
+                || self.chasm_nodes.len() != 1
+                || !self
+                    .chasm_nodes
+                    .get("")
+                    .zip(snapshot.chasm_nodes.get(""))
+                    .is_some_and(|(local, remote)| {
+                        remote.metadata.as_ref() == Some(&*local.metadata)
+                            && remote.data == local.data.clone().map(Into::into)
+                    }))
+        {
             return Err(Error::NotPorted("a run with CHASM nodes"));
         }
         let mut info = snapshot.execution_info.ok_or_else(incomplete)?;
