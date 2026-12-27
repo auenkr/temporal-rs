@@ -216,7 +216,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let controller = shard_controller(shared, Arc::new(factory))?;
     schedulers.follow_shards(controller.shard_count(), count)?;
     let deep = Arc::new(temporal_history::handler::health::DeepHealth::new(
-        shared.dynamic_config.clone(), shared.persistence.health_signals.clone(), shared.metrics.clone(),
+        shared.dynamic_config.clone(),
+        shared.persistence.health_signals.clone(),
+        shared.metrics.clone(),
     ));
     let handler = HistoryHandler {
         deep: deep.clone(),
