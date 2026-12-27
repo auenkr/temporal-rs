@@ -1,0 +1,11 @@
+name: Cancel standalone replay before pickup
+on:
+  push:
+    branches: [t3/history-standalone-lost-ack-cancel]
+permissions:
+  contents: read
+jobs:
+  cancel:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_lost_ack_cancel
