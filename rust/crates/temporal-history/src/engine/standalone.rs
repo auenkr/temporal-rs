@@ -233,12 +233,11 @@ impl WorkflowApi {
             || start
                 .start_delay
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-            || start
-                .heartbeat_timeout
-                .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
+            || (start.heartbeat_timeout.is_some_and(|d| d.seconds != 0 || d.nanos != 0)
+                && !start.retry_policy.as_ref().is_some_and(|policy| policy.maximum_attempts == 1))
         {
             return Err(Error::NotPorted(
-                "standalone activity requires immediate dispatch without callbacks, links or heartbeat timer",
+                "standalone activity requires immediate dispatch without callbacks, links or retryable heartbeat timers",
             ));
         }
         let pointer = self
@@ -345,6 +344,30 @@ impl WorkflowApi {
             outcome,
             ..Default::default()
         })
+    }
+
+    pub(super) async fn process_standalone_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+        let shard = self.shard()?;
+        let key = &task.workflow_key;
+        let mut lease = self.any_run(&shard, key, archetype()).await?;
+        let ns = Self::active_namespace(&shard, &key.namespace_id).await?;
+        let state = lease.state().expect("loaded");
+        if state.last_write_version()? > ns.failover_version() {
+            return Err(Error::unavailable("standalone timer ahead of namespace ownership"));
+        }
+        if !state.expire_standalone(task.visibility_time)? {
+            return lease.release();
+        }
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 
     pub(crate) async fn update_standalone(
