@@ -1,7 +1,7 @@
-name: Duplicate blocker termination across handback
+name: Concurrent scheduler blocker termination
 on:
   push:
-    branches: [t3/history-scheduler-duplicate-termination]
+    branches: [t3/history-scheduler-termination-race]
 permissions:
   contents: read
   actions: read
@@ -10,5 +10,5 @@ jobs:
     uses: ./.github/workflows/evals.yml
     with:
       scenario: scheduler_to_workflow_drain
-      duplicate_termination: true
+      race_termination: true
       iterations: '1'

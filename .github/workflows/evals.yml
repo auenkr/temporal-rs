@@ -6,6 +6,8 @@ on:
     inputs:
       duplicate_termination:
         type: boolean
+      race_termination:
+        type: boolean
       scenario:
         type: string
       iterations:
@@ -192,6 +194,7 @@ jobs:
       MATCHING_SDK_REPOLL: ${{ inputs.matching_sdk_repoll || 'false' }}
       SCHEDULER_DELETE_LOSS: ${{ inputs.scenario == 'scheduler_delete_loss' }}
       SCHEDULER_DUPLICATE_TERMINATION: ${{ inputs.duplicate_termination || false }}
+      SCHEDULER_RACE_TERMINATION: ${{ inputs.race_termination || false }}
       SCHEDULER_CLEANUP_OBSERVE: ${{ inputs.scenario == 'scheduler_cleanup_observe' }}
       SCHEDULER_DURABLE: ${{ inputs.scenario == 'scheduler_durable' || inputs.scenario == 'scheduler_cleanup_observe' }}
       EVALS_SCENARIO: ${{ (inputs.scenario == 'scheduler_reconnect' || (inputs.scenario == 'scheduler_timing' || inputs.scenario == 'scheduler_durable' || inputs.scenario == 'scheduler_cleanup_observe' || inputs.scenario == 'scheduler_delete_loss')) && 'scheduler_unlimited' || matrix.fixture != 'default' && matrix.fixture || inputs.scenario || 'all' }}
@@ -334,6 +337,7 @@ jobs:
       - name: Check drain formatting
         if: inputs.scenario == 'scheduler_to_workflow_drain'
         run: |
+          test -z "$(gofmt -l evals/internal/scenarios/scheduler_{sentinel,termination_race}.go)"
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/{callback,nexus_completion,scheduler},workflow/mutable_state/{scheduler,chasm,callbacks/mutation}}.rs rust/crates/temporal-server/src/services/history/transfer.rs rust/crates/temporal-chasm/src/scheduler/completion.rs
       - name: Check reverse migration formatting
         if: inputs.scenario == 'scheduler_to_workflow' || inputs.scenario == 'scheduler_to_workflow_cross' || inputs.scenario == 'scheduler_to_workflow_active' || inputs.scenario == 'scheduler_to_workflow_drain'

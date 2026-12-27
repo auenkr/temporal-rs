@@ -116,13 +116,23 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	var deadline time.Time
 	deliveryWait := 30 * time.Second
 	terminationReason := "terminated blocker " + block.RunId
+	terminationDetails := "termination details"
+	var winner string
 	terminate := func() error {
-		return env.Client.TerminateWorkflow(ctx, block.WorkflowId, block.RunId, terminationReason, "termination details", block.RunId)
+		return env.Client.TerminateWorkflow(ctx, block.WorkflowId, block.RunId, terminationReason, terminationDetails, block.RunId)
 	}
 	switch outcome {
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
 		failure = &failurepb.Failure{Message: "operation terminated", FailureInfo: &failurepb.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failurepb.TerminatedFailureInfo{}}}
-		if err := terminate(); err != nil {
+		if raceTermination() {
+			var err error
+			winner, err = raceBlocker(ctx, ns, env.Namespace, w)
+			if err != nil {
+				return err
+			}
+			terminationReason = "reason " + winner
+			terminationDetails = "details " + winner
+		} else if err := terminate(); err != nil {
 			return fmt.Errorf("terminate blocker: %w", err)
 		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
@@ -187,8 +197,8 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	switch outcome {
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
 		terminated := closeEvent.GetWorkflowExecutionTerminatedEventAttributes()
-		details, err := converter.GetDefaultDataConverter().ToPayloads("termination details", block.RunId)
-		if err != nil || terminated.GetReason() != terminationReason || !proto.Equal(terminated.GetDetails(), details) {
+		details, err := converter.GetDefaultDataConverter().ToPayloads(terminationDetails, block.RunId)
+		if err != nil || terminated.GetReason() != terminationReason || !proto.Equal(terminated.GetDetails(), details) || (winner != "" && terminated.GetIdentity() != winner) {
 			return fmt.Errorf("blocker termination mismatch: %v %v", closeEvent, err)
 		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
@@ -236,7 +246,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	fmt.Printf("reverse recorded blocker=%s outcome=%s closed=%v deferred=2\n", done.RunId, outcome, done.Completed.CloseTime)
 	var terminal *historypb.History
 	var delivered *callbackpb.CallbackState
-	if duplicateTermination() {
+	if duplicateTermination() || raceTermination() {
 		terminal, err = blockerHistory(ctx, env, w)
 		if err != nil || len(terminal.Events) == 0 || !proto.Equal(terminal.Events[len(terminal.Events)-1], closeEvent) {
 			return fmt.Errorf("missing terminal history: %v", err)
@@ -253,10 +263,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if terminal == nil {
 			return nil
 		}
-		rejected := terminate()
-		var missing *serviceerror.NotFound
-		if !errors.As(rejected, &missing) || missing.Message != "workflow execution already completed" {
-			return fmt.Errorf("%s duplicate termination: %T %v", phase, rejected, rejected)
+		if duplicateTermination() {
+			rejected := terminate()
+			var missing *serviceerror.NotFound
+			if !errors.As(rejected, &missing) || missing.Message != "workflow execution already completed" {
+				return fmt.Errorf("%s duplicate termination: %T %v", phase, rejected, rejected)
+			}
+			fmt.Printf("duplicate termination %s: %T %v\n", phase, rejected, rejected)
 		}
 		current, err := blockerHistory(ctx, env, w)
 		if err != nil || !proto.Equal(current, terminal) {
@@ -269,7 +282,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err := schedulerTargetCount(ctx, ns, id, targets); err != nil {
 			return err
 		}
-		fmt.Printf("duplicate termination %s: %T %v unchanged events=%d attempt=%d targets=%d\n", phase, rejected, rejected, len(current.Events), callback.Attempt, targets)
+		fmt.Printf("termination %s: winner=%s unchanged events=%d attempt=%d targets=%d\n", phase, winner, len(current.Events), callback.Attempt, targets)
 		return nil
 	}
 
