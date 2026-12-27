@@ -644,3 +644,46 @@ Both callers use one live History process. Only after both replies and warm
 replay does the fixture kill History and start the second implementation.
 This covers overlapping client RPCs, not simultaneous entry into the server
 critical section, multi-host writers, competing run IDs or lock takeover.
+
+## Competing final commits across two live History hosts
+
+M2 picks on preserved `669db5572` in order are `602b6c391` (peer, redirect
+and completed commit transfer), `7ff23b7a4` (registered health name), then
+`b8769a6f72841d175541673578a9627e38ea2d24` (in-flight transfer and retry race).
+[Actions 52136295794](https://github.com/auenkr/temporal-rs/actions/runs/52136295794)
+passed both cases and all earlier import suites in Go→Go, Go→Rust, Rust→Go
+and Rust→Rust. No new production fix. Keep the earlier `f7e1c24ea` ownership
+recheck. [Initial run 52131806985](https://github.com/auenkr/temporal-rs/actions/runs/52131806985)
+used the wrong health name despite a joined peer. The cluster harness uses
+`temporal.api.workflowservice.v1.HistoryService` for both implementations.
+[Run 52133800504](https://github.com/auenkr/temporal-rs/actions/runs/52133800504)
+verified the completed commit case after that correction.
+
+Two processes share PostgreSQL and membership on the same Actions runner.
+The second uses gRPC 7334 and membership 7034. Go Frontend reports two
+History members. Direct ownership probes select a shard on 7234 and the
+pinned Go workflow hash picks a target there. During the first open insert,
+7334 must return Aborted with exactly one ShardOwnershipLostFailure naming
+7234 as owner and 7334 as current host, with the exact message from Go
+`common/serviceerror/shard_ownership_lost.go`. The fixture follows this
+redirect explicitly. Both owner payloads must be outstanding before commit.
+
+* `MULTI_IMPORT` completes the race, checks a warm duplicate, kills the owner
+  and checks the first replay on the surviving host against the SQL snapshot.
+* `TRANSFER_IMPORT` kills the owner with both calls outstanding. Both return
+  Unavailable. The original peer remains serving, membership shrinks to one,
+  DescribeHistoryHost includes the target shard and SQL range increases.
+  No backend termination is used. Zero executions, zero current owners and
+  the original four nodes must survive before both clients retry once on
+  independent connections to 7334. Both payloads again overlap an open insert.
+  Jobs 161214567737 and 161214567820 observed shard 2 range 1→2, survivor PIDs
+  6208 and 7163 respectively, and opposite winning callers.
+
+Each race that completes yields one empty OK and one AlreadyExists with
+`duplicate task, completing it`. Replay preserves one execution and owner,
+record version 2, next ID 6, write version 1, state/data hashes and physical
+history digest. All four raw blobs match `[1 3 4 5]`. The shared cold-nodes
+log marker refers to the transferred shard. In the interrupted case the read
+is warm after retry on the survivor. These are direct History clients with
+explicit routing, no automatic Frontend retry, network partition or split
+brain. The gate proves overlapping RPCs, not simultaneous critical sections.
