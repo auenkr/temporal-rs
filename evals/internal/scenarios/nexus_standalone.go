@@ -168,8 +168,12 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				return err
 			}
 		}
-		deliverySync := name=="nexus_delivery" && frontend==cluster.Go && os.Getenv("GITHUB_ACTIONS")=="true" && (os.Getenv("DBNAME")=="temporal_baseline" || os.Getenv("DBNAME")=="temporal_rust_history")
-		if deliverySync {if err:=env.Cluster.SwapHistory(ctx,history);err!=nil{return err}}
+		deliverySync := name == "nexus_delivery" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history")
+		if deliverySync {
+			if err := env.Cluster.SwapHistory(ctx, history); err != nil {
+				return err
+			}
+		}
 		var receiver *deliveryReceiver
 		if name == "nexus_delivery" {
 			var err error
@@ -302,7 +306,9 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			var probe *nexusSyncProbe
 			if deliverySync || name == "nexus_standalone" && frontend == cluster.Go && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
 				probe, err = beginNexusSync(ctx, h, req, cases)
-				if err != nil { return fmt.Errorf("%s before completion: %w",state,err) }
+				if err != nil {
+					return fmt.Errorf("%s before completion: %w", state, err)
+				}
 			}
 			bad := proto.Clone(req).(*historyservice.CompleteNexusOperationChasmRequest)
 			bad.Completion.RequestId = "wrong-request"
@@ -318,9 +324,17 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				fmt.Printf("%s standalone duplicate: %v\n", state, err)
 			}
 			if deliverySync {
- if err:=receiver.verify(ctx,map[enumspb.NexusOperationExecutionStatus]*historyservice.CompleteNexusOperationChasmRequest{state:req});err!=nil{return err}
- if err:=probe.finishDelivery(ctx,h,deliveryAttempts(state));err!=nil{return fmt.Errorf("%s sync after delivery: %w",state,err)}
- } else if probe != nil { if err:=probe.finish(ctx,h);err!=nil{return fmt.Errorf("%s after completion: %w",state,err)} }
+				if err := receiver.verify(ctx, map[enumspb.NexusOperationExecutionStatus]*historyservice.CompleteNexusOperationChasmRequest{state: req}); err != nil {
+					return err
+				}
+				if err := probe.finishDelivery(ctx, h, deliveryAttempts(state)); err != nil {
+					return fmt.Errorf("%s sync after delivery: %w", state, err)
+				}
+			} else if probe != nil {
+				if err := probe.finish(ctx, h); err != nil {
+					return fmt.Errorf("%s after completion: %w", state, err)
+				}
+			}
 		}
 		if receiver != nil && !deliverySync {
 			if err := receiver.verify(ctx, cases); err != nil {

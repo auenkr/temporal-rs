@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
- "strings"
+	"strings"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -151,9 +151,9 @@ func beginNexusSync(ctx context.Context, svc h.HistoryServiceClient, req *h.Comp
 	return q, nil
 }
 func (q *nexusSyncProbe) finish(ctx context.Context, svc h.HistoryServiceClient) error {
- return q.finishDelivery(ctx,svc,0)
+	return q.finishDelivery(ctx, svc, 0)
 }
-func(q *nexusSyncProbe) finishDelivery(ctx context.Context,svc h.HistoryServiceClient,attempts int32)error{
+func (q *nexusSyncProbe) finishDelivery(ctx context.Context, svc h.HistoryServiceClient, attempts int32) error {
 	after, err := q.key.read(ctx)
 	if err != nil {
 		return err
@@ -161,12 +161,25 @@ func(q *nexusSyncProbe) finishDelivery(ctx context.Context,svc h.HistoryServiceC
 	if after.Version != q.before.Version+1+int64(attempts) || after.transition.TransitionCount <= q.before.transition.TransitionCount {
 		return fmt.Errorf("completion versions %d -> %d", q.before.Version, after.Version)
 	}
- if attempts>0{
- count:=0
- for path,node:=range after.Nodes {if strings.HasPrefix(path,"Callbacks#"){count++;cb,err:=decodeCallback(node.Data);if err!=nil{return err};if err:=verifySuccess(cb,attempts);err!=nil{return err}}}
- if count!=1{return fmt.Errorf("expected one persisted callback, got %d",count)}
- fmt.Printf("Nexus delivery persisted attempts=%d callbacks=%d\n",attempts,count)
- }
+	if attempts > 0 {
+		count := 0
+		for path, node := range after.Nodes {
+			if strings.HasPrefix(path, "Callbacks#") {
+				count++
+				cb, err := decodeCallback(node.Data)
+				if err != nil {
+					return err
+				}
+				if err := verifySuccess(cb, attempts); err != nil {
+					return err
+				}
+			}
+		}
+		if count != 1 {
+			return fmt.Errorf("expected one persisted callback, got %d", count)
+		}
+		fmt.Printf("Nexus delivery persisted attempts=%d callbacks=%d\n", attempts, count)
+	}
 	if err := q.key.snapshots(ctx, svc, after); err != nil {
 		return err
 	}
