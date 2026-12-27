@@ -8,6 +8,8 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	errordetailspb "go.temporal.io/api/errordetails/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -40,7 +42,7 @@ func (sent terminationSends) HandleRPC(_ context.Context, event stats.RPCStats) 
 	}
 }
 
-func raceBlocker(ctx context.Context, ns, namespace string, run client.WorkflowRun) (winner string, result error) {
+func raceBlocker(ctx context.Context, ns, namespace string, run client.WorkflowRun, caller string) (winner string, result error) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" {
 		return "", errors.New("termination race requires disposable Actions database")
 	}
@@ -65,11 +67,15 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 	host := historyservice.NewHistoryServiceClient(conn)
 	attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	api := metadata.AppendToOutgoingContext(attempt, headers.CallerTypeHeaderName, headers.CallerTypeAPI, headers.CallerNameHeaderName, namespace, headers.CallOriginHeaderName, "TerminateWorkflowExecution")
+	rpc := metadata.AppendToOutgoingContext(attempt, headers.CallerTypeHeaderName, caller, headers.CallerNameHeaderName, namespace)
+	if caller == headers.CallerTypeAPI {
+		rpc = metadata.AppendToOutgoingContext(rpc, headers.CallOriginHeaderName, "TerminateWorkflowExecution")
+	}
 	type reply struct {
 		identity string
 		response *historyservice.TerminateWorkflowExecutionResponse
 		err      error
+		elapsed  time.Duration
 	}
 	start := make(chan struct{})
 	replies := make(chan reply, 2)
@@ -84,8 +90,9 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 		}}
 		go func() {
 			<-start
-			response, err := host.TerminateWorkflowExecution(api, request)
-			replies <- reply{identity, response, err}
+			started := time.Now()
+			response, err := host.TerminateWorkflowExecution(rpc, request)
+			replies <- reply{identity, response, err, time.Since(started)}
 		}()
 	}
 	close(start)
@@ -110,10 +117,20 @@ EXECUTE FUNCTION eval_termination_pause(); COMMIT;`); err != nil {
 	fmt.Println("termination overlap: two payloads sent, close uncommitted, zero replies")
 	for range 2 {
 		call := <-replies
-		fmt.Printf("termination race %s: %v\n", call.identity, call.err)
+		fmt.Printf("termination race %s %s after %v: %v\n", caller, call.identity, call.elapsed, call.err)
 		if call.err == nil && call.response != nil && winner == "" {
 			winner = call.identity
-		} else if call.response != nil || status.Code(call.err) != codes.NotFound || status.Convert(call.err).Message() != "workflow execution already completed" {
+		} else if caller == headers.CallerTypeBackgroundHigh {
+			failure := status.Convert(call.err)
+			if call.response != nil || failure.Code() != codes.ResourceExhausted || failure.Message() != "Workflow is busy." || len(failure.Details()) != 1 || call.elapsed < 400*time.Millisecond || call.elapsed > 1500*time.Millisecond {
+				return "", fmt.Errorf("expected background lock timeout near 500ms, got %v in %v", call.err, call.elapsed)
+			}
+			detail, ok := failure.Details()[0].(*errordetailspb.ResourceExhaustedFailure)
+			if !ok || detail.Cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW || detail.Scope != enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE {
+				return "", fmt.Errorf("wrong busy failure: %v", failure.Details())
+			}
+			fmt.Printf("background lock timeout cause=%s scope=%s\n", detail.Cause, detail.Scope)
+		} else if call.response != nil || status.Code(call.err) != codes.NotFound || status.Convert(call.err).Message() != "workflow execution already completed" || call.elapsed < 2*time.Second {
 			return "", fmt.Errorf("unexpected termination result %s: %v %v", call.identity, call.response, call.err)
 		}
 	}

@@ -104,7 +104,7 @@ func awaitWatcher(ctx context.Context, env *Env, wid, target string) error {
 	return fmt.Errorf("missing watcher of %s", target)
 }
 
-func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus) error {
+func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus, caller string) error {
 	wid := "temporal-sys-scheduler:" + id
 	block := i.BufferedStarts[0]
 	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
@@ -126,7 +126,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		failure = &failurepb.Failure{Message: "operation terminated", FailureInfo: &failurepb.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failurepb.TerminatedFailureInfo{}}}
 		if raceTermination() {
 			var err error
-			winner, err = raceBlocker(ctx, ns, env.Namespace, w)
+			winner, err = raceBlocker(ctx, ns, env.Namespace, w, caller)
 			if err != nil {
 				return err
 			}

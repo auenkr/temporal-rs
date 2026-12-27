@@ -16,6 +16,7 @@ import (
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/chasm/lib/scheduler/migration"
+	"go.temporal.io/server/common/headers"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -82,11 +83,19 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_to_workflow_active" {
-			return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED)
+			return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, "")
 		}
 		if name == "scheduler_to_workflow_drain" {
-			if duplicateTermination() || raceTermination() {
-				return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+			if raceTermination() {
+				for _, caller := range []string{headers.CallerTypeAPI, headers.CallerTypeBackgroundHigh} {
+					if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, caller); err != nil {
+						return fmt.Errorf("%s termination: %w", caller, err)
+					}
+				}
+				return nil
+			}
+			if duplicateTermination() {
+				return checkActiveExport(ctx, env, original, run, migrate(real), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, "")
 			}
 			for _, outcome := range []enumspb.WorkflowExecutionStatus{
 				enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
@@ -95,7 +104,7 @@ func schedulerScenario(original, name string) Scenario {
 				enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT,
 			} {
-				if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), outcome); err != nil {
+				if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), outcome, ""); err != nil {
 					return fmt.Errorf("reverse blocker %s: %w", outcome, err)
 				}
 			}

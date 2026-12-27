@@ -1,7 +1,7 @@
 name: Concurrent scheduler blocker termination
 on:
   push:
-    branches: [t3/history-scheduler-termination-race]
+    branches: [t3/history-background-lock]
 permissions:
   contents: read
   actions: read
