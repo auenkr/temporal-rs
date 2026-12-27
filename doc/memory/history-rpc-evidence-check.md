@@ -2,7 +2,9 @@
 
 ## M2 integration snapshot: coverage unknown
 
-At the December 27, 2026 coordinator API snapshot, `962e527541c65470598d63ffd9f33c0238916ff4` had exactly three runs. CI `52139820504` was still running with no artifacts yet. Successful `52139816801` supplied `history_eager_timeouts`; successful `52139799790` supplied four `history-import-*` artifacts (Go/Go, Rust/Rust and both mixed directions). Neither suite supplies a paired 79-method inventory. Discovery `52148323805` was queued. No compatible report was confirmed at that point: coverage is **unknown**, not zero successes or 79 unobserved calls. Do not rerun CI, eager timeout or import to fill these gaps.
+Discovery run `52148323805`, job `161253125282`, at checker `a7fd60620` reported **0 compatible windows** for `962e527541c65470598d63ffd9f33c0238916ff4`. Missing: `HANDOFF`, `PEERS`, `SYNC`. No method tally was produced. Coverage is **unknown**, not zero successes or 79 unobserved calls.
+
+At the December 27, 2026 coordinator API snapshot, this revision had exactly three runs. CI `52139820504` was still running with no artifacts yet. Successful `52139816801` supplied `history_eager_timeouts`; successful `52139799790` supplied four `history-import-*` artifacts (Go/Go, Rust/Rust and both mixed directions). Neither suite supplies a paired 79-method inventory. Do not rerun CI, eager timeout or import to fill these gaps.
 
 For the next planned integrated checks, use the same full SHA for all three Evals windows with `frontend=go`, `history=rust`, `matching=go`, `worker=go`, `iterations=1`. Retain `history_handoff` with tracing off (baseline and legacy DLQ), `history_sync` with tracing off (enabled sync), and `all` with `history_trace=true` (peer scenarios). The peer trace switch is a dispatch input, not a `workflow_call` input on this revision. Do not enable it for the direct windows: the peer branch runs first and exits. Reuse existing matching runs before scheduling any missing windows; retain run IDs and feed only same-SHA results to the checker.
 
