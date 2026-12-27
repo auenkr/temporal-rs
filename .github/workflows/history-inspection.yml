@@ -9,4 +9,4 @@ jobs:
   paired:
     uses: ./.github/workflows/history-delete.yml
     with:
-      inspection: true
+      scenario: history_inspection

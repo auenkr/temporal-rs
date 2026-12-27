@@ -1,0 +1,12 @@
+name: History forward pagination
+on:
+  push:
+    branches: [wip/history-forward-paired]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  forward:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_forward

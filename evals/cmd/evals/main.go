@@ -285,6 +285,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_inspection" {
 		selected = []scenarios.Scenario{scenarios.HistoryInspection}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_reverse" {
+		selected = []scenarios.Scenario{scenarios.HistoryReverse(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_forward" {
+		selected = []scenarios.Scenario{scenarios.HistoryForward(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_close" {
+		selected = []scenarios.Scenario{scenarios.HistoryClose(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}
@@ -763,6 +772,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("LEGACY_DLQ_CONFIG") == "" {
 		dynamicConfig, err = filepath.Abs("config/history-multi.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_forward" {
+		dynamicConfig, err = filepath.Abs("config/history-forward.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")

@@ -1,0 +1,12 @@
+name: History reverse pagination
+on:
+  push:
+    branches: [wip/history-reverse-paired]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reverse:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_reverse

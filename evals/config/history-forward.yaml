@@ -1,0 +1,2 @@
+history.longPollExpirationInterval:
+  - value: 3s

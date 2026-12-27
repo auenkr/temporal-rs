@@ -26,7 +26,7 @@ import (
 
 type historyWindow struct{}
 
-func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
+func historyConn(ctx context.Context, extra ...grpc.DialOption) (*grpc.ClientConn, error) {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if trace, ok := ctx.Value(historyWindow{}).(*json.Encoder); ok {
 		var traceMu sync.Mutex
@@ -46,7 +46,7 @@ func historyConn(ctx context.Context) (*grpc.ClientConn, error) {
 			return err
 		}))
 	}
-	return grpc.NewClient("passthrough:///127.0.0.1:7234", opts...)
+	return grpc.NewClient("passthrough:///127.0.0.1:7234", append(opts, extra...)...)
 }
 
 func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.WorkflowRun, result string, taskCheck *taskReadback) error {

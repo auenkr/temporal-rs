@@ -2,12 +2,9 @@ name: History deletion
 on:
   workflow_call:
     inputs:
-      shard_admin:
-        type: boolean
-        default: false
-      inspection:
-        type: boolean
-        default: false
+      scenario:
+        type: string
+        default: history_delete
   push:
     branches: [t3/history-delete-records, t3/history-force-delete, wip/m2-hc-direct-*]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-delete.yml']
@@ -35,7 +32,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
-      EVALS_SCENARIO: ${{ inputs.inspection && 'history_inspection' || inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
+      EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       DYNAMIC_CONFIG: config/matrix.yaml
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -66,8 +63,7 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          set -o pipefail
-          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -83,8 +79,7 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_rust_history
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          set -o pipefail
-          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/rust.trace
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
@@ -95,14 +90,6 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - if: always() && (inputs.shard_admin || inputs.inspection)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ inputs.inspection && 'history-inspection' || 'history-shard-admin' }}
-          path: |
-            results/*.json
-            results/*.trace
-          retention-days: 7
       - if: failure()
         run: |
           grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true

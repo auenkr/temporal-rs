@@ -506,11 +506,12 @@ macro_rules! workflow_methods {
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
                 self.deep.observe("GetWorkflowExecutionHistoryRequest", request.get_ref().request.as_ref().is_some_and(|r| r.wait_new_event), async {
                     let headers = request.metadata().clone();
+                    let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
                     let input = request.into_inner();
                     let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                     let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                    temporal_common::headers::scope::scope(headers, api.get_workflow_execution_history(input)).await.map(Response::new).map_err(|e| self.status(e))
+                    temporal_common::headers::scope::scope(headers, api.get_workflow_execution_history_with_deadline(input, deadline)).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             }
 
