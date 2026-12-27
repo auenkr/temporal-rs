@@ -1,0 +1,19 @@
+name: Same-task eager activity cancellation
+on:
+  push:
+    branches: [wip/m2-eager-same-task-cancel]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-eager-cancel.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_eager_cancel
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'
