@@ -1,0 +1,56 @@
+name: History evidence audit
+on:
+  push:
+    branches: [wip/m5-inventory-runner]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 64a6a9a5f4fb12905d08aefbf0eeaee50f753b0f
+          submodules: true
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import subprocess as sp, re, json, csv, zipfile, io, pathlib, concurrent.futures
+          def git(*args):return sp.check_output(['git',*args],text=True).strip()
+          assert git('-C','go','rev-parse','HEAD')=='6f1263af4e13f70502187053004d4680d582e043'
+          methods=re.findall(r'^\s*rpc (\w+)\(',pathlib.Path('go/proto/internal/temporal/server/api/historyservice/v1/service.proto').read_text(),re.M)
+          impl=pathlib.Path('rust/crates/temporal-history/src/handler.rs').read_text().split('impl history_service_server::HistoryService for HistoryHandler {')[1]
+          direct=re.findall(r'async fn (\w+)\(',impl); macro=re.findall(r'^    (\w+) \w+Request \w+Response ',impl,re.M)
+          print('HANDLERS',len(direct),len(macro)); assert {m.lower() for m in methods}=={m.replace('_','') for m in direct+macro} and len(set(methods))==79
+          def get(path):return sp.check_output(['gh','api','repos/{owner}/{repo}/actions/'+path])
+          def run(n):
+              r=json.loads(get(f'runs/{n}')); assert r['conclusion']=='success',n
+              log=[str(n)+' '+r['head_sha'][:9]+' '+r['name']]; ok=set();err=set()
+              for a in json.loads(get(f'runs/{n}/artifacts'))['artifacts']:
+                  log.append(str(a['id'])+' '+a['name']);
+                  if a['size_in_bytes']>50000000:continue
+                  z=zipfile.ZipFile(io.BytesIO(get('artifacts/'+str(a['id'])+'/zip')))
+                  for f in z.namelist():
+                      if f.endswith('/inventory.tsv') and n in [52051242246,52051252090,52051266755]:
+                          rows=list(csv.DictReader(z.read(f).decode().splitlines(),delimiter='\t'));assert {row['method'] for row in rows}==set(methods)
+                          hits=[]
+                          for row in rows:
+                              if 'go' in row:assert row['go']==row['rust']
+                              if row.get('paired_outcome','').startswith('success') or json.loads(row.get('paired_success','[]')):hits.append(row['method'])
+                              elif row.get('paired_outcome','unobserved')!='unobserved':err.add(row['method'])
+                          log.append(f+' '+str(len(hits))+' '+' '.join(hits));ok.update(hits)
+                  if n not in [52051242246,52051252090,52051266755]:
+                      files=[f for f in z.namelist() if f.endswith(('.trace','.jsonl','.tsv','.txt','.json')) and 'schema' not in f];log.append(str(files[:5]))
+                      for f in files:
+                          if f.endswith(('.trace','.jsonl','.tsv')) and 'rust' in f:
+                              lines=z.read(f).decode(errors='ignore').splitlines();log.append(str([l[:170] for l in lines if any(m in l for m in methods)][:2]));break
+              return log,ok,err
+          ok=set();err=set()
+          with concurrent.futures.ThreadPoolExecutor(5) as pool:
+              for log,h,e in pool.map(run,[52051242246,52051252090,52051266755,52068719585,52065238300,52068719623,52068719587,52060752720,52062569385,52051239582,52051239555,52051239543,52051269715,52051278316,52051239534,52094371947,52108908130]):
+                  print(*log,sep='\n');ok.update(h);err.update(e)
+          print('CORE',len(ok),'ERROR',err-ok,'REMAIN',sorted(set(methods)-ok))
+          PY
