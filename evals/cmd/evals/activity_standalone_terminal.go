@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
@@ -121,8 +122,9 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			before[db] = rows
 		}
 		err := respond()
-		fmt.Printf("terminal issuer=%s run=%s status=%s replay=%v details=%v\n", test.issuer, run, test.want, err, status.Convert(err).Details())
-		if status.Code(err) != codes.NotFound {
+		replay := status.Convert(err)
+		fmt.Printf("terminal issuer=%s run=%s status=%s replay=%v details=%#v\n", test.issuer, run, test.want, err, replay.Details())
+		if status.Code(err) != codes.NotFound || replay.Message() != "activity not found for ID: "+t.ActivityId || len(replay.Details()) != 1 || !replay.Proto().Details[0].MessageIs(&errorpb.NotFoundFailure{}) || len(replay.Proto().Details[0].Value) != 0 {
 			return fmt.Errorf("terminal replay: %v", err)
 		}
 		for db, rows := range before {
