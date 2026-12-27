@@ -8,7 +8,10 @@ use temporal_chasm::{callback, nexus_operation, scheduler as schedule, visibilit
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::common::v1::{Memo, Payload, SearchAttributes};
 use temporal_proto::temporal::api::enums::v1::NexusOperationWaitStage;
-use temporal_proto::temporal::api::workflowservice::v1::PollNexusOperationExecutionResponse;
+use temporal_proto::temporal::api::workflowservice::v1::{
+    DescribeNexusOperationExecutionRequest, DescribeNexusOperationExecutionResponse,
+    PollNexusOperationExecutionResponse,
+};
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
 
@@ -55,6 +58,21 @@ impl MutableState {
         }
         self.execution_info.close_time = Some(to_proto_timestamp(self.now()));
         Ok(())
+    }
+
+    pub(crate) fn describe_operation(
+        &mut self,
+        request: &DescribeNexusOperationExecutionRequest,
+        metrics: &Handler,
+    ) -> Result<Option<DescribeNexusOperationExecutionResponse>> {
+        let transitions = self.execution_info.state_transition_count;
+        let size = self.approximate_persisted_size();
+        let (tree, backend) = self.operation_tree(metrics)?;
+        Ok(tree.read::<nexus_operation::Operation, _>(
+            &backend,
+            &ComponentRef::default(),
+            |ctx, root| nexus_operation::describe(ctx, root, request, transitions, size),
+        )?)
     }
 
     pub(crate) fn poll_operation(

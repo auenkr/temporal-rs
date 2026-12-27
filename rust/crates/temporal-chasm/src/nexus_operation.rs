@@ -4,6 +4,8 @@
 //! service, links of requests and metrics are not ported yet, see `doc/memory/chasm.md`.
 
 pub mod cancellation;
+mod describe;
+pub use describe::describe;
 
 use chrono::{DateTime, Utc};
 use temporal_common::backoff::RetryPolicy;
