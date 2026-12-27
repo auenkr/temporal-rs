@@ -97,3 +97,24 @@ supported request that directly induces this error with consistent state:
 This is not proof for corrupt state, alternate implementations or injected
 faults. Keep error-path tests separate from byte-limit comparisons. No basis
 to change Rust error propagation without a demonstrated runtime difference.
+
+## Timeout-first extension to `bb8f1341`
+
+One branch push now runs three isolated pairs in one build. The original
+explicit-cause and terminal-timeout controls still require 12 records each.
+The new `history_activity_timeout_first` pair uses a separate config, databases
+and reports. Pinned Go constructs the first timeout without heartbeat details;
+the fixture asserts its encoded size is 40 bytes before testing 40 (unchanged),
+39 per failure (server wrapper) and 39 aggregate (depth-zero truncation).
+The aggregate case uses one activity, not a sibling overflow. The earlier
+namespace boundary pair covers multiple pending activities separately.
+
+For each limit, heartbeat on attempt 1, allow the timer to advance to attempt
+2 and check database state before polling. Compare the retained proto and
+full heartbeat separately, then verify the retry delivers identical heartbeat
+details. Finish explicitly with a distinct worker cause. Assert the deferred
+start carries the retained timeout, the failure carries only the submitted
+cause and the pending activity disappears. Three workflows finish before Go
+takeover, three afterward. Require 18 records per leg (six pending, three
+pending rereads, nine terminal observations). Result pending for the combined
+push; no production code changed.

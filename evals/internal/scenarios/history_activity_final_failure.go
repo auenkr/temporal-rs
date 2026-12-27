@@ -107,6 +107,10 @@ func runFinalFailures(ctx context.Context, env *Env, heartbeat *durationpb.Durat
 }
 
 func (probe failureLimitProbe) failRetryAttempt(ctx context.Context, terminal *failurepb.Failure, attempt int32, pause bool) error {
+	return probe.respondToRetry(ctx, terminal, attempt, pause, nil)
+}
+
+func (probe failureLimitProbe) respondToRetry(ctx context.Context, terminal *failurepb.Failure, attempt int32, pause bool, heartbeat *commonpb.Payloads) error {
 	service := probe.env.Client.WorkflowService()
 	for {
 		task, err := service.PollActivityTaskQueue(ctx, &ws.PollActivityTaskQueueRequest{
@@ -120,6 +124,9 @@ func (probe failureLimitProbe) failRetryAttempt(ctx context.Context, terminal *f
 		}
 		if task.GetAttempt() != attempt || task.GetActivityId() != "activity-0" || task.GetWorkflowExecution().GetRunId() != probe.runID {
 			return fmt.Errorf("unexpected retry: %v", task)
+		}
+		if heartbeat != nil && !proto.Equal(task.GetHeartbeatDetails(), heartbeat) {
+			return fmt.Errorf("retry heartbeat mismatch: got %d bytes, want %d", proto.Size(task.GetHeartbeatDetails()), proto.Size(heartbeat))
 		}
 		if timeout := terminal.GetTimeoutFailureInfo(); timeout != nil {
 			response, err := service.RecordActivityTaskHeartbeat(ctx, &ws.RecordActivityTaskHeartbeatRequest{
