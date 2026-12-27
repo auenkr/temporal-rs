@@ -1,0 +1,115 @@
+name: Combined History evidence audit
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Commit the named runs must be at
+        required: true
+        default: 87784c5cc8d48afbc18f0fff9c424050b287b114
+      runs:
+        description: Space-separated run IDs to combine
+        required: true
+        default: '52068720921 52068719585 52068719587 52068719623 52068719570 52068719583 52068719586'
+  push:
+    branches: [audit/combined-history-87784c5c]
+    paths: ['.github/workflows/combined-history-audit.yml', 'evals/history-coverage/**']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: combined-history-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  combine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_SHA: 87784c5cc8d48afbc18f0fff9c424050b287b114
+      RUN_IDS: 52068720921 52068719585 52068719587 52068719623 52068719570 52068719583 52068719586
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve expected commit and its Go pin
+        run: |
+          set -euo pipefail
+          expected="${{ inputs.expected_sha || env.EXPECTED_SHA }}"
+          echo "EXPECTED=$expected" >> "$GITHUB_ENV"
+          git fetch --no-tags origin "$expected"
+          test "$(git rev-parse "$expected^{commit}")" = "$expected"
+          git worktree add "$RUNNER_TEMP/expected" "$expected"
+          git -C "$RUNNER_TEMP/expected" submodule update --init --depth 1 go
+          test -f "$RUNNER_TEMP/expected/go/proto/internal/temporal/server/api/historyservice/v1/service.proto"
+          echo "GO_PIN=$(git ls-tree "$expected" go | awk '{print $3}')" >> "$GITHUB_ENV"
+      - name: Wait for named runs (pending is recorded, not waited on forever)
+        run: |
+          set -euo pipefail
+          runs="${{ inputs.runs || env.RUN_IDS }}"
+          deadline=$((SECONDS + 3000))
+          while :; do
+            pending=0
+            for id in $runs; do
+              status=$(gh run view "$id" -R "$GITHUB_REPOSITORY" --json status --jq .status)
+              [ "$status" = completed ] || pending=1
+            done
+            [ "$pending" = 0 ] && break
+            [ "$SECONDS" -ge "$deadline" ] && break
+            sleep 60
+          done
+          echo "RUNS=$runs" >> "$GITHUB_ENV"
+      - name: Record run states and guards
+        run: |
+          set -euo pipefail
+          tsv="$RUNNER_TEMP/runs.tsv"
+          printf 'run_id\tname\tstatus\tconclusion\thead_sha\tincluded\treason\n' > "$tsv"
+          for id in $RUNS; do
+            IFS=$'\t' read -r rid name status conclusion sha < <(gh run view "$id" -R "$GITHUB_REPOSITORY" --json databaseId,name,status,conclusion,headSha --jq '[.databaseId,.name,.status,(.conclusion // ""),.headSha] | @tsv')
+            included=no
+            reason=ok
+            if [ "$status" != completed ]; then
+              reason=pending
+            elif [ "$sha" != "$EXPECTED" ]; then
+              reason=other-sha
+            elif [ "$conclusion" != success ]; then
+              reason="conclusion-$conclusion"
+            else
+              included=yes
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rid" "$name" "$status" "$conclusion" "$sha" "$included" "$reason" >> "$tsv"
+          done
+          cat "$tsv"
+          cp "$tsv" "$RUNNER_TEMP/runs-recorded.tsv"
+          echo "RUNS_TSV=$tsv" >> "$GITHUB_ENV"
+      - name: Download artifacts of included runs
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/evidence"
+          awk -F'\t' 'NR>1 && $6=="yes" {print $1}' "$RUNS_TSV" | while read -r id; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[] | select(.expired==false) | .name' | while read -r name; do
+              gh run download "$id" -R "$GITHUB_REPOSITORY" -n "$name" -D "$evidence/$id/$name"
+            done
+          done
+          echo "EVIDENCE=$evidence" >> "$GITHUB_ENV"
+      - name: Unit checks
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s evals/history-coverage -p 'test_*.py' -v
+      - name: Combine evidence
+        run: |
+          set -euo pipefail
+          python3 -I evals/history-coverage/combined_evidence.py --runs "$RUNS_TSV" --evidence "$EVIDENCE" --proto "$RUNNER_TEMP/expected/go/proto/internal/temporal/server/api/historyservice/v1/service.proto" --expected-sha "$EXPECTED" --out "$RUNNER_TEMP/combined"
+          cp "$RUNS_TSV" "$RUNNER_TEMP/combined/"
+          {
+            echo '## Combined History evidence'
+            echo '```'
+            cat "$RUNNER_TEMP/combined/combined.tsv"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: combined-history-audit
+          path: ${{ runner.temp }}/combined
+          if-no-files-found: error
+          retention-days: 30
