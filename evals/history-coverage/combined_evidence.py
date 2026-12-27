@@ -89,8 +89,12 @@ def observe(rows):
     return entries
 
 
-def scan(runs, evidence, known):
-    """Read every included run's files. Return pairs and a per-file inventory."""
+def scan(runs, evidence, known, samples):
+    """Read every included run's files. Return pairs and a per-file inventory.
+
+    Non-JSONL files are not parsed. The first lines of up to two files per artifact and
+    suffix are kept in samples, so a parser can be written against real CI output.
+    """
     pairs = collections.defaultdict(lambda: {'go': [], 'rust': []})
     inventory = []
     for run in runs:
@@ -104,6 +108,12 @@ def scan(runs, evidence, known):
                 rows, odd = ([], 0)
                 if path.suffix == '.jsonl':
                     rows, odd = method_rows(path, known)
+                elif path.suffix != '' and samples[(run['run_id'], artifact, path.suffix)] < 2:
+                    samples[(run['run_id'], artifact, path.suffix)] += 1
+                    lines = path.read_text(errors='replace').splitlines()[:8]
+                    samples.setdefault('text', []).append(
+                        f"== {run['run_id']} {artifact} {rel} ({path.stat().st_size} bytes)")
+                    samples['text'].extend(line[:220] for line in lines)
                 side, key = classify(artifact, rel) if rows else (None, 'no-method-rows')
                 inventory.append({'run_id': run['run_id'], 'artifact': artifact, 'file': rel,
                                   'bytes': path.stat().st_size, 'method_rows': len(rows),
@@ -168,9 +178,11 @@ def main():
     require(included, 'no included runs; nothing to combine')
     rpcs = proto_rpcs(args.proto)
 
-    pairs, inventory = scan(runs, args.evidence, set(rpcs))
+    samples = collections.defaultdict(int)
+    pairs, inventory = scan(runs, args.evidence, set(rpcs), samples)
     per_rpc, compared = combine(pairs, rpcs)
     require(compared > 0, 'included runs have no go/rust call pairs')
+    (args.out / 'samples.txt').write_text('\n'.join(samples.get('text', [])) + '\n')
 
     rows = []
     for rpc in rpcs:
