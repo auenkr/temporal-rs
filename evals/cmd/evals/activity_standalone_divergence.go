@@ -36,6 +36,9 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	hold := vt.GetNamespaceFailoverVersion() == g.version && vt.GetTransitionCount() == g.count
 	if strings.HasPrefix(a.GetWorkflowId(), "split-close-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", g.version)) && vt.GetTransitionCount() == 2 && vt.GetNamespaceFailoverVersion() == g.version
+		if strings.Contains(a.WorkflowId, "-cancel-timeout-") {
+			hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", vt.GetNamespaceFailoverVersion())) && vt.GetTransitionCount() == 3
+		}
 	}
 	fmt.Printf("split task=%d transition=%v snapshot=%t base=%v held=%t verify=%t\n", task.SourceTaskId, vt, art.GetSyncWorkflowStateSnapshotAttributes() != nil, art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), hold, task.GetVerifyVersionedTransitionTaskAttributes() != nil)
 	select {

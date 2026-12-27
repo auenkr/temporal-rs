@@ -506,7 +506,10 @@ jobs:
                 export FAILBACK_TERMINAL=true FAILBACK_OUTBOUND=true FAILBACK_RECONNECT=true FAILBACK_PREDELIVERY=true
               fi
               export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
-              if [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
+              if [[ '${{ inputs.history_case }}' == activity_failback_closed_timeout ]]; then
+                export FAILBACK_CANCEL_TIMEOUT=true FAILBACK_CLOSED_FORK=true
+                test -z "$(gofmt -l cmd/evals/activity_standalone_{closed_fork,divergence}.go)"
+              elif [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
                 export FAILBACK_CLOSED_FORK=true
               fi
               if [[ '${{ inputs.history_case }}' == activity_failback_divergence || "${FAILBACK_CLOSED_FORK:-}" == true ]]; then

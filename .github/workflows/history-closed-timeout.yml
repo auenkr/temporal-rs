@@ -1,0 +1,16 @@
+name: Standalone cancellation and timeout forks
+on:
+  push:
+    branches: [t3/history-closed-cancel-timeout]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-closed-timeout.yml', '.github/workflows/namespace-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: closed-timeout
+      global_restore: true
+      history_case: activity_failback_closed_timeout
