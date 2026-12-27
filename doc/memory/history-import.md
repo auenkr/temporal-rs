@@ -52,7 +52,36 @@ History changes; each swap starts a new process, even for same-language pairs.
   progresses `(3,4,21)`, `(4,4,21)`, `(5,4,31)` with five nodes at the end.
   Replay version 11 after 31 wins to exercise duplicate lookup off current.
 
-Limits: no competing run IDs, concurrent stale-writer recovery, open-run
+Limits of that trial: no competing run IDs, concurrent stale-writer recovery, open-run
 dispatch, divergent continuation tokens, arbitrary CHASM trees, mixed-version
 batches or other persistence backends. Rust propagates set-write failures;
 pinned Go logs them in the losing-branch path. No failure injection here.
+
+## Competing closed runs and stale writers
+
+Actions `52047435066` passed Go→Go, Go→Rust, Rust→Go and Rust→Rust on
+`a711d97c867056b27c60c88d7d575cbcdf7bccc2` with only History replaced.
+The final interleaving stages 91 and 101 together and commits 101 first.
+The late 91 merges into the latest snapshot without moving current. After
+restart the primary has 12 SQL nodes, record version 11, next ID 4 and
+last write 101. V1 reads verify the terminal protobuf of every published
+primary branch and the selected histories of both competing executions.
+
+Pinned Go control `52046226177` on `t3/codex-history-import-races` used two
+outstanding tokens from record version 5. Commit 41 first. Committing 51
+with the old token returns `Unavailable` both immediately and after restart:
+`lockAndCheckExecution failed. DBRecordVersion expected: 5, actually 6.`
+Rust passes the original version to persistence for the atomic comparison.
+Restage from the new base to publish 51. The failed attempt's staged node
+remains in SQL; it is not an additional published version history.
+
+For different run IDs under one workflow, compare (close version, last
+running clock). Rust locks the two runs in key order and rechecks ownership.
+Create 11 bypasses current; retry succeeds without another write. Create
+71 takes current; retry returns `AlreadyExists` / `duplicate task, completing it`.
+Updating the original run to 61 must not move current; 81 takes it back.
+Follow V1 pagination across the shared prefix before asserting batch counts.
+
+These are deterministic interleavings of outstanding writers, not a load
+test. Competing running executions requiring suppression or reapplication
+remain unsupported. The exact stale error text is PostgreSQL-specific.
