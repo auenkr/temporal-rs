@@ -131,6 +131,35 @@ fn first_transaction() {
 }
 
 #[test]
+fn heartbeat_only_for_first_buffered_input_across_reload() {
+    let (mut state, shard) = written_run(local());
+    assert!(!begin(&mut state, local()));
+    start(&mut state);
+    signal(&mut state);
+    signal(&mut state);
+    let (first, _) = commit(&mut state);
+    assert_eq!(first.new_buffered_events.len(), 2);
+    assert!(state.first_heartbeat_input_is_new(first.new_buffered_events.len()));
+    let mut loaded = MutableState::from_record(
+        shard,
+        Settings::default(),
+        Arc::new(local()),
+        state.to_record(),
+        first.db_record_version,
+    )
+    .unwrap();
+    assert!(!begin(&mut loaded, local()));
+    signal(&mut loaded);
+    let (second, _) = commit(&mut loaded);
+    assert_eq!(second.new_buffered_events.len(), 1);
+    assert!(!loaded.first_heartbeat_input_is_new(second.new_buffered_events.len()));
+    assert!(!begin(&mut loaded, local()));
+    complete(&mut loaded, "");
+    commit(&mut loaded);
+    assert_eq!(loaded.first_heartbeat_input(), None);
+}
+
+#[test]
 fn buffered_events_between_transactions() {
     let (mut state, shard) = written_run(local());
     let first_batch = state.execution_info().last_first_event_txn_id;

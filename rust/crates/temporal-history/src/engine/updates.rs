@@ -316,6 +316,9 @@ impl WorkflowApi {
             update_id: id.to_owned(),
         };
         let normal_queue = state.execution_info().task_queue.clone();
+        let first_input = state.has_started_workflow_task()
+            && !registry.has_outgoing_messages(false)
+            && state.first_heartbeat_input().is_none();
         let (update, task, written) = match admit(state, registry, &events, id, request).await {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -326,6 +329,9 @@ impl WorkflowApi {
                 return Err(error);
             }
         };
+        if first_input && registry.has_outgoing_messages(false) {
+            lease.notify_update_on_release();
+        }
         Ok((
             lease,
             PendingUpdate {

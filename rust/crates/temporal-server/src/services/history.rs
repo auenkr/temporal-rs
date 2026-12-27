@@ -2,6 +2,7 @@
 mod background;
 mod callback;
 mod dispatch;
+mod heartbeat;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;
@@ -172,6 +173,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         &shared.config.namespace_defaults.archival,
     )?;
     let matching = shared.matching().map_err(|e| e.to_string())?;
+    let heartbeat = heartbeat::notifier(matching.clone(), dynamic, shared.metrics.clone());
     let reset_versions = Arc::new(
         temporal_history::engine::reset_versions::ResetVersions::new(
             matching.clone(),
@@ -192,7 +194,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                 bytes,
                 services.time_source.clone(),
                 services.metrics.clone(),
-            );
+            )
+            .with_heartbeat_notifier(heartbeat.clone());
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
             let callbacks = callbacks.clone();
