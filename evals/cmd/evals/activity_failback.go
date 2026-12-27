@@ -240,7 +240,8 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	fmt.Printf("failback run=%s version=11 single completion, replay rejected, no extra delivery, next=9\n", ex.RunId)
-	if !implicit {
+	terminal := os.Getenv("FAILBACK_TERMINAL") == "true"
+	if !implicit && !terminal {
 		return nil
 	}
 	// Global CHASM requires state-based replication. Only this namespace enables it.
@@ -261,6 +262,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	id := d.GetNamespaceInfo().GetId()
+	if terminal {
+		return standaloneTerminals(ctx, active, standby, standalone, held, func(owner int, version int64) error {return move(standalone,id,owner,version)})
+	}
 	if err := move(standalone, id, 1, 2); err != nil {
 		return err
 	}
