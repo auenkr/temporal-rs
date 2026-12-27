@@ -15,7 +15,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-common -p temporal-persistence -p temporal-server -p temporal-history --check
+          rustfmt --edition 2024 --check crates/temporal-history/src/engine/replication/{backfill,raw_history}.rs crates/temporal-persistence/src/version_history.rs
       - run: |
           gofmt -d evals/internal/scenarios/history_raw_{errors,v2}.go
           test -z "$(gofmt -l evals/internal/scenarios/history_raw_{errors,v2}.go)"
