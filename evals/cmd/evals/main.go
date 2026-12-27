@@ -299,6 +299,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_verify_child" {
 		selected = []scenarios.Scenario{scenarios.HistoryVerifyChild}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_direct_reset" {
+		selected = []scenarios.Scenario{scenarios.HistoryDirectReset}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_schedule_task" {
 		selected = []scenarios.Scenario{scenarios.HistoryScheduleTask}
 	}
