@@ -1,0 +1,19 @@
+name: History paused heartbeat and retry
+on:
+  push:
+    branches: [t3/history-activity-pause-heartbeat]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-activity-pause-heartbeat.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_pause_heartbeat
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'

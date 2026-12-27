@@ -275,6 +275,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_by_id" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityByID(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_pause_heartbeat" {
+		selected = []scenarios.Scenario{scenarios.HistoryPauseHeartbeat(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}
