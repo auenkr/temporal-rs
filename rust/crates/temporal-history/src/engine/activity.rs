@@ -363,7 +363,9 @@ impl WorkflowApi {
         if token.scheduled_event_id >= state.next_event_id()
             && state.pending().activity(token.scheduled_event_id).is_none()
         {
-            return Err(ServiceError::unknown("cached mutable state could potentially be stale").into());
+            return Err(
+                ServiceError::unknown("cached mutable state could potentially be stale").into(),
+            );
         }
         let ai = super::activity_failure::find(state, &token)?;
         let attributes = ActivityTaskCompletedEventAttributes {
