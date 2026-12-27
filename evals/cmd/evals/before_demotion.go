@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/dgryski/go-farm"
@@ -56,8 +59,8 @@ func (j *promotionJoin) completeOnce(ctx context.Context, old hs.HistoryServiceC
 	if write != nil && !rejected(write, 0) {
 		return fmt.Errorf("unexpected completion: %w", write)
 	}
-	if write == nil && rejected(before, 0) {
-		return fmt.Errorf("accepted after observed demotion")
+	if !window {
+		return fmt.Errorf("could not bracket completion before demotion: before=%v after=%v write=%v", before, after, write)
 	}
 	j.race.accepted = write == nil
 	if !j.race.accepted {
@@ -116,4 +119,21 @@ func (j *promotionJoin) verifyAccepted(ctx context.Context, cells []*restoreClus
 	}
 	fmt.Println("one version-2 completion, no resubmission, no extra delivery, next=9")
 	return nil
+}
+
+// Wait for the real standby namespace worker on the initial 1 -> 2 move.
+// This is before fixture creation, never between the 2 -> 11 ack and write.
+func awaitPromotedWorker(ctx context.Context, name string) error {
+	return awaitRestore(ctx, "standby namespace worker started before single workflow poll", func(context.Context) error {
+		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "standby-peers.log"))
+		if err != nil {
+			return err
+		}
+		for _, line := range bytes.Split(log, []byte("\n")) {
+			if bytes.Contains(line, []byte(`"msg":"Started Worker"`)) && bytes.Contains(line, []byte(`"Namespace":"`+name+`"`)) && bytes.Contains(line, []byte(`"TaskQueue":"temporal-sys-per-ns-tq"`)) {
+				return nil
+			}
+		}
+		return fmt.Errorf("waiting for namespace worker %s", name)
+	})
 }

@@ -93,6 +93,11 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := move(1, 2); err != nil {
 		return err
 	}
+	if delayed && os.Getenv("PROMOTION_DURING_JOIN") == "true" {
+		if err := awaitPromotedWorker(ctx, name); err != nil {
+			return err
+		}
+	}
 	held, err := beginFailoverActivity(ctx, standby, name)
 	if err != nil {
 		return err
