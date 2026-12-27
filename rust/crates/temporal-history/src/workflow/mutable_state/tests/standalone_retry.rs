@@ -33,10 +33,12 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
         })
         .unwrap();
     let failure = Failure {
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
-            next_retry_delay: Some(to_proto_duration(Duration::MINUTE)),
-            ..Default::default()
-        })),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                next_retry_delay: Some(to_proto_duration(Duration::MINUTE)),
+                ..Default::default()
+            },
+        )),
         ..Default::default()
     };
     state
@@ -58,7 +60,10 @@ fn override_survives_policy_cap_and_due_replay() {
     let due = NOW + chrono::Duration::minutes(1);
     let info = state.standalone_info(false).unwrap();
     assert_eq!(info.attempt, 2);
-    assert_eq!(info.next_attempt_schedule_time, Some(to_proto_timestamp(due)));
+    assert_eq!(
+        info.next_attempt_schedule_time,
+        Some(to_proto_timestamp(due))
+    );
     assert!(!state.standalone_valid(1).unwrap());
     assert!(!state.dispatch_standalone_retry(NOW).unwrap());
     assert!(state.dispatch_standalone_retry(due).is_err());
@@ -68,7 +73,13 @@ fn override_survives_policy_cap_and_due_replay() {
     assert!(!state.dispatch_standalone_retry(due).unwrap());
     assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
     assert!(state.standalone_valid(2).unwrap());
-    assert!(state.standalone_info(false).unwrap().current_retry_interval.is_none());
+    assert!(
+        state
+            .standalone_info(false)
+            .unwrap()
+            .current_retry_interval
+            .is_none()
+    );
 }
 
 #[test]
