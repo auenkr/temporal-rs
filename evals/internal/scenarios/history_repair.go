@@ -70,6 +70,9 @@ func historyRepair(ctx context.Context, env *Env, svc h.HistoryServiceClient, ns
 			return fmt.Errorf("invalid migration: %v", err)
 		}
 	}
+	if err := syncLimiter(ctx, svc, ns, closed); err != nil {
+		return fmt.Errorf("limiter sync: %w", err)
+	}
 	if err := exerciseRepair(ctx, svc, ns, closed, true); err != nil {
 		return fmt.Errorf("completed repair: %w", err)
 	}
