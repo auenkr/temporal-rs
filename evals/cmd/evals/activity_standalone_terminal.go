@@ -45,7 +45,9 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		}
 		for _, want := range []enums.ActivityExecutionStatus{enums.ACTIVITY_EXECUTION_STATUS_COMPLETED, enums.ACTIVITY_EXECUTION_STATUS_FAILED, enums.ACTIVITY_EXECUTION_STATUS_CANCELED} {
 			id := uuid.NewString()
-			if standby.outbound!=nil && cell==standby && want==enums.ACTIVITY_EXECUTION_STATUS_COMPLETED {id="outbound-"+id}
+			if standby.outbound != nil && cell == standby && want == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED {
+				id = "outbound-" + id
+			}
 			if delta != nil && len(trials) == 0 {
 				id = delta.barrier
 			}
@@ -93,10 +95,14 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		var wantFailure *failure.Failure
 		var wantRetry enums.RetryState
 		client := standby.workflow
-		outbound:=standby.outbound!=nil && test.issuer==standby.name && test.want==enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
+		outbound := standby.outbound != nil && test.issuer == standby.name && test.want == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
 		if outbound {
-			if err:=standby.outbound.acked(ctx,t,1);err!=nil{return err}
-			if err:=incrementalBeats(ctx,standby,active,name,t,held);err!=nil{return err}
+			if err := standby.outbound.acked(ctx, t, 1); err != nil {
+				return err
+			}
+			if err := incrementalBeats(ctx, standby, active, name, t, held); err != nil {
+				return err
+			}
 		}
 		if test.want == enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
 			_, premature := client.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{Namespace: name, TaskToken: t.TaskToken, Identity: worker, Details: payload})
@@ -134,7 +140,9 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 		check := func(ctx context.Context, cell *restoreCluster) error {
 			d, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: t.ActivityId, RunId: t.ActivityRunId, IncludeOutcome: true})
 			i, o := d.GetInfo(), d.GetOutcome()
-			if outbound && i.GetTotalHeartbeatCount()!=2{return fmt.Errorf("%s lost outbound heartbeats: %v",cell.name,d)}
+			if outbound && i.GetTotalHeartbeatCount() != 2 {
+				return fmt.Errorf("%s lost outbound heartbeats: %v", cell.name, d)
+			}
 			if err != nil || i.GetRunId() != t.ActivityRunId || i.GetStatus() != test.want || i.GetCloseTime() == nil || i.GetAttempt() != 1 || o.GetRetryState() != wantRetry || !proto.Equal(o.GetFailure(), wantFailure) || (wantFailure == nil && !proto.Equal(o.GetResult(), payload)) {
 				return fmt.Errorf("%s expected %s got %v: %v", cell.name, test.want, d, err)
 			}
@@ -148,7 +156,11 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			return err
 		}
 		before := map[string]string{}
-		if outbound {if err:=standby.outbound.acked(ctx,t,4);err!=nil{return err}}
+		if outbound {
+			if err := standby.outbound.acked(ctx, t, 4); err != nil {
+				return err
+			}
+		}
 		for _, db := range []string{"global_active", "global_standby"} {
 			rows, err := standaloneRows(ctx, db, run)
 			if err != nil {
@@ -157,7 +169,17 @@ func standaloneTerminals(ctx context.Context, active, standby *restoreCluster, n
 			before[db] = rows
 		}
 		err := respond()
-		if outbound {checks=append(checks,func(ctx context.Context,_ *restoreCluster)error{for db,want:=range before {got,err:=standaloneRows(ctx,db,run);if err!=nil||got!=want{return fmt.Errorf("outbound rows changed after failback %s: %v",db,err)}};return nil})}
+		if outbound {
+			checks = append(checks, func(ctx context.Context, _ *restoreCluster) error {
+				for db, want := range before {
+					got, err := standaloneRows(ctx, db, run)
+					if err != nil || got != want {
+						return fmt.Errorf("outbound rows changed after failback %s: %v", db, err)
+					}
+				}
+				return nil
+			})
+		}
 		replay := status.Convert(err)
 		fmt.Printf("terminal issuer=%s run=%s status=%s replay=%v details=%#v\n", test.issuer, run, test.want, err, replay.Details())
 		if status.Code(err) != codes.NotFound || replay.Message() != "activity not found for ID: "+t.ActivityId || len(replay.Details()) != 1 || !replay.Proto().Details[0].MessageIs(&errorpb.NotFoundFailure{}) || len(replay.Proto().Details[0].Value) != 0 {

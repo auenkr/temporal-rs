@@ -156,7 +156,8 @@ pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
 struct Sender {
     // Per peer and shard stream. Reconnects and eviction deliberately lose the
     // optimization. Only a reader watermark beyond the task establishes a base.
-    activity_bases: std::collections::VecDeque<(i64, crate::tasks::WorkflowKey, pb::VersionedTransition)>,
+    activity_bases:
+        std::collections::VecDeque<(i64, crate::tasks::WorkflowKey, pb::VersionedTransition)>,
     shard: Arc<dyn ShardContext>,
     remote: String,
     reader: i64,
@@ -296,12 +297,20 @@ impl Sender {
                     .and_then(|info| info.transition_history.last())
                     .copied()
                     .ok_or_else(|| Error::internal("missing standalone activity transition"))?;
-                let base = self.activity_bases.iter().rev()
-                    .find(|(id, sent, _)| *id < self.acked && sent == &key)
-                    .map(|(_, _, t)| *t)
-                    .filter(|t| !sync.is_first_task && !sync.is_force_replication
-                        && t.transition_count < transition.transition_count
-                        && snapshot.execution_info.as_ref().is_some_and(|info| crate::engine::sync_source::can_mutate(info,t)));
+                let base =
+                    self.activity_bases
+                        .iter()
+                        .rev()
+                        .find(|(id, sent, _)| *id < self.acked && sent == &key)
+                        .map(|(_, _, t)| *t)
+                        .filter(|t| {
+                            !sync.is_first_task
+                                && !sync.is_force_replication
+                                && t.transition_count < transition.transition_count
+                                && snapshot.execution_info.as_ref().is_some_and(|info| {
+                                    crate::engine::sync_source::can_mutate(info, t)
+                                })
+                        });
                 let artifact = rep::VersionedTransitionArtifact {
                     state_attributes: Some(crate::engine::sync_source::state_attributes(
                         snapshot, base,
@@ -313,7 +322,8 @@ impl Sender {
                 if self.activity_bases.len() == MAX_BASES {
                     self.activity_bases.pop_front();
                 }
-                self.activity_bases.push_back((task.task_id,key.clone(),transition));
+                self.activity_bases
+                    .push_back((task.task_id, key.clone(), transition));
                 let attrs = rep::SyncVersionedTransitionTaskAttributes {
                     namespace_id: key.namespace_id,
                     workflow_id: key.workflow_id,

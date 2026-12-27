@@ -52,7 +52,11 @@ func incrementalBeats(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 		fmt.Printf("durable heartbeat run=%s count=%d\n", run, count)
-		if active.outbound!=nil {if err:=active.outbound.acked(ctx,t,count+1);err!=nil{return err}}
+		if active.outbound != nil {
+			if err := active.outbound.acked(ctx, t, count+1); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

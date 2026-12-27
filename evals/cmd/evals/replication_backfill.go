@@ -30,7 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
-    outbound *outboundActivityTrace
+	outbound          *outboundActivityTrace
 	activityReplay    atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
@@ -267,7 +267,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err != nil {
 			return err
 		}
-		if r.outbound!=nil {for _,task:=range resp.GetMessages().GetReplicationTasks(){r.outbound.observe(task)}}
+		if r.outbound != nil {
+			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				r.outbound.observe(task)
+			}
+		}
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" && resp.GetMessages() != nil {
 			batch := resp.GetMessages()
 			for _, task := range batch.ReplicationTasks {
