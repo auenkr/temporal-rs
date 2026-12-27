@@ -109,3 +109,37 @@ creates the failed and forward-canceled controls and handles public Frontend
 RPCs and Describe. This does not test legacy worker errors, synchronous
 results, start retry/backoff, closed-ID reuse, or long-poll expiration.
 Creation with callbacks, links or failed-only reuse remains unsupported.
+
+## Direct History Nexus, 2026-12-27
+
+Branch `t3/codex-history-nexus-direct` combines `984748389` and `40e2ba060`.
+Actions `52034587261` (`e222e49d8`) passed standalone checks on both owners
+but exposed the Rust system service's generic Unimplemented responses.
+Actions `52036629078` (`4e56a3321c591d730facfa79bda401fbc8ae45b9`)
+passed `evals.yml` with `scenario=nexus_standalone history_trace=true
+frontend=go history=rust matching=go worker=go iterations=1`, PostgreSQL,
+against all Go (pinned `6f1263af4e13f70502187053004d4680d582e043`).
+The trace flag selects the direct fixture, not the existing ownership swap.
+The harness verifies History PID/executable/listener before and after, and
+the actual 127.0.0.1:7234 peer per RPC. Compare `history-peers/{go,rust}/nexus.jsonl`
+in order, replacing only the run ID already verified in the conflict message.
+No request bodies, credentials or task tokens are in these traces.
+
+Two services share the listener. CHASM NexusOperationService starts a worker
+operation, replays it, rejects another request (AlreadyExists), polls STARTED,
+accepts cancellation and its replay, and rejects a conflicting cancellation
+(FailedPrecondition). A Go poller answers the actual cancel. Decoded PostgreSQL
+rows prove the root remains STARTED with its endpoint and token and the child
+is SUCCEEDED with the original reason, request ID and timestamps, one attempt each.
+
+HistoryService dispatches the system endpoint. With
+`history.enableSignalWithStartFromWorkflow` enabled, binary protobuf starts a
+new workflow, JSON protobuf signals that same run. Assert the marked binary
+response, request-ID link and Nexus URL, one SQL root and next event ID 4
+after creation, then two signals in history. Missing service and operation
+return Unknown/NOT_FOUND on both RPCs. The only production operation is
+synchronous: CancelNexusOperation returns Unknown/NOT_IMPLEMENTED, not OK.
+Successful standalone RequestCancelNexusOperation is **not** evidence of a
+successful system cancel. No test-only async service was installed. This
+does not establish parity for malformed inputs, time skipping, cross-namespace
+dispatch, or disabled-operation errors.
