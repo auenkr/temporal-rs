@@ -1,0 +1,12 @@
+name: History shard administration
+on:
+  push:
+    branches: [t3/history-shard-administration-on-appointy]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      shard_admin: true
