@@ -6,9 +6,12 @@ import (
 	"os"
 	"time"
 
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 	cmd "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -137,6 +140,47 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 		}); err != nil {
 			return err
 		}
+	}
+	// DescribeNamespace reads persistence. Check each affected History shard's
+	// independent ownership view before spending the original activity token.
+	seen := map[uint32]bool{}
+	shard := func(id string) uint32 { return farm.Fingerprint32([]byte(ns+"_"+id))%4 + 1 }
+	for _, activity := range []*failoverActivity{held, retry} {
+		if os.Getenv("ACTIVITY_OWNER_TRACE") != "true" {
+			break
+		}
+		id := shard(activity.execution.WorkflowId)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		missing := uuid.NewString()
+		for shard(missing) != id {
+			missing = uuid.NewString()
+		}
+		probe := &hs.SignalWorkflowExecutionRequest{NamespaceId: ns, SignalRequest: &wf.SignalWorkflowExecutionRequest{
+			Namespace: name, WorkflowExecution: &common.WorkflowExecution{WorkflowId: missing},
+			SignalName: "promotion-probe", RequestId: uuid.NewString(),
+		}}
+		if err := awaitRestore(ctx, fmt.Sprintf("activity History ownership shard=%d", id), func(ctx context.Context) error {
+			_, old := clients[0].SignalWorkflowExecution(ctx, probe)
+			_, current := clients[1].SignalWorkflowExecution(ctx, probe)
+			fmt.Printf("activity ownership shard=%d old=%v new=%v\n", id, old, current)
+			if old == nil {
+				return fmt.Errorf("shard %d old owner accepted missing execution", id)
+			}
+			for _, detail := range status.Convert(old).Details() {
+				if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.CurrentCluster == active.name && d.ActiveCluster == standby.name && status.Code(current) == codes.NotFound {
+					return nil
+				}
+			}
+			return fmt.Errorf("shard %d promotion pending: old=%v new=%v", id, old, current)
+		}); err != nil {
+			return err
+		}
+	}
+	if len(seen) > 0 {
+		fmt.Printf("activity ownership ready shards=%d offset=%v\n", len(seen), time.Since(due))
 	}
 	verify := func(ex *common.WorkflowExecution, beat *common.Payloads, attempt int32) error {
 		s, err := read(ctx, 1, ex)
