@@ -260,3 +260,7 @@ Actions import `52139799790` passed all four Go/Rust pairs with duplicate replay
 - `52150155606` recorded winners at version 2 count 2 and version 11 count 3 on both databases. Each pair acknowledged stale deliveries without changing records and completed from the winning state.
 - `52150159209` (artifact `17993135306`) passed the combined direct reset, pause, unpause and workflow task failure comparison from `a844d2a07..6ba6d2975`. The malformed protobuf error now matches Go. These four methods were already counted indirectly. With direct child receipt, historical direct success evidence now covers at least 76 of 79 distinct methods across revisions. Keep the frozen inventory and narrower HANDOFF totals separate.
 - Full CI `52150163060` passed workspace checks, service swaps and Worker comparisons. Lost snapshot response injection was outside this batch.
+
+### Import reply loss after durable writes
+
+Actions `52164506316` passed all four Go/Rust History pairs at `cd1561096` on `wip/m2-import-lost-response`. The fixture and notes from `dde761298..166ccd2ca` extend the interrupted import checks without changing production code. After lost staging and commit replies, retry with the older prefix token left six physical rows (`1,3,4,4,5,5`). Duplicate commit returned AlreadyExists. Each cold read returned the four original blobs once, at nodes `1,3,4,5`. This checks downstream response loss after successful writes on PostgreSQL. It does not cover partial writes or concurrent retries.
