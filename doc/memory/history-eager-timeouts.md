@@ -36,3 +36,16 @@ The old wake cannot expire the new deadline. Check the actual attempt stamp
 and latest heartbeat and remove only these two task types on terminal writes.
 Do not add polling-time expiration. No retry dispatch, schedule timeout,
 general standby timer recovery, or process-restart verification is claimed.
+
+## Paired verification ledger
+
+- Corrected control 52115780941, job 161148957213, 1d030ef6a: pending.
+  This still runs the original Rust implementation from 7caa31420.
+- Candidate 52115914177, 1b8cbf4de: pending. Same Go control, same evals
+  and same reusable workflow; only the caller branch filter differs in CI.
+  The production diff is a4636961 plus 92fc81cb (equivalent to 9d634198d
+  plus 4f1778b75, do not apply both pairs).
+- Require separate StartToClose and Heartbeat lines with attempt 1,
+  MaximumAttemptsReached and stale NotFound on each owner. A green Go step
+  alone does not establish Rust behavior. Shared timer routing and projection
+  picks have been communicated to the retry owner.
