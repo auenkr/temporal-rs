@@ -156,6 +156,16 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Require every buffered input and suppression control
+        if: inputs.heartbeat_dispatch && github.ref_name == 't3/history-heartbeat-inputs-run'
+        run: |
+          set -euo pipefail
+          for side in go rust; do
+            for input in activity child timer; do
+              grep -Fx "input=$input capable=true sends=1 later_signal=0 outbound=0" "results/$side.trace"
+              grep -Fx "input=$input capable=false sends=0 later_signal=0 outbound=0" "results/$side.trace"
+            done
+          done
       - name: Verify heartbeat suppression across reload and rollback
         if: inputs.heartbeat_dispatch
         working-directory: rust

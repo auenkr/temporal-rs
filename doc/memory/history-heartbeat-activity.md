@@ -2,7 +2,8 @@
 
 Source review against Go 6f1263af, sender candidate 06888350. Independent
 fixture branch `t3/history-heartbeat-activity-pair` starts at c3548f66;
-recovery run 52071734801 was reported queued separately. No activity run yet.
+recovery run 52071734801 was reported queued separately. The activity-only
+preparation commit 7911cdd0 was not dispatched separately.
 
 Go `workflow_heartbeat_notification.go:50` and Rust mutable state's
 `first_heartbeat_input` agree on all 25 types: three signal, three cancel,
@@ -33,3 +34,22 @@ Go `historybuilder/event_store.go:532` moves terminal activity events to the
 end on flush: activity start 10, later signal 11, completion 12 linked to 5
 and 10. This is history ordering, not arrival order. The probe does not assume
 the activity start is persisted separately from its completion.
+
+## Consolidated verification (pending)
+
+`t3/history-heartbeat-inputs-run` uses one paired job with the original signal
+controls and six additional cells. Only History changes. Each input runs with
+capability true and false at rollout 100, using a fresh run, ready control
+poll and a committed PostgreSQL buffer before the later signal. Require the
+exact current token before sending that signal in positive cases; count
+Matching ingress through closure (one versus zero) and check no outbound task.
+Both traces must contain all six passing markers. No recovery fault injection.
+
+Child start 6 itself schedules the parent task started at 8; complete the child
+only after that poll. Require the later signal at 10 and reordered terminal
+event 11 linked to initiation 5, start 6 and the actual child run. For a timer,
+start `wake` at 5 with an eight-second delay and open the task with signal 6.
+Require fired event 10 linked to 5, then later signal 11. Both close at 15.
+The timer needs task and control poll readiness before firing; a slow runner
+can fail that precondition. No claim about timer precision or disabled rollout
+for these three families. The original runs remain on their own branches.

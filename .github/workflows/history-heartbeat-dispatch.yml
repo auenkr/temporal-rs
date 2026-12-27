@@ -1,7 +1,7 @@
-name: History heartbeat notification delivery probe
+name: History heartbeat activity, child and timer comparison
 on:
   push:
-    branches: [t3/history-heartbeat-dispatch-run]
+    branches: [t3/history-heartbeat-inputs-run]
   workflow_dispatch:
 permissions:
   contents: read
