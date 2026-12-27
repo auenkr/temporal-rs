@@ -48,7 +48,7 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
-	return w.chains(ctx,e,true)
+	return w.chains(ctx, e, true)
 }
 
 func (w *HistoryTimeWrites) check(ctx context.Context, e *Env, id string) error {
@@ -137,11 +137,20 @@ func (w *HistoryTimeWrites) ReadBack(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
-	return w.chains(ctx,e,false)
+	return w.chains(ctx, e, false)
 }
 
 func (w *HistoryTimeWrites) Finish(ctx context.Context, e *Env) error {
- for _,id:=range []string{"retry","continue"}{run:=w.runs[id+"-next"];if err:=e.Client.SignalWorkflow(ctx,id,run,finishSignal,"done");err!=nil{return err};var got string;if err:=e.Client.GetWorkflow(ctx,id,run).Get(ctx,&got);err!=nil || got!="done"{return fmt.Errorf("Go finish %s %q %v",id,got,err)}}
+	for _, id := range []string{"retry", "continue"} {
+		run := w.runs[id+"-next"]
+		if err := e.Client.SignalWorkflow(ctx, id, run, finishSignal, "done"); err != nil {
+			return err
+		}
+		var got string
+		if err := e.Client.GetWorkflow(ctx, id, run).Get(ctx, &got); err != nil || got != "done" {
+			return fmt.Errorf("Go finish %s %q %v", id, got, err)
+		}
+	}
 	if err := e.Client.SignalWorkflow(ctx, "waitWorkflow", w.runs["waitWorkflow"], finishSignal, "done"); err != nil {
 		return err
 	}

@@ -121,7 +121,8 @@ impl MutableState {
                 &event.completion_callbacks,
             )?);
         }
-        if event.time_skipping_state_propagation.is_some() {
+        let propagated=event.time_skipping_state_propagation.as_ref();
+        if propagated.is_some() && (event.time_skipping_config.is_none() || event.continued_execution_run_id.is_empty()) {
             return Err(Error::NotPorted("a run with time skipping"));
         }
 
@@ -130,15 +131,15 @@ impl MutableState {
         self.set_start_fields(event, start_event, execution, parent_clock);
         if let Some(config) = &event.time_skipping_config {
             if !event.cron_schedule.is_empty()
-                || event.retry_policy.is_some()
-                || !event.continued_execution_run_id.is_empty()
+                || event.retry_policy.as_ref().is_some_and(|p|p.maximum_attempts<=0)
+                || (propagated.is_none() && !event.continued_execution_run_id.is_empty())
                 || event.parent_workflow_execution.is_some()
                 || !event.completion_callbacks.is_empty()
-                || from_proto_duration(event.first_workflow_task_backoff.as_ref()) > Duration::ZERO
+                || (propagated.is_none() && from_proto_duration(event.first_workflow_task_backoff.as_ref()) > Duration::ZERO)
             {
                 return Err(Error::NotPorted("chained or delayed time skipping"));
             }
-            self.start_skipping(config)?;
+            self.start_skipping(config,propagated)?;
         }
         self.execution_state.first_execution_run_id = event.first_execution_run_id.clone();
         self.update_state_status(State::Created, Status::Running)?;

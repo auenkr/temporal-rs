@@ -714,12 +714,12 @@ fn time_skipping_bounds_and_physical_deadline() {
         }),
         ..Default::default()
     };
-    assert!(state.start_skipping(&config).is_err());
+    assert!(state.start_skipping(&config,None).is_err());
     state.settings.time_skipping_enabled = true;
     state.settings.max_skip = Duration::from_secs(60);
-    assert!(state.start_skipping(&config).is_err());
+    assert!(state.start_skipping(&config,None).is_err());
     state.settings.max_skip = Duration::from_secs(100);
-    state.start_skipping(&config).unwrap();
+    state.start_skipping(&config,None).unwrap();
     state
         .add_timer_started(
             4,

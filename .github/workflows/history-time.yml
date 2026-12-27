@@ -47,13 +47,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - run: |
-          gofmt -w evals/internal/scenarios/history_time*.go
-          git diff > "$RUNNER_TEMP/format.patch"
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history
+          gofmt -w ../evals/internal/scenarios/history_time*.go
+          (cd .. && git diff > "$RUNNER_TEMP/format.patch")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: formatting
           path: ${{ runner.temp }}/format.patch
+      - working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-history --lib
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -68,17 +75,38 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
+          rpc=/temporal.server.api.historyservice.v1.HistoryService/PollWorkflowExecutionTimeSkipping
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_history_time_$side" VISIBILITY_DBNAME="visibility_history_time_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+            dir="$RESULTS/history-peers/$side"
+            jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time"]' "$RESULTS/$side.json"
+            jq -se --arg rpc "$rpc" 'length==11 and all(.[]; .method==$rpc and .peer=="127.0.0.1:7234") and ([.[]|select(.code=="OK")]|length)==7' "$dir/direct.jsonl"
+            jq -sc --arg rpc "$rpc" '[.[]|select(.method==$rpc)]' "$dir/calls.jsonl" > "$dir/forwarded.json"
+            jq -e 'length==6 and all(.[]; .scenario=="history_time" and .caller=="frontend" and .peer=="127.0.0.1:7234" and .code=="OK")' "$dir/forwarded.json"
+            grep '^HISTORY_TIME ' "$RESULTS/$side.log" > "$dir/results.txt"
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          for file in direct.jsonl forwarded.json results.txt; do
+            diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
+          done
+      - working-directory: evals
+        shell: bash
+        run: |
           export EVALS_SCENARIO=history_time_write RESULTS="$RESULTS/writes"
           mkdir -p "$RESULTS"
-          for side in go; do
+          for side in go rust; do
             export HISTORY_IMPL="$side" DBNAME="temporal_write_$side" VISIBILITY_DBNAME="visibility_write_$side"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
-            jq -se 'map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK")) | (map(select(.method|endswith("/StartWorkflowExecution")))|length)==4 and (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")))|length)>=2' "$RESULTS/history-peers/$side/calls.jsonl"
-            grep '^TIME_WRITE ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
-            test "$(wc -l < "$RESULTS/$side.txt")" = 6
+            jq -se 'map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK")) | (map(select(.method|endswith("/StartWorkflowExecution")))|length)==4 and (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")))|length)>=4' "$RESULTS/history-peers/$side/calls.jsonl"
+            grep -E '^TIME_(WRITE|CHAIN) ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
+            test "$(wc -l < "$RESULTS/$side.txt")" = 18
           done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          diff -u "$RESULTS/"{go,rust}.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

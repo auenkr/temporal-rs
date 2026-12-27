@@ -3,7 +3,7 @@
 use temporal_common::backoff::cron;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;
 use temporal_proto::temporal::api::common::v1::{
-    Link, Payloads, RetryPolicy, WorkerVersionStamp, WorkflowExecution, WorkflowType,
+    Link, Payloads, RetryPolicy, TimeSkippingStatePropagation, WorkerVersionStamp, WorkflowExecution, WorkflowType,
 };
 use temporal_proto::temporal::api::deployment::v1::{
     InheritedAutoUpgradeInfo, WorkerDeploymentVersion,
@@ -188,9 +188,6 @@ impl MutableState {
     /// Closes this run and starts the next one, which is returned. Like every close, this needs the
     /// entry of the run's own namespace.
     pub fn add_continued_as_new(&mut self, input: ContinueAsNew) -> Result<(HistoryEvent, Self)> {
-        if self.execution_info.time_skipping_info.is_some() {
-            return Err(Error::NotPorted("time skipping continuation"));
-        }
         self.check_mutability(CONTINUE_AS_NEW)?;
         let attributes = factory::workflow_execution_continued_as_new(
             input.workflow_task_completed_event_id,
@@ -409,8 +406,7 @@ impl MutableState {
         Ok(())
     }
 
-    /// The fields that every next run gets in the same way. Runs with completion callbacks or time
-    /// skipping, which would be carried over too, are refused when they are loaded.
+    /// Carry the effective configuration even if the prior run exhausted its skip budget.
     fn next_start_request(
         &self,
         request_id: String,
@@ -422,6 +418,7 @@ impl MutableState {
         let info = &self.execution_info;
         let has_timeout = from_proto_duration(workflow_task_timeout.as_ref()) != Duration::ZERO;
         FrontendStartRequest {
+            time_skipping_config: info.time_skipping_info.as_ref().and_then(|ts| ts.config.clone()),
             request_id,
             namespace: self.namespace.name().to_owned(),
             workflow_id: info.workflow_id.clone(),
@@ -474,6 +471,11 @@ impl MutableState {
             namespace_id: self.namespace.id().to_owned(),
             parent_execution_info: parent,
             root_execution_info: root,
+            time_skipping_state_propagation:info.time_skipping_info.as_ref().map(|ts|TimeSkippingStatePropagation{
+                initial_skipped_duration:Some(to_proto_duration(self.skipped())),
+                initial_skip_count:ts.session_skip_count,
+                fast_forward_target_time:ts.fast_forward_info.as_ref().and_then(|ff|ff.target_time),
+            }),
             continue_as_new_initiator: initiator as i32,
             attempt: if is_retry { info.attempt + 1 } else { 1 },
             workflow_execution_expiration_time: expiration_time
