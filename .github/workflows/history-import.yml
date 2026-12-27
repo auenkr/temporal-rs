@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/history-import.yml
       - evals/history-import/testdata/import_test.go
+      - evals/internal/cluster/frontend_pair.go
       - rust/crates/temporal-history/src/engine/replication/import.rs
       - rust/crates/temporal-history/Cargo.toml
   workflow_dispatch:
@@ -68,7 +69,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          if [[ "$FIRST" == rust || "$SECOND" == rust ]]; then cargo build --locked -p temporal-server; fi
+          cargo build --locked -p temporal-server
       - run: evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - run: evals/scripts/setup-postgres.sh global_standby visibility_standby
       - working-directory: evals
@@ -79,7 +80,7 @@ jobs:
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
           grep -F -- '--- PASS: TestHistoryImport' "$RUNNER_TEMP/import.log"
-          test -z "$(gofmt -l "$source")"
+          test -z "$(gofmt -l "$source" internal/cluster/cluster.go internal/cluster/frontend_pair.go)"
       - if: always() && matrix.first == 'go' && matrix.second == 'go'
         working-directory: rust
         run: cargo fmt -p temporal-history --check

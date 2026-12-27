@@ -80,6 +80,7 @@ type Cluster struct {
 	cfg                    Config
 	processes              map[string]*process
 	starts                 int
+	secondFrontend         string
 }
 
 // Start starts every service and waits until all of them serve and have joined membership. On
@@ -236,8 +237,7 @@ func (c *Cluster) waitFor(ctx context.Context, probe func(context.Context) error
 	}
 }
 
-// probe checks the health endpoint of every launched service and that the frontend sees one member
-// in each ring.
+// probe checks service health and membership for the configured topology.
 func (c *Cluster) probe(ctx context.Context) error {
 	for _, service := range Services {
 		if c.processes[service] == nil {
@@ -246,6 +246,9 @@ func (c *Cluster) probe(ctx context.Context) error {
 		if err := probeHealth(ctx, service); err != nil {
 			return err
 		}
+	}
+	if c.secondFrontend != "" {
+		return c.probeFrontendPair(ctx, true)
 	}
 	return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 		response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
@@ -480,6 +483,9 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 		return err
 	}
 	if err := c.waitFor(ctx, func(ctx context.Context) error {
+		if c.secondFrontend != "" {
+			return c.probeFrontendPair(ctx, false)
+		}
 		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
 			if err != nil {
