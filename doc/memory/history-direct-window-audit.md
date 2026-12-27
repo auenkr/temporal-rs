@@ -113,3 +113,31 @@ artifact `17995815473` accepted all five with zero unmatched rows. HANDOFF
 alone yielded 42 paired successes, two rejection-only and 35 unobserved.
 PEERS and SYNC were absent. No dedicated task suites or takeover phases were
 rerun. No changes to production, checker logic or normalization.
+
+## Six direct signal, priority and session methods
+
+Base `31898a805`. All six were unobserved in discovery `52158738094`.
+Pick `2c81a273651494dd7502a1cd0855d59d26ea4e08` for fixtures only.
+[Evals 52159406460](https://github.com/auenkr/temporal-rs/actions/runs/52159406460)
+job `161288562435`, artifact `17995779568`, ran one `history_handoff`
+iteration with tracing off, all Go versus Rust History with Go peers.
+
+- SignalWithStartWorkflowExecution checks create, follow and replay links and
+  stable SQL state. RemoveSignalMutableState twice removes only the follow ID.
+  SignalWorkflowExecution twice restores it with one additional signal event.
+  SQL and persisted mutable state agree on the requested IDs.
+- UpdateWorkflowExecutionOptions sets priority, merges the key while keeping
+  fairness fields, then repeats the merged value. Two events and the stored
+  priority confirm the change. The repeat returns no update time.
+- RecordWorkflowTaskStarted binds a real session. UnbindSession preserves the
+  wrong-queue binding, clears the matching one and tolerates replay. Persisted
+  session and sticky fields change while the recorded start remains intact.
+
+[Unchanged discovery 52161880183](https://github.com/auenkr/temporal-rs/actions/runs/52161880183)
+artifact `17996977205` accepted all six with zero unmatched rows. Missing
+namespace errors match for signal-with-start and unbind. Closed removal returns
+matching NotFound. The legacy DLQ report has none of these six methods.
+Single-revision HANDOFF totals are 48 paired successes, two rejection-only and
+29 unobserved. PEERS and SYNC are absent. Two methods (ordinary signal and
+task start) may overlap other windows. This is a direct-window result only.
+No owner swap, deployment override or dedicated suite rerun in this capture.
