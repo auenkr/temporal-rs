@@ -35,7 +35,7 @@ impl MutableState {
         let mut usage = if self.new_chasm_root.is_some() && self.chasm_nodes.is_empty() {
             self.start_callbacks
                 .as_ref()
-                .and_then(|start| start.state.callback_metadata.clone())
+                .and_then(|start| start.state.callback_metadata)
         } else {
             self.callback_root()?.callback_metadata
         }
