@@ -21,11 +21,20 @@ impl HistoryHandler {
             || token.activity_id != reference.key.business_id
             || token.run_id != reference.key.run_id
         {
-            return Err(Status::invalid_argument("invalid standalone activity token"));
+            return Err(Status::invalid_argument(
+                "invalid standalone activity token",
+            ));
         }
-        let engine = self.engine(&input.namespace_id, &token.activity_id).await.map_err(|e| self.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-        api.heartbeat_standalone(token, input).await.map_err(|e| self.status(e))?;
+        let engine = self
+            .engine(&input.namespace_id, &token.activity_id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        api.heartbeat_standalone(token, input)
+            .await
+            .map_err(|e| self.status(e))?;
         Ok(Response::new(Default::default()))
     }
 }
