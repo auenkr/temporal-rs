@@ -1367,3 +1367,8 @@ on each side with the evaluation feature enabled. Strict restart run
 one connected OK per restart. Both sides passed all three immediate and
 three delayed checks with zero internal retries or peerless errors. Rust
 replacements reached serving health and membership in 5.32–5.58 seconds.
+
+Default-build scheduler_once 52049325722 passed at that same 02cc9dd73
+revision. Both public windows on both implementations traced one successful
+CreateSchedule and DescribeSchedule each. Each side completed exactly one
+disposable target and retained token 2 with zero actions remaining.
