@@ -1,5 +1,5 @@
 use super::*;
-use crate::workflow::mutable_state::standalone::archetype;
+use crate::workflow::mutable_state::standalone::{Import, archetype};
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
@@ -239,11 +239,10 @@ impl WorkflowApi {
                     lease.release()?;
                     return pointer.release();
                 }
-                let base =
-                    incremental.ok_or(Error::NotPorted("standalone snapshot replacement"))?;
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
-                    || check_staleness(history, &base).is_err()
+                    || history.is_empty()
+                    || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || history
                         .iter()
                         .any(|t| check_staleness(&info.transition_history, t).is_err())
@@ -251,7 +250,12 @@ impl WorkflowApi {
                 {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
                 }
-                state.import_standalone(snapshot, true)?;
+                let mode = if incremental.is_some() {
+                    Import::Mutation
+                } else {
+                    Import::Replace
+                };
+                state.import_standalone(snapshot, mode)?;
                 lease
                     .persist(
                         shard.as_ref(),
@@ -284,7 +288,7 @@ impl WorkflowApi {
             &key.run_id,
             shard.now(),
         );
-        state.import_standalone(snapshot, false)?;
+        state.import_standalone(snapshot, Import::Create)?;
         let mut lease = self.cache.acquire(key, archetype(), Priority::High).await?;
         lease.install(state)?;
         let write = Write::Create {
