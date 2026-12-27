@@ -278,11 +278,14 @@ impl WorkflowApi {
                 // running. Require the winner's outcome in the full snapshot.
                 let replace_closed = replace_fork
                     && state.execution_state().state() == WorkflowExecutionState::Completed
-                    && snapshot.execution_state.as_ref().is_some_and(|s| {
-                        s.state() == WorkflowExecutionState::Completed
-                    })
+                    && snapshot
+                        .execution_state
+                        .as_ref()
+                        .is_some_and(|s| s.state() == WorkflowExecutionState::Completed)
                     && info.close_time.is_some()
-                    && snapshot.chasm_nodes.get("Outcome")
+                    && snapshot
+                        .chasm_nodes
+                        .get("Outcome")
                         .and_then(|node| node.metadata.as_ref())
                         .and_then(|meta| meta.last_update_versioned_transition)
                         == Some(transition);
