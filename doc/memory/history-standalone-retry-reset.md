@@ -24,3 +24,26 @@ result. A Rust unit test also exercises both old callbacks before pickup.
 Default scheduled retry reset only. No claim for running or paused reset,
 jitter, heartbeat clearing, option restoration, schedule-to-start timeout
 recreation, physical timer deletion, or a concurrent reset/pickup race.
+
+## Reset after pausing, across a History restart
+
+`t3/history-standalone-retry-reset-paused` from `0ee153359`, verified at
+`d4b96c0141d1bc161cc54fabad37bd40c2424c80`. Actions `52135502758` passed 8/8
+with the same pinned Go and disposable database. Rust jobs passed formatting,
+six focused tests and the locked server build. Job IDs in Go→Go, Go→Rust,
+Rust→Go, Rust→Rust order:
+
+- `reset-resume`: 161212007779, 161212008078, 161212008166, 161212008079.
+- `reset-keep`: 161212008044, 161212008065, 161212008038, 161212008088.
+
+The issuer pauses attempt 2 at stamp 3. The receiver resets before the original
+40s deadline. Both options clear retry interval/source, preserve the last
+failure and rewind to attempt 1. With KeepPaused false, dispatch occurs within
+the reset RPC and pickup persists stamp/started stamp 4/4 before the old due
+time. With KeepPaused true, LastAttempt has no dispatch timestamp and stamps
+4/1. Polling stays quiet through due +7s including the +2s duplicate. Explicit
+unpause schedules within that RPC and pickup persists 5/5. A delayed replay of
+the same reset ID cannot re-pause it. Both paths reject the old attempt-1 token,
+observe no duplicate for at least five seconds while the new task is open,
+and complete with the fresh token. No evidence for running resets, jitter,
+option restoration, heartbeat clearing, or concurrent pickup races.
