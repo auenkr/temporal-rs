@@ -28,6 +28,7 @@
         row["queue"] = req.GetPollRequest().GetTaskQueue().GetName()
         row["worker"] = req.GetPollRequest().GetIdentity()
         row["pollBuild"] = req.GetPollRequest().GetWorkerVersionCapabilities().GetBuildId()
+        row["redirectFrom"] = req.GetBuildIdRedirectInfo().GetAssignedBuildId()
         start := reply.(*RecordActivityTaskStartedResponse)
         row["run"], row["event"] = req.GetWorkflowExecution().GetRunId(), req.GetScheduledEventId()
         row["id"] = start.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetActivityId()
