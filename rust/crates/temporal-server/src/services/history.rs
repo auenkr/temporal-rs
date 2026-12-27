@@ -111,6 +111,7 @@ struct History {
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
     health: HealthReporter,
+    deep: Arc<temporal_history::handler::health::DeepHealth>,
     routes: Routes,
 }
 
@@ -214,7 +215,11 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
     schedulers.follow_shards(controller.shard_count(), count)?;
+    let deep = Arc::new(temporal_history::handler::health::DeepHealth::new(
+        shared.dynamic_config.clone(), shared.persistence.health_signals.clone(), shared.metrics.clone(),
+    ));
     let handler = HistoryHandler {
+        deep: deep.clone(),
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
@@ -260,6 +265,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         monitor: shared.monitor.clone(),
         controller,
         health,
+        deep,
         routes,
     }))
 }
@@ -281,6 +287,7 @@ impl Service for History {
             self.visibility.close().await;
             return Err(error.to_string());
         }
+        self.deep.set_serving(false);
         self.health.set_not_serving::<Rpc>().await;
         self.health
             .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
@@ -289,6 +296,7 @@ impl Service for History {
         // would prevent the resolver from ever assigning us any shards.
         let controller = self.controller.clone();
         let health = self.health.clone();
+        let deep = self.deep.clone();
         let replication = self.replication.clone();
         *self.readiness.lock().await = Some(tokio::spawn(async move {
             if controller.initial_shards_acquired().await.is_ok() {
@@ -296,6 +304,7 @@ impl Service for History {
                 health
                     .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
                     .await;
+                deep.set_serving(true);
                 replication.run(controller).await;
             }
         }));
@@ -307,6 +316,7 @@ impl Service for History {
             task.abort();
             let _ = task.await;
         }
+        self.deep.set_serving(false);
         self.health.set_not_serving::<Rpc>().await;
         self.health
             .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)

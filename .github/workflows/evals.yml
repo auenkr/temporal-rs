@@ -5,6 +5,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      history_unhealthy:
+        description: Force History health threshold violations during history_handoff
+        type: boolean
+        default: false
       matching_sdk_repoll:
         description: Measure SDK polls through traced matching_eviction
         type: boolean
@@ -143,6 +147,7 @@ jobs:
           --health-timeout 5s
           --health-retries 40
     env:
+      HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
@@ -295,6 +300,35 @@ jobs:
           for run in baseline negative; do
             bash evals/scripts/setup-evals.sh "temporal_$run" "temporal_visibility_$run"
           done
+      - name: Set controlled History thresholds on both sides
+        if: env.HISTORY_UNHEALTHY == 'true'
+        working-directory: evals
+        run: |
+          cat >> "$DYNAMIC_CONFIG" <<'YAML'
+
+          history.healthRPCLatencyFailure:
+            - value: -1.0
+          history.healthPersistenceErrorRatio:
+            - value: -0.25
+          system.historyHealthSignalUsePercentiles:
+            - value: true
+          system.healthCheckHistoryGRPCSettings:
+            - value:
+                Overall:
+                  Enforced: false
+                  QuantileThresholds:
+                    - {Quantile: 0.99, Threshold: 60s}
+                  ErrorRatioThreshold: {Threshold: -0.5, BufferSize: 100, WindowSize: 10s}
+                Groups:
+                  - Name: reads
+                    Keys: [/temporal.server.api.historyservice.v1.HistoryService/GetMutableState]
+                    Thresholds:
+                      Enforced: true
+                      WindowConfig: {WindowSize: 5s, WindowCount: 10}
+                      QuantileThresholds:
+                        - {Quantile: 0.95, Threshold: 60s}
+                      ErrorRatioThreshold: {Threshold: 1.0, BufferSize: 100, WindowSize: 10s}
+          YAML
       - name: Baseline (all services in Go)
         working-directory: evals
         env:

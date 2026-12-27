@@ -53,6 +53,7 @@ def report():
     if len(set(methods)) != 79 or not overrides <= {m.lower() for m in methods}:
         raise RuntimeError('review pinned History service or handler expansion')
     calls = {}
+    health = {}
     for side in ('go', 'rust'):
         rows = [json.loads(line) for line in (out / side / 'calls.jsonl').read_text().splitlines()]
         state = rows.pop()
@@ -60,18 +61,27 @@ def report():
             raise RuntimeError(state)
         calls[side] = {}
         for row in rows:
+            if 'health' in row:
+                detail = row['health']
+                for check in detail['checks']:
+                    check.pop('value', None)  # measured on independent processes
+                health[side] = detail
+                continue
             method = row['method'].removeprefix('/temporal.server.api.historyservice.v1.HistoryService/')
             if method not in methods or row['peer'] != '127.0.0.1:7234':
                 raise RuntimeError(row)
             calls[side].setdefault(method, set()).add((row['code'], row['message']))
+    if len(health) != 2 or health['go'] != health['rust']:
+        raise RuntimeError(health)
+    print('Paired History health', health['go'])
     lines = ['method\trust_handler\tpaired_outcome\tgo\trust']
     for m in methods:
         go, rust = [sorted(calls[s].get(m, set())) for s in ('go', 'rust')]
         dispatch = 'override' if m.lower() in overrides else 'default'
+        if m == 'DeepHealthCheck' and (dispatch != 'override' or go != [('OK', '')] or rust != go):
+            raise RuntimeError((m, dispatch, go, rust))
         if not go and not rust:
             outcome = 'unobserved'
-        elif m == 'DeepHealthCheck' and dispatch == 'default' and go == [('OK', '')] and [c for c, _ in rust] == ['Unimplemented']:
-            outcome = 'observed-default-gap'
         elif go == rust and ('OK', '') in go:
             outcome = 'success' if len(go) == 1 else 'success+exact-error'
         else:

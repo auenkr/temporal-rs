@@ -163,10 +163,11 @@ async fn factory(
         )),
     };
     let metrics = interceptor.metrics.clone();
+    let signals = interceptor.signals.clone();
     let calls = Calls::new(RetryPolicy::default(), Some(Arc::new(interceptor)));
-    Ok(ManagerFactory::new(
-        stores, cluster, calls, options, metrics,
-    ))
+    let mut factory = ManagerFactory::new(stores, cluster, calls, options, metrics);
+    factory.health_signals = signals;
+    Ok(factory)
 }
 
 /// Where the limits of a service are configured.
