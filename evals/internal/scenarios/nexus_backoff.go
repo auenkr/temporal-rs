@@ -226,7 +226,11 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 	if end.transition.TransitionCount != row.transition.TransitionCount+2 {
 		return fmt.Errorf("unexpected final transition")
 	}
-	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := env.Cluster.StopService("history"); err != nil {
+		return err
+	}
+	stopped := time.Now()
+	if err := env.Cluster.StartHistoryReplacement(ctx, cluster.Go); err != nil {
 		return err
 	}
 	goConn, err := historyConn(ctx)
@@ -238,6 +242,11 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
 	fmt.Printf("Nexus reload %d direct duplicate=FailedPrecondition\n", time.Now().UnixNano())
+	if overdue {
+		if err := env.Cluster.WaitForHistoryDial(ctx, stopped); err != nil {
+			return err
+		}
+	}
 	public, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
 		return err

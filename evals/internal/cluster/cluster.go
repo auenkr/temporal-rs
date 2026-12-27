@@ -660,3 +660,31 @@ func (c *Cluster) ReplaceHeldHistory(ctx context.Context, impl, request, workflo
 		return fmt.Errorf("waiting for stale write rejection: %s", tail(string(data), 700))
 	})
 }
+
+// WaitForHistoryDial observes the Frontend's own reconnect after History stopped.
+// It never issues a request, resets gRPC backoff or changes the channel.
+func (c *Cluster) WaitForHistoryDial(ctx context.Context, stopped time.Time) error {
+	wait, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	path := c.processes["frontend"].logPath
+	for {
+		log, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(log), "\n") {
+			var at int64
+			if strings.HasSuffix(line, " dial <nil>") {
+				if _, err := fmt.Sscanf(line, "nexus-wire %d dial <nil>", &at); err == nil && at > stopped.UnixNano() {
+					fmt.Printf("Nexus reload stopped=%d frontend-connected=%d observed=%d\n", stopped.UnixNano(), at, time.Now().UnixNano())
+					return nil
+				}
+			}
+		}
+		select {
+		case <-wait.Done():
+			return fmt.Errorf("no Frontend reconnect to History after %s: %w", stopped, wait.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}

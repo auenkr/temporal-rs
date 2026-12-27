@@ -377,6 +377,7 @@ jobs:
             want=2
             if [[ "$side" == rust_history ]]; then want=4; fi
             test "$(grep -h -c "nexus-wire .* invoke " "${logs[@]}")" = "$want"
+            test "$(grep -h -c "nexus-wire .* invoke .* READY" "${logs[@]}")" = "$want"
             test "$(grep -h -c "nexus-wire .* result OK" "${logs[@]}")" = "$want"
           done
       - name: Compare Frontend Nexus calls and listener proofs
