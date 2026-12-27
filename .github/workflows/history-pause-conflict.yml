@@ -1,0 +1,11 @@
+name: History activity pause conflicts
+on:
+  push:
+    branches: [t3/history-pause-conflict]
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: pause_handoff
