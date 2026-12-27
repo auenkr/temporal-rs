@@ -113,8 +113,9 @@ func TestHistoryImport(t *testing.T) {
 	if _, err := host.ImportWorkflowExecution(ctx, request); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "ImportWorkflowExecution cannot import empty history events" {
 		t.Fatalf("empty import: %v", err)
 	}
+	database := "history_import"
 	verify := func(want string) {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+target.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM executions WHERE run_id=uuid_send(:'rid'::uuid)),(SELECT count(*) FROM history_node WHERE tree_id=uuid_send(:'rid'::uuid));`)
 		output, err := cmd.CombinedOutput()
@@ -168,7 +169,7 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatalf("unexpected root %v", imported)
 	}
 	stored := func() string {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+target.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT db_record_version,next_event_id,last_write_version,md5(data),md5(state) FROM executions WHERE run_id=uuid_send(:'rid'::uuid);`)
 		output, err := cmd.CombinedOutput()
@@ -286,7 +287,7 @@ func TestHistoryImport(t *testing.T) {
 	}
 	currentRun := func(run *commonpb.WorkflowExecution, version int64) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "wid="+run.WorkflowId, "-v", "rid="+run.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT run_id=uuid_send(:'rid'::uuid),last_write_version FROM current_executions WHERE workflow_id=:'wid';`)
 		output, err := cmd.CombinedOutput()
@@ -511,7 +512,7 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatalf("unexpected started nodes %v", prefix.HistoryNodeIds)
 	}
 	buffer := func(run *commonpb.WorkflowExecution) string {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "history_import", "-v", "rid="+run.RunId)
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+run.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM buffered_events WHERE run_id=uuid_send(:'rid'::uuid) ORDER BY id;`)
 		output, err := cmd.CombinedOutput()
@@ -805,16 +806,26 @@ func TestHistoryImport(t *testing.T) {
 	check(err)
 	defer conn.Close()
 	host, ns = historyservice.NewHistoryServiceClient(conn), desc.NamespaceInfo.Id
-	deliver := func(blob *commonpb.DataBlob) error {
+	database, target = "global_standby", tied
+	deliver := func(ctx context.Context, blob *commonpb.DataBlob) error {
 		_, err := host.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob})
 		return err
 	}
-	check(awaitRestore(ctx, "passive start", func(context.Context) error { return deliver(loser.HistoryBatches[0]) }))
-	check(deliver(loser.HistoryBatches[1]))
+	check(awaitRestore(ctx, "passive start", func(ctx context.Context) error { return deliver(ctx, loser.HistoryBatches[0]) }))
+	check(deliver(ctx, loser.HistoryBatches[1]))
+	var passiveRow string
+	var passiveBranch *historyspb.VersionHistory
 	for i, blob := range copies {
-		check(deliver(blob))
+		check(deliver(ctx, blob))
+		currentRun(tied, 1)
+		verify("1|3")
 		checkStarted(tied, 1, 1, nil)
 		page := read(tied)
+		if i == 0 {
+			passiveRow, passiveBranch = stored(), page.VersionHistory
+		} else if stored() != passiveRow || !proto.Equal(passiveBranch, page.VersionHistory) {
+			t.Fatalf("passive retry %d changed execution or branch", i)
+		}
 		if !proto.Equal(page.HistoryBatches[2], copies[0]) {
 			t.Fatalf("passive retry %d replaced original suppression batch", i)
 		}
