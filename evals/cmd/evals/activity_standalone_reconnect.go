@@ -365,7 +365,10 @@ func reconnectActivity(ctx context.Context, source, receiver *restoreCluster, na
 			frames := append([]reconnectFrame(nil), r.frames...)
 			syncs := r.syncs
 			r.mu.Unlock()
-			if step == 1 && (syncs != 1 || len(frames) != 3 || !proto.Equal(frames[1].task.GetVerifyVersionedTransitionTaskAttributes(), frames[2].task.GetVerifyVersionedTransitionTaskAttributes())) {
+			if step == 1 && (syncs != 1 || len(frames) != 3 ||
+				!proto.Equal(frames[0].task.VersionedTransition, frames[1].task.VersionedTransition) ||
+				!proto.Equal(frames[1].task.VersionedTransition, frames[2].task.VersionedTransition) ||
+				!proto.Equal(frames[1].task.GetVerifyVersionedTransitionTaskAttributes(), frames[2].task.GetVerifyVersionedTransitionTaskAttributes())) {
 				return nil, fmt.Errorf("initial replay frames=%d syncs=%d", len(frames), syncs)
 			}
 			if len(frames) != index+1 || frames[index].stream == stream || frames[index].task.SourceTaskId != previous {
