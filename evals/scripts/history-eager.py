@@ -9,6 +9,8 @@ results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
 controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error"]
 expected.update(controls)
+versioned = ["eager-legacy", "eager-assigned"]
+expected.update({name: 2 for name in versioned})
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -42,6 +44,10 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         assert row['caller'] == ('matching' if method == 'RecordActivityTaskStarted' else 'frontend'), row
         if method == 'RespondWorkflowTaskCompleted':
             scheduled = row['requests'] or []
+            if name in versioned and scheduled:
+                assert row["versioned"] and row["build"] == name, row
+                assert [(a["id"], a["compatible"]) for a in scheduled] == [("default", False), ("compatible", True)], row
+                assert [a["id"] for a in row["grants"] or []] == ["compatible"], row
             for item in scheduled:
                 assert item['eager'] == (name != 'eager-optout'), row
                 requests.append((name, row['run'], item['id']))
@@ -56,9 +62,9 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     assert Counter(key[0] for key in requests) == expected and len(set(requests)) == sum(expected.values())
     assert Counter(requests) == Counter(key[:3] for key in grants + starts)
     assert Counter(grants + starts) == Counter(completions)
-    assert Counter(key[0] for key in starts) == Counter(controls)
-    assert Counter(key[0] for key in grants) == expected - Counter(controls)
+    assert Counter(key[0] for key in starts) == Counter(controls + versioned)
+    assert Counter(key[0] for key in grants) == expected - Counter(controls + versioned)
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
     for mode in ('denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
-    print(side, 'verified six inline grants, five fallback starts and eleven completions')
+    print(side, 'verified eight inline grants, seven fallback starts and fifteen completions')
