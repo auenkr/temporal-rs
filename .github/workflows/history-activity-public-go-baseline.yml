@@ -1,0 +1,85 @@
+name: Public activity oversized payload Go baseline
+on:
+  push:
+    branches: [t3/history-activity-public-go-baseline]
+    paths: ['.github/workflows/history-activity-public-go-baseline.yml']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_baseline
+      VISIBILITY_DBNAME: temporal_visibility_baseline
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      FRONTEND_IMPL: go
+      HISTORY_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      EVALS_SCENARIO: history_activity_force_public
+      DYNAMIC_CONFIG: config/matrix.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Verify pinned Go source and public probes
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_activity_force_public.go)" = c5372e629cde16791eb68bb60e9d2330877f3280
+          test "$(git rev-parse HEAD:evals/internal/scenarios/history_activity_public_failure.go)" = 9e0fb7560ce8b438cc70c743bea6fb27ea8d56b6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build Go services and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p ../bin ../results
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Run one all-Go public comparison
+        working-directory: evals
+        shell: bash
+        run: |
+          go build -o ../bin/evals ./cmd/evals
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label baseline -iterations 1 -out ../results/go.json -logs ../results/go 2>&1 | tee ../results/baseline.log
+          jq -e --arg sha "$GITHUB_SHA" --arg scenario "$EVALS_SCENARIO" --arg exe "$(realpath "$GO_SERVER")" '
+            .commit == $sha and .status == "passed" and
+            (.scenarios | map(.name)) == [$scenario] and .scenarios[0].status == "passed" and
+            (.scenarios[0].latencies_ms | length) == 1 and
+            (.services | keys) == ["frontend","history","matching","worker"] and
+            ([.services[].pid] | unique | length) == 4 and
+            all(.services[]; .impl == "go" and .pid > 0 and .executable == $exe)
+          ' ../results/go.json
+          grep -E '^history takeover impl=go pid=[1-9][0-9]* executable=' ../results/baseline.log
+      - name: Show baseline result
+        if: always()
+        run: if test -f results/go.json; then jq '{commit,status,error,services,scenarios}' results/go.json; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: public-activity-go-baseline
+          path: |
+            results/go.json
+            results/baseline.log
+          if-no-files-found: warn
