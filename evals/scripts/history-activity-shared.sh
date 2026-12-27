@@ -35,8 +35,9 @@ for side in go rust; do
   case "$mode" in
     reset_token)
       grep '^reset token ' "$dir/$side.log" > "$dir/$side-probes.log"
-      test "$(wc -l < "$dir/$side-probes.log")" -eq 3
-      test "$(grep -c '^retry safety rejected=' "$dir/$side.log")" -eq 4 ;;
+      test "$(wc -l < "$dir/$side-probes.log")" -eq 4
+      test "$(grep -c '^retry safety rejected=' "$dir/$side.log")" -eq 4
+      grep -E '^(reset token |retry safety rejected=)' "$dir/$side.log" | sed "s/^/$side: /" >> "$GITHUB_STEP_SUMMARY" ;;
     public) expected=go ;;
     validity)
       grep '^activity validity stage=' "$dir/$side.log" > "$dir/$side-probes.log"

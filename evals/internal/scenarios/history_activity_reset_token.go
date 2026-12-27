@@ -3,17 +3,18 @@ package scenarios
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/common"
-	"go.temporal.io/server/service/history/consts"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -72,17 +73,25 @@ func HistoryActivityResetToken(original string) Scenario {
 		if len(fresh) == 0 || bytes.Equal(fresh, probe.token) || task.GetWorkflowExecution().GetRunId() != probe.runID || task.GetActivityId() != "a" || !proto.Equal(task.GetHeartbeatDetails(), progressPayload("last")) {
 			return fmt.Errorf("expected distinct replacement attempt-one token with retained progress")
 		}
+		want := task.GetHeartbeatDetails()
 		for index, owner := range []string{original, cluster.Go, original} {
 			if index != 0 {
 				if err := probe.swapHistory(ctx, owner); err != nil {
 					return err
 				}
 			}
-			if err := probe.compareResetHeartbeat(ctx, fresh, index); err != nil {
+			loaded, err := probe.persistedActivity(ctx)
+			if err != nil {
+				return err
+			}
+			if !proto.Equal(loaded.GetLastHeartbeatDetails(), want) || !proto.Equal(loaded.GetStartedTime(), task.GetStartedTime()) {
+				return fmt.Errorf("phase %d: replacement start or prior progress changed before SDK heartbeat", index)
+			}
+			if err := probe.compareResetHeartbeat(ctx, fresh, index, &want); err != nil {
 				return err
 			}
 		}
-		if _, err := api.RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: fresh, Identity: "eval"}); err != nil {
+		if err := env.Client.CompleteActivity(ctx, fresh, "replacement-complete", nil); err != nil {
 			return err
 		}
 		if err := probe.swapHistory(ctx, cluster.Go); err != nil {
@@ -102,35 +111,47 @@ func HistoryActivityResetToken(original string) Scenario {
 			events[6].GetActivityTaskCompletedEventAttributes().GetStartedEventId() != 6 || events[7].GetWorkflowTaskScheduledEventAttributes() == nil {
 			return fmt.Errorf("unexpected reset completion history: %v", events)
 		}
+		var result string
+		if err := converter.GetDefaultDataConverter().FromPayloads(events[6].GetActivityTaskCompletedEventAttributes().GetResult(), &result); err != nil || result != "replacement-complete" {
+			return fmt.Errorf("unexpected SDK completion result %q: %v", result, err)
+		}
+		fmt.Println("reset token completion=OK result=replacement-complete takeover=go")
 		return nil
 	}}
 }
 
-func (probe pausedRetry) compareResetHeartbeat(ctx context.Context, fresh []byte, phase int) error {
+func (probe pausedRetry) compareResetHeartbeat(ctx context.Context, fresh []byte, phase int, want **commonpb.Payloads) error {
 	current := fmt.Sprintf("replacement-%d", phase)
-	if err := probe.progress(ctx, fresh, current, false); err != nil {
+	if err := probe.env.Client.RecordActivityHeartbeat(ctx, fresh, current); err != nil {
 		return err
 	}
 	before, err := probe.persistedActivity(ctx)
 	if err != nil {
 		return err
 	}
-	if before.GetAttempt() != 1 || before.GetStartedEventId() == common.EmptyEventID || !proto.Equal(before.GetLastHeartbeatDetails(), progressPayload(current)) {
+	var progress string
+	decoder := converter.GetDefaultDataConverter()
+	if err := decoder.FromPayloads(before.GetLastHeartbeatDetails(), &progress); err != nil || progress != current || before.GetAttempt() != 1 || before.GetStartedEventId() == common.EmptyEventID {
 		return fmt.Errorf("missing replacement progress: %v", before)
 	}
 	old := fmt.Sprintf("original-%d", phase)
-	late := probe.progress(ctx, probe.token, old, false)
+	late := probe.env.Client.RecordActivityHeartbeat(ctx, probe.token, old)
 	after, err := probe.persistedActivity(ctx)
 	if err != nil {
 		return err
 	}
+	outcome := "OK"
+	var missing *serviceerror.NotFound
 	if late == nil {
-		if !proto.Equal(after.GetLastHeartbeatDetails(), progressPayload(old)) || before.GetRequestId() != after.GetRequestId() || !proto.Equal(before.GetStartedTime(), after.GetStartedTime()) {
+		if err := decoder.FromPayloads(after.GetLastHeartbeatDetails(), &progress); err != nil || progress != old || before.GetRequestId() != after.GetRequestId() || !proto.Equal(before.GetStartedTime(), after.GetStartedTime()) {
 			return fmt.Errorf("old heartbeat did not update the same replacement start")
 		}
-	} else if !proto.Equal(status.Convert(late).Proto(), serviceerror.ToStatus(consts.ErrActivityTaskNotFound).Proto()) || !proto.Equal(before, after) {
+	} else if !errors.As(late, &missing) || !proto.Equal(before, after) {
 		return fmt.Errorf("unexpected old heartbeat rejection or state mutation: %v", late)
+	} else {
+		outcome = fmt.Sprintf("NotFound:%q", missing.Error())
 	}
-	fmt.Printf("reset token phase=%d original=%s persisted-original=%t\n", phase, status.Code(late), late == nil)
+	*want = after.GetLastHeartbeatDetails()
+	fmt.Printf("reset token phase=%d prior=verified replacement=OK original=%s persisted=%s\n", phase, outcome, progress)
 	return nil
 }
