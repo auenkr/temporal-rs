@@ -1,0 +1,14 @@
+name: History budget takeover before timeout
+on:
+  push:
+    branches: [t3/history-budget-before-timeout]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      timeout_takeover: true
+      timeout_budget: true

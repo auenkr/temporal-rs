@@ -93,7 +93,14 @@ jobs:
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
-      - if: inputs.timeout_takeover
+      - if: inputs.timeout_takeover && inputs.timeout_budget
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "budget-takeover=$TIMEOUT_KIND owner=$from->$to attempt=1 persisted=unchanged before-timeout=true" results/retry.trace)" = 1
+          test "$(grep -c '^budget-takeover=' results/retry.trace)" = 1
+          ! grep -q '^timeout-takeover=' results/retry.trace
+      - if: inputs.timeout_takeover && !inputs.timeout_budget
         run: |
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
