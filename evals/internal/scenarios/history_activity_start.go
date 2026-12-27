@@ -105,8 +105,11 @@ var HistoryActivityStart = Scenario{Name: "history_activity_start", Once: true, 
 			winner = first
 		}
 		initial := winner.response
-		if initial.GetAttempt() != 1 || initial.GetClock() == nil || initial.GetStartedTime() == nil || initial.GetCurrentAttemptScheduledTime() == nil || !proto.Equal(initial.GetScheduledEvent(), events[4]) || initial.GetWorkflowType().GetName() != "start-race" || initial.GetWorkflowNamespace() != env.Namespace || initial.GetRetryPolicy().GetMaximumAttempts() != 5 {
-			return fmt.Errorf("unexpected first response: %v", initial)
+		if !proto.Equal(initial.GetScheduledEvent(), events[4]) {
+			return fmt.Errorf("scheduled event mismatch: response task ID=%d durable task ID=%d; got %v, want %v", initial.GetScheduledEvent().GetTaskId(), events[4].GetTaskId(), initial.GetScheduledEvent(), events[4])
+		}
+		if initial.GetAttempt() != 1 || initial.GetClock() == nil || initial.GetStartedTime() == nil || initial.GetCurrentAttemptScheduledTime() == nil || initial.GetWorkflowType().GetName() != "start-race" || initial.GetWorkflowNamespace() != env.Namespace || initial.GetRetryPolicy().GetMaximumAttempts() != 5 {
+			return fmt.Errorf("unexpected first response for namespace %q: %v", env.Namespace, initial)
 		}
 		want := &history.RecordActivityTaskStartedResponse{
 			ScheduledEvent: initial.ScheduledEvent, CurrentAttemptScheduledTime: initial.CurrentAttemptScheduledTime,
