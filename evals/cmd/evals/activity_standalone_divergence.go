@@ -39,6 +39,14 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	}
 	vt := task.GetVersionedTransition()
 	art := a.GetVersionedTransitionArtifact()
+	if os.Getenv("FAILBACK_DISPLACED") == "true" && vt.GetTransitionCount() == 3 && vt.GetNamespaceFailoverVersion() == g.version && strings.HasPrefix(task.GetVerifyVersionedTransitionTaskAttributes().GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) {
+		select {
+		case <-g.terminal:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	hold := vt.GetNamespaceFailoverVersion() == g.version && vt.GetTransitionCount() == g.count
 	gate := g.release
 	if strings.HasPrefix(a.GetWorkflowId(), "split-runs-") {
@@ -79,6 +87,12 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 			return nil, fmt.Errorf("unexpected split transition %v for %s", vt, run)
 		}
 		art := a.GetVersionedTransitionArtifact()
+		if path == "LastHeartbeat" && g.displaced(task) && version == 2 {
+			base := art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
+			if base.GetNamespaceFailoverVersion() != version || base.GetTransitionCount() != 1 {
+				return nil, fmt.Errorf("expected displaced Go mutation from start, got %v", base)
+			}
+		}
 		if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {
 			return nil, fmt.Errorf("winning close is not a full snapshot at %v", vt)
 		}

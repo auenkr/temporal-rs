@@ -47,7 +47,7 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 	raw, version, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
 	data, err := hex.DecodeString(raw)
 	var state pb.WorkflowExecutionState
-	if err != nil || proto.Unmarshal(data, &state) != nil || state.State != serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE || state.Status != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || version != "2" {
+	if err != nil || proto.Unmarshal(data, &state) != nil || state.State != serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE || state.Status != enums.WORKFLOW_EXECUTION_STATUS_RUNNING || version != "3" {
 		return fmt.Errorf("displaced state=%v status=%v record=%s", state.State, state.Status, version)
 	}
 	fmt.Printf("displaced heartbeat cell=%s run=%s state=%v status=%v record=%s\n", cell.name, run, state.State, state.Status, version)
