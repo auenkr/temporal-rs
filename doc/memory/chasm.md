@@ -1262,3 +1262,8 @@ The Rust path requires `eval-scheduler-chain` and the isolated `chain-buffer-`
 fixture. This trial does not enable production scheduling, cover public
 creation or general DescribeSchedule, or demonstrate a restart. Keep the
 separate ownership and same-second collision controls for those failure modes.
+
+Actions 52035495688 passed on 6651e32221f5c29b11dddd24081d58b3922152f6.
+Both fixed-owner windows recorded 24 successful scheduler patches. Each
+retained triggers one and three, skipped five, and kept the same two ordered
+run IDs and payloads on the post-completion replay. No peer swaps occurred.
