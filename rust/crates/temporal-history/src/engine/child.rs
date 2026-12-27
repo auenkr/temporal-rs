@@ -431,6 +431,7 @@ impl WorkflowApi {
             false,
             terminate.links,
         )?;
+        state.prepare_callback_workflow_task()?;
         self.close_terminated(&shard, lease).await?;
         Ok(api::TerminateWorkflowExecutionResponse {})
     }

@@ -173,6 +173,16 @@ impl WorkflowApi {
                 };
                 (None, Some((true, cause)))
             }
+            Some(Attributes::WorkflowExecutionTerminatedEventAttributes(_))
+                if scheduler && update.is_none() =>
+            {
+                let cause = Failure {
+                    message: "operation terminated".into(),
+                    failure_info: Some(FailureInfo::TerminatedFailureInfo(Default::default())),
+                    ..Default::default()
+                };
+                (None, Some((false, cause)))
+            }
             Some(Attributes::WorkflowExecutionTimedOutEventAttributes(timed_out))
                 if scheduler && update.is_none() && timed_out.new_execution_run_id.is_empty() =>
             {
