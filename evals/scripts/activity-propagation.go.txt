@@ -1,0 +1,87 @@
+origin := time.Now()
+mark := func(stage string) {
+	now := time.Now()
+	fmt.Printf("M5_PROP %s %s ns=%d elapsed=%v\n", name, stage, now.UnixNano(), now.Sub(origin))
+}
+mark("promotion_send")
+if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
+	return err
+}
+mark("promotion_ack")
+// Observe persistence and both registries independently from the same RPC ack.
+observeCtx, stop := context.WithTimeout(ctx, 20*time.Second)
+defer stop()
+results := make(chan error, 6)
+observers := 0
+observe := func(label string, read func() (bool, error)) {
+	observers++
+	go func() {
+		for {
+			ready, err := read()
+			if err != nil {
+				results <- fmt.Errorf("%s: %w", label, err)
+				return
+			}
+			if ready {
+				mark(label)
+				results <- nil
+				return
+			}
+			select {
+			case <-observeCtx.Done():
+				results <- fmt.Errorf("%s: %w", label, observeCtx.Err())
+				return
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}()
+}
+for _, cell := range []*restoreCluster{active, standby} {
+	observe(cell.name+"_describe", func() (bool, error) {
+		d, err := cell.workflow.DescribeNamespace(observeCtx, &wf.DescribeNamespaceRequest{Namespace: name})
+		if err != nil || d.GetNamespaceInfo().GetId() != ns {
+			return false, fmt.Errorf("namespace identity: %v %v", d, err)
+		}
+		return d.GetFailoverVersion() == 2 && d.GetReplicationConfig().GetActiveClusterName() == standby.name, nil
+	})
+}
+seen := map[uint32]bool{}
+shard := func(id string) uint32 { return farm.Fingerprint32([]byte(ns+"_"+id))%4 + 1 }
+for _, activity := range []*failoverActivity{held, retry} {
+	id := shard(activity.execution.WorkflowId)
+	if seen[id] {
+		continue
+	}
+	seen[id] = true
+	missing := uuid.NewString()
+	for shard(missing) != id {
+		missing = uuid.NewString()
+	}
+	for i, cell := range []*restoreCluster{active, standby} {
+		probe := &hs.SignalWorkflowExecutionRequest{NamespaceId: ns, SignalRequest: &wf.SignalWorkflowExecutionRequest{
+			Namespace: name, WorkflowExecution: &common.WorkflowExecution{WorkflowId: missing},
+			SignalName: "promotion-probe", RequestId: uuid.NewString(),
+		}}
+		observe(fmt.Sprintf("%s_history_%d", cell.name, id), func() (bool, error) {
+			_, err := clients[i].SignalWorkflowExecution(observeCtx, probe)
+			if status.Code(err) == codes.NotFound {
+				return i == 1, nil
+			}
+			if status.Code(err) == codes.FailedPrecondition {
+				for _, detail := range status.Convert(err).Details() {
+					if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.CurrentCluster == cell.name && d.ActiveCluster != cell.name && (d.ActiveCluster == active.name || d.ActiveCluster == standby.name) {
+						return i == 0, nil
+					}
+				}
+			}
+			return false, fmt.Errorf("unexpected ownership response: %v", err)
+		})
+	}
+}
+for n := 0; n < observers; n++ {
+	if err := <-results; err != nil {
+		return err
+	}
+}
+stop()
+mark("all_ready")
