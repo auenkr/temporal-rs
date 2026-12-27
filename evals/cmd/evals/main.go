@@ -276,6 +276,18 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_paused_final" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityPausedFinal(false)}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_paused_stamp" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityPausedFinal(true)}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_final_failure" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityFinalFailure}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_failure_limits" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityFailureLimits}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
 	}

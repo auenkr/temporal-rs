@@ -1,0 +1,30 @@
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+limit.mutableStateActivityFailureSize.warn:
+  - value: 256
+    constraints:
+      namespace: failure-limited
+  - value: 512
+    constraints:
+      namespace: failure-inverted
+limit.mutableStateActivityFailureSize.error:
+  - value: 512
+    constraints:
+      namespace: failure-limited
+  - value: 256
+    constraints:
+      namespace: failure-inverted
+limit.mutableStateActivityFailureTotalSize.warn:
+  - value: 767
+    constraints:
+      namespace: failure-limited
+  - value: 0
+    constraints:
+      namespace: failure-inverted
+limit.mutableStateActivityFailureTotalSize.error:
+  - value: 768
+    constraints:
+      namespace: failure-limited
+  - value: 0
+    constraints:
+      namespace: failure-inverted
