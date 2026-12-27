@@ -95,6 +95,7 @@ impl MutableState {
         event.links = links;
         let (event, batch_id) = self.history.add(event);
         self.apply_workflow_execution_closed(batch_id, &event)?;
+        self.schedule_update_callbacks(None)?;
         let close_time = time_value(event.event_time.as_ref());
         self.generate_workflow_close_tasks(close_time, delete_after_close, false)?;
         Ok(event)

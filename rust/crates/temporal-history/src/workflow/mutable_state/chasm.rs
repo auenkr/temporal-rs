@@ -24,6 +24,9 @@ impl MutableState {
         if self.chasm_nodes.is_empty() {
             return Ok(());
         }
+        if self.chasm_nodes.contains_key("Updates") {
+            return self.checked_update_callbacks().map(|_| ());
+        }
         let unsupported = || Error::NotPorted("a write requiring the CHASM runtime");
         let root = self.chasm_nodes.get("").ok_or_else(unsupported)?;
         if self.chasm_nodes.len() != 1
@@ -78,8 +81,8 @@ impl MutableState {
 
 /// Stage all conversions before publishing the collection with its new root.
 pub(super) struct StartCallbacks {
-    state: WorkflowState,
-    children: Vec<(String, CallbackState)>,
+    pub(super) state: WorkflowState,
+    pub(super) children: Vec<(String, CallbackState)>,
 }
 
 impl StartCallbacks {

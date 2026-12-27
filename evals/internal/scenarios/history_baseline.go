@@ -106,6 +106,12 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := taskCheck.exercise(ctx, h, before.shard, ns, execution); err != nil {
 		return fmt.Errorf("%s task administration: %w", impl, err)
 	}
+	if err := historyMultiOperation(ctx, env, h, ns); err != nil {
+		return fmt.Errorf("%s multi-operation: %w", impl, err)
+	}
+	if err := updateWithStart(ctx, env); err != nil {
+		return fmt.Errorf("%s public multi-operation: %w", impl, err)
+	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err
 	}

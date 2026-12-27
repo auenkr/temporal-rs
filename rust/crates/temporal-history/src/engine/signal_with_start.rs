@@ -44,7 +44,7 @@ pub(super) fn is_not_found(error: &Error) -> bool {
 }
 
 /// The current run as the database reports it to a start that conflicts with it.
-fn current_record(state: &MutableState) -> CurrentWorkflowConditionFailed {
+pub(super) fn current_record(state: &MutableState) -> CurrentWorkflowConditionFailed {
     let execution = state.execution_state();
     CurrentWorkflowConditionFailed {
         msg: String::new(),

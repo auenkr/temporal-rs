@@ -36,7 +36,7 @@ pub(super) enum Duplicate {
     Terminate,
 }
 
-fn event_link(namespace: &str, workflow_id: &str, run_id: &str) -> Link {
+pub(super) fn event_link(namespace: &str, workflow_id: &str, run_id: &str) -> Link {
     let reference =
         link::workflow_event::Reference::EventRef(link::workflow_event::EventReference {
             event_id: 1,
@@ -280,6 +280,14 @@ impl WorkflowApi {
             )
             .await?;
         lease.install(state)?;
+        Self::create_locked(shard, lease, previous).await
+    }
+
+    pub(super) async fn create_locked(
+        shard: &Arc<dyn ShardContext>,
+        lease: Lease,
+        previous: Option<&(String, i64)>,
+    ) -> Result<()> {
         let (previous_run_id, previous_last_write_version) = previous.cloned().unwrap_or_default();
         let write = Write::Create {
             mode: if previous.is_some() {
@@ -307,10 +315,29 @@ impl WorkflowApi {
     pub(super) async fn replace_run(
         &self,
         shard: &Arc<dyn ShardContext>,
-        mut lease: Lease,
+        lease: Lease,
         next: MutableState,
     ) -> Result<()> {
         let run_id = next.workflow_key().run_id;
+        let namespace = next.namespace().clone();
+        self.replace_locked(
+            shard,
+            lease,
+            &namespace,
+            &run_id,
+            Write::ContinueAsNew(Box::new(next)),
+        )
+        .await
+    }
+
+    pub(super) async fn replace_locked(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        mut lease: Lease,
+        namespace: &Namespace,
+        run_id: &str,
+        write: Write,
+    ) -> Result<()> {
         let details = payload::encode(&format!("terminated by new runID: {run_id}"))
             .map_err(|error| Error::internal(error.to_string()))?;
         let state = lease.state().expect("loaded");
@@ -321,15 +348,11 @@ impl WorkflowApi {
             false,
             Vec::new(),
         )?;
-        check_version(
-            shard.as_ref(),
-            next.namespace(),
-            state.last_write_version()?,
-        )?;
+        check_version(shard.as_ref(), namespace, state.last_write_version()?)?;
         let mut lease = lease
             .persist(
                 shard.as_ref(),
-                Write::ContinueAsNew(Box::new(next)),
+                write,
                 TransactionPolicy::Active,
                 None,
                 WriteEffects::default(),

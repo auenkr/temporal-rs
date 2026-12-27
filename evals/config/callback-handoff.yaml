@@ -3,3 +3,7 @@ callback.allowedAddresses:
   - value:
       - Pattern: "127.0.0.1:18988"
         AllowInsecure: true
+history.enableUpdateCallbacks:
+  - value: true
+callback.maxPerExecution:
+  - value: 5

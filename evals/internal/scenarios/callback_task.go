@@ -192,7 +192,7 @@ func inspectCallbackTimer(ctx context.Context, run client.WorkflowRun, due time.
 }
 
 // Check the root accounting and original request identity before a worker can close the run.
-func inspectRegistration(ctx context.Context, ns string, run client.WorkflowRun, requestID string, callbacks []*commonpb.Callback) error {
+func callbackRows(ctx context.Context, ns string, run client.WorkflowRun) (map[string]string, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
@@ -202,7 +202,7 @@ FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:
 AND data IS NOT NULL;`)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("inspect registration: %w (%s)", err, out)
+		return nil, fmt.Errorf("inspect registration: %w (%s)", err, out)
 	}
 	rows := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -210,6 +210,14 @@ AND data IS NOT NULL;`)
 		if ok {
 			rows[key] = data
 		}
+	}
+	return rows, nil
+}
+
+func inspectRegistration(ctx context.Context, ns string, run client.WorkflowRun, requestID string, callbacks []*commonpb.Callback) error {
+	rows, err := callbackRows(ctx, ns, run)
+	if err != nil {
+		return err
 	}
 	var size int64
 	for i, cb := range callbacks {

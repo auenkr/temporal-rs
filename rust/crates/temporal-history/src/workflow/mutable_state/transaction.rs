@@ -303,6 +303,9 @@ impl MutableState {
     fn finish_events(&mut self, is_active: bool) -> Result<ClosedTransaction> {
         let branch_token = self.current_version_history()?.branch_token.clone();
         let mutation = self.history.finish(!self.has_started_workflow_task())?;
+        if !mutation.buffered_event_ids.update_callbacks.is_empty() {
+            self.wire_update_attachments(&mutation.buffered_event_ids)?;
+        }
         self.buffered_events_in_db = mutation.mem_buffer_batch;
         update_pending_event_ids(
             &mut self.pending,
