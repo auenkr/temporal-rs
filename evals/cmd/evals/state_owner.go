@@ -110,26 +110,26 @@ func changeSnapshotOwner(ctx context.Context, active, standby *restoreCluster, t
 }
 
 func moveSnapshotOwner(ctx context.Context, target hs.HistoryServiceClient, ns string, old, next *snapshotRun) error {
-		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		initial := *next
-		delayed := next.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetFirstWorkflowTaskBackoff().AsDuration() > 0
-		if delayed {
-			initial.events = &history.History{Events: next.events.Events[:1]}
-		}
-		if err := deliverOwnerBatch(wait, target, ns, old.run, old.events.Events[3:], &initial); err != nil {
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	initial := *next
+	delayed := next.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetFirstWorkflowTaskBackoff().AsDuration() > 0
+	if delayed {
+		initial.events = &history.History{Events: next.events.Events[:1]}
+	}
+	if err := deliverOwnerBatch(wait, target, ns, old.run, old.events.Events[3:], &initial); err != nil {
+		return err
+	}
+	if delayed {
+		if err := deliverOwnerBatch(wait, target, ns, next.run, next.events.Events[1:], nil); err != nil {
 			return err
 		}
-		if delayed {
-			if err := deliverOwnerBatch(wait, target, ns, next.run, next.events.Events[1:], nil); err != nil {
-				return err
-			}
-		}
-		current, err := target.GetMutableState(wait, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: old.run.WorkflowId}})
-		if err != nil || !proto.Equal(current.GetExecution(), next.run) {
-			return fmt.Errorf("owner before release: %v %v", current.GetExecution(), err)
-		}
-		return nil
+	}
+	current, err := target.GetMutableState(wait, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: old.run.WorkflowId}})
+	if err != nil || !proto.Equal(current.GetExecution(), next.run) {
+		return fmt.Errorf("owner before release: %v %v", current.GetExecution(), err)
+	}
+	return nil
 }
 
 func commitSnapshotOwner(ctx context.Context, standby *restoreCluster, old, root, next *snapshotRun, send func(*pb.WorkflowMutableState) error, move func() error) (*snapshotRun, error) {
