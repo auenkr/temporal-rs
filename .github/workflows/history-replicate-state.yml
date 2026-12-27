@@ -2,7 +2,7 @@ name: History state replication
 on:
   workflow_call:
   push:
-    branches: [t3/history-replicate-state, wip/m2-hc-direct-*]
+    branches: [t3/history-replicate-state, t3/history-replicate-state-artifact, wip/m2-hc-direct-*]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-replicate-state.yml']
   workflow_dispatch:
 permissions:
@@ -29,6 +29,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: history_replicate_state
+      HISTORY_PEERS: ${{ github.workspace }}/results/state
       DYNAMIC_CONFIG: config/matrix.yaml
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -61,7 +62,8 @@ jobs:
           grep -q 'enableGlobalNamespace: true' "$RUNNER_TEMP/state.yaml"
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go
+          set -o pipefail
+          ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/state-go.trace
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -77,7 +79,8 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_rust_history
         run: |
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
+          set -o pipefail
+          ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/state-rust.trace
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
@@ -88,6 +91,46 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Bind state calls to the measured History processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=$(git -C go rev-parse HEAD)
+          for side in go rust; do
+            target="$HISTORY_PEERS/history_replicate_state/history-baseline/$side/target.json"
+            trace="results/state-$side.trace"
+            test "$(grep -c '^persisted queue=replicated-closed-queue ' "$trace")" -eq 2
+            jq -e --arg pin "$pin" --slurpfile manifest "results/$side.json" '
+              .commit == env.GITHUB_SHA and .go == $pin and
+              .listener.address == "127.0.0.1:7234" and (.listener.inode | tonumber) > 0 and
+              (.services | to_entries | all(.[]; . as $entry |
+                $manifest[0].services[$entry.key] as $service |
+                $entry.value.pid == $service.pid and $entry.value.impl == $service.impl and
+                $entry.value.executable == $service.executable))
+            ' "$target"
+            jq -Rn --slurpfile proof "$target" '
+              [inputs | fromjson? | select(.method == "/temporal.server.api.historyservice.v1.HistoryService/ReplicateWorkflowState")]
+              | if (map(.code) == ["Internal","Internal","Internal","InvalidArgument","Internal","Internal",
+                    "Aborted","OK","Aborted","OK","OK","OK","Aborted","Aborted"] and
+                    all(.[]; .peer == $proof[0].listener.address and ((.code == "OK") == (.message == ""))))
+                then . else error("unexpected state replication trace") end
+            ' "$trace" > "results/calls-$side.json"
+          done
+          jq -n --arg go "$pin" --slurpfile baseline results/calls-go.json --slurpfile candidate results/calls-rust.json '
+            {revision: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+             go: $go, calls: {go: $baseline[0], rust: $candidate[0]}}
+          ' > results/state-evidence.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-direct-state
+          path: |
+            results/state-*.trace
+            results/state/history_replicate_state/history-baseline/*/target.json
+            results/go.json
+            results/rust.json
+            results/state-evidence.json
+          if-no-files-found: error
       - if: failure()
         run: |
           grep -ihE 'archiv|error|fatal' results/*/*.log | cut -c1-450 | tail -35 || true
