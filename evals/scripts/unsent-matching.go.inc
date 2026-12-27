@@ -20,11 +20,18 @@ func rejectUnsent(request *matchingservice.AddActivityTaskRequest) error {
 	if _, err := os.Stat(base + ".stopped"); err == nil {
 		phase = ".replacement"
 	}
+	if err := markDispatch(base+phase, request); err != nil {
+		return err
+	}
+	return status.Error(codes.Unavailable, "standalone transfer barrier")
+}
+
+func markDispatch(path string, request *matchingservice.AddActivityTaskRequest) error {
 	data, err := proto.Marshal(request)
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(dir, "rejected-")
+	file, err := os.CreateTemp(filepath.Dir(path), "dispatch-")
 	if err != nil {
 		return err
 	}
@@ -35,8 +42,5 @@ func rejectUnsent(request *matchingservice.AddActivityTaskRequest) error {
 	if writeErr != nil {
 		return writeErr
 	}
-	if err := os.Rename(file.Name(), base+phase); err != nil {
-		return err
-	}
-	return status.Error(codes.Unavailable, "standalone transfer barrier")
+	return os.Rename(file.Name(), path)
 }

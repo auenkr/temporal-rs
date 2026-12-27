@@ -1,0 +1,11 @@
+name: Lost standalone Matching acknowledgement across History replacement
+on:
+  push:
+    branches: [t3/history-standalone-lost-ack]
+permissions:
+  contents: read
+jobs:
+  replay:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_lost_ack

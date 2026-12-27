@@ -20,7 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExecutionRequest, to string) error {
+func replaceGated(ctx context.Context, env *Env, query *wf.DescribeActivityExecutionRequest, to string, lostAck bool) error {
 	dir := os.Getenv("UNSENT_GATE")
 	if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(dir) {
 		return fmt.Errorf("unsent gate requires disposable Actions fixture")
@@ -47,14 +47,26 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 		if err != nil || partition.TaskQueue().Name() != query.ActivityId {
 			return nil, fmt.Errorf("wrong %s queue %q: %v", phase, request.GetTaskQueue().GetName(), err)
 		}
-		fmt.Printf("unsent run=%s phase=%s rejected-rpc-queue=%q partition=%d\n", query.RunId, phase, request.GetTaskQueue().GetName(), partition.PartitionId())
+		fmt.Printf("dispatch run=%s phase=%s rpc-queue=%q partition=%d\n", query.RunId, phase, request.GetTaskQueue().GetName(), partition.PartitionId())
 		return &request, nil
 	}
 	original, err := blocked(".original")
 	if err != nil {
 		return err
 	}
-	transfer, err := unsentTransfer(ctx, query, original.GetNamespaceId(), "original")
+	backlog := 0
+	var first matchingDelivery
+	if lostAck {
+		backlog = 1
+		if _, err := blocked(".retry"); err != nil {
+			return err
+		}
+		first, err = checkDeliveries(ctx, query, original.GetNamespaceId(), 1, first)
+		if err != nil {
+			return err
+		}
+	}
+	transfer, err := gatedTransfer(ctx, query, original.GetNamespaceId(), "original", backlog)
 	if err != nil {
 		return err
 	}
@@ -77,15 +89,27 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 	if replacement.GetNamespaceId() != original.GetNamespaceId() {
 		return fmt.Errorf("replacement changed namespace")
 	}
-	again, err := unsentTransfer(ctx, query, original.GetNamespaceId(), "replacement")
+	again, err := gatedTransfer(ctx, query, original.GetNamespaceId(), "replacement", backlog)
 	if err != nil {
 		return err
 	}
 	if !proto.Equal(transfer, again) {
 		return fmt.Errorf("transfer changed across swap: %v -> %v", transfer, again)
 	}
-	fmt.Printf("unsent run=%s transfer=%d original=blocked replacement=blocked matching=0\n", query.RunId, transfer.GetTaskId())
+	if lostAck {
+		if _, err := checkDeliveries(ctx, query, original.GetNamespaceId(), 1, first); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("dispatch run=%s transfer=%d replacement=blocked matching=%d\n", query.RunId, transfer.GetTaskId(), backlog)
 	if err := os.WriteFile(base+".release", nil, 0600); err != nil {
+		return err
+	}
+	if lostAck {
+		if _, err := blocked(".replayed"); err != nil {
+			return err
+		}
+		_, err := checkDeliveries(ctx, query, original.GetNamespaceId(), 2, first)
 		return err
 	}
 	if err := wantStoredTask(ctx, query.ActivityId); err != nil {
@@ -108,7 +132,7 @@ func replaceUnsent(ctx context.Context, env *Env, query *wf.DescribeActivityExec
 	return nil
 }
 
-func unsentTransfer(ctx context.Context, query *wf.DescribeActivityExecutionRequest, namespace, phase string) (*persistence.TransferTaskInfo, error) {
+func gatedTransfer(ctx context.Context, query *wf.DescribeActivityExecutionRequest, namespace, phase string, backlog int) (*persistence.TransferTaskInfo, error) {
 	rows, err := executionRows(ctx, namespace, query.ActivityId, query.RunId, `WITH nodes AS (
  SELECT shard_id,chasm_path,metadata FROM chasm_node_maps
  WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid)
@@ -131,10 +155,10 @@ SELECT json_build_object(
 	if err := json.Unmarshal([]byte(rows), &snapshot); err != nil {
 		return nil, fmt.Errorf("decode %s transfer observation: %w", phase, err)
 	}
-	fmt.Printf("unsent phase=%s run=%s matching-priority=%d matching-fair=%d nodes=%d root=%t shard-transfers=%d timers=%d\n",
+	fmt.Printf("dispatch phase=%s run=%s matching-priority=%d matching-fair=%d nodes=%d root=%t shard-transfers=%d timers=%d\n",
 		phase, query.RunId, snapshot.Priority, snapshot.Fair, snapshot.Nodes, snapshot.Root != "", len(snapshot.Transfers), snapshot.Timers)
-	if snapshot.Priority != 0 || snapshot.Fair != 0 {
-		return nil, fmt.Errorf("%s accepted before release: priority=%d fair=%d", phase, snapshot.Priority, snapshot.Fair)
+	if snapshot.Priority+snapshot.Fair != backlog {
+		return nil, fmt.Errorf("%s expected %d before release: priority=%d fair=%d", phase, backlog, snapshot.Priority, snapshot.Fair)
 	}
 	var root persistence.ChasmNodeMetadata
 	metadata, err := hex.DecodeString(snapshot.Root)
