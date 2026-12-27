@@ -88,6 +88,8 @@ def report():
             outcome = 'disabled-exact-error'
         elif m == 'SyncActivity' and go == rust == [('Unavailable', 'The cluster has global namespace disabled. The operation is not supported.')] and os.getenv('EVALS_SCENARIO') == 'history_handoff':
             outcome = 'disabled-exact-error'
+        elif m == 'InvokeStateMachineMethod' and dispatch == 'override' and go == rust and len(go) == 3 and all(code == 'Unknown' for code, _ in go):
+            outcome = 'exact-rejections-only'
         elif go == rust and ('OK', '') in go:
             outcome = 'success' if len(go) == 1 else 'success+exact-error'
         else:

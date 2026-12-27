@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/sdk/client"
 	enums "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -88,6 +89,9 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	desc, err := h.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{NamespaceId: ns, Execution: execution})
 	if err != nil || desc.GetDatabaseMutableState().GetNextEventId() != before.next {
 		return fmt.Errorf("%s persisted mutable state mismatch: %v", impl, err)
+	}
+	if err := checkRemoteMethods(ctx, h, ns, run, desc.GetDatabaseMutableState()); err != nil {
+		return fmt.Errorf("%s remote method: %w", impl, err)
 	}
 	_, err = h.GetMutableState(ctx, &historyservice.GetMutableStateRequest{Execution: execution})
 	if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "Namespace not set on request." {
@@ -174,6 +178,28 @@ func verifyHistoryHealth(h *historyservice.DeepHealthCheckResponse) error {
 		if c.CheckType != spec.kind || c.Threshold != spec.threshold || c.Enforced != spec.enforced || c.State != state || c.Message == "" || c.Value < 0 || math.IsNaN(c.Value) || math.IsInf(c.Value, 0) {
 			return fmt.Errorf("check %d mismatch: %v", i, c)
 		}
+	}
+	return nil
+}
+
+func checkRemoteMethods(ctx context.Context, history historyservice.HistoryServiceClient, ns string, run client.WorkflowRun, before *persistencepb.WorkflowMutableState) error {
+	ref := &persistencepb.StateMachineRef{Path: []*persistencepb.StateMachineKey{{Type: "nexusoperations.Operation", Id: "1"}}}
+	for _, request := range []*historyservice.InvokeStateMachineMethodRequest{
+		{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID(), MethodName: "Complete", Ref: ref, Input: []byte{0xff}},
+		{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		{NamespaceId: ns, WorkflowId: run.GetID() + "-missing", MethodName: "missing.method"},
+	} {
+		result, err := history.InvokeStateMachineMethod(ctx, request)
+		want := "executor for remote method " + request.MethodName + ": not registered"
+		if result != nil || status.Code(err) != codes.Unknown || status.Convert(err).Message() != want {
+			return fmt.Errorf("expected Unknown %q, got %v", want, err)
+		}
+	}
+	after, err := history.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{
+		NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+	})
+	if err != nil || !proto.Equal(before, after.GetDatabaseMutableState()) {
+		return fmt.Errorf("database mutable state changed after rejected invocations: %v", err)
 	}
 	return nil
 }
