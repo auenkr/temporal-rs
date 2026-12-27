@@ -406,7 +406,7 @@ fn is_same(a: &Option<VersionedTransition>, b: &Option<VersionedTransition>) -> 
 }
 
 /// Takes over all fields but those that are local to a cluster or synchronized in another way.
-fn merge_execution_info(
+pub(super) fn merge_execution_info(
     current: &mut WorkflowExecutionInfo,
     incoming: WorkflowExecutionInfo,
     is_snapshot: bool,

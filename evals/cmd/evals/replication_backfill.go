@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+    activityReplay atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
 	dlqReads          atomic.Int32
@@ -259,10 +260,31 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var pending []*replicationspb.ReplicationTask
 	var grouped historypb.History
 	var groupedRun string
+	var activityUpdates []*replicationspb.ReplicationTask
 	for {
 		resp, err := up.Recv()
 		if err != nil {
 			return err
+		}
+		if os.Getenv("FAILBACK_INCREMENTAL")=="true" && resp.GetMessages()!=nil {
+			batch:=resp.GetMessages()
+			for _,task:=range batch.ReplicationTasks{
+				a:=task.GetSyncVersionedTransitionTaskAttributes()
+				if strings.HasPrefix(a.GetWorkflowId(),"delta-") && !a.GetVersionedTransitionArtifact().GetIsFirstSync(){
+					m:=a.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes()
+					base:=m.GetExclusiveStartVersionedTransition().GetTransitionCount()
+					if base!=int64(len(activityUpdates)+1)||task.GetVersionedTransition().GetTransitionCount()!=base+1{return fmt.Errorf("unexpected activity mutation base=%d task=%v",base,task.GetVersionedTransition())}
+					activityUpdates=append(activityUpdates,proto.Clone(task).(*replicationspb.ReplicationTask))
+					fmt.Printf("incremental run=%s task=%d base=%d next=%d nodes=%d\n",a.RunId,task.SourceTaskId,base,base+1,len(m.GetStateMutation().GetUpdatedChasmNodes()))
+				}
+				if strings.HasPrefix(a.GetWorkflowId(),"barrier-") && a.GetVersionedTransitionArtifact().GetIsFirstSync(){
+					if len(activityUpdates)!=3 || r.activityReplay.Swap(true){return fmt.Errorf("missing or repeated activity replay boundary")}
+					last,old:=activityUpdates[2],activityUpdates[0]
+					batch.ReplicationTasks=append([]*replicationspb.ReplicationTask{last,old},batch.ReplicationTasks...)
+					fmt.Printf("replay terminal task=%d stale heartbeat=%d before same-shard barrier=%d\n",last.SourceTaskId,old.SourceTaskId,task.SourceTaskId)
+					break
+				}
+			}
 		}
 		if batch := resp.GetMessages(); batch != nil && r.release != nil {
 			for _, task := range batch.ReplicationTasks {

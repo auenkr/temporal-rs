@@ -8,8 +8,7 @@ use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
-    /// Receive the initial eventless snapshot. Leave other artifacts unacknowledged
-    /// until their corresponding mutation and conflict handling is implemented.
+    /// Apply eventless eager state only along a verified transition history.
     pub async fn apply_standalone_snapshot(
         &self,
         source: &str,
@@ -27,35 +26,35 @@ impl WorkflowApi {
                 "standalone snapshot with events or successor",
             ));
         }
+        let mut incremental = None;
         let snapshot = match artifact.state_attributes {
             Some(StateAttributes::SyncWorkflowStateSnapshotAttributes(snapshot)) => snapshot
                 .state
                 .ok_or_else(|| Error::invalid_argument("missing standalone snapshot"))?,
             // Go's first sync can encode the entire tree as a delta from zero.
-            Some(StateAttributes::SyncWorkflowStateMutationAttributes(delta))
-                if artifact.is_first_sync =>
-            {
+            Some(StateAttributes::SyncWorkflowStateMutationAttributes(delta)) => {
                 let base = delta
                     .exclusive_start_versioned_transition
-                    .filter(|v| v.transition_count == 0)
-                    .ok_or_else(|| Error::NotPorted("standalone incremental mutation"))?;
+                    .filter(|v| v.transition_count >= 0 && (v.transition_count == 0) == artifact.is_first_sync)
+                    .ok_or_else(|| Error::invalid_argument("invalid standalone mutation base"))?;
+                if base.transition_count > 0 {
+                    incremental = Some(base);
+                }
                 let m = delta
                     .state_mutation
                     .ok_or_else(|| Error::invalid_argument("missing standalone mutation"))?;
                 let mut info = m
                     .execution_info
                     .ok_or_else(|| Error::invalid_argument("missing standalone info"))?;
-                if info
-                    .transition_history
-                    .first()
-                    .is_none_or(|v| v.namespace_failover_version != base.namespace_failover_version)
+                if temporal_chasm::transition_history::check_staleness(&info.transition_history, &base).is_err()
+                    || info.transition_history.last().is_none_or(|t| t.transition_count <= base.transition_count)
                     || !m.updated_sub_state_machines.is_empty()
                     || !m.updated_update_infos.is_empty()
                     || m.sub_state_machine_tombstone_batches
                         .iter()
                         .any(|b| !b.state_machine_tombstones.is_empty())
                 {
-                    return Err(Error::NotPorted("complex standalone initial mutation"));
+                    return Err(Error::NotPorted("complex standalone mutation"));
                 }
                 info.sub_state_machine_tombstone_batches = m.sub_state_machine_tombstone_batches;
                 temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState {
@@ -127,20 +126,30 @@ impl WorkflowApi {
         {
             Ok(current) if current.run_id == key.run_id => {
                 let mut lease = self.any_run(&shard, &key, archetype()).await?;
-                let history = &lease
-                    .state()
-                    .expect("loaded")
-                    .execution_info()
-                    .transition_history;
-                temporal_chasm::transition_history::check_staleness(history, &transition)
-                    .map_err(|_| Error::NotPorted("divergent standalone snapshot"))?;
-                lease.release()?;
+                use temporal_chasm::transition_history::check_staleness;
+                let state = lease.state().expect("loaded");
+                let history = &state.execution_info().transition_history;
+                if check_staleness(history, &transition).is_ok() {
+                    tracing::info!(run_id = %key.run_id, incoming = transition.transition_count, current = history.last().map(|t|t.transition_count), "ignored covered standalone transition");
+                    lease.release()?;
+                    return pointer.release();
+                }
+                let base = incremental.ok_or(Error::NotPorted("standalone snapshot replacement"))?;
+                if ns.active_cluster_name() != source || ns.failover_version() != transition.namespace_failover_version
+                    || check_staleness(history, &base).is_err()
+                    || history.iter().any(|t|check_staleness(&info.transition_history,t).is_err())
+                    || !state.is_running() {
+                    return Err(Error::NotPorted("standalone mutation gap or fork"));
+                }
+                state.import_standalone(snapshot, true)?;
+                lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Passive, None, WriteEffects::default()).await?.release()?;
                 return pointer.release();
             }
             Ok(_) => return Err(Error::NotPorted("standalone current run conflict")),
             Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
             Err(err) => return Err(err),
         }
+        if incremental.is_some(){return Err(Error::NotPorted("standalone mutation without local base"))}
         if ns.active_cluster_name() != source
             || ns.failover_version() != transition.namespace_failover_version
         {
@@ -154,7 +163,7 @@ impl WorkflowApi {
             &key.run_id,
             shard.now(),
         );
-        state.import_standalone(snapshot)?;
+        state.import_standalone(snapshot, false)?;
         let mut lease = self.cache.acquire(key, archetype(), Priority::High).await?;
         lease.install(state)?;
         let write = Write::Create {
