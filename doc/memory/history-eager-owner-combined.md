@@ -24,3 +24,19 @@ isolated PostgreSQL services. No separate per-selector trigger is necessary.
 Each selector requires Go→Go in `go.trace` and Rust→Go then Go→Rust in
 `rust.trace`, with pinned Go peers. Isolated passes are not a combined
 result. No Rust→Rust or strict PEERS coverage claim.
+
+## Combined verification
+
+Actions `52179871853` passed at `3818417dbe90c0c2d6dbc32810badc029222bb9d`
+with pinned Go `6f1263af4e13f70502187053004d4680d582e043`. All nine markers
+were confirmed: each row below passed Go→Go, Rust→Go and Go→Rust.
+
+| Selector | Job | Artifact ID |
+| --- | --- | --- |
+| `history_eager_owner` | `161354503223` | `18003923566` |
+| `history_eager_heartbeat_cancel` | `161354502980` | `18002974459` |
+| `history_eager_heartbeat_retry` | `161354503240` | `18004503425` |
+
+Pick `3818417db` once on the prerequisite runtime, followed by the evidence
+note. Do not stack it on the individual selectors. The run tested this
+fixture on `ff79cb84c`, not the merged M2 or mixed-grant tree.
