@@ -19,9 +19,28 @@ source = root / 'go/service/worker/workerdeployment/client.go'
 text = replace(source.read_text(), 'import (', 'import (\n    "os"')
 text = replace(text, '_, err := d.historyClient.SignalWorkflowExecution(ctx, signalRequest)', '''
     if dir := os.Getenv("HISTORY_FAULT_DIR"); dir != "" && workflowID == "temporal-sys-worker-deployment-version:fleet:member" {
+        if revisionNumber == 23 {
+            var cancel context.CancelFunc
+            ctx, cancel = context.WithTimeout(ctx, 750*time.Millisecond)
+            defer cancel()
+        }
+        if revisionNumber == 24 {
+            var cancel context.CancelFunc
+            ctx, cancel = context.WithCancel(ctx)
+            defer cancel()
+            timer := time.AfterFunc(750*time.Millisecond, cancel)
+            defer timer.Stop()
+        }
         defer func() {
-            result := "ok"
-            if retErr != nil { result = "error" }
+            result := "OK"
+            if retErr != nil {
+                result = serviceerror.ToStatus(retErr).Code().String()
+                if errors.Is(retErr, context.DeadlineExceeded) { result = "DeadlineExceeded" }
+                if errors.Is(retErr, context.Canceled) { result = "Canceled" }
+                if revisionNumber == 24 && ctx.Err() == context.Canceled && result == "Canceled" {
+                    result = "CallerCanceled"
+                }
+            }
             file, err := os.OpenFile(dir + "/sender.txt", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
             if err != nil { panic(err) }
             defer file.Close()
@@ -53,11 +72,26 @@ text = replace(rust.read_text(), '''match history
                 .signal_workflow_execution(Request::new(request))
                 .await
             {''', '''let fault = fault_directory(&key.1);
-            let result = history.signal_workflow_execution(Request::new(request)).await;
-            let success = result.is_ok();
+            let mut request = Request::new(request);
+            if fault.is_some() && revision == 23 {
+                request.set_timeout(std::time::Duration::from_millis(750));
+            }
+            let send = history.signal_workflow_execution(request);
+            let result = if let Some(dir) = &fault && revision == 24 {
+                match tokio::time::timeout(std::time::Duration::from_millis(750), send).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        fault_receipt(dir, revision, "CallerCanceled");
+                        return;
+                    }
+                }
+            } else {
+                send.await
+            };
+            let outcome = fault_outcome(&result);
             match result {''')
 text = replace(text, '        });\n    }\n}', '''            if let Some(dir) = fault {
-                fault_receipt(&dir, revision, success);
+                fault_receipt(&dir, revision, outcome);
             }
         });
     }

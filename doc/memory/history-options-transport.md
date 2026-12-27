@@ -1,6 +1,19 @@
 # History reactivation under transport failure
 
-## Production-client retries (current probe)
+## Terminal statuses and caller cutoffs
+
+Verified `8cbbf91c..903af8dd`: one commit adding 16 lines only to `doc/memory/history-options-transport.md`. Isolated follow-up `t3/history-options-client-status` changes only the eval, disposable overlay and workflow, not the production client.
+
+Actions run `52070421538`, job `161003741888`, passed at `f56a372e722203dc19b6d0c00cd6b6b8a226bb9a` against pinned Go `6f1263af` on 2026-12-27. Artifact `17961105617`, SHA-256 `541701444ff1c252acfeb515e7fcac842747f43bbc90dcf101ce54ec66a7c7b1` (three days). The consolidated job compared 16 normal and 34 fault-mode option calls per implementation. The earlier six wire attempts below remain part of the fault run. Seven more attempts each consumed exactly one production-client call with no automatic retry:
+
+- Revisions 19–22: the peer returned InvalidArgument, PermissionDenied, Canceled and DeadlineExceeded. Both senders reported the corresponding status; none reached the receiver.
+- Revision 23: the disposable sender imposed a 750 ms deadline. The proxy observed a short wire deadline, withheld forwarding and saw the call end. Both clients returned DeadlineExceeded.
+- Revision 24: the proxy forwarded to real History and withheld the reply after commit. At 750 ms the Go sender canceled its context and the Rust caller dropped the pending future. The proxy required cancellation within three seconds. `CallerCanceled` describes that caller action, not a fabricated Rust gRPC return status. Both receivers retained exactly one event.
+- Revision 25: a subsequent send succeeded normally. Across six readbacks, 13 pins persisted and only revisions 17, 18, 24 and 25 were delivered. Replaying all four IDs never added events. Rust restart and Go takeover verified PIDs `22098 → 22207 → 22248`.
+
+These are injected caller lifetimes on the asynchronous reactivation call, not cancellation propagation from the public workflow-options request. No production change was needed.
+
+## Production-client retries (initial probe)
 
 Go `common/resource/fx.go` wraps the History client injected into the deployment signaler in `NewRetryableClient`. Rust's `shared.clients.history()` is metered and routed but not retrying. The History host now wraps only the version reactivation client in `Retryable` using `policies::history_client` and `ServiceError::is_client_transient`, including the dynamic system-resource-exhaustion policy. This also covers the shared reset signaler.
 

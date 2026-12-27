@@ -12,8 +12,33 @@ import (
 	"github.com/google/uuid"
 	history "go.temporal.io/server/api/historyservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
+
+type drainedPin struct {
+	revision  int64
+	delivered bool
+	attempts  int
+	outcome   string
+}
+
+var faultPins = []drainedPin{
+	{17, false, 2, "Unavailable"},
+	{17, true, 2, "OK"},
+	{17, false, 0, ""},
+	{16, false, 0, ""},
+	{18, true, 2, "OK"},
+	{18, false, 0, ""},
+	{19, false, 1, "InvalidArgument"},
+	{20, false, 1, "PermissionDenied"},
+	{21, false, 1, "Canceled"},
+	{22, false, 1, "DeadlineExceeded"},
+	{23, false, 1, "DeadlineExceeded"},
+	{24, true, 1, "CallerCanceled"},
+	{25, true, 1, "OK"},
+}
 
 type signalProxy struct {
 	history.UnimplementedHistoryServiceServer
@@ -38,24 +63,55 @@ func (proxy *signalProxy) SignalWorkflowExecution(ctx context.Context, request *
 	proxy.mu.Lock()
 	defer proxy.mu.Unlock()
 	proxy.attempts++
-	revision := 17
-	if proxy.attempts > 4 {
-		revision = 18
+	remaining := proxy.attempts
+	var revision int64
+	for _, pin := range faultPins {
+		remaining -= pin.attempts
+		if remaining <= 0 {
+			revision = pin.revision
+			break
+		}
 	}
 	want := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision))).String()
 	signal := request.GetSignalRequest()
-	if proxy.attempts > 6 || request.GetNamespaceId() != proxy.namespace || signal.GetWorkflowExecution().GetWorkflowId() != "temporal-sys-worker-deployment-version:fleet:member" || signal.GetRequestId() != want || signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
+	if revision == 0 || request.GetNamespaceId() != proxy.namespace || signal.GetWorkflowExecution().GetWorkflowId() != "temporal-sys-worker-deployment-version:fleet:member" || signal.GetRequestId() != want || signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
 		proxy.failure = fmt.Errorf("unexpected outbound attempt %d: %v", proxy.attempts, request)
 		return nil, proxy.failure
 	}
+	if revision >= 19 && revision <= 22 {
+		code := []codes.Code{codes.InvalidArgument, codes.PermissionDenied, codes.Canceled, codes.DeadlineExceeded}[revision-19]
+		fmt.Printf("TRANSPORT attempt=%d revision=%d status=%s\n", proxy.attempts, revision, code)
+		return nil, status.Error(code, "terminal reactivation probe")
+	}
 	var response *history.SignalWorkflowExecutionResponse
-	forward := proxy.attempts == 3 || proxy.attempts == 4 || proxy.attempts == 6
-	drop := proxy.attempts != 4 && proxy.attempts != 6
+	forward := proxy.attempts == 3 || proxy.attempts == 4 || proxy.attempts == 6 || revision >= 24
+	drop := proxy.attempts <= 3 || proxy.attempts == 5
 	if forward {
 		var err error
 		response, err = proxy.client.SignalWorkflowExecution(ctx, request)
 		if err != nil {
 			proxy.failure = fmt.Errorf("forward %d: %w", proxy.attempts, err)
+			return nil, proxy.failure
+		}
+	}
+	if revision == 23 || revision == 24 {
+		if revision == 23 {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > time.Second {
+				proxy.failure = fmt.Errorf("client did not propagate the short deadline: %v", deadline)
+				return nil, proxy.failure
+			}
+		}
+		select {
+		case <-ctx.Done():
+			if revision == 24 && ctx.Err() != context.Canceled {
+				proxy.failure = fmt.Errorf("expected caller cancellation, got %v", ctx.Err())
+				return nil, proxy.failure
+			}
+			fmt.Printf("TRANSPORT attempt=%d revision=%d forwarded=%t caller-stopped=true\n", proxy.attempts, revision, response != nil)
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-time.After(3 * time.Second):
+			proxy.failure = fmt.Errorf("revision %d: client did not stop the call", revision)
 			return nil, proxy.failure
 		}
 	}
@@ -108,11 +164,13 @@ func startSignalProxy(ctx context.Context, namespace string) (*signalProxy, func
 }
 
 func (proxy *signalProxy) verify(ctx context.Context, index int) error {
-	receipts := []string{"17 error\n", "17 ok\n", "18 ok\n"}
-	count := []int{1, 2, 2, 2, 3, 3}[index]
+	count := 0
 	want := ""
-	for _, receipt := range receipts[:count] {
-		want += receipt
+	for _, pin := range faultPins[:index+1] {
+		count += pin.attempts
+		if pin.attempts > 0 {
+			want += fmt.Sprintf("%d %s\n", pin.revision, pin.outcome)
+		}
 	}
 	return eventually(ctx, 10*time.Second, func() error {
 		proxy.mu.Lock()
@@ -121,7 +179,7 @@ func (proxy *signalProxy) verify(ctx context.Context, index int) error {
 			return proxy.failure
 		}
 		actual, err := os.ReadFile(filepath.Join(os.Getenv("HISTORY_PEERS"), "sender.txt"))
-		if err != nil || string(actual) != want || proxy.attempts != 2*count {
+		if err != nil || string(actual) != want || proxy.attempts != count {
 			return fmt.Errorf("pin %d: %d sends, receipts %q, want %q: %v", index, proxy.attempts, actual, want, err)
 		}
 		return nil

@@ -1,7 +1,7 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries, t3/history-options-client-status, wip/m2-history-settings]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
@@ -77,10 +77,11 @@ jobs:
             dir="$RESULTS/history-peers/$side"
             extra=8
             if [ "$OPTIONS_TRANSPORT" = true ]; then
-              extra=12
+              extra=26
               grep '^TRANSPORT ' "$RESULTS/$side.log" > "$dir/transport.txt"
-              test "$(wc -l < "$dir/transport.txt")" = 6
-              diff -u <(printf '17 error\n17 ok\n18 ok\n') "$dir/sender.txt"
+              test "$(wc -l < "$dir/transport.txt")" = 13
+              cat "$dir/sender.txt"
+              diff -u <(printf '17 Unavailable\n17 OK\n18 OK\n19 InvalidArgument\n20 PermissionDenied\n21 Canceled\n22 DeadlineExceeded\n23 DeadlineExceeded\n24 CallerCanceled\n25 OK\n') "$dir/sender.txt"
             fi
             jq -se --argjson extra "$extra" 'map(.code)==(["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] + [range($extra) | "OK"]) and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
             grep -E '^(OPTIONS|REACTIVATION) ' "$RESULTS/$side.log" > "$dir/readback.txt"
@@ -90,6 +91,7 @@ jobs:
           ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
           if [ "$OPTIONS_TRANSPORT" = true ]; then
             diff -u "$RESULTS/history-peers/"{go,rust}/transport.txt
+            diff -u "$RESULTS/history-peers/"{go,rust}/sender.txt
           fi
           for file in direct.jsonl readback.txt; do
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
