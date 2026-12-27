@@ -329,6 +329,10 @@ impl MutableState {
                 ActivityExecutionStatus::Canceled,
                 PendingActivityState::Unspecified,
             ),
+            Phase::Terminated => (
+                ActivityExecutionStatus::Terminated,
+                PendingActivityState::Unspecified,
+            ),
             _ => return Err(Error::NotPorted("unsupported standalone activity status")),
         };
         Ok(ActivityExecutionInfo {
@@ -361,7 +365,7 @@ impl MutableState {
 
     pub(crate) fn standalone_outcome(&self) -> Result<Option<ActivityExecutionOutcome>> {
         use a::activity_outcome::Variant;
-        if self.is_running() {
+        if self.is_running() || self.execution_state.state() == State::Zombie {
             return Ok(None);
         }
         let outcome: a::ActivityOutcome = self.activity_data("Outcome")?;
@@ -382,6 +386,26 @@ impl MutableState {
             value: Some(value),
             retry_state: outcome.retry_state,
         }))
+    }
+
+    pub(crate) fn terminate_standalone_conflict(&mut self, version: i64) -> Result<()> {
+        use a::activity_outcome::{Failed, Variant};
+        use temporal_proto::temporal::api::failure::v1::TerminatedFailureInfo;
+        self.update_current_version(version, true)?;
+        let mut root: a::ActivityState = self.activity_data("")?;
+        root.status = Phase::Terminated as i32;
+        root.terminate_state = Some(a::ActivityTerminateState {request_id: uuid::Uuid::new_v4().to_string()});
+        let failure = Failure {
+            message: "Terminate Workflow Due To Version Conflict.".into(),
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {identity:"history-service".into()})),
+            ..Default::default()
+        };
+        let outcome = a::ActivityOutcome {variant:Some(Variant::Failed(Failed{failure:Some(failure)})),..Default::default()};
+        self.activity_node("",Some(archetype()),&root);
+        self.activity_node("Outcome",None,&outcome);
+        self.update_state_status(State::Completed, Status::Terminated)?;
+        self.execution_info.close_time=Some(to_proto_timestamp(self.now()));
+        Ok(())
     }
 
     pub(crate) fn apply_standalone(

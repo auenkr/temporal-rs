@@ -301,6 +301,8 @@ pub enum Write {
     /// Close the locked run and install its successor under one current-run CAS.
     ContinueAsNew(Box<MutableState>),
     Replace(Box<Lease>),
+    /// Terminate the local loser actively and install the replicated winner passively.
+    ReplaceWithReplica(Box<Lease>),
 }
 
 impl Lease {
@@ -352,9 +354,14 @@ impl Lease {
                     .await?
             }
             mut update => {
+                let successor_policy = if matches!(update, Write::ReplaceWithReplica(_)) {
+                    TransactionPolicy::Passive
+                } else {
+                    policy
+                };
                 let successor = match &mut update {
                     Write::ContinueAsNew(next) => Some(next.as_mut()),
-                    Write::Replace(lease) => Some(lease.state().expect("installed successor")),
+                    Write::Replace(lease) | Write::ReplaceWithReplica(lease) => Some(lease.state().expect("installed successor")),
                     _ => None,
                 };
                 let (mode, next, next_events) = match successor {
@@ -371,7 +378,7 @@ impl Lease {
                             return Err(Error::internal("invalid workflow continuation"));
                         }
                         let (snapshot, events) =
-                            next.close_transaction_as_snapshot(policy, principal)?;
+                            next.close_transaction_as_snapshot(successor_policy, principal)?;
                         (UpdateWorkflowMode::UpdateCurrent, Some(snapshot), events)
                     }
                     None => match update {
@@ -394,7 +401,7 @@ impl Lease {
                         new_workflow_events: next_events,
                     })
                     .await?;
-                if let Write::Replace(mut lease) = update {
+                if let Write::Replace(mut lease) | Write::ReplaceWithReplica(mut lease) = update {
                     let written = result
                         .new
                         .ok_or_else(|| Error::internal("missing successor write"))?;
