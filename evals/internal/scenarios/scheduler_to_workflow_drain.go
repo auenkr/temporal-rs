@@ -270,6 +270,13 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		}
 		fmt.Printf("backoff before replacement run=%s target=%s now=%s due=%s\n", terminal, heldRun, time.Now().UTC(), due)
 		if os.Getenv("SCHEDULER_BACKOFF_OVERDUE") == "true" {
+			// Straddle the persisted deadline without a long outage for V1's
+			// independent WatchWorkflow activity and its heartbeat RPCs.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(due.Add(-3 * time.Second))):
+			}
 			if err := env.Cluster.StopService("history"); err != nil {
 				return err
 			}
@@ -280,7 +287,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Until(due.Add(5 * time.Second))):
+			case <-time.After(time.Until(due.Add(time.Second))):
 			}
 			// Inspect PostgreSQL before a new owner can consume the overdue timer.
 			if err := checkPending(ctx); err != nil {
