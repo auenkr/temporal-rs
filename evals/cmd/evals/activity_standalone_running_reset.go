@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivityExecutionRequest, first *wf.PollActivityTaskQueueResponse, desc *wf.DescribeActivityExecutionRequest, clear bool) error {
+func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivityExecutionRequest, first *wf.PollActivityTaskQueueResponse, desc *wf.DescribeActivityExecutionRequest, clear, success bool) error {
 	client := cell.workflow
 	db := &workerCluster{restoreCluster: cell}
 	run := uuid.MustParse(first.ActivityRunId)
@@ -31,11 +31,22 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		}
 		return nil
 	}
+	var checkpoint time.Time
+	result := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("worker complete")}}
 	check := func(call context.Context, details *common.Payloads, count int64, state enums.PendingActivityState) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
-		if err != nil || info.GetRunState() != state || info.GetAttempt() != 1 || info.GetTotalHeartbeatCount() != count || !proto.Equal(info.GetHeartbeatDetails(), details) || (info.GetLastHeartbeatTime() == nil) != (details == nil) || resp.GetOutcome() != nil {
+		if err != nil || info.GetRunState() != state || info.GetAttempt() != 1 || info.GetTotalHeartbeatCount() != count || !proto.Equal(info.GetHeartbeatDetails(), details) || (info.GetLastHeartbeatTime() == nil) != (details == nil) {
 			return fmt.Errorf("reset heartbeat describe %v: %v", resp, err)
+		}
+		if state == enums.PENDING_ACTIVITY_STATE_UNSPECIFIED {
+			if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetCloseTime() == nil || !proto.Equal(resp.GetOutcome().GetResult(), result) || !info.GetLastHeartbeatTime().AsTime().Equal(checkpoint) {
+				return fmt.Errorf("reset success lost result or checkpoint: %v", resp)
+			}
+		} else if resp.GetOutcome() != nil {
+			return fmt.Errorf("premature reset outcome: %v", resp)
+		} else if count == 2 && state == enums.PENDING_ACTIVITY_STATE_STARTED {
+			checkpoint = info.GetLastHeartbeatTime().AsTime()
 		}
 		row, err := db.sql(call, fmt.Sprintf(`SELECT encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('LastHeartbeat','UTF8')`, run[:]))
 		if err != nil {
@@ -96,6 +107,34 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if err := quietRetry(ctx, client, poll, 3*time.Second); err != nil {
 		return err
 	}
+	if success {
+		complete := &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, TaskToken: first.TaskToken, Identity: req.Identity, Result: result}
+		if _, err := client.RespondActivityTaskCompleted(ctx, complete); err != nil {
+			return fmt.Errorf("complete during pending reset: %w", err)
+		}
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_UNSPECIFIED); err != nil {
+			return err
+		}
+		rows, err := standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		if _, err := client.RespondActivityTaskCompleted(ctx, complete); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
+			return fmt.Errorf("completed token replay: %v", err)
+		}
+		if err := quietRetry(ctx, client, poll, req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second); err != nil {
+			return err
+		}
+		if err := check(ctx, latest, 2, enums.PENDING_ACTIVITY_STATE_UNSPECIFIED); err != nil {
+			return err
+		}
+		after, err := standaloneRows(ctx, "global_active", run)
+		if err != nil || rows != after {
+			return fmt.Errorf("completed reset mutated: %v", err)
+		}
+		fmt.Printf("pending reset clear=%t original worker completed checkpoint=%s no duplicate through %s\n", clear, checkpoint, time.Now())
+		return nil
+	}
 	cause := &failure.Failure{Message: "yield reset", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Yield"}}}
 	yield := &wf.RespondActivityTaskFailedRequest{Namespace: req.Namespace, TaskToken: first.TaskToken, Identity: req.Identity, Failure: cause}
 	before := time.Now()
@@ -137,7 +176,6 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if err != nil || rows != after {
 		return fmt.Errorf("replacement mutated: %v", err)
 	}
-	result := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("replacement complete")}}
 	if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, TaskToken: fresh.TaskToken, Identity: req.Identity, Result: result}); err != nil {
 		return err
 	}
