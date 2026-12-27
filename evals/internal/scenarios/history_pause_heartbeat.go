@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,7 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	history "go.temporal.io/server/api/historyservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/service/history/consts"
 	"google.golang.org/grpc"
@@ -28,8 +30,9 @@ import (
 
 type pausedRetry struct {
 	pausedWorkflow
-	api   ws.WorkflowServiceClient
-	token []byte
+	api        ws.WorkflowServiceClient
+	token      []byte
+	retryStamp int32
 }
 
 func HistoryPauseHeartbeat(original string) Scenario {
@@ -149,6 +152,17 @@ func (probe *pausedRetry) pauseRunning(ctx context.Context) error {
 			}
 		}
 	}
+	before, err := probe.persistedActivity(ctx)
+	if err != nil {
+		return err
+	}
+	if before.GetAttempt() != 1 || !before.GetPaused() || before.GetStartedEventId() == common.EmptyEventID {
+		return fmt.Errorf("expected paused running first attempt: %v", before)
+	}
+	probe.retryStamp = before.GetStamp()
+	if os.Getenv("EVALS_RETRY_STAMP") == "true" {
+		probe.retryStamp++
+	}
 	_, err = probe.api.RespondActivityTaskFailed(ctx, &ws.RespondActivityTaskFailedRequest{
 		Namespace: probe.env.Namespace, Identity: "eval", TaskToken: probe.token, LastHeartbeatDetails: progressPayload("last"),
 		Failure: &failurepb.Failure{Message: "retry while paused", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
@@ -161,21 +175,38 @@ func (probe *pausedRetry) pauseRunning(ctx context.Context) error {
 	return probe.checkRetry(ctx, true, progressPayload("last"))
 }
 
-func (probe pausedRetry) checkRetry(ctx context.Context, paused bool, details *commonpb.Payloads) error {
+func (probe pausedRetry) persistedActivity(ctx context.Context) (*persistence.ActivityInfo, error) {
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer conn.Close()
 	state, err := history.NewHistoryServiceClient(conn).DescribeMutableState(ctx, &history.DescribeMutableStateRequest{
 		NamespaceId: probe.namespaceID, Execution: probe.execution(probe.runID),
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	activities := state.GetDatabaseMutableState().GetActivityInfos()
-	activity := activities[5]
-	if len(activities) != 1 || activity.GetActivityId() != "a" || activity.GetAttempt() != 2 || activity.GetPaused() != paused || (activity.GetPauseInfo() != nil) != paused || !proto.Equal(activity.GetLastHeartbeatDetails(), details) || (activity.GetLastHeartbeatUpdateTime() != nil) != (details != nil) {
+	if len(activities) > 1 || (len(activities) == 1 && activities[5].GetActivityId() != "a") {
+		return nil, fmt.Errorf("unexpected activities: %v", activities)
+	}
+	return activities[5], nil
+}
+
+func (probe pausedRetry) checkRetry(ctx context.Context, paused bool, details *commonpb.Payloads) error {
+	activity, err := probe.persistedActivity(ctx)
+	if err != nil {
+		return err
+	}
+	wantStamp := probe.retryStamp
+	if !paused {
+		wantStamp++
+	}
+	if activity.GetStamp() != wantStamp {
+		return fmt.Errorf("retry paused=%t stamp=%d, want %d", paused, activity.GetStamp(), wantStamp)
+	}
+	if activity.GetAttempt() != 2 || activity.GetPaused() != paused || (activity.GetPauseInfo() != nil) != paused || !proto.Equal(activity.GetLastHeartbeatDetails(), details) || (activity.GetLastHeartbeatUpdateTime() != nil) != (details != nil) {
 		return fmt.Errorf("unexpected persisted retry: %v", activity)
 	}
 	if paused && (activity.GetStartedEventId() != common.EmptyEventID || activity.GetStartedTime() != nil || activity.GetStartedClock() != nil || activity.GetRequestId() != "" || activity.GetPauseInfo().GetRequestId() != "retry" || activity.GetRetryLastFailure().GetMessage() != "retry while paused") {
@@ -184,8 +215,33 @@ func (probe pausedRetry) checkRetry(ctx context.Context, paused bool, details *c
 	return nil
 }
 
+func (probe pausedRetry) rejectLate(ctx context.Context, stage string, token []byte, completed bool) error {
+	before, err := probe.persistedActivity(ctx)
+	if err != nil {
+		return err
+	}
+	if (before == nil) != completed {
+		return fmt.Errorf("%s: unexpected activity before heartbeat: %v", stage, before)
+	}
+	late := probe.progress(ctx, token, "late-"+stage, false)
+	if late == nil || !proto.Equal(status.Convert(late).Proto(), serviceerror.ToStatus(consts.ErrActivityTaskNotFound).Proto()) {
+		return fmt.Errorf("%s: late heartbeat: %v", stage, late)
+	}
+	after, err := probe.persistedActivity(ctx)
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(before, after) {
+		return fmt.Errorf("%s: rejected heartbeat changed activity: %v -> %v", stage, before, after)
+	}
+	return nil
+}
+
 func (probe pausedRetry) resumeRetry(ctx context.Context, reset bool) error {
 	if err := probe.checkRetry(ctx, true, progressPayload("last")); err != nil {
+		return err
+	}
+	if err := probe.rejectLate(ctx, "paused-retry", probe.token, false); err != nil {
 		return err
 	}
 	if err := probe.unpause(ctx, reset); err != nil {
@@ -209,9 +265,8 @@ func (probe pausedRetry) resumeRetry(ctx context.Context, reset bool) error {
 	if task.GetActivityId() != "a" || task.GetAttempt() != 2 || len(task.GetTaskToken()) == 0 || !proto.Equal(task.GetHeartbeatDetails(), want) {
 		return fmt.Errorf("unexpected retry delivery: %v", task)
 	}
-	stale := probe.progress(ctx, probe.token, "stale", false)
-	if !proto.Equal(status.Convert(stale).Proto(), serviceerror.ToStatus(consts.ErrActivityTaskNotFound).Proto()) {
-		return fmt.Errorf("old attempt heartbeat: %v", stale)
+	if err := probe.rejectLate(ctx, "delivered", probe.token, false); err != nil {
+		return err
 	}
 	if err := probe.checkRetry(ctx, false, want); err != nil {
 		return err
@@ -222,6 +277,12 @@ func (probe pausedRetry) resumeRetry(ctx context.Context, reset bool) error {
 	if err := probe.checkRetry(ctx, false, progressPayload("accepted")); err != nil {
 		return err
 	}
+	if err := probe.rejectLate(ctx, "new-progress", probe.token, false); err != nil {
+		return err
+	}
 	_, err = probe.api.RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{Namespace: probe.env.Namespace, TaskToken: task.GetTaskToken(), Identity: "eval"})
-	return err
+	if err != nil {
+		return err
+	}
+	return probe.rejectLate(ctx, "completed", task.GetTaskToken(), true)
 }

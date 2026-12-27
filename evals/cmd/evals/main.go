@@ -700,6 +700,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "history_pause_heartbeat" && os.Getenv("EVALS_RETRY_STAMP") == "true" {
+		dynamicConfig, err = filepath.Abs("config/activity-retry-stamp.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
 	}
