@@ -199,6 +199,8 @@ func checkSyncRetry(ctx context.Context, r *hs.SyncActivityRequest) error {
 		return err
 	}
 	count := 0
+	// Both shard key generators advance by one tick before truncating.
+	wantTime := timestamppb.New(r.ScheduledTime.AsTime().Add(time.Millisecond).Truncate(time.Millisecond))
 	for _, row := range strings.Fields(rows) {
 		data, err := hex.DecodeString(row)
 		if err != nil {
@@ -211,7 +213,7 @@ func checkSyncRetry(ctx context.Context, r *hs.SyncActivityRequest) error {
 		if timer.TaskType != serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER {
 			continue
 		}
-		if timer.NamespaceId != r.NamespaceId || timer.WorkflowId != r.WorkflowId || timer.RunId != r.RunId || timer.EventId != r.ScheduledEventId || timer.Version != r.Version || timer.ScheduleAttempt != r.Attempt || timer.Stamp != r.Stamp || !proto.Equal(timer.VisibilityTime, r.ScheduledTime) {
+		if timer.NamespaceId != r.NamespaceId || timer.WorkflowId != r.WorkflowId || timer.RunId != r.RunId || timer.EventId != r.ScheduledEventId || timer.Version != r.Version || timer.ScheduleAttempt != r.Attempt || timer.Stamp != r.Stamp || !proto.Equal(timer.VisibilityTime, wantTime) {
 			return fmt.Errorf("unexpected persisted retry timer: %v", &timer)
 		}
 		count++
