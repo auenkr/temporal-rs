@@ -54,3 +54,37 @@ and the same two-event history. A new termination produced exactly three
 matching events with redirection disabled. No relay or manual application.
 This is graceful restart around a pending task, not a receiver crash between
 applying a task and sending its acknowledgement. No SyncActivity coverage.
+
+## Abrupt receiver loss during insert and before source acknowledgement
+
+`t3/codex-history-native-crash` from `bc433ed46`, tested
+`9fa7e97317eb04a0022927f4279b934ddb75efba`. Actions `52049204643`
+passed `namespace-smoke.yml global_restore=true history_case=native_crash`.
+Earlier `52048500754` failed to compile the disposable Go callback; it did
+not reach either crash. The Go pin is unchanged. Both jobs use the same
+build overlay on the active Go Frontend and a dedicated standby History
+process. No harness relay, manual apply, synthetic ack or production edits.
+
+| Standby | Job | Task | SIGKILL during insert | SIGKILL after commit |
+| --- | --- | ---: | ---: | ---: |
+| Go | 160935980359 | 1048581 | PID 13573 | PID 13666 |
+| Rust | 160935980517 | 1048579 | PID 14269 | PID 14383 |
+
+1. An AFTER INSERT trigger on the test workflow acquired a transaction
+   advisory lock and slept. After observing the lock, kill standby History,
+   terminate the paused PostgreSQL backend and remove the trigger. Neither
+   database exposed a committed standby execution. Source next stayed 1048576.
+2. Restart only History. The source Frontend observed and dropped the
+   receiver's 1048584 acknowledgement before forwarding it to source History.
+   Kill History again. Both standby databases now contained one execution
+   with next_event_id=3; source next remained 1048576. This simulates lost
+   acknowledgement after commit, not a kill before receiver-side send.
+3. Release the gate and restart History. Both jobs recorded the same run
+   and task ID three times within each job, then persisted next=1048584.
+   A subsequent termination yielded one execution at next_event_id=4 and
+   protobuf-equal three-event local histories with redirection disabled.
+
+Immediate checkpoint writes and one-task batches isolate these crash cuts
+from the default timer comparison above. Coverage is HistoryV2, not DLQ,
+SyncActivity, database failure or simultaneous source process loss. Preserve
+the independent LEGACY_DLQ_XDC History isolation gate when integrating.
