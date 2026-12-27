@@ -1,0 +1,13 @@
+# Concurrent reactivation and cold sender caches
+
+The sender's successful-revision cache is not an in-flight lock. Concurrent updates for different workflows can all issue signals before the first success is cached. After a History restart the cache is empty again. Correctness therefore depends on durable request-ID deduplication at the version workflow, not on a single outbound RPC.
+
+`history_reactivation_concurrent` seeds Go Matching with DRAINED `fleet:member` revision 77. Six distinct workflows pin concurrently. A loopback gRPC barrier holds all six real History sends before forwarding any, then releases them to the same History receiver. Every response must link to that receiver's actual run and the same signaled-event request ID. Only the connection-routing overlays are retained in the disposable build; no status faults, sender timeouts, or injected retries run here.
+
+Each fresh History process repeats the six-way race with new senders and the **same** receiver run and revision. Before each replay and after each wave, verify every persisted pin, exactly one stored request ID, signal count one, and one attributed `reactivate-version` event. Compare the sorted direct RPC traces and ordered readbacks. Sorting removes only concurrent completion order. This tests sequential host replacement, not simultaneous independent History hosts or mixed-revision ordering.
+
+## Actions evidence, 2026-12-27
+
+Isolated run `52072623287`, job `161010688953`, passed at `5f0c21798eca1a3e9c79372ec2d24d91f63b1245` against Go `6f1263af`. Only the concurrent workflow ran. Artifact `17961792531` (`history-reactivation-concurrent`, three days), SHA-256 `8fb40bc09f86724ed110298545fb651903f3d9608895ef478300b9f5b0b23447`.
+
+Go → Go → Go (PIDs 21171 → 21281 → 21362) and Rust → Rust → Go (21516 → 21605 → 21645) both produced 6, 12, 18 cumulative pins with one signal throughout. All 18 sends per side used `cda558b6-98d0-5e94-a5ff-839e04f17458`. No production change was needed.
