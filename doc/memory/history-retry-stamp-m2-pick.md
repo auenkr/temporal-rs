@@ -8,9 +8,10 @@ If M2 has other History settings edits, retain them and bind the global key
 once, clone its handle into the shard factory, then read it for state settings.
 
 Coordinator evidence: `52064991824` failed only the enabled Rust leg (paused
-stamp 1 instead of 2); four-pair rerun `52067240680` was still running at
-handoff. Wait for that result before promoting the isolated pick; it is not
-validation of the M2 SHA. Apply after the chosen M2 baseline and before the
+stamp 1 instead of 2); four-pair rerun `52067240680` passed at
+`2f4296fd06fca86c7d5cbf29b8d4e8bbb45e8d13` per coordinator. This validates
+the source change on that branch, not the isolated pick or M2 SHA.
+Apply after the chosen M2 baseline and before the
 next shared validation, retaining default and enabled controls. No extra run
 requested. Workflow pause `52065307340` passed independently at `23d75b81`;
 that does not cover activity retry stamp behavior.
