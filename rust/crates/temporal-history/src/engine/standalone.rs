@@ -344,8 +344,10 @@ impl WorkflowApi {
                     let (remote, cluster) = repair.ok_or_else(|| {
                         Error::unavailable("standalone repair still missing mutation base")
                     })?;
-                    return Box::pin(self.repair_standalone(source, remote, cluster, key, transition))
-                        .await;
+                    return Box::pin(
+                        self.repair_standalone(source, remote, cluster, key, transition),
+                    )
+                    .await;
                 }
                 return Ok(());
             }
