@@ -1,7 +1,7 @@
 name: History activity expiration precedence
 on:
   push:
-    branches: [t3/history-activity-expiration-paired]
+    branches: [t3/history-activity-expiration-paired, t3/history-activity-duration-update]
 permissions:
   contents: read
 jobs:
@@ -54,6 +54,10 @@ jobs:
       - name: Compare retry admission and unpolled expiration across Go takeover
         working-directory: evals
         run: bash scripts/history-activity-failure-limits.sh expiration
+      - name: Compare duration updates and persisted retry expiration
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-failure-limits.sh duration
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
