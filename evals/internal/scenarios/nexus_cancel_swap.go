@@ -140,6 +140,27 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if end.Version != replayed.Version+1 || end.transition.TransitionCount != replayed.transition.TransitionCount+1 {
 		return fmt.Errorf("completion versions %d->%d transitions %d->%d", replayed.Version, end.Version, replayed.transition.TransitionCount, end.transition.TransitionCount)
 	}
+	if started.Version != 3 || started.transition.TransitionCount != 2 {
+		return fmt.Errorf("unexpected initial version=%d transition=%d", started.Version, started.transition.TransitionCount)
+	}
+	for _, rid := range []string{run, ""} {
+		response, err := client.PollNexusOperation(ctx, &op.PollNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.PollNexusOperationExecutionRequest{
+			Namespace: env.Namespace, OperationId: id, RunId: rid, WaitStage: enums.NEXUS_OPERATION_WAIT_STAGE_CLOSED,
+		}})
+		result := response.GetFrontendResponse()
+		if err != nil || result.GetRunId() != run || result.GetWaitStage() != enums.NEXUS_OPERATION_WAIT_STAGE_CLOSED || !proto.Equal(result.GetFailure(), completion.GetFailure()) {
+			return fmt.Errorf("owner completion explicit=%t stage=%v: %v", rid != "", result.GetWaitStage(), err)
+		}
+	}
+	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	reload, err := historyConn(ctx, grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer reload.Close()
+	client = op.NewNexusOperationServiceClient(reload)
 	for _, rid := range []string{run, ""} {
 		response, err := client.DescribeNexusOperation(ctx, &op.DescribeNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
 			Namespace: env.Namespace, OperationId: id, RunId: rid, IncludeOutcome: true,
@@ -149,6 +170,10 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 		if err != nil || desc.GetRunId() != run || desc.GetInfo().GetStatus() != canceled || !proto.Equal(desc.GetFailure(), completion.GetFailure()) || info.GetAttempt() != 1 || info.GetState() != enums.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED || info.GetReason() != cancelReason {
 			return fmt.Errorf("terminal readback explicit=%t status=%v attempt=%d: %v", rid != "", desc.GetInfo().GetStatus(), info.GetAttempt(), err)
 		}
+	}
+	final, err := key.read(ctx)
+	if err != nil || final.raw != end.raw {
+		return fmt.Errorf("terminal row changed after Go reload: %v", err)
 	}
 	fmt.Printf("Nexus cancel swap %s->%s pid=%d->%d db=%d->%d->%d->%d transitions=%d->%d->%d->%d attempts=1 canceled\n", from, to, old, next, started.Version, accepted.Version, replayed.Version, end.Version, started.transition.TransitionCount, accepted.transition.TransitionCount, replayed.transition.TransitionCount, end.transition.TransitionCount)
 	return nil
