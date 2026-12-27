@@ -5,6 +5,9 @@ on:
       shard_admin:
         type: boolean
         default: false
+      inspection:
+        type: boolean
+        default: false
   push:
     branches: [t3/history-delete-records, t3/history-force-delete, wip/m2-hc-direct-*]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-delete.yml']
@@ -32,7 +35,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
-      EVALS_SCENARIO: ${{ inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
+      EVALS_SCENARIO: ${{ inputs.inspection && 'history_inspection' || inputs.shard_admin && 'history_shard_admin' || 'history_delete' }}
       DYNAMIC_CONFIG: config/matrix.yaml
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -92,10 +95,10 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
-      - if: always() && inputs.shard_admin
+      - if: always() && (inputs.shard_admin || inputs.inspection)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-shard-admin
+          name: ${{ inputs.inspection && 'history-inspection' || 'history-shard-admin' }}
           path: |
             results/*.json
             results/*.trace

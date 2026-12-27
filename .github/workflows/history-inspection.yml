@@ -1,0 +1,12 @@
+name: History inspection takeover
+on:
+  push:
+    branches: [t3/history-inspection-takeover]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      inspection: true
