@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	replication "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -98,7 +100,20 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		histories := state.ExecutionInfo.VersionHistories
 		fmt.Printf("stored %s branches=%d next=%d transitions=%v\n", run.RunId, len(histories.Histories), state.NextEventId, state.ExecutionInfo.TransitionHistory)
-		if len(histories.Histories) != count || state.NextEventId != 4 || state.ExecutionState.Status != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+		wantStatus := enums.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		switch want.Events[len(want.Events)-1].EventType {
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_FAILED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
+			if len(want.Events) != 3 {
+				return fmt.Errorf("unexpected termination length %d", len(want.Events))
+			}
+		default:
+			return fmt.Errorf("unexpected close event")
+		}
+		if len(histories.Histories) != count || state.NextEventId != int64(len(want.Events)+1) || state.ExecutionState.Status != wantStatus {
 			return fmt.Errorf("unexpected persisted state %v", histories)
 		}
 		got, err := fullLocalHistory(local, standby.workflow, name, run)
@@ -124,6 +139,35 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	if relay.stateReads.Load() != 1 {
 		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+	}
+	var takeover []func() error
+	for _, tasks := range []int{1, 2} {
+		for _, failed := range []bool{false, true} {
+			run, events, err := closedSnapshotRoot(local, active, name, ns, tasks, failed)
+			if err != nil {
+				return err
+			}
+			snapshot, err := read(ctx, source, run)
+			if err != nil {
+				return err
+			}
+			if _, err := read(ctx, target, run); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("root present before delivery: %v", err)
+			}
+			before := relay.stateReads.Load()
+			for range 2 {
+				if err := send(snapshot); err != nil {
+					return err
+				}
+				if err := verify(run, events, 1); err != nil {
+					return err
+				}
+				if relay.stateReads.Load() != before+1 {
+					return fmt.Errorf("unexpected remote reads for %s", run.RunId)
+				}
+			}
+			takeover = append(takeover, func() error { return verify(run, events, 1) })
+		}
 	}
 	fork, err := start()
 	if err != nil {
@@ -196,7 +240,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return err
 		}
 	}
-	if relay.stateReads.Load() != 2 {
+	if relay.stateReads.Load() != 2+int32(len(takeover)) {
 		return fmt.Errorf("expected one successful read per run: %d", relay.stateReads.Load())
 	}
 	if err := stopRestoreServer(standby.peers[0]); err != nil {
@@ -215,7 +259,62 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if err := verify(fork, winner, 2); err != nil {
 		return err
 	}
+	for _, check := range takeover {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	return verify(first, firstHistory, 1)
+}
+
+func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns string, tasks int, failed bool) (*common.WorkflowExecution, *history.History, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "closed-snapshot-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	result := &common.Payloads{Payloads: []*common.Payload{{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte(run.RunId)}}}
+	outcome := &command.Command{
+		CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+			CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
+		},
+	}
+	reason := &failure.Failure{Message: "snapshot failure " + run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{
+		ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Backfill", NonRetryable: true, Details: result},
+	}}
+	if failed {
+		outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
+			FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
+		}}
+	}
+	for index := range tasks {
+		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
+			return nil, nil, fmt.Errorf("poll root %s task %d: %v", run.RunId, index, err)
+		}
+		reply := &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken}
+		if index+1 == tasks {
+			reply.Commands = []*command.Command{outcome}
+		} else {
+			reply.ForceCreateNewWorkflowTask = true
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, reply); err != nil {
+			return nil, nil, err
+		}
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || len(events.GetEvents()) != 2+3*tasks {
+		return nil, nil, fmt.Errorf("root history length %d: %v", len(events.GetEvents()), err)
+	}
+	last := events.Events[len(events.Events)-1]
+	if failed && !proto.Equal(last.GetWorkflowExecutionFailedEventAttributes().GetFailure(), reason) || !failed && !proto.Equal(last.GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
+		return nil, nil, fmt.Errorf("unexpected outcome %v", last)
+	}
+	fmt.Printf("closed root %s status=%s tasks=%d events=%d\n", run.RunId, last.EventType, tasks, len(events.Events))
+	return run, events, nil
 }
 
 func snapshotRows(ctx context.Context, ns string, run *common.WorkflowExecution, histories *versions.VersionHistories, winner, prior *history.History) error {
