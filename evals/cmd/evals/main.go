@@ -626,6 +626,9 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		dynamicConfig, err = filepath.Abs("config/history-multi.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}

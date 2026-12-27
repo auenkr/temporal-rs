@@ -112,5 +112,11 @@ func historyMultiOperation(ctx context.Context, env *Env, client history.History
 	if err := env.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, 2); err != nil {
 		return err
 	}
-	return env.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED, 2)
+	if err := env.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED, 2); err != nil {
+		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		return multiContention(ctx, env, client, ns, req)
+	}
+	return nil
 }

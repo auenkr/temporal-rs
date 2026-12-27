@@ -1,0 +1,16 @@
+history.enableUpdateWithStartRetryOnClosedWorkflowAbort:
+  - value: false
+    constraints:
+      namespace: multi-no-retry
+history.enableUpdateWithStartRetryableErrorOnClosedWorkflowAbort:
+  - value: false
+    constraints:
+      namespace: multi-no-conversion
+history.workflowIdReuseMinimalInterval:
+  - value: 0s
+history.enableUpdateCallbacks:
+  - value: true
+callback.allowedAddresses:
+  - value:
+      - Pattern: "127.0.0.1:18988"
+        AllowInsecure: true
