@@ -39,19 +39,54 @@ pub(crate) fn archetype() -> u32 {
 }
 
 impl MutableState {
-    pub(crate) fn import_standalone(&mut self,snapshot:temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState)->Result<()>{
-        if snapshot.next_event_id!=self.next_event_id()||!snapshot.buffered_events.is_empty()||!snapshot.activity_infos.is_empty()||!snapshot.timer_infos.is_empty()||!snapshot.child_execution_infos.is_empty()||!snapshot.request_cancel_infos.is_empty()||!snapshot.signal_infos.is_empty()||!snapshot.signal_requested_ids.is_empty(){return Err(Error::NotPorted("non-eventless standalone snapshot"))}
-        let mut info=snapshot.execution_info.ok_or_else(||Error::invalid_argument("missing activity info"))?;
-        info.task_generation_shard_clock_timestamp=self.execution_info.task_generation_shard_clock_timestamp;
-        info.version_histories=self.execution_info.version_histories.clone();
-        self.execution_info=Stored::new(info);
-        self.execution_state=Stored::new(snapshot.execution_state.ok_or_else(||Error::invalid_argument("missing activity state"))?);
-        for (path,node) in snapshot.chasm_nodes{
-            self.chasm_updates.insert(path.clone());
-            self.chasm_nodes.insert(path,ChasmNode{metadata:Stored::new(node.metadata.ok_or_else(||Error::invalid_argument("missing node metadata"))?),data:node.data.map(TryInto::try_into).transpose()?});
+    pub(crate) fn import_standalone(
+        &mut self,
+        snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
+    ) -> Result<()> {
+        if snapshot.next_event_id != self.next_event_id()
+            || !snapshot.buffered_events.is_empty()
+            || !snapshot.activity_infos.is_empty()
+            || !snapshot.timer_infos.is_empty()
+            || !snapshot.child_execution_infos.is_empty()
+            || !snapshot.request_cancel_infos.is_empty()
+            || !snapshot.signal_infos.is_empty()
+            || !snapshot.signal_requested_ids.is_empty()
+        {
+            return Err(Error::NotPorted("non-eventless standalone snapshot"));
         }
-        let info=self.standalone_info(false)?;
-        if !self.is_running()||!info.eager_execution_accepted||info.run_state()!=PendingActivityState::Started||info.attempt!=1{return Err(Error::NotPorted("expected initial eager activity snapshot"))}
+        let mut info = snapshot
+            .execution_info
+            .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
+        info.task_generation_shard_clock_timestamp =
+            self.execution_info.task_generation_shard_clock_timestamp;
+        info.version_histories = self.execution_info.version_histories.clone();
+        self.execution_info = Stored::new(info);
+        self.execution_state = Stored::new(
+            snapshot
+                .execution_state
+                .ok_or_else(|| Error::invalid_argument("missing activity state"))?,
+        );
+        for (path, node) in snapshot.chasm_nodes {
+            self.chasm_updates.insert(path.clone());
+            self.chasm_nodes.insert(
+                path,
+                ChasmNode {
+                    metadata: Stored::new(
+                        node.metadata
+                            .ok_or_else(|| Error::invalid_argument("missing node metadata"))?,
+                    ),
+                    data: node.data.map(TryInto::try_into).transpose()?,
+                },
+            );
+        }
+        let info = self.standalone_info(false)?;
+        if !self.is_running()
+            || !info.eager_execution_accepted
+            || info.run_state() != PendingActivityState::Started
+            || info.attempt != 1
+        {
+            return Err(Error::NotPorted("expected initial eager activity snapshot"));
+        }
         Ok(())
     }
 
