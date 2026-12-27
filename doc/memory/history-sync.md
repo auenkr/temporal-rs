@@ -69,3 +69,16 @@ History sets the vector clock's clock field to the queue task ID. Go Matching pr
 Eleven of twelve jobs passed all original guards and attribution. The run remains red. Delayed repeat Rust jobs 160956088034, 160961115002 and 160962911310 each rejected the held token with FailedPrecondition naming the previous owner after Frontend promotion. All three stopped before the retry poll. These are missing observations, not timer wins. M2 owns the ownership barrier. No retries inside the fixture or deadline changes were added.
 
 Offsets measure History start relative to the unchanged source deadline. For Rust run 01a2b5c0-336a-7692-b8f6-780a316d9afe the standby transfer dispatched 30.926301325s early with stamp 0 and Matching recorded attempt 2 from that task 30.923220091s early. This directly attributes early execution on both implementations to transfers. With stamp 1 all four starts came from retry timers. This does not determine why the original transfer survived on a particular standby or establish a stable rate of early delivery. Keep the production policy unchanged.
+
+### Delayed traces with direct History ownership observation
+
+Actions 52058587718 passed four jobs at 8c7e71d6a73da89abb13c678e3a62bea7e15bf68. Select global_restore=true and history_case=activity_owner_trace. This separate control adapts M2 b07327c3a. The original activity_trace still goes straight from Frontend promotion to the database checks without the ownership probe. The new control signals a nonexistent workflow on each affected shard directly through both History services. Require the former owner's typed NamespaceNotActiveFailure naming the promoted cluster and NotFound from the new owner. Only the observation repeats. The original held completion remains single-shot, followed by the deliberate replay check. The 12s delay, 35s source deadline, heartbeat, stale token, duplicate polls and final history checks are unchanged.
+
+| Job | History | Shards | Ownership ready before deadline | Winning task at stamp 0 | Start offset | Delivery offset |
+| --- | --- | --- | --- | --- | --- | --- |
+| 160966083084 | Go | 4 | 21.966s | transfer 1048605 | -21.904s | -21.898s |
+| 160966082859 | Rust | 4, 1 | 20.921s | transfer 1048583 | -15.815s | -15.809s |
+| 160966083062 | Go repeat | 3, 4 | 21.966s | transfer 1048595 | -21.897s | -21.893s |
+| 160966083067 | Rust repeat | 3 | 20.958s | retry 1048596 | +7.679ms | +14.646ms |
+
+Before readiness, the first Rust probe in each job returned FailedPrecondition naming the old owner even though the old owner already named standby. The same probes returned NotFound about one second later. Go passed on the first observation per shard. The earlier three held-token failures in 52055446161 remain separate failed observations without attribution. This run used fresh workflows. It shows that waiting for ownership can permit single-shot completion while both transfer and timer outcomes remain possible. It cannot establish which task would have won in the three failed jobs or why a particular transfer survived.
