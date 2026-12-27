@@ -31,7 +31,19 @@ Candidate `1f28d85f7` prepares the validated callback in the terminal
 timeout transaction only when there is no successor. The close guard admits
 TimedOut only for internal scheduler callbacks. The invocation maps the
 terminal close event to the exact Go failure above. No test assertion,
-timer window or retry/cron successor handling changed. Candidate pending.
+timer window or retry/cron successor handling changed.
+
+Actions `52144091418` at `cc9950c35` passed `scheduler_to_workflow_drain`
+once per lane: pinned Go 71528.8 ms, mixed History 73445.7 ms. Both saw
+the standby registration before expiry, successful first-attempt delivery,
+the exact retained timeout and ordered two-target drain across handback.
+
+M2: after failed-blocker support `8b82591fc`, take Rust-only
+`1f28d85f744ee323e3354801741b76c73637f48f`. For the optional comparison
+port `01b954751` under `evals/` and the reusable workflow input and env in
+`.github/workflows/evals.yml`. Preserve the cancellation controls when
+merging the scenario switches. Omit the branch-specific caller and trigger
+commits `d2031ffe2` and `cc9950c35`.
 
 When combining with cancellation `493b82494`, retain both event mappings
 and allow Failed, Canceled and TimedOut for the internal destination only.
