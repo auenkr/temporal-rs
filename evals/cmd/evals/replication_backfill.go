@@ -101,6 +101,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
+	if r.outbound != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
+		req := new(adminservice.SyncWorkflowStateRequest)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
+		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
+			fmt.Printf("repair run=%s target=%d base=%v mutationBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, req.VersionedTransition, resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), err)
+		}
+		if err != nil {
+			return err
+		}
+		return down.SendMsg(resp)
+	}
 	if method == adminservice.AdminService_ReapplyEvents_FullMethodName {
 		req := new(adminservice.ReapplyEventsRequest)
 		if err := down.RecvMsg(req); err != nil {

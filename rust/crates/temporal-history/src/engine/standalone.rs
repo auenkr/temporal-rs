@@ -6,8 +6,48 @@ use temporal_persistence::{
 };
 use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::token::v1::Task;
+use temporal_proto::temporal::server::api::{adminservice::v1::SyncWorkflowStateRequest, persistence::v1::VersionedTransition, replication::v1 as rep};
 
 impl WorkflowApi {
+    /// Go may send a verification task after losing a stream even when the
+    /// original mutation never arrived. Never hold the run lease across RPC.
+    pub async fn verify_standalone_transition(
+        &self, source: &str, remote: &dyn temporal_client::AdminClient, target_cluster_id: i32,
+        verify: rep::VerifyVersionedTransitionTaskAttributes, expected: VersionedTransition,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::{check_staleness, StalenessError};
+        if verify.archetype_id != archetype() || !verify.new_run_id.is_empty() || !verify.event_version_history.is_empty() || verify.next_event_id != EMPTY_EVENT_ID || expected.transition_count <= 0 {
+            return Err(Error::NotPorted("non-eventless activity verification"));
+        }
+        let key = WorkflowKey::new(verify.namespace_id,verify.workflow_id,verify.run_id);
+        let shard = self.shard()?;
+        let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
+        let local = shard.current_cluster_name();
+        if !ns.is_global() || source == local || !ns.cluster_names().iter().any(|n|n==source) || !ns.cluster_names().iter().any(|n|n==&local) || shard.cluster_name_for_failover_version(true,expected.namespace_failover_version)!=source {
+            return Err(Error::unavailable("invalid activity verification source"));
+        }
+        let mut lease = self.any_run(&shard,&key,archetype()).await?;
+        let history = &lease.state().expect("loaded").execution_info().transition_history;
+        match check_staleness(history,&expected) {
+            Ok(()) => {tracing::info!(run_id=%key.run_id, count=expected.transition_count,"verified covered standalone transition");return lease.release();},
+            Err(StalenessError::StaleState(_)) => (),
+            Err(_) => return Err(Error::unavailable("incompatible activity verification history")),
+        }
+        let base = history.last().copied();
+        lease.release()?;
+        let request = SyncWorkflowStateRequest {
+            namespace_id:key.namespace_id.clone(),execution:Some(WorkflowExecution{workflow_id:key.workflow_id.clone(),run_id:key.run_id.clone()}),
+            versioned_transition:base,version_histories:None,target_cluster_id,archetype_id:archetype(),
+        };
+        let artifact = remote.sync_workflow_state(tonic::Request::new(request)).await.map_err(|e|Error::unavailable(e.to_string()))?.into_inner().versioned_transition_artifact;
+        let sync = rep::SyncVersionedTransitionTaskAttributes {namespace_id:key.namespace_id.clone(),workflow_id:key.workflow_id.clone(),run_id:key.run_id.clone(),archetype_id:archetype(),versioned_transition_artifact:artifact};
+        Box::pin(self.apply_standalone_snapshot(source,sync)).await?;
+        let mut lease = self.any_run(&shard,&key,archetype()).await?;
+        check_staleness(&lease.state().expect("loaded").execution_info().transition_history,&expected).map_err(|_|Error::unavailable("activity repair did not cover verification"))?;
+        tracing::info!(run_id=%key.run_id, count=expected.transition_count,"repaired standalone transition");
+        lease.release()
+    }
+
     /// Apply eventless eager state only along a verified transition history.
     pub async fn apply_standalone_snapshot(
         &self,
