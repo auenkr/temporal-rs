@@ -130,18 +130,20 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if readErr != nil || sourceErr != nil || got != "" || source != rows {
 						return status.Error(codes.InvalidArgument, "state changed before snapshot delivery")
 					}
-					r.outbound.mu.Lock()
-					defer r.outbound.mu.Unlock()
 					fmt.Printf("full sync run=%s attempt=%d receiver absent source unchanged\n", run, attempt)
+					r.outbound.mu.Lock()
 					if attempt == 1 {
 						r.outbound.first = snapshot
 						r.outbound.lostReply = true
+						r.outbound.mu.Unlock()
 						return status.Error(codes.Unavailable, "injected lost full sync response before SendMsg")
 					}
 					if attempt != 2 || !proto.Equal(r.outbound.first, snapshot) {
+						r.outbound.mu.Unlock()
 						return status.Error(codes.InvalidArgument, "changed or repeated repair snapshot")
 					}
 					r.outbound.ready = true
+					r.outbound.mu.Unlock()
 				}
 			}
 			fmt.Printf("repair run=%s target=%d base=%v mutationBase=%v err=%v\n", req.Execution.RunId, req.TargetClusterId, req.VersionedTransition, resp.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition(), err)

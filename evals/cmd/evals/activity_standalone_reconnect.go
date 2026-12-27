@@ -93,7 +93,7 @@ func (r *outboundActivityTrace) hold(ctx context.Context, stream, ack int64) boo
 			index = 1 // Hold the verification that repaired initial state.
 			if os.Getenv("FAILBACK_LOST_SYNC") == "true" && r.blocked == 0 && len(r.frames) > 1 {
 				index = len(r.frames) - 1
-				if !r.ready && ack > r.frames[index].task.SourceTaskId {
+				if !r.ready && r.frames[index].stream == stream && ack > r.frames[index].task.SourceTaskId {
 					r.unsafe = true
 					r.mu.Unlock()
 					return true
