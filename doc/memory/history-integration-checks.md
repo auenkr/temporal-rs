@@ -264,3 +264,7 @@ Actions import `52139799790` passed all four Go/Rust pairs with duplicate replay
 ### Import reply loss after durable writes
 
 Actions `52164506316` passed all four Go/Rust History pairs at `cd1561096` on `wip/m2-import-lost-response`. The fixture and notes from `dde761298..166ccd2ca` extend the interrupted import checks without changing production code. After lost staging and commit replies, retry with the older prefix token left six physical rows (`1,3,4,4,5,5`). Duplicate commit returned AlreadyExists. Each cold read returned the four original blobs once, at nodes `1,3,4,5`. This checks downstream response loss after successful writes on PostgreSQL. It does not cover partial writes or concurrent retries.
+
+### Import handler crash with explicit rollback
+
+Actions `52173067423` passed all four History pairs on `wip/m2-import-handler-crash` at `f254aa62c`. Each job observed an uncommitted execution insert with zero visible executions and four staged nodes. After killing History the fixture explicitly terminates the PostgreSQL backend if it still holds the test lock and verifies rollback before replacement. The unchanged token committed once, duplicate commit returned AlreadyExists and cold reads returned the original blobs at `[1 3 4 5]`. This proves recovery after rollback only. Autonomous disconnect detection and takeover with a live uncommitted transaction remain untested.
