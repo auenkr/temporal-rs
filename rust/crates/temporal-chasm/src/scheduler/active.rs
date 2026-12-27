@@ -54,6 +54,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
         return None;
     };
     let duration = interval.interval?;
+    let window = schedule.policies.as_ref()?.catchup_window;
     let Action::StartWorkflow(target) = schedule.action.as_ref()?.action.as_ref()?;
     if state.paused
         || (!state.limited_actions && state.remaining_actions != 0)
@@ -66,8 +67,10 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
                 interval: spec.interval.clone(),
                 ..Default::default()
             })
+        || window.is_some_and(|w| w.nanos != 0 || w.seconds < 0)
         || *schedule.policies.as_ref()?
             != (SchedulePolicies {
+                catchup_window: window,
                 overlap_policy: ScheduleOverlapPolicy::AllowAll as i32,
                 ..Default::default()
             })
@@ -120,10 +123,14 @@ fn next_fire(
 ) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let created = info.create_time.ok_or_else(invalid)?;
+    if info.missed_catchup_window < 0 {
+        return Err(invalid());
+    }
     let seconds = created
         .seconds
         .div_euclid(period)
         .checked_add(info.action_count)
+        .and_then(|n| n.checked_add(info.missed_catchup_window))
         .and_then(|n| n.checked_add(1))
         .and_then(|n| n.checked_mul(period))
         .ok_or_else(invalid)?;
@@ -207,6 +214,13 @@ fn token(s: &SchedulerState) -> Result<i64, ServiceError> {
     }
 }
 
+pub(super) fn catchup_seconds(policy: &SchedulePolicies) -> i64 {
+    policy
+        .catchup_window
+        .filter(|w| w.seconds > 0)
+        .map_or(365 * 86400, |w| w.seconds.max(10))
+}
+
 pub(super) fn generate(
     ctx: &mut MutableContext<'_>,
     root: Handle<Scheduler>,
@@ -231,10 +245,28 @@ pub(super) fn generate(
     {
         return Err(invalid());
     }
-    let fire = next_fire(s, period)?;
+    let first = next_fire(s, period)?;
     let now = ctx.now();
+    // Go skips strictly older boundaries. Round the cutoff up to a whole
+    // second because this path only supports integral UTC boundaries.
+    let window = catchup_seconds(schedule.policies.as_ref().ok_or_else(invalid)?);
+    let cutoff = now.timestamp() + i64::from(now.timestamp_subsec_nanos() != 0);
+    let expired = (cutoff - first.timestamp()).saturating_sub(window).max(0);
+    if expired > 0 {
+        let skipped = (expired - 1) / period + 1;
+        let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
+        info.missed_catchup_window = info
+            .missed_catchup_window
+            .checked_add(skipped)
+            .ok_or_else(invalid)?;
+        let last = first + chrono::Duration::seconds((skipped - 1) * period);
+        ctx.data_mut(g)?.last_processed_time = Some(to_proto_timestamp(last));
+    }
+    let s = ctx.data(root)?;
+    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
+    let fire = next_fire(s, period)?;
     if fire > now {
-        let mark = if count == 0 {
+        let mark = if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
             s.info.as_ref().ok_or_else(invalid)?.create_time
         } else {
             ctx.data(g)?.last_processed_time
@@ -244,9 +276,6 @@ pub(super) fn generate(
         generator.last_processed_time = mark;
         generator.future_action_times = future;
         return ctx.add_task::<Generate>(g, TaskAttributes::at(fire), GeneratorTask::default());
-    }
-    if now.timestamp() - fire.timestamp() > 365 * 86400 {
-        return Err(invalid());
     }
     let b = start(s, fire)?;
     if schedule.state.as_ref().ok_or_else(invalid)?.limited_actions {

@@ -485,7 +485,7 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	if err := c.StopService("history"); err != nil {
 		return err
 	}
-	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+	if name := os.Getenv("EVALS_SCENARIO"); name == "scheduler_unlimited" || name == "scheduler_catchup" {
 		// Miss two 15-second ticks with no History process listening.
 		fmt.Printf("History stopped at %s for 31s\n", time.Now().UTC())
 		select {

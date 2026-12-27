@@ -197,7 +197,8 @@ pub fn describe_hourly(
     if policy.overlap_policy == 0 {
         policy.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
     }
-    policy.catchup_window.get_or_insert_default().seconds = 365 * 86400;
+    let window = active::catchup_seconds(policy);
+    policy.catchup_window.get_or_insert_default().seconds = window;
     let mut info = s.info.clone().unwrap_or_default();
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();

@@ -1420,3 +1420,26 @@ Rust serializes start acknowledgements without waiting for target completion.
 Deletion supports settled fixed-interval schedules only. This run does not
 test deletion during dispatch, large buffer overruns, missed actions outside
 the default catch-up window, or lost start replies.
+
+### Expired intervals and a lost committed start response
+
+[Actions 52066260824](https://github.com/auenkr/temporal-rs/actions/runs/52066260824)
+passed scheduler_catchup at e5e80f788a22493f0d33757beaedbf29de8ca46c with
+history_trace=true, history=rust and all other services Go. The Actions-only
+Frontend overlay returns Unavailable once after History commits a disposable
+start. On both sides the retry matched the lost request, workflow and run IDs.
+After 31s down, one 15s boundary was older than the 12s window and one was
+eligible. Both roots and public descriptions reported one miss, token 1 and
+three starts including the next live tick. After settled deletion the same
+root stayed closed and SQL still counted exactly three targets past tick five.
+
+Count expired ticks independently of successful actions. Skips advance the
+nominal time without consuming the action budget. Whole-second windows only,
+with Go's 10s minimum for positive values and 365-day default for zero/unset.
+This fault tests a lost response while the scheduler is running. It does not
+combine response loss and process death before acknowledgement.
+
+Verify persisted catch-up before replaying creation in scheduler_catchup.
+Earlier immediate replays failed before connecting on Rust (52060648129)
+and Go (52062866629). Keep scheduler_unlimited and scheduler_restart as
+separate immediate-readiness controls. This pass does not resolve that race.
