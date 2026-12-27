@@ -2,7 +2,7 @@ name: History time skipping
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-history-time]
+    branches: [wip/m3-history-time, wip/m2-hc-direct-*]
     paths: ['.github/workflows/history-time.yml', 'rust/**', 'evals/**']
 permissions:
   contents: read
