@@ -235,7 +235,21 @@ func backoffRound(ctx context.Context, env *Env, from, to string, overdue bool) 
 		return fmt.Errorf("duplicate completion: %v", err)
 	}
 	for _, rid := range []string{q.key.run, ""} {
-		desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: q.key.id, RunId: rid, IncludeOutcome: true})
+		// Go Frontend can briefly retain a refused History connection after the swap.
+		read := &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: env.Namespace, OperationId: q.key.id, RunId: rid, IncludeOutcome: true}
+		wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+		desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(wait, read)
+		for err != nil && strings.Contains(err.Error(), "127.0.0.1:7234: connect: connection refused") && wait.Err() == nil {
+			fmt.Println("Retrying Go Describe after refused History connection")
+			select {
+			case <-wait.Done():
+				cancel()
+				return wait.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+			desc, err = env.Client.WorkflowService().DescribeNexusOperationExecution(wait, read)
+		}
+		cancel()
 		if err != nil {
 			return err
 		}
