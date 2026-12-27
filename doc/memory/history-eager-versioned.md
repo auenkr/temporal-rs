@@ -39,3 +39,14 @@ The destination queue has its own default build, different from the workflow wor
 Go Matching clears the legacy poll build ID before RecordActivityTaskStarted when using a compatibility set. The trace therefore requires an empty legacy poll build, the destination worker identity and the destination build on completion. Assignment rules retain the destination build on the poll. Both assigned commands target the destination queue, yet the compatible one still executes on the source worker under the default unchecked eager policy.
 
 All fifteen scenarios together produced ten inline grants, eleven Matching starts and twenty-one completions per implementation. Two legacy compatible rejections per side cover same and different destination builds separately. No redirects, deployments or forced grant checks were added to these versioned cases.
+
+## Two-hop assignment redirects and eager fallback
+
+On `wip/m5-eager-redirect`, targeted `history_eager_peers` run `52185882475` passed at `0002d1c1ea9b4385a14d487a603a1174d96d73a5` (job `161373963656`, artifact `18007267679`). The comparison used pinned Go `6f1263af4e13f70502187053004d4680d582e043` and changed only History to Rust in the candidate cluster. All 17 scenarios passed once per side with 11 inline grants, 13 Matching starts, 24 completions and two legacy cross-queue rejections each. No production change was needed.
+
+Only the destination queue redirects the assigned source build through `bridge` to `terminal`. Both implementations recorded the same schedule → start → completion links and attempt-one worker identities.
+
+- `eager-cross-redirect` kept the compatible activity inline on the source worker (6 → 7 → 8). The independent default activity went through Matching to `terminal` (5 → 10 → 11). The next workflow task kept the source build.
+- `eager-cross-redirect-denied` enabled the grant check and forced a single denial in the Matching fixture. The compatible activity reached `terminal` through Matching (5 → 6 → 7). Its persisted redirect counter was one for the two-hop route. The next workflow task used `terminal` on the original workflow queue.
+
+Both fallback paths required one stored task before polling, the original assigned build in the start request's redirect information and the terminal worker and build on completion. The controlled denial exercises fallback after a negative grant decision. It does not establish that a redirect alone causes denial.
