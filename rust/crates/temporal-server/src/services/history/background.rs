@@ -157,6 +157,7 @@ impl Background {
         match &task.kind {
             TaskKind::WorkflowTaskTimeout(_)
             | TaskKind::ActivityTimeout { .. }
+            | TaskKind::TimeSkippingFastForward { .. }
             | TaskKind::UserTimer { .. }
             | TaskKind::WorkflowBackoff { .. } => api.process_timer(task).await?,
             TaskKind::ActivityRetry { .. } => {

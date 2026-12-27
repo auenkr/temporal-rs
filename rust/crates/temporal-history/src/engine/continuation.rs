@@ -307,6 +307,14 @@ impl WorkflowApi {
                 ..Default::default()
             }),
             workflow_extended_info: Some(WorkflowExecutionExtendedInfo {
+                time_skipping_info: info.time_skipping_info.as_ref().map(|ts| {
+                    temporal_proto::temporal::api::common::v1::TimeSkippingInfo {
+                        current_time: Some(to_proto_timestamp(state.now())),
+                        effective_config: ts.config.clone(),
+                        fast_forward_info: super::time_skipping::fast_forward_info(Some(ts)),
+                        current_session_skip_count: ts.session_skip_count,
+                    }
+                }),
                 execution_expiration_time: info.workflow_execution_expiration_time,
                 run_expiration_time: info.workflow_run_expiration_time,
                 original_start_time: start.event_time,

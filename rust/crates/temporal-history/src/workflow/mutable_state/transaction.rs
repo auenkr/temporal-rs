@@ -226,6 +226,14 @@ impl MutableState {
         {
             self.check_chasm_write()?;
         }
+        if self.execution_info.time_skipping_info.is_some()
+            && (policy != TransactionPolicy::Active
+                || !self.machines().is_empty()
+                || !self.chasm_updates.is_empty()
+                || !self.chasm_deletes.is_empty())
+        {
+            return Err(Error::NotPorted("passive or component time skipping"));
+        }
         self.persist_new_chasm_root();
         let is_active = policy == TransactionPolicy::Active;
         if is_active {
@@ -234,6 +242,7 @@ impl MutableState {
                 self.limit_buffered_events()?;
                 self.schedule_machine_workflow_task()?;
                 self.convert_speculative_workflow_task_to_normal()?;
+                self.advance_time()?;
             }
         }
         // Finishing the events resets a part of this.
@@ -258,7 +267,7 @@ impl MutableState {
         self.prepare_tasks(policy, &closed.events, closed.clear_buffered_events)?;
 
         let now = self.now();
-        self.accrue_storage_usage(now);
+        self.accrue_storage_usage(crate::time::add(now, -self.skipped()));
         self.execution_info.state_transition_count += 1;
         self.execution_info.last_update_time = Some(to_proto_timestamp(now));
         closed.checksum = self.generate_checksum();
@@ -572,7 +581,7 @@ impl MutableState {
 
     /// The storage used until now, if any. A closed run uses no more.
     pub fn current_storage_usage(&self) -> Option<StorageUsage> {
-        self.storage_usage_since_transaction(self.now())
+        self.storage_usage_since_transaction(self.shard.now())
             .or_else(|| self.execution_info.execution_stats?.storage_usage)
     }
 
@@ -619,6 +628,7 @@ impl MutableState {
             self.next_event_id_in_db,
             self.buffered_events_in_db.clone(),
         );
+        self.restore_clock();
     }
 
     /// The first auto-reset point whose worker binary is now marked as bad.

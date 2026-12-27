@@ -27,6 +27,7 @@ mod sticky;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod time_skipping;
 mod timers;
 mod transaction;
 mod updates;
@@ -118,6 +119,8 @@ pub trait Shard: Send + Sync {
 /// Dynamic configuration for the namespace of the run. The default is Go's default.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub time_skipping_enabled: bool,
+    pub max_skip: Duration,
     pub maximum_event_batch_size_in_bytes: usize,
     pub maximum_buffered_events_batch: usize,
     pub maximum_buffered_events_size_in_bytes: usize,
@@ -169,6 +172,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            time_skipping_enabled: false,
+            max_skip: Duration::from_hours(87600),
             maximum_event_batch_size_in_bytes: 0,
             maximum_buffered_events_batch: 100,
             maximum_buffered_events_size_in_bytes: 2 << 20,
@@ -371,7 +376,7 @@ impl MutableState {
         mut record: WorkflowMutableState,
         db_record_version: i64,
     ) -> Result<Self> {
-        check_ported(&record)?;
+        check_ported(&record, &settings, &namespace)?;
         let pending = Pending::take_from(&mut record);
         let execution_info = record.execution_info;
         let mut execution_state = record.execution_state;
@@ -437,6 +442,11 @@ impl MutableState {
             checksum,
             ..new
         };
+        if !crate::time::is_zero(state.last_transaction_time) {
+            state.last_transaction_time =
+                crate::time::add(state.last_transaction_time, -state.skipped());
+        }
+        state.restore_clock();
         state.size_at_last_transaction = state.approximate_persisted_size();
         Ok(state)
     }
@@ -526,7 +536,7 @@ impl MutableState {
 
     /// Current time of the run.
     pub fn now(&self) -> Time {
-        self.shard.now()
+        crate::time::add(self.shard.now(), self.skipped())
     }
 
     /// Without buffered events, which `GetApproximatePersistedSize` adds in some cases.
@@ -636,6 +646,7 @@ impl MutableState {
             self.next_event_id_in_db,
             self.buffered_events_in_db.clone(),
         );
+        self.restore_clock();
         Ok(())
     }
 
@@ -868,9 +879,64 @@ fn history_builder(
 }
 
 /// Parts of a record that would be ignored, and therefore lost or never executed.
-fn check_ported(record: &WorkflowMutableState) -> Result<()> {
+fn check_ported(
+    record: &WorkflowMutableState,
+    settings: &Settings,
+    namespace: &Namespace,
+) -> Result<()> {
     let info = &record.execution_info;
-    if info.time_skipping_info.is_some() {
+    if let Some(ts) = &info.time_skipping_info {
+        if settings.time_skipping_enabled
+            && !namespace.is_global()
+            && !info.first_execution_run_id.is_empty()
+            && (ts.initial_skipped_duration.is_some()
+                == (info.first_execution_run_id != record.execution_state.run_id))
+            && (Duration::ZERO
+                ..=crate::time::from_proto_duration(ts.accumulated_skipped_duration.as_ref()))
+                .contains(&crate::time::from_proto_duration(
+                    ts.initial_skipped_duration.as_ref(),
+                ))
+            && ts.config.as_ref().is_some_and(|c| {
+                c.max_session_skip_count > 0
+                    && c.fast_forward_config.as_ref().is_some_and(|f| {
+                        !f.id.is_empty()
+                            && crate::time::from_proto_duration(f.duration.as_ref())
+                                > Duration::ZERO
+                            && crate::time::from_proto_duration(f.duration.as_ref())
+                                <= settings.max_skip
+                    })
+            })
+            && ts
+                .fast_forward_info
+                .as_ref()
+                .is_some_and(|f| f.target_time.is_some())
+            && ts
+                .fast_forward_info_last_update_versioned_transition
+                .is_some()
+            && (Duration::ZERO..=settings.max_skip).contains(&crate::time::from_proto_duration(
+                ts.accumulated_skipped_duration.as_ref(),
+            ))
+            && info.cron_schedule.is_empty()
+            && (!info.has_retry_policy || info.retry_maximum_attempts > 0)
+            && info.parent_workflow_id.is_empty()
+            && info.sub_state_machines_by_type.is_empty()
+            && record.activity_infos.is_empty()
+            && record.child_execution_infos.is_empty()
+            && record.request_cancel_infos.is_empty()
+            && record.signal_infos.is_empty()
+            && ts.session_skip_count >= 0
+            && ts.config.as_ref().is_some_and(|c| {
+                ts.session_skip_count <= c.max_session_skip_count
+                    && (!c.enabled
+                        || (ts.session_skip_count < c.max_session_skip_count
+                            && ts
+                                .fast_forward_info
+                                .as_ref()
+                                .is_some_and(|f| !f.has_reached)))
+            })
+        {
+            return Ok(());
+        }
         return Err(Error::NotPorted("a run with time skipping"));
     }
     Ok(())

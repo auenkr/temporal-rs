@@ -26,6 +26,7 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(updateWorkflow)
 	w.RegisterWorkflow(blockedUpdateWorkflow)
 	w.RegisterWorkflow(timerWorkflow)
+	w.RegisterWorkflow(timeChainWorkflow)
 	w.RegisterWorkflow(parentWorkflow)
 	w.RegisterWorkflow(policyParent)
 	w.RegisterWorkflow(cronParent)

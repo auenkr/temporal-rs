@@ -155,6 +155,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 	}
 	namespace := "evals-" + uuid.NewString()
+	if os.Getenv("EVALS_SCENARIO") == "history_time_write" {
+		namespace = "frontend-pause-enabled"
+	}
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
 	applicationCandidate := application && os.Getenv("APPLICATION_IMPL") != ""
 	rustDriver := applicationCandidate && os.Getenv("APPLICATION_IMPL") == "rust" && os.Getenv("APPLICATION_DRIVER") == "rust"
@@ -235,6 +238,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	var writes scenarios.HistoryTimeWrites
+	if os.Getenv("EVALS_SCENARIO") == "history_time_write" {
+		selected = []scenarios.Scenario{{Name: "history_time_write", Run: writes.Write}}
+	}
 	if historyTime.Name != "" {
 		selected = []scenarios.Scenario{historyTime}
 	}
@@ -585,6 +592,30 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
+		if s.Name == "history_time_write" && s.Status == report.Passed {
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			for _, reader := range []string{impl["history"], cluster.Go} {
+				before := c.PIDs()["history"]
+				if err := c.SwapHistory(readCtx, reader); err != nil {
+					return err
+				}
+				pid := c.PIDs()["history"]
+				if pid == before {
+					return errors.New("history did not restart")
+				}
+				if _, err := verifiedExecutable(pid, reader); err != nil {
+					return err
+				}
+				if err := writes.ReadBack(readCtx, env); err != nil {
+					return fmt.Errorf("%s history readback: %w", reader, err)
+				}
+				fmt.Printf("verified %s History restart %d -> %d\n", reader, before, pid)
+			}
+			if err := writes.Finish(readCtx, env); err != nil {
+				return err
+			}
+		}
 	}
 	if isolated {
 		service := result.Services["worker"]

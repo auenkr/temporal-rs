@@ -2,7 +2,7 @@ name: History time skipping
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m3-history-time, wip/m2-hc-direct-*]
+    branches: [wip/m3-history-time, wip/m3-history-time-writes, wip/m3-time-chain, wip/m2-hc-direct-*]
     paths: ['.github/workflows/history-time.yml', 'rust/**', 'evals/**']
 permissions:
   contents: read
@@ -50,11 +50,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history --check
-          gofmt -d ../evals/internal/scenarios/history_time.go ../evals/internal/scenarios/history_baseline.go ../evals/cmd/evals/main.go
-          test -z "$(gofmt -l ../evals/internal/scenarios/history_time.go ../evals/internal/scenarios/history_baseline.go ../evals/cmd/evals/main.go)"
+          cargo fmt -p temporal-history -p temporal-server --check
+          test -z "$(gofmt -l ../evals/internal/scenarios/history_time*.go ../evals/internal/scenarios/history_baseline.go ../evals/internal/scenarios/workflows.go ../evals/cmd/evals/main.go)"
           cargo build --locked -p temporal-server
-          cargo test --locked -p temporal-history --lib time_skipping_precedence
+          cargo test --locked -p temporal-history --lib
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -85,6 +84,28 @@ jobs:
           for file in direct.jsonl forwarded.json results.txt; do
             diff -u "$RESULTS/history-peers/"{go,rust}/"$file"
           done
+      - working-directory: evals
+        shell: bash
+        run: |
+          export EVALS_SCENARIO=history_time_write RESULTS="$RESULTS/writes"
+          mkdir -p "$RESULTS"
+          for side in go rust; do
+            export HISTORY_IMPL="$side" DBNAME="temporal_write_$side" VISIBILITY_DBNAME="visibility_write_$side"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
+            jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_time_write"]' "$RESULTS/$side.json"
+            jq -se '
+              ["continue", "retry", "timerWorkflow", "waitWorkflow"] as $ids |
+              map(select(.caller=="frontend" and .scenario=="history_time_write" and .peer=="127.0.0.1:7234" and .code=="OK") |
+                  select(.workflow as $id | $ids | index($id))) |
+              (map(select(.method|endswith("/StartWorkflowExecution")) | .workflow) | sort)==$ids and
+              (map(select(.method|endswith("/PollWorkflowExecutionTimeSkipping")) | .workflow) | unique)==$ids
+            ' "$RESULTS/history-peers/$side/calls.jsonl"
+            grep -E '^TIME_(WRITE|CHAIN) ' "$RESULTS/$side.log" > "$RESULTS/$side.txt"
+            test "$(wc -l < "$RESULTS/$side.txt")" = 18
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+          diff -u "$RESULTS/"{go,rust}.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
