@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -563,6 +564,27 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.Descr
 }
 
 func compareCanceledNodes(stage, before, after string) error {
+	split := func(rows string) (string, int64, error) {
+		rows = strings.TrimSpace(rows)
+		index := strings.LastIndexByte(rows, '\n')
+		if index < 0 {
+			return "", 0, fmt.Errorf("missing execution record version")
+		}
+		version, err := strconv.ParseInt(rows[index+1:], 10, 64)
+		return rows[:index], version, err
+	}
+	before, previous, err := split(before)
+	if err != nil {
+		return err
+	}
+	after, version, err := split(after)
+	if err != nil || previous <= 0 || version < previous || version > previous+1 || (stage == "timer" && previous != version) {
+		return fmt.Errorf("cancel %s record %d -> %d: %v", stage, previous, version, err)
+	}
+	fmt.Printf("cancel %s record=%d->%d raw nodes unchanged=%t\n", stage, previous, version, before == after)
+	if before == after {
+		return nil
+	}
 	decode := func(rows string) (map[string][]string, error) {
 		nodes := make(map[string][]string)
 		for _, row := range strings.Split(strings.TrimSpace(rows), "\n") {
