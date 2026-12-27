@@ -11,4 +11,14 @@ the same current run. Expect `AlreadyExists: duplicate task, completing it`
 and no response. Compare execution and current-pointer rows, five tree rows
 and nine node rows before/after, then restart for replacement-token and
 raw history checks. This is sequential, not a simultaneous lease race.
-Actions results pending.
+
+Actions `52168122727` at `f4098f760` passed Rust→Rust `161316578085`,
+Rust→Go `161316578348`, Go→Go `161316578351`, and Go→Rust `161316578359`.
+All four rejected the superseded token with the exact status and message
+above and no response. Execution, current pointer, five tree rows and nine
+node rows were unchanged. After restart, the replacement remained current
+and all four logical histories and both physical event-5 forks were intact.
+
+Pick `f4098f760` after `f4dc055d7` or equivalent stale-third coverage.
+Retain both marker checks on the same stale-third log, separate from the
+sibling lease race. No production change or additional suite is required.
