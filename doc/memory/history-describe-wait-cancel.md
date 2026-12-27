@@ -14,3 +14,40 @@ In contrast, the ordinary propagated five-second deadline produced empty OK afte
 | Go → Rust | 01a2b889-4e6b-7855-acd6-a27aec55344a | 527ms / 2.026s / 4.003s |
 
 Interruption timing includes the post-call SQL check. This verifies resubmission after takeover, not survival of an open stream through process loss, registration inside History or internal waiter cleanup.
+
+## History process loss while Describe is already pending
+
+M2 pick `3e7f437817eff2ae7fd61a9085ec3762d87ceb92` on preserved `ed7c49bed`.
+[Actions 52145300060](https://github.com/auenkr/temporal-rs/actions/runs/52145300060)
+paired job 161243432018 passed the three pinned Go controls first, followed by
+Rust→Rust, Rust→Go and Go→Rust. No production changes. The wait-swap selector
+now uses SIGKILL instead of graceful stop. Other selectors retain their prior
+replacement paths. The earlier branch retains graceful replacement coverage.
+
+For the scheduled successor, send the original long-poll token on separate
+retry-disabled connections to History ActivityService and Go Frontend. Require
+both OutPayload events and 500 ms without a response. Compare the full SQL
+snapshot, kill History alone, then collect both outcomes before starting the
+new process. All twelve RPCs returned nil response and Unavailable while the
+20 s context was live. Direct calls reported `error reading from server: EOF`.
+Frontend reported connection refused dialing 127.0.0.1:7234. Assert the code
+and nil response and record transport text separately.
+
+| History | PIDs | Direct / Frontend observation after kill (ms) |
+| --- | --- | --- |
+| Go → Go | 15493 → 15729 | 6.2 / 257.9 |
+| Go → Go | 15729 → 16233 | 9.4 / 264.5 |
+| Go → Go | 16233 → 16763 | 9.7 / 294.7 |
+| Rust → Rust | 26766 → 27003 | 8.9 / 276.2 |
+| Rust → Go | 27003 → 27514 | 9.2 / 292.2 |
+| Go → Rust | 27514 → 28035 | 6.9 / 268.0 |
+
+All 56 execution and CHASM fields, including record version and node bytes,
+matched before kill, after interruption and after replacement. Frontend,
+Matching and Worker PIDs stayed fixed. Resubmitting the same token through
+Frontend woke at the first pickup and matched fresh started Describe except
+for the inherited state-size estimate exclusion. The existing cancellation,
+local expiry, buffered response, completion wake and closed-run checks passed.
+Timing includes process reaping. Client-side pending probes do not establish
+internal waiter registration or cleanup. The new probe covers abrupt loss,
+not a graceful drain or transparent continuation of an open RPC.
