@@ -1,7 +1,7 @@
 name: History shard administration
 on:
   push:
-    branches: [t3/history-shard-administration-on-appointy]
+    branches: [t3/history-shard-administration-on-appointy, wip/m2-history-next]
   workflow_dispatch:
 permissions:
   contents: read

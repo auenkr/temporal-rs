@@ -1,7 +1,7 @@
 name: History inspection takeover
 on:
   push:
-    branches: [t3/history-inspection-takeover]
+    branches: [t3/history-inspection-takeover, wip/m2-history-next]
   workflow_dispatch:
 permissions:
   contents: read

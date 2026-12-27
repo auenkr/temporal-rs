@@ -1,7 +1,7 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy]
+    branches: [t3/history-workflow-options-on-appointy, wip/m2-history-next]
   workflow_dispatch:
 permissions:
   contents: read
