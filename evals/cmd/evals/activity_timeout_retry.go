@@ -49,7 +49,13 @@ func standaloneTimeoutRetries(ctx context.Context, cell *restoreCluster) error {
 func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind enums.TimeoutType, owner string) error {
 	const window = 6 * time.Second
 	delay := 10 * time.Second
-	if owner != "" {
+	roundtrip := os.Getenv("TIMEOUT_ROUNDTRIP") == "true"
+	if roundtrip {
+		if owner == "" || os.Getenv("TIMEOUT_BUDGET") == "true" {
+			return fmt.Errorf("round trip requires takeover during retry backoff")
+		}
+		delay = 80 * time.Second
+	} else if owner != "" {
 		delay = 40 * time.Second
 	}
 	client := cell.workflow
@@ -65,6 +71,8 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	if kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		req.StartToCloseTimeout = durationpb.New(time.Minute)
 		req.HeartbeatTimeout = durationpb.New(window)
+	}
+	if roundtrip || kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
 	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
@@ -97,7 +105,9 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		if err != nil || beat.GetInfo().GetTotalHeartbeatCount() != 1 || !proto.Equal(beat.GetInfo().GetHeartbeatDetails(), checkpoint) {
 			return fmt.Errorf("checkpoint: %v", err)
 		}
-		base = beat.Info.LastHeartbeatTime.AsTime()
+		if kind == enums.TIMEOUT_TYPE_HEARTBEAT {
+			base = beat.Info.LastHeartbeatTime.AsTime()
+		}
 	}
 	prior := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
 	if budget {
@@ -118,8 +128,30 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return err
 	}
 	if owner != "" {
+		var original string
+		if roundtrip {
+			var err error
+			original, err = standaloneRows(ctx, "global_active", run)
+			if err != nil {
+				return err
+			}
+		}
 		if err := swapTimeoutBackoff(ctx, cell, owner, desc, prior, checkpoint, due, delay); err != nil {
 			return err
+		}
+		if roundtrip {
+			middle := "history"
+			if owner == "history" {
+				middle = "go"
+			}
+			if err := swapTimeoutBackoff(ctx, cell, middle, desc, prior, checkpoint, due, delay); err != nil {
+				return err
+			}
+			returned, err := standaloneRows(ctx, "global_active", run)
+			if err != nil || returned != original || !time.Now().Before(due) {
+				return fmt.Errorf("round trip changed original rows or missed due: %v", err)
+			}
+			fmt.Printf("timeout-roundtrip=%s owner=%s->%s->%s checkpoint=preserved\n", kind, owner, middle, owner)
 		}
 	}
 	stale := func(token []byte) error {
@@ -229,7 +261,7 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	if err != nil || proto.Unmarshal(blob, &attempt) != nil || attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != 1 || !attempt.DispatchTime.AsTime().Equal(due) || !attempt.CompleteTime.AsTime().Add(delay).Equal(due) || !proto.Equal(attempt.LastFailureDetails.GetFailure(), prior) {
 		return fmt.Errorf("missing persisted timeout retry at %s", due)
 	}
-	cell.peers[0], err = cell.launch(ctx, to, "timeout-retry-"+kind.String(), "history")
+	cell.peers[0], err = cell.launch(ctx, to, "timeout-retry-"+kind.String()+"-"+next, "history")
 	if err != nil {
 		return err
 	}
