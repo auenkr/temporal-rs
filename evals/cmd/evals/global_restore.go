@@ -329,7 +329,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	var relay *gapRelay
-	if os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" {
+	if os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
 		if os.Getenv("REMOTE_NAMESPACE") == "true" {
 			active.adminRounds = make(chan *adminRound)
 		}
@@ -434,6 +434,9 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("REPLICATION_POLL_LIVE") == "true" {
 		return liveReplicationPoll(ctx, active, standby, name, relay)
+	}
+	if os.Getenv("LEGACY_DLQ_XDC") == "true" {
+		return legacyDLQCrossCluster(ctx, active, standby, name, relay)
 	}
 	if os.Getenv("MATCHING_XDC") == "true" {
 		return matchingXDC(ctx, active, standby, name)

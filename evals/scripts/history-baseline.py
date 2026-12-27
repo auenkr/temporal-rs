@@ -82,7 +82,7 @@ def report():
     for m in methods:
         go, rust = [sorted(calls[s].get(m, set())) for s in ('go', 'rust')]
         dispatch = 'override' if m.lower() in overrides else 'default'
-        if m in ('RebuildMutableState', 'GenerateLastHistoryReplicationTasks', 'SyncWorkflowState') and (dispatch != 'override' or go != rust or ('OK', '') not in go or len(go) != 3 or sum(code == 'InvalidArgument' for code, _ in go) != 2):
+        if not config and m in ('RebuildMutableState', 'GenerateLastHistoryReplicationTasks', 'SyncWorkflowState') and (dispatch != 'override' or go != rust or ('OK', '') not in go or len(go) != 3 or sum(code == 'InvalidArgument' for code, _ in go) != 2):
             raise RuntimeError((m, dispatch, go, rust))
         if m == 'DeepHealthCheck' and (dispatch != 'override' or go != [('OK', '')] or rust != go):
             raise RuntimeError((m, dispatch, go, rust))

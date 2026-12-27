@@ -8,6 +8,7 @@ mod legacy_dlq;
 mod nexus;
 mod replication;
 mod replication_poll;
+mod replication_sync;
 mod scheduler;
 mod system_nexus;
 mod task_admin;

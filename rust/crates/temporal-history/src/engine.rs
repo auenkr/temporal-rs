@@ -12,7 +12,7 @@ mod commands;
 pub(crate) mod concurrency;
 mod continuation;
 mod delete;
-mod describe;
+pub(crate) mod describe;
 pub mod external;
 mod history;
 mod history_reverse;

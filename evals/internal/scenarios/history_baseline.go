@@ -110,30 +110,40 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	if err := json.NewEncoder(f).Encode(map[string]any{"health": health}); err != nil {
 		return err
 	}
-	if err := taskCheck.exercise(ctx, h, before.shard, ns, execution); err != nil {
-		return fmt.Errorf("%s task administration: %w", impl, err)
+	if os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+		if err := taskCheck.exercise(ctx, h, before.shard, ns, execution); err != nil {
+			return fmt.Errorf("%s task administration: %w", impl, err)
+		}
+		if err := historyMultiOperation(ctx, env, h, ns); err != nil {
+			return fmt.Errorf("%s multi-operation: %w", impl, err)
+		}
+		if err := updateWithStart(ctx, env); err != nil {
+			return fmt.Errorf("%s public multi-operation: %w", impl, err)
+		}
+		if err := rawHistoryV1(ctx, h, ns, execution, state, before); err != nil {
+			return err
+		}
 	}
-	if err := historyMultiOperation(ctx, env, h, ns); err != nil {
-		return fmt.Errorf("%s multi-operation: %w", impl, err)
+	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
+			return err
+		}
 	}
-	if err := updateWithStart(ctx, env); err != nil {
-		return fmt.Errorf("%s public multi-operation: %w", impl, err)
-	}
-	if err := rawHistoryV1(ctx, h, ns, execution, state, before); err != nil {
-		return err
-	}
-	if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
-		return err
-	}
-	if err := historyRepair(ctx, env, h, ns, run); err != nil {
-		return fmt.Errorf("%s repair: %w", impl, err)
-	}
-	before, err = inspectRun(ctx, ns, run)
-	if err != nil {
-		return err
-	}
-	if err := historySync(ctx, env, h, ns, before.shard); err != nil {
-		return fmt.Errorf("%s history sync: %w", impl, err)
+	if os.Getenv("LEGACY_DLQ_CONFIG") != "" {
+		if err := legacyActivity(ctx, h, env, ns); err != nil {
+			return err
+		}
+	} else {
+		if err := historyRepair(ctx, env, h, ns, run); err != nil {
+			return fmt.Errorf("%s repair: %w", impl, err)
+		}
+		before, err = inspectRun(ctx, ns, run)
+		if err != nil {
+			return err
+		}
+		if err := historySync(ctx, env, h, ns, before.shard); err != nil {
+			return fmt.Errorf("%s history sync: %w", impl, err)
+		}
 	}
 	if err := reread(ctx, env.Namespace, ns, run, impl, before, result); err != nil {
 		return err

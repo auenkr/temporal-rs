@@ -107,6 +107,9 @@ func legacyDLQ(ctx context.Context, service history.HistoryServiceClient, shard 
 	}
 	get.NextPageToken = nil
 	if global {
+		if err := legacySync(ctx, service, ns, execution); err != nil {
+			return err
+		}
 		get.InclusiveEndMessageId = 11
 		for _, id := range []int64{10, 11} {
 			info := &replication.ReplicationTaskInfo{NamespaceId: ns, WorkflowId: execution.WorkflowId, RunId: execution.RunId, TaskType: enums.TASK_TYPE_REPLICATION_HISTORY, FirstEventId: 1, NextEventId: 3, Version: version, TaskId: id}

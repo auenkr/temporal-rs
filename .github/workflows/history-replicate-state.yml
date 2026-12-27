@@ -2,7 +2,7 @@ name: History state replication
 on:
   workflow_call:
   push:
-    branches: [t3/history-replicate-state]
+    branches: [t3/history-replicate-state, wip/m2-hc-direct-*]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-replicate-state.yml']
   workflow_dispatch:
 permissions:

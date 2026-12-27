@@ -31,6 +31,8 @@ import (
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
 	pollStreams       atomic.Int32
+	dlqFail           atomic.Bool
+	dlqReads          atomic.Int32
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64
@@ -73,6 +75,18 @@ func (r *gapRelay) listen() (string, func(), error) {
 
 func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	method, _ := grpc.MethodFromServerStream(down)
+	if os.Getenv("LEGACY_DLQ_XDC") == "true" {
+		switch method {
+		case adminservice.AdminService_StreamWorkflowReplicationMessages_FullMethodName:
+			<-down.Context().Done()
+			return down.Context().Err()
+		case adminservice.AdminService_GetDLQReplicationMessages_FullMethodName:
+			r.dlqReads.Add(1)
+			if r.dlqFail.Load() {
+				return status.Error(codes.InvalidArgument, "DLQ source read rejected")
+			}
+		}
+	}
 	md, _ := metadata.FromIncomingContext(down.Context())
 	for k := range md {
 		if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || k == "content-type" || k == "user-agent" {

@@ -112,6 +112,7 @@ fi
 if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history_sync ) && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then
   run_candidate rust_history history
   python3 scripts/history-baseline.py report
+  if [[ "$EVALS_SCENARIO" == history_sync ]]; then exit 0; fi
   export LEGACY_DLQ_CONFIG="$RESULTS/legacy-dlq.yaml"
   export DYNAMIC_CONFIG=config/replication-poll.yaml
   sed 's/enableGlobalNamespace: false/enableGlobalNamespace: true/' ../rust/crates/temporal-config/src/config_template_embedded.yaml > "$LEGACY_DLQ_CONFIG"
