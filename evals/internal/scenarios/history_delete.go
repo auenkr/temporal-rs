@@ -79,7 +79,7 @@ func historyDelete(ctx context.Context, env *Env) error {
 	}
 	for index, request := range []*historyservice.DeleteWorkflowVisibilityRecordRequest{{Execution: target}, {NamespaceId: ns}} {
 		_, err := history.DeleteWorkflowVisibilityRecord(ctx, request)
-		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message()!=[]string{"Namespace not set on request.","WorkflowExecution not set on request."}[index] {
+		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != []string{"Namespace not set on request.", "WorkflowExecution not set on request."}[index] {
 			return fmt.Errorf("visibility validation: %v", err)
 		}
 	}
@@ -100,16 +100,21 @@ func historyDelete(ctx context.Context, env *Env) error {
 		return err
 	}
 	arch := chasm.WorkflowArchetypeID
-	for _,test:=range []struct{namespace string;execution *commonpb.WorkflowExecution;code codes.Code; message string}{
- {"",target,codes.InvalidArgument,"Missing namespace UUID."},
- {"invalid",target,codes.InvalidArgument,"Invalid namespace UUID."},
- {ns,nil,codes.InvalidArgument,"Can't load workflow execution.  WorkflowId not set."},
- {ns,&commonpb.WorkflowExecution{WorkflowId:target.WorkflowId,RunId:"bad"},codes.InvalidArgument,"RunId is not valid UUID."},
- {ns,&commonpb.WorkflowExecution{WorkflowId:target.WorkflowId,RunId:uuid.NewString()},codes.NotFound,"workflow not found for ID: "+target.WorkflowId},
- {ns,keep,codes.Internal,"workflow root Terminate should not be called"},
- }{
-		if err := remove(test.namespace, test.execution, arch); status.Code(err)!=test.code || status.Convert(err).Message()!=test.message {
-			return fmt.Errorf("expected %s %s got %v", test.code,test.message,err)
+	for _, test := range []struct {
+		namespace string
+		execution *commonpb.WorkflowExecution
+		code      codes.Code
+		message   string
+	}{
+		{"", target, codes.InvalidArgument, "Missing namespace UUID."},
+		{"invalid", target, codes.InvalidArgument, "Invalid namespace UUID."},
+		{ns, nil, codes.InvalidArgument, "Can't load workflow execution.  WorkflowId not set."},
+		{ns, &commonpb.WorkflowExecution{WorkflowId: target.WorkflowId, RunId: "bad"}, codes.InvalidArgument, "RunId is not valid UUID."},
+		{ns, &commonpb.WorkflowExecution{WorkflowId: target.WorkflowId, RunId: uuid.NewString()}, codes.NotFound, "workflow not found for ID: " + target.WorkflowId},
+		{ns, keep, codes.Internal, "workflow root Terminate should not be called"},
+	} {
+		if err := remove(test.namespace, test.execution, arch); status.Code(err) != test.code || status.Convert(err).Message() != test.message {
+			return fmt.Errorf("expected %s %s got %v", test.code, test.message, err)
 		}
 	}
 	if err := rows(keep, "1|1", "1"); err != nil {
@@ -125,23 +130,39 @@ func historyDelete(ctx context.Context, env *Env) error {
 	if err := eventually(ctx, 75*time.Second, func() error { return rows(victim, "0|0", "0") }); err != nil {
 		return err
 	}
-	if err := remove(ns, victim, arch); status.Code(err) != codes.NotFound || status.Convert(err).Message()!="workflow not found for ID: "+victim.WorkflowId {
+	if err := remove(ns, victim, arch); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "workflow not found for ID: "+victim.WorkflowId {
 		return fmt.Errorf("retry: %v", err)
 	}
 	if err := rows(target, "1|1", "0"); err != nil {
 		return err
 	}
-	limiter:=chasm.GenerateTypeID("flowcontrol.concurrency_limiter")
- if err:=ReserveAndCommitSlot(ctx,ns,keep.WorkflowId,uuid.NewString(),nil);err!=nil{return err}
- limiterRows:=func(want string)error{
- cmd:=exec.CommandContext(ctx,"psql","-XAt","-v","ON_ERROR_STOP=1","-h","127.0.0.1","-U","temporal","-d",os.Getenv("DBNAME"),"-v","ns="+ns,"-v","wf="+keep.WorkflowId,"-v",fmt.Sprint("arch=",limiter))
- cmd.Env=append(os.Environ(),"PGPASSWORD="+os.Getenv("SQL_PASSWORD"));cmd.Stdin=strings.NewReader(`SELECT (SELECT count(*) FROM current_chasm_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND business_id=:'wf' AND archetype_id=:arch),(SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf');`)
- out,err:=cmd.CombinedOutput();if err!=nil||strings.TrimSpace(string(out))!=want{return fmt.Errorf("limiter and workflow got %q want %s: %v",out,want,err)};fmt.Printf("limiter and workflow %s\n",want);return nil
- }
- if err:=limiterRows("1|2");err!=nil{return err}
- current:=&commonpb.WorkflowExecution{WorkflowId:keep.WorkflowId}
- if err:=remove(ns,current,limiter);err!=nil{return fmt.Errorf("delete limiter: %w",err)}
- if err:=eventually(ctx,45*time.Second,func()error{return limiterRows("0|1")});err!=nil{return err}
- if err:=remove(ns,current,limiter);status.Code(err)!=codes.NotFound || status.Convert(err).Message()!="concurrency_limiter not found for ID: "+keep.WorkflowId{return fmt.Errorf("limiter retry: %v",err)}
+	limiter := chasm.GenerateTypeID("flowcontrol.concurrency_limiter")
+	if err := ReserveAndCommitSlot(ctx, ns, keep.WorkflowId, uuid.NewString(), nil); err != nil {
+		return err
+	}
+	limiterRows := func(want string) error {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wf="+keep.WorkflowId, "-v", fmt.Sprint("arch=", limiter))
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM current_chasm_executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND business_id=:'wf' AND archetype_id=:arch),(SELECT count(*) FROM executions WHERE namespace_id=decode(replace(:'ns','-',''),'hex') AND workflow_id=:'wf');`)
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			return fmt.Errorf("limiter and workflow got %q want %s: %v", out, want, err)
+		}
+		fmt.Printf("limiter and workflow %s\n", want)
+		return nil
+	}
+	if err := limiterRows("1|2"); err != nil {
+		return err
+	}
+	current := &commonpb.WorkflowExecution{WorkflowId: keep.WorkflowId}
+	if err := remove(ns, current, limiter); err != nil {
+		return fmt.Errorf("delete limiter: %w", err)
+	}
+	if err := eventually(ctx, 45*time.Second, func() error { return limiterRows("0|1") }); err != nil {
+		return err
+	}
+	if err := remove(ns, current, limiter); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "concurrency_limiter not found for ID: "+keep.WorkflowId {
+		return fmt.Errorf("limiter retry: %v", err)
+	}
 	return rows(keep, "1|1", "1")
 }

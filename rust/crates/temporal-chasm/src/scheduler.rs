@@ -53,10 +53,16 @@ struct Idle;
 const LOG: ComponentField<Log> = ComponentField::new("EventLog");
 
 impl Component for Scheduler {
-    fn terminate(ctx:&mut MutableContext<'_>,this:Handle<Self>,_:&crate::component::TerminateRequest)->Result<(),ServiceError>{
-        let state=ctx.data_mut(this)?;
-        if state.closed{return Err(ServiceError::failed_precondition("schedule closed"));}
-        state.closed=true;
+    fn terminate(
+        ctx: &mut MutableContext<'_>,
+        this: Handle<Self>,
+        _: &crate::component::TerminateRequest,
+    ) -> Result<(), ServiceError> {
+        let state = ctx.data_mut(this)?;
+        if state.closed {
+            return Err(ServiceError::failed_precondition("schedule closed"));
+        }
+        state.closed = true;
         Ok(())
     }
 
