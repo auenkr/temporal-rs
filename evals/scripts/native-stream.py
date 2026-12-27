@@ -43,7 +43,7 @@ def capture(phase):
     if swap:
         sender = modes[mode][0] if phase == 'original' else ('rust' if swap == 'go' else 'go')
         active = listener(sys.argv[2], 7234, sender)
-        receiver = 'rust' if os.environ.get('NATIVE_SOURCE_LOSS') == 'true' else 'go'
+        receiver = 'rust' if os.environ.get('NATIVE_RUST_RECEIVER') == 'true' else 'go'
         standby = listener(sys.argv[3], 8234, receiver)
         require(active['services'] == standby['services'] == ['history'], active)
         trace = json.load(sys.stdin)
@@ -114,7 +114,7 @@ def pair(receiver):
 
 
 def source_pair(scenario):
-    require(scenario in ('abrupt', 'graceful'), scenario)
+    require(scenario in ('abrupt', 'abrupt-go', 'graceful'), scenario)
     reports = {}
     go, rust = 'temporal-server-go', 'temporal-server'
     for mode, order in [('control', (go, go)), ('go', (go, rust)), ('sender', (rust, go))]:
@@ -127,7 +127,7 @@ def source_pair(scenario):
                 require(trace[key] == first[key], trace)
         receiver = rust if scenario == 'abrupt' else go
         require(first['standby']['binary'] == receiver and re.fullmatch('[0-9a-f]{64}', first['digest']), first)
-        if scenario == 'abrupt':
+        if scenario in ('abrupt', 'abrupt-go'):
             require(final['killedPID'] == first['active']['pid'] and final['offlineNext'] == final['initial'], final)
         require((first['active']['binary'], replay['active']['binary']) == order, records)
         require(replay['active'] == final['active'] and replay['epoch'] > first['epoch'], records)
