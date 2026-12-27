@@ -39,6 +39,8 @@ func historySync(ctx context.Context, env *Env, h hs.HistoryServiceClient, ns st
  _,err:=h.SyncShardStatus(ctx,&hs.SyncShardStatusRequest{SourceCluster:tc.source,ShardId:tc.id,StatusTime:tc.stamp})
  code:=codes.InvalidArgument; if tc.message=="" {code=codes.OK}; if err:=check(err,code,tc.message);err!=nil{return err}
  }
+ _,localErr:=h.SyncShardStatus(ctx,&hs.SyncShardStatusRequest{SourceCluster:"active",ShardId:shard,StatusTime:timestamppb.Now()})
+ if err:=check(localErr,codes.Internal,"panic: Cannot set current time for current cluster");err!=nil{return err}
  sync := func(r *hs.SyncActivityRequest, code codes.Code, message string) error {
  _,err:=h.SyncActivity(ctx,r); return check(err,code,message)
  }

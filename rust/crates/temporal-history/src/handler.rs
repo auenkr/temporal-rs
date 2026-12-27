@@ -200,12 +200,7 @@ macro_rules! workflow_methods {
                     return Err(Status::invalid_argument("Timestamp not set on request."));
                 }
                 let shard = self.controller.shard(input.shard_id).map_err(|e| self.status(e))?;
-                let engine = shard.engine().await.map_err(|e| self.status(e))?;
-                if input.source_cluster == shard.services().clusters.current_cluster_name() {
-                    return Err(Status::internal("Cannot set current time for current cluster"));
-                }
-                shard.set_current_time(&input.source_cluster, time);
-                engine.notify_new_tasks(&shard.services().categories.iter().map(|category| (category, Vec::new())).collect());
+                shard.sync_remote_time(&input.source_cluster, time).await.map_err(|e| self.status(e))?;
                 Ok(Response::new(SyncShardStatusResponse {}))
             }
 

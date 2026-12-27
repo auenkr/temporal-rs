@@ -34,3 +34,5 @@ jobs:
         run: go build ./cmd/evals
       - working-directory: rust
         run: cargo clippy -p temporal-history --locked -- -D warnings
+      - working-directory: rust
+        run: cargo test -p temporal-history --locked time_of_clusters
