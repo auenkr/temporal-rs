@@ -216,6 +216,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return err
 	}
 	var rejectedTask atomic.Int64
+	var staleSlot atomic.Int64
 	var connection int64
 	if r.outbound != nil {
 		connection = r.outbound.next.Add(1)
@@ -231,6 +232,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if id := staleSlot.Load(); id > 0 {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if ack > id && staleSlot.CompareAndSwap(id, 0) {
+					r.forkActivity.checkpoint <- ack
+				}
 			}
 			if id := rejectedTask.Load(); id > 0 {
 				state := req.GetSyncReplicationState()
@@ -285,6 +293,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var groupedRun string
 	var activityUpdates []*replicationspb.ReplicationTask
 	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
+	var earlier *replicationspb.ReplicationTask
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -296,10 +305,24 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			buffer := len(delayed) != 0
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
 				if r.forkActivity.displaced(task) {
-					buffer = task.GetVersionedTransition().GetTransitionCount() == 1
+					buffer = task.GetVersionedTransition().GetTransitionCount() < displacedTerminal()-1
 				}
 				if err := r.forkActivity.intercept(ctx, task); err != nil {
 					return err
+				}
+				if os.Getenv("DISPLACED_ORDER") == "true" && r.forkActivity.displaced(task) {
+					switch task.VersionedTransition.TransitionCount {
+					case 2:
+						earlier = task
+					case 3:
+						if earlier == nil || earlier.SourceTaskId >= task.SourceTaskId || earlier.Priority != task.Priority || earlier.GetSyncVersionedTransitionTaskAttributes().RunId != task.GetSyncVersionedTransitionTaskAttributes().RunId {
+							return fmt.Errorf("missing ordered heartbeat slots")
+						}
+						earlier.Attributes, task.Attributes = task.Attributes, earlier.Attributes
+						earlier.VersionedTransition, task.VersionedTransition = task.VersionedTransition, earlier.VersionedTransition
+						staleSlot.Store(task.SourceTaskId)
+						fmt.Printf("displaced order 3 then 2 slots=%d,%d priority=%v\n", earlier.SourceTaskId, task.SourceTaskId, task.Priority)
+					}
 				}
 			}
 			if buffer {

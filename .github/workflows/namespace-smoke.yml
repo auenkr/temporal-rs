@@ -511,6 +511,7 @@ jobs:
               fi
               if [[ '${{ inputs.history_case }}' == activity_failback_displaced ]]; then
                 export FAILBACK_DISPLACED=true FAILBACK_RUN_CONFLICT=true
+                export DISPLACED_ORDER="${{ inputs.fixture == 'displaced-order' }}"
               elif [[ '${{ inputs.history_case }}' == activity_failback_run_conflict ]]; then
                 export FAILBACK_RUN_CONFLICT=true
               fi

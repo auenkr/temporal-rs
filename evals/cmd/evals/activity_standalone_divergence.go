@@ -23,10 +23,17 @@ type activityFork struct {
 	frames         chan *rep.ReplicationTask
 	release        chan struct{}
 	terminal       chan struct{}
+	checkpoint     chan int64
 }
 
 func newActivityFork(version, count int64) *activityFork {
-	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{}), make(chan struct{})}
+	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{}), make(chan struct{}), make(chan int64, 1)}
+}
+func displacedTerminal() int64 {
+	if os.Getenv("DISPLACED_ORDER") == "true" {
+		return 4
+	}
+	return 3
 }
 func (g *activityFork) displaced(task *rep.ReplicationTask) bool {
 	a := task.GetSyncVersionedTransitionTaskAttributes()
@@ -39,7 +46,7 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	}
 	vt := task.GetVersionedTransition()
 	art := a.GetVersionedTransitionArtifact()
-	if os.Getenv("FAILBACK_DISPLACED") == "true" && vt.GetTransitionCount() == 3 && vt.GetNamespaceFailoverVersion() == g.version && strings.HasPrefix(task.GetVerifyVersionedTransitionTaskAttributes().GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) {
+	if os.Getenv("FAILBACK_DISPLACED") == "true" && vt.GetTransitionCount() == displacedTerminal() && vt.GetNamespaceFailoverVersion() == g.version && strings.HasPrefix(task.GetVerifyVersionedTransitionTaskAttributes().GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) {
 		select {
 		case <-g.terminal:
 			return nil
@@ -53,8 +60,8 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-runs-%d-", g.version)) && vt.GetTransitionCount() == 1 && vt.GetNamespaceFailoverVersion() == g.version
 		fmt.Printf("run conflict id=%s run=%s\n", a.WorkflowId, a.RunId)
 		if g.displaced(task) {
-			hold = vt.GetTransitionCount() >= 2
-			if vt.GetTransitionCount() == 3 {
+			hold = vt.GetTransitionCount() >= displacedTerminal()-1
+			if vt.GetTransitionCount() == displacedTerminal() {
 				gate = g.terminal
 			}
 		}
@@ -89,7 +96,7 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 		art := a.GetVersionedTransitionArtifact()
 		if path == "LastHeartbeat" && g.displaced(task) && version == 2 {
 			base := art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
-			if base.GetNamespaceFailoverVersion() != version || base.GetTransitionCount() != 1 {
+			if base.GetNamespaceFailoverVersion() != version || base.GetTransitionCount() != count-1 {
 				return nil, fmt.Errorf("expected displaced Go mutation from start, got %v", base)
 			}
 		}

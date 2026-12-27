@@ -83,18 +83,20 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		var beat *pb.ChasmNode
 		terminalCount := int64(2)
 		if os.Getenv("FAILBACK_DISPLACED") == "true" {
-			terminalCount++
-			details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("displaced-" + old.ActivityRunId)}}}
-			if _, err := round.loser.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: old.TaskToken, Identity: worker, Details: details}); err != nil {
-				return err
-			}
-			beat, err = fork.next(ctx, old.ActivityRunId, round.old, 2, "LastHeartbeat")
-			if err != nil {
-				return err
-			}
-			var b activitypb.ActivityHeartbeatState
-			if err := proto.Unmarshal(beat.GetData().GetData(), &b); err != nil || b.TotalHeartbeatCount != 1 || b.RecordedTime == nil || !proto.Equal(b.Details, details) {
-				return fmt.Errorf("invalid displaced heartbeat %v: %v", &b, err)
+			terminalCount = displacedTerminal()
+			for count := int64(2); count < terminalCount; count++ {
+				details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("displaced-%s-%d", old.ActivityRunId, count))}}}
+				if _, err := round.loser.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: old.TaskToken, Identity: worker, Details: details}); err != nil {
+					return err
+				}
+				beat, err = fork.next(ctx, old.ActivityRunId, round.old, count, "LastHeartbeat")
+				if err != nil {
+					return err
+				}
+				var b activitypb.ActivityHeartbeatState
+				if err := proto.Unmarshal(beat.GetData().GetData(), &b); err != nil || int64(b.TotalHeartbeatCount) != count-1 || b.RecordedTime == nil || !proto.Equal(b.Details, details) {
+					return fmt.Errorf("invalid displaced heartbeat %v: %v", &b, err)
+				}
 			}
 		}
 		if owner, err := activityOwner(ctx, round.winner, ns, id); err != nil || owner != "" {
@@ -151,6 +153,14 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			return err
 		}
 		if beat != nil {
+			if terminalCount == 4 {
+				select {
+				case ack := <-fork.checkpoint:
+					fmt.Printf("displaced checkpoint run=%s ack=%d\n", old.ActivityRunId, ack)
+				case <-time.After(45 * time.Second):
+					return fmt.Errorf("missing displaced checkpoint")
+				}
+			}
 			if err := awaitRestore(ctx, "displaced heartbeat", func(ctx context.Context) error {
 				return displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat)
 			}); err != nil {
