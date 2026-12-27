@@ -1,0 +1,20 @@
+name: History remote method registry audit
+on:
+  push:
+    branches: [t3/history-invoke-success]
+    paths: ['go', 'evals/scripts/history-baseline.py', '.github/workflows/history-invoke-registry.yml']
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - working-directory: evals
+        env:
+          RESULTS: ${{ runner.temp }}
+        run: python3 scripts/history-baseline.py remote-registry
