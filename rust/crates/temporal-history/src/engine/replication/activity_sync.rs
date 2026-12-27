@@ -2,6 +2,7 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::time::{is_zero, time_value};
+use temporal_common::error::ErrorKind;
 
 impl WorkflowApi {
     /// Stale deliveries are successful consumption only on the replication stream.
@@ -38,7 +39,7 @@ impl WorkflowApi {
             start_version: task.start_version,
         };
         match self.sync_activity(request).await {
-            Err(Error::Service(e)) if e.kind() == &temporal_common::error::ErrorKind::AlreadyExists => Ok(()),
+            Err(Error::Service(e)) if e.kind() == &ErrorKind::AlreadyExists => Ok(()),
             result => result,
         }
     }
