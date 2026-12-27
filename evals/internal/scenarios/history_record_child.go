@@ -17,7 +17,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var HistoryRecordChild = Scenario{Name: "history_record_child", Once: true, Run: historyVerifyChild}
+const historyRecordChildName = "history_record_child"
+
+var HistoryRecordChild = Scenario{Name: historyRecordChildName, Once: true, Run: historyVerifyChild}
 
 func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child client.WorkflowRun, pending *persistencepb.ChildExecutionInfo, info *persistencepb.WorkflowExecutionInfo, childRow func() (string, error)) error {
 	type request = h.RecordChildExecutionCompletedRequest

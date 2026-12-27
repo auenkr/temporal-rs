@@ -93,7 +93,7 @@ func historyVerifyChild(ctx context.Context, env *Env) error {
 		return fmt.Errorf("child SQL row does not link to parent initiation %d: %v", pending.InitiatedEventId, err)
 	}
 	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
-	if os.Getenv("EVALS_SCENARIO") == HistoryRecordChild.Name {
+	if os.Getenv("EVALS_SCENARIO") == historyRecordChildName {
 		return recordChildRetries(ctx, env, ns, parent, child, &pending, storedChild.info, childRow)
 	}
 	conn, err := historyConn(ctx)
