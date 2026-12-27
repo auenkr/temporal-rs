@@ -366,9 +366,7 @@ impl MutableState {
             return Ok(false);
         }
         let root: a::ActivityState = self.activity_data("")?;
-        if !matches!(root.status(), Phase::Started | Phase::CancelRequested)
-            || !root.eager_execution_accepted
-        {
+        if !matches!(root.status(), Phase::Started | Phase::CancelRequested) {
             return Ok(false);
         }
         let attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
@@ -574,14 +572,12 @@ impl MutableState {
                         total_heartbeat_count: info.total_heartbeat_count + 1,
                     },
                 );
-                if root.eager_execution_accepted {
-                    self.schedule_standalone_timer(
-                        heartbeat_timer(),
-                        time_value(now.as_ref()),
-                        root.heartbeat_timeout,
-                        attempt.stamp,
-                    )?;
-                }
+                self.schedule_standalone_timer(
+                    heartbeat_timer(),
+                    time_value(now.as_ref()),
+                    root.heartbeat_timeout,
+                    attempt.stamp,
+                )?;
                 return Ok(if root.status() == Phase::CancelRequested {
                     WriteResult::CancelRequested
                 } else {
