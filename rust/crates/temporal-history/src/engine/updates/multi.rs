@@ -1,6 +1,8 @@
 use super::*;
 use crate::engine::signal_with_start::{current_record, is_not_found};
 use crate::engine::start::{Duplicate, check_version, event_link};
+use crate::workflow::update::aborted_by_closing_workflow;
+use temporal_namespace::Namespace;
 use temporal_persistence::types::WorkflowKeyRequest;
 use temporal_proto::temporal::api::enums::v1::{
     WorkflowExecutionStatus as Status, WorkflowIdConflictPolicy as Conflict,
@@ -55,30 +57,67 @@ fn response(
 impl WorkflowApi {
     pub async fn execute_multi_operation(
         &self,
-        mut input: api::ExecuteMultiOperationRequest,
+        input: api::ExecuteMultiOperationRequest,
         client: &dyn MatchingService,
     ) -> Result<api::ExecuteMultiOperationResponse> {
         let shard = self.shard()?;
         let namespace = Self::active_namespace(&shard, &input.namespace_id).await?;
+        let first = self.multi_attempt(&input, client, &shard, &namespace).await;
+        let Err(error) = first else {
+            return first;
+        };
+        if error != aborted_by_closing_workflow() {
+            return Err(error);
+        }
+        if !keys::ENABLE_UPDATE_WITH_START_RETRY_ON_CLOSED_WORKFLOW_ABORT
+            .get(&self.dynamic)
+            .value(namespace.name())
+        {
+            return Err(update_error(error));
+        }
+        match self.multi_attempt(&input, client, &shard, &namespace).await {
+            Err(error) if error == aborted_by_closing_workflow() => {
+                let retryable = keys::ENABLE_UPDATE_WITH_START_RETRYABLE_ERROR_ON_CLOSED_WORKFLOW_ABORT
+                    .get(&self.dynamic)
+                    .value(namespace.name());
+                Err(update_error(if retryable {
+                    ServiceError::aborted(error.to_string()).into()
+                } else {
+                    error
+                }))
+            }
+            result => result,
+        }
+    }
+
+    async fn multi_attempt(
+        &self,
+        input: &api::ExecuteMultiOperationRequest,
+        client: &dyn MatchingService,
+        shard: &Arc<dyn ShardContext>,
+        namespace: &Arc<Namespace>,
+    ) -> Result<api::ExecuteMultiOperationResponse> {
         if input.operations.len() != 2 {
             return Err(Error::invalid_argument("expected exactly 2 operations"));
         }
-        let Some(Operation::UpdateWorkflow(update)) = input.operations[1].operation.take() else {
+        let Some(Operation::UpdateWorkflow(update)) = &input.operations[1].operation else {
             return Err(Error::invalid_argument(
                 "expected second operation to be Update Workflow",
             ));
         };
-        let Some(Operation::StartWorkflow(mut start)) = input.operations[0].operation.take() else {
+        let Some(Operation::StartWorkflow(start)) = &input.operations[0].operation else {
             return Err(Error::invalid_argument(
                 "expected first operation to be Start Workflow",
             ));
         };
+        let mut start = start.clone();
         let request = start
             .start_request
             .as_mut()
             .ok_or_else(|| start_error(Error::invalid_argument("Missing start request.")))?;
         let update_request = update
             .request
+            .as_ref()
             .ok_or_else(|| update_error(Error::invalid_argument("missing update request")))?;
         let workflow_id = &input.workflow_id;
         if start.namespace_id != input.namespace_id
@@ -118,7 +157,7 @@ impl WorkflowApi {
         match shard.get_current_execution(lookup).await {
             Ok(current) => {
                 let key = WorkflowKey::new(&input.namespace_id, workflow_id, &current.run_id);
-                let mut lease = self.request_lease(&shard, key).await.map_err(start_error)?;
+                let mut lease = self.request_lease(shard, key).await.map_err(start_error)?;
                 let events = loader(shard.as_ref());
                 let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
                 let known = registry
@@ -147,9 +186,15 @@ impl WorkflowApi {
                     };
                     pointer.release()?;
                     let updated = self
-                        .update_locked(&shard, lease, update_request, client)
+                        .update_locked(shard, lease, update_request, client)
                         .await
-                        .map_err(update_error)?;
+                        .map_err(|error| {
+                            if error == aborted_by_closing_workflow() {
+                                error
+                            } else {
+                                update_error(error)
+                            }
+                        })?;
                     return Ok(response(result, updated));
                 }
                 self.prepare_start(namespace.name(), request)
@@ -169,7 +214,7 @@ impl WorkflowApi {
                     Duplicate::Terminate => replacement = Some(lease),
                     Duplicate::Follow => {
                         let version = state.close_version().map_err(start_error)?;
-                        check_version(shard.as_ref(), &namespace, version).map_err(start_error)?;
+                        check_version(shard.as_ref(), namespace, version).map_err(start_error)?;
                         previous = Some((current.run_id, version));
                         lease.release()?;
                     }
@@ -186,7 +231,7 @@ impl WorkflowApi {
         }
         let run_id = Uuid::new_v4().to_string();
         let state = self
-            .new_run(&shard, &namespace, &start, &run_id, None)
+            .new_run(shard, namespace, &start, &run_id, None)
             .map_err(start_error)?;
         let mut lease = self
             .cache
@@ -204,16 +249,16 @@ impl WorkflowApi {
             .map_err(update_error)?;
         if let Some(current) = replacement {
             self.replace_locked(
-                &shard,
+                shard,
                 current,
-                &namespace,
+                namespace,
                 &run_id,
                 Write::Replace(Box::new(lease)),
             )
             .await
             .map_err(start_error)?;
         } else {
-            Self::create_locked(&shard, lease, previous.as_ref())
+            Self::create_locked(shard, lease, previous.as_ref())
                 .await
                 .map_err(start_error)?;
         }

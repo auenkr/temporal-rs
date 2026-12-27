@@ -282,16 +282,16 @@ impl WorkflowApi {
         update_identity(&input)?;
         let shard = self.shard()?;
         let lease = self.request_lease(&shard, key).await?;
-        self.update_locked(&shard, lease, input, client).await
+        self.update_locked(&shard, lease, &input, client).await
     }
 
     async fn prepare_update(
         &self,
         shard: &dyn ShardContext,
         mut lease: Lease,
-        input: public::UpdateWorkflowExecutionRequest,
+        input: &public::UpdateWorkflowExecutionRequest,
     ) -> Result<(Lease, PendingUpdate)> {
-        let (request, id) = update_identity(&input)?;
+        let (request, id) = update_identity(input)?;
         let stage = input
             .wait_policy
             .as_ref()
@@ -344,7 +344,7 @@ impl WorkflowApi {
         &self,
         shard: &Arc<dyn ShardContext>,
         lease: Lease,
-        input: public::UpdateWorkflowExecutionRequest,
+        input: &public::UpdateWorkflowExecutionRequest,
         client: &dyn MatchingService,
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let (lease, pending) = self.prepare_update(shard.as_ref(), lease, input).await?;
