@@ -22,4 +22,19 @@ Public assertions cover both run selectors and oversized payload routes.
 Retrieve `history-activity-shared` by exact SHA. Inspect `revision.txt` and
 each mode's config, reports, logs and comparison separately. A failed control
 skips its candidate; later modes still run after successful builds. Results
-pending. This does not replace direct force or start-race evidence.
+for the original revision are recorded below. This does not replace direct force or start-race evidence.
+
+## Enabled retry stamp follow-up
+
+Coordinator-reported run `52064991824`, job `160986452688` on `58869462`:
+public, validity and default retry passed both legs. Enabled retry passed Go
+but failed Rust History after a running activity was paused: persisted stamp
+1 instead of 2. This was not a four-pair pass.
+
+Go `MutableStateImpl.RetryActivity` reads `EnableActivityRetryStampIncrement`
+on paused retry. Rust already checks the mutable-state setting for paused and
+ordinary retries, but the History server factory left it at the false default.
+`t3/history-activity-retry-stamp-fix` binds the existing global dynamic key
+when building mutable-state settings. Default remains false. No retry math,
+probe blobs, config files or assertions changed. The same four-pair job runs
+on push; its result is pending. This does not test hot reload on cached runs.

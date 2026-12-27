@@ -1,8 +1,8 @@
 name: Shared History activity verification
 on:
   push:
-    branches: [t3/history-activity-shared-verification]
-    paths: ['.github/workflows/history-activity-shared.yml', 'evals/scripts/history-activity-shared.sh']
+    branches: [t3/history-activity-shared-verification, t3/history-activity-retry-stamp-fix]
+    paths: ['.github/workflows/history-activity-shared.yml', 'evals/scripts/history-activity-shared.sh', 'rust/crates/temporal-server/src/services/history.rs']
 permissions:
   contents: read
 jobs:
