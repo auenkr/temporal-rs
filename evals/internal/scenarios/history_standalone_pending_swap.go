@@ -86,7 +86,8 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
 	}
 	var old *retiredActivity
-	if scenario == "history_standalone_reuse_swap" {
+	waitSwap := scenario == "history_standalone_wait_swap"
+	if scenario == "history_standalone_reuse_swap" || waitSwap {
 		var err error
 		old, err = retireActivity(ctx, api, request)
 		if err != nil {
@@ -148,6 +149,11 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			return err
 		}
 	}
+	if waitSwap {
+		if err := unchangedActivityWait(ctx, api, old.query, old.closed); err != nil {
+			return err
+		}
+	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
 	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	task, err := api.PollActivityTaskQueue(pollCtx, poll)
@@ -174,6 +180,21 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			return err
 		}
 	}
+	var waiting chan activityWaitResult
+	if waitSwap {
+		if err := advancedActivityWait(ctx, api, query, before, started); err != nil {
+			return err
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+		defer cancelWait()
+		waiting = make(chan activityWaitResult, 1)
+		go func() { waiting <- describeWithToken(waitCtx, api, query, started) }()
+		select {
+		case early := <-waiting:
+			return fmt.Errorf("Describe returned before completion: %v %v", early.response, early.err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("finished-" + id)}}}
 	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: poll.Identity, Result: result}); err != nil {
 		return err
@@ -181,6 +202,16 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	closed, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || closed.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED || closed.GetInfo().GetAttempt() != 1 || !proto.Equal(closed.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("completion %v: %v", closed, err)
+	}
+	if waitSwap {
+		observed := <-waiting
+		if observed.err != nil || !proto.Equal(observed.response, closed) {
+			return fmt.Errorf("completion wake got=%v want=%v: %v", observed.response, closed, observed.err)
+		}
+		if err := unchangedActivityWait(ctx, api, query, closed); err != nil {
+			return err
+		}
+		fmt.Printf("wait %s->%s canceled=empty scheduled-token=started completion=woke completed=empty\n", from, to)
 	}
 	if old != nil {
 		if err := old.probeReusePartitions(ctx, "completed"); err != nil {

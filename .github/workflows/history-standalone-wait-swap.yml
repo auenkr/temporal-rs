@@ -1,0 +1,11 @@
+name: Standalone Describe waits across History takeover
+on:
+  push:
+    branches: [t3/history-standalone-wait-swap]
+permissions:
+  contents: read
+jobs:
+  wait-swap:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_wait_swap

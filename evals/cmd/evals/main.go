@@ -280,6 +280,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_replicate_state" {
 		selected = []scenarios.Scenario{scenarios.HistoryReplicateState}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_standalone_wait_swap" {
+		selected = []scenarios.Scenario{scenarios.HistoryStandaloneWaitSwap(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_swap" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseSwap(impl["history"])}
 	}

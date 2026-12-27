@@ -1,0 +1,5 @@
+# Standalone Describe waits after History replacement
+
+Separate candidate on issuance revision `851daa957`. The existing standalone reads termination probe does not exercise a pre-replacement token or unchanged closed runs. Pinned Go `chasm/lib/activity/handler.go` uses PollComponent and a buffered deadline; `chasm/transition_history.go` compares execution keys and transition tips. Rust Describe currently issues a token but does not inspect the submitted token.
+
+The isolated selector retains the reuse gates. After replacement, resubmit the old canceled run's token with its explicit ID and require delayed empty success, not deadline error or a successor snapshot. After pickup require the original scheduled token to return the started snapshot. Require no early return for 500 ms with the started token, then complete and compare the wake response with fresh Describe. Repeat the empty-success check on the completed run. This tests resubmission across ownership changes, not survival of an open connection during shutdown, nor server-side waiter registration. No production change. Awaiting paired Actions evidence.
