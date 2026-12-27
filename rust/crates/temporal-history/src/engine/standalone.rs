@@ -391,7 +391,7 @@ impl WorkflowApi {
         })
     }
 
-    pub(super) async fn process_standalone_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+    pub async fn process_standalone_timer(&self, task: &crate::tasks::Task) -> Result<()> {
         let shard = self.shard()?;
         let key = &task.workflow_key;
         let mut lease = self.any_run(&shard, key, archetype()).await?;
@@ -402,9 +402,21 @@ impl WorkflowApi {
                 "standalone timer ahead of namespace ownership",
             ));
         }
-        if !(state.dispatch_standalone_retry(task.visibility_time)?
-            || state.expire_standalone(task.visibility_time)?)
-        {
+        let changed = match &task.kind {
+            crate::tasks::TaskKind::Chasm(timer) => {
+                if !Self::is_standalone_dispatch(task)
+                    || state.standalone_dispatch(&timer.info)?.is_none()
+                {
+                    return lease.release();
+                }
+                state.dispatch_standalone_retry(task.visibility_time)?
+            }
+            _ => {
+                state.dispatch_standalone_retry(task.visibility_time)?
+                    || state.expire_standalone(task.visibility_time)?
+            }
+        };
+        if !changed {
             return lease.release();
         }
         lease

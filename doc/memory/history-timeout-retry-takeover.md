@@ -14,9 +14,10 @@ deadline and failure before due, with byte-identical CHASM rows. The existing
 retry gates then require actual Matching pickup and terminal exhaustion.
 No synthetic failure, duplicate timer insertion or retry deadline rewrite.
 
-Dependency before verification: M7 `c05b27011` (failure swap evidence
+The isolated verification branch imports the Rust changes from M7
+`c05b27011` (failure swap evidence
 `52120048067`) writes scheduled dispatch as CHASM, unlike the CHASM_PURE
 wake on `1f748b264`. Preserve M7's `persist_standalone_dispatch` call when
 resolving `standalone/retry.rs`; retain timeout timer cleanup before it.
 Keep M7's failure matrix separate so the extra restart axis does not repeat
-timeout jobs. This fixture does not itself import or replace M7 production.
+timeout jobs. Do not pick the verification-only dependency again on M2.

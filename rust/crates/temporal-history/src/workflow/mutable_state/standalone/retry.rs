@@ -1,10 +1,8 @@
 use super::*;
-use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration};
 use crate::workflow::retry::{is_retryable, requested_delay};
 use temporal_common::backoff::exponential_retry_interval;
 use temporal_common::failure::{server, truncate};
-use temporal_persistence::serialization::encode;
 
 pub(super) fn backoff(
     root: &a::ActivityState,
@@ -86,39 +84,13 @@ impl MutableState {
         self.activity_node("", Some(archetype()), &root);
         self.activity_node("LastAttempt", None, &attempt);
         let node = self.chasm_nodes.get_mut("").expect("activity root");
-        let transition = node.metadata.last_update_versioned_transition;
         let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else {
             return Err(Error::internal("missing activity component"));
         };
         attrs
             .pure_tasks
             .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
-        attrs
-            .side_effect_tasks
-            .retain(|task| task.type_id != dispatch_type());
-        attrs.side_effect_tasks.push(PureTask {
-            type_id: dispatch_type(),
-            scheduled_time: attempt.dispatch_time,
-            data: Some(
-                encode(&a::ActivityDispatchTask {
-                    stamp: attempt.stamp,
-                    dispatch_reason: a::DispatchReason::Retry as i32,
-                    start_delay_bucket: a::StartDelayBucket::None as i32,
-                })
-                .into(),
-            ),
-            versioned_transition: transition,
-            versioned_transition_offset: 1,
-            physical_task_status: 1,
-            ..Default::default()
-        });
-        self.add_task(self.new_task(
-            due,
-            TaskKind::ChasmPure {
-                archetype_id: archetype(),
-            },
-        ));
-        Ok(())
+        self.persist_standalone_dispatch(attempt.stamp, true, due)
     }
 
     pub(crate) fn dispatch_standalone_retry(&mut self, fire: Time) -> Result<bool> {

@@ -1,5 +1,7 @@
 name: History timeout retry takeover
 on:
+  push:
+    branches: [t3/history-timeout-retry-swap-verify]
   workflow_dispatch:
 permissions:
   contents: read
