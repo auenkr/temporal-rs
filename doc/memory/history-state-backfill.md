@@ -43,3 +43,34 @@ Rust uses a fresh local root branch ID; Go may reuse the source ID. This
 does not establish byte-identical branch tokens across clusters. The shared
 `rebuild_fork` extraction matches M2 Wave2 `5288f0730`; retain its other
 replication module declarations during integration.
+
+## Completed and failed roots
+
+`t3/history-state-closed-roots` extends `4efd2dc74` without import changes.
+Broader CI `52055211798` passed the preceding termination implementation
+at `9b7c0b34843c60a532f9fb0e4160290091c4558a`. The new controls at
+`f80243ead` passed pinned Go and reproduced the previous Rust rejection
+on the first completed root in `52058252566`. Paired `52058330746` passed
+both jobs at `1d74b36733f6fe05207a2752608daad81f62b846`. Full CI
+`52058405742` passed on the rustfmt-only follow-up
+`747723470ba36cff87689418e0abe60d481b0155`, including the default PostgreSQL
+service swaps and isolated Worker comparisons; optional Matching coverage
+and acceptance were skipped.
+
+The same two-cell fixture now polls real Go workflow tasks. It returns
+either a binary result or a nonretryable application failure with the run ID
+in its details. For the two-task cases the first reply forces a new task.
+One task produces five events in batches [2,1,2], two produce eight in
+[2,1,2,1,2]. The receiver validates schedule/start/completion references,
+terminal status, linked task ID, no successor and the full event sequence
+before publishing. Only missing, single-version roots gain these layouts;
+the three-event termination and divergent termination checks still run.
+
+Each added run was absent on standby, fetched through one paginated Admin
+read sequence, then delivered again without another fetch. Database reloads
+showed next event IDs 6 or 9, the expected closed status and a single owner
+and branch. Full local events and decoded SQL nodes matched the source,
+including result or failure details, after both deliveries and again after
+Go took over standby History. No support is inferred for longer task chains,
+alternative batching, completed/failed forks, retries with a successor,
+activities, signals, children or other unsupported snapshot shapes.
