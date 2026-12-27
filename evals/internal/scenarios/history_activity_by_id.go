@@ -41,7 +41,7 @@ func HistoryActivityByID(original string) Scenario {
 	}}
 }
 
-func (w pausedWorkflow) byIDTakeover(ctx context.Context, original string) error {
+func (w pausedWorkflow) startByIDActivity(ctx context.Context) (*ws.PollActivityTaskQueueResponse, error) {
 	schedule := &commandpb.ScheduleActivityTaskCommandAttributes{
 		ActivityId: "a", ActivityType: &commonpb.ActivityType{Name: "activity"}, TaskQueue: &taskqueuepb.TaskQueue{Name: w.queue},
 		StartToCloseTimeout: durationpb.New(10 * time.Minute), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumAttempts: 5},
@@ -50,9 +50,13 @@ func (w pausedWorkflow) byIDTakeover(ctx context.Context, original string) error
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 		Attributes:  &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	task, err := w.pollActivity(ctx)
+	return w.pollActivity(ctx)
+}
+
+func (w pausedWorkflow) byIDTakeover(ctx context.Context, original string) error {
+	task, err := w.startByIDActivity(ctx)
 	if err != nil {
 		return err
 	}
