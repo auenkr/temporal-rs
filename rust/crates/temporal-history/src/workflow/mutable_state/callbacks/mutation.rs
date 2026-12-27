@@ -277,7 +277,8 @@ impl MutableState {
                 && !(matches!(
                     status,
                     Status::Failed | Status::Canceled | Status::TimedOut | Status::Terminated
-                ) && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
+                ) && destination(&state)?
+                    == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
             {
                 return Err(unsupported());
             }
