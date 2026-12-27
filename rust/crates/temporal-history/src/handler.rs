@@ -2,6 +2,7 @@
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
 pub(crate) mod dlq;
+pub mod health;
 mod nexus;
 mod replication;
 mod scheduler;
@@ -80,6 +81,8 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub deep: health::DeepHealth,
+    pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
@@ -187,24 +190,36 @@ macro_rules! workflow_methods {
                 self.replication_stream(request).await
             }
 
+            async fn deep_health_check(&self, _: Request<DeepHealthCheckRequest>) -> std::result::Result<Response<DeepHealthCheckResponse>, Status> {
+                Ok(Response::new(self.deep.check((self.grpc_health)().await)))
+            }
+
             async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {
-                self.replication_status(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("GetReplicationStatusRequest", false, async {
+                    self.replication_status(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn describe_history_host(&self, request: Request<DescribeHistoryHostRequest>) -> std::result::Result<Response<DescribeHistoryHostResponse>, Status> {
-                self.describe_host(request.into_inner()).map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("DescribeHistoryHostRequest", false, async {
+                    self.describe_host(request.into_inner()).map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn get_shard(&self, request: Request<GetShardRequest>) -> std::result::Result<Response<GetShardResponse>, Status> {
-                let id = request.into_inner().shard_id;
-                let shard = self.controller.services().shard_manager.get_or_create_shard(id, None)
-                    .await.map_err(|e| self.status(e.into()))?;
-                Ok(Response::new(GetShardResponse { shard_info: Some(shard.into_message()) }))
+                self.deep.observe("GetShardRequest", false, async {
+                    let id = request.into_inner().shard_id;
+                    let shard = self.controller.services().shard_manager.get_or_create_shard(id, None)
+                        .await.map_err(|e| self.status(e.into()))?;
+                    Ok(Response::new(GetShardResponse { shard_info: Some(shard.into_message()) }))
+                }).await
             }
 
             async fn close_shard(&self, request: Request<CloseShardRequest>) -> std::result::Result<Response<CloseShardResponse>, Status> {
-                self.controller.close_shard(request.into_inner().shard_id).await;
-                Ok(Response::new(CloseShardResponse {}))
+                self.deep.observe("CloseShardRequest", false, async {
+                    self.controller.close_shard(request.into_inner().shard_id).await;
+                    Ok(Response::new(CloseShardResponse {}))
+                }).await
             }
 
             async fn get_dlq_tasks(&self, request: Request<GetDlqTasksRequest>) -> std::result::Result<Response<GetDlqTasksResponse>, Status> {
@@ -216,17 +231,23 @@ macro_rules! workflow_methods {
             }
 
             async fn list_queues(&self, request: Request<ListQueuesRequest>) -> std::result::Result<Response<ListQueuesResponse>, Status> {
-                self.queues(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("ListQueuesRequest", false, async {
+                    self.queues(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn add_tasks(&self, request: Request<AddTasksRequest>) -> std::result::Result<Response<AddTasksResponse>, Status> {
-                let (headers, _, input) = request.into_parts();
-                temporal_common::headers::scope::scope(headers, self.add_to_shard(input)).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("AddTasksRequest", false, async {
+                    let (headers, _, input) = request.into_parts();
+                    temporal_common::headers::scope::scope(headers, self.add_to_shard(input)).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn get_mutable_state(&self, request: Request<GetMutableStateRequest>) -> std::result::Result<Response<GetMutableStateResponse>, Status> {
-                let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
-                self.mutable_state(request.into_inner(), deadline).await.map(Response::new)
+                self.deep.observe("GetMutableStateRequest", false, async {
+                    let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
+                    self.mutable_state(request.into_inner(), deadline).await.map(Response::new)
+                }).await
             }
 
             async fn poll_mutable_state(&self, request: Request<PollMutableStateRequest>) -> std::result::Result<Response<PollMutableStateResponse>, Status> {
@@ -259,13 +280,17 @@ macro_rules! workflow_methods {
             }
 
             async fn complete_nexus_operation_chasm(&self, request: Request<CompleteNexusOperationChasmRequest>) -> std::result::Result<Response<CompleteNexusOperationChasmResponse>, Status> {
-                let (headers, _, input) = request.into_parts();
-                temporal_common::headers::scope::scope(headers, self.complete_chasm_operation(input)).await
+                self.deep.observe("CompleteNexusOperationChasmRequest", false, async {
+                    let (headers, _, input) = request.into_parts();
+                    temporal_common::headers::scope::scope(headers, self.complete_chasm_operation(input)).await
+                }).await
             }
 
             async fn complete_nexus_operation(&self, request: Request<CompleteNexusOperationRequest>) -> std::result::Result<Response<CompleteNexusOperationResponse>, Status> {
-                let (headers, _, input) = request.into_parts();
-                temporal_common::headers::scope::scope(headers, self.complete_operation(input)).await
+                self.deep.observe("CompleteNexusOperationRequest", false, async {
+                    let (headers, _, input) = request.into_parts();
+                    temporal_common::headers::scope::scope(headers, self.complete_operation(input)).await
+                }).await
             }
 
             async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
@@ -293,110 +318,126 @@ macro_rules! workflow_methods {
             }
 
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
-                let headers = request.metadata().clone();
-                let input = request.into_inner();
-                let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
-                let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                temporal_common::headers::scope::scope(headers, api.get_workflow_execution_history(input)).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("GetWorkflowExecutionHistoryRequest", request.get_ref().request.as_ref().is_some_and(|r| r.wait_new_event), async {
+                    let headers = request.metadata().clone();
+                    let input = request.into_inner();
+                    let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                    let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    temporal_common::headers::scope::scope(headers, api.get_workflow_execution_history(input)).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn record_activity_task_heartbeat(&self, request: Request<RecordActivityTaskHeartbeatRequest>) -> std::result::Result<Response<RecordActivityTaskHeartbeatResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let heartbeat = input.heartbeat_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing heartbeat request."))?;
-                let token = Task::decode(&heartbeat.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.record_activity_task_heartbeat(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RecordActivityTaskHeartbeatRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let heartbeat = input.heartbeat_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing heartbeat request."))?;
+                    let token = Task::decode(&heartbeat.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.record_activity_task_heartbeat(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn respond_activity_task_completed(&self, request: Request<RespondActivityTaskCompletedRequest>) -> std::result::Result<Response<RespondActivityTaskCompletedResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
-                let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.respond_activity_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RespondActivityTaskCompletedRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
+                    let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.respond_activity_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn respond_workflow_task_completed(&self, request: Request<RespondWorkflowTaskCompletedRequest>) -> std::result::Result<Response<RespondWorkflowTaskCompletedResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
-                let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.respond_workflow_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RespondWorkflowTaskCompletedRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
+                    let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.respond_workflow_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn respond_activity_task_failed(&self, request: Request<RespondActivityTaskFailedRequest>) -> std::result::Result<Response<RespondActivityTaskFailedResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
-                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.respond_activity_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RespondActivityTaskFailedRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
+                    let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.respond_activity_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn respond_activity_task_canceled(&self, request: Request<RespondActivityTaskCanceledRequest>) -> std::result::Result<Response<RespondActivityTaskCanceledResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let inner = input.cancel_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing cancel request."))?;
-                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.respond_activity_task_canceled(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RespondActivityTaskCanceledRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let inner = input.cancel_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing cancel request."))?;
+                    let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.respond_activity_task_canceled(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             async fn respond_workflow_task_failed(&self, request: Request<RespondWorkflowTaskFailedRequest>) -> std::result::Result<Response<RespondWorkflowTaskFailedResponse>, Status> {
-                use prost::Message;
-                use temporal_proto::temporal::server::api::token::v1::Task;
-                let input = request.into_inner();
-                let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
-                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
-                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("invalid task token"));
-                }
-                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.respond_workflow_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe("RespondWorkflowTaskFailedRequest", false, async {
+                    use prost::Message;
+                    use temporal_proto::temporal::server::api::token::v1::Task;
+                    let input = request.into_inner();
+                    let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
+                    let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("invalid task token"));
+                    }
+                    let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.respond_workflow_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             }
 
             $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
-                let input = request.into_inner();
-                if input.namespace_id.is_empty() {
-                    return Err(Status::invalid_argument("Namespace not set on request."));
-                }
-                $(if !input.$component.is_empty() {
-                    return Err(Status::unimplemented("standalone activity component validation"));
-                })?
-                let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))*.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
-                let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
+                self.deep.observe(stringify!($request), false, async {
+                    let input = request.into_inner();
+                    if input.namespace_id.is_empty() {
+                        return Err(Status::invalid_argument("Namespace not set on request."));
+                    }
+                    $(if !input.$component.is_empty() {
+                        return Err(Status::unimplemented("standalone activity component validation"));
+                    })?
+                    let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))*.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                    let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
             })+
         }
     };

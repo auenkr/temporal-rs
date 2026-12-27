@@ -16,6 +16,7 @@ use crate::types::NAMESPACE_REPLICATION_QUEUE_TYPE;
 /// Creates managers on top of a data store.
 #[derive(Clone)]
 pub struct ManagerFactory {
+    pub health_signals: Option<Arc<super::HealthSignals>>,
     stores: Arc<dyn DataStoreFactory>,
     cluster_name: String,
     calls: Calls,
@@ -32,6 +33,7 @@ impl ManagerFactory {
         metrics: Handler,
     ) -> Self {
         Self {
+            health_signals: None,
             stores,
             cluster_name: cluster_name.into(),
             calls,
