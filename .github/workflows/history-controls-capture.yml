@@ -1,0 +1,18 @@
+name: Capture direct workflow controls
+on:
+  push:
+    branches: [wip/m2-direct-workflow-controls]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-controls-capture.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  handoff:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_handoff
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'
