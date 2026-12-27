@@ -39,11 +39,17 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return false
 	}
+	var during *promotionJoin
 	// M2's missing-execution signal observes ownership without consuming a token.
 	move := func(owner int, version int64) error {
 		target := cells[owner].name
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
 			return err
+		}
+		if during != nil {
+			if err := during.first(ctx); err != nil {
+				return err
+			}
 		}
 		for _, cell := range cells {
 			if err := awaitRestore(ctx, fmt.Sprintf("%s observed version %d", cell.name, version), func(ctx context.Context) error {
@@ -53,6 +59,11 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 				}
 				return nil
 			}); err != nil {
+				return err
+			}
+		}
+		if during != nil {
+			if err := during.stale(ctx, clients[1], ns, rejected); err != nil {
 				return err
 			}
 		}
@@ -96,8 +107,23 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	if err := awaitRestore(ctx, "both cells persisted promoted heartbeat", pending); err != nil {
 		return err
 	}
+	if delayed && os.Getenv("PROMOTION_DURING_JOIN") == "true" {
+		during, err = beginPromotionJoin(ctx, cells, name, held)
+		if err != nil {
+			return err
+		}
+		defer during.conn.Close()
+	}
 	if err := move(0, 11); err != nil {
 		return err
+	}
+	if during != nil {
+		if err := during.recoverRead(ctx, cells); err != nil {
+			return err
+		}
+		if err := pending(ctx); err != nil {
+			return err
+		}
 	}
 	// Capture each database independently. Replication can project different
 	// worker metadata onto the two copies of the same checkpoint.
