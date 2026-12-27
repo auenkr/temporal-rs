@@ -394,17 +394,26 @@ impl MutableState {
         self.update_current_version(version, true)?;
         let mut root: a::ActivityState = self.activity_data("")?;
         root.status = Phase::Terminated as i32;
-        root.terminate_state = Some(a::ActivityTerminateState {request_id: uuid::Uuid::new_v4().to_string()});
+        root.terminate_state = Some(a::ActivityTerminateState {
+            request_id: uuid::Uuid::new_v4().to_string(),
+        });
         let failure = Failure {
             message: "Terminate Workflow Due To Version Conflict.".into(),
-            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {identity:"history-service".into()})),
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
+                identity: "history-service".into(),
+            })),
             ..Default::default()
         };
-        let outcome = a::ActivityOutcome {variant:Some(Variant::Failed(Failed{failure:Some(failure)})),..Default::default()};
-        self.activity_node("",Some(archetype()),&root);
-        self.activity_node("Outcome",None,&outcome);
+        let outcome = a::ActivityOutcome {
+            variant: Some(Variant::Failed(Failed {
+                failure: Some(failure),
+            })),
+            ..Default::default()
+        };
+        self.activity_node("", Some(archetype()), &root);
+        self.activity_node("Outcome", None, &outcome);
         self.update_state_status(State::Completed, Status::Terminated)?;
-        self.execution_info.close_time=Some(to_proto_timestamp(self.now()));
+        self.execution_info.close_time = Some(to_proto_timestamp(self.now()));
         Ok(())
     }
 

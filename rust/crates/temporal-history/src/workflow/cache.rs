@@ -361,7 +361,9 @@ impl Lease {
                 };
                 let successor = match &mut update {
                     Write::ContinueAsNew(next) => Some(next.as_mut()),
-                    Write::Replace(lease) | Write::ReplaceWithReplica(lease) => Some(lease.state().expect("installed successor")),
+                    Write::Replace(lease) | Write::ReplaceWithReplica(lease) => {
+                        Some(lease.state().expect("installed successor"))
+                    }
                     _ => None,
                 };
                 let (mode, next, next_events) = match successor {
