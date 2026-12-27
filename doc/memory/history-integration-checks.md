@@ -211,3 +211,25 @@ original session tests. Scope and exclusions are in history-standalone-create.md
   also passed on this revision.
 
 Full CI passed 52104519758 on 381afcac3 and 52105083659 on b7d7e88d9.
+
+## Reverse migration and continuation integration
+
+Full CI 52108113572 passed on 7caa31420, including Worker controls.
+At a844d2a0782ccdcd59de5c58286c2ec597e45d65 the five combined checks
+passed on their first dispatch.
+
+* Full CI 52116953487 includes job 161152688140. Both original shard
+  tests and the heartbeat rollback control passed at 13:50:22 UTC.
+  The PostgreSQL service swaps and Worker comparisons also passed.
+* 52116902941 artifact 17980080127 contains two traces. Each recorded
+  60 first calls with no Unavailable result and two sets of four V1/V2
+  streams pinned across opposite branch switches. The prior Admin
+  connection refusal is still documented in history-raw-token-precedence.md.
+* 52116902869 kept normal, fault and rollover comparisons. Across
+  the control and both History swap directions the continuation fixture
+  required ten equal lines each, including inherited priorities 3 and 4.
+* 52116950229 exercised same-owner reverse migration. 52116947035
+  exercised both cross-owner restarts after committing the legacy
+  start. Both returned FailedPrecondition with schedule closed on
+  replay. Coverage is limited to idle paused schedules. The separate
+  active buffered follow-up is outside this revision.
