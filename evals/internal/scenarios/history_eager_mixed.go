@@ -83,17 +83,14 @@ func (batch *MixedSwap) deliver(ctx context.Context) error {
 }
 
 func (batch *MixedSwap) finish(ctx context.Context, replay bool) error {
-	e, w := batch.env, batch.workflow
-	api := e.Client.WorkflowService()
-	for _, task := range batch.tasks {
-		if _, err := api.RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{
-			Namespace: e.Namespace, TaskToken: task.GetTaskToken(), Identity: "mixed",
-		}); err != nil {
+	w := batch.workflow
+	for _, task := range batch.tasks[batch.offset():] {
+		if err := batch.complete(ctx, task); err != nil {
 			return err
 		}
 	}
 	if replay {
-		if err := batch.rejectDuplicates(ctx); err != nil {
+		if err := batch.rejectDuplicates(ctx, batch.tasks); err != nil {
 			return err
 		}
 	}

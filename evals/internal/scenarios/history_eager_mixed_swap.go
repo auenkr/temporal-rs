@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	enums "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	ws "go.temporal.io/api/workflowservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
@@ -22,6 +23,7 @@ type MixedSwap struct {
 	workflow pausedWorkflow
 	tasks    []*ws.PollActivityTaskQueueResponse
 	stored   string
+	before   *historypb.History
 }
 
 func (b *MixedSwap) Close() {
@@ -32,7 +34,7 @@ func (b *MixedSwap) Close() {
 
 const mixedPending = `SELECT encode(data,'hex') FROM activity_info_maps WHERE workflow_id=:'wid' ORDER BY schedule_id;`
 
-func (b *MixedSwap) Scenarios() []Scenario {
+func (b *MixedSwap) Scenarios(partial bool) []Scenario {
 	return []Scenario{
 		{Name: "mixed-deliver", Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, "eager-mixed", false)
@@ -40,15 +42,27 @@ func (b *MixedSwap) Scenarios() []Scenario {
 				return err
 			}
 			b.env = e
-			return b.deliver(ctx)
+			if err := b.deliver(ctx); err != nil || !partial {
+				return err
+			}
+			return b.commitFirst(ctx)
 		}},
 		{Name: "mixed-complete", Once: true, Run: func(ctx context.Context, _ *Env) error {
 			w := b.workflow
+			if partial {
+				if err := b.rejectDuplicates(ctx, b.tasks[:1]); err != nil {
+					return err
+				}
+				events, err := w.history(ctx, w.runID)
+				if err != nil || !proto.Equal(b.before, &historypb.History{Events: events}) {
+					return fmt.Errorf("changed history after recovery and committed replay: %v", err)
+				}
+			}
 			desc, err := b.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
-			if err != nil || len(desc.GetPendingActivities()) != 3 {
+			if err != nil || len(desc.GetPendingActivities()) != 3-b.offset() {
 				return fmt.Errorf("recovered pending count=%d: %v", len(desc.GetPendingActivities()), err)
 			}
-			want := map[string]bool{"first": true, "middle": true, "last": true}
+			want := map[string]bool{"first": !partial, "middle": true, "last": true}
 			for _, ai := range desc.PendingActivities {
 				if !want[ai.ActivityId] || ai.Attempt != 1 || ai.State != enums.PENDING_ACTIVITY_STATE_STARTED {
 					return fmt.Errorf("unexpected recovered activity %q attempt %d state %v", ai.ActivityId, ai.Attempt, ai.State)
@@ -79,10 +93,11 @@ func (b *MixedSwap) Replace(ctx context.Context, target string) error {
 	}
 	stored, err := chainSQL(ctx, b.workflow.id, mixedPending)
 	rows := strings.Fields(stored)
-	if err != nil || len(rows) != 3 {
+	if err != nil || len(rows) != 3-b.offset() {
 		return fmt.Errorf("stopped owner pending count=%d: %v", len(rows), err)
 	}
-	for i, row := range rows {
+	for index, row := range rows {
+		i := index + b.offset()
 		data, err := hex.DecodeString(row)
 		if err != nil {
 			return err
@@ -104,16 +119,59 @@ func (b *MixedSwap) Replace(ctx context.Context, target string) error {
 	return b.env.Cluster.StartStoppedHistory(ctx, target)
 }
 
-func (b *MixedSwap) rejectDuplicates(ctx context.Context) error {
+func (b *MixedSwap) rejectDuplicates(ctx context.Context, tasks []*ws.PollActivityTaskQueueResponse) error {
 	const duplicate = "invalid activityID or activity already timed out or invoking workflow is completed"
-	for _, task := range b.tasks {
-		_, err := b.env.Client.WorkflowService().RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{
-			Namespace: b.env.Namespace, TaskToken: task.TaskToken, Identity: "mixed",
-		})
+	for _, task := range tasks {
+		err := b.complete(ctx, task)
 		var missing *serviceerror.NotFound
 		if !errors.As(err, &missing) || serviceerror.ToStatus(missing).Code() != codes.NotFound || missing.Error() != duplicate {
 			return fmt.Errorf("duplicate %s: %T %v", task.ActivityId, err, err)
 		}
 	}
+	return nil
+}
+
+func (b *MixedSwap) offset() int {
+	if b.before != nil {
+		return 1
+	}
+	return 0
+}
+
+func (b *MixedSwap) complete(ctx context.Context, task *ws.PollActivityTaskQueueResponse) error {
+	_, err := b.env.Client.WorkflowService().RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{
+		Namespace: b.env.Namespace, TaskToken: task.TaskToken, Identity: "mixed",
+	})
+	return err
+}
+
+func (b *MixedSwap) commitFirst(ctx context.Context) error {
+	if err := b.complete(ctx, b.tasks[0]); err != nil {
+		return err
+	}
+	events, err := b.workflow.history(ctx, b.workflow.runID)
+	if err != nil {
+		return err
+	}
+	var start int64
+	committed := false
+	for _, event := range events {
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == 5 {
+			if start != 0 || a.Attempt != 1 {
+				return errors.New("unexpected first activity start")
+			}
+			start = event.EventId
+		}
+		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if committed || a.ScheduledEventId != 5 || start == 0 || a.StartedEventId != start {
+				return errors.New("unexpected pre-crash activity completion")
+			}
+			committed = true
+		}
+	}
+	if !committed {
+		return errors.New("missing first completion before crash")
+	}
+	b.before = &historypb.History{Events: events}
 	return nil
 }
