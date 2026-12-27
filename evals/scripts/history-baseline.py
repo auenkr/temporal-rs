@@ -81,6 +81,13 @@ def report():
     overrides = {(a or b).replace('_', '') for a, b in explicit}
     if len(set(methods)) != 79 or not overrides <= {m.lower() for m in methods}:
         raise RuntimeError('review pinned History service or handler expansion')
+    nexus_window = not config and os.getenv('EVALS_SCENARIO') == 'history_handoff'
+    missing = [('Unknown', 'handler error (NOT_FOUND): service "MissingService" not found'),
+               ('Unknown', 'handler error (NOT_FOUND): operation "MissingOperation" not found')]
+    nexus_expected = {
+        'StartNexusOperation': missing + [('OK', ''), ('OK', '')],
+        'CancelNexusOperation': missing + [('Unknown', 'handler error (NOT_IMPLEMENTED): not implemented')],
+    }
     calls = {}
     health = {}
     for side in ('go', 'rust'):
@@ -89,6 +96,7 @@ def report():
         if state['range_after'] <= state['range_before'] or state['next'] != 6:
             raise RuntimeError(state)
         calls[side] = {}
+        nexus_calls = {m: [] for m in nexus_expected}
         for row in rows:
             if 'health' in row:
                 detail = row['health']
@@ -100,6 +108,10 @@ def report():
             if method not in methods or row['peer'] != '127.0.0.1:7234':
                 raise RuntimeError(row)
             calls[side].setdefault(method, set()).add((row['code'], row['message']))
+            if method in nexus_calls:
+                nexus_calls[method].append((row['code'], row['message']))
+        if nexus_window and nexus_calls != nexus_expected:
+            raise RuntimeError((side, nexus_calls))
     if len(health) != 2 or health['go'] != health['rust']:
         raise RuntimeError(health)
     print('Paired History health', health['go'])
@@ -111,7 +123,11 @@ def report():
             raise RuntimeError((m, dispatch, go, rust))
         if m == 'DeepHealthCheck' and (dispatch != 'override' or go != [('OK', '')] or rust != go):
             raise RuntimeError((m, dispatch, go, rust))
-        if not go and not rust:
+        if nexus_window and m in nexus_expected:
+            if dispatch != 'override' or go != rust or go != sorted(set(nexus_expected[m])):
+                raise RuntimeError((m, dispatch, go, rust))
+            outcome = 'exact-rejections-only' if m == 'CancelNexusOperation' else 'success+exact-error'
+        elif not go and not rust:
             outcome = 'unobserved'
         elif m in ('GetDLQReplicationMessages', 'GetReplicationMessages') and go == rust == [('Unavailable', 'The cluster has global namespace disabled. The operation is not supported.')]:
             outcome = 'disabled-exact-error'

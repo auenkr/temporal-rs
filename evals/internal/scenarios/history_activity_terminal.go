@@ -16,8 +16,6 @@ import (
 	history "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/tasktoken"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -38,35 +36,9 @@ var HistoryActivityTerminal = Scenario{Name: "history_activity_terminal", Once: 
 		return err
 	}
 	namespaceID := ns.GetNamespaceInfo().GetId()
-	var cases []terminalActivity
-	for _, cancel := range []bool{false, true} {
-		queue := "terminal-" + uuid.NewString()
-		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "terminal")
-		if err != nil {
-			return err
-		}
-		activity := terminalActivity{cancel: cancel, pausedWorkflow: pausedWorkflow{
-			resetWorkflow: resetWorkflow{env: env, namespaceID: namespaceID, id: run.GetID(), queue: queue}, runID: run.GetRunID(),
-		}}
-		task, err := activity.startByIDActivity(ctx)
-		if err != nil {
-			return err
-		}
-		activity.polled = task.GetTaskToken()
-		serializer := tasktoken.NewSerializer()
-		token, err := serializer.Deserialize(activity.polled)
-		if err != nil {
-			return err
-		}
-		activity.scheduled = token.ScheduledEventId
-		activity.byID, err = serializer.Serialize(tasktoken.NewActivityTaskToken(namespaceID, activity.id, "", common.EmptyEventID, "a", "", 1, nil, common.EmptyVersion, common.EmptyVersion, nil, 0))
-		if err != nil {
-			return err
-		}
-		if err := activity.exercise(ctx, false); err != nil {
-			return fmt.Errorf("initial owner cancel=%t: %w", cancel, err)
-		}
-		cases = append(cases, activity)
+	cases, err := initialTerminalActivities(ctx, env, namespaceID, nil)
+	if err != nil {
+		return err
 	}
 	if err := cases[0].swapHistory(ctx, cluster.Go); err != nil {
 		return err
@@ -80,7 +52,7 @@ var HistoryActivityTerminal = Scenario{Name: "history_activity_terminal", Once: 
 }}
 
 func (activity terminalActivity) exercise(ctx context.Context, takeover bool) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -183,6 +155,101 @@ func terminalStatus(err, want error) error {
 	got, expected := status.Convert(err).Proto(), serviceerror.ToStatus(want).Proto()
 	if !proto.Equal(got, expected) {
 		return fmt.Errorf("status %v, want %v", got, expected)
+	}
+	return nil
+}
+
+func initialTerminalActivities(ctx context.Context, env *Env, namespaceID string, capture history.HistoryServiceClient) ([]terminalActivity, error) {
+	var cases []terminalActivity
+	for _, cancel := range []bool{false, true} {
+		queue := "terminal-" + uuid.NewString()
+		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "terminal")
+		if err != nil {
+			return nil, err
+		}
+		activity := terminalActivity{cancel: cancel, pausedWorkflow: pausedWorkflow{
+			resetWorkflow: resetWorkflow{env: env, namespaceID: namespaceID, id: run.GetID(), queue: queue}, runID: run.GetRunID(),
+		}}
+		task, err := activity.startByIDActivity(ctx)
+		if err != nil {
+			return nil, err
+		}
+		activity.polled = task.GetTaskToken()
+		serializer := tasktoken.NewSerializer()
+		token, err := serializer.Deserialize(activity.polled)
+		if err != nil {
+			return nil, err
+		}
+		activity.scheduled = token.ScheduledEventId
+		activity.byID, err = serializer.Serialize(tasktoken.NewActivityTaskToken(namespaceID, activity.id, "", common.EmptyEventID, "a", "", 1, nil, common.EmptyVersion, common.EmptyVersion, nil, 0))
+		if err != nil {
+			return nil, err
+		}
+		if capture != nil && !cancel {
+			if err := activity.checkpoint(ctx, capture); err != nil {
+				return nil, err
+			}
+		}
+		if err := activity.exercise(ctx, false); err != nil {
+			return nil, fmt.Errorf("initial owner cancel=%t: %w", cancel, err)
+		}
+		cases = append(cases, activity)
+	}
+	return cases, nil
+}
+
+func (a terminalActivity) checkpoint(ctx context.Context, service history.HistoryServiceClient) error {
+	details := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("before-failure")}}}
+	response, err := service.RecordActivityTaskHeartbeat(ctx, &history.RecordActivityTaskHeartbeatRequest{NamespaceId: a.namespaceID, HeartbeatRequest: &ws.RecordActivityTaskHeartbeatRequest{
+		Namespace: a.env.Namespace, TaskToken: a.byID, Identity: "terminal", Details: details,
+	}})
+	if err != nil || response.GetCancelRequested() || response.GetActivityPaused() || response.GetActivityReset() {
+		return fmt.Errorf("by-ID heartbeat %v: %v", response, err)
+	}
+	state, err := service.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: a.namespaceID, Execution: a.execution(a.runID)})
+	info := state.GetDatabaseMutableState().GetActivityInfos()[a.scheduled]
+	if err != nil || info.GetActivityId() != "a" || info.GetAttempt() != 1 || info.GetLastHeartbeatUpdateTime() == nil || !proto.Equal(info.GetLastHeartbeatDetails(), details) {
+		return fmt.Errorf("persisted heartbeat %v: %v", info, err)
+	}
+	return nil
+}
+
+// Use only the initial owner. The dedicated scenarios retain their takeover phases.
+func baselineActivities(ctx context.Context, env *Env, ns string, service history.HistoryServiceClient) error {
+	queue := "direct-admin-" + uuid.NewString()
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "pause")
+	if err != nil {
+		return err
+	}
+	admin := pausedWorkflow{resetWorkflow: resetWorkflow{env: env, namespaceID: ns, id: run.GetID(), queue: queue}, runID: run.GetRunID()}
+	if err := admin.scheduleRetry(ctx); err != nil {
+		return err
+	}
+	if err := admin.adminRound(ctx); err != nil {
+		return err
+	}
+	if err := admin.resumeAndFail(ctx); err != nil {
+		return err
+	}
+	cases, err := initialTerminalActivities(ctx, env, ns, service)
+	if err != nil {
+		return err
+	}
+	for _, w := range []pausedWorkflow{admin, cases[0].pausedWorkflow, cases[1].pausedWorkflow} {
+		response, err := service.TerminateWorkflowExecution(ctx, &history.TerminateWorkflowExecutionRequest{NamespaceId: ns, TerminateRequest: &ws.TerminateWorkflowExecutionRequest{
+			Namespace: env.Namespace, WorkflowExecution: w.execution(w.runID), Identity: "direct-eval", Reason: "activity fixture complete",
+		}})
+		if err != nil || !proto.Equal(response, &history.TerminateWorkflowExecutionResponse{}) {
+			return fmt.Errorf("terminate activity fixture %v: %v", response, err)
+		}
+		events, err := w.history(ctx, w.runID)
+		if err != nil || len(events) == 0 {
+			return fmt.Errorf("terminated history: %v", err)
+		}
+		last := events[len(events)-1].GetWorkflowExecutionTerminatedEventAttributes()
+		if last.GetIdentity() != "direct-eval" || last.GetReason() != "activity fixture complete" {
+			return fmt.Errorf("unexpected termination %v", last)
+		}
 	}
 	return nil
 }

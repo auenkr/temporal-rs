@@ -10,9 +10,12 @@ import (
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	h "go.temporal.io/server/api/historyservice/v1"
@@ -96,7 +99,10 @@ func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) e
 	if err != nil || storedChild.info.ParentWorkflowId != id || storedChild.info.ParentRunId != parent.GetRunID() || storedChild.info.ParentInitiatedId != pending.InitiatedEventId {
 		return fmt.Errorf("child SQL row does not link to parent initiation %d: %v", pending.InitiatedEventId, err)
 	}
-	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+	handoff := os.Getenv("EVALS_SCENARIO") == "history_handoff"
+	if !handoff {
+		ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+	}
 	if race != nil {
 		return race.run(ctx, env, ns, parent, child, &pending, storedChild.info)
 	}
@@ -147,6 +153,13 @@ func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) e
 	if err != nil {
 		return err
 	}
+	// Missing-run messages contain per-fixture IDs. The dedicated scenario
+	// checks their typed status outside the exact-message paired inventory.
+	if !handoff {
+		if err := check(func(req *input) { req.ParentExecution.RunId = uuid.NewString() }, codes.NotFound, ""); err != nil {
+			return err
+		}
+	}
 	for _, test := range []struct {
 		change func(*input)
 		code   codes.Code
@@ -155,7 +168,6 @@ func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) e
 		{func(req *input) { req.NamespaceId = ""; req.ParentExecution = nil }, codes.InvalidArgument, "Namespace not set on request."},
 		{func(req *input) { req.ParentExecution = nil }, codes.InvalidArgument, "WorkflowExecution not set on request."},
 		{func(req *input) { req.NamespaceId = "bad" }, codes.InvalidArgument, "Invalid namespace UUID."},
-		{func(req *input) { req.ParentExecution.RunId = uuid.NewString() }, codes.NotFound, ""},
 		{nil, codes.FailedPrecondition, notReady},
 		{current, codes.FailedPrecondition, notReady},
 		{func(req *input) { req.ChildExecution.RunId = uuid.NewString() }, codes.FailedPrecondition, notReady},
@@ -180,15 +192,65 @@ func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) e
 	if err := unchanged(before, raw); err != nil {
 		return err
 	}
+	want := "hello"
+	var direct *h.RecordChildExecutionCompletedRequest
+	if handoff {
+		want = "direct-completion"
+		result, err := converter.GetDefaultDataConverter().ToPayloads(want)
+		if err != nil {
+			return err
+		}
+		direct = &h.RecordChildExecutionCompletedRequest{
+			NamespaceId: ns, ParentExecution: request.ParentExecution, ChildExecution: request.ChildExecution,
+			ParentInitiatedId: storedChild.info.ParentInitiatedId, ParentInitiatedVersion: storedChild.info.ParentInitiatedVersion,
+			ChildFirstExecutionRunId: child.GetRunID(), Clock: storedChild.info.ParentClock,
+			CompletionEvent: &historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
+					WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{Result: result},
+				},
+			},
+		}
+		response, err := history.RecordChildExecutionCompleted(ctx, direct)
+		if err != nil || !proto.Equal(response, &h.RecordChildExecutionCompletedResponse{}) {
+			return fmt.Errorf("direct child completion: %v, %v", response, err)
+		}
+		if err := env.waitForState(ctx, parent, "recorded"); err != nil {
+			return err
+		}
+		if got, err := childRow(); err != nil || got != "" {
+			return fmt.Errorf("pending child after direct completion: %q, %v", got, err)
+		}
+		if err := env.waitForState(ctx, child, waiting); err != nil {
+			return err
+		}
+		before, err = readRepair(ctx, ns, parent)
+		if err != nil {
+			return err
+		}
+	}
 	if err := env.Client.SignalWorkflow(ctx, childID, pending.StartedRunId, finishSignal, "hello"); err != nil {
 		return err
 	}
 	if err := env.waitForState(ctx, parent, "recorded"); err != nil {
 		return err
 	}
-	before, err = readRepair(ctx, ns, parent)
-	if err != nil {
-		return err
+	if handoff {
+		if err := wantResult(ctx, child, "hello"); err != nil {
+			return err
+		}
+		_, err := history.RecordChildExecutionCompleted(ctx, direct)
+		if status.Code(err) != codes.NotFound || status.Convert(err).Message() != absent {
+			return fmt.Errorf("duplicate direct child completion: %v", err)
+		}
+		if _, ok := serviceerror.FromStatus(status.Convert(err)).(*serviceerror.NotFound); !ok {
+			return fmt.Errorf("expected typed NotFound: %v", err)
+		}
+	} else {
+		before, err = readRepair(ctx, ns, parent)
+		if err != nil {
+			return err
+		}
 	}
 	if err := unchanged(before, ""); err != nil {
 		return err
@@ -210,7 +272,7 @@ func historyChildFixture(ctx context.Context, env *Env, race *childCloseProbe) e
 	if err := env.Client.SignalWorkflow(ctx, id, parent.GetRunID(), finishSignal, "close"); err != nil {
 		return err
 	}
-	if err := wantResult(ctx, parent, "hello"); err != nil {
+	if err := wantResult(ctx, parent, want); err != nil {
 		return err
 	}
 	if err := check(future, codes.OK, ""); err != nil {

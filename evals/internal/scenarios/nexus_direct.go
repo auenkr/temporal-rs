@@ -53,94 +53,101 @@ func NexusDirect() Scenario {
 		if err := directStandalone(ctx, env, id, operationpb.NewNexusOperationServiceClient(conn), historyservice.NewHistoryServiceClient(conn)); err != nil {
 			return err
 		}
-		client := historyservice.NewHistoryServiceClient(conn)
-		service := workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName
-		operation := "SignalWithStartWorkflowExecution"
-		workflow := "direct-" + uuid.NewString()
-		shard := common.WorkflowIDToHistoryShard(id, workflow, 4)
-		input := &workflowservice.SignalWithStartWorkflowExecutionRequest{
-			Namespace: env.Namespace, WorkflowId: workflow, RequestId: uuid.NewString(), SignalName: "direct-signal",
-			WorkflowType: &commonpb.WorkflowType{Name: "direct-target"}, TaskQueue: &taskqueuepb.TaskQueue{Name: workflow},
-			WorkflowExecutionTimeout: durationpb.New(time.Hour), WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
-		}
-		payload, err := sdk.PreferProtoDataConverter.ToPayload(input)
-		if err != nil {
-			return err
-		}
-		start := &historyservice.StartNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.StartOperationRequest{Service: service, Operation: operation, Payload: payload, RequestId: input.RequestId}}
-		cancel := &historyservice.CancelNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.CancelOperationRequest{Service: service, Operation: operation, OperationToken: "synthetic"}}
-		for _, target := range [][2]string{{"MissingService", operation}, {service, "MissingOperation"}} {
-			start.Request.Service, cancel.Request.Service = target[0], target[0]
-			start.Request.Operation, cancel.Request.Operation = target[1], target[1]
-			_, startErr := client.StartNexusOperation(ctx, start)
-			_, cancelErr := client.CancelNexusOperation(ctx, cancel)
-			for _, callErr := range []error{startErr, cancelErr} {
-				if status.Code(callErr) != codes.Unknown || !strings.HasPrefix(status.Convert(callErr).Message(), "handler error (NOT_FOUND):") {
-					return fmt.Errorf("unknown system target: %v", callErr)
-				}
-			}
-		}
-		start.Request.Operation, cancel.Request.Operation = operation, operation
-		_, err = client.CancelNexusOperation(ctx, cancel)
-		if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "handler error (NOT_IMPLEMENTED): not implemented" {
-			return fmt.Errorf("synchronous system cancellation: %v", err)
-		}
-		result, err := client.StartNexusOperation(ctx, start)
-		if err != nil {
-			return fmt.Errorf("system start: %w", err)
-		}
-		sync := result.GetResponse().GetSyncSuccess()
-		var response workflowservice.SignalWithStartWorkflowExecutionResponse
-		if err := proto.Unmarshal(sync.GetPayload().GetData(), &response); err != nil || !response.Started || response.RunId == "" || len(sync.GetLinks()) != 1 {
-			return fmt.Errorf("invalid sync response: %v", err)
-		}
-		metadata := sync.Payload.Metadata
-		if string(metadata["encoding"]) != "binary/protobuf" || string(metadata["messageType"]) != string(response.ProtoReflect().Descriptor().FullName()) || string(metadata[commonnexus.SystemPayloadMetadataKey]) != "true" {
-			return fmt.Errorf("invalid system payload metadata")
-		}
-		event := response.GetSignalLink().GetWorkflowEvent()
-		if event.GetWorkflowId() != workflow || event.GetRunId() != response.RunId || event.GetNamespace() != env.Namespace || event.GetRequestIdRef().GetRequestId() != input.RequestId {
-			return fmt.Errorf("signal link does not identify the requested signal")
-		}
-		link := commonnexus.ConvertLinkWorkflowEventToNexusLink(event)
-		if sync.Links[0].Type != link.Type || sync.Links[0].Url != link.URL.String() {
-			return fmt.Errorf("Nexus link does not match signal link")
-		}
-		row, err := inspectRun(ctx, id, env.Client.GetWorkflow(ctx, workflow, response.RunId))
-		if err != nil || row.next != 4 {
-			return fmt.Errorf("persisted signal: next=%d %v", row.next, err)
-		}
-		input.RequestId = uuid.NewString()
-		start.Request.RequestId = input.RequestId
-		start.Request.Payload, err = converter.GetDefaultDataConverter().ToPayload(input)
-		if err != nil || string(start.Request.GetPayload().GetMetadata()["encoding"]) != "json/protobuf" {
-			return fmt.Errorf("encode follow-up signal: %v", err)
-		}
-		second, err := client.StartNexusOperation(ctx, start)
-		if err != nil {
-			return fmt.Errorf("signal running target: %w", err)
-		}
-		var followup workflowservice.SignalWithStartWorkflowExecutionResponse
-		if err := proto.Unmarshal(second.GetResponse().GetSyncSuccess().GetPayload().GetData(), &followup); err != nil || followup.Started || followup.RunId != response.RunId || followup.GetSignalLink().GetWorkflowEvent().GetRequestIdRef().GetRequestId() != input.RequestId {
-			return fmt.Errorf("invalid follow-up signal response: %v", err)
-		}
-		history, err := env.Client.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
-			Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: workflow, RunId: response.RunId},
-		})
-		if err != nil {
-			return err
-		}
-		signals := 0
-		for _, entry := range history.GetHistory().GetEvents() {
-			if signal := entry.GetWorkflowExecutionSignaledEventAttributes(); signal != nil && signal.SignalName == input.SignalName {
-				signals++
-			}
-		}
-		if signals != 2 {
-			return fmt.Errorf("expected two signals, got %d", signals)
-		}
-		return nil
+		return directSystemNexus(ctx, env, id, historyservice.NewHistoryServiceClient(conn))
 	}}
+}
+
+func directSystemNexus(ctx context.Context, env *Env, id string, client historyservice.HistoryServiceClient) error {
+	service := workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName
+	operation := "SignalWithStartWorkflowExecution"
+	workflow := "direct-" + uuid.NewString()
+	shard := common.WorkflowIDToHistoryShard(id, workflow, 4)
+	input := &workflowservice.SignalWithStartWorkflowExecutionRequest{
+		Namespace: env.Namespace, WorkflowId: workflow, RequestId: uuid.NewString(), SignalName: "direct-signal",
+		WorkflowType: &commonpb.WorkflowType{Name: "direct-target"}, TaskQueue: &taskqueuepb.TaskQueue{Name: workflow},
+		WorkflowExecutionTimeout: durationpb.New(time.Hour), WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+	}
+	payload, err := sdk.PreferProtoDataConverter.ToPayload(input)
+	if err != nil {
+		return err
+	}
+	start := &historyservice.StartNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.StartOperationRequest{Service: service, Operation: operation, Payload: payload, RequestId: input.RequestId}}
+	cancel := &historyservice.CancelNexusOperationRequest{NamespaceId: id, ShardId: shard, Request: &nexuspb.CancelOperationRequest{Service: service, Operation: operation, OperationToken: "synthetic"}}
+	for _, target := range [][2]string{{"MissingService", operation}, {service, "MissingOperation"}} {
+		start.Request.Service, cancel.Request.Service = target[0], target[0]
+		start.Request.Operation, cancel.Request.Operation = target[1], target[1]
+		_, startErr := client.StartNexusOperation(ctx, start)
+		_, cancelErr := client.CancelNexusOperation(ctx, cancel)
+		want := `handler error (NOT_FOUND): operation "MissingOperation" not found`
+		if target[0] != service {
+			want = `handler error (NOT_FOUND): service "MissingService" not found`
+		}
+		for _, callErr := range []error{startErr, cancelErr} {
+			if status.Code(callErr) != codes.Unknown || status.Convert(callErr).Message() != want {
+				return fmt.Errorf("unknown system target: %v", callErr)
+			}
+		}
+	}
+	start.Request.Operation, cancel.Request.Operation = operation, operation
+	_, err = client.CancelNexusOperation(ctx, cancel)
+	if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "handler error (NOT_IMPLEMENTED): not implemented" {
+		return fmt.Errorf("synchronous system cancellation: %v", err)
+	}
+	result, err := client.StartNexusOperation(ctx, start)
+	if err != nil {
+		return fmt.Errorf("system start: %w", err)
+	}
+	sync := result.GetResponse().GetSyncSuccess()
+	var response workflowservice.SignalWithStartWorkflowExecutionResponse
+	if err := proto.Unmarshal(sync.GetPayload().GetData(), &response); err != nil || !response.Started || response.RunId == "" || len(sync.GetLinks()) != 1 {
+		return fmt.Errorf("invalid sync response: %v", err)
+	}
+	metadata := sync.Payload.Metadata
+	if string(metadata["encoding"]) != "binary/protobuf" || string(metadata["messageType"]) != string(response.ProtoReflect().Descriptor().FullName()) || string(metadata[commonnexus.SystemPayloadMetadataKey]) != "true" {
+		return fmt.Errorf("invalid system payload metadata")
+	}
+	event := response.GetSignalLink().GetWorkflowEvent()
+	if event.GetWorkflowId() != workflow || event.GetRunId() != response.RunId || event.GetNamespace() != env.Namespace || event.GetRequestIdRef().GetRequestId() != input.RequestId {
+		return fmt.Errorf("signal link does not identify the requested signal")
+	}
+	link := commonnexus.ConvertLinkWorkflowEventToNexusLink(event)
+	if sync.Links[0].Type != link.Type || sync.Links[0].Url != link.URL.String() {
+		return fmt.Errorf("Nexus link does not match signal link")
+	}
+	row, err := inspectRun(ctx, id, env.Client.GetWorkflow(ctx, workflow, response.RunId))
+	if err != nil || row.next != 4 {
+		return fmt.Errorf("persisted signal: next=%d %v", row.next, err)
+	}
+	input.RequestId = uuid.NewString()
+	start.Request.RequestId = input.RequestId
+	start.Request.Payload, err = converter.GetDefaultDataConverter().ToPayload(input)
+	if err != nil || string(start.Request.GetPayload().GetMetadata()["encoding"]) != "json/protobuf" {
+		return fmt.Errorf("encode follow-up signal: %v", err)
+	}
+	second, err := client.StartNexusOperation(ctx, start)
+	if err != nil {
+		return fmt.Errorf("signal running target: %w", err)
+	}
+	var followup workflowservice.SignalWithStartWorkflowExecutionResponse
+	if err := proto.Unmarshal(second.GetResponse().GetSyncSuccess().GetPayload().GetData(), &followup); err != nil || followup.Started || followup.RunId != response.RunId || followup.GetSignalLink().GetWorkflowEvent().GetRequestIdRef().GetRequestId() != input.RequestId {
+		return fmt.Errorf("invalid follow-up signal response: %v", err)
+	}
+	history, err := env.Client.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: workflow, RunId: response.RunId},
+	})
+	if err != nil {
+		return err
+	}
+	signals := 0
+	for _, entry := range history.GetHistory().GetEvents() {
+		if signal := entry.GetWorkflowExecutionSignaledEventAttributes(); signal != nil && signal.SignalName == input.SignalName {
+			signals++
+		}
+	}
+	if signals != 2 {
+		return fmt.Errorf("expected two signals, got %d", signals)
+	}
+	return nil
 }
 
 func directStandalone(ctx context.Context, env *Env, ns string, client operationpb.NexusOperationServiceClient, system historyservice.HistoryServiceClient) error {
