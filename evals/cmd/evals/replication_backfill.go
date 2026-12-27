@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	validityLag       atomic.Pointer[validityGate]
 	activityReplay    atomic.Bool
 	pollStreams       atomic.Int32
 	dlqFail           atomic.Bool
@@ -270,6 +271,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			batch := resp.GetMessages()
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetSyncVersionedTransitionTaskAttributes()
+				if gate := r.validityLag.Load(); gate != nil && a.GetRunId() == gate.run {
+					select {
+					case gate.held <- task.GetVersionedTransition().GetTransitionCount():
+					default:
+					}
+					select {
+					case <-gate.release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
 				if strings.HasPrefix(a.GetWorkflowId(), "delta-") && !a.GetVersionedTransitionArtifact().GetIsFirstSync() {
 					m := a.GetVersionedTransitionArtifact().GetSyncWorkflowStateMutationAttributes()
 					base := m.GetExclusiveStartVersionedTransition().GetTransitionCount()
