@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,10 +260,17 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Nexus accepted replay version=%d->%d transitions=%d->%d infoEqual=%t stateEqual=%t nodesEqual=%t\n", accepted.Version, replayed.Version, accepted.transition.TransitionCount, replayed.transition.TransitionCount, accepted.Info == replayed.Info, accepted.State == replayed.State, maps.Equal(accepted.Nodes, replayed.Nodes))
+	fmt.Printf("Nexus accepted replay version=%d->%d transitions=%d->%d\n", accepted.Version, replayed.Version, accepted.transition.TransitionCount, replayed.transition.TransitionCount)
+	if replayed.Version != accepted.Version+1 || replayed.transition.TransitionCount != accepted.transition.TransitionCount+1 || replayed.State != accepted.State {
+		return fmt.Errorf("expected one replay transition with unchanged execution state")
+	}
 	for path, original := range accepted.Nodes {
 		node, ok := replayed.Nodes[path]
 		fmt.Printf("Nexus replay path=%q metadataEqual=%t dataEqual=%t\n", path, original.Meta == node.Meta, original.Data == node.Data)
+		touched := path == "" || path == "Cancellation"
+		if (original.Meta != node.Meta) != touched {
+			return fmt.Errorf("unexpected replay metadata for %q", path)
+		}
 		if !ok || original.Data != node.Data {
 			return fmt.Errorf("replay changed node payload %q", path)
 		}

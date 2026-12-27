@@ -62,6 +62,10 @@ impl WorkflowApi {
         let Some(endpoint_id) =
             state.request_operation_cancel(cancel, &shard.services().metrics)?
         else {
+            // Go commits the touched root and cancellation on replay without dispatching again.
+            if state.is_running() {
+                return persist_cancel(lease, shard.as_ref()).await;
+            }
             return lease.release();
         };
         let entry = endpoints.get_nexus_endpoint(&endpoint_id).await?;

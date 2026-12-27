@@ -364,7 +364,7 @@ impl MutableState {
                 Ok(Some(ctx.data(root)?.endpoint_id.clone()))
             },
         )?;
-        if endpoint.is_some() {
+        if endpoint.is_some() || backend.state.is_running() {
             Self::commit_tree(tree, &mut backend)?;
         }
         Ok(endpoint)
