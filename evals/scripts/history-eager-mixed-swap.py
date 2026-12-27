@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 
 results = Path(sys.argv[1])
-partial = os.environ["EVALS_SCENARIO"] == "history_eager_mixed_partial"
+matching_first = os.environ["EVALS_SCENARIO"] == "history_eager_matching_first"
+partial = matching_first or os.environ["EVALS_SCENARIO"] == "history_eager_mixed_partial"
 phases = ['mixed-deliver', 'mixed-complete']
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 duplicate = 'invalid activityID or activity already timed out or invoking workflow is completed'
@@ -63,8 +64,10 @@ def check_lane(label, source, target):
         return task['id'], task['event']
     assert list(map(identity, rows[0]['grants'])) == activities[::2]
     assert identity(rows[1]) == activities[1]
-    assert list(map(identity, rows[2:-1])) == activities[:int(partial)] + activities * 2
-    print(label, owners, 'inline=5,7 Matching=6 completed=3 duplicate-NotFound=', 3 + int(partial), "before-crash=", int(partial))
+    committed = activities[1:2] if matching_first else activities[:int(partial)]
+    pending = [a for a in activities if a not in committed]
+    assert list(map(identity, rows[2:-1])) == committed * 2 + pending + activities
+    print(label, owners, 'inline=5,7 Matching=6 completed=3 duplicate-NotFound=', 3 + int(partial), "before-crash=", committed)
 
 
 check_lane('baseline', 'go', 'go')

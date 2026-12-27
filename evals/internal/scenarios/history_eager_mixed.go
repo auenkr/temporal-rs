@@ -84,8 +84,8 @@ func (batch *MixedSwap) deliver(ctx context.Context) error {
 
 func (batch *MixedSwap) finish(ctx context.Context, replay bool) error {
 	w := batch.workflow
-	for _, task := range batch.tasks[batch.offset():] {
-		if err := batch.complete(ctx, task); err != nil {
+	for _, i := range batch.pendingIndexes() {
+		if err := batch.complete(ctx, batch.tasks[i]); err != nil {
 			return err
 		}
 	}
