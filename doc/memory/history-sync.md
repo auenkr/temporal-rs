@@ -50,3 +50,22 @@ Actions 52049330504 at 970e49261be83b86718320813ec09a53caecacb8 used history_cas
 All twelve successful observations passed heartbeat, superseded token, replay, exact history, final database and bounded duplicate checks. Immediate Rust job 160936376059 first failed before polling. Both Frontends saw version 2 but the held completion returned FailedPrecondition naming the old owner. Unchanged rerun 160949507978 passed. Keep this intermittent ownership failure separate from retry timing.
 
 Go transfer_queue_active_task_executor.go processActivityTask and Rust engine/activity.rs prepare_activity_transfer compare version and stamp without checking ScheduledTime. The standby paths can retire the original transfer when they see attempt 1 started. After failure, attempt 2 has no start and by default retains the stamp. A surviving transfer can therefore dispatch before the retry timer. The 12s shift and the stamp intervention support this explanation. Neither traces which task reached Matching or proves why a transfer survived. Earlier Rust early delivery also rules out assuming Rust always waits. No production change is justified to force early delivery or change the pinned default. For stronger attribution trace the original transfer and retry timer by run ID at dispatch.
+
+### Dispatch attribution
+
+Actions 52055446161 at 708376da0932bc4a138ea0dcc7429ff2fa75589b adds history_case=activity_trace with global_restore=true. The uninstrumented activity_failover and activity_stamp controls remain available. Only the trace case edits disposable runner sources before compilation. See evals/scripts/activity-dispatch.py and rust/evals/activity-dispatch.rs. This leaves production sources and the Go pin untouched.
+
+History sets the vector clock's clock field to the queue task ID. Go Matching preserves it in the RecordActivityTaskStarted request. M5_DISPATCH records transfer or retry at handoff. M5_STARTED records the request clock after a successful History response, along with the attempt, start and scheduled timestamps. Use the request clock, since the response clock is newly assigned. M5_WINNER joins cell, run ID, scheduled event, clock and stamp, requires a dispatch before start, and checks the source attempt 1 transfer for that same run. Task IDs alone repeat across shards and clusters.
+
+| Control | Go job and winner | Rust job and winner |
+| --- | --- | --- |
+| Immediate | 160956088155 transfer 1048584, -33.939s | 160956088128 transfer 1048583, -30.923s |
+| Repeat | 160956088069 transfer 1048595, -33.924s | 160956088100 retry 1048596, +7.28ms |
+| Delayed | 160956087837 transfer 1048584, -21.886s | 160956088102 retry 1048597, +6.20ms |
+| Delayed repeat | 160956088345 transfer 1048584, -21.912s | Ownership rejection before poll |
+| Stamped | 160956088202 retry 1048586, +4.06ms | 160956088310 retry 1048596, +7.68ms |
+| Stamped repeat | 160956088298 retry 1048586, +3.49ms | 160956088178 retry 1048596, +5.83ms |
+
+Eleven of twelve jobs passed all original guards and attribution. The run remains red. Delayed repeat Rust jobs 160956088034, 160961115002 and 160962911310 each rejected the held token with FailedPrecondition naming the previous owner after Frontend promotion. All three stopped before the retry poll. These are missing observations, not timer wins. M2 owns the ownership barrier. No retries inside the fixture or deadline changes were added.
+
+Offsets measure History start relative to the unchanged source deadline. For Rust run 01a2b5c0-336a-7692-b8f6-780a316d9afe the standby transfer dispatched 30.926301325s early with stamp 0 and Matching recorded attempt 2 from that task 30.923220091s early. This directly attributes early execution on both implementations to transfers. With stamp 1 all four starts came from retry timers. This does not determine why the original transfer survived on a particular standby or establish a stable rate of early delivery. Keep the production policy unchanged.
