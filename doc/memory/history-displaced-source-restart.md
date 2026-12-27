@@ -29,3 +29,17 @@ Branch `wip/m5-displaced-source-restart-rust-receiver` extends `5b9e7d719`. Acti
 | Start, heartbeat slots, termination | 1048587, 1048590, 1048592, 1048596 | 1048577, 1048579, 1048581, 1048583 |
 
 Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed four full terminal snapshots at count 4. Neither reused a stale base. Each replacement stream reached exclusive 2097152. Both jobs observed one repair from version 2 count 1 through winner completion, exact heartbeat and conflict outcome, Completed/Terminated record 3 throughout recovery and unchanged winning pointer and rows until completion. No production fix was needed. This extends the single source crash case to Rust receivers with surviving PostgreSQL. Simultaneous loss of both processes remains untested here.
+
+## Cross-language source replacement before acknowledgment
+
+`wip/m5-displaced-source-swap` extends `82f24b9a6`. Actions 52166395415 passed at `56dee305274af0875e99cbbd941604aa5f6dee2c` with `fixture=displaced-source-swap`. Both jobs kept Rust receiver History alive and replaced only standby History on the original database. Compare with same-language restarts in 52164525208 above. The relay chooses its replay checks from the replacement language.
+
+| Observation | Go → Rust job 161310996014 | Rust → Go job 161310995698 |
+| --- | --- | --- |
+| Continuous Rust receiver PID | 23191 | 24817 |
+| Source PID | 23273 → 23829 | 24901 → 25500 |
+| Stream | 4 → 7 | 4 → 8 |
+| Withheld exclusive watermark | 1048611 | 1048609 |
+| Start, heartbeat slots, termination | 1048606, 1048608, 1048610, 1048614 | 1048604, 1048606, 1048608, 1048610 |
+
+Rust read Go's queue and regenerated four count 4 terminal snapshots. Go read Rust's queue and sent a mutation from count zero followed by verification of 2, 3 and 4. Each matched its own restart control. Both reached exclusive 2097152 without stale base reuse. Exactly one repair from version 2 count 1 occurred through original-token completion. The loser retained the exact heartbeat and termination at record 3 across downtime and replay. The winner's pointer including xmin and rows stayed unchanged until completion. No production fix was needed. This pair covers one source replacement with a live Rust receiver and surviving PostgreSQL. It does not exercise a fixed Go receiver or concurrent crashes.
