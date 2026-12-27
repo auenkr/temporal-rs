@@ -44,3 +44,23 @@ history and visibility cross-reads, filtered pagination, SQLite writes,
 disabled-provider and archive-task guards, V1 alternate branch/default
 bounds, server check, gofmt and rustfmt. Changes since the paired run
 were formatting, a unit test and workflow checks, and these notes.
+
+## Cross-host V1 continuation and divergent branches
+
+Follow-up `de49b08ab`, Actions `52038428661`, passed `history_handoff`
+with the same History-only selector. This closes the earlier live fork and
+cursor coverage gaps. After the ordinary baseline, an Actions-only fixture
+adds a second branch to the disposable closed PostgreSQL execution. Nodes
+1 and 3 belong to the shared ancestor; node 4 holds events 4–5 at version
+10 on the fork and version 0 on the original branch. A server restart
+forces a database reload. No production path creates the fixture.
+
+- Starting at (4,10) with default end must rewind to (3,0) on the current
+  branch. Selecting end (5,10) must return the alternate branch.
+- Each source serves the first page, then its replacement consumes the
+  unchanged token to exhaustion. The client checks version histories,
+  effective start, complete node order and exact stored batch bytes. The
+  Go→Go control and Go→Rust and Rust→Go trials passed on port 7234.
+- `history-baseline/<impl>/cursors.jsonl` is distinct from the fixed-PID
+  trace because these requests intentionally cross process replacements.
+  This tests selection and paging, not replication-driven fork creation.

@@ -105,6 +105,9 @@ func HistoryHandoff(original string) Scenario {
 			if err := historyBaseline(ctx, env, original, id, run, result, &taskCheck); err != nil {
 				return err
 			}
+			if err := rawCursorHandoff(ctx, env, original, id, run); err != nil {
+				return err
+			}
 		}
 		swap := func(impl string, run client.WorkflowRun) (storedRun, error) {
 			before, err := inspectRun(ctx, id, run)

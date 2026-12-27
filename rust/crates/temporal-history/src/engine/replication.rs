@@ -2,6 +2,7 @@
 mod completion;
 pub(crate) use completion::closing_task;
 mod divergent;
+mod import;
 mod raw_history;
 mod reapply;
 mod reset;
@@ -843,6 +844,50 @@ impl WorkflowApi {
         if expected != old.next_event_id() {
             return Err(Error::unavailable("incomplete local replication branch"));
         }
+        let mut rebuilt = self.rebuild_fork(old, local, ancestor).await?;
+        let request_id = old.execution_state().create_request_id.clone();
+        rebuilt.apply_events(&request_id, batches, NewRun::default())?;
+        let (snapshot, events) =
+            rebuilt.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
+        shard
+            .conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
+                shard_id: shard.shard_id(),
+                range_id: 0,
+                archetype_id: workflow_archetype_id(),
+                mode: ConflictResolveWorkflowMode::UpdateCurrent,
+                reset_workflow_snapshot: snapshot,
+                reset_workflow_events: events,
+                new_workflow_snapshot: None,
+                new_workflow_events: Vec::new(),
+                current_workflow_mutation: None,
+                current_workflow_events: Vec::new(),
+            })
+            .await?;
+        // As for reset, invalidate the cached record after notifying readers.
+        // Persistence assigns task IDs and updates sizes during the write.
+        lease.install(rebuilt)?;
+        lease.notify();
+        Ok(())
+    }
+
+    async fn rebuild_fork(
+        &self,
+        old: &MutableState,
+        local: &VersionHistory,
+        ancestor: temporal_proto::temporal::server::api::history::v1::VersionHistoryItem,
+    ) -> Result<MutableState> {
+        let shard = self.shard()?;
+        let key = old.workflow_key();
+        let manager = &shard.services().execution_manager;
+        let fork_node_id = ancestor.event_id + 1;
+        let mut read = ReadHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            branch_token: local.branch_token.to_vec(),
+            min_event_id: 1,
+            max_event_id: fork_node_id,
+            page_size: 100,
+            next_page_token: Vec::new(),
+        };
         let services = shard.services();
         let namespace = services.namespaces.by_id(&key.namespace_id).await?;
         let mut rebuilt = MutableState::new(
@@ -854,8 +899,6 @@ impl WorkflowApi {
             crate::time::time_value(old.execution_state().start_time.as_ref()),
         );
         let request_id = old.execution_state().create_request_id.clone();
-        read.min_event_id = 1;
-        read.max_event_id = first.event_id;
         let mut transaction_id = 0;
         let mut expected = 1;
         loop {
@@ -863,7 +906,7 @@ impl WorkflowApi {
             for batch in page.history {
                 for event in &batch.events {
                     if event.event_id != expected
-                        || event.event_id >= first.event_id
+                        || event.event_id >= fork_node_id
                         || event.version != version_history::event_version(local, expected)?
                     {
                         return Err(Error::invalid_argument("invalid shared replication prefix"));
@@ -889,14 +932,14 @@ impl WorkflowApi {
                 break;
             }
         }
-        if expected != first.event_id {
+        if expected != fork_node_id {
             return Err(Error::unavailable("missing shared replication events"));
         }
         let branch = manager
             .fork_history_branch(&ForkHistoryBranchRequest {
                 shard_id: shard.shard_id(),
                 fork_branch_token: read.branch_token,
-                fork_node_id: first.event_id,
+                fork_node_id: fork_node_id,
                 info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
             })
             .await?;
@@ -909,28 +952,7 @@ impl WorkflowApi {
             )
             .await?;
         rebuilt.adopt_replication_fork(old)?;
-        rebuilt.apply_events(&request_id, batches, NewRun::default())?;
-        let (snapshot, events) =
-            rebuilt.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
-        shard
-            .conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
-                shard_id: shard.shard_id(),
-                range_id: 0,
-                archetype_id: workflow_archetype_id(),
-                mode: ConflictResolveWorkflowMode::UpdateCurrent,
-                reset_workflow_snapshot: snapshot,
-                reset_workflow_events: events,
-                new_workflow_snapshot: None,
-                new_workflow_events: Vec::new(),
-                current_workflow_mutation: None,
-                current_workflow_events: Vec::new(),
-            })
-            .await?;
-        // As for reset, invalidate the cached record after notifying readers.
-        // Persistence assigns task IDs and updates sizes during the write.
-        lease.install(rebuilt)?;
-        lease.notify();
-        Ok(())
+        Ok(rebuilt)
     }
 }
 
