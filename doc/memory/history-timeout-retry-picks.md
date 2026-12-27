@@ -1,8 +1,17 @@
-# Timeout retry M2 handoff — pending verification
+# Timeout retry M2 handoff — eager retry and takeover verified
 
 No integration until verification. Pinned Go: `6f1263af4e13f70502187053004d4680d582e043`.
 Corrected SHA `d008686d699e5b348609a0869ba8150cbdf41001` supersedes the
-five-file proposal. All three runs below were confirmed queued, not passed.
+five-file proposal. **8/8 eager retry jobs passed** across same-owner and
+takeover comparisons. Integration remains on hold.
+
+## Separate, unverified controls
+
+Budget `52123298021` passed both Rust jobs but failed the terminal response
+comparison in Go jobs `161172919766` and `161172920025`. Diagnostics
+`52125827056` on `7db68baa4` queued. Do not accept a size exception or pick
+the diagnostic changes without field and SQL evidence. Non-eager admission
+`52125502658` is independent and pending. Neither counts toward the 8/8.
 
 ## Minimal order
 
@@ -30,7 +39,7 @@ five-file proposal. All three runs below were confirmed queued, not passed.
    Rust owner and every takeover. Retain four failure jobs. Take the three
    timeout callers as manual-only, without the verification push triggers.
 
-## Evidence required
+## Verified eager retry evidence
 
 - Baseline `52121273449` at `d49d47d3b`: Go job `161166478534` passed.
   Rust `161166478795` failed heartbeat admission and stayed Started on
@@ -38,13 +47,13 @@ five-file proposal. All three runs below were confirmed queued, not passed.
   `161167722835` passed four focused tests but reported Heartbeat Unimplemented;
   the marker gate was skipped. Earlier takeover `52122238340` and budget
   `52122741538` also predate the admission correction.
-- Same-owner `52123298060`: four jobs, one exact retry marker each.
-- Takeover `52123297999`: four jobs, one exact takeover and one retry marker
-  each. Both directions for each kind must retain rows and deadline before pickup.
-- Budget `52123298021`: four jobs, each with one budget marker and no retry
-  marker. Require attempt one, retry Timeout, ScheduleToClose outcome distinct
-  from LastFailure, and no delivery until five seconds beyond rejected due.
-- Require the Go pin and all applicable formatting, locked build and four
+- [Same-owner 52123298060](https://github.com/auenkr/temporal-rs/actions/runs/52123298060):
+  4/4 passed, Heartbeat and StartToClose on both Go and Rust History.
+- [Takeover 52123297999](https://github.com/auenkr/temporal-rs/actions/runs/52123297999):
+  4/4 passed, Go → Rust and Rust → Go for each timeout. Each job required
+  one takeover and one retry marker, unchanged CHASM rows and the saved
+  dispatch deadline before pickup by the replacement owner.
+- The workflows gate on the Go pin and applicable formatting, locked build and four
   `standalone_retry` tests, including `timeout_replay_cannot_schedule_a_second_retry`
   and `timeout_retry_deadline_preserves_distinct_attempt_and_outcome`.
 - Same-owner and takeover legs check stamp two, delivery no earlier than due, previous
