@@ -30,7 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
-	stateReads atomic.Int32
+	stateReads        atomic.Int32
 	adminRounds       chan *adminRound
 	gate              atomic.Bool
 	cursor            atomic.Int64

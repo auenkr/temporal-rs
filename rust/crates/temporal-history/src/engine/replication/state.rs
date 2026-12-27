@@ -92,7 +92,9 @@ impl WorkflowApi {
                         .ok_or(Error::NotPorted("workflow snapshot replication client"))?
                         .admin(&input.remote_cluster)?;
                 }
-                return self.backfill_snapshot(lease, input.remote_cluster, snapshot, false).await;
+                return self
+                    .backfill_snapshot(lease, input.remote_cluster, snapshot, false)
+                    .await;
             }
             Err(error) => return Err(error),
         }
@@ -126,7 +128,9 @@ impl WorkflowApi {
             return Ok(api::ReplicateWorkflowStateResponse {});
         }
         if local.items != incoming.items && state.execution_info().transition_history.is_empty() {
-            return self.backfill_snapshot(lease, input.remote_cluster, snapshot, true).await;
+            return self
+                .backfill_snapshot(lease, input.remote_cluster, snapshot, true)
+                .await;
         }
         if local.items != incoming.items
             || snapshot.next_event_id != state.next_event_id()

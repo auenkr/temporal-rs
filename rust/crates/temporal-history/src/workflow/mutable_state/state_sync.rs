@@ -27,10 +27,13 @@ impl MutableState {
         }
         if let Some(root) = snapshot.chasm_nodes.get("") {
             let metadata = root.metadata.clone().ok_or_else(incomplete)?;
-            self.chasm_nodes.insert(String::new(), temporal_persistence::manager::execution::ChasmNode {
-                metadata: Stored::new(metadata),
-                data: root.data.clone().map(TryInto::try_into).transpose()?,
-            });
+            self.chasm_nodes.insert(
+                String::new(),
+                temporal_persistence::manager::execution::ChasmNode {
+                    metadata: Stored::new(metadata),
+                    data: root.data.clone().map(TryInto::try_into).transpose()?,
+                },
+            );
             self.new_chasm_root = None;
         }
         self.apply_snapshot(snapshot)

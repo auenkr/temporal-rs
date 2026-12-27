@@ -1,7 +1,7 @@
 use super::*;
+use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
-use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
 
 impl WorkflowApi {
     pub(super) async fn backfill_snapshot(
@@ -18,34 +18,54 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let services = shard.services();
         let namespace = services.namespaces.by_id(&info.namespace_id).await?;
-        let branch = temporal_persistence::manager::history_branch::parse_history_branch(&history.branch_token)?;
+        let branch = temporal_persistence::manager::history_branch::parse_history_branch(
+            &history.branch_token,
+        )?;
         if !namespace.is_global()
             || namespace.active_cluster_name() != source
             || services.clusters.current_cluster_name() == source
             || !namespace.cluster_names().iter().any(|name| name == &source)
-            || !namespace.cluster_names().iter().any(|name| name == services.clusters.current_cluster_name())
+            || !namespace
+                .cluster_names()
+                .iter()
+                .any(|name| name == services.clusters.current_cluster_name())
             || last.version != namespace.failover_version()
-            || services.clusters.cluster_name_for_failover_version(true, last.version) != source
-            || branch.tree_id != execution.run_id || !branch.ancestors.is_empty()
+            || services
+                .clusters
+                .cluster_name_for_failover_version(true, last.version)
+                != source
+            || branch.tree_id != execution.run_id
+            || !branch.ancestors.is_empty()
             || info.first_execution_run_id != execution.run_id
-            || !info.parent_workflow_id.is_empty() || !info.new_execution_run_id.is_empty()
-            || info.base_execution_info.is_some() || info.time_skipping_info.is_some()
-            || !info.sub_state_machines_by_type.is_empty() || !info.update_infos.is_empty()
-            || !snapshot.buffered_events.is_empty() || !snapshot.child_execution_infos.is_empty()
-            || !snapshot.activity_infos.is_empty() || !snapshot.timer_infos.is_empty()
-            || !snapshot.signal_infos.is_empty() || !snapshot.request_cancel_infos.is_empty()
+            || !info.parent_workflow_id.is_empty()
+            || !info.new_execution_run_id.is_empty()
+            || info.base_execution_info.is_some()
+            || info.time_skipping_info.is_some()
+            || !info.sub_state_machines_by_type.is_empty()
+            || !info.update_infos.is_empty()
+            || !snapshot.buffered_events.is_empty()
+            || !snapshot.child_execution_infos.is_empty()
+            || !snapshot.activity_infos.is_empty()
+            || !snapshot.timer_infos.is_empty()
+            || !snapshot.signal_infos.is_empty()
+            || !snapshot.request_cancel_infos.is_empty()
             || execution.status() != WorkflowExecutionStatus::Terminated
-            || snapshot.next_event_id != 4 || last.event_id != 3
+            || snapshot.next_event_id != 4
+            || last.event_id != 3
             || history.items.len() != if fork { 2 } else { 1 }
         {
-            return Err(Error::NotPorted("unsupported remote snapshot shape or ownership"));
+            return Err(Error::NotPorted(
+                "unsupported remote snapshot shape or ownership",
+            ));
         }
         let local = if fork {
             let old = lease.state().expect("loaded");
             let local = current(old.execution_info())?.clone();
             if old.execution_state().status() != WorkflowExecutionStatus::Terminated
-                || old.next_event_id() != 4 || local.items.len() != 1
-                || local.items[0].event_id != 3 || history.items[0].event_id != 2
+                || old.next_event_id() != 4
+                || local.items.len() != 1
+                || local.items[0].event_id != 3
+                || history.items[0].event_id != 2
                 || local.items[0].version != history.items[0].version
                 || last.version <= local.items[0].version
                 || info.transition_history.len() != 1
@@ -59,10 +79,17 @@ impl WorkflowApi {
         } else {
             None
         };
-        let remote = self.replication_clients.as_ref().ok_or(Error::NotPorted("workflow snapshot replication client"))?.admin(&source)?;
+        let remote = self
+            .replication_clients
+            .as_ref()
+            .ok_or(Error::NotPorted("workflow snapshot replication client"))?
+            .admin(&source)?;
         let mut request = GetWorkflowExecutionRawHistoryV2Request {
             namespace_id: info.namespace_id.clone(),
-            execution: Some(WorkflowExecution { workflow_id: info.workflow_id.clone(), run_id: execution.run_id.clone() }),
+            execution: Some(WorkflowExecution {
+                workflow_id: info.workflow_id.clone(),
+                run_id: execution.run_id.clone(),
+            }),
             end_event_id: snapshot.next_event_id,
             end_event_version: last.version,
             maximum_page_size: 1,
@@ -71,8 +98,11 @@ impl WorkflowApi {
         let mut batches = Vec::new();
         let mut expected = 1;
         loop {
-            let page = remote.get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone())).await
-                .map_err(|status| Error::unavailable(status.to_string()))?.into_inner();
+            let page = remote
+                .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
+                .await
+                .map_err(|status| Error::unavailable(status.to_string()))?
+                .into_inner();
             if page.version_history.as_ref() != Some(&history) || page.history_batches.is_empty() {
                 return Err(Error::unavailable("snapshot history changed or incomplete"));
             }
@@ -82,9 +112,15 @@ impl WorkflowApi {
                     return Err(Error::unavailable("empty snapshot history batch"));
                 }
                 for event in &batch {
-                    if event.event_id != expected || expected > last.event_id
+                    if event.event_id != expected
+                        || expected > last.event_id
                         || event.version != version_history::event_version(&history, expected)?
-                        || event.event_type() != [EventType::WorkflowExecutionStarted, EventType::WorkflowTaskScheduled, EventType::WorkflowExecutionTerminated][(expected-1) as usize]
+                        || event.event_type()
+                            != [
+                                EventType::WorkflowExecutionStarted,
+                                EventType::WorkflowTaskScheduled,
+                                EventType::WorkflowExecutionTerminated,
+                            ][(expected - 1) as usize]
                     {
                         return Err(Error::unavailable("unexpected snapshot event sequence"));
                     }
@@ -101,8 +137,10 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
-        if start.workflow_id != info.workflow_id || start.original_execution_run_id != execution.run_id
-            || start.first_execution_run_id != execution.run_id || !start.continued_execution_run_id.is_empty()
+        if start.workflow_id != info.workflow_id
+            || start.original_execution_run_id != execution.run_id
+            || start.first_execution_run_id != execution.run_id
+            || !start.continued_execution_run_id.is_empty()
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
         }
@@ -111,16 +149,31 @@ impl WorkflowApi {
             let suffix = batches.split_off(1);
             Box::pin(self.resolve_replication_fork(lease, history, suffix, Some(snapshot))).await?;
         } else {
-            let mut rebuilt = MutableState::new(shard.clone(), (self.settings)(&info.namespace_id), namespace, &info.workflow_id, &execution.run_id, crate::time::time_value(execution.start_time.as_ref()));
+            let mut rebuilt = MutableState::new(
+                shard.clone(),
+                (self.settings)(&info.namespace_id),
+                namespace,
+                &info.workflow_id,
+                &execution.run_id,
+                crate::time::time_value(execution.start_time.as_ref()),
+            );
             rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
             lease.install(rebuilt)?;
-            Box::pin(lease.persist(shard.as_ref(), Write::Create {
-                mode: CreateWorkflowMode::BrandNew,
-                previous_run_id: String::new(),
-                previous_last_write_version: 0,
-                check_run_already_exists: true,
-            }, TransactionPolicy::Passive, None, WriteEffects::default())).await?.release()?;
+            Box::pin(lease.persist(
+                shard.as_ref(),
+                Write::Create {
+                    mode: CreateWorkflowMode::BrandNew,
+                    previous_run_id: String::new(),
+                    previous_last_write_version: 0,
+                    check_run_already_exists: true,
+                },
+                TransactionPolicy::Passive,
+                None,
+                WriteEffects::default(),
+            ))
+            .await?
+            .release()?;
         }
         Ok(api::ReplicateWorkflowStateResponse {})
     }
