@@ -73,7 +73,7 @@ jobs:
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
-          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true

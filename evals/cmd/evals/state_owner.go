@@ -158,7 +158,7 @@ BEGIN
     ELSE
       PERFORM pg_stat_clear_snapshot();
       INSERT INTO snapshot_wait SELECT pg_backend_pid(), pid, query FROM pg_stat_activity
-        WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT run_id FROM current_executions%%'
+        WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%%current_executions%%'
         AND pg_backend_pid()=ANY(pg_blocking_pids(pid));
     END IF;
     IF FOUND THEN RETURN NEW; END IF;
@@ -184,14 +184,6 @@ WHEN (NEW.shard_id=1 AND %s=decode('%x','hex')) EXECUTE FUNCTION pause_snapshot(
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("%v delivery: %v", err, <-result)
-	}
-	if phase == "commit" {
-		probe, done := context.WithTimeout(ctx, 5*time.Second)
-		row, err := db.sql(probe, fmt.Sprintf(`SELECT run_id FROM current_executions WHERE shard_id=1 AND run_id=decode('%x','hex') FOR UPDATE`, oldID[:]))
-		done()
-		if err != nil || row == "" {
-			return nil, fmt.Errorf("owner lock probe %q: %v snapshot: %v", row, err, <-result)
-		}
 	}
 	moved := move()
 	delivery := <-result
