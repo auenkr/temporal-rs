@@ -71,7 +71,7 @@ impl WorkflowApi {
                 let key = WorkflowKey::new(namespace, id, &current.run_id);
                 let mut lease = self.any_run(&shard, &key, archetype()).await?;
                 let state = lease.state().expect("loaded scheduler");
-                let sentinel = state.scheduler_sentinel()?;
+                let (sentinel, closed) = state.scheduler_flags()?;
                 let running = state.is_running();
                 #[cfg(feature = "eval-scheduler-chain")]
                 if let Operation::Trigger(request_id, policy) = op {
@@ -98,6 +98,9 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 if let Operation::Delete = op {
+                    if closed {
+                        return Err(ServiceError::failed_precondition("schedule closed").into());
+                    }
                     if sentinel || !running {
                         return Err(Error::not_found(format!(
                             "scheduler not found for ID: {id}"

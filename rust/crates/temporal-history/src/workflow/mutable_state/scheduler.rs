@@ -23,6 +23,10 @@ fn registry() -> Result<Arc<Registry>> {
 
 impl MutableState {
     pub(crate) fn scheduler_sentinel(&self) -> Result<bool> {
+        Ok(self.scheduler_flags()?.0)
+    }
+
+    pub(crate) fn scheduler_flags(&self) -> Result<(bool, bool)> {
         if self.root_archetype() != scheduler::archetype() {
             return Err(Error::internal("unexpected scheduler archetype"));
         }
@@ -31,7 +35,8 @@ impl MutableState {
             .get("")
             .and_then(|n| n.data.as_ref())
             .ok_or_else(|| Error::internal("missing scheduler root"))?;
-        Ok(Stored::<SchedulerState>::from_blob(data)?.sentinel)
+        let root = Stored::<SchedulerState>::from_blob(data)?;
+        Ok((root.sentinel, root.closed))
     }
 
     pub(crate) fn reserve_schedule(
