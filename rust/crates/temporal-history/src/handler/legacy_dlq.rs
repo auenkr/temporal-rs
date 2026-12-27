@@ -233,7 +233,9 @@ impl HistoryHandler {
                 || history.workflow_id != info.workflow_id
                 || history.run_id != info.run_id
             {
-                return Err(Status::unavailable("replication DLQ task identity mismatch"));
+                return Err(Status::unavailable(
+                    "replication DLQ task identity mismatch",
+                ));
             }
             let count = range.shard.services().config.shard_count;
             if workflow_shard(&history.namespace_id, &history.workflow_id, count) != input.shard_id
