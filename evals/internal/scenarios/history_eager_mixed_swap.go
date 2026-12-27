@@ -1,0 +1,119 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+
+	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	ws "go.temporal.io/api/workflowservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	tokenpb "go.temporal.io/server/api/token/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+)
+
+// MixedSwap keeps the original three deliveries across two listener proof windows.
+type MixedSwap struct {
+	env      *Env
+	workflow pausedWorkflow
+	tasks    []*ws.PollActivityTaskQueueResponse
+	stored   string
+}
+
+func (b *MixedSwap) Close() {
+	if b.env != nil {
+		b.env.Close()
+	}
+}
+
+const mixedPending = `SELECT encode(data,'hex') FROM activity_info_maps WHERE workflow_id=:'wid' ORDER BY schedule_id;`
+
+func (b *MixedSwap) Scenarios() []Scenario {
+	return []Scenario{
+		{Name: "mixed-deliver", Once: true, Run: func(ctx context.Context, env *Env) error {
+			e, err := setupNamespace(ctx, env.Cluster, "eager-mixed", false)
+			if err != nil {
+				return err
+			}
+			b.env = e
+			return b.deliver(ctx)
+		}},
+		{Name: "mixed-complete", Once: true, Run: func(ctx context.Context, _ *Env) error {
+			w := b.workflow
+			desc, err := b.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
+			if err != nil || len(desc.GetPendingActivities()) != 3 {
+				return fmt.Errorf("recovered pending count=%d: %v", len(desc.GetPendingActivities()), err)
+			}
+			want := map[string]bool{"first": true, "middle": true, "last": true}
+			for _, ai := range desc.PendingActivities {
+				if !want[ai.ActivityId] || ai.Attempt != 1 || ai.State != enums.PENDING_ACTIVITY_STATE_STARTED {
+					return fmt.Errorf("unexpected recovered activity %q attempt %d state %v", ai.ActivityId, ai.Attempt, ai.State)
+				}
+				delete(want, ai.ActivityId)
+			}
+			if rows, err := chainSQL(ctx, w.id, mixedPending); err != nil || rows != b.stored {
+				return fmt.Errorf("recovery changed activity rows: %v", err)
+			}
+			if err := b.finish(ctx, true); err != nil {
+				return err
+			}
+			if rows, err := chainSQL(ctx, w.id, mixedPending); err != nil || rows != "" {
+				return fmt.Errorf("pending activities after closure: %v", err)
+			}
+			return nil
+		}},
+	}
+}
+
+// Replace runs between the two captures, with History down during the SQL read.
+func (b *MixedSwap) Replace(ctx context.Context, target string) error {
+	if len(b.tasks) != 3 {
+		return errors.New("missing mixed deliveries")
+	}
+	if err := b.env.Cluster.CrashService("history"); err != nil {
+		return err
+	}
+	stored, err := chainSQL(ctx, b.workflow.id, mixedPending)
+	rows := strings.Fields(stored)
+	if err != nil || len(rows) != 3 {
+		return fmt.Errorf("stopped owner pending count=%d: %v", len(rows), err)
+	}
+	for i, row := range rows {
+		data, err := hex.DecodeString(row)
+		if err != nil {
+			return err
+		}
+		var ai persistence.ActivityInfo
+		var token tokenpb.Task
+		if err := proto.Unmarshal(data, &ai); err != nil {
+			return err
+		}
+		if err := proto.Unmarshal(b.tasks[i].TaskToken, &token); err != nil {
+			return err
+		}
+		if token.RunId != b.workflow.runID || token.WorkflowId != b.workflow.id || token.ActivityId != b.tasks[i].ActivityId || token.ScheduledEventId != int64(5+i) || token.Attempt != 1 || token.Clock == nil ||
+			ai.ActivityId != token.ActivityId || ai.ScheduledEventId != token.ScheduledEventId || ai.Attempt != 1 || ai.StartedEventId == 0 || ai.StartedTime == nil || !proto.Equal(ai.StartedClock, token.Clock) {
+			return fmt.Errorf("pending activity does not match original delivery %d", i)
+		}
+	}
+	b.stored = stored
+	return b.env.Cluster.StartStoppedHistory(ctx, target)
+}
+
+func (b *MixedSwap) rejectDuplicates(ctx context.Context) error {
+	const duplicate = "invalid activityID or activity already timed out or invoking workflow is completed"
+	for _, task := range b.tasks {
+		_, err := b.env.Client.WorkflowService().RespondActivityTaskCompleted(ctx, &ws.RespondActivityTaskCompletedRequest{
+			Namespace: b.env.Namespace, TaskToken: task.TaskToken, Identity: "mixed",
+		})
+		var missing *serviceerror.NotFound
+		if !errors.As(err, &missing) || serviceerror.ToStatus(missing).Code() != codes.NotFound || missing.Error() != duplicate {
+			return fmt.Errorf("duplicate %s: %T %v", task.ActivityId, err, err)
+		}
+	}
+	return nil
+}

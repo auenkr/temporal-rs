@@ -124,7 +124,11 @@ func run(label string, impl map[string]string, logs string, iterations int, isol
 func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
 	if os.Getenv("HISTORY_TRACE") == "true" {
-		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", impl["history"])); err != nil {
+		peerDir := impl["history"]
+		if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" {
+			peerDir = result.Label
+		}
+		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", peerDir)); err != nil {
 			return err
 		}
 	}
@@ -262,6 +266,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
+	var mixed scenarios.MixedSwap
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_mixed_swap" {
+		selected = mixed.Scenarios()
+		defer mixed.Close()
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_peers" {
 		selected = nil
 		for _, scenario := range scenarios.All {
@@ -781,6 +790,18 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		iterations = 1
 	}
 	for _, scenario := range selected {
+		if scenario.Name == "mixed-complete" {
+			if len(result.Scenarios) != 1 || result.Scenarios[0].Status != report.Passed {
+				return errors.New("mixed delivery phase failed")
+			}
+			target := cluster.Go
+			if result.Label == "go_to_rust" {
+				target = cluster.Rust
+			}
+			if err := mixed.Replace(ctx, target); err != nil {
+				return err
+			}
+		}
 		if scenario.Name == "scheduler_catchup_replay" || scenario.Name == "scheduler_unlimited_replay" || scenario.Name == "scheduler_recurring_replay" || scenario.Name == "scheduler_once_replay" || scenario.Name == "scheduler_replay" || strings.HasPrefix(scenario.Name, "scheduler_probe_") {
 			started := time.Now()
 			if err := c.SwapHistory(ctx, impl["history"]); err != nil {
