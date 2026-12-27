@@ -1,7 +1,8 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -69,9 +70,10 @@ jobs:
             ../bin/evals run -label "$side" -iterations 1 -out "$RESULTS/$side.json" -logs "$RESULTS/$side-logs" | tee "$RESULTS/$side.log"
             jq -e --arg side "$side" '.status=="passed" and .services.history.impl==$side and [.scenarios[].name]==["history_options"]' "$RESULTS/$side.json"
             dir="$RESULTS/history-peers/$side"
-            jq -se 'map(.code)==["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
-            grep '^OPTIONS ' "$RESULTS/$side.log" > "$dir/readback.txt"
-            test "$(wc -l < "$dir/readback.txt")" = 3
+            jq -se 'map(.code)==(["OK","OK","OK","InvalidArgument","FailedPrecondition","FailedPrecondition","OK","OK"] + [range(8) | "OK"]) and all(.[]; .peer=="127.0.0.1:7234" and (.method|endswith("/UpdateWorkflowExecutionOptions")))' "$dir/direct.jsonl"
+            grep -E '^(OPTIONS|REACTIVATION) ' "$RESULTS/$side.log" > "$dir/readback.txt"
+            test "$(grep -c '^OPTIONS ' "$dir/readback.txt")" = 3
+            test "$(grep -c '^REACTIVATION ' "$dir/readback.txt")" = 3
           done
           ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
           for file in direct.jsonl readback.txt; do

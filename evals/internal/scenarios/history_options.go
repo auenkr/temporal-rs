@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,9 @@ type HistoryOptions struct {
 	execution   *common.WorkflowExecution
 	priorities  []*common.Priority
 	override    *workflow.VersioningOverride
+	receiver    *common.WorkflowExecution
+	senders     []*common.WorkflowExecution
+	requests    []string
 }
 
 func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
@@ -40,16 +44,15 @@ func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
 	if err != nil {
 		return err
 	}
-	started, err := svc.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
-		Namespace: env.Namespace, WorkflowId: "options", RequestId: uuid.NewString(),
-		WorkflowType: &common.WorkflowType{Name: "waitWorkflow"}, TaskQueue: &tq.TaskQueue{Name: "no-poller"},
-		WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
-	})
+	probe.execution, err = startOptionsRun(ctx, env, "options", "no-poller")
 	if err != nil {
 		return err
 	}
-	probe.execution = &common.WorkflowExecution{WorkflowId: "options", RunId: started.RunId}
 	probe.namespaceID = ns.GetNamespaceInfo().GetId()
+	probe.receiver, err = startOptionsRun(ctx, env, "temporal-sys-worker-deployment-version:fleet:member", "options-receiver")
+	if err != nil {
+		return err
+	}
 	matchingConn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -115,7 +118,119 @@ func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
 			return fmt.Errorf("unexpected override: %v", response)
 		}
 	}
+	if err := probe.pinDrained(ctx, env, client, matching.NewMatchingServiceClient(matchingConn)); err != nil {
+		return err
+	}
 	return probe.ReadBack(ctx, env)
+}
+
+func startOptionsRun(ctx context.Context, env *Env, id, queue string) (*common.WorkflowExecution, error) {
+	started, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+		Namespace: env.Namespace, WorkflowId: id, RequestId: uuid.NewString(),
+		WorkflowType: &common.WorkflowType{Name: "waitWorkflow"}, TaskQueue: &tq.TaskQueue{Name: queue},
+		WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &common.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, nil
+}
+
+func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client history.HistoryServiceClient, matcher matching.MatchingServiceClient) error {
+	for index, revision := range []int64{17, 17, 16, 18} {
+		queue := fmt.Sprintf("drained-%d", index)
+		sender, err := startOptionsRun(ctx, env, queue, queue)
+		if err != nil {
+			return err
+		}
+		probe.senders = append(probe.senders, sender)
+		_, err = matcher.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: probe.namespaceID, TaskQueue: queue, DeploymentName: "fleet",
+			TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW},
+			UpsertVersionsData: map[string]*serverdeployment.WorkerDeploymentVersionData{
+				"member": {Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, RevisionNumber: revision},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("seed %s: %w", queue, err)
+		}
+		request := &history.UpdateWorkflowExecutionOptionsRequest{
+			NamespaceId: probe.namespaceID, UpdateRequest: &wf.UpdateWorkflowExecutionOptionsRequest{
+				Namespace: env.Namespace, WorkflowExecution: sender, Identity: "drained-probe",
+				UpdateMask:               &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}},
+				WorkflowExecutionOptions: &workflow.WorkflowExecutionOptions{VersioningOverride: probe.override},
+			},
+		}
+		for attempt := range 2 {
+			response, err := client.UpdateWorkflowExecutionOptions(ctx, request)
+			if err != nil || (response.GetUpdateTime() != nil) != (attempt == 0) || !proto.Equal(response.GetWorkflowExecutionOptions(), request.UpdateRequest.WorkflowExecutionOptions) {
+				return fmt.Errorf("pin %s attempt %d: %v %v", queue, attempt, response, err)
+			}
+		}
+		if index == 0 || index == 3 {
+			id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision)))
+			probe.requests = append(probe.requests, id.String())
+			if err := eventually(ctx, 10*time.Second, func() error { return probe.checkSignals(ctx, env) }); err != nil {
+				return fmt.Errorf("revision %d: %w", revision, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (probe *HistoryOptions) checkSignals(ctx context.Context, env *Env) error {
+	receiver := resetWorkflow{env: env, id: probe.receiver.WorkflowId}
+	events, err := receiver.history(ctx, probe.receiver.RunId)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for _, event := range events {
+		if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+			if signal.SignalName != "reactivate-version" || signal.Identity != "history-service" || signal.Input != nil {
+				return fmt.Errorf("unexpected signal: %v", signal)
+			}
+			ids = append(ids, signal.RequestId)
+		}
+	}
+	if !slices.Equal(ids, probe.requests) {
+		return fmt.Errorf("delivered %v, want %v", ids, probe.requests)
+	}
+	return nil
+}
+
+func (probe *HistoryOptions) retrySignals(ctx context.Context, env *Env, client history.HistoryServiceClient) error {
+	for _, sender := range probe.senders {
+		state, err := client.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: probe.namespaceID, Execution: sender})
+		got := state.GetDatabaseMutableState().GetExecutionInfo().GetVersioningInfo().GetVersioningOverride()
+		if err != nil || !proto.Equal(got, probe.override) {
+			return fmt.Errorf("stored pin %s: %v %v", sender.WorkflowId, got, err)
+		}
+	}
+	state, err := client.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: probe.namespaceID, Execution: probe.receiver})
+	ids := state.GetDatabaseMutableState().GetSignalRequestedIds()
+	if err != nil || len(ids) != len(probe.requests) {
+		return fmt.Errorf("stored signal IDs %v: %v", ids, err)
+	}
+	for _, id := range probe.requests {
+		if !slices.Contains(ids, id) {
+			return fmt.Errorf("missing stored signal ID %s", id)
+		}
+		_, err := client.SignalWorkflowExecution(ctx, &history.SignalWorkflowExecutionRequest{
+			NamespaceId: probe.namespaceID, SignalRequest: &wf.SignalWorkflowExecutionRequest{
+				Namespace: env.Namespace, WorkflowExecution: &common.WorkflowExecution{WorkflowId: probe.receiver.WorkflowId},
+				SignalName: "reactivate-version", Identity: "history-service", RequestId: id,
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("retry signal %s: %w", id, err)
+		}
+	}
+	if err := probe.checkSignals(ctx, env); err != nil {
+		return err
+	}
+	fmt.Printf("REACTIVATION pins=%d delivered=%v retries=%d\n", len(probe.senders), probe.requests, len(ids))
+	return nil
 }
 
 func (probe *HistoryOptions) ReadBack(ctx context.Context, env *Env) error {
@@ -124,6 +239,9 @@ func (probe *HistoryOptions) ReadBack(ctx context.Context, env *Env) error {
 		return err
 	}
 	defer conn.Close()
+	if err := probe.retrySignals(ctx, env, history.NewHistoryServiceClient(conn)); err != nil {
+		return err
+	}
 	state, err := history.NewHistoryServiceClient(conn).DescribeMutableState(ctx, &history.DescribeMutableStateRequest{
 		NamespaceId: probe.namespaceID, Execution: probe.execution,
 	})
