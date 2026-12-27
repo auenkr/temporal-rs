@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [displaced-order, displaced-cold]
+        fixture: [displaced-order, displaced-cold, displaced-swap]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}

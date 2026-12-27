@@ -48,7 +48,7 @@ func (c *coldDisplaced) replayed(stream int64, task *rep.ReplicationTask) bool {
 	return task.SourceTaskId == c.terminal.Load() && vt.GetTransitionCount() == 4 && c.heartbeats.Load() == stream
 }
 
-func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string) error {
+func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, run uuid.UUID, rows string, checkDown func() error) error {
 	slots := c.original.Load()
 	if os.Getenv("GITHUB_ACTIONS") != "true" || len(receiver.peers) != 2 || receiver.name != "active" || slots == nil || slots.run != run.String() || c.syncs.Load() != 1 || rows == "" {
 		return fmt.Errorf("invalid displaced repair boundary slots=%v syncs=%d", slots, c.syncs.Load())
@@ -76,15 +76,25 @@ func (c *coldDisplaced) restart(ctx context.Context, receiver *restoreCluster, r
 	if got, err := standaloneRows(ctx, "global_active", run); err != nil || got != rows {
 		return fmt.Errorf("repair changed while receiver down: %v", err)
 	}
-	next, err := receiver.launch(ctx, old.Path, "history-displaced-cold", "history")
+	if err := checkDown(); err != nil {
+		return err
+	}
+	replacement, binary := impl, old.Path
+	if os.Getenv("DISPLACED_SWAP") == "true" {
+		replacement, binary = "rust", os.Getenv("RUST_SERVER")
+		if impl == "rust" {
+			replacement, binary = "go", os.Getenv("GO_SERVER")
+		}
+	}
+	next, err := receiver.launch(ctx, binary, "history-displaced-cold", "history")
 	if err != nil {
 		return err
 	}
 	receiver.peers[0] = next
-	if _, err := verifiedExecutable(next.Process.Pid, impl); err != nil || next.Process.Pid == old.Process.Pid {
+	if _, err := verifiedExecutable(next.Process.Pid, replacement); err != nil || next.Process.Pid == old.Process.Pid {
 		return fmt.Errorf("invalid receiver replacement: %v", err)
 	}
-	fmt.Printf("displaced repair durable while down run=%s impl=%s pid=%d->%d\n", run, impl, old.Process.Pid, next.Process.Pid)
+	fmt.Printf("displaced repair durable while down run=%s impl=%s->%s pid=%d->%d\n", run, impl, replacement, old.Process.Pid, next.Process.Pid)
 	return nil
 }
 
