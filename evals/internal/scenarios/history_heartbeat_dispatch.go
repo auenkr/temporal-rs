@@ -50,6 +50,11 @@ FOR EACH ROW WHEN (NEW.category_id=7) EXECUTE FUNCTION eval_whn_capture();`); er
 				return fmt.Errorf("namespace=%s capable=%t: %w", namespace, capable, err)
 			}
 		}
+		if namespace == "whn-enabled" {
+			if err := probeActivityHeartbeatDelivery(ctx, peer, logs[0]); err != nil {
+				return fmt.Errorf("activity completion: %w", err)
+			}
+		}
 	}
 	return nil
 }
