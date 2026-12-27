@@ -91,6 +91,9 @@ impl MutableState {
             return Err(Error::internal("missing activity component"));
         };
         attrs
+            .pure_tasks
+            .retain(|task| task.type_id != start_timer() && task.type_id != heartbeat_timer());
+        attrs
             .side_effect_tasks
             .retain(|task| task.type_id != dispatch_type());
         attrs.side_effect_tasks.push(PureTask {
