@@ -1,0 +1,11 @@
+name: History activity validity
+on:
+  push:
+    branches: [wip/m5-activity-validity]
+permissions:
+  contents: read
+jobs:
+  validity:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_activity_validity
