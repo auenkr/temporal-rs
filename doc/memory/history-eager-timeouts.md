@@ -36,3 +36,15 @@ The old wake cannot expire the new deadline. Check the actual attempt stamp
 and latest heartbeat and remove only these two task types on terminal writes.
 Do not add polling-time expiration. No retry dispatch, schedule timeout,
 general standby timer recovery, or process-restart verification is claimed.
+
+Corrected projection baseline 52115780941 job 161148957213 at 1d030ef6a
+reached late completion for both Go cases, so both exact timeout payloads
+passed. Each stale completion returned `activity not found for ID: <id>`.
+The fixture incorrectly applied grpc/status.Code to the SDK's typed error.
+Pinned Go `service/history/chasm_engine.go:1652` constructs a Temporal
+NotFound for the activity business ID. Compare `serviceerror.ToStatus(err)`
+against the full status proto from `serviceerror.NewNotFound` with that exact
+message, including the NotFoundFailure detail. Keep both Describe projections,
+the renewed heartbeat deadline, and post-rejection state checks. This is a
+second fixture correction, not a Rust timeout result. Candidate 52115914177
+used the old late-completion check; do not use it as corrected evidence.

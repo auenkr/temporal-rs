@@ -10,10 +10,9 @@ import (
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/serviceerror"
 	queue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -100,8 +99,10 @@ func eagerTimeout(ctx context.Context, env *Env, kind enums.TimeoutType) error {
 		return fmt.Errorf("terminal attempt=%d elapsed=%s retry=%s timeout=%s lastFailureMatch=%t checkpointMatch=%t", info.Attempt, info.GetCloseTime().AsTime().Sub(base), outcome.GetRetryState(), failure.GetTimeoutType(), proto.Equal(info.GetLastFailure(), outcome.GetFailure()), proto.Equal(failure.GetLastHeartbeatDetails(), details))
 	}
 	_, err = api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: request.Identity})
-	if status.Code(err) != codes.NotFound {
-		return fmt.Errorf("late completion: %v", err)
+	late := serviceerror.ToStatus(err)
+	missing := serviceerror.ToStatus(serviceerror.NewNotFound("activity not found for ID: " + id))
+	if err == nil || !proto.Equal(late.Proto(), missing.Proto()) {
+		return fmt.Errorf("late completion: got %v want %v", late.Proto(), missing.Proto())
 	}
 	query.IncludeLastFailure = false
 	query.IncludeHeartbeatDetails = false
