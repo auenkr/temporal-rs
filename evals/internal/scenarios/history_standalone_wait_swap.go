@@ -6,7 +6,12 @@ import (
 	"maps"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -17,6 +22,65 @@ func HistoryStandaloneWaitSwap(original string) Scenario {
 type activityWaitResult struct {
 	response *wf.DescribeActivityExecutionResponse
 	err      error
+}
+
+type localWaitDeadline struct{ context.Context }
+
+func (localWaitDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func interruptActivityWait(ctx context.Context, query *wf.DescribeActivityExecutionRequest, snapshot *wf.DescribeActivityExecutionResponse, want codes.Code) error {
+	rows, err := canceledRows(ctx, query)
+	if err != nil {
+		return err
+	}
+	sent := make(closePollSent, 1)
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	api := wf.NewWorkflowServiceClient(conn)
+	budget := 10 * time.Second
+	if want == codes.DeadlineExceeded {
+		budget = 2 * time.Second
+	}
+	call, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if want == codes.DeadlineExceeded {
+		call = localWaitDeadline{call}
+	}
+	done := make(chan activityWaitResult, 1)
+	start := time.Now()
+	go func() { done <- describeWithToken(call, api, query, snapshot) }()
+	select {
+	case <-sent:
+	case early := <-done:
+		return fmt.Errorf("Describe failed before send: %v", early.err)
+	case <-call.Done():
+		return fmt.Errorf("Describe not sent: %w", call.Err())
+	}
+	select {
+	case early := <-done:
+		return fmt.Errorf("Describe did not remain pending: %v %v", early.response, early.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if want == codes.Canceled {
+		cancel()
+	}
+	select {
+	case observed := <-done:
+		if ctx.Err() != nil || observed.response != nil || status.Code(observed.err) != want || status.FromContextError(call.Err()).Code() != want {
+			return fmt.Errorf("interrupted Describe want=%s response=%v err=%v context=%v", want, observed.response, observed.err, call.Err())
+		}
+	case <-time.After(4 * time.Second):
+		return fmt.Errorf("Describe did not stop on %s", want)
+	}
+	after, err := canceledRows(ctx, query)
+	if err != nil || !maps.Equal(rows, after) {
+		return fmt.Errorf("interrupted Describe changed SQL: %v", err)
+	}
+	fmt.Printf("pending Describe run=%s code=%s elapsed=%s SQL=unchanged\n", query.RunId, want, time.Since(start))
+	return nil
 }
 
 func describeWithToken(ctx context.Context, api wf.WorkflowServiceClient, query *wf.DescribeActivityExecutionRequest, snapshot *wf.DescribeActivityExecutionResponse) activityWaitResult {

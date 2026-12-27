@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -149,9 +150,34 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			return err
 		}
 	}
+	var pickupWait chan activityWaitResult
 	if waitSwap {
 		if err := unchangedActivityWait(ctx, api, old.query, old.closed); err != nil {
 			return err
+		}
+		for _, code := range []codes.Code{codes.Canceled, codes.DeadlineExceeded} {
+			if err := interruptActivityWait(ctx, query, before, code); err != nil {
+				return err
+			}
+		}
+		rows, err := canceledRows(ctx, query)
+		if err != nil {
+			return err
+		}
+		if err := unchangedActivityWait(ctx, api, query, before); err != nil {
+			return err
+		}
+		if current, err := canceledRows(ctx, query); err != nil || !maps.Equal(rows, current) {
+			return fmt.Errorf("buffered Describe changed SQL: %v", err)
+		}
+		pickupCtx, stopPickup := context.WithTimeout(ctx, 30*time.Second)
+		defer stopPickup()
+		pickupWait = make(chan activityWaitResult, 1)
+		go func() { pickupWait <- describeWithToken(pickupCtx, api, query, before) }()
+		select {
+		case early := <-pickupWait:
+			return fmt.Errorf("Describe returned before pickup: %v %v", early.response, early.err)
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
@@ -182,6 +208,14 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	}
 	var waiting chan activityWaitResult
 	if waitSwap {
+		rows, err := canceledRows(ctx, query)
+		if err != nil {
+			return err
+		}
+		if err := compareActivityWait(ctx, query, rows, false, <-pickupWait, started); err != nil {
+			return fmt.Errorf("post-interruption pickup: %w", err)
+		}
+		fmt.Printf("pending Describe %s->%s run=%s same-token pickup=woke\n", from, to, query.RunId)
 		if err := advancedActivityWait(ctx, api, query, before, started); err != nil {
 			return err
 		}
