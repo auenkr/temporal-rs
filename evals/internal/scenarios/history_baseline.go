@@ -130,6 +130,12 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		if os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+			if err := signalWithStartProbe(ctx, env, true); err != nil {
+				return fmt.Errorf("%s direct signals: %w", impl, err)
+			}
+			if err := sessionProbe(ctx, env, impl, true); err != nil {
+				return fmt.Errorf("%s direct session: %w", impl, err)
+			}
 			if err := baselineWorkflowTasks(ctx, env, ns, h); err != nil {
 				return fmt.Errorf("%s direct workflow tasks: %w", impl, err)
 			}
