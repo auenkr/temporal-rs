@@ -1,7 +1,5 @@
 name: Eager activity timeout comparison
 on:
-  push:
-    branches: [t3/history-eager-timeouts-verify, wip/m2-retry-owner]
   workflow_dispatch:
 permissions:
   contents: read

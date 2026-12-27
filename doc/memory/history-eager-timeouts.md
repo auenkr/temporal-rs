@@ -48,3 +48,12 @@ message, including the NotFoundFailure detail. Keep both Describe projections,
 the renewed heartbeat deadline, and post-rejection state checks. This is a
 second fixture correction, not a Rust timeout result. Candidate 52115914177
 used the old late-completion check; do not use it as corrected evidence.
+
+## M2 handoff
+
+The fixture-only handoff has a manual caller and no branch trigger. Candidate
+c809d3ba uses the same assertions and reusable workflow. `t3/history-standalone-retry`
+at f4205c6c9 already contains the timer route, the single-attempt guard and
+the independent last-failure projection. It tries retry dispatch first and
+expiry second under one lease. Do not reapply either production pick to that
+tree. On plain 7caa31420 use a4636961 then 92fc81cb before the fixture pick.
