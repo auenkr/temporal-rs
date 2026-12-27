@@ -38,7 +38,7 @@ func HistoryEagerOwner(initial, name string) Scenario {
 			return err
 		}
 		if initial == cluster.Rust {
-			if name == "history_eager_retry_backoff" {
+			if name == "history_eager_retry_backoff" || name == "history_eager_retry_started" {
 				if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 					return err
 				}
@@ -52,7 +52,8 @@ func HistoryEagerOwner(initial, name string) Scenario {
 func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) error {
 	cancelActivity := name == "history_eager_heartbeat_cancel"
 	backoffSwap := name == "history_eager_retry_backoff"
-	retryHeartbeat := name == "history_eager_heartbeat_retry" || backoffSwap
+	startedSwap := name == "history_eager_retry_started"
+	retryHeartbeat := name == "history_eager_heartbeat_retry" || backoffSwap || startedSwap
 	id := uuid.NewString()
 	queue, activityQueue := "owner-wf-"+id, "owner-act-"+id
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, "eager-owner")
@@ -268,6 +269,43 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 		if next.Attempt != 2 || next.ScheduledEventId != token.ScheduledEventId || next.RunId != token.RunId || next.ActivityId != token.ActivityId {
 			return fmt.Errorf("retry token does not identify original schedule")
 		}
+		if startedSwap {
+			if err := env.Cluster.CrashService("history"); err != nil {
+				return err
+			}
+			snapshot, err := chainSQL(ctx, id, pending)
+			if err != nil {
+				return err
+			}
+			encoded, err := hex.DecodeString(snapshot)
+			if err != nil {
+				return err
+			}
+			var started persistencepb.ActivityInfo
+			if err := proto.Unmarshal(encoded, &started); err != nil {
+				return err
+			}
+			if started.Attempt != 2 || started.ActivityId != id || started.ScheduledEventId != token.ScheduledEventId || started.StartedTime == nil || started.StartedEventId == 0 || next.Clock == nil || !proto.Equal(started.StartedClock, next.Clock) {
+				return fmt.Errorf("persisted retry start mismatch: attempt=%d scheduled=%d started=%d clockMatch=%t", started.Attempt, started.ScheduledEventId, started.StartedEventId, proto.Equal(started.StartedClock, next.Clock))
+			}
+			if !proto.Equal(started.LastHeartbeatDetails, checkpoint) || started.GetRetryLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT {
+				return fmt.Errorf("started retry lost checkpoint or heartbeat failure")
+			}
+			if err := restart(first); err != nil {
+				return err
+			}
+			recovered, err := env.Client.DescribeWorkflowExecution(ctx, id, run.GetRunID())
+			if err != nil {
+				return err
+			}
+			if len(recovered.PendingActivities) != 1 || recovered.PendingActivities[0].ActivityId != id || recovered.PendingActivities[0].Attempt != 2 || recovered.PendingActivities[0].State != enumspb.PENDING_ACTIVITY_STATE_STARTED {
+				return fmt.Errorf("replacement did not recover started retry")
+			}
+			due := started.StartedTime.AsTime().Add(heartbeatTimeout.AsDuration())
+			if current, err := chainSQL(ctx, id, pending); err != nil || current != snapshot || !time.Now().Before(due) {
+				return fmt.Errorf("started retry recovery: unchanged=%t remaining=%s err=%v", current == snapshot, time.Until(due), err)
+			}
+		}
 		var stale *serviceerror.NotFound
 		if err := finish(); !errors.As(err, &stale) || stale.Error() != duplicate {
 			return fmt.Errorf("stale eager token: %T %v", err, err)
@@ -381,6 +419,8 @@ func eagerOwnerSwap(ctx context.Context, env *Env, first, second, name string) e
 		}
 		if backoffSwap {
 			fmt.Printf("eager backoff %s->%s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second, first)
+		} else if startedSwap {
+			fmt.Printf("eager started %s->%s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second, first)
 		} else {
 			fmt.Printf("eager retry %s->%s recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1\n", first, second)
 		}

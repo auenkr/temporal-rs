@@ -1,0 +1,13 @@
+name: Eager activity replacement after heartbeat retry pickup
+on:
+  push:
+    branches: [t3/history-eager-retry-started-swap]
+    paths: ['evals/**', '.github/workflows/history-eager-retry-started.yml', '.github/workflows/history-delete.yml', 'rust/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_retry_started
