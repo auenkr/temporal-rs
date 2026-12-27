@@ -1,0 +1,7 @@
+# Duplicate termination after scheduler delivery
+
+On `fe66d3662`, the reverse drain tested one termination; the separate Frontend repeat test checked typed NotFound without scheduler handback. Reuse `scheduler_to_workflow_drain` with reusable workflow input `duplicate_termination: true` (`SCHEDULER_DUPLICATE_TERMINATION=true`) to select only the terminated blocker and its replays. Default remains the five-outcome loop.
+
+Actions `52158500318` job `161285654295` passed at `94e7872357dd9bcba96814fe53d6311ddf189878`: pinned Go 22917.5 ms and Go → Rust → Go History 24900.7 ms, one iteration each. With the first deferred target watched, repeat the same SDK termination against the exact closed run before handback and after Go resumes. Repeat again after ordered drain. All six responses were `*serviceerror.NotFound` with message `workflow execution already completed`. Each read compared the full four-event history and persisted callback protobuf with the delivered snapshot. Attempt stayed 1, SQL execution counts were 1, 1, 2 per lane and both targets completed. Final invoker, retained failure, source and legacy checks passed.
+
+M2: take the two scenario files and reusable evals workflow input from `94e787235`; omit the isolated history-failed-drain branch trigger. No Rust delta. Sequential post-delivery retries only, not concurrent termination or a lost response. Counts cover the observed handback and drain, not indefinite monitoring.
