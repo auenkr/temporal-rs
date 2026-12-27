@@ -2,6 +2,7 @@
 mod completion;
 pub(crate) use completion::closing_task;
 mod divergent;
+mod import;
 mod raw_history;
 mod reapply;
 mod reset;
