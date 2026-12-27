@@ -221,7 +221,7 @@ jobs:
         if: inputs.global_restore && inputs.history_case == 'activity_propagation'
         run: python3 evals/scripts/activity-propagation.py
       - name: Trace activity dispatch in disposable server builds
-        if: inputs.global_restore && (inputs.history_case == 'activity_trace' || inputs.history_case == 'activity_owner_trace')
+        if: inputs.global_restore && (inputs.history_case == 'activity_trace' || inputs.history_case == 'activity_owner_trace' || inputs.history_case == 'activity_propagation')
         run: python3 evals/scripts/activity-dispatch.py instrument
       - name: Build the Go server and schema tool
         working-directory: go

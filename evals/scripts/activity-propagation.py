@@ -36,3 +36,8 @@ replace(harness, anchor, '''mark("write_send")
     _, writeErr := standby.workflow.RespondActivityTaskCompleted(ctx, resume)
     mark("write_return_" + status.Code(writeErr).String())
     if err := writeErr; err != nil {''')
+
+# Launch standby Go History alone just like Rust so that its registry can be
+# identified independently of the Matching and Worker registries in peers.log.
+replace('evals/cmd/evals/global_restore.go', 'if isolateHistory && service == "history" && mode == "go" {',
+        'if (isolateHistory || offset != 0) && service == "history" && mode == "go" {')
