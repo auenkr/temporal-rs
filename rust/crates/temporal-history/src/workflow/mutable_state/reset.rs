@@ -384,29 +384,50 @@ impl MutableState {
 
 impl MutableState {
     /// Discard replay-generated writes, then regenerate tasks for the same run.
-    pub(crate) async fn finish_rebuild(&mut self, old:&WorkflowExecutionInfo, token:bytes::Bytes, txn:i64, events:&EventLoader)->Result<()>{
-        let info=&mut *self.execution_info;
+    pub(crate) async fn finish_rebuild(
+        &mut self,
+        old: &WorkflowExecutionInfo,
+        token: bytes::Bytes,
+        txn: i64,
+        events: &EventLoader,
+    ) -> Result<()> {
+        let info = &mut *self.execution_info;
         info.transition_history.clone_from(&old.transition_history);
-        info.previous_transition_history.clone_from(&old.previous_transition_history);
-        info.last_transition_history_break_point=old.last_transition_history_break_point;
-        let history=version_history::current_mut(info.version_histories.as_mut().ok_or_else(||Error::internal("missing replay history"))?)?;
-        history.branch_token=token;
-        let items=std::mem::take(&mut history.items);
-        if items.is_empty(){return Err(Error::internal("empty replay history"));}
-        let namespaces=std::mem::take(&mut self.namespaces);
+        info.previous_transition_history
+            .clone_from(&old.previous_transition_history);
+        info.last_transition_history_break_point = old.last_transition_history_break_point;
+        let history = version_history::current_mut(
+            info.version_histories
+                .as_mut()
+                .ok_or_else(|| Error::internal("missing replay history"))?,
+        )?;
+        history.branch_token = token;
+        let items = std::mem::take(&mut history.items);
+        if items.is_empty() {
+            return Err(Error::internal("empty replay history"));
+        }
+        let namespaces = std::mem::take(&mut self.namespaces);
         self.provide_own_namespace()?;
-        self.close_transaction_as_snapshot(TransactionPolicy::Active,None)?;
-        let info=&mut *self.execution_info;
-        version_history::current_mut(info.version_histories.as_mut().expect("rebuilt version history"))?.items=items;
-        info.last_first_event_txn_id=txn;
-        self.namespaces=namespaces;
+        self.close_transaction_as_snapshot(TransactionPolicy::Active, None)?;
+        let info = &mut *self.execution_info;
+        version_history::current_mut(
+            info.version_histories
+                .as_mut()
+                .expect("rebuilt version history"),
+        )?
+        .items = items;
+        info.last_first_event_txn_id = txn;
+        self.namespaces = namespaces;
         self.provide_own_namespace()?;
-        self.refresh_tasks(events,false).await?;
-        let now=self.now();
-        let info=&mut *self.execution_info;
-        info.state_transition_count=old.state_transition_count-1;
-        info.execution_stats.get_or_insert_default().storage_usage=old.execution_stats.as_ref().and_then(|s|s.storage_usage.clone());
-        info.mutable_state_rebuild_time=Some(crate::time::to_proto_timestamp(now));
+        self.refresh_tasks(events, false).await?;
+        let now = self.now();
+        let info = &mut *self.execution_info;
+        info.state_transition_count = old.state_transition_count - 1;
+        info.execution_stats.get_or_insert_default().storage_usage = old
+            .execution_stats
+            .as_ref()
+            .and_then(|s| s.storage_usage.clone());
+        info.mutable_state_rebuild_time = Some(crate::time::to_proto_timestamp(now));
         Ok(())
     }
 }
