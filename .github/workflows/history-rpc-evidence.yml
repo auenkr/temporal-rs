@@ -1,0 +1,49 @@
+name: History RPC single-revision evidence
+on:
+  push:
+    branches: [t3/history-rpc-evidence-check]
+    paths: [.github/workflows/history-rpc-evidence.yml, evals/scripts/history-rpc-evidence.py]
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full tested SHA (supply all three run IDs when changing revision)
+        type: string
+      handoff:
+        description: Successful history_handoff run with default and DLQ inventories
+        type: string
+      sync:
+        description: Successful history_sync run
+        type: string
+      peers:
+        description: Successful all run with history_trace
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || '68ee3ba3cefa0f70068e454047a03b6a1b0c14d7' }}
+          path: tested
+          submodules: true
+          persist-credentials: false
+      - name: Read pinned inventories without launching services
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision || '68ee3ba3cefa0f70068e454047a03b6a1b0c14d7' }}
+          HANDOFF: ${{ inputs.handoff || '52051242246' }}
+          SYNC: ${{ inputs.sync || '52051252090' }}
+          PEERS: ${{ inputs.peers || '52051266755' }}
+        run: python3 evals/scripts/history-rpc-evidence.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-rpc-evidence
+          path: evidence/
+          if-no-files-found: error
