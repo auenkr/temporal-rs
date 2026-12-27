@@ -1,7 +1,7 @@
-name: Reverse drain callback recovery
+name: Reverse drain callback handback
 on:
   push:
-    branches: [wip/m2-scheduler-retry-fault]
+    branches: [wip/m2-scheduler-backoff-handback]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-retry-drain.yml']
 permissions:
   contents: read
@@ -12,5 +12,6 @@ jobs:
     with:
       scenario: scheduler_to_workflow_drain
       scheduler_callback_fault: true
+      scheduler_backoff_handback: true
       scheduler_retry_blocker: true
       iterations: '1'

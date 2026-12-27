@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_backoff_handback:
+        type: boolean
+        default: false
       scheduler_callback_fault:
         type: boolean
         default: false
@@ -184,6 +187,7 @@ jobs:
       SCHEDULER_TIMEOUT_BLOCKER: ${{ inputs.scheduler_timeout_blocker }}
       SCHEDULER_RETRY_BLOCKER: ${{ inputs.scheduler_retry_blocker }}
       SCHEDULER_CALLBACK_FAULT: ${{ inputs.scheduler_callback_fault }}
+      SCHEDULER_BACKOFF_HANDBACK: ${{ inputs.scheduler_backoff_handback }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -239,7 +243,9 @@ jobs:
           test "$SCHEDULER_RETRY_BLOCKER" = true
           test "$SCHEDULER_TIMEOUT_BLOCKER" != true
           python3 evals/scripts/scheduler-callback-fault.py
-          printf '\ncallback.retryPolicy.initialInterval:\n  - value: 5s\n' >> evals/config/matrix.yaml
+          interval=5s
+          if [[ "$SCHEDULER_BACKOFF_HANDBACK" == true ]]; then interval=25s; fi
+          printf '\ncallback.retryPolicy.initialInterval:\n  - value: %s\n' "$interval" >> evals/config/matrix.yaml
       - name: Build the Go server and schema tool
         working-directory: go
         env:
