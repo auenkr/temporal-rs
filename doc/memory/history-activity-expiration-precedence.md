@@ -48,3 +48,27 @@ paired observations, not runtime failures.
   equality does not guarantee delivery: timeout and retry are separate queue
   tasks. For a delayed owner restart with both due, distinguish dispatch from
   accepted start and assert one terminal result, not a fixed queue winner.
+
+## Isolated paired verification
+
+`t3/history-activity-expiration-paired` adds `history_activity_expiration`
+without production changes. A single Actions job builds pinned Go and Rust
+once, uses fresh PostgreSQL databases per leg and changes only History. The
+timeout retention branch remains separate. Artifact `history-activity-expiration`
+contains the revision, config, process reports, logs and comparison when available.
+
+- Two worker failures and two heartbeat expirations use a 120s initial and
+  maximum interval against 60s ScheduleToClose. With one allowed attempt the
+  cap wins, preserving the heartbeat type. With three allowed attempts the
+  delay cannot fit: worker failure stays failed; heartbeat becomes ScheduleToClose.
+- Two unpolled retries have 8s backoff and a 20s or 65s total budget. Their
+  ScheduleToStart duration is budget minus 2s, so the second attempt's start
+  deadline trails the original close deadline by at least 6s. The shorter run
+  must expire on the original owner; the longer must still be pending on Go
+  takeover. Verify the first schedule, retry schedule, unchanged expiration,
+  retained worker cause, absence of a second start and one new workflow task.
+- Require three pending checks and eleven terminal reads per leg, including
+  Go rereads of all five prior terminal states. Compare exact event attributes
+  against pinned Go and diff ordered summaries. No assertion depends on an
+  exact clock tie. No option updates, artificial clock injection or delayed
+  double-due restart in this job. Result pending at push, not a pass claim.
