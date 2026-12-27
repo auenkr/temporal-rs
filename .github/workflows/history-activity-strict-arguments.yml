@@ -1,0 +1,60 @@
+name: History activity runner arguments
+on:
+  push:
+    branches: [t3/history-activity-strict-arguments]
+permissions:
+  contents: read
+jobs:
+  arguments:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check rejected arguments and all seven valid single selectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          sandbox=$(mktemp -d "$RUNNER_TEMP/activity-arguments.XXXXXXXX")
+          export GITHUB_STEP_SUMMARY="$sandbox/summary"
+          check() {
+            local expected=$1 code=0
+            shift
+            bash "$runner" "$@" || code=$?
+            if [[ $code != "$expected" ]]; then
+              printf 'Expected %s, got %s from %s with %s arguments\n' "$expected" "$code" "$runner" "$#" >&2
+              exit 1
+            fi
+          }
+          check_suite() {
+            local suite=$1
+            shift
+            local modes=("$@")
+            mkdir -p "$sandbox/$suite/evals/scripts"
+            cd "$sandbox/$suite/evals"
+            printf 'exit 73\n' > scripts/setup-postgres.sh
+            runner="$GITHUB_WORKSPACE/evals/scripts/history-activity-$suite.sh"
+            check 2
+            check 2 ''
+            check 2 unknown
+            for mode in "${modes[@]}"; do
+              check 2 "$mode" extra
+              check 2 "$mode" ''
+              check 2 "$mode" "${modes[0]}"
+            done
+            test ! -e ../results
+            for mode in "${modes[@]}"; do
+              check 73 "$mode"
+              test -d "../results/$mode"
+            done
+          }
+          check_suite combined history_activity_admin history_activity_by_id history_activity_terminal
+          check_suite shared public validity retry_default retry_increment
