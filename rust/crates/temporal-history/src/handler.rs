@@ -600,7 +600,7 @@ macro_rules! workflow_methods {
                     use temporal_proto::temporal::server::api::token::v1::Task;
                     let input = request.into_inner();
                     let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
-                    let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                    let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("error deserializing task token"))?;
                     if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
                         return Err(Status::invalid_argument("invalid task token"));
                     }
