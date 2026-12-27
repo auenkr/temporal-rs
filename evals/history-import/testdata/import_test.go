@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -658,12 +660,63 @@ func TestHistoryImport(t *testing.T) {
 			t.Fatal("cursor skipped node 4 or failed to terminate")
 		}
 	}
-	var tied *commonpb.WorkflowExecution
+	// An omitted run ID resolves current only when opening a traversal.
+	// Keep the original wire bytes so a restart cannot refresh the cursor.
+	implicitPage := func(run *commonpb.WorkflowExecution, token []byte) (*wf.GetWorkflowExecutionHistoryReverseResponse, error) {
+		out, err := host.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: ns, Request: &wf.GetWorkflowExecutionHistoryReverseRequest{Namespace: name, Execution: run, MaximumPageSize: 1, NextPageToken: token},
+		})
+		return out.GetResponse(), err
+	}
+	openCurrent := func(owner *commonpb.WorkflowExecution, version int64) []byte {
+		t.Helper()
+		currentRun(owner, version)
+		page, err := implicitPage(&commonpb.WorkflowExecution{WorkflowId: owner.WorkflowId}, nil)
+		check(err)
+		branch := read(owner)
+		want := &historypb.History{}
+		check(proto.Unmarshal(branch.HistoryBatches[1].Data, want))
+		token := &tokenspb.HistoryContinuation{}
+		check(proto.Unmarshal(page.NextPageToken, token))
+		if !proto.Equal(page.History, want) || token.RunId != owner.RunId || token.FirstEventId != 1 || token.NextEventId != 2 || len(token.PersistenceToken) == 0 || !bytes.Equal(token.BranchToken, branch.VersionHistory.BranchToken) || !proto.Equal(token.VersionHistoryItem, &historyspb.VersionHistoryItem{EventId: 3, Version: version}) {
+			t.Fatalf("implicit reverse owner=%s version=%d page=%v token=%v", owner.RunId, version, page.History, token)
+		}
+		return bytes.Clone(page.NextPageToken)
+	}
+	resumeCurrent := func(owner *commonpb.WorkflowExecution, token []byte) {
+		t.Helper()
+		page, err := implicitPage(&commonpb.WorkflowExecution{WorkflowId: owner.WorkflowId}, token)
+		check(err)
+		want := &historypb.History{}
+		check(proto.Unmarshal(read(owner).HistoryBatches[0].Data, want))
+		want.Events[0], want.Events[1] = want.Events[1], want.Events[0]
+		if !proto.Equal(page.History, want) || len(page.NextPageToken) != 0 {
+			t.Fatalf("implicit reverse suffix for %s got %v want %v", owner.RunId, page, want)
+		}
+	}
+	var tied, incumbent *commonpb.WorkflowExecution
+	var oldCursor, newCursor []byte
+	checkTakeover := func(winner *commonpb.WorkflowExecution) {
+		t.Helper()
+		resumeCurrent(incumbent, oldCursor)
+		if _, err := implicitPage(winner, oldCursor); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "RunId in the request does not match the NextPageToken." {
+			t.Fatalf("old cursor with new run ID: %v", err)
+		}
+		fresh := openCurrent(winner, 11)
+		resumeCurrent(winner, fresh)
+		if newCursor == nil {
+			newCursor = fresh
+		} else {
+			resumeCurrent(winner, newCursor)
+		}
+		t.Logf("implicit reverse retained run %s version 1 and opened run %s version 11", incumbent.RunId, winner.RunId)
+	}
 	create := func(version int64, wins bool) *commonpb.WorkflowExecution {
 		stageRun(version, prefix.HistoryBatches)
 		swap(second)
 		commit(request.Token)
 		if version == 11 && tied != nil {
+			checkTakeover(target)
 			// Exercise the committing reader too, especially Rust reading
 			// the three physical copies of node 4 left by Go.
 			currentRun(target, version)
@@ -713,6 +766,7 @@ func TestHistoryImport(t *testing.T) {
 				verify("1|3")
 			}
 			checkStarted(target, version, 1, nil)
+			resumeCurrent(incumbent, oldCursor)
 			page := read(target)
 			if !proto.Equal(page.VersionHistory, loser.VersionHistory) || !proto.Equal(page.HistoryBatches[0], loser.HistoryBatches[0]) || !proto.Equal(page.HistoryBatches[1], loser.HistoryBatches[1]) {
 				t.Fatal("retry changed branch or prefix")
@@ -770,7 +824,8 @@ func TestHistoryImport(t *testing.T) {
 		}
 		return events
 	}
-	incumbent := create(1, true)
+	incumbent = create(1, true)
+	oldCursor = openCurrent(incumbent, 1)
 	signals := queueSignals(incumbent)
 	saved := buffer(incumbent)
 	tied = create(1, false)
@@ -780,6 +835,7 @@ func TestHistoryImport(t *testing.T) {
 		t.Fatal("losing import modified incumbent buffer")
 	}
 	winner := create(11, true)
+	checkTakeover(winner)
 	reverse(tied, beforeRetry)
 	reverse(tied, beforeTakeover)
 	reverse(tied, reverseCursor{})
