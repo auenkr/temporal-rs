@@ -15,7 +15,12 @@ impl HistoryHandler {
         &self,
         input: GetReplicationMessagesRequest,
     ) -> std::result::Result<GetReplicationMessagesResponse, Status> {
-        if !self.controller.services().clusters.is_global_namespace_enabled() {
+        if !self
+            .controller
+            .services()
+            .clusters
+            .is_global_namespace_enabled()
+        {
             return Err(Status::unavailable(
                 "The cluster has global namespace disabled. The operation is not supported.",
             ));
@@ -24,7 +29,10 @@ impl HistoryHandler {
         let mut pending = FuturesUnordered::new();
         for token in input.tokens {
             pending.push(async move {
-                (token.shard_id, self.poll_replication_shard(cluster, token).await)
+                (
+                    token.shard_id,
+                    self.poll_replication_shard(cluster, token).await,
+                )
             });
         }
         let mut response = GetReplicationMessagesResponse::default();
@@ -33,7 +41,9 @@ impl HistoryHandler {
                 Ok(messages) => {
                     response.shard_messages.insert(id, messages);
                 }
-                Err(error) => tracing::warn!(%error, shard_id = id, "replication poll omitted shard"),
+                Err(error) => {
+                    tracing::warn!(%error, shard_id = id, "replication poll omitted shard")
+                }
             }
         }
         Ok(response)
@@ -75,7 +85,9 @@ impl HistoryHandler {
         let start = token.last_retrieved_message_id + 1;
         if start < high {
             let batch = REPLICATOR_TASK_BATCH_SIZE.get(&self.dynamic_config).get();
-            let max_skip = REPLICATOR_MAX_SKIP_TASK_COUNT.get(&self.dynamic_config).get();
+            let max_skip = REPLICATOR_MAX_SKIP_TASK_COUNT
+                .get(&self.dynamic_config)
+                .get();
             let source = ShardTaskSource {
                 shard: shard.clone(),
                 category: Category::REPLICATION,
@@ -90,7 +102,9 @@ impl HistoryHandler {
                         return Ok(None);
                     };
                     let id = task.task_id;
-                    convert(shard.as_ref(), cluster, task).await.map(|task| Some((id, task)))
+                    convert(shard.as_ref(), cluster, task)
+                        .await
+                        .map(|task| Some((id, task)))
                 }
                 .await;
                 match next {
