@@ -132,7 +132,11 @@ impl WorkflowApi {
             .state()
             .expect("loaded")
             .standalone_info(query.include_heartbeat_details)?;
-        let outcome=if query.include_outcome {lease.state().expect("loaded").standalone_outcome()?} else {None};
+        let outcome = if query.include_outcome {
+            lease.state().expect("loaded").standalone_outcome()?
+        } else {
+            None
+        };
         lease.release()?;
         Ok(wf::DescribeActivityExecutionResponse {
             info: Some(info),

@@ -13,10 +13,20 @@ impl HistoryHandler {
         token: Task,
         input: RecordActivityTaskHeartbeatRequest,
     ) -> Reply<RecordActivityTaskHeartbeatResponse> {
-        self.standalone_write(token, &input.namespace_id, Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details))).await
+        self.standalone_write(
+            token,
+            &input.namespace_id,
+            Update::Heartbeat(input.heartbeat_request.and_then(|r| r.details)),
+        )
+        .await
     }
 
-    pub(super) async fn standalone_write<T:Default>(&self,token:Task, namespace:&str, update:Update)->Reply<T>{
+    pub(super) async fn standalone_write<T: Default>(
+        &self,
+        token: Task,
+        namespace: &str,
+        update: Update,
+    ) -> Reply<T> {
         let reference = ComponentRef::deserialize(&token.component_ref).map_err(Status::from)?;
         if !reference.path.is_empty()
             || reference.archetype_id != crate::workflow::mutable_state::standalone::archetype()

@@ -1,15 +1,19 @@
 //! CHASM nodes for a running, eagerly dispatched standalone activity.
 use super::*;
-use prost::Message;
-use temporal_proto::temporal::api::{activity::v1::{ActivityExecutionOutcome,activity_execution_outcome::Value},failure::v1::{Failure, CanceledFailureInfo, failure::FailureInfo},enums::v1::RetryState};
 use a::ActivityExecutionStatus as Phase;
+use prost::Message;
+use temporal_proto::temporal::api::{
+    activity::v1::{ActivityExecutionOutcome, activity_execution_outcome::Value},
+    enums::v1::RetryState,
+    failure::v1::{CanceledFailureInfo, Failure, failure::FailureInfo},
+};
 
 pub(crate) enum Update {
     Heartbeat(Option<Payloads>),
     RequestCancel(wf::RequestCancelActivityExecutionRequest),
-    Complete(Option<Payloads>,String),
-    Fail(Option<Box<Failure>>,String),
-    Cancel(Option<Payloads>,String),
+    Complete(Option<Payloads>, String),
+    Fail(Option<Box<Failure>>, String),
+    Cancel(Option<Payloads>, String),
 }
 use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
 use temporal_persistence::{blob::DataBlob, manager::execution::ChasmNode};
@@ -40,9 +44,9 @@ impl MutableState {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
         });
-        if let Some(node)=self.chasm_nodes.get_mut(path){
-            node.metadata.last_update_versioned_transition=transition;
-            node.data=Some(DataBlob::proto3(value.encode_to_vec()));
+        if let Some(node) = self.chasm_nodes.get_mut(path) {
+            node.metadata.last_update_versioned_transition = transition;
+            node.data = Some(DataBlob::proto3(value.encode_to_vec()));
             self.chasm_updates.insert(path.into());
             return;
         }
@@ -218,22 +222,37 @@ impl MutableState {
         } else {
             Default::default()
         };
-        let (status,run_state)=match root.status(){
-            Phase::Started=>(ActivityExecutionStatus::Running,PendingActivityState::Started),
-            Phase::CancelRequested=>(ActivityExecutionStatus::Running,PendingActivityState::CancelRequested),
-            Phase::Completed=>(ActivityExecutionStatus::Completed,PendingActivityState::Unspecified),
-            Phase::Failed=>(ActivityExecutionStatus::Failed,PendingActivityState::Unspecified),
-            Phase::Canceled=>(ActivityExecutionStatus::Canceled,PendingActivityState::Unspecified),
-            _=>return Err(Error::NotPorted("unsupported standalone activity status")),
+        let (status, run_state) = match root.status() {
+            Phase::Started => (
+                ActivityExecutionStatus::Running,
+                PendingActivityState::Started,
+            ),
+            Phase::CancelRequested => (
+                ActivityExecutionStatus::Running,
+                PendingActivityState::CancelRequested,
+            ),
+            Phase::Completed => (
+                ActivityExecutionStatus::Completed,
+                PendingActivityState::Unspecified,
+            ),
+            Phase::Failed => (
+                ActivityExecutionStatus::Failed,
+                PendingActivityState::Unspecified,
+            ),
+            Phase::Canceled => (
+                ActivityExecutionStatus::Canceled,
+                PendingActivityState::Unspecified,
+            ),
+            _ => return Err(Error::NotPorted("unsupported standalone activity status")),
         };
         Ok(ActivityExecutionInfo {
             activity_id: key.workflow_id,
             run_id: key.run_id,
             activity_type: root.activity_type,
             task_queue: root.task_queue.map_or_else(String::new, |queue| queue.name),
-            status:status as i32,
-            run_state:run_state as i32,
-            close_time:self.execution_info.close_time,
+            status: status as i32,
+            run_state: run_state as i32,
+            close_time: self.execution_info.close_time,
             attempt: attempt.count,
             last_worker_identity: attempt.last_worker_identity,
             last_started_time: attempt.started_time,
@@ -254,23 +273,32 @@ impl MutableState {
         })
     }
 
-    pub(crate) fn standalone_outcome(&self)->Result<Option<ActivityExecutionOutcome>>{
+    pub(crate) fn standalone_outcome(&self) -> Result<Option<ActivityExecutionOutcome>> {
         use a::activity_outcome::Variant;
-        if self.is_running(){return Ok(None)}
-        let outcome:a::ActivityOutcome=self.activity_data("Outcome")?;
-        let value=match outcome.variant {
-            Some(Variant::Successful(s))=>Value::Result(s.output.unwrap_or_default()),
-            Some(Variant::Failed(f))=>Value::Failure(f.failure.ok_or_else(||Error::internal("missing cancellation"))?),
-            None=>Value::Failure(self.activity_data::<a::ActivityAttemptState>("LastAttempt")?.last_failure_details.and_then(|d|d.failure).ok_or_else(||Error::internal("missing terminal failure"))?),
+        if self.is_running() {
+            return Ok(None);
+        }
+        let outcome: a::ActivityOutcome = self.activity_data("Outcome")?;
+        let value = match outcome.variant {
+            Some(Variant::Successful(s)) => Value::Result(s.output.unwrap_or_default()),
+            Some(Variant::Failed(f)) => Value::Failure(
+                f.failure
+                    .ok_or_else(|| Error::internal("missing cancellation"))?,
+            ),
+            None => Value::Failure(
+                self.activity_data::<a::ActivityAttemptState>("LastAttempt")?
+                    .last_failure_details
+                    .and_then(|d| d.failure)
+                    .ok_or_else(|| Error::internal("missing terminal failure"))?,
+            ),
         };
-        Ok(Some(ActivityExecutionOutcome{value:Some(value),retry_state:outcome.retry_state}))
+        Ok(Some(ActivityExecutionOutcome {
+            value: Some(value),
+            retry_state: outcome.retry_state,
+        }))
     }
 
-    pub(crate) fn apply_standalone(
-        &mut self,
-        token: &Token,
-        update:Update,
-    ) -> Result<()> {
+    pub(crate) fn apply_standalone(&mut self, token: &Token, update: Update) -> Result<()> {
         let info = self.standalone_info(false)?;
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         if !self.is_running()
@@ -281,56 +309,89 @@ impl MutableState {
         {
             return Err(Error::not_found("activity task not found"));
         }
-        let mut root:a::ActivityState=self.activity_data("")?;
-        let now=Some(to_proto_timestamp(self.now()));
-        let mut outcome=a::ActivityOutcome::default();
-        use a::activity_outcome::{Variant,Successful,Failed};
-        let (phase,identity)=match update {
-            Update::Heartbeat(details)=>{
-        self.activity_node(
-            "LastHeartbeat",
-            None,
-            &a::ActivityHeartbeatState {
-                details,
-                recorded_time: Some(to_proto_timestamp(self.now())),
-                total_heartbeat_count: info.total_heartbeat_count + 1,
-            },
-        );
-        return Ok(())
+        let mut root: a::ActivityState = self.activity_data("")?;
+        let now = Some(to_proto_timestamp(self.now()));
+        let mut outcome = a::ActivityOutcome::default();
+        use a::activity_outcome::{Failed, Successful, Variant};
+        let (phase, identity) = match update {
+            Update::Heartbeat(details) => {
+                self.activity_node(
+                    "LastHeartbeat",
+                    None,
+                    &a::ActivityHeartbeatState {
+                        details,
+                        recorded_time: Some(to_proto_timestamp(self.now())),
+                        total_heartbeat_count: info.total_heartbeat_count + 1,
+                    },
+                );
+                return Ok(());
             }
-            Update::RequestCancel(req)=>{
-                if root.status()==Phase::CancelRequested{return Ok(())}
-                root.cancel_state=Some(a::ActivityCancelState{identity:req.identity,request_id:req.request_id,request_time:now,reason:req.reason});
-                root.status=Phase::CancelRequested as i32;
-                self.activity_node("",Some(archetype()),&root);
-                return Ok(())
+            Update::RequestCancel(req) => {
+                if root.status() == Phase::CancelRequested {
+                    return Ok(());
+                }
+                root.cancel_state = Some(a::ActivityCancelState {
+                    identity: req.identity,
+                    request_id: req.request_id,
+                    request_time: now,
+                    reason: req.reason,
+                });
+                root.status = Phase::CancelRequested as i32;
+                self.activity_node("", Some(archetype()), &root);
+                return Ok(());
             }
-            Update::Complete(output,identity)=>{
-                outcome.variant=Some(Variant::Successful(Successful{output}));
-                attempt.complete_time=now;
-                (Phase::Completed,identity)
+            Update::Complete(output, identity) => {
+                outcome.variant = Some(Variant::Successful(Successful { output }));
+                attempt.complete_time = now;
+                (Phase::Completed, identity)
             }
-            Update::Fail(failure,identity)=>{
-                let Some(failure)=failure else{return Err(Error::NotPorted("standalone failure without details"))};
-                if !matches!(&failure.failure_info,Some(FailureInfo::ApplicationFailureInfo(f)) if f.non_retryable){return Err(Error::NotPorted("standalone retry policy"))}
-                attempt.last_failure_details=Some(a::activity_attempt_state::LastFailureDetails{time:now,failure:Some(*failure)});
-                outcome.retry_state=RetryState::NonRetryableFailure as i32;
-                (Phase::Failed,identity)
+            Update::Fail(failure, identity) => {
+                let Some(failure) = failure else {
+                    return Err(Error::NotPorted("standalone failure without details"));
+                };
+                if !matches!(&failure.failure_info,Some(FailureInfo::ApplicationFailureInfo(f)) if f.non_retryable)
+                {
+                    return Err(Error::NotPorted("standalone retry policy"));
+                }
+                attempt.last_failure_details =
+                    Some(a::activity_attempt_state::LastFailureDetails {
+                        time: now,
+                        failure: Some(*failure),
+                    });
+                outcome.retry_state = RetryState::NonRetryableFailure as i32;
+                (Phase::Failed, identity)
             }
-            Update::Cancel(details,identity)=>{
+            Update::Cancel(details, identity) => {
                 let cancel=root.cancel_state.as_ref().ok_or_else(||Error::invalid_argument("unable to mark activity as canceled without activity being request canceled first"))?;
-                let failure=Failure{message:"Activity canceled".into(),failure_info:Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo{details,identity:cancel.identity.clone(),..Default::default()})),..Default::default()};
-                outcome.variant=Some(Variant::Failed(Failed{failure:Some(failure)}));
-                (Phase::Canceled,identity)
+                let failure = Failure {
+                    message: "Activity canceled".into(),
+                    failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
+                        details,
+                        identity: cancel.identity.clone(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                outcome.variant = Some(Variant::Failed(Failed {
+                    failure: Some(failure),
+                }));
+                (Phase::Canceled, identity)
             }
         };
-        root.status=phase as i32;
-        attempt.last_worker_identity=identity;
-        self.activity_node("",Some(archetype()),&root);
-        self.activity_node("LastAttempt",None,&attempt);
-        self.activity_node("Outcome",None,&outcome);
-        self.update_state_status(State::Completed,if phase==Phase::Completed{Status::Completed}else{Status::Failed})?;
-        self.execution_info.close_time=now;
+        root.status = phase as i32;
+        attempt.last_worker_identity = identity;
+        self.activity_node("", Some(archetype()), &root);
+        self.activity_node("LastAttempt", None, &attempt);
+        self.activity_node("Outcome", None, &outcome);
+        self.update_state_status(
+            State::Completed,
+            if phase == Phase::Completed {
+                Status::Completed
+            } else {
+                Status::Failed
+            },
+        )?;
+        self.execution_info.close_time = now;
         Ok(())
     }
 }
