@@ -1,0 +1,11 @@
+name: Unsent standalone transfer across History replacement
+on:
+  push:
+    branches: [t3/history-standalone-unsent-swap]
+permissions:
+  contents: read
+jobs:
+  unsent:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_unsent_swap

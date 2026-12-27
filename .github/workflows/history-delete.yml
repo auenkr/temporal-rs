@@ -67,6 +67,19 @@ jobs:
       - name: Verify pinned History peers
         if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+      - name: Reject standalone transfers before Matching accepts them
+        if: inputs.scenario == 'history_standalone_unsent_swap'
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir "$RUNNER_TEMP/unsent"
+          echo "UNSENT_GATE=$RUNNER_TEMP/unsent" >> "$GITHUB_ENV"
+          sed -e '/^import (/a\ "os"; "path/filepath"; "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
+              -e '/assignedBuildId, syncMatch, err := h.engine.AddActivityTask(ctx, request)/i\ if err := rejectUnsent(request); err != nil { return nil, err }' \
+              go/service/matching/handler.go > "$RUNNER_TEMP/unsent-handler.go"
+          test "$(grep -c 'rejectUnsent(request)' "$RUNNER_TEMP/unsent-handler.go")" = 1
+          cat evals/scripts/unsent-matching.go.inc >> "$RUNNER_TEMP/unsent-handler.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/unsent-handler.go" > "$RUNNER_TEMP/unsent.json"
       - name: Instrument pinned Matching for heartbeat dispatch only
         if: inputs.scenario == 'history_heartbeat_dispatch'
         run: |
@@ -110,7 +123,9 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
+          if [[ "$EVALS_SCENARIO" == history_standalone_unsent_swap ]]; then
+            go build -overlay "$RUNNER_TEMP/unsent.json" -o "$GO_SERVER" ./cmd/server
+          elif [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
             go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
           else
             go build -o "$GO_SERVER" ./cmd/server

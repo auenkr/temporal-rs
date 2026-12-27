@@ -25,7 +25,15 @@ import (
 )
 
 func HistoryStandalonePendingSwap(original string) Scenario {
-	return Scenario{Name: "history_standalone_pending_swap", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return standaloneReplacement(original, "history_standalone_pending_swap", false)
+}
+
+func HistoryStandaloneUnsentSwap(original string) Scenario {
+	return standaloneReplacement(original, "history_standalone_unsent_swap", true)
+}
+
+func standaloneReplacement(original, name string, unsent bool) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 		if err != nil {
 			return err
@@ -47,7 +55,7 @@ WHEN (NEW.workflow_id LIKE 'pending-swap-%' AND NEW.chasm_path=convert_to('LastA
 		}
 		from := original
 		for _, to := range []string{original, cluster.Go, original} {
-			if err := pendingSwapCase(ctx, env, api, from, to); err != nil {
+			if err := pendingSwapCase(ctx, env, api, from, to, unsent); err != nil {
 				return fmt.Errorf("pending %s -> %s: %w", from, to, err)
 			}
 			from = to
@@ -56,7 +64,7 @@ WHEN (NEW.workflow_id LIKE 'pending-swap-%' AND NEW.chasm_path=convert_to('LastA
 	}}
 }
 
-func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, from, to string) error {
+func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, from, to string, unsent bool) error {
 	id := "pending-swap-" + uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: id}
 	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(id)}}}
@@ -69,15 +77,21 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return fmt.Errorf("start %v: %v", start, err)
 	}
 	query := &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: start.GetRunId(), IncludeOutcome: true}
-	if err := wantStoredTask(ctx, queue.Name); err != nil {
-		return fmt.Errorf("Matching backlog: %w", err)
+	if !unsent {
+		if err := wantStoredTask(ctx, queue.Name); err != nil {
+			return fmt.Errorf("Matching backlog: %w", err)
+		}
 	}
 	before, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || !pendingScheduled(before, query) {
 		return fmt.Errorf("not scheduled before replacement %v: %v", before, err)
 	}
 	previous := env.Cluster.PIDs()
-	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+	if unsent {
+		if err := replaceUnsent(ctx, env, query, to); err != nil {
+			return err
+		}
+	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
 	}
 	current := env.Cluster.PIDs()
