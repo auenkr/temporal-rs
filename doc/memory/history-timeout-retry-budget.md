@@ -3,7 +3,7 @@
 Original `52122741538` at `b4bee6274` predates the admission fix. Corrected
 jobs use the shared M7 dispatch without a swap. Existing workflow-activity
 expiration probes and the Rust equality unit test do not cover this paired
-standalone API path. Actions evidence pending.
+standalone API path.
 
 Attempt one times out after six seconds (heartbeat with checkpoint, or
 start-to-close). A ten-second retry delay exceeds the remaining portion of
@@ -29,5 +29,22 @@ The isolated comparison logs changed fields and SQL column names immediately
 after stale completion and after polling, including before/after sizes and
 record versions, without printing payloads. Only positive-to-positive size
 drift is tolerated, conditional on exact equality of the outcome, all other
-Info fields, every execution column and every CHASM node column. The size
-hypothesis is unconfirmed until the comparison reports its actual deltas.
+Info fields, every execution column and every CHASM node column.
+
+## Confirmed scope
+
+Diagnostic run `52125827056` at `7db68baa4`, Go StartToClose job
+`161181015319`, passed. Both after-stale and after-poll reported exactly
+`info=[state_size_bytes:982->1007] outcome=[] sql=[] version=3->3`.
+The 25-byte difference was already present after stale completion; polling
+introduced no further drift. Neither the terminal outcome nor persisted
+execution/CHASM columns changed. The other three jobs remain pending.
+
+At Go `6f1263af4e13f70502187053004d4680d582e043`, `chasm/lib/activity/responses.go:255`
+projects `executionInfo.ApproximateStateSize`; `chasm/context.go:226` obtains
+it from `GetApproximatePersistedSize`. `service/history/workflow/mutable_state_impl.go:2786`
+returns an in-memory estimate plus applicable buffered events. On load, lines
+606–609 add each CHASM key length and serialized node size. Cache release
+can clear the context on errors (`service/history/workflow/cache/cache.go:403`).
+Recomputation is consistent with this observation, not a demonstrated cause
+of the exact 25-byte delta. Do not hard-code that delta or normalize other fields.
