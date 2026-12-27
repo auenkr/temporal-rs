@@ -21,8 +21,6 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -101,6 +99,11 @@ func HistoryHandoff(original string) Scenario {
 		}
 		if result != "completed:"+input {
 			return fmt.Errorf("initial result %q", result)
+		}
+		if os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("DBNAME") == "temporal_baseline" || os.Getenv("DBNAME") == "temporal_rust_history") {
+			if err := historyBaseline(ctx, env, original, id, run, result); err != nil {
+				return err
+			}
 		}
 		swap := func(impl string, run client.WorkflowRun) (storedRun, error) {
 			before, err := inspectRun(ctx, id, run)
@@ -286,7 +289,7 @@ func searchAttributeHandoff(ctx context.Context, env *Env, ns, original string) 
 }
 
 func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedRun) (*historyservice.PollMutableStateResponse, error) {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +336,7 @@ func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedR
 }
 
 func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want string) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
 	}

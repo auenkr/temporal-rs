@@ -96,6 +96,11 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == history_handoff && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then
+  run_candidate rust_history history
+  python3 scripts/history-baseline.py report
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == matching_hosts || ${EVALS_SCENARIO:-} == matching_eviction || ${EVALS_SCENARIO:-} == matching_nexus_hosts ]]; then
   export MATCHING_PEER=rust
   run_candidate rust_matching matching

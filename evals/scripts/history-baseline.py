@@ -1,0 +1,95 @@
+"""Bind direct handoff calls to the actual History listener and pinned API."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+out = Path(os.environ['RESULTS']) / 'history-baseline'
+pin = subprocess.check_output(['git', '-C', '../go', 'rev-parse', 'HEAD'], text=True).strip()
+if pin != '6f1263af4e13f70502187053004d4680d582e043':
+    raise RuntimeError(pin)
+
+
+def identity(side, pids):
+    if set(pids) != {'frontend', 'matching', 'history', 'worker'}:
+        raise RuntimeError(pids)
+    proof = {'commit': os.environ['GITHUB_SHA'], 'go': pin, 'services': {}}
+    for service, pid in pids.items():
+        proc = Path('/proc') / str(pid)
+        exe = (proc / 'exe').resolve(strict=True)
+        impl = side if service == 'history' else 'go'
+        args = (proc / 'cmdline').read_bytes().split(b'\0')[1:]
+        if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or args != [
+                b'--allow-no-auth', b'start', b'--service', service.encode(), b'']:
+            raise RuntimeError((service, pid, exe, args))
+        proof['services'][service] = dict(pid=pid, executable=str(exe), impl=impl)
+    proc = Path('/proc') / str(pids['history'])
+    listeners = []
+    for table in ('tcp', 'tcp6'):
+        for line in (proc / 'net' / table).read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == '0A' and int(fields[1].split(':')[1], 16) == 7234:
+                listeners.append(fields[9])
+    links = set()
+    for fd in (proc / 'fd').iterdir():
+        try:
+            links.add(os.readlink(fd))
+        except FileNotFoundError:
+            pass
+    if len(listeners) != 1 or f'socket:[{listeners[0]}]' not in links:
+        raise RuntimeError(listeners)
+    proof['listener'] = dict(address='127.0.0.1:7234', inode=listeners[0])
+    return proof
+
+
+def report():
+    api = Path('../go/proto/internal/temporal/server/api/historyservice/v1/service.proto').read_text()
+    methods = re.findall(r'^\s*rpc (\w+)\(', api, re.M)
+    handler = Path('../rust/crates/temporal-history/src/handler.rs').read_text().split('impl history_service_server::HistoryService for HistoryHandler {')[1]
+    explicit = re.findall(r'async fn (\w+)\(|^    (\w+) \w+Request \w+Response ', handler, re.M)
+    overrides = {(a or b).replace('_', '') for a, b in explicit}
+    if len(set(methods)) != 79 or not overrides <= {m.lower() for m in methods}:
+        raise RuntimeError('review pinned History service or handler expansion')
+    calls = {}
+    for side in ('go', 'rust'):
+        rows = [json.loads(line) for line in (out / side / 'calls.jsonl').read_text().splitlines()]
+        state = rows.pop()
+        if state['range_after'] <= state['range_before'] or state['next'] != 6:
+            raise RuntimeError(state)
+        calls[side] = {}
+        for row in rows:
+            method = row['method'].removeprefix('/temporal.server.api.historyservice.v1.HistoryService/')
+            if method not in methods or row['peer'] != '127.0.0.1:7234':
+                raise RuntimeError(row)
+            calls[side].setdefault(method, set()).add((row['code'], row['message']))
+    lines = ['method\trust_handler\tpaired_outcome\tgo\trust']
+    for m in methods:
+        go, rust = [sorted(calls[s].get(m, set())) for s in ('go', 'rust')]
+        dispatch = 'override' if m.lower() in overrides else 'default'
+        if not go and not rust:
+            outcome = 'unobserved'
+        elif m == 'DeepHealthCheck' and dispatch == 'default' and go == [('OK', '')] and [c for c, _ in rust] == ['Unimplemented']:
+            outcome = 'observed-default-gap'
+        elif go == rust and ('OK', '') in go:
+            outcome = 'success' if len(go) == 1 else 'success+exact-error'
+        else:
+            raise RuntimeError((m, go, rust))
+        lines.append('\t'.join([m, dispatch, outcome, json.dumps(go), json.dumps(rust)]))
+    (out / 'inventory.tsv').write_text('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+    print(len(overrides), 'overrides;', len(calls['go']), 'direct methods')
+
+
+if sys.argv[1] == 'report':
+    report()
+else:
+    phase, side, raw = sys.argv[1:]
+    target = out / side / 'target.json'
+    proof = identity(side, json.loads(raw))
+    if phase == 'before':
+        target.write_text(json.dumps(proof, indent=2))
+    elif proof != json.loads(target.read_text()):
+        raise RuntimeError('service identity changed during direct trace')
+    print(phase, proof)
