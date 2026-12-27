@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      matching_cross_only:
+        type: boolean
+        default: false
       matching_drain:
         type: string
         default: ''
@@ -56,6 +59,7 @@ jobs:
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
+      MATCHING_CROSS_ONLY: ${{ inputs.matching_cross_only }}
       # Both spaced fixtures use identical polls and SQL assertions.
       MATCHING_DRAIN: ${{ inputs.matching_drain == 'spaced-default' && 'spaced' || inputs.matching_drain }}
     steps:
@@ -164,6 +168,13 @@ jobs:
           for name in ${tests//|/ }; do
             grep -E "^--- PASS: $name " ../results/go-metrics.trace
           done
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
       - name: Go History
         if: env.RETEST != 'true'
         working-directory: evals
@@ -175,13 +186,6 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo build --locked -p temporal-server
       - name: Check Rust heartbeat capture and bounded result labels
         if: inputs.scenario == 'history_heartbeat_dispatch'
         working-directory: rust
@@ -212,6 +216,20 @@ jobs:
               (.services | to_entries | all(.[]; (if .key == "history" then $side else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
+          done
+      - name: Verify only the two missing default-spaced directions ran
+        if: inputs.matching_cross_only
+        run: |
+          test "$EVALS_SCENARIO" = history_standalone_lost_ack
+          test '${{ inputs.matching_drain == 'spaced-default' }}' = true
+          for side in go rust; do
+            to=go
+            if [[ "$side" == go ]]; then to=rust; fi
+            trace="results/$side.trace"
+            test "$(grep -c '^pending ' "$trace")" = 1
+            grep -E "^pending $side->$to run=.* starts=1 completions=1 duplicate=false result=verified$" "$trace"
+            grep -E '^physical .* phase=started rows=1$' "$trace"
+            grep -E '^physical .* phase=final rows=0$' "$trace"
           done
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
