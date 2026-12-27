@@ -281,7 +281,9 @@ impl Sender {
             if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
                 return Ok(None);
             }
-            return self.activity_task(&task, *scheduled_event_id, *version).await;
+            return self
+                .activity_task(&task, *scheduled_event_id, *version)
+                .await;
         }
         let key = task.workflow_key;
 

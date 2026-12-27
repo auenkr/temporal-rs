@@ -26,10 +26,17 @@ impl Sender {
             Err(error) => return Err(error),
         };
         // Completion or a newer activity version can supersede a queued sync.
-        if !matches!(state.execution_state.state(), State::Created | State::Running) {
+        if !matches!(
+            state.execution_state.state(),
+            State::Created | State::Running
+        ) {
             return Ok(None);
         }
-        let Some(ai) = state.activity_infos.get(&event_id).filter(|ai| ai.version == version) else {
+        let Some(ai) = state
+            .activity_infos
+            .get(&event_id)
+            .filter(|ai| ai.version == version)
+        else {
             return Ok(None);
         };
         let info = &state.execution_info;
