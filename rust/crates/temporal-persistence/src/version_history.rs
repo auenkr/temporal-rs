@@ -293,10 +293,15 @@ fn histories_text(histories: &VersionHistories) -> String {
         let mut branch = Vec::new();
         if !history.branch_token.is_empty() {
             let mut token = String::new();
-            for &byte in history.branch_token.iter() {
-                if byte == b'\'' {
-                    token.push('\'');
-                } else {
+            for chunk in history.branch_token.utf8_chunks() {
+                for character in chunk.valid().chars() {
+                    if character.is_ascii() && character != '\'' {
+                        token.extend(std::ascii::escape_default(character as u8).map(char::from));
+                    } else {
+                        token.push(character);
+                    }
+                }
+                for &byte in chunk.invalid() {
                     token.extend(std::ascii::escape_default(byte).map(char::from));
                 }
             }

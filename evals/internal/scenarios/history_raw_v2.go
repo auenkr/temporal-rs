@@ -331,5 +331,43 @@ func rejectRawSwitchCursors(ctx context.Context, ns string, execution, alternate
 		}
 	}
 	fmt.Printf("%s rejected eight stale boundaries and cross-execution probes without data\n", version)
+	return checkRawDiagnostic(ctx, host, ns, execution, version, saved, endLookup)
+}
+
+func checkRawDiagnostic(ctx context.Context, host historyservice.HistoryServiceClient, ns string, execution *commonpb.WorkflowExecution, version string, saved []byte, lookup int64) error {
+	cursor := &tokenspb.RawHistoryContinuation{}
+	if err := proto.Unmarshal(saved, cursor); err != nil {
+		return err
+	}
+	branch := []byte("\"\\'  version:9  items:{event_id:42}  histories: café 雪\n\t\r")
+	for value := range 256 {
+		branch = append(branch, byte(value))
+	}
+	histories := cursor.VersionHistories
+	histories.Histories = append(histories.Histories, &historyspb.VersionHistory{
+		BranchToken: branch,
+		Items: []*historyspb.VersionHistoryItem{
+			{EventId: 3}, {EventId: 4, Version: 10}, {EventId: 5, Version: 10}, {EventId: 6, Version: 20},
+		},
+	})
+	token, err := proto.Marshal(cursor)
+	if err != nil {
+		return err
+	}
+	var response rawSwitchPage
+	if version == "V1" {
+		req := &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: token, EndEventId: 4, EndEventVersion: 9}
+		reply, callErr := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: req})
+		response, err = reply.GetResponse(), callErr
+	} else {
+		req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: token, EndEventId: 4, EndEventVersion: 9}
+		reply, callErr := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+		response, err = reply.GetResponse(), callErr
+	}
+	want := fmt.Sprintf("version histories does not contains given item: %v, %v", &historyspb.VersionHistoryItem{EventId: lookup, Version: 9}, histories)
+	if status.Code(err) != codes.Internal || rawDiagnosticText(status.Convert(err).Message()) != rawDiagnosticText(want) || len(response.GetHistoryBatches())+len(response.GetHistoryNodeIds())+len(response.GetNextPageToken()) != 0 || response.GetVersionHistory() != nil {
+		return fmt.Errorf("%s escaped diagnostic: want %q, got %v, %v", version, want, response, err)
+	}
+	fmt.Printf("%s verified escaped three-branch diagnostic with repeated versions and all byte values\n", version)
 	return nil
 }
