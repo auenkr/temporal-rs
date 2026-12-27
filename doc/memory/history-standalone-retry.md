@@ -40,3 +40,34 @@ The retry-specific code starts at `3c57d27cc`, fixture at `97ec9737b`.
 No independent Matching sender or start handler. The pair does not prove
 cross-implementation restart, cross-cluster timer migration, timeout-driven
 retry, crash-atomic external worker effects or unlimited retries.
+
+## Cross-implementation restart during backoff
+
+`t3/history-standalone-retry-swap` extends `0f502f746`. Actions 52120048067
+passed all four jobs at `c05b27011008de19daf44fb54f6b89e9e1557d5b` with
+the same 40-second policy and no deadline adjustment. `RESTORE_RUST_PEERS`
+selects the original History and `RETRY_RESTART` its replacement. Other
+services remain Go. Times below are UTC on December 27, 2026.
+
+- Go → Rust 161162563969: `01a2b7da-b127-78bb-b71e-c34378cf3404`,
+  due 14:15:32.465790061, started 14:15:32.486600890, timer 1048591.
+- Rust → Go 161162563606: `1642141b-98cc-4ed8-bdb7-94be9a4b9bf4`,
+  due 14:16:02.462731566, started 14:16:02.472360308, timer 1048589.
+- Go → Go 161162563858 and Rust → Rust 161162563871 also passed.
+
+Go's `chasm/tree.go` materializes a scheduled side effect as a timer of
+type CHASM, not CHASM_PURE. Rust now emits that physical `activity.dispatch`
+record with the same transition identity and payload as the logical task.
+Rust validates the incoming stamp and phase before converting the due
+marker to the shared transfer task. The older Rust pure wake reader remains.
+
+With History stopped, the fixture requires exactly one retry dispatch
+timer and inserts a second copy with visibility two seconds later. It does
+not touch the original task or logical deadline. PostgreSQL `LastAttempt`
+decoded as Count/Stamp/StartedStamp 2/2/1 before and after restart, then
+2/2/2 after pickup and exhaustion. Exactly one attempt 2 reached the worker.
+Old-token, wrong-stamp and terminal replays were rejected without CHASM
+row changes. No extra delivery or row change was observed in the five-second
+post-exhaustion window. The Rust tests additionally exercise duplicate due
+handling before pickup. This does not prove unbounded duplicate suppression,
+concurrent pollers, or cross-cluster failover.
