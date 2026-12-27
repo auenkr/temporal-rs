@@ -142,10 +142,10 @@ fn can_mutate(info: &pb::WorkflowExecutionInfo, target: &Transition) -> bool {
         return false;
     };
     check_staleness(&info.transition_history, target).is_ok()
-        && !info
+        && info
             .last_transition_history_break_point
             .as_ref()
-            .is_some_and(|point| compare(Some(point), Some(target)).is_ge())
+            .is_none_or(|point| compare(Some(point), Some(target)).is_lt())
         && (compare(Some(first), Some(target)).is_le()
             || (first.namespace_failover_version == target.namespace_failover_version
                 && target.transition_count.checked_add(1) == Some(first.transition_count)))

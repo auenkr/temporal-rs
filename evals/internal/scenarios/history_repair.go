@@ -88,6 +88,9 @@ func exerciseRepair(ctx context.Context, svc h.HistoryServiceClient, ns string, 
 	if err != nil {
 		return err
 	}
+	if err := checkSyncSource(ctx, svc, ns, run, before, closed); err != nil {
+		return fmt.Errorf("sync source: %w", err)
+	}
 	for _, rid := range []string{run.GetRunID(), ""} {
 		ex := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: rid}
 		if _, err := svc.RebuildMutableState(ctx, &h.RebuildMutableStateRequest{NamespaceId: ns, Execution: ex}); err != nil {
