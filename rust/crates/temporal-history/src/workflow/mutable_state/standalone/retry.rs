@@ -59,7 +59,8 @@ impl MutableState {
         root.status = Phase::Scheduled as i32;
         if reset {
             if root.reset_should_clear_heartbeat && self.chasm_nodes.contains_key("LastHeartbeat") {
-                let mut heartbeat: a::ActivityHeartbeatState = self.activity_data("LastHeartbeat")?;
+                let mut heartbeat: a::ActivityHeartbeatState =
+                    self.activity_data("LastHeartbeat")?;
                 heartbeat.details = None;
                 heartbeat.recorded_time = None;
                 self.activity_node("LastHeartbeat", None, &heartbeat);
