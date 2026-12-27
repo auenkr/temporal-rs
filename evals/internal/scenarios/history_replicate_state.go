@@ -55,7 +55,7 @@ func historyReplicateState(ctx context.Context, env *Env) error {
 			histories := state.ExecutionInfo.VersionHistories
 			items := histories.Histories[histories.CurrentVersionHistoryIndex].Items
 			last := items[len(items)-1]
-			want := &details.RetryReplicationFailure{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID(), StartEventId: last.EventId-1, StartEventVersion: last.Version}
+			want := &details.RetryReplicationFailure{NamespaceId: ns, WorkflowId: run.GetID(), RunId: run.GetRunID(), StartEventId: last.EventId - 1, StartEventVersion: last.Version}
 			got := status.Convert(err).Details()
 			if len(got) != 1 || !proto.Equal(got[0].(*details.RetryReplicationFailure), want) {
 				return fmt.Errorf("retry details %v want %v", got, want)

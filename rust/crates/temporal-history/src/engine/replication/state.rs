@@ -6,7 +6,10 @@ use temporal_proto::temporal::server::api::errordetails::v1::RetryReplicationFai
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionInfo;
 
 fn current(info: &WorkflowExecutionInfo) -> Result<&VersionHistory> {
-    let histories = info.version_histories.as_ref().ok_or_else(|| Error::internal("version histories index is out of range."))?;
+    let histories = info
+        .version_histories
+        .as_ref()
+        .ok_or_else(|| Error::internal("version histories index is out of range."))?;
     Ok(version_history::current(histories)?)
 }
 
@@ -15,17 +18,40 @@ impl WorkflowApi {
         &self,
         input: api::ReplicateWorkflowStateRequest,
     ) -> Result<api::ReplicateWorkflowStateResponse> {
-        let snapshot = input.workflow_state.ok_or_else(|| Error::invalid_argument("Missing workflow state."))?;
-        let info = snapshot.execution_info.as_ref().ok_or_else(|| Error::invalid_argument("Missing workflow execution info."))?;
-        let execution = snapshot.execution_state.as_ref().ok_or_else(|| Error::invalid_argument("Missing workflow execution state."))?;
+        let snapshot = input
+            .workflow_state
+            .ok_or_else(|| Error::invalid_argument("Missing workflow state."))?;
+        let info = snapshot
+            .execution_info
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("Missing workflow execution info."))?;
+        let execution = snapshot
+            .execution_state
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("Missing workflow execution state."))?;
         if execution.state() != State::Completed {
-            return Err(Error::internal("Replicate non completed workflow state is not supported."));
+            return Err(Error::internal(
+                "Replicate non completed workflow state is not supported.",
+            ));
         }
         let key = WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
         let shard = self.shard()?;
-        let mut lease = self.cache.acquire_run(shard.as_ref(), key.clone(), workflow_archetype_id(), Priority::High).await?;
-        match lease.load(shard.clone(), (self.settings)(&key.namespace_id)).await {
-            Ok(Start::FlushBeforeUse) => return Err(Error::NotPorted("replication during failover")),
+        let mut lease = self
+            .cache
+            .acquire_run(
+                shard.as_ref(),
+                key.clone(),
+                workflow_archetype_id(),
+                Priority::High,
+            )
+            .await?;
+        match lease
+            .load(shard.clone(), (self.settings)(&key.namespace_id))
+            .await
+        {
+            Ok(Start::FlushBeforeUse) => {
+                return Err(Error::NotPorted("replication during failover"));
+            }
             Ok(_) => {}
             Err(error) if is_not_found(&error) => {
                 if info.transition_history.is_empty() {
@@ -41,39 +67,69 @@ impl WorkflowApi {
         if info.transition_history.is_empty() {
             let last = version_history::last_item(local)?;
             if last != version_history::last_item(incoming)? {
-                return Err(ServiceError::new(ErrorKind::RetryReplication(RetryReplicationFailure {
-                    namespace_id: key.namespace_id,
-                    workflow_id: key.workflow_id,
-                    run_id: key.run_id,
-                    start_event_id: last.event_id,
-                    start_event_version: last.version,
-                    end_event_id: 0,
-                    end_event_version: 0,
-                }), "Failed to sync workflow state due to version history mismatch").into());
+                return Err(ServiceError::new(
+                    ErrorKind::RetryReplication(RetryReplicationFailure {
+                        namespace_id: key.namespace_id,
+                        workflow_id: key.workflow_id,
+                        run_id: key.run_id,
+                        start_event_id: last.event_id,
+                        start_event_version: last.version,
+                        end_event_id: 0,
+                        end_event_version: 0,
+                    }),
+                    "Failed to sync workflow state due to version history mismatch",
+                )
+                .into());
             }
-            if !info.sub_state_machines_by_type.is_empty() && info.sub_state_machines_by_type != state.execution_info().sub_state_machines_by_type {
+            if !info.sub_state_machines_by_type.is_empty()
+                && info.sub_state_machines_by_type
+                    != state.execution_info().sub_state_machines_by_type
+            {
                 return Err(Error::NotPorted("legacy HSM synchronization"));
             }
             lease.release()?;
             return Ok(api::ReplicateWorkflowStateResponse {});
         }
-        if local.items != incoming.items || snapshot.next_event_id != state.next_event_id() || state.execution_state().state() != State::Completed {
-            return Err(Error::NotPorted("workflow snapshot branch switch or event backfill"));
+        if local.items != incoming.items
+            || snapshot.next_event_id != state.next_event_id()
+            || state.execution_state().state() != State::Completed
+        {
+            return Err(Error::NotPorted(
+                "workflow snapshot branch switch or event backfill",
+            ));
         }
         let previous = state.execution_info().transition_history.last().copied();
         let previous_children = state.pending().children().items().keys().copied().collect();
         if let Some(reference) = previous {
-            transition_history::check_staleness(&info.transition_history, &reference).map_err(|_| Error::NotPorted("workflow snapshot transition conflict"))?;
+            transition_history::check_staleness(&info.transition_history, &reference)
+                .map_err(|_| Error::NotPorted("workflow snapshot transition conflict"))?;
         }
         let events = super::super::updates::loader(shard.as_ref());
         state.apply_snapshot(snapshot)?;
         if let Some(mut since) = previous {
             since.transition_count += 1;
-            state.refresh_some_tasks(&events, &PartialRefresh { since, previous_children, skip_parent_verification: false }).await?;
+            state
+                .refresh_some_tasks(
+                    &events,
+                    &PartialRefresh {
+                        since,
+                        previous_children,
+                        skip_parent_verification: false,
+                    },
+                )
+                .await?;
         } else {
             state.refresh_tasks(&events, false).await?;
         }
-        Box::pin(lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::IgnoreCurrent), TransactionPolicy::Passive, None, WriteEffects::default())).await?.release()?;
+        Box::pin(lease.persist(
+            shard.as_ref(),
+            Write::Update(UpdateWorkflowMode::IgnoreCurrent),
+            TransactionPolicy::Passive,
+            None,
+            WriteEffects::default(),
+        ))
+        .await?
+        .release()?;
         Ok(api::ReplicateWorkflowStateResponse {})
     }
 }
