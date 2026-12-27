@@ -208,7 +208,7 @@ jobs:
             python3 ../evals/scripts/frontend-start-overlay.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/frontend-start.json")
           fi
-          if [[ "$HISTORY_TRACE" == true ]]; then
+          if [[ "$HISTORY_TRACE" == true && "$EVALS_SCENARIO" != nexus_standalone ]]; then
             [[ "$EVALS_SCENARIO" == all && "${{ inputs.matching_trace }}" != true ]]
             python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/history.json")

@@ -440,6 +440,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
 		selected = []scenarios.Scenario{scenarios.NexusStandalone(impl["frontend"], impl["history"])}
+		if os.Getenv("HISTORY_TRACE") == "true" {
+			selected = []scenarios.Scenario{scenarios.NexusDirect()}
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_chasm" {
 		selected = []scenarios.Scenario{scenarios.NexusChasm(impl["frontend"], impl["history"])}
@@ -616,6 +619,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
 		dynamicConfig, err = filepath.Abs("config/nexus-standalone.yaml")
+		if os.Getenv("HISTORY_TRACE") == "true" {
+			dynamicConfig, err = filepath.Abs("config/nexus-direct.yaml")
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_chasm" {
 		dynamicConfig, err = filepath.Abs("config/nexus-chasm.yaml")

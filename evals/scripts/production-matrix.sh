@@ -98,6 +98,10 @@ fi
 verify_processes baseline
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   run_candidate rust_history history
+  if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
+    diff -u "$RESULTS/history-peers/"{go,rust}/nexus.jsonl
+    exit 0
+  fi
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi
