@@ -48,8 +48,10 @@ func (w *HistoryTimeWrites) Write(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
-	if err := w.chains(ctx, e, true); err != nil { return err }
- return w.deadlines(ctx, e, true)
+	if err := w.chains(ctx, e, true); err != nil {
+		return err
+	}
+	return w.deadlines(ctx, e, true)
 }
 
 func (w *HistoryTimeWrites) check(ctx context.Context, e *Env, id string) error {
@@ -138,8 +140,10 @@ func (w *HistoryTimeWrites) ReadBack(ctx context.Context, e *Env) error {
 			return err
 		}
 	}
-	if err := w.chains(ctx, e, false); err != nil { return err }
- return w.deadlines(ctx, e, false)
+	if err := w.chains(ctx, e, false); err != nil {
+		return err
+	}
+	return w.deadlines(ctx, e, false)
 }
 
 func (w *HistoryTimeWrites) Finish(ctx context.Context, e *Env) error {

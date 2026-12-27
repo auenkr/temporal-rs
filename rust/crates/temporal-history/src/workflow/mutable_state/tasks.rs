@@ -65,6 +65,15 @@ impl MutableState {
 
     // Start of a run
 
+    // This task follows the chain across retries, even if the current run changes.
+    pub(super) fn schedule_execution_timeout(&mut self, expiration: Time) {
+        let first_run_id = self.execution_info.first_execution_run_id.clone();
+        let kind = TaskKind::WorkflowExecutionTimeout { first_run_id };
+        let mut task = self.new_task(expiration, kind);
+        task.workflow_key.run_id.clear();
+        self.add_task(task);
+    }
+
     /// Returns the new `workflow_execution_timer_task_status`.
     pub(super) fn generate_workflow_start_tasks(&mut self, start_version: i64) -> i32 {
         let info = &self.execution_info;
@@ -85,11 +94,7 @@ impl MutableState {
             && !time::is_zero(execution_expiration)
             && status == timer_task_status::NONE
         {
-            let first_run_id = info.first_execution_run_id.clone();
-            let kind = TaskKind::WorkflowExecutionTimeout { first_run_id };
-            let mut task = self.new_task(execution_expiration, kind);
-            task.workflow_key.run_id.clear();
-            self.add_task(task);
+            self.schedule_execution_timeout(execution_expiration);
             status = WORKFLOW_EXECUTION_TIMER_CREATED;
         }
         if !time::is_zero(run_expiration)
@@ -275,7 +280,7 @@ impl MutableState {
 }
 
 /// `TimerTaskStatusCreated` as the value of `workflow_execution_timer_task_status`.
-const WORKFLOW_EXECUTION_TIMER_CREATED: i32 = 1;
+pub(super) const WORKFLOW_EXECUTION_TIMER_CREATED: i32 = 1;
 
 fn is_same_timeout(a: &Task, b: &Task) -> bool {
     match (&a.kind, &b.kind) {

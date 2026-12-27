@@ -1,4 +1,4 @@
-//! Active, local, single-run workflows with a bounded fast-forward.
+//! Active, local workflow chains with a bounded fast-forward.
 use super::*;
 use crate::tasks::TaskKind;
 use crate::time::{add, from_proto_duration, sub};
@@ -185,11 +185,13 @@ impl MutableState {
             self.transition_time(None, true);
             return Ok(());
         }
-        let expiration = self
-            .execution_info
-            .workflow_run_expiration_time
-            .as_ref()
-            .map(|t| time_value(Some(t)));
+        let info = &self.execution_info;
+        let run = time_value(info.workflow_run_expiration_time.as_ref());
+        let execution = time_value(info.workflow_execution_expiration_time.as_ref());
+        let run = (!crate::time::is_zero(run)).then_some(run);
+        let execution = (!crate::time::is_zero(execution)).then_some(execution);
+        // Before the first workflow task, advance only through the start delay.
+        let expiration = run.into_iter().chain(execution).min();
         let next = self
             .pending
             .timers()
@@ -231,7 +233,15 @@ impl MutableState {
                 },
             ));
         }
-        if let Some(end) = expiration {
+        // Re-stamp both timers against the new physical clock. The execution
+        // timer exists only once the chain has created it on a successor.
+        if let Some(end) = execution
+            && self.execution_info.workflow_execution_timer_task_status
+                == super::tasks::WORKFLOW_EXECUTION_TIMER_CREATED
+        {
+            self.schedule_execution_timeout(end);
+        }
+        if let Some(end) = run {
             self.add_task(self.new_task(
                 end,
                 TaskKind::WorkflowRunTimeout {

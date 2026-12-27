@@ -751,3 +751,36 @@ fn time_skipping_bounds_and_physical_deadline() {
     assert!(!ts.config.as_ref().unwrap().enabled);
     assert!(ts.fast_forward_info.as_ref().unwrap().has_reached);
 }
+
+#[test]
+fn skipped_execution_deadline_follows_chain_without_a_run_timer() {
+    use temporal_proto::temporal::api::common::v1::{FastForwardConfig, TimeSkippingConfig};
+    let (mut state, _) = run_after_first_task();
+    state.settings.time_skipping_enabled = true;
+    state.settings.max_skip = Duration::from_secs(100);
+    state.execution_info.workflow_run_expiration_time = Some(to_proto_timestamp(crate::time::ZERO));
+    state.execution_info.workflow_execution_expiration_time =
+        Some(to_proto_timestamp(NOW + chrono::Duration::seconds(40)));
+    state.execution_info.first_execution_run_id = "first".to_owned();
+    state.execution_info.workflow_execution_timer_task_status = 1;
+    let config = TimeSkippingConfig {
+        enabled: true,
+        max_session_skip_count: 3,
+        fast_forward_config: Some(FastForwardConfig {
+            id: "ff".to_owned(),
+            duration: Some(to_proto_duration(Duration::from_secs(70))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.start_skipping(&config, None).unwrap();
+    state.advance_time().unwrap();
+    assert_eq!(state.now(), NOW + chrono::Duration::seconds(40));
+    assert!(state.insert_tasks().values().flatten().any(|task| {
+        matches!(&task.kind, TaskKind::WorkflowExecutionTimeout { first_run_id } if first_run_id == "first")
+            && task.workflow_key.run_id.is_empty()
+            && task.visibility_time == NOW
+    }));
+    state.advance_time().unwrap();
+    assert_eq!(state.now(), NOW + chrono::Duration::seconds(40));
+}
