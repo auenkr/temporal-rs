@@ -26,8 +26,15 @@ pub struct WorkflowEngineFactory<F> {
     pub workflows: F,
 }
 
+#[derive(Default)]
+struct ReplicationWatermark {
+    last_id: Option<i64>,
+    visibility: Option<crate::time::Time>,
+    refresh: Option<crate::time::Time>,
+}
+
 struct WorkflowEngine {
-    replication_max: std::sync::Mutex<Option<(i64, crate::time::Time)>>,
+    replication_max: std::sync::Mutex<ReplicationWatermark>,
     queues: Arc<dyn Engine>,
     api: WorkflowApi,
 }
@@ -61,19 +68,39 @@ impl Engine for WorkflowEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for task in batch.iter().filter(|task| task.task_id > 0) {
-                let (id, time) = max.get_or_insert((task.task_id, task.visibility_time));
-                *id = (*id).max(task.task_id);
-                *time = (*time).max(task.visibility_time);
+                max.last_id = max.last_id.max(Some(task.task_id));
+                max.visibility = max.visibility.max(Some(task.visibility_time));
             }
         }
         self.queues.notify_new_tasks(tasks);
     }
 
     fn max_replication_task(&self) -> Option<(i64, crate::time::Time)> {
-        *self
+        let max = self
             .replication_max
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((max.last_id?, max.visibility.unwrap_or_else(chrono::Utc::now)))
+    }
+
+    fn replication_poll_end(
+        &self,
+        high: i64,
+        now: crate::time::Time,
+        refresh: crate::time::Time,
+    ) -> i64 {
+        let mut max = self
+            .replication_max
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let end = if max.refresh.is_none_or(|deadline| deadline < now) {
+            max.refresh = Some(refresh);
+            high
+        } else {
+            max.last_id.map_or(high, |id| high.min(id.saturating_add(1)))
+        };
+        max.last_id = Some(end - 1);
+        end
     }
 
     async fn stop(&self) {

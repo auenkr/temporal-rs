@@ -5,7 +5,10 @@ use crate::shard::replication_reader_id;
 use crate::tasks::{Category, Key, Task, TaskKind};
 use crate::time::{time_value, to_proto_timestamp};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use temporal_dynamicconfig::keys::{REPLICATOR_MAX_SKIP_TASK_COUNT, REPLICATOR_TASK_BATCH_SIZE};
+use temporal_dynamicconfig::keys::{
+    REPLICATOR_MAX_SKIP_TASK_COUNT, REPLICATOR_PROCESSOR_MAX_POLL_INTERVAL,
+    REPLICATOR_PROCESSOR_MAX_POLL_INTERVAL_JITTER_COEFFICIENT, REPLICATOR_TASK_BATCH_SIZE,
+};
 use temporal_proto::temporal::server::api::replication::v1::{
     ReplicationMessages, ReplicationTask, ReplicationToken, SyncShardStatus,
 };
@@ -55,7 +58,7 @@ impl HistoryHandler {
         token: ReplicationToken,
     ) -> Result<ReplicationMessages> {
         let shard = self.controller.shard(token.shard_id)?;
-        let _engine = shard.engine().await?;
+        let engine = shard.engine().await?;
         let services = shard.services();
         let clusters = services.clusters.all_cluster_info();
         let peer = clusters
@@ -76,7 +79,15 @@ impl HistoryHandler {
                 time_value(token.last_processed_visibility_time.as_ref()),
             );
         }
-        let high = end(shard.as_ref());
+        let interval = REPLICATOR_PROCESSOR_MAX_POLL_INTERVAL
+            .get(&self.dynamic_config)
+            .get();
+        let coefficient = REPLICATOR_PROCESSOR_MAX_POLL_INTERVAL_JITTER_COEFFICIENT
+            .get(&self.dynamic_config)
+            .get();
+        let now = services.time_source.now();
+        let refresh = crate::time::add(now, temporal_common::backoff::jitter(interval, coefficient));
+        let high = engine.replication_poll_end(end(shard.as_ref()), now, refresh);
         if token.last_retrieved_message_id >= high {
             return Err(Error::unavailable("replication cursor ahead of shard"));
         }
