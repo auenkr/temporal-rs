@@ -573,6 +573,9 @@ jobs:
           fi
           if [[ "${ACTIVITY_FAILOVER:-}" == true || "$REMOTE_NAMESPACE" == true || -n "$FORMER_PREFIX" || "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
+            if [[ "${FAILBACK_IMPLICIT:-}" == true ]]; then
+              printf "  - value: true\n    constraints:\n      namespace: standalone-ownership\n" >> "$DYNAMIC_CONFIG"
+            fi
             if [[ "$REMOTE_NAMESPACE" == true ]]; then
               printf "  - value: true\n    constraints:\n      namespace: admin-transition\n" >> "$DYNAMIC_CONFIG"
             fi

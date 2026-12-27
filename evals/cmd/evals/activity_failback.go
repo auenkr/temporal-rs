@@ -9,6 +9,7 @@ import (
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	rep "go.temporal.io/api/replication/v1"
@@ -18,11 +19,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func activityFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
-	rejected := func(err error, owner int) bool {
+	rejectedFor := func(name string, err error, owner int) bool {
 		if status.Code(err) != codes.FailedPrecondition {
 			return false
 		}
@@ -33,8 +35,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return false
 	}
+	rejected := func(err error, owner int) bool { return rejectedFor(name, err, owner) }
 	// M2's missing-execution signal observes ownership without consuming a token.
-	move := func(owner int, version int64) error {
+	move := func(name, ns string, owner int, version int64) error {
 		target := cells[owner].name
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: target}}); err != nil {
 			return err
@@ -59,7 +62,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			if err := awaitRestore(ctx, fmt.Sprintf("owner=%s shard=%d", target, shard), func(ctx context.Context) error {
 				_, old := clients[1-owner].SignalWorkflowExecution(ctx, probe)
 				_, current := clients[owner].SignalWorkflowExecution(ctx, probe)
-				if !rejected(old, owner) || status.Code(current) != codes.NotFound {
+				if !rejectedFor(name, old, owner) || status.Code(current) != codes.NotFound {
 					return fmt.Errorf("old=%v current=%v", old, current)
 				}
 				return nil
@@ -69,7 +72,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return nil
 	}
-	if err := move(1, 2); err != nil {
+	if err := move(name, ns, 1, 2); err != nil {
 		return err
 	}
 	held, err := beginFailoverActivity(ctx, standby, name)
@@ -91,14 +94,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	implicit := os.Getenv("FAILBACK_IMPLICIT") == "true"
-	var standalone func() error
-	if implicit {
-		standalone, err = prepareStandaloneHeartbeat(ctx, standby, name, held, rejected)
-		if err != nil {
-			return err
-		}
-	}
-	if err := move(0, 11); err != nil {
+	if err := move(name, ns, 0, 11); err != nil {
 		return err
 	}
 	// Capture each database independently. Replication can project different
@@ -148,11 +144,6 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	// All three responses use the same live token. Ownership must be checked
 	// before retry scheduling or cancellation-request validation.
-	if standalone != nil {
-		if err := standalone(); err != nil {
-			return err
-		}
-	}
 	_, err = clients[1].RespondActivityTaskFailed(ctx, &hs.RespondActivityTaskFailedRequest{
 		NamespaceId: ns, FailedRequest: &wf.RespondActivityTaskFailedRequest{
 			Namespace: name, TaskToken: held.first.TaskToken, Identity: held.poll.Identity,
@@ -218,5 +209,36 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		return err
 	}
 	fmt.Printf("failback run=%s version=11 single completion, replay rejected, no extra delivery, next=9\n", ex.RunId)
-	return nil
+	if !implicit {
+		return nil
+	}
+	// Global CHASM requires state-based replication. Only this namespace enables it.
+	const standalone = "standalone-ownership"
+	_, err = active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+		Namespace: standalone, IsGlobalNamespace: true, ActiveClusterName: active.name,
+		Clusters:                         []*rep.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+		WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+	})
+	if err != nil {
+		return err
+	}
+	if err := standby.waitState(ctx, standalone, enums.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+		return err
+	}
+	d, err := standby.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: standalone})
+	if err != nil {
+		return err
+	}
+	id := d.GetNamespaceInfo().GetId()
+	if err := move(standalone, id, 1, 2); err != nil {
+		return err
+	}
+	check, err := prepareStandaloneHeartbeat(ctx, standby, standalone, held, func(err error, owner int) bool { return rejectedFor(standalone, err, owner) })
+	if err != nil || check == nil {
+		return err
+	}
+	if err := move(standalone, id, 0, 11); err != nil {
+		return err
+	}
+	return check()
 }
