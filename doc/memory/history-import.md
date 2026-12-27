@@ -150,3 +150,37 @@ replays use a single direct RPC each.
 This covers local active versions, one buffered signal and competing new
 runs. It does not cover remote zombie suppression, multiple buffered
 events or a fork of the same run with buffered events.
+
+## Multiple signals and a fork of the buffered run
+
+[Actions run 52059900688](https://github.com/auenkr/temporal-rs/actions/runs/52059900688)
+passed all four History combinations on `9ded757d39bbc807cc736267fe65eb76875ec15b`
+with the same pinned Go peers as above.
+
+The follow-up on `t3/history-import-buffered-forks` extends both cases
+with three distinct signal RPCs. Decode the SQL buffer in row ID order,
+then compare every signal including its original timestamp and request ID.
+Only its event ID and task ID get assigned during the flush.
+
+* A losing sibling leaves the incumbent buffer byte-for-byte intact. A
+  winning sibling fails the incumbent task at 4, flushes signals at 5–7
+  in order, then terminates at 8. The new owner remains at version 11.
+* Cold replay of the tied loser **does affect raw reads** on Go. Node 4
+  is read from the extra transaction. Both failure and termination have
+  new task IDs and timestamps. Their event IDs, versions, types and full
+  attributes still match. Rust returns early and preserves the original
+  bytes. Neither replay changes the execution hash or owner. After a
+  higher-version takeover the loser still returns its post-replay bytes.
+* For the same run, Go's `MutableStateInitializerImpl` flushes before
+  capturing DBRecordVersion and DBHistorySize for the first token.
+  Rust now persists an active update under the run lock and reloads the
+  row before building the token. This is a durable staging side effect.
+  Version 1 remains current, with task failure 4, signals 5–7 and a new
+  scheduled task 8. The staged fork shares events 1–2 and terminates at
+  event 3 version 11. Commit and cold retry both expose the winning
+  history and preserve the old version-specific nodes 3 and 4, including
+  the exact bytes of the flushed batch. The SQL buffer stays empty.
+
+Coverage is for active local versions and ordinary started tasks. Remote
+failover, transient tasks, mixed buffered event types and concurrent
+changes between fork staging and commit remain untested here.

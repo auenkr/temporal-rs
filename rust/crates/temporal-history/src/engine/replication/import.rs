@@ -207,6 +207,41 @@ impl WorkflowApi {
             }
             batches.push(batch);
         }
+        // Go's mutable state initializer flushes the live branch before it
+        // captures the record version and history size for the first token.
+        if request.token.is_empty()
+            && record
+                .as_ref()
+                .is_some_and(|db| !db.state.buffered_events.is_empty())
+        {
+            let start = lease.load(shard.clone(), settings.clone()).await?;
+            if !matches!(start, Start::Ready) {
+                return Err(Error::unavailable("import run needs failover"));
+            }
+            let live = lease.state().expect("loaded");
+            let version = live.last_write_version()?;
+            let cluster = shard.cluster_name_for_failover_version(true, version);
+            if cluster != shard.current_cluster_name() {
+                return Err(Error::internal(
+                    "Workflow encountered workflow with buffered events but last write not from current cluster",
+                ));
+            }
+            live.update_current_version(version, true)?;
+            if let Some(task) = live.started_workflow_task() {
+                live.force_fail_workflow_task(task, WorkflowTaskFailedCause::FailoverCloseCommand)?;
+            }
+            live.schedule_workflow_task()?;
+            lease = lease
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?;
+            record = Some(shard.get_workflow_execution(lookup.clone()).await?);
+        }
         let token = if request.token.is_empty() {
             ImportToken {
                 exists: record.is_some(),
