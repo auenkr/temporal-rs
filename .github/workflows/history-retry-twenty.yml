@@ -1,0 +1,22 @@
+name: Standalone retry twenty-case comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  failure:
+    uses: ./.github/workflows/history-standalone-retry.yml
+  timeout:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+  takeover:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      timeout_takeover: true
+  budget:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      timeout_budget: true
