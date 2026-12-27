@@ -1,0 +1,16 @@
+name: History repeated displaced receiver crash
+on:
+  push:
+    paths:
+      - .github/workflows/history-displaced-repeat.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: displaced-repeat
+      global_restore: true
+      history_case: activity_failback_displaced
