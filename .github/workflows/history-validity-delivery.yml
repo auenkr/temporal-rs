@@ -1,7 +1,7 @@
-name: History crash during Matching enqueue response
+name: Matching crash after initial enqueue
 on:
   push:
-    branches: [wip/m5-transfer-reply-crash]
+    branches: [wip/m5-matching-reply-crash]
 permissions:
   contents: read
   actions: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [unsent-go-go-reply, unsent-go-rust-reply, unsent-rust-go-reply, unsent-rust-rust-reply]
+        direction: [unsent-matching-go-go-reply, unsent-matching-go-rust-reply, unsent-matching-rust-go-reply, unsent-matching-rust-rust-reply]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
