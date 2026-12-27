@@ -103,22 +103,43 @@ func TestHistoryReadiness(t *testing.T) {
 		}
 		watches = append(watches, watch)
 	}
+	// Place the scheduled health transition inside Rust's two-second drain
+	// grace period. Observe stream closure independently of process exit.
+	deadline := acquired.Add(5 * time.Second)
+	type observation struct {
+		name   string
+		closed time.Time
+		update *health.HealthCheckResponse
+	}
+	results := make(chan observation, len(watches))
+	for i, watch := range watches {
+		go func() {
+			for {
+				update, err := watch.Recv()
+				if err != nil || update.Status != health.HealthCheckResponse_NOT_SERVING {
+					results <- observation{names[i], time.Now(), update}
+					return
+				}
+			}
+		}()
+	}
+	select {
+	case <-time.After(time.Until(deadline.Add(-time.Second))):
+	case early := <-results:
+		t.Fatalf("premature watch termination or status on %s: %v", early.name, early.update)
+	}
 	elapsed := time.Since(acquired)
 	if elapsed < 0 || elapsed >= 5*time.Second {
 		t.Fatalf("missed stabilization window: %s", elapsed)
 	}
 	check(stopRestoreServer(cmd))
-	for i, watch := range watches {
-		for {
-			update, err := watch.Recv()
-			if err != nil {
-				check(ctx.Err())
-				break
-			}
-			if update.Status != health.HealthCheckResponse_NOT_SERVING {
-				t.Fatalf("%s during drain: %v", names[i], update)
-			}
+	for range watches {
+		result := <-results
+		check(ctx.Err())
+		if result.update != nil || result.closed.Before(deadline) {
+			t.Fatalf("%s unexpected update %v or early close at %s relative to readiness", result.name, result.update, result.closed.Sub(deadline))
 		}
+		t.Logf("%s watch closed %s after scheduled readiness", result.name, result.closed.Sub(deadline))
 	}
 	t.Logf("%s bootstrap after %s, SIGTERM %s after acquisition, clean exit without SERVING on %v", impl, bootstrap.Sub(start), elapsed, names)
 }
