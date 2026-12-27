@@ -113,10 +113,21 @@ impl Receiver {
                     if workflow_shard(&verify.namespace_id, &verify.workflow_id, self.shards)
                         != client.shard_id
                     {
-                        return Err(Error::invalid_argument("verification belongs to another shard"));
+                        return Err(Error::invalid_argument(
+                            "verification belongs to another shard",
+                        ));
                     }
-                    let transition = task.versioned_transition.ok_or_else(|| Error::invalid_argument("missing verified transition"))?;
-                    Box::pin(api.verify_standalone_transition(remote, admin.as_ref(), client.cluster_id, verify, transition)).await?;
+                    let transition = task
+                        .versioned_transition
+                        .ok_or_else(|| Error::invalid_argument("missing verified transition"))?;
+                    Box::pin(api.verify_standalone_transition(
+                        remote,
+                        admin.as_ref(),
+                        client.cluster_id,
+                        verify,
+                        transition,
+                    ))
+                    .await?;
                     continue;
                 }
                 if let Some(SyncVersionedTransitionTaskAttributes(sync)) = task.attributes {
