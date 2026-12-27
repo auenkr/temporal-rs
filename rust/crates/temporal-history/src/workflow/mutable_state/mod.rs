@@ -585,6 +585,46 @@ impl MutableState {
         self.history.has_buffer_events()
     }
 
+    pub(crate) fn first_heartbeat_input(&self) -> Option<usize> {
+        use EventType::*;
+        self.history.buffered_events().position(|event| {
+            matches!(
+                event.event_type(),
+                WorkflowExecutionSignaled
+                    | ExternalWorkflowExecutionSignaled
+                    | SignalExternalWorkflowExecutionFailed
+                    | WorkflowExecutionCancelRequested
+                    | ExternalWorkflowExecutionCancelRequested
+                    | RequestCancelExternalWorkflowExecutionFailed
+                    | TimerFired
+                    | ChildWorkflowExecutionCompleted
+                    | ChildWorkflowExecutionFailed
+                    | ChildWorkflowExecutionTimedOut
+                    | ChildWorkflowExecutionCanceled
+                    | ChildWorkflowExecutionTerminated
+                    | ChildWorkflowExecutionStarted
+                    | StartChildWorkflowExecutionFailed
+                    | NexusOperationCompleted
+                    | NexusOperationFailed
+                    | NexusOperationTimedOut
+                    | NexusOperationCanceled
+                    | NexusOperationStarted
+                    | NexusOperationCancelRequestCompleted
+                    | NexusOperationCancelRequestFailed
+                    | ActivityTaskCompleted
+                    | ActivityTaskFailed
+                    | ActivityTaskTimedOut
+                    | ActivityTaskCanceled
+            )
+        })
+    }
+
+    pub(crate) fn first_heartbeat_input_is_new(&self, added: usize) -> bool {
+        let previous = self.history.num_buffered_events().saturating_sub(added);
+        self.first_heartbeat_input()
+            .is_some_and(|index| index >= previous)
+    }
+
     /// Moves buffered events to the history unless a worker is processing a workflow task.
     pub fn flush_buffered_events(&mut self) {
         if !self.has_started_workflow_task() {

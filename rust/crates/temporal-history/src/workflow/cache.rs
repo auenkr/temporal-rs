@@ -61,13 +61,24 @@ impl Drop for Pin {
     }
 }
 
+type HeartbeatNotifier = Arc<dyn Fn(&MutableState) + Send + Sync>;
+
 pub struct Cache {
+    heartbeat: Option<HeartbeatNotifier>,
     pub(crate) notifier: crate::events::Notifier,
     shard_id: i32,
     entries: Arc<Entries>,
 }
 
 impl Cache {
+    pub fn with_heartbeat_notifier(
+        mut self,
+        notify: impl Fn(&MutableState) + Send + Sync + 'static,
+    ) -> Self {
+        self.heartbeat = Some(Arc::new(notify));
+        self
+    }
+
     pub fn new(shard_id: i32, capacity: i64, ttl: Duration) -> Self {
         Self::with_options(
             shard_id,
@@ -102,6 +113,7 @@ impl Cache {
             ..Options::default()
         };
         Self {
+            heartbeat: None,
             notifier: Default::default(),
             shard_id,
             entries: Arc::new(Lru::new(capacity, options)),
@@ -188,6 +200,8 @@ impl Cache {
             std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
         let (archetype_id, key) = identity;
         Ok(Lease {
+            heartbeat: self.heartbeat.clone(),
+            notify_update: false,
             notifier: self.notifier.clone(),
             request: WorkflowKeyRequest {
                 shard_id: self.shard_id,
@@ -208,6 +222,8 @@ impl Cache {
 /// successful release may put it back, before handing the lock to a waiter.
 #[must_use]
 pub struct Lease {
+    heartbeat: Option<HeartbeatNotifier>,
+    notify_update: bool,
     notifier: crate::events::Notifier,
     request: WorkflowKeyRequest,
     context: Context,
@@ -291,6 +307,7 @@ impl Lease {
             .state
             .as_mut()
             .ok_or_else(|| Error::internal("no mutable state to persist"))?;
+        let mut added = 0;
         let written = match write {
             Write::Create {
                 mode,
@@ -342,6 +359,7 @@ impl Lease {
                     },
                 };
                 let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
+                added = mutation.new_buffered_events.len();
                 let result = shard
                     .update_workflow_execution(UpdateWorkflowExecutionRequest {
                         shard_id,
@@ -371,6 +389,19 @@ impl Lease {
         };
         state.record_write(&written);
         effects.0.apply();
+        if policy == TransactionPolicy::Active
+            && added > 0
+            && !self.notify_update
+            && let Some(notify) = &self.heartbeat
+            && state.has_started_workflow_task()
+            && state.first_heartbeat_input_is_new(added)
+            && !self.context.updates.as_ref().is_some_and(|updates| {
+                updates.failover_version() == state.current_version()
+                    && updates.has_outgoing_messages(false)
+            })
+        {
+            notify(state);
+        }
         self.notify();
         Ok(self)
     }
@@ -513,6 +544,10 @@ impl Lease {
         Some((state, registry))
     }
 
+    pub(crate) fn notify_update_on_release(&mut self) {
+        self.notify_update = true;
+    }
+
     pub fn release(mut self) -> Result<()> {
         if self
             .context
@@ -523,6 +558,12 @@ impl Lease {
             return Err(Error::internal(
                 "Cache encountered dirty mutable state transaction",
             ));
+        }
+        if self.notify_update
+            && let (Some(notify), Some(state)) = (&self.heartbeat, &self.context.state)
+            && state.has_started_workflow_task()
+        {
+            notify(state);
         }
         *self
             .entry

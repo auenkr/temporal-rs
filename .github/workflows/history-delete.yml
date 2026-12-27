@@ -34,7 +34,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
-      DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
     steps:
@@ -49,8 +49,24 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: inputs.scenario == 'history_heartbeat_capability'
+        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+      - name: Instrument pinned Matching for heartbeat dispatch only
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        run: |
+          set -euo pipefail
+          echo 'WHN_FAILURE_CONTROLS=1' >> "$GITHUB_ENV"
+          sed -e '/^import (/a\ "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/i\ var whnDropped sync.Map' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ if name := request.GetTaskQueue().GetName(); strings.HasPrefix(name, "temporal-sys/worker-commands/whn-enabled/recover-") { if _, seen := whnDropped.LoadOrStore(name, true); !seen { println("WHN_DROP", name); return nil, status.Error(codes.Unavailable, "one-shot WHN outage") }; println("WHN_RESTORED", name) }' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ if deadline, ok := ctx.Deadline(); ok { println("WHN_SEND", request.GetTaskQueue().GetName(), time.Until(deadline).Milliseconds()) } else { println("WHN_SEND", request.GetTaskQueue().GetName(), -1) }' \
+              -e '/^func (h \*Handler) DispatchNexusTask(/a\ queue := request.GetTaskQueue().GetName(); if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/stall-") { started := time.Now(); <-ctx.Done(); println("WHN_STALL", queue, time.Since(started).Milliseconds()); return nil, ctx.Err() }; if strings.HasPrefix(queue, "temporal-sys/worker-commands/whn-enabled/unavailable-") { println("WHN_UNAVAILABLE", queue); return nil, status.Error(codes.Unavailable, "injected WHN failure") }' \
+              -e '/^func (h \*Handler) PollNexusTaskQueue(/a\ println("WHN_POLL", request.GetRequest().GetTaskQueue().GetName())' \
+              go/service/matching/handler.go > "$RUNNER_TEMP/whn-handler.go"
+          for marker in WHN_SEND WHN_DROP WHN_RESTORED WHN_STALL WHN_UNAVAILABLE WHN_POLL; do
+            grep -q "$marker" "$RUNNER_TEMP/whn-handler.go"
+          done
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/matching/handler.go" "$RUNNER_TEMP/whn-handler.go" > "$RUNNER_TEMP/whn.json"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -61,7 +77,11 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          if [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
+            go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
+          else
+            go build -o "$GO_SERVER" ./cmd/server
+          fi
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Go History
         if: env.RETEST != 'true'
@@ -102,6 +122,33 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Require heartbeat delivery, suppression, faults and recovery on both owners
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        run: |
+          set -euo pipefail
+          for side in go rust; do
+            trace="results/$side.trace"
+            grep -Fx 'namespace=whn-disabled capable=false sends=0 signals=2 outbound=0' "$trace"
+            grep -Fx 'namespace=whn-disabled capable=true sends=0 signals=2 outbound=0' "$trace"
+            grep -Fx 'namespace=whn-enabled capable=false sends=0 signals=2 outbound=0' "$trace"
+            test "$(grep -Fxc 'namespace=whn-enabled capable=true sends=1 signals=2 outbound=0' "$trace")" = 3
+            for input in activity child timer; do
+              grep -Fx "input=$input capable=true sends=1 later_signal=0 outbound=0" "$trace"
+              grep -Fx "input=$input capable=false sends=0 later_signal=0 outbound=0" "$trace"
+            done
+            grep -F 'fault=stall first_signal=' "$trace"
+            grep -F 'fault=unavailable first_signal=' "$trace"
+            grep -Fx 'recovery dropped=1 forwarded=1 accepted=1 signals=2 outbound=0' "$trace"
+          done
+      - name: Verify heartbeat suppression across reload and rollback
+        if: inputs.scenario == 'history_heartbeat_dispatch'
+        working-directory: rust
+        run: |
+          set -eo pipefail
+          cargo test --locked -p temporal-history --lib heartbeat_only_for_first_buffered_input_across_reload | tee ../results/reload.trace
+          grep -F 'heartbeat_only_for_first_buffered_input_across_reload ... ok' ../results/reload.trace
+          cargo test --locked -p temporal-history --lib heartbeat_failed_write_rolls_back_before_retry | tee ../results/rollback.trace
+          grep -F 'heartbeat_failed_write_rolls_back_before_retry ... ok' ../results/rollback.trace
       - name: Retest shared History scenarios on one build
         if: env.RETEST == 'true'
         working-directory: evals

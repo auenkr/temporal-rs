@@ -1,0 +1,10 @@
+name: History heartbeat notification delivery
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_heartbeat_dispatch
