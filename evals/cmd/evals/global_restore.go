@@ -240,7 +240,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
-	isolateHistory := (offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")) || (offset != 0 && os.Getenv("EVALS_SCENARIO") == "state_backfill")
+	isolateHistory := (offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")) || (os.Getenv("EVALS_SCENARIO") == "state_backfill" && (offset != 0 || os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart"))
 	goServices := []string{"worker"}
 	if offset != 0 && os.Getenv("MATCHING_XDC") == "true" {
 		worker, err := c.launch(ctx, os.Getenv("GO_SERVER"), "worker-before-lag", "worker")

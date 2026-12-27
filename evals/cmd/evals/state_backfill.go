@@ -150,6 +150,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if relay.stateReads.Load() != 1 {
 		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
 	}
+	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
+		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
+	}
 	var takeover []func() error
 	for _, tasks := range []int{1, 2, 3, 7, 17} {
 		for _, failed := range []bool{false, true} {
@@ -550,7 +553,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"activity", false}, {"activity", true},
 	} {
 		seeded := probe.seeded
-		run, events, finish, err := openSnapshotTask(local, active.workflow, name, ns, probe.kind)
+		run, events, finish, err := openSnapshotTask(local, active.workflow, active.workflow, name, ns, probe.kind)
 		if err != nil {
 			return err
 		}
