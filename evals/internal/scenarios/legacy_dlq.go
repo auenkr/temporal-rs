@@ -43,7 +43,7 @@ func legacyDLQ(ctx context.Context, service history.HistoryServiceClient, shard 
 	merge := &history.MergeDLQMessagesRequest{Type: get.Type, MaximumPageSize: 1, InclusiveEndMessageId: 9}
 	purge := &history.PurgeDLQMessagesRequest{Type: get.Type, InclusiveEndMessageId: 9}
 	for _, test := range []struct {
-		id int32
+		id      int32
 		message string
 	}{{0, "shard Id cannot be equal or lower than zero"}, {shard, "unknown cluster"}} {
 		get.ShardId, merge.ShardId, purge.ShardId = test.id, test.id, test.id

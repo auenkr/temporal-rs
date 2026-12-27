@@ -36,7 +36,11 @@ fn descriptor(row: HistoryTask) -> Result<ReplicationTaskInfo> {
             info.first_event_id = history.first_event_id;
             info.next_event_id = history.next_event_id;
         }
-        TaskKind::SyncActivity { version, scheduled_event_id, .. } => {
+        TaskKind::SyncActivity {
+            version,
+            scheduled_event_id,
+            ..
+        } => {
             info.version = version;
             info.scheduled_event_id = scheduled_event_id;
         }
@@ -49,10 +53,15 @@ fn descriptor(row: HistoryTask) -> Result<ReplicationTaskInfo> {
 
 impl LegacyRange {
     async fn purge(&self) -> Result<()> {
-        self.shard.services().execution_manager
-            .range_delete_replication_task_from_dlq(&self.delete).await?;
-        if let Err(error) = self.shard
-            .update_replicator_dlq_ack_level(&self.delete.source_cluster_name, self.end).await
+        self.shard
+            .services()
+            .execution_manager
+            .range_delete_replication_task_from_dlq(&self.delete)
+            .await?;
+        if let Err(error) = self
+            .shard
+            .update_replicator_dlq_ack_level(&self.delete.source_cluster_name, self.end)
+            .await
         {
             tracing::error!(%error, "failed to update replication DLQ acknowledgement");
         }
@@ -64,7 +73,12 @@ impl HistoryHandler {
     async fn legacy_range(&self, id: i32, source: String, end: i64) -> Result<LegacyRange> {
         let shard = self.controller.shard(id)?;
         shard.engine().await?;
-        if !shard.services().clusters.all_cluster_info().contains_key(&source) {
+        if !shard
+            .services()
+            .clusters
+            .all_cluster_info()
+            .contains_key(&source)
+        {
             return Err(Error::invalid_argument("unknown cluster"));
         }
         let ack = shard.replicator_dlq_ack_level(&source);
@@ -84,16 +98,34 @@ impl HistoryHandler {
         })
     }
 
-    pub(super) async fn legacy_purge(&self, input: PurgeDlqMessagesRequest) -> std::result::Result<PurgeDlqMessagesResponse, Status> {
-        self.legacy_range(input.shard_id, input.source_cluster, input.inclusive_end_message_id)
-            .await.map_err(|err| self.status(err))?.purge().await.map_err(|err| self.status(err))?;
+    pub(super) async fn legacy_purge(
+        &self,
+        input: PurgeDlqMessagesRequest,
+    ) -> std::result::Result<PurgeDlqMessagesResponse, Status> {
+        self.legacy_range(
+            input.shard_id,
+            input.source_cluster,
+            input.inclusive_end_message_id,
+        )
+        .await
+        .map_err(|err| self.status(err))?
+        .purge()
+        .await
+        .map_err(|err| self.status(err))?;
         Ok(PurgeDlqMessagesResponse {})
     }
 
-    async fn legacy_page(&self, range: &LegacyRange, input: GetDlqMessagesRequest) -> std::result::Result<GetDlqMessagesResponse, Status> {
+    async fn legacy_page(
+        &self,
+        range: &LegacyRange,
+        input: GetDlqMessagesRequest,
+    ) -> std::result::Result<GetDlqMessagesResponse, Status> {
         let bounds = range.delete.request;
         let source = &range.delete.source_cluster_name;
-        let page = range.shard.services().execution_manager
+        let page = range
+            .shard
+            .services()
+            .execution_manager
             .get_replication_tasks_from_dlq(&GetReplicationTasksFromDlqRequest {
                 source_cluster_name: source.clone(),
                 request: GetHistoryTasksRequest {
@@ -104,16 +136,28 @@ impl HistoryHandler {
                     batch_size: input.maximum_page_size,
                     next_page_token: input.next_page_token.into(),
                 },
-            }).await.map_err(|err| self.status(err.into()))?;
+            })
+            .await
+            .map_err(|err| self.status(err.into()))?;
         let remote = self.clients.admin(source)?;
-        let infos = page.tasks.into_iter().map(descriptor).collect::<Result<Vec<_>>>()
+        let infos = page
+            .tasks
+            .into_iter()
+            .map(descriptor)
+            .collect::<Result<Vec<_>>>()
             .map_err(|err| self.status(err))?;
         let tasks = if infos.is_empty() {
             Vec::new()
         } else {
-            remote.get_dlq_replication_messages(Request::new(admin::GetDlqReplicationMessagesRequest {
-                task_infos: infos.clone(),
-            })).await?.into_inner().replication_tasks
+            remote
+                .get_dlq_replication_messages(Request::new(
+                    admin::GetDlqReplicationMessagesRequest {
+                        task_infos: infos.clone(),
+                    },
+                ))
+                .await?
+                .into_inner()
+                .replication_tasks
         };
         Ok(GetDlqMessagesResponse {
             r#type: input.r#type,
@@ -123,20 +167,43 @@ impl HistoryHandler {
         })
     }
 
-    pub(super) async fn legacy_read(&self, input: GetDlqMessagesRequest) -> std::result::Result<GetDlqMessagesResponse, Status> {
-        let range = self.legacy_range(input.shard_id, input.source_cluster.clone(), input.inclusive_end_message_id)
-            .await.map_err(|err| self.status(err))?;
+    pub(super) async fn legacy_read(
+        &self,
+        input: GetDlqMessagesRequest,
+    ) -> std::result::Result<GetDlqMessagesResponse, Status> {
+        let range = self
+            .legacy_range(
+                input.shard_id,
+                input.source_cluster.clone(),
+                input.inclusive_end_message_id,
+            )
+            .await
+            .map_err(|err| self.status(err))?;
         self.legacy_page(&range, input).await
     }
 
-    pub(super) async fn legacy_merge(&self, input: MergeDlqMessagesRequest) -> std::result::Result<MergeDlqMessagesResponse, Status> {
-        let range = self.legacy_range(input.shard_id, input.source_cluster, input.inclusive_end_message_id)
-            .await.map_err(|err| self.status(err))?;
-        let page = self.legacy_page(&range, GetDlqMessagesRequest {
-            maximum_page_size: input.maximum_page_size,
-            next_page_token: input.next_page_token,
-            ..Default::default()
-        }).await?;
+    pub(super) async fn legacy_merge(
+        &self,
+        input: MergeDlqMessagesRequest,
+    ) -> std::result::Result<MergeDlqMessagesResponse, Status> {
+        let range = self
+            .legacy_range(
+                input.shard_id,
+                input.source_cluster,
+                input.inclusive_end_message_id,
+            )
+            .await
+            .map_err(|err| self.status(err))?;
+        let page = self
+            .legacy_page(
+                &range,
+                GetDlqMessagesRequest {
+                    maximum_page_size: input.maximum_page_size,
+                    next_page_token: input.next_page_token,
+                    ..Default::default()
+                },
+            )
+            .await?;
         if page.replication_tasks.len() != page.replication_tasks_info.len() {
             return Err(Status::unavailable("incomplete replication DLQ response"));
         }
@@ -148,25 +215,42 @@ impl HistoryHandler {
                 return Err(Status::unimplemented("non-history replication task"));
             };
             let count = range.shard.services().config.shard_count;
-            if workflow_shard(&history.namespace_id, &history.workflow_id, count) != input.shard_id {
-                return Err(Status::invalid_argument("replicated workflow belongs to another shard"));
+            if workflow_shard(&history.namespace_id, &history.workflow_id, count) != input.shard_id
+            {
+                return Err(Status::invalid_argument(
+                    "replicated workflow belongs to another shard",
+                ));
             }
-            let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-            Box::pin(api.apply_stream_history(source, remote.as_ref(), history)).await
+            let api = engine
+                .workflows()
+                .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+            Box::pin(api.apply_stream_history(source, remote.as_ref(), history))
+                .await
                 .map_err(|err| self.status(err))?;
         }
         range.purge().await.map_err(|err| self.status(err))?;
-        Ok(MergeDlqMessagesResponse { next_page_token: page.next_page_token })
+        Ok(MergeDlqMessagesResponse {
+            next_page_token: page.next_page_token,
+        })
     }
 
-    pub(super) async fn legacy_replication(&self, input: GetDlqReplicationMessagesRequest) -> std::result::Result<GetDlqReplicationMessagesResponse, Status> {
+    pub(super) async fn legacy_replication(
+        &self,
+        input: GetDlqReplicationMessagesRequest,
+    ) -> std::result::Result<GetDlqReplicationMessagesResponse, Status> {
         let services = self.controller.services();
         if !services.clusters.is_global_namespace_enabled() {
-            return Err(Status::unavailable("The cluster has global namespace disabled. The operation is not supported."));
+            return Err(Status::unavailable(
+                "The cluster has global namespace disabled. The operation is not supported.",
+            ));
         }
         let mut groups = BTreeMap::<i32, Vec<_>>::new();
         for info in input.task_infos {
-            let id = workflow_shard(&info.namespace_id, &info.workflow_id, services.config.shard_count);
+            let id = workflow_shard(
+                &info.namespace_id,
+                &info.workflow_id,
+                services.config.shard_count,
+            );
             groups.entry(id).or_default().push(info);
         }
         let mut replication_tasks = Vec::new();
@@ -179,7 +263,11 @@ impl HistoryHandler {
         Ok(GetDlqReplicationMessagesResponse { replication_tasks })
     }
 
-    async fn legacy_batch(&self, id: i32, infos: Vec<ReplicationTaskInfo>) -> Result<Vec<ReplicationTask>> {
+    async fn legacy_batch(
+        &self,
+        id: i32,
+        infos: Vec<ReplicationTaskInfo>,
+    ) -> Result<Vec<ReplicationTask>> {
         let shard = self.controller.shard(id)?;
         shard.engine().await?;
         let reader = HistoryReader { shard: &*shard };
@@ -199,7 +287,11 @@ impl HistoryHandler {
                 branch_token: Default::default(),
                 new_run_branch_token: Default::default(),
             };
-            tasks.push(reader.read(key, history, info.task_id, crate::time::EPOCH).await?);
+            tasks.push(
+                reader
+                    .read(key, history, info.task_id, crate::time::EPOCH)
+                    .await?,
+            );
         }
         Ok(tasks)
     }
