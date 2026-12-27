@@ -1,6 +1,7 @@
 //! Replace the current run with one that goes on from an earlier event of a run
 //! (`api/resetworkflow` and `ndc/workflow_resetter.go`).
 mod reapply;
+mod repair;
 use super::signal_with_start::is_not_found;
 use super::updates::loader;
 use super::*;
@@ -460,29 +461,15 @@ impl WorkflowApi {
             &workflow.run_id,
             prefix.time,
         );
-        let mut size = 0;
-        let mut payloads = ExternalPayloads::default();
-        let mut transaction_id = 0;
-        let mut pages = Pages::new(shard.as_ref(), prefix.token, 1..last.event_id + 1);
-        while let Some(page) = pages.next().await? {
-            size += page.size as i64;
-            for batch in page.history {
-                if count_payloads {
-                    for event in &batch.events {
-                        payloads.add_event(event)?;
-                    }
-                }
-                run.load_reset_namespaces(&shard.services().namespaces, &batch.events)
-                    .await?;
-                let events = batch.events.into_iter().map(Stored::new).collect();
-                run.apply_events(prefix.request_id, vec![events], NewRun::default())?;
-            }
-            transaction_id = page
-                .transaction_ids
-                .last()
-                .copied()
-                .unwrap_or(transaction_id);
-        }
+        let (size, payloads, transaction_id) = read_replay(
+            shard.as_ref(),
+            &mut run,
+            prefix.token,
+            last.event_id + 1,
+            prefix.request_id,
+            count_payloads,
+        )
+        .await?;
         run.finish_replay(branch_token, last, transaction_id, &loader(shard.as_ref()))
             .await?;
         run.add_history_size(size);
@@ -765,4 +752,38 @@ impl WorkflowApi {
         Box::pin(self.reset(&shard, &namespace, runs, reset)).await?;
         Ok(())
     }
+}
+
+async fn read_replay(
+    shard: &dyn ShardContext,
+    run: &mut MutableState,
+    token: &[u8],
+    end: i64,
+    request_id: &str,
+    count_payloads: bool,
+) -> Result<(i64, ExternalPayloads, i64)> {
+    let mut size = 0;
+    let mut payloads = ExternalPayloads::default();
+    let mut transaction_id = 0;
+    let mut pages = Pages::new(shard, token, 1..end);
+    while let Some(page) = pages.next().await? {
+        size += page.size as i64;
+        for batch in page.history {
+            if count_payloads {
+                for event in &batch.events {
+                    payloads.add_event(event)?;
+                }
+            }
+            run.load_reset_namespaces(&shard.services().namespaces, &batch.events)
+                .await?;
+            let events = batch.events.into_iter().map(Stored::new).collect();
+            run.apply_events(request_id, vec![events], NewRun::default())?;
+        }
+        transaction_id = page
+            .transaction_ids
+            .last()
+            .copied()
+            .unwrap_or(transaction_id);
+    }
+    Ok((size, payloads, transaction_id))
 }

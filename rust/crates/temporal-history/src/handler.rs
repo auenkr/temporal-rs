@@ -522,7 +522,7 @@ macro_rules! workflow_methods {
             $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
                 self.deep.observe(stringify!($request), false, async {
                     let input = request.into_inner();
-                    if input.namespace_id.is_empty() {
+                    if input.namespace_id.is_empty() && stringify!($request) != "GenerateLastHistoryReplicationTasksRequest" {
                         return Err(Status::invalid_argument("Namespace not set on request."));
                     }
                     $(if !input.$component.is_empty() {
@@ -539,6 +539,9 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    sync_workflow_state SyncWorkflowStateRequest SyncWorkflowStateResponse execution,
+    rebuild_mutable_state RebuildMutableStateRequest RebuildMutableStateResponse execution,
+    generate_last_history_replication_tasks GenerateLastHistoryReplicationTasksRequest GenerateLastHistoryReplicationTasksResponse execution,
     reapply_events ReapplyEventsRequest ReapplyEventsResponse request.workflow_execution,
     replicate_events_v2 ReplicateEventsV2Request ReplicateEventsV2Response workflow_execution,
     import_workflow_execution ImportWorkflowExecutionRequest ImportWorkflowExecutionResponse execution,

@@ -414,6 +414,10 @@ impl Lease {
         Ok(())
     }
 
+    pub(crate) fn locked_run(&self) -> &WorkflowKeyRequest {
+        &self.request
+    }
+
     pub fn clear(&mut self) {
         self.context = Context::default();
     }
