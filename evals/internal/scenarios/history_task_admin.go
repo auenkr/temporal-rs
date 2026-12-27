@@ -77,7 +77,7 @@ func (r *taskReadback) exercise(ctx context.Context, h hsvc.HistoryServiceClient
 			q.TaskRange.ExclusiveMaxTaskKey.FireTime = timestamppb.New(time.Unix(-1, 0))
 		}},
 		{"invalid task range, max taskID must be specified for immediate task category", func(q *admin.ListHistoryTasksRequest) { q.Category = 1 }},
-		{"invalid task range, max fire time must be specified for scheduled task category", func(q *admin.ListHistoryTasksRequest) { q.TaskRange.ExclusiveMaxTaskKey = nil }},,
+		{"invalid task range, max fire time must be specified for scheduled task category", func(q *admin.ListHistoryTasksRequest) { q.TaskRange.ExclusiveMaxTaskKey = nil }},
 	} {
 		q := proto.Clone(r.request).(*admin.ListHistoryTasksRequest)
 		test.mutate(q)
