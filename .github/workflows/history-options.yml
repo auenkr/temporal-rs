@@ -1,7 +1,7 @@
 name: History workflow options
 on:
   push:
-    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries, t3/history-options-client-status, wip/m2-history-settings, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-options-continue]
+    branches: [t3/history-workflow-options-on-appointy, t3/history-options-reactivation, t3/history-options-transport, t3/history-options-client-retries, wip/m2-history-next, wip/m2-history-thirteen, wip/m2-history-retries, t3/history-options-client-status, wip/m2-history-settings, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-options-continue, wip/m2-reverse-guards]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-options.yml']
   workflow_dispatch:
 permissions:
