@@ -65,7 +65,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch'
+        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Instrument pinned Matching for heartbeat dispatch only
         if: inputs.scenario == 'history_heartbeat_dispatch'
@@ -176,6 +176,14 @@ jobs:
               (.services | to_entries | all(.[]; (if .key == "history" then $side else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
+          done
+      - name: Verify eager timeouts on both owners
+        if: inputs.scenario == 'history_eager_timeouts'
+        run: |
+          for side in go rust; do
+            for kind in StartToClose Heartbeat; do
+              test "$(grep -Fxc "eager timeout=$kind attempt=1 retry=MaximumAttemptsReached stale=NotFound" results/$side.trace)" = 1
+            done
           done
       - name: Require exact selected heartbeat markers on each owner
         id: heartbeat_traces
