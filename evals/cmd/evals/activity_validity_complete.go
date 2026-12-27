@@ -95,7 +95,7 @@ func completeDelivered(ctx context.Context, cell *restoreCluster, query *wf.Desc
 	describe.IncludeOutcome = true
 	d, err := cell.workflow.DescribeActivityExecution(ctx, describe)
 	i := d.GetInfo()
-	if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != 2 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || i.GetCloseTime() == nil || !proto.Equal(d.GetOutcome().GetResult(), result) {
+	if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != attempt || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || i.GetCloseTime() == nil || !proto.Equal(d.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("recovered completion status=%v attempt=%d err=%v", i.GetStatus(), i.GetAttempt(), err)
 	}
 	fmt.Printf("recovered completion run=%s attempt=%d stamp=%d version=%d to %d outcomes=%d status=%v\n", run, attempt, stamp, base, v, outcomes, i.GetStatus())

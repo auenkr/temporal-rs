@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -122,9 +123,41 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	<-done
 	fmt.Printf("Matching poll attempt=%d err=%v lost=%s calls=%q\n", task.GetAttempt(), pollErr, read("lost"), read("calls"))
+	fmt.Printf("Matching rejected=%q\n", read("reject"))
 	var t tokens.Task
-	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || task.GetAttempt() != 2 || !proto.Equal(task.GetStartedTime(), attempt.StartedTime) || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != 2 || t.ActivityAttemptStamp != queued.Stamp || !bytes.Equal(t.ComponentRef, queued.ComponentRef) || read("lost") != attempt.StartRequestId || read("calls") != line+line {
-		return fmt.Errorf("Matching did not recover the original pickup")
+	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || task.GetAttempt() != 3 || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != 3 || t.ActivityAttemptStamp != 3 || len(t.ComponentRef) == 0 || read("lost") != attempt.StartRequestId {
+		return fmt.Errorf("Matching did not deliver timeout retry")
 	}
-	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, attempt.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
+	rows, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	var current activity.ActivityAttemptState
+	for _, row := range strings.Fields(rows) {
+		cols := strings.Split(row, "|")
+		if len(cols) == 3 && cols[0] == hex.EncodeToString([]byte("LastAttempt")) {
+			data, err := hex.DecodeString(cols[2])
+			if err != nil || proto.Unmarshal(data, &current) != nil {
+				return fmt.Errorf("invalid delivered attempt")
+			}
+		}
+	}
+	second := fmt.Sprintf("%s %s 3 %d %d\n", current.StartRequestId, run, current.StartedTime.AsTime().UnixNano(), cell.peers[1].Process.Pid)
+	delay := current.StartedTime.AsTime().Sub(attempt.StartedTime.AsTime())
+	kind := current.GetLastFailureDetails().GetFailure().GetTimeoutFailureInfo().GetTimeoutType()
+	fmt.Printf("delivered attempt=%d stamp=%d delay=%v failure=%v\n", current.Count, current.StartedStamp, delay, kind)
+	if read("calls") != line+second || current.StartRequestId == attempt.StartRequestId || current.Count != 3 || current.StartedStamp != 3 || current.LastWorkerIdentity != worker || !proto.Equal(task.StartedTime, current.StartedTime) || !bytes.Equal(t.ComponentRef, current.ComponentRef) || kind != enums.TIMEOUT_TYPE_START_TO_CLOSE || delay < 15*time.Second {
+		return fmt.Errorf("unexpected retry lineage")
+	}
+	obsolete := false
+	for _, row := range strings.Split(read("reject"), "\n") {
+		fields := strings.Fields(row)
+		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[1] == "2" && strings.Contains(row, "invalid transition from Started") {
+			obsolete = true
+		}
+	}
+	if !obsolete {
+		return fmt.Errorf("missing fresh rejected stamp-two dispatch")
+	}
+	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, current.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
 }
