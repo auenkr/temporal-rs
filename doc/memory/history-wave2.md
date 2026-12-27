@@ -32,3 +32,14 @@ The other focused successes were timed writes and chains 52051239534, archival c
 Separate b07327c3a comparison 52054737771 passed on both implementations. The ownership probe signals a random missing workflow on each relevant shard via 7234 and 8234. Require the typed old-owner failure naming the new owner and a new-owner NotFound before the original token is used once. Go job 160953784143 checked shard 1, Rust receiver 160953783844 checked shards 2 and 4. Replay was rejected on both. Go attempt 2 arrived 33.891 seconds early and Rust 13.231 milliseconds late. The observer leaves this timing difference visible.
 
 Global restore 52051290072 job 160942714286 verified reset gap duplicate delivery before a v2 workflow poll was canceled. Artifact 17953723883 shows the same queue smoke-c102c71a-8c11-42a1-b432-5f49a1975e18 unloaded by Go Matching for NamespaceStateChange at 04:15:07.612 UTC, the same millisecond Go Frontend reported cancellation. Poll budget and receiver guards remain unchanged.
+
+## Final frozen result
+
+CI 52051239063 passed, including broad PostgreSQL evaluation job
+160955627758 and its eight Worker controls. Global restore 52051290072
+finished green after the failed-only retry of gap-receiver in job
+160960152791 at the same SHA. Thus all 22 workflows have green outcomes,
+20 on first attempt. Retain the two first-attempt failures above. Neither
+the stale owner nor canceled poll is resolved by a retry. Subsequent
+ownership probes are separate observations, including 52058587718 where
+both Rust trials saw about a second of stale ownership before completion.
