@@ -426,7 +426,7 @@ impl MutableState {
         info.execution_stats.get_or_insert_default().storage_usage = old
             .execution_stats
             .as_ref()
-            .and_then(|s| s.storage_usage.clone());
+            .and_then(|s| s.storage_usage);
         info.mutable_state_rebuild_time = Some(crate::time::to_proto_timestamp(now));
         Ok(())
     }
