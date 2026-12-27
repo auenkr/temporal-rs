@@ -49,6 +49,15 @@ func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
 		return err
 	}
 	probe.namespaceID = ns.GetNamespaceInfo().GetId()
+	var proxy *signalProxy
+	if os.Getenv("OPTIONS_TRANSPORT") == "true" {
+		var stop func()
+		proxy, stop, err = startSignalProxy(ctx, probe.namespaceID)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	probe.receiver, err = startOptionsRun(ctx, env, "temporal-sys-worker-deployment-version:fleet:member", "options-receiver")
 	if err != nil {
 		return err
@@ -118,7 +127,7 @@ func (probe *HistoryOptions) Write(ctx context.Context, env *Env) error {
 			return fmt.Errorf("unexpected override: %v", response)
 		}
 	}
-	if err := probe.pinDrained(ctx, env, client, matching.NewMatchingServiceClient(matchingConn)); err != nil {
+	if err := probe.pinDrained(ctx, env, client, matching.NewMatchingServiceClient(matchingConn), proxy); err != nil {
 		return err
 	}
 	return probe.ReadBack(ctx, env)
@@ -136,8 +145,14 @@ func startOptionsRun(ctx context.Context, env *Env, id, queue string) (*common.W
 	return &common.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, nil
 }
 
-func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client history.HistoryServiceClient, matcher matching.MatchingServiceClient) error {
-	for index, revision := range []int64{17, 17, 16, 18} {
+func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client history.HistoryServiceClient, matcher matching.MatchingServiceClient, proxy *signalProxy) error {
+	revisions := []int64{17, 17, 16, 18}
+	firstDelivery := 0
+	if proxy != nil {
+		revisions = []int64{17, 17, 17, 17, 16, 18}
+		firstDelivery = 1
+	}
+	for index, revision := range revisions {
 		queue := fmt.Sprintf("drained-%d", index)
 		sender, err := startOptionsRun(ctx, env, queue, queue)
 		if err != nil {
@@ -167,12 +182,17 @@ func (probe *HistoryOptions) pinDrained(ctx context.Context, env *Env, client hi
 				return fmt.Errorf("pin %s attempt %d: %v %v", queue, attempt, response, err)
 			}
 		}
-		if index == 0 || index == 3 {
+		if proxy != nil {
+			if err := proxy.verify(ctx, index); err != nil {
+				return err
+			}
+		}
+		if index == firstDelivery || revision == 18 {
 			id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", revision)))
 			probe.requests = append(probe.requests, id.String())
-			if err := eventually(ctx, 10*time.Second, func() error { return probe.checkSignals(ctx, env) }); err != nil {
-				return fmt.Errorf("revision %d: %w", revision, err)
-			}
+		}
+		if err := eventually(ctx, 10*time.Second, func() error { return probe.checkSignals(ctx, env) }); err != nil {
+			return fmt.Errorf("revision %d: %w", revision, err)
 		}
 	}
 	return nil
