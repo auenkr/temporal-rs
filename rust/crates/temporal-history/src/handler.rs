@@ -228,7 +228,9 @@ macro_rules! workflow_methods {
             }
 
             async fn force_delete_workflow_execution(&self, request: Request<ForceDeleteWorkflowExecutionRequest>) -> std::result::Result<Response<ForceDeleteWorkflowExecutionResponse>, Status> {
-                self.force_delete(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
+                self.deep.observe("ForceDeleteWorkflowExecutionRequest", false, async {
+                    self.force_delete(request.into_inner()).await.map(Response::new).map_err(|error| self.status(error))
+                }).await
             }
 
             async fn delete_execution(&self, request: Request<DeleteExecutionRequest>) -> std::result::Result<Response<DeleteExecutionResponse>, Status> {
@@ -238,12 +240,14 @@ macro_rules! workflow_methods {
             }
 
             async fn replicate_workflow_state(&self, request: Request<ReplicateWorkflowStateRequest>) -> std::result::Result<Response<ReplicateWorkflowStateResponse>, Status> {
-                let input = request.into_inner();
-                let info = input.workflow_state.as_ref().and_then(|state| state.execution_info.as_ref())
-                    .ok_or_else(|| Status::invalid_argument("Missing workflow execution info."))?;
-                let engine = self.engine(&info.namespace_id, &info.workflow_id).await.map_err(|error| self.status(error))?;
-                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.replicate_workflow_state(input).await.map(Response::new).map_err(|error| self.status(error))
+                self.deep.observe("ReplicateWorkflowStateRequest", false, async {
+                    let input = request.into_inner();
+                    let info = input.workflow_state.as_ref().and_then(|state| state.execution_info.as_ref())
+                        .ok_or_else(|| Status::invalid_argument("Missing workflow execution info."))?;
+                    let engine = self.engine(&info.namespace_id, &info.workflow_id).await.map_err(|error| self.status(error))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.replicate_workflow_state(input).await.map(Response::new).map_err(|error| self.status(error))
+                }).await
             }
 
             async fn stream_workflow_replication_messages(
@@ -258,39 +262,43 @@ macro_rules! workflow_methods {
             }
 
             async fn sync_shard_status(&self, request: Request<SyncShardStatusRequest>) -> std::result::Result<Response<SyncShardStatusResponse>, Status> {
-                let input = request.into_inner();
-                if input.source_cluster.is_empty() {
-                    return Err(Status::invalid_argument("Source Cluster not set on request."));
-                }
-                if input.shard_id == 0 {
-                    return Err(Status::invalid_argument("ShardId not set on request."));
-                }
-                let time = crate::time::time_value(input.status_time.as_ref());
-                if crate::time::is_zero(time) {
-                    return Err(Status::invalid_argument("Timestamp not set on request."));
-                }
-                let shard = self.controller.shard(input.shard_id).map_err(|e| self.status(e))?;
-                shard.sync_remote_time(&input.source_cluster, time).await.map_err(|e| self.status(e))?;
-                Ok(Response::new(SyncShardStatusResponse {}))
+                self.deep.observe("SyncShardStatusRequest", false, async {
+                    let input = request.into_inner();
+                    if input.source_cluster.is_empty() {
+                        return Err(Status::invalid_argument("Source Cluster not set on request."));
+                    }
+                    if input.shard_id == 0 {
+                        return Err(Status::invalid_argument("ShardId not set on request."));
+                    }
+                    let time = crate::time::time_value(input.status_time.as_ref());
+                    if crate::time::is_zero(time) {
+                        return Err(Status::invalid_argument("Timestamp not set on request."));
+                    }
+                    let shard = self.controller.shard(input.shard_id).map_err(|e| self.status(e))?;
+                    shard.sync_remote_time(&input.source_cluster, time).await.map_err(|e| self.status(e))?;
+                    Ok(Response::new(SyncShardStatusResponse {}))
+                }).await
             }
 
             async fn sync_activity(&self, request: Request<SyncActivityRequest>) -> std::result::Result<Response<SyncActivityResponse>, Status> {
-                if !self.controller.services().clusters.is_global_namespace_enabled() {
-                    return Err(Status::unavailable("The cluster has global namespace disabled. The operation is not supported."));
-                }
-                let input = request.into_inner();
-                if uuid::Uuid::parse_str(&input.namespace_id).is_err() {
-                    return Err(Status::invalid_argument("Namespace not set on request."));
-                }
-                if input.workflow_id.is_empty() {
-                    return Err(Status::invalid_argument("WorkflowId is not set on request."));
-                }
-                if uuid::Uuid::parse_str(&input.run_id).is_err() {
-                    return Err(Status::invalid_argument("RunId is not valid UUID."));
-                }
-                let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|e| self.status(e))?;
-                engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?.sync_activity(input).await.map_err(|e| self.status(e))?;
-                Ok(Response::new(SyncActivityResponse {}))
+                self.deep.observe("SyncActivityRequest", false, async {
+                    if !self.controller.services().clusters.is_global_namespace_enabled() {
+                        return Err(Status::unavailable("The cluster has global namespace disabled. The operation is not supported."));
+                    }
+                    let input = request.into_inner();
+                    if uuid::Uuid::parse_str(&input.namespace_id).is_err() {
+                        return Err(Status::invalid_argument("Namespace not set on request."));
+                    }
+                    if input.workflow_id.is_empty() {
+                        return Err(Status::invalid_argument("WorkflowId is not set on request."));
+                    }
+                    if uuid::Uuid::parse_str(&input.run_id).is_err() {
+                        return Err(Status::invalid_argument("RunId is not valid UUID."));
+                    }
+                    let engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|e| self.status(e))?;
+                    engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?.sync_activity(input).await.map_err(|e| self.status(e))?;
+                    Ok(Response::new(SyncActivityResponse {}))
+                }).await
             }
 
             async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {
@@ -334,7 +342,9 @@ macro_rules! workflow_methods {
             }
 
             async fn get_replication_messages(&self, request: Request<GetReplicationMessagesRequest>) -> std::result::Result<Response<GetReplicationMessagesResponse>, Status> {
-                self.replication_poll(request.into_inner()).await.map(Response::new)
+                self.deep.observe("GetReplicationMessagesRequest", false, async {
+                    self.replication_poll(request.into_inner()).await.map(Response::new)
+                }).await
             }
 
             async fn get_dlq_replication_messages(&self, request: Request<GetDlqReplicationMessagesRequest>) -> std::result::Result<Response<GetDlqReplicationMessagesResponse>, Status> {
@@ -421,9 +431,11 @@ macro_rules! workflow_methods {
             }
 
             async fn invoke_state_machine_method(&self, request: Request<InvokeStateMachineMethodRequest>) -> std::result::Result<Response<InvokeStateMachineMethodResponse>, Status> {
-                let input = request.into_inner();
-                let _engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|error| self.status(error))?;
-                Err(Status::unknown(format!("executor for remote method {}: not registered", input.method_name)))
+                self.deep.observe("InvokeStateMachineMethodRequest", false, async {
+                    let input = request.into_inner();
+                    let _engine = self.engine(&input.namespace_id, &input.workflow_id).await.map_err(|error| self.status(error))?;
+                    Err(Status::unknown(format!("executor for remote method {}: not registered", input.method_name)))
+                }).await
             }
 
             async fn start_nexus_operation(&self, request: Request<StartNexusOperationRequest>) -> std::result::Result<Response<StartNexusOperationResponse>, Status> {
