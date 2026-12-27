@@ -159,8 +159,11 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let events = super::updates::loader(shard.as_ref());
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        let mut lease = self.running(&shard, key.clone(), token.clock).await?;
+        let mut lease = self.located(&shard, key.clone(), token.clock).await?;
         let state = lease.state().expect("loaded");
+        if !state.is_running() {
+            return Err(task_not_found());
+        }
         let mut task = started_task(state, &token)?;
         if token.version != 0 && task.version != token.version {
             return Err(task_not_found());

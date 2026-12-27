@@ -1,0 +1,12 @@
+name: History sticky worker loss
+on:
+  push:
+    branches: [t3/history-sticky-loss-takeover]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_sticky_loss

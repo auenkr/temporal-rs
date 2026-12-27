@@ -1,0 +1,152 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/client"
+	h "go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+const historyRecordChildName = "history_record_child"
+
+var HistoryRecordChild = Scenario{Name: historyRecordChildName, Once: true, Run: historyVerifyChild}
+
+func recordChildRetries(ctx context.Context, env *Env, ns string, parent, child client.WorkflowRun, pending *persistencepb.ChildExecutionInfo, info *persistencepb.WorkflowExecutionInfo, childRow func() (string, error)) error {
+	type request = h.RecordChildExecutionCompletedRequest
+	base := &request{
+		NamespaceId: ns, ParentExecution: &commonpb.WorkflowExecution{WorkflowId: parent.GetID(), RunId: parent.GetRunID()},
+		ChildExecution: &commonpb.WorkflowExecution{WorkflowId: child.GetID(), RunId: child.GetRunID()},
+		ParentInitiatedId: info.ParentInitiatedId, ParentInitiatedVersion: info.ParentInitiatedVersion,
+		ChildFirstExecutionRunId: child.GetRunID(), Clock: info.ParentClock,
+	}
+	const absent = "Pending child execution not found."
+	conn, err := historyConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	history := h.NewHistoryServiceClient(conn)
+	reject := func(change func(*request), code codes.Code, message string) error {
+		input := proto.Clone(base).(*request)
+		if change != nil {
+			change(input)
+		}
+		_, err := history.RecordChildExecutionCompleted(ctx, input)
+		if status.Code(err) != code || status.Convert(err).Message() != message {
+			return fmt.Errorf("expected %s %q for initiation %d, got %v", code, message, input.ParentInitiatedId, err)
+		}
+		if _, ok := serviceerror.FromStatus(status.Convert(err)).(*serviceerror.NotFound); code == codes.NotFound && !ok {
+			return fmt.Errorf("expected typed NotFound: %v", err)
+		}
+		return nil
+	}
+	unchanged := func(before repairRow, expected string) error {
+		after, err := readRepair(ctx, ns, parent)
+		if err != nil || after.version != before.version || after.next != before.next || !proto.Equal(before.info, after.info) {
+			return fmt.Errorf("rejected completion wrote parent version %d -> %d next %d -> %d: %v", before.version, after.version, before.next, after.next, err)
+		}
+		if got, err := childRow(); err != nil || got != expected {
+			return fmt.Errorf("child map changed on rejection: %v", err)
+		}
+		return nil
+	}
+	before, err := readRepair(ctx, ns, parent)
+	if err != nil {
+		return err
+	}
+	raw, err := childRow()
+	if err != nil || raw == "" {
+		return fmt.Errorf("missing pending child: %v", err)
+	}
+	for _, test := range []struct {
+		change func(*request)
+		code   codes.Code
+		text   string
+	}{
+		{func(req *request) { req.NamespaceId = "" }, codes.InvalidArgument, "Namespace not set on request."},
+		{func(req *request) { req.ParentExecution = nil }, codes.InvalidArgument, "WorkflowExecution not set on request."},
+		{func(req *request) { req.NamespaceId = "bad" }, codes.InvalidArgument, "Invalid namespace UUID."},
+		{func(req *request) { req.ParentInitiatedId = before.next + 100 }, codes.NotFound, absent},
+		{func(req *request) { req.ParentInitiatedVersion = 1 << 50 }, codes.NotFound, absent},
+		{func(req *request) { req.ChildExecution = nil }, codes.NotFound, absent},
+		{func(req *request) { req.ChildExecution.WorkflowId = "unrelated" }, codes.NotFound, absent},
+		{func(req *request) { req.ChildFirstExecutionRunId = uuid.NewString() }, codes.NotFound, absent},
+	} {
+		if err := reject(test.change, test.code, test.text); err != nil {
+			return err
+		}
+	}
+	if err := unchanged(before, raw); err != nil {
+		return err
+	}
+	if err := env.Client.SignalWorkflow(ctx, child.GetID(), child.GetRunID(), finishSignal, "hello"); err != nil {
+		return err
+	}
+	if err := env.waitForState(ctx, parent, "recorded"); err != nil {
+		return err
+	}
+	closeEvents := env.Client.GetWorkflowHistory(ctx, child.GetID(), child.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	if !closeEvents.HasNext() {
+		return fmt.Errorf("missing child close")
+	}
+	base.CompletionEvent, err = closeEvents.Next()
+	if err != nil || base.CompletionEvent.GetWorkflowExecutionCompletedEventAttributes() == nil || closeEvents.HasNext() {
+		return fmt.Errorf("expected one successful child close: %v", err)
+	}
+	before, err = readRepair(ctx, ns, parent)
+	if err != nil {
+		return err
+	}
+	for phase := range 2 {
+		if phase == 1 {
+			peers := env.Cluster.PIDs()
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			current := env.Cluster.PIDs()
+			for _, service := range cluster.Services {
+				if (current[service] != peers[service]) != (service == "history") {
+					return fmt.Errorf("unexpected takeover: %v -> %v", peers, current)
+				}
+			}
+			replacement, err := historyConn(ctx)
+			if err != nil {
+				return err
+			}
+			defer replacement.Close()
+			history = h.NewHistoryServiceClient(replacement)
+		}
+		for _, change := range []func(*request){nil, nil, func(req *request) { req.ParentExecution.RunId = "" }} {
+			if err := reject(change, codes.NotFound, absent); err != nil {
+				return err
+			}
+		}
+		if err := unchanged(before, ""); err != nil {
+			return err
+		}
+		if err := verifyChildHistory(ctx, env, parent); err != nil {
+			return err
+		}
+		fmt.Printf("phase=%d parent=%s child=%s initiated=%d started=%d retries=3 version=%d next=%d\n", phase, parent.GetRunID(), child.GetRunID(), pending.InitiatedEventId, pending.StartedEventId, before.version, before.next)
+	}
+	if err := env.Client.SignalWorkflow(ctx, parent.GetID(), parent.GetRunID(), finishSignal, "close"); err != nil {
+		return err
+	}
+	if err := wantResult(ctx, parent, "hello"); err != nil {
+		return err
+	}
+	if err := reject(nil, codes.NotFound, "workflow execution already completed"); err != nil {
+		return err
+	}
+	return verifyChildHistory(ctx, env, parent)
+}

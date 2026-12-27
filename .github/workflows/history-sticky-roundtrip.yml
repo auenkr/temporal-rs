@@ -1,0 +1,12 @@
+name: History sticky round trip
+on:
+  push:
+    branches: [t3/history-sticky-roundtrip]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_sticky_roundtrip

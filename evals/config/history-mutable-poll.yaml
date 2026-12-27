@@ -1,0 +1,4 @@
+history.longPollExpirationInterval:
+  - value: 4s
+history.transferProcessorUpdateAckInterval:
+  - value: 10s

@@ -1,0 +1,12 @@
+name: History verify child completion
+on:
+  push:
+    branches: [t3/history-verify-child]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_verify_child

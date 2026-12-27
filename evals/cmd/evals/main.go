@@ -300,6 +300,33 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_close" {
 		selected = []scenarios.Scenario{scenarios.HistoryClose(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_mutable_poll" {
+		selected = []scenarios.Scenario{scenarios.HistoryMutablePoll}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_sticky_reset" {
+		selected = []scenarios.Scenario{scenarios.HistoryStickyReset}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_sticky_loss" {
+		selected = []scenarios.Scenario{scenarios.HistoryStickyLoss}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_sticky_roundtrip" {
+		selected = []scenarios.Scenario{scenarios.HistoryStickyRoundtrip}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_task_refresh" {
+		selected = []scenarios.Scenario{scenarios.HistoryTaskRefresh}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_verify_child" {
+		selected = []scenarios.Scenario{scenarios.HistoryVerifyChild}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_task_validity" {
+		selected = []scenarios.Scenario{scenarios.HistoryTaskValidity}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_completion_order" {
+		selected = []scenarios.Scenario{scenarios.HistoryCompletionOrder}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_record_child" {
+		selected = []scenarios.Scenario{scenarios.HistoryRecordChild}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_info" {
 		selected = []scenarios.Scenario{{Name: "frontend_info", Once: true, Run: frontendInfo}}
 	}

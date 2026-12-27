@@ -1,0 +1,12 @@
+name: History task refresh and verification
+on:
+  push:
+    branches: [t3/history-admin-task-refresh]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_task_refresh
