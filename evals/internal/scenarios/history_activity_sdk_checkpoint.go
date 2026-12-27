@@ -16,12 +16,21 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/server/common"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 var HistoryActivitySDKCheckpoint = Scenario{Name: "history_activity_sdk_checkpoint", Once: true, Run: runSDKCheckpoint}
 
+var HistoryActivitySDKCheckpointClear = Scenario{Name: "history_activity_sdk_checkpoint_clear", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return runCheckpointReset(ctx, env, true)
+}}
+
 func runSDKCheckpoint(ctx context.Context, env *Env) error {
+	return runCheckpointReset(ctx, env, false)
+}
+
+func runCheckpointReset(ctx context.Context, env *Env, clear bool) error {
 	api := env.Client.WorkflowService()
 	ns, err := api.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
@@ -51,7 +60,7 @@ func runSDKCheckpoint(ctx context.Context, env *Env) error {
 	}
 	fmt.Println("sdk checkpoint stopped=original pending=2")
 	if _, err := api.ResetActivity(ctx, &ws.ResetActivityRequest{
-		Namespace: env.Namespace, Execution: probe.execution(probe.runID), KeepPaused: true, Identity: "checkpoint",
+		Namespace: env.Namespace, Execution: probe.execution(probe.runID), KeepPaused: true, ResetHeartbeat: clear, Identity: "checkpoint",
 		Activity: &ws.ResetActivityRequest_Id{Id: "a"},
 	}); err != nil {
 		return err
@@ -59,13 +68,41 @@ func runSDKCheckpoint(ctx context.Context, env *Env) error {
 	if err := probe.checkCheckpoint(ctx, "original", 1, true); err != nil {
 		return err
 	}
+	paused, err := probe.persistedActivity(ctx)
+	if err != nil {
+		return err
+	}
+	if !paused.GetActivityReset() || paused.GetResetHeartbeats() != clear {
+		return fmt.Errorf("unexpected paused reset flags: %v", paused)
+	}
 	if err := probe.unpause(ctx, false); err != nil {
 		return err
 	}
-	if err := probe.checkpointWriter(ctx, "original", "replacement"); err != nil {
+	ready, err := probe.persistedActivity(ctx)
+	if err != nil {
 		return err
 	}
-	fmt.Println("sdk checkpoint stopped=replacement inherited=original pending=2")
+	if ready.GetAttempt() != 1 || ready.GetPaused() || ready.GetStartedEventId() != common.EmptyEventID || ready.GetActivityReset() || ready.GetResetHeartbeats() {
+		return fmt.Errorf("reset not consumed before replacement: %v", ready)
+	}
+	inherited := "original"
+	if clear {
+		if ready.GetLastHeartbeatDetails() != nil || ready.GetLastHeartbeatUpdateTime() != nil {
+			return fmt.Errorf("reset left heartbeat details or timestamp: %v", ready)
+		}
+		inherited = ""
+		fmt.Println("sdk checkpoint paused=original clear-requested=true rescheduled=empty")
+	} else if !proto.Equal(paused.GetLastHeartbeatDetails(), ready.GetLastHeartbeatDetails()) || !proto.Equal(paused.GetLastHeartbeatUpdateTime(), ready.GetLastHeartbeatUpdateTime()) {
+		return fmt.Errorf("rescheduling changed retained checkpoint")
+	}
+	if err := probe.checkpointWriter(ctx, inherited, "replacement"); err != nil {
+		return err
+	}
+	if clear {
+		fmt.Println("sdk checkpoint stopped=replacement inherited=none pending=2")
+	} else {
+		fmt.Println("sdk checkpoint stopped=replacement inherited=original pending=2")
+	}
 	if err := probe.swapHistory(ctx, "go"); err != nil {
 		return err
 	}
@@ -113,7 +150,10 @@ func (probe pausedRetry) checkpointWriter(ctx context.Context, previous, next st
 	release := make(chan struct{})
 	writer.RegisterActivityWithOptions(func(activityCtx context.Context) error {
 		var inherited string
-		if activity.HasHeartbeatDetails(activityCtx) {
+		if activity.HasHeartbeatDetails(activityCtx) != (previous != "") {
+			return fmt.Errorf("unexpected SDK heartbeat presence for %s", next)
+		}
+		if previous != "" {
 			if err := activity.GetHeartbeatDetails(activityCtx, &inherited); err != nil {
 				return err
 			}

@@ -1,7 +1,7 @@
-name: History SDK activity checkpoint handoff
+name: History SDK activity checkpoint clearing
 on:
   push:
-    branches: [t3/history-activity-sdk-checkpoint]
+    branches: [t3/history-activity-sdk-checkpoint-clear]
 permissions:
   contents: read
 jobs:
@@ -51,13 +51,13 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
-      - name: Verify stopped SDK worker checkpoint continuity through reset and retry
+      - name: Verify paused reset clears only the original SDK checkpoint
         working-directory: evals
-        run: bash scripts/history-activity-failure-limits.sh sdk_checkpoint
+        run: bash scripts/history-activity-failure-limits.sh sdk_checkpoint_clear
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-sdk-checkpoint
+          name: history-activity-sdk-checkpoint-clear
           path: |
             results/revision.txt
             results/*/config.yaml
