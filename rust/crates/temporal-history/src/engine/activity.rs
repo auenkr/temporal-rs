@@ -355,6 +355,13 @@ impl WorkflowApi {
             .activity_lease(&shard, &mut token, &req.namespace_id)
             .await?;
         let state = lease.state().expect("loaded");
+        if token.scheduled_event_id >= state.next_event_id()
+            && state.pending().activity(token.scheduled_event_id).is_none()
+        {
+            return Err(
+                ServiceError::unknown("cached mutable state could potentially be stale").into(),
+            );
+        }
         let ai = super::activity_failure::find(state, &token)?;
         let attributes = ActivityTaskCompletedEventAttributes {
             scheduled_event_id: ai.scheduled_event_id,

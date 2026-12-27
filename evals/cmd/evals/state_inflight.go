@@ -32,7 +32,7 @@ func openTaskMatches(state *pb.WorkflowMutableState, kind string) bool {
 	return false
 }
 
-func openSnapshotTask(ctx context.Context, client wf.WorkflowServiceClient, name, ns, kind string) (*common.WorkflowExecution, *history.History, func() error, error) {
+func openSnapshotTask(ctx context.Context, client, destination wf.WorkflowServiceClient, name, ns, kind string) (*common.WorkflowExecution, *history.History, func() error, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	req.WorkflowExecutionTimeout = durationpb.New(5 * time.Minute)
@@ -53,18 +53,18 @@ func openSnapshotTask(ctx context.Context, client wf.WorkflowServiceClient, name
 	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
 		return nil, nil, nil, fmt.Errorf("poll source workflow task: %v", err)
 	}
-	respond := func(action *command.Command) error {
-		_, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: "snapshot-worker", Commands: []*command.Command{action}})
+	respond := func(receiver wf.WorkflowServiceClient, action *command.Command) error {
+		_, err := receiver.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: "snapshot-worker", Commands: []*command.Command{action}})
 		return err
 	}
 	complete := func() error {
-		return respond(&command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+		return respond(destination, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
 			CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{},
 		}})
 	}
 	want := enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
 	if kind == "activity" {
-		err := respond(&command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{
+		err := respond(client, &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{
 			ScheduleActivityTaskCommandAttributes: &command.ScheduleActivityTaskCommandAttributes{
 				ActivityId: "inflight", ActivityType: &common.ActivityType{Name: "snapshot"}, TaskQueue: req.TaskQueue, StartToCloseTimeout: durationpb.New(3 * time.Minute),
 			},
@@ -77,16 +77,16 @@ func openSnapshotTask(ctx context.Context, client wf.WorkflowServiceClient, name
 			return nil, nil, nil, fmt.Errorf("poll source activity: %v", err)
 		}
 		complete = func() error {
-			_, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: "snapshot-worker"})
+			_, err := destination.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: activity.TaskToken, Identity: "snapshot-worker"})
 			return err
 		}
 		want = enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
 	}
 	finish := func() error {
 		if err := complete(); err != nil {
-			return fmt.Errorf("original %s token after takeover: %w", kind, err)
+			return err
 		}
-		stored, err := fullLocalHistory(ctx, client, name, run)
+		stored, err := fullLocalHistory(ctx, destination, name, run)
 		if err != nil {
 			return err
 		}

@@ -2,7 +2,7 @@ name: History snapshot backfill
 on:
   workflow_call:
   push:
-    branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains, t3/history-state-successors, t3/history-state-multihop, t3/history-state-orders, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-state-safety, wip/m2-history-safety, t3/history-state-running, wip/m2-history-running, t3/history-state-commit, wip/m2-history-commit, t3/history-state-open, wip/m2-join-coverage, t3/history-state-inflight, wip/m2-delayed-guards]
+    branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains, t3/history-state-successors, t3/history-state-multihop, t3/history-state-orders, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-state-safety, wip/m2-history-safety, t3/history-state-running, wip/m2-history-running, t3/history-state-commit, wip/m2-history-commit, t3/history-state-open, wip/m2-join-coverage, t3/history-state-inflight, wip/m2-delayed-guards, t3/history-state-tokens, wip/m2-token-guards]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
 permissions:
@@ -13,6 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, receiver]
+        token_case: [baseline, restart, promote]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -33,6 +34,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: state_backfill
+      SNAPSHOT_TOKEN_CASE: ${{ matrix.token_case }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       HISTORY_BACKFILL: 'true'
       RESTORE_RUST_PEERS: ${{ matrix.peers }}

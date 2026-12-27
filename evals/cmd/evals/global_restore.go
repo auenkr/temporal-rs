@@ -248,6 +248,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" {
 		isolateHistory = true
 	}
+	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
+		isolateHistory = true
+	}
 	if offset != 0 && (os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
 		isolateHistory = true
 	}
