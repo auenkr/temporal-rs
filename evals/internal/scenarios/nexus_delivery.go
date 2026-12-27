@@ -19,7 +19,7 @@ import (
 )
 
 type deliveredOperation struct {
-	at time.Time
+	at      time.Time
 	path    string
 	headers http.Header
 	body    []byte
@@ -125,8 +125,10 @@ func (d *deliveryReceiver) verify(ctx context.Context, cases map[enumspb.NexusOp
 			}
 			seen[state]++
 			if !d.retryDue.IsZero() {
-				if seen[state]==1 && !delivery.at.Before(d.retryDue) || seen[state]==2 && delivery.at.Before(d.retryDue) { return fmt.Errorf("attempt %d at %s violates retry deadline %s",seen[state],delivery.at,d.retryDue) }
-				fmt.Printf("callback attempt=%d received=%s due=%s\n",seen[state],delivery.at.UTC(),d.retryDue)
+				if seen[state] == 1 && !delivery.at.Before(d.retryDue) || seen[state] == 2 && delivery.at.Before(d.retryDue) {
+					return fmt.Errorf("attempt %d at %s violates retry deadline %s", seen[state], delivery.at, d.retryDue)
+				}
+				fmt.Printf("callback attempt=%d received=%s due=%s\n", seen[state], delivery.at.UTC(), d.retryDue)
 			}
 			fmt.Printf("standalone delivery %s attempt %d\n", state, seen[state])
 			if seen[state] > deliveryAttempts(state) {
