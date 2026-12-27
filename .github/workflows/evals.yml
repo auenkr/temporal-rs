@@ -339,6 +339,7 @@ jobs:
       - name: Check drain formatting
         if: inputs.scenario == 'scheduler_to_workflow_drain'
         run: |
+          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/background,workflow/mutable_state/{chain,close,start}}.rs
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/{callback,nexus_completion,scheduler},workflow/mutable_state/{scheduler,chasm,callbacks/mutation}}.rs rust/crates/temporal-server/src/services/history/transfer.rs rust/crates/temporal-chasm/src/scheduler/completion.rs
       - name: Check reverse migration formatting
         if: inputs.scenario == 'scheduler_to_workflow' || inputs.scenario == 'scheduler_to_workflow_cross' || inputs.scenario == 'scheduler_to_workflow_active' || inputs.scenario == 'scheduler_to_workflow_drain'

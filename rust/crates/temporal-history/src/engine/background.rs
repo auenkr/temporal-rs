@@ -67,6 +67,9 @@ impl WorkflowApi {
                     return lease.release();
                 }
                 state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+                if state.execution_info().attempt > 1 {
+                    state.prepare_callback_workflow_task()?;
+                }
                 true
             }
             TaskKind::WorkflowTaskTimeout(_) => apply_timeout(state, task)?,
