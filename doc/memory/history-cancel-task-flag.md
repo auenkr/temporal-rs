@@ -17,3 +17,8 @@ zero disabled / one enabled WorkerCommands task. Check destination, identity,
 positive task ID and exact polled token. Compare four normalized observations.
 This measures task generation, not receipt, retries, live flag reload or
 standby behavior. Source mismatch identified; Actions evidence pending.
+
+Run 52067993491 job 160996004432 failed at compilation before either lane.
+The exported SetupNamespace takes three arguments; only its private helper
+accepts the worker toggle. Use the exported wrapper; the SDK worker polls a
+different queue from each raw UUID queue. Assertions and Rust are unchanged.

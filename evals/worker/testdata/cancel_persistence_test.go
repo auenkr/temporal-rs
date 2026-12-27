@@ -68,7 +68,7 @@ FOR EACH ROW WHEN (NEW.category_id = 7) EXECUTE FUNCTION eval_capture_cancel();`
 	}
 	for _, enabled := range []bool{false, true} {
 		name := fmt.Sprintf("cancel-flag-%t", enabled)
-		env, err := scenarios.SetupNamespace(ctx, servers, name, false)
+		env, err := scenarios.SetupNamespace(ctx, servers, name)
 		if err != nil {
 			t.Fatal(err)
 		}
