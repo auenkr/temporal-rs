@@ -122,6 +122,11 @@ func run(label string, impl map[string]string, logs string, iterations int, isol
 
 func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
+	if os.Getenv("HISTORY_TRACE") == "true" {
+		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", impl["history"])); err != nil {
+			return err
+		}
+	}
 	serverEnv, err := serverEnvironment()
 	if err != nil {
 		return err
@@ -514,6 +519,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		// Publish the window atomically to concurrent Matching clients, including restarted peers.
 		dir := os.Getenv("MATCHING_TRACE_DIR")
+		historyDir := os.Getenv("HISTORY_PEERS")
+		if historyDir != "" && !strings.HasPrefix(scenario.Name, "restart_") && scenario.Name != "lose_frontend_while_polling" {
+			dir = historyDir
+			if err := historyPeerProof(ctx, dir, scenario.Name, impl["history"], "before", c.PIDs()); err != nil {
+				return err
+			}
+		}
 		window := filepath.Join(dir, "window")
 		if dir != "" {
 			if err := os.WriteFile(window+".tmp", []byte(scenario.Name), 0600); err != nil {
@@ -527,6 +539,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if dir != "" {
 			if err := os.Remove(window); err != nil {
 				return err
+			}
+			if historyDir != "" {
+				if err := historyPeerProof(ctx, dir, scenario.Name, impl["history"], "after", c.PIDs()); err != nil {
+					return err
+				}
 			}
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)

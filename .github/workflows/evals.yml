@@ -5,6 +5,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      history_trace:
+        description: Trace stable Go peer calls in all with only History swapped
+        type: boolean
+        default: false
       matching_sdk_repoll:
         description: Measure SDK polls through traced matching_eviction
         type: boolean
@@ -154,6 +158,7 @@ jobs:
       RUST_SDK_CLIENT: ${{ github.workspace }}/rust/target/release/examples/official_sdk
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
+      HISTORY_TRACE: ${{ inputs.history_trace }}
       ITERATIONS: ${{ inputs.iterations || '10' }}
       MATCHING_SHUTDOWN_CONTROL: ${{ inputs.matching_shutdown_control || 'false' }}
       MATCHING_SDK_REPOLL: ${{ inputs.matching_sdk_repoll || 'false' }}
@@ -202,6 +207,11 @@ jobs:
           if [[ "$EVALS_SCENARIO" == frontend_start ]]; then
             python3 ../evals/scripts/frontend-start-overlay.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/frontend-start.json")
+          fi
+          if [[ "$HISTORY_TRACE" == true ]]; then
+            [[ "$EVALS_SCENARIO" == all && "${{ inputs.matching_trace }}" != true ]]
+            python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/history.json")
           fi
           go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -357,11 +367,11 @@ jobs:
           (cd ../rust && cargo build --release --locked -p temporal-server --features worker-batch)
           bash scripts/production-matrix.sh application-worker
       - name: Build the isolated namespace Worker after checking production guards
-        if: ${{ success() && !inputs.matching_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
+        if: ${{ success() && !inputs.matching_trace && !inputs.history_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: rust
         run: cargo build --release --locked -p temporal-server --features worker-batch
       - name: Compare isolated Rust Worker against all eight Go Worker controls
-        if: ${{ success() && !inputs.matching_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
+        if: ${{ success() && !inputs.matching_trace && !inputs.history_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: evals
         shell: bash
         run: |

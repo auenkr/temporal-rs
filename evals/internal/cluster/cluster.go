@@ -148,6 +148,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && service != "history" && impl == Go {
+		cmd.Env = append(append([]string{}, cmd.Env...), "HISTORY_PEERS="+dir, "HISTORY_CALLER="+service)
+	}
 	if dir := os.Getenv("MATCHING_TRACE_DIR"); dir != "" && service == "matching" && os.Getenv("EVALS_SCENARIO") == "matching_hosts" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "MATCHING_RECEIPTS="+dir)
 	}
