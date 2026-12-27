@@ -1818,3 +1818,29 @@ closed root and one original running legacy run, and created zero targets.
 This is one paired iteration. The test polls database state for asynchronous
 completion and does not retry a failed migration request. The production
 change is isolated by `git diff 466f4766a..120c65bcf -- rust/`.
+
+### Cross-implementation recovery at the V1 commit boundary
+
+Actions run [52113749929](https://github.com/auenkr/temporal-rs/actions/runs/52113749929)
+passed `scheduler_to_workflow_cross` at c589f58587a08780a1c9e734920f76d2e49b169b.
+The matrix labels describe the starting owner. The baseline started pinned Go
+6f1263af4e13f70502187053004d4680d582e043 and recovered on Rust. The Rust
+History candidate recovered on pinned Go. Frontend, Matching and Worker
+stayed Go. Both History executables were checked against `/proc/PID/exe`.
+
+| History | PID change | CHASM run | Single retained V1 run |
+| --- | --- | --- | --- |
+| Go → Rust | 32295 → 32386 | 01a2b7b1aa237e5ba02c7953747c9571 | 01a2b7b1aab070d3aa7392fbbceb6e1d |
+| Rust → Go | 32791 → 32883 | c811c8a3dc6b45f69472c21fb9147464 | f96dedaa8c2e4378baeb8a53bee5ae6c |
+
+Each disposable database used the same close barrier as the same-owner
+control. An independent read saw the committed V1 execution and pending
+paused source before the kill. The pending root survived rollback unchanged.
+The opposite implementation cleared the marker and closed that source before
+any replay. The one explicit replay returned FailedPrecondition `schedule closed`
+and left the closed root unchanged. Each database retained exactly one running
+current V1 execution with its original run ID and zero target executions.
+
+One iteration per direction covers an idle paused schedule at this boundary.
+It does not count transport attempts or establish active schedule execution.
+The fixture kept the original deadlines and made no production changes.
