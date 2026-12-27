@@ -1,5 +1,11 @@
 # Live History discovery during import takeover
 
+## Default budget comparison (pending Actions)
+
+`DISCOVER_IMPORT=true DEFAULT_IMPORT=true` adds a separate window in every direction. Expect each pinned Go client to exhaust two direct attempts at 7234 with Unavailable, without static ownership redirects. Before one explicit replay per client, require the original resolver to see only 7334, the shard range to advance, the insert lock to disappear, no published state, identical staged history and the original token and deadline. Unavailable alone does not prove rollback. Require one survivor call each, one empty success and one duplicate, stable durable state through duplicate replay and exact cold nodes `[1 3 4 5]`. This does not change production retries or exercise a Rust caller.
+
+## Extended budget control
+
 Actions 52148546403 passed the complete History import matrix at 28ea5fb7b4b21644a37c55ec3e814a664877655a (base bcdd773a3). `DISCOVER_IMPORT=true` reuses the automatic in-flight finalization case, not a separate import implementation.
 
 | Owner → survivor | Job | Winning caller | Recovery |

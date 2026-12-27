@@ -629,8 +629,13 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						}
 						t.Log("both retries outstanding on survivor with uncommitted insert")
 					}
+					expectedCalls := 0
 					if defaults {
 						want := []string{"127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable", "127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable"}
+						if discover {
+							want = []string{"127.0.0.1:7234/Unavailable", "127.0.0.1:7234/Unavailable"}
+						}
+						expectedCalls = len(want) + 1
 						for range 2 {
 							r := <-results
 							trace := routes[r.caller].trace
@@ -639,8 +644,11 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 								t.Fatal("expected production policy exhaustion before application retry")
 							}
 						}
+						if discover {
+							assertDiscovery(t, discovery, shardID, 1, "127.0.0.1:7334")
+						}
 						verify("0|4")
-						if sql(overlap) != "0" || sql(state) != staged || !bytes.Equal(request.Token, original) {
+						if attempt.Err() != nil || sql(overlap) != "0" || sql(state) != staged || !bytes.Equal(request.Token, original) {
 							t.Fatal("unexpected durable state after default policy exhaustion")
 						}
 						t.Logf("default exhausted, transfer complete, SQL 0|4 staged=%s", staged)
@@ -665,7 +673,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						r := <-results
 						if automatic {
 							routes[r.caller].verify(t, r.caller, status.Code(r.err))
-							if defaults && len(routes[r.caller].trace) != 5 {
+							if defaults && len(routes[r.caller].trace) != expectedCalls {
 								t.Fatal("expected exactly one survivor call per explicit retry")
 							}
 						}
@@ -688,7 +696,9 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						if attempt.Err() != nil || !bytes.Equal(request.Token, original) {
 							t.Fatal("automatic recovery exceeded budget or changed token")
 						}
-						if defaults {
+						if defaults && discover {
+							t.Logf("live discovery default exhaustion then explicit retry single commit in %s", time.Since(started))
+						} else if defaults {
 							t.Logf("default exhaustion then explicit retry single commit in %s", time.Since(started))
 						} else {
 							t.Logf("automatic recovery single commit in %s", time.Since(started))
