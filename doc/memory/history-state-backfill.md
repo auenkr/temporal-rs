@@ -74,3 +74,35 @@ including result or failure details, after both deliveries and again after
 Go took over standby History. No support is inferred for longer task chains,
 alternative batching, completed/failed forks, retries with a successor,
 activities, signals, children or other unsupported snapshot shapes.
+
+## Repeated task chains
+
+`t3/history-state-task-chains` extends `d4cbf94d4`. Paired Actions
+`52068844755` passed 2/2 on formatted `bbbc9233b4d111b7f65516a4533cfa79ad8c7d66`
+(Go job 160998740315, only standby Rust History job 160998740671).
+Implementation and controls `673140f71`, Actions formatting `a5c7e787b`,
+then the paired workflow trigger and focused test. The same gated,
+one-batch-per-page fixture above was used. No import path changes.
+
+The receiver no longer enumerates accepted task counts. A start and schedule
+batch must be followed by a singleton task start and a batch containing the
+linked task completion and either a schedule or the declared terminal event.
+Only a schedule permits another cycle. Check consecutive IDs, versions,
+typed attributes, backreferences and the exclusive end before publishing.
+The earlier three-event termination path remains separate. A 64-task Rust
+test passed in the paired job, checking bad links, premature close, missing
+or empty batches, wrong close status, successor and events after closure.
+
+Both implementations received completed and failed roots with 1, 2, 3, 7
+and 17 workflow tasks (5, 8, 11, 23 and 53 events). Each root was missing
+before the first delivery. Retry made no additional Admin fetch. After the
+Go takeover the fixture verified each root, delivered its snapshot again,
+required no refetch, and reread SQL and local events. The 53-event runs
+kept their original destination branch IDs and 1|1|1 execution, current and
+tree counts. Results and application failure details matched Go. Prior
+interrupted fetch and divergent termination controls also passed.
+
+These are single-version, nonfork completed/failed roots. Arbitrary batch
+boundaries, signals, activities, task timeouts, child runs, successor chains
+and completed/failed forks remain outside the verified grammar. A successful
+17-task live test is not a throughput or maximum-history-size claim.
