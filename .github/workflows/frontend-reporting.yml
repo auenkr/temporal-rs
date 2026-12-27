@@ -78,9 +78,10 @@ jobs:
             jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_reporting"]' "$RESULTS/$label.json"
             grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
             sort -u "$FRONTEND_TRACE_DIR/calls.tsv" > "$FRONTEND_TRACE_DIR/statuses.tsv"
-            for rpc in CreateWorkerDeployment ListWorkerDeployments UpdateWorkerVersioningRules GetWorkerTaskReachability DescribeSchedule ListScheduleMatchingTimes RecordWorkerHeartbeat CountWorkers ListWorkers DescribeWorker; do
+            for rpc in CreateWorkerDeployment ListWorkerDeployments UpdateWorkerVersioningRules GetWorkerTaskReachability DescribeSchedule ListScheduleMatchingTimes RecordWorkerHeartbeat CountWorkers ListWorkers DescribeWorker PollWorkflowTaskQueue PollActivityTaskQueue PollNexusTaskQueue; do
               grep -Fx $'frontend_reporting\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/statuses.tsv"
             done
+            grep -Fx $'frontend_reporting\t/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue\tCanceled' "$FRONTEND_TRACE_DIR/statuses.tsv"
             test "$(wc -l < "$FRONTEND_TRACE_DIR/proof.tsv")" -eq 2
           done
           ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/rust_frontend.json"
