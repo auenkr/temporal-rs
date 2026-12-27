@@ -2,7 +2,7 @@ name: History snapshot backfill
 on:
   workflow_call:
   push:
-    branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains, t3/history-state-successors, t3/history-state-multihop, t3/history-state-orders, t3/history-state-safety, t3/history-state-running, t3/history-state-commit, t3/history-state-open]
+    branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains, t3/history-state-successors, t3/history-state-multihop, t3/history-state-orders, t3/history-state-safety, t3/history-state-running, t3/history-state-commit, t3/history-state-open, t3/history-state-inflight]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
 permissions:
