@@ -1,7 +1,7 @@
 name: Reverse drain run timeout
 on:
   push:
-    branches: [t3/history-scheduler-timeout-drain]
+    branches: [t3/history-scheduler-timeout-candidate]
 permissions:
   contents: read
   actions: read
