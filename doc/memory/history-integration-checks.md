@@ -233,3 +233,9 @@ passed on their first dispatch.
   start. Both returned FailedPrecondition with schedule closed on
   replay. Coverage is limited to idle paused schedules. The separate
   active buffered follow-up is outside this revision.
+
+### Pending Nexus callback cancellation on combined History
+
+Merged `aa6b6909e` into `e71ff73cc` at `36a6456dea4591911e8eeaa9c53db05bc8c5ac83` on `wip/m2-nexus-cancel`. The only conflict was the Evals scenario list. Kept all existing selectors and added `nexus_cancel_pending`. No service code changed.
+
+Actions Evals `52127001666` passed one iteration across Go → Go, Rust → Go, Rust → Rust and Go → Rust. Each pair rejected current and explicit run cancellation before and after replacement with `FailedPrecondition` and `operation already completed`. All 16 probes preserved the execution row and retry timer. Each pair recorded versions 3 → 5 → 7, two requests including one successful retry, zero duplicates and stable Go reload. Strict Frontend tracing confirmed two baseline and six Rust-swap reads. Delayed History membership and global failover `52126984855` also passed. This covers completed operations during callback backoff only. The original isolated run is `52114748940`.
