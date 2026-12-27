@@ -227,7 +227,11 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         grpc_health: Box::new(move || {
             let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());
             Box::pin(async move {
-                let response = client.check(tonic_health::pb::HealthCheckRequest { service: GO_HEALTH.into() }).await?;
+                let response = client
+                    .check(tonic_health::pb::HealthCheckRequest {
+                        service: GO_HEALTH.into(),
+                    })
+                    .await?;
                 Ok(response.into_inner().status().as_str_name())
             })
         }),

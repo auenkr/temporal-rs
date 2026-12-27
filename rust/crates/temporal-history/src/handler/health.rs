@@ -196,18 +196,32 @@ impl DeepHealth {
         }
         result
     }
-    pub(super) fn check(&self, status: Result<&str,Status>) -> DeepHealthCheckResponse {
+    pub(super) fn check(&self, status: Result<&str, Status>) -> DeepHealthCheckResponse {
         let cfg = &self.config;
         let status = match status {
             Ok(status) => status,
             Err(err) => {
-                defs::HISTORY_HOST_HEALTH_GAUGE.with(&self.metrics).record(f64::from(DOWN));
-                return summarize(vec![HealthCheck { check_type: "grpc_health".into(), state: DOWN,
-                    message: format!("gRPC health check failed: rpc error: code = {:?} desc = {}", err.code(), err.message()),
-                    enforced: true, ..Default::default() }]);
+                defs::HISTORY_HOST_HEALTH_GAUGE
+                    .with(&self.metrics)
+                    .record(f64::from(DOWN));
+                return summarize(vec![HealthCheck {
+                    check_type: "grpc_health".into(),
+                    state: DOWN,
+                    message: format!(
+                        "gRPC health check failed: rpc error: code = {:?} desc = {}",
+                        err.code(),
+                        err.message()
+                    ),
+                    enforced: true,
+                    ..Default::default()
+                }]);
             }
         };
-        let initializing=self.started.elapsed()<keys::HEALTH_HISTORY_INITIALIZATION_TIME.get(cfg).get().to_std();
+        let initializing = self.started.elapsed()
+            < keys::HEALTH_HISTORY_INITIALIZATION_TIME
+                .get(cfg)
+                .get()
+                .to_std();
         let mut checks = vec![HealthCheck {
             check_type: "grpc_health".into(),
             state: match status {
@@ -385,11 +399,17 @@ mod tests {
     fn initialization_suppresses_status_but_not_probe_failure() {
         let mut h = DeepHealth::new(Collection::noop(), None, Handler::noop());
         assert_eq!(h.check(Ok("NOT_SERVING")).state, UP);
-        let failed=h.check(Err(Status::not_found("unknown service")));
-        assert_eq!((failed.state,failed.unenforced_state,failed.checks.len()),(DOWN,DOWN,1));
+        let failed = h.check(Err(Status::not_found("unknown service")));
+        assert_eq!(
+            (failed.state, failed.unenforced_state, failed.checks.len()),
+            (DOWN, DOWN, 1)
+        );
         h.started -= Duration::from_secs(61);
         assert_eq!(h.check(Ok("NOT_SERVING")).state, DOWN);
-        assert_eq!(h.check(Ok("UNKNOWN")).checks[0].state, HealthState::Unspecified as i32);
+        assert_eq!(
+            h.check(Ok("UNKNOWN")).checks[0].state,
+            HealthState::Unspecified as i32
+        );
     }
     #[tokio::test]
     async fn standard_errors_only() {
