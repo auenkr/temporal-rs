@@ -1,4 +1,4 @@
-//! Limited ALLOW_ALL schedules have no completion callback. Persist a single
+//! Fixed ALLOW_ALL schedules have no completion callback. Persist a single
 //! deterministic start before dispatching it through the History transfer queue.
 use super::{
     generator::{Generate, Generator},
@@ -56,7 +56,7 @@ pub fn period(schedule: &Schedule) -> Option<i64> {
     let duration = interval.interval?;
     let Action::StartWorkflow(target) = schedule.action.as_ref()?.action.as_ref()?;
     if state.paused
-        || !state.limited_actions
+        || (!state.limited_actions && state.remaining_actions != 0)
         || state.remaining_actions < 0
         || duration.nanos != 0
         || !(5..=86400).contains(&duration.seconds)
@@ -86,11 +86,29 @@ pub fn fresh(schedule: &Schedule) -> bool {
         && schedule
             .state
             .as_ref()
-            .is_some_and(|v| v.remaining_actions > 0)
+            .is_some_and(|v| !v.limited_actions || v.remaining_actions > 0)
 }
 
 fn invalid() -> ServiceError {
-    ServiceError::failed_precondition("unsupported limited schedule state")
+    ServiceError::failed_precondition("unsupported fixed interval schedule state")
+}
+
+pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<(), ServiceError> {
+    let s = ctx.data(root)?;
+    if s.closed || s.sentinel || s.workflow_migration.is_some() {
+        return Err(invalid());
+    }
+    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
+    period(schedule).ok_or_else(invalid)?;
+    let i = ctx.data(ctx.component(root, INVOKER)?.ok_or_else(invalid)?)?;
+    if !i.buffered_starts.is_empty()
+        || !i.cancel_workflows.is_empty()
+        || !i.terminate_workflows.is_empty()
+    {
+        return Err(invalid());
+    }
+    ctx.data_mut(root)?.closed = true;
+    Ok(())
 }
 
 // The action count advances only after a durable start acknowledgement.
@@ -126,7 +144,12 @@ pub(super) fn upcoming(
         chrono::DateTime::from_timestamp((now.timestamp().div_euclid(period) + 1) * period, 0)
             .ok_or_else(invalid)?,
     );
-    Ok((0..state.remaining_actions.min(10))
+    let count = if state.limited_actions {
+        state.remaining_actions.min(10)
+    } else {
+        10
+    };
+    Ok((0..count)
         .map(|n| to_proto_timestamp(first + chrono::Duration::seconds(n * period)))
         .collect())
 }
@@ -146,7 +169,7 @@ fn start(
         "{}-{}-{}-{ms}-{ms}",
         strconv::quote(&s.namespace_id),
         strconv::quote(&s.schedule_id),
-        s.info.as_ref().ok_or_else(invalid)?.action_count + 1
+        token(s)?
     );
     let at = Some(to_proto_timestamp(fire));
     Ok(BufferedStart {
@@ -163,6 +186,24 @@ fn start(
         attempt: 1,
         ..Default::default()
     })
+}
+
+// Only consuming a finite budget changes the conflict token in Go.
+fn token(s: &SchedulerState) -> Result<i64, ServiceError> {
+    let state = s
+        .schedule
+        .as_ref()
+        .and_then(|v| v.state.as_ref())
+        .ok_or_else(invalid)?;
+    let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
+    if count < 0 {
+        return Err(invalid());
+    }
+    if state.limited_actions {
+        count.checked_add(1).ok_or_else(invalid)
+    } else {
+        Ok(1)
+    }
 }
 
 pub(super) fn generate(
@@ -182,8 +223,7 @@ pub(super) fn generate(
     }
     let i = ctx.data(inv)?;
     let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
-    if count < 0
-        || s.conflict_token != count.checked_add(1).ok_or_else(invalid)?
+    if s.conflict_token != token(s)?
         || !i.buffered_starts.is_empty()
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
@@ -208,13 +248,15 @@ pub(super) fn generate(
         return Err(invalid());
     }
     let b = start(s, fire)?;
-    let s = ctx.data_mut(root)?;
-    s.conflict_token = s.conflict_token.checked_add(1).ok_or_else(invalid)?;
-    s.schedule
-        .as_mut()
-        .and_then(|v| v.state.as_mut())
-        .ok_or_else(invalid)?
-        .remaining_actions -= 1;
+    if schedule.state.as_ref().ok_or_else(invalid)?.limited_actions {
+        let s = ctx.data_mut(root)?;
+        s.conflict_token = s.conflict_token.checked_add(1).ok_or_else(invalid)?;
+        s.schedule
+            .as_mut()
+            .and_then(|v| v.state.as_mut())
+            .ok_or_else(invalid)?
+            .remaining_actions -= 1;
+    }
     let generator = ctx.data_mut(g)?;
     generator.last_processed_time = b.actual_time;
     generator.future_action_times.clear();
@@ -240,11 +282,14 @@ pub fn request(
         return Err(invalid());
     };
     let fire = next_fire(s, period)?;
+    let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
+    let expected = token(s)?
+        .checked_add(i64::from(limited))
+        .ok_or_else(invalid)?;
     if s.closed
         || s.sentinel
         || s.workflow_migration.is_some()
-        || s.conflict_token < 2
-        || s.info.as_ref().ok_or_else(invalid)?.action_count != s.conflict_token - 2
+        || s.conflict_token != expected
         || s.namespace_id != ctx.execution_key().namespace_id
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()

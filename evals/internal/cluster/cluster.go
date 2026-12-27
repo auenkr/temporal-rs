@@ -479,6 +479,15 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	if err := c.StopService("history"); err != nil {
 		return err
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_unlimited" {
+		// Miss two 15-second ticks with no History process listening.
+		fmt.Printf("History stopped at %s for 31s\n", time.Now().UTC())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(31 * time.Second):
+		}
+	}
 	if err := c.waitFor(ctx, func(ctx context.Context) error {
 		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
 			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})

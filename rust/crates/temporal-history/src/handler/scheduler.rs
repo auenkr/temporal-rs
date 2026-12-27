@@ -174,6 +174,21 @@ impl SchedulerService for HistoryHandler {
         .await?;
         Ok(Response::new(temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::PatchScheduleResponse{frontend_response:Some(Default::default())}))
     }
+    async fn delete_schedule(
+        &self,
+        request: Request<pb::DeleteScheduleRequest>,
+    ) -> Result<Response<pb::DeleteScheduleResponse>, Status> {
+        let req = request.into_inner();
+        let f = req
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
+        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Delete)
+            .await?;
+        Ok(Response::new(pb::DeleteScheduleResponse {
+            frontend_response: Some(Default::default()),
+        }))
+    }
+
     async fn describe_schedule(
         &self,
         request: Request<DescribeScheduleRequest>,

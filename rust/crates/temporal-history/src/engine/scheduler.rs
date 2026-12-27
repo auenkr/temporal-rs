@@ -17,6 +17,7 @@ pub(crate) enum Operation<'a> {
     Trigger(&'a str, i32),
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
+    Delete,
 }
 
 impl WorkflowApi {
@@ -96,6 +97,26 @@ impl WorkflowApi {
                     }
                     return pointer.release();
                 }
+                if let Operation::Delete = op {
+                    if sentinel || !running {
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
+                    }
+                    super::child::require_active(state, shard.as_ref())?;
+                    state.close_schedule(&shard.services().metrics)?;
+                    lease
+                        .persist(
+                            shard.as_ref(),
+                            Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                            TransactionPolicy::Active,
+                            None,
+                            WriteEffects::default(),
+                        )
+                        .await?
+                        .release()?;
+                    return pointer.release();
+                }
                 let repeated = state.has_request_id(&request_id);
                 if let Operation::Describe(response) = op {
                     if sentinel || !running {
@@ -154,7 +175,7 @@ impl WorkflowApi {
                     "scheduler not found for ID: {id}"
                 )));
             }
-            Operation::Describe(_) => {
+            Operation::Describe(_) | Operation::Delete => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
                 )));

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,12 +21,25 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// Use a private queue and a finite action budget for disposable targets.
+// Bound the observation window even for schedules without a finite budget.
 func SchedulerOnce(name string) []Scenario {
 	const period = 15 * time.Second
 	total := 1
 	if name == "scheduler_recurring" {
 		total = 3
+	}
+	unlimited := name == "scheduler_unlimited"
+	if unlimited {
+		total = 4
+	}
+	budget := func(count int) (int64, int64, int) {
+		if unlimited {
+			return 1, 0, 10
+		}
+		return int64(count + 1), int64(total - count), total - count
+	}
+	byTime := func(a, b *schedulepb.ScheduleActionResult) int {
+		return a.GetScheduleTime().AsTime().Compare(b.GetScheduleTime().AsTime())
 	}
 	id := "once-" + uuid.NewString()
 	var ns, run string
@@ -41,9 +55,12 @@ func SchedulerOnce(name string) []Scenario {
 		if err != nil {
 			return err
 		}
-		if scheduleRun != run || s.GetConflictToken() != int64(count+1) || s.GetSchedule().GetState().GetPaused() || s.GetSchedule().GetState().GetRemainingActions() != int64(total-count) || s.GetInfo().GetActionCount() != int64(count) || len(s.GetInfo().GetRecentActions()) != count {
+		token, remaining, _ := budget(count)
+		state := s.GetSchedule().GetState()
+		if scheduleRun != run || s.GetConflictToken() != token || state.GetPaused() || state.GetLimitedActions() == unlimited || state.GetRemainingActions() != remaining || s.GetInfo().GetActionCount() != int64(count) || len(s.GetInfo().GetRecentActions()) != count {
 			return fmt.Errorf("waiting for %d recorded actions %s %v", count, scheduleRun, s)
 		}
+		slices.SortFunc(s.Info.RecentActions, byTime)
 		for j, a := range s.Info.RecentActions {
 			at := fire.Add(time.Duration(j) * period)
 			rid := a.GetStartWorkflowResult().GetRunId()
@@ -69,10 +86,11 @@ func SchedulerOnce(name string) []Scenario {
 		if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < 10*time.Second {
 			time.Sleep(wait + 100*time.Millisecond)
 		}
+		_, remaining, future := budget(0)
 		request = &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: &schedulepb.Schedule{
 			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
-			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: int64(total)},
+			State:    &schedulepb.ScheduleState{LimitedActions: !unlimited, RemainingActions: remaining},
 			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "once"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, Input: input}}},
 		}}
 		created, err := c.CreateSchedule(ctx, request)
@@ -83,7 +101,7 @@ func SchedulerOnce(name string) []Scenario {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(created.ConflictToken, []byte{1, 0, 0, 0, 0, 0, 0, 0}) || !bytes.Equal(d.ConflictToken, created.ConflictToken) || len(d.GetInfo().GetFutureActionTimes()) != total || !proto.Equal(d.GetSchedule().GetState(), request.Schedule.State) {
+		if !bytes.Equal(created.ConflictToken, []byte{1, 0, 0, 0, 0, 0, 0, 0}) || !bytes.Equal(d.ConflictToken, created.ConflictToken) || len(d.GetInfo().GetFutureActionTimes()) != future || !proto.Equal(d.GetSchedule().GetState(), request.Schedule.State) {
 			return fmt.Errorf("before fire: %v", d)
 		}
 		fire = d.Info.CreateTime.AsTime().Truncate(period).Add(period)
@@ -99,6 +117,9 @@ func SchedulerOnce(name string) []Scenario {
 		restartBefore = fire
 		if total > 1 {
 			restartBefore = fire.Add(period)
+			if unlimited {
+				restartBefore = fire.Add(3 * period)
+			}
 			return eventually(ctx, 30*time.Second, func() error { return recorded(ctx, 1) })
 		}
 		return nil
@@ -123,6 +144,21 @@ func SchedulerOnce(name string) []Scenario {
 		return nil
 	}
 	verify := func(ctx context.Context, env *Env) error {
+		deleted := false
+		cleanup := func(ctx context.Context) error {
+			_, err := env.Client.WorkflowService().DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{Namespace: env.Namespace, ScheduleId: id})
+			deleted = err == nil
+			return err
+		}
+		if unlimited {
+			defer func() {
+				if !deleted {
+					stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					fmt.Printf("fallback cleanup %v\n", cleanup(stop))
+				}
+			}()
+		}
 		if request == nil || run == "" || !time.Now().Before(restartBefore) {
 			return fmt.Errorf("replacement missed next boundary %v", restartBefore)
 		}
@@ -141,6 +177,12 @@ func SchedulerOnce(name string) []Scenario {
 				return err
 			}
 		}
+		if unlimited {
+			if err := eventually(ctx, time.Until(restartBefore), func() error { return recorded(ctx, 3) }); err != nil {
+				return err
+			}
+			fmt.Printf("caught up two missed intervals before %s runs=%v\n", restartBefore, runs[:3])
+		}
 		if err := eventually(ctx, 60*time.Second, func() error { return recorded(ctx, total) }); err != nil {
 			return err
 		}
@@ -155,7 +197,7 @@ func SchedulerOnce(name string) []Scenario {
 			}
 		}
 		// Observe the following boundary before asserting that the limit held.
-		if wait := time.Until(fire.Add(time.Duration(total)*period + time.Second)); wait > 0 {
+		if wait := time.Until(fire.Add(time.Duration(total)*period + time.Second)); !unlimited && wait > 0 {
 			time.Sleep(wait)
 		}
 		d, err := describe(ctx, env)
@@ -163,15 +205,32 @@ func SchedulerOnce(name string) []Scenario {
 			return err
 		}
 		info := d.GetInfo()
-		if !bytes.Equal(d.ConflictToken, []byte{byte(total + 1), 0, 0, 0, 0, 0, 0, 0}) || info.GetActionCount() != int64(total) || len(info.GetFutureActionTimes()) != 0 || len(info.GetRecentActions()) != total || len(info.GetRunningWorkflows()) != 0 || info.GetBufferSize() != 0 || d.GetSchedule().GetState().GetRemainingActions() != 0 || d.GetSchedule().GetState().GetPaused() {
+		token, _, future := budget(total)
+		if !bytes.Equal(d.ConflictToken, []byte{byte(token), 0, 0, 0, 0, 0, 0, 0}) || info.GetActionCount() != int64(total) || len(info.GetFutureActionTimes()) != future || len(info.GetRecentActions()) != total || len(info.GetRunningWorkflows()) != 0 || info.GetBufferSize() != 0 || d.GetSchedule().GetState().GetRemainingActions() != 0 || d.GetSchedule().GetState().GetPaused() || d.GetSchedule().GetState().GetLimitedActions() == unlimited {
 			return fmt.Errorf("after replay %v", d)
 		}
+		slices.SortFunc(info.RecentActions, byTime)
 		for j, a := range info.RecentActions {
 			if a.GetStartWorkflowResult().GetRunId() != runs[j] {
 				return fmt.Errorf("changed run %v", a)
 			}
 		}
-		fmt.Printf("active schedule=%s runs=%v token=%d actions=%d remaining=0\n", run, runs, total+1, total)
+		fmt.Printf("active schedule=%s runs=%v token=%d actions=%d remaining=0\n", run, runs, token, total)
+		if unlimited {
+			for j, at := range info.FutureActionTimes {
+				if !at.AsTime().Equal(fire.Add(time.Duration(total+j) * period)) {
+					return fmt.Errorf("wrong next action %v", at)
+				}
+			}
+			if err := cleanup(ctx); err != nil {
+				return err
+			}
+			time.Sleep(time.Until(fire.Add(time.Duration(total)*period + 2*time.Second)))
+			current, root, err := schedulerRoot(ctx, ns, id, true)
+			if err != nil || current != run || !root.GetClosed() {
+				return fmt.Errorf("cleanup %v %v", root, err)
+			}
+		}
 		return recorded(ctx, total)
 	}
 	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify}}
