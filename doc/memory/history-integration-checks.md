@@ -107,3 +107,21 @@ and retains the running-process guard. The scheduler's 31 second wait
 remains in SwapHistory. WaitForHistoryDial observes a connection from
 the existing Frontend before a single read. Keep raw cursor first-call
 results separate from any Admin reconnection.
+
+Full default stack CI 52081120632 passed b02477f3b including service
+swaps and Worker controls. The combined SDK comparisons 52084671119
+passed 199524fc4.
+
+On 923802c5c job 161057041902 passed including the same three tests
+at 09:26:13 UTC. Snapshot 52087096133, imports 52087096119, archival
+52087096108 and stale heartbeats 52087123122 passed. Raw 52087096209
+artifact 17967675610 contained 60 first calls in each trace and no
+Unavailable first calls. This does not erase the prior refusal.
+
+Nexus 52087126386 used the default ten iterations. Three all-Go rounds
+reported DB 3 to 5 to 7, two requests and zero duplicates. The fourth
+failed the offline retry invariant before a Rust round. The aggregate
+condition alone does not identify which field changed. The separate
+single-iteration control 52089713164 matches the prior strict trace
+budget of two baseline and four candidate reads. It cannot establish
+repeatability.

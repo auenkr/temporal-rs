@@ -108,6 +108,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		fmt.Printf("stored %s branches=%d next=%d transitions=%v\n", run.RunId, len(histories.Histories), state.NextEventId, state.ExecutionInfo.TransitionHistory)
 		wantStatus := enums.WORKFLOW_EXECUTION_STATUS_TERMINATED
 		switch want.Events[len(want.Events)-1].EventType {
+		case enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_RUNNING
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
@@ -297,18 +299,27 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
 	var afterFailover []func() error
-	for _, test := range []string{"disagreement", "competing", "stale", "new-owner"} {
-		chain, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
-		if err != nil {
+	for _, test := range []string{"disagreement", "competing", "stale", "new-owner", "running", "handoff", "same-version"} {
+		running := test == "running" || test == "handoff" || test == "same-version"
+		lateOwner := test == "new-owner" || running
+		var chain []*snapshotRun
+		var root, owner *snapshotRun
+		prepare := func() error {
+			runs, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
+			if err != nil {
+				return err
+			}
+			chain, root, owner = runs, runs[0], runs[2]
+			root.state, err = read(ctx, source, root.run)
 			return err
 		}
-		root, owner := chain[0], chain[2]
-		root.state, err = read(ctx, source, root.run)
-		if err != nil {
-			return err
+		if test != "same-version" {
+			if err := prepare(); err != nil {
+				return err
+			}
 		}
 		seed := func() error {
-			if test == "competing" || test == "new-owner" {
+			if test == "competing" || lateOwner {
 				req := smokeStartRequest(name)
 				req.WorkflowId = root.run.WorkflowId
 				started, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -316,13 +327,21 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return err
 				}
 				owner = &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}}
-				if err := closeRun(owner.run); err != nil {
-					return err
+				if !running {
+					if err := closeRun(owner.run); err != nil {
+						return err
+					}
 				}
 				owner.events, err = fullLocalHistory(local, active.workflow, name, owner.run)
 				if err != nil {
 					return err
 				}
+			}
+			if running {
+				if err := deliverOwnerBatch(ctx, target, ns, owner.run, owner.events.Events, nil); err != nil {
+					return err
+				}
+				return verify(owner.run, owner.events, 1)
 			}
 			state, err := read(ctx, source, owner.run)
 			if err != nil {
@@ -338,30 +357,58 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 			return verify(owner.run, owner.events, 1)
 		}
-		if test != "new-owner" {
+		if !lateOwner {
 			if err := seed(); err != nil {
 				return err
 			}
 		}
 		probe := func() error {
-			if test == "new-owner" {
+			if test == "same-version" {
+				if err := prepare(); err != nil {
+					return err
+				}
+			}
+			if lateOwner {
 				if err := seed(); err != nil {
 					return err
 				}
 			}
 			superseded[root.run.RunId] = true
+			before := relay.stateReads.Load()
+			var previous *snapshotRun
+			if test == "handoff" {
+				previous = owner
+				var err error
+				owner, err = changeSnapshotOwner(local, active, target, relay, name, ns, previous, root, send)
+				if err != nil {
+					return err
+				}
+				superseded[previous.run.RunId] = true
+			}
 			original, err := read(ctx, target, owner.run)
 			if err != nil {
 				return err
 			}
 			wantVersion := int64(1)
-			if test == "new-owner" {
+			if lateOwner {
 				wantVersion = 11
 			}
-			if root.events.Events[0].Version != 1 || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
+			rootVersion := int64(1)
+			if test == "same-version" {
+				rootVersion = 11
+				if root.state.ExecutionInfo.LastRunningClock >= original.ExecutionInfo.LastRunningClock {
+					return fmt.Errorf("running owner clock did not advance")
+				}
+			}
+			if root.events.Events[0].Version != rootVersion || owner.events.Events[0].Version != wantVersion || root.state.ExecutionInfo.NewExecutionRunId != chain[1].run.RunId {
 				return fmt.Errorf("%s invalid versions or middle link", test)
 			}
 			check := func() error {
+				if previous != nil {
+					if err := verify(previous.run, previous.events, 1); err != nil {
+						return err
+					}
+				}
 				current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: root.run.WorkflowId}})
 				if err != nil || !proto.Equal(current.GetExecution(), owner.run) {
 					return fmt.Errorf("%s owner changed: %v %v", test, current.GetExecution(), err)
@@ -382,9 +429,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				return verify(root.run, root.events, 1)
 			}
-			before := relay.stateReads.Load()
-			if err := send(root.state); err != nil {
-				return fmt.Errorf("%s initial delivery: %w", test, err)
+			if previous == nil {
+				if err := send(root.state); err != nil {
+					return fmt.Errorf("%s initial delivery: %w", test, err)
+				}
 			}
 			replay := func() error {
 				if err := check(); err != nil {
@@ -406,7 +454,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			takeover = append(takeover, replay)
 			return replay()
 		}
-		if test == "new-owner" || test == "stale" {
+		if lateOwner || test == "stale" {
 			afterFailover = append(afterFailover, probe)
 		} else if err := probe(); err != nil {
 			return err

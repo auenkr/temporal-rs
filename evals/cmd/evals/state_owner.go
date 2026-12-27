@@ -1,0 +1,124 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	command "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	versions "go.temporal.io/server/api/history/v1"
+	hs "go.temporal.io/server/api/historyservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+type snapshotBarrier struct {
+	runID   string
+	ready   chan struct{}
+	release chan struct{}
+}
+
+func deliverOwnerBatch(ctx context.Context, target hs.HistoryServiceClient, ns string, run *common.WorkflowExecution, events []*history.HistoryEvent, next *snapshotRun) error {
+	encode := func(batch []*history.HistoryEvent) (*common.DataBlob, error) {
+		data, err := proto.Marshal(&history.History{Events: batch})
+		return &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}, err
+	}
+	last := events[len(events)-1]
+	req := &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run, VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: last.EventId, Version: last.Version}}}
+	var err error
+	req.Events, err = encode(events)
+	if err != nil {
+		return err
+	}
+	if next != nil {
+		req.NewRunId = next.run.RunId
+		req.NewRunEvents, err = encode(next.events.Events)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = target.ReplicateEventsV2(ctx, req)
+	return err
+}
+
+func changeSnapshotOwner(ctx context.Context, active *restoreCluster, target hs.HistoryServiceClient, relay *gapRelay, name, ns string, old, root *snapshotRun, send func(*pb.WorkflowMutableState) error) (*snapshotRun, error) {
+	start := old.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: start.TaskQueue, Identity: "snapshot-owner"})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), old.run) {
+		return nil, fmt.Errorf("owner task: %v", err)
+	}
+	cmd := &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+		ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: start.WorkflowType, TaskQueue: start.TaskQueue, WorkflowTaskTimeout: start.WorkflowTaskTimeout},
+	}}
+	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: "snapshot-owner", TaskToken: task.TaskToken, Commands: []*command.Command{cmd}})
+	if err != nil {
+		return nil, err
+	}
+	old.events, err = fullLocalHistory(ctx, active.workflow, name, old.run)
+	if err != nil || len(old.events.GetEvents()) != 5 {
+		return nil, fmt.Errorf("owner close: %v", err)
+	}
+	id := old.events.Events[4].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	if id == "" {
+		return nil, fmt.Errorf("missing owner successor")
+	}
+	next := &snapshotRun{run: &common.WorkflowExecution{WorkflowId: old.run.WorkflowId, RunId: id}}
+	if err := awaitRestore(ctx, "owner successor scheduled", func(ctx context.Context) error {
+		next.events, err = fullLocalHistory(ctx, active.workflow, name, next.run)
+		if err != nil || len(next.events.GetEvents()) != 2 {
+			return fmt.Errorf("owner successor: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := deliverOwnerBatch(ctx, target, ns, old.run, old.events.Events[2:3], nil); err != nil {
+		return nil, err
+	}
+	gate := &snapshotBarrier{root.run.RunId, make(chan struct{}), make(chan struct{})}
+	relay.snapshotBarrier.Store(gate)
+	defer relay.snapshotBarrier.Store(nil)
+	result := make(chan error, 1)
+	go func() { result <- send(root.state) }()
+	select {
+	case <-gate.ready:
+	case err := <-result:
+		return nil, fmt.Errorf("snapshot returned before barrier: %v", err)
+	case <-time.After(10 * time.Second):
+		close(gate.release)
+		return nil, fmt.Errorf("snapshot barrier timed out")
+	}
+	move := func() error {
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		initial := *next
+		delayed := next.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetFirstWorkflowTaskBackoff().AsDuration() > 0
+		if delayed {
+			initial.events = &history.History{Events: next.events.Events[:1]}
+		}
+		if err := deliverOwnerBatch(wait, target, ns, old.run, old.events.Events[3:], &initial); err != nil {
+			return err
+		}
+		if delayed {
+			if err := deliverOwnerBatch(wait, target, ns, next.run, next.events.Events[1:], nil); err != nil {
+				return err
+			}
+		}
+		current, err := target.GetMutableState(wait, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: old.run.WorkflowId}})
+		if err != nil || !proto.Equal(current.GetExecution(), next.run) {
+			return fmt.Errorf("owner before release: %v %v", current.GetExecution(), err)
+		}
+		fmt.Printf("held snapshot %s while owner changed %s -> %s\n", root.run.RunId, old.run.RunId, next.run.RunId)
+		return nil
+	}()
+	close(gate.release)
+	delivery := <-result
+	if move != nil || delivery != nil {
+		return nil, fmt.Errorf("owner change: %v snapshot: %v", move, delivery)
+	}
+	return next, nil
+}
