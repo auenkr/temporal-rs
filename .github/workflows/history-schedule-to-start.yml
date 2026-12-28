@@ -1,7 +1,5 @@
 name: History standalone schedule-to-start
 on:
-  push:
-    branches: [wip/m2-started-pickup-downtime]
   workflow_dispatch:
     inputs:
       return_after_expiry:
@@ -16,4 +14,4 @@ jobs:
       schedule_to_start: true
       timeout_takeover: true
       pickup_before_deadline: true
-      pickup_return: ${{ github.event_name == 'push' || inputs.return_after_expiry }}
+      pickup_return: ${{ inputs.return_after_expiry }}
