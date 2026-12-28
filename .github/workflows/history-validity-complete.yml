@@ -1,0 +1,14 @@
+name: Complete replayed pickup after History swap
+on:
+  push:
+    branches: [wip/m5-validity-complete, wip/m2-validity-complete]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lag:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-complete

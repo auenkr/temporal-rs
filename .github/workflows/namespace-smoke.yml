@@ -436,12 +436,13 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
           BEFORE_DEMOTION: ${{ endsWith(inputs.fixture, '-before') }}
-          VALIDITY_LAG: ${{ inputs.fixture == 'validity-lag' || inputs.fixture == 'validity-source' || inputs.fixture == 'validity-promotion' || inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' }}
+          VALIDITY_LAG: ${{ inputs.fixture == 'validity-lag' || inputs.fixture == 'validity-source' || inputs.fixture == 'validity-promotion' || inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' || inputs.fixture == 'validity-complete' }}
           VALIDITY_SOURCE: ${{ inputs.fixture == 'validity-source' }}
-          VALIDITY_PROMOTION: ${{ inputs.fixture == 'validity-promotion' || inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' }}
-          VALIDITY_SWAP: ${{ inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' }}
-          VALIDITY_LOST: ${{ inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' }}
+          VALIDITY_PROMOTION: ${{ inputs.fixture == 'validity-promotion' || inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' || inputs.fixture == 'validity-complete' }}
+          VALIDITY_SWAP: ${{ inputs.fixture == 'validity-swap' || inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' || inputs.fixture == 'validity-complete' }}
+          VALIDITY_LOST: ${{ inputs.fixture == 'validity-lost' || inputs.fixture == 'validity-lost-restart' || inputs.fixture == 'validity-complete' }}
           VALIDITY_RESTART: ${{ inputs.fixture == 'validity-lost-restart' }}
+          VALIDITY_COMPLETE: ${{ inputs.fixture == 'validity-complete' }}
           PROMOTION_DURING_JOIN: ${{ inputs.promotion_during_join }}
           MATCHING_XDC_CASSANDRA: ${{ inputs.matching_cassandra || inputs.matching_rf3 }}
           MATCHING_DEST_QUORUM: ${{ inputs.matching_quorum }}

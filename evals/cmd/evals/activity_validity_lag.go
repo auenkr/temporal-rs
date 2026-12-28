@@ -277,7 +277,8 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 				}
 				return nil
 			}
-			if err := promotedPickup(ctx, clients[1], pickup, run, beforeReplay); err != nil {
+			var recovered recoveredPickup
+			if err := promotedPickup(ctx, clients[1], pickup, run, beforeReplay, &recovered); err != nil {
 				return err
 			}
 			if _, err := read(attempt, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
@@ -286,7 +287,13 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 			if err := check(1, "promoted-picked-up", codes.OK, false, ""); err != nil {
 				return err
 			}
-			return heldErr
+			if heldErr != nil {
+				return heldErr
+			}
+			if os.Getenv("VALIDITY_COMPLETE") == "true" {
+				return recovered.complete(ctx, standby, query, queued, run)
+			}
+			return nil
 		}
 		pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()

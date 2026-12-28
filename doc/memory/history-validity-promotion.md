@@ -107,3 +107,16 @@ Go → Rust (161624349012) and Rust → Rust (161624349307) stayed at version
 and Go → Go (161624349424) advanced to version 5 and rewrote the tuple
 with identical bytes. Only Rust replay avoided the observed physical write.
 One race per pair was exercised. No service code changed.
+
+## Complete the recovered second attempt
+
+The earlier standalone terminal fixture uses eager attempt one. The previous lost-response selector ends at replay. [Actions 52146878024](https://github.com/auenkr/temporal-rs/actions/runs/52146878024) extends the latter through completion on `d653c593b1d97b841c2c0a66bdc285e725842a7c`. Apply after `a87f9e576` from `wip/m5-validity-complete`. Use `history-validity-complete.yml` or `namespace-smoke.yml` with `global_restore=true`, `history_case=activity_failback_incremental` and `fixture=validity-complete`.
+
+| Race → replay and completion | Job | Artifact | Replay version | Completion version |
+| --- | --- | --- | --- | --- |
+| Go → Rust | 161248476543 | 17990279495 | 4 → 4 | 4 → 5 |
+| Rust → Go | 161248476837 | 17990683398 | 4 → 5 | 5 → 6 |
+
+After successful replay and rejection of the loser, construct the task token with pinned Go `tasktoken.NewActivityTaskToken` and its serializer using the same fields as Matching `createPollActivityTaskQueueResponse`. The real queued task supplies the namespace, workflow and run fields, scheduled event ID, component bytes and stamp. The replacement History replay supplies the scheduled activity identity and type, attempt, clock and versions. The lost response remains an oracle only. This tests a reconstructed worker token, without automatic Matching redelivery.
+
+Go Frontend accepted RespondActivityTaskCompleted once per direction using the winning worker identity. Each promoted database advanced one version and had exactly one decoded Outcome node with the winner-specific output. DescribeActivityExecution returned the same result, run, Completed status, close time and attempt 2. An identical completion and a conflicting payload using the same token each returned exact activity-specific NotFound with a single empty NotFoundFailure. All observed CHASM rows and the execution record version stayed identical after each rejection. This covers the promoted database only. No production changes were needed.
