@@ -75,8 +75,8 @@ struct Reads(Mock, VersionDiscovery);
 
 fn payload(tag: &[u8], data: &[u8]) -> Payload {
     Payload {
-        metadata: [("tag".into(), tag.to_vec())].into(),
-        data: data.to_vec(),
+        metadata: [("tag".into(), tag.to_vec().into())].into(),
+        data: data.to_vec().into(),
         ..Default::default()
     }
 }
