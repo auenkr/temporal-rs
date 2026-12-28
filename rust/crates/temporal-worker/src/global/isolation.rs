@@ -1,0 +1,90 @@
+//! Build the combined queue topology without starting a poller.
+use super::*;
+use crate::restore_namespace::{Job, RestoreActivities, Stats};
+use temporal_common::primitives::{MIGRATION_ACTIVITY_TASK_QUEUE, MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE};
+use temporal_proto::temporal::{
+    api::common::v1::Payloads, server::api::historyservice::v1::history_service_server::HistoryService,
+};
+use temporal_rpc::client::{Connection, Options, Target};
+use temporal_workflow::{ActivityContext, Error};
+
+struct Offline;
+
+#[async_trait]
+impl HistoryService for Offline {}
+
+#[async_trait]
+impl migration::Activities for Offline {
+    async fn execute(
+        &self,
+        _: &str,
+        _: ActivityContext,
+        _: Option<Payloads>,
+    ) -> Result<Option<Payloads>, Error> {
+        panic!("unexpected migration")
+    }
+}
+
+#[async_trait]
+impl RestoreActivities for Offline {
+    async fn refresh(&self, _: ActivityContext, _: Job) -> Result<Stats, Error> {
+        panic!("unexpected refresh")
+    }
+
+    async fn complete(&self, _: ActivityContext, _: Job) -> Result<(), Error> {
+        panic!("unexpected restore")
+    }
+}
+
+fn isolated(name: &str) -> Global {
+    let config = Collection::noop();
+    let connection = Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap();
+    Global::isolated(
+        name.into(),
+        Frontend::new(connection),
+        config.clone(),
+        Handler::noop(),
+        Arc::new(Dlq {
+            history: Arc::new(Offline),
+            admin: Arc::new(|_| panic!("unexpected admin")),
+        }),
+        parent_close::Forwarding::new("fixture".into(), config, |_| panic!("unexpected forwarding")),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn providers_stay_scoped_and_queue_names_are_unique() {
+    let mock = Arc::new(Offline);
+    let restore = isolated("evals-restore-test").with_restore(mock.clone()).unwrap();
+    assert!(restore.migration.is_none() && restore.deletion.is_none());
+    assert_eq!(restore.queues(false).len(), 2);
+    assert!(restore.with_migration(mock.clone(), mock.clone()).is_err());
+    let mut global = isolated("evals-migration-test");
+    assert!(global.restore.is_none() && global.migration.is_none() && global.deletion.is_none());
+    assert_eq!(global.queues(false).len(), 2);
+    global = global.with_migration(mock.clone(), mock.clone()).unwrap();
+    let mut expected = vec![
+        DEFAULT_WORKER_TASK_QUEUE,
+        DLQ_ACTIVITY_TASK_QUEUE,
+        MIGRATION_ACTIVITY_TASK_QUEUE,
+        MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+        parent_close::TASK_QUEUE,
+    ];
+    for scanner in [
+        Scanner::BuildId,
+        Scanner::Executions,
+        Scanner::StuckOpen,
+        Scanner::OverdueNextAction,
+        Scanner::UnknownState,
+    ] {
+        global.bind_scanner(scanner, |_, _| async { panic!("unexpected scan") }).unwrap();
+        expected.push(scanner.spec().queue);
+    }
+    let mut actual: Vec<_> = global.queues(true).into_iter().map(|(q, _)| q).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(global.with_restore(mock).is_err());
+}

@@ -1,5 +1,6 @@
 name: Guarded family on disposable Go History
 on:
+  workflow_call:
   push:
     branches: [wip/m7-delete-family-go-history, wip/m7-delete-family-worker-replacement]
     paths-ignore: ['doc/**']

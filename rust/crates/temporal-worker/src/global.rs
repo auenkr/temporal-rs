@@ -27,6 +27,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+#[cfg(test)]
+mod isolation;
 pub mod migration;
 mod scanners;
 pub use deletion::register_namespace_lookup;
