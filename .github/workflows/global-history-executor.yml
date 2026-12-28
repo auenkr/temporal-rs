@@ -1,5 +1,6 @@
 name: Global Worker History executor takeover
 on:
+  workflow_call:
   push:
     branches: [wip/m6-global-executor]
     paths: ['evals/cmd/evals/global_executor_test.go', '.github/workflows/global-history-executor.yml']
