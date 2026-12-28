@@ -88,7 +88,17 @@ The fixture seeds `blue` as current for both queue types via Matching SyncDeploy
 
 These cases cover a stable current version on one queue. They do not exercise a rollout, a change of deployment during execution or the production grant allocation policy.
 
-The M2 integration retains the mixed, paused and same-task cancellation
-controls. Its 24 scenarios expect 18 inline grants, 19 Matching starts,
+Before rollout coverage, the M2 integration retained the mixed, paused and same-task cancellation
+controls. Its 24 scenarios expected 18 inline grants, 19 Matching starts,
 two pre-start cancellations, 37 completions and two legacy rejections
 per owner. The 21-scenario source run did not exercise this combined set.
+
+## Simulated current change between workflow tasks
+
+`wip/m5-eager-rollout` extends `1984e2d8b` with fixture and Actions changes only. Targeted PostgreSQL `history_eager_peers` run `52193036995` at `1498b924ad3de193171f09006c30c432cc6bfc3c` passed (job `161397009759`, artifact `18010480354`). Go `6f1263af4e13f70502187053004d4680d582e043` and the Rust History swap each passed 23 scenarios once with 17 inline grants, 19 Matching starts, 36 completions and two legacy rejections. Earlier runs `52191852041` and `52192397184` stopped at formatting before comparison.
+
+The isolated Actions fixture completes a workflow task on blue, updates both queue types via SyncDeploymentUserData to revision 2 with green current and blue draining, verifies the user data version increased, then signals the workflow. The persisted workflow task completions at events 4, 8 and 17 showed blue → blue → blue for pinned and blue → green → green for auto-upgrade on both sides. The initial worker has an `-initial` suffix. The post-change workflow worker handled the eager activity (schedule 9 → start 11 → completion 12). The separate `-poller` worker handled the opt-out activity (10 → 14 → 15). Both were first attempts and traces checked the deployment and build for each delivery path.
+
+Only the expected build polls after the change. These cases verify successful routing and linked completions without testing competing build polls, deployment management workflows or a real deployment.
+
+With both rollout cases, M2 expects 26 scenarios per owner, 20 inline grants, 21 Matching starts, two pre-start cancellations, 41 completions and two legacy rejections. The source run did not verify this combined matrix.

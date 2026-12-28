@@ -60,8 +60,9 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 	if err != nil {
 		return err
 	}
+	identity := mode
 	workflowTask := func(commands []*command.Command) (*wf.RespondWorkflowTaskCompletedResponse, error) {
-		poll, err := svc.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: q, Identity: mode, DeploymentOptions: options})
+		poll, err := svc.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: q, Identity: identity, DeploymentOptions: options})
 		if err != nil {
 			return nil, err
 		}
@@ -69,8 +70,39 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 			return nil, err
 		}
 		return svc.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: e.Namespace, Identity: mode, TaskToken: poll.TaskToken, DeploymentOptions: options, VersioningBehavior: behavior, Commands: commands,
+			Namespace: e.Namespace, Identity: identity, TaskToken: poll.TaskToken, DeploymentOptions: options, VersioningBehavior: behavior, Commands: commands,
 		})
+	}
+	rollout := strings.HasSuffix(mode, "-rollout")
+	if rollout {
+		identity = mode + "-initial"
+		if _, err := workflowTask(nil); err != nil {
+			return fmt.Errorf("initial blue workflow task: %w", err)
+		}
+		identity = mode
+		changed := timestamppb.Now()
+		green := &deployment.WorkerDeploymentVersion{DeploymentName: mode, BuildId: "green"}
+		versions := map[string]*dep.WorkerDeploymentVersionData{
+			"blue":  {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, UpdateTime: changed},
+			"green": {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: changed},
+		}
+		updated, err := matching.NewMatchingServiceClient(conn).SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+			NamespaceId:         ns.GetNamespaceInfo().GetId(),
+			TaskQueue:           q.Name,
+			DeploymentName:      mode,
+			TaskQueueTypes:      []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
+			UpdateRoutingConfig: &deployment.RoutingConfig{RevisionNumber: 2, CurrentDeploymentVersion: green, CurrentVersionChangedTime: changed},
+			UpsertVersionsData:  versions,
+		})
+		if err != nil || updated.GetVersion() <= result.GetVersion() {
+			return fmt.Errorf("change current to green: %v %v", updated, err)
+		}
+		if behavior == enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE {
+			options.BuildId = "green"
+		}
+		if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "after-change", nil); err != nil {
+			return err
+		}
 	}
 	ids := []string{"inline", "queued"}
 	var commands []*command.Command
@@ -101,6 +133,30 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 	}
 	if err := run.Get(ctx, nil); err != nil {
 		return err
+	}
+	if rollout {
+		events, err := (resetWorkflow{env: e, id: run.GetID()}).history(ctx, run.GetRunID())
+		if err != nil {
+			return err
+		}
+		count := 0
+		for _, event := range events {
+			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+				worker, build := mode, options.BuildId
+				if count == 0 {
+					worker, build = mode+"-initial", "blue"
+				}
+				v := a.GetDeploymentVersion()
+				if a.Identity != worker || v.GetDeploymentName() != mode || v.GetBuildId() != build || a.VersioningBehavior != behavior {
+					return fmt.Errorf("%s workflow event %d identity=%q deployment=%v behavior=%v", mode, event.EventId, a.Identity, v, a.VersioningBehavior)
+				}
+				fmt.Printf("%s workflow event=%d worker=%s build=%s\n", mode, event.EventId, worker, build)
+				count++
+			}
+		}
+		if count != 3 {
+			return fmt.Errorf("%s workflow completions=%d", mode, count)
+		}
 	}
 	return verifyEagerDestination(ctx, e, run, q.Name, mode, worker, ids)
 }

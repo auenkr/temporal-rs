@@ -433,6 +433,7 @@ jobs:
         if: inputs.scenario == 'history_eager_peers'
         run: |
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/engine/{activity,commands,eager,tasks,workflow_task_completion}.rs
+          gofmt -d evals/internal/scenarios/{transfer_dispatch,history_eager_mixed,history_eager_cancel,eager_versioned,eager_deployment}.go
           test -z "$(gofmt -l evals/internal/scenarios/{transfer_dispatch,history_eager_mixed,history_eager_cancel,eager_versioned,eager_deployment}.go)"
       - name: Build the Rust server
         working-directory: rust

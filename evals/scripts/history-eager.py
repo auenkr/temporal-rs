@@ -24,7 +24,9 @@ cross.extend(redirect)
 expected.update({redirect[0]: 2, redirect[1]: 1})
 deployments = ["eager-pinned", "eager-auto"]
 partial = [name + "-partial" for name in deployments]
+rollout = [name + "-rollout" for name in deployments]
 deployments.extend(partial)
+deployments.extend(rollout)
 expected.update({name: 2 for name in deployments})
 fallbacks = Counter(controls + ["eager-mixed"] + versioned + cross + deployments)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
@@ -51,6 +53,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     canceled_runs = []
     destinations, polls, rejected = {}, {}, {}
     followups = {}
+    workflow_counts = Counter()
     for line in (folder / 'calls.jsonl').read_text().splitlines():
         row = json.loads(line)
         name = row['scenario']
@@ -70,8 +73,10 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         assert row['code'] == 'OK' and not row['message'], row
         assert row['caller'] == ('matching' if method == 'RecordActivityTaskStarted' else 'frontend'), row
         if name in deployments:
-            assert row["deployment"] == name and row["version"] == "blue", row
+            build = "green" if name == "eager-auto-rollout" and workflow_counts[name] else "blue"
+            assert row["deployment"] == name and row["version"] == build, row
             if method == "RespondWorkflowTaskCompleted":
+                workflow_counts[name] += 1
                 assert row["behavior"] == ("Pinned" if name.startswith("eager-pinned") else "AutoUpgrade"), row
                 if row["requests"]:
                     assert [a["id"] for a in row["grants"] or []] == ["inline"], row
@@ -142,6 +147,8 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     for mode in ('mixed', 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
     assert logs.count('eager grant control denied destination-denied-') == 1
+    for name in rollout:
+        assert workflow_counts[name] == 3, workflow_counts
     for name in partial:
         assert logs.count('eager partial deployment grant ' + name) == 1, name
-    print(side, "verified eighteen inline grants, nineteen fallback starts, two pre-start cancellations, thirty-seven completions and two legacy cross-queue rejections")
+    print(side, "verified twenty inline grants, twenty-one fallback starts, two pre-start cancellations, forty-one completions and two legacy cross-queue rejections")
