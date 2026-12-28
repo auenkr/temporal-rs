@@ -16,4 +16,17 @@ The namespace and observation limits in `history-rejection-effects.md`
 apply. System cancellation has no workflow ID; it shares the namespace and
 shard, not a live cancellation target. No success credit or runtime edits.
 
-Targeted Actions evidence pending.
+Initial run `52194430310`, job `161401449023`, artifact `18008709380`:
+Go phase zero passed. After Go restart, before phase one's first rejection,
+queue/visibility counts changed from `3|1` to `4|1`. The counts alone cannot
+identify the write. Go `transfer_queue_active_task_executor.go` checks for a
+pending unstarted workflow task before dispatch; the unpolled seed remained
+eligible for transfer replay. This is not evidence of an RPC divergence.
+
+The corrected setup first restarts the original owner with no rejection RPCs,
+records source and operation and decodes Matching deliveries against the same
+namespace, workflow, run and scheduled event 2. It then polls and completes
+that task without commands, leaving the workflow open. Only then freeze the
+comparison baseline. Neither subsequent ownership change permits any counter
+adjustment. A replay in setup is diagnostic, not required for a pass.
+Corrected Actions evidence pending.

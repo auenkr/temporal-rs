@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,8 +45,9 @@ func historyRejectionEffects(ctx context.Context, env *Env) error {
 	if err != nil {
 		return err
 	}
+	initial := os.Getenv("HISTORY_IMPL")
 	var baseline string
-	if err := eventually(ctx, 30*time.Second, func() error {
+	settle := func() error {
 		current, err := observe()
 		if err != nil {
 			return err
@@ -55,8 +57,18 @@ func historyRejectionEffects(ctx context.Context, env *Env) error {
 			return fmt.Errorf("waiting for seed queue and visibility writes: %q", current)
 		}
 		return nil
-	}); err != nil {
+	}
+	if err := eventually(ctx, 30*time.Second, settle); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_rejection_swap" {
+		if err := rejectionRestartControl(ctx, env, initial, ns, run); err != nil {
+			return err
+		}
+		baseline = ""
+		if err := eventually(ctx, 30*time.Second, settle); err != nil {
+			return err
+		}
 	}
 	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
 	describe := &historyservice.DescribeMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()}}
@@ -80,7 +92,6 @@ SELECT jsonb_build_array(
 		}
 		return nil
 	}
-	initial := os.Getenv("HISTORY_IMPL")
 	owners := []string{initial}
 	if os.Getenv("EVALS_SCENARIO") == "history_rejection_swap" {
 		owners = append(owners, cluster.Go, initial)
@@ -187,18 +198,77 @@ func rejectionPhase(ctx context.Context, describe *historyservice.DescribeMutabl
 	return nil
 }
 
+func rejectionRestartControl(ctx context.Context, env *Env, owner, ns string, run client.WorkflowRun) error {
+	const deliveries = `SELECT source, operation, encode(payload,'hex') FROM eval_queue_writes ORDER BY seq;`
+	before, err := chainSQL(ctx, run.GetID(), deliveries)
+	if err != nil {
+		return err
+	}
+	previous := env.Cluster.PIDs()
+	if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
+		return err
+	}
+	current := env.Cluster.PIDs()
+	if previous["history"] == current["history"] || previous["matching"] != current["matching"] || previous["worker"] != current["worker"] || previous["frontend"] != current["frontend"] {
+		return fmt.Errorf("unexpected process change in restart control")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(3 * time.Second):
+	}
+	after, err := chainSQL(ctx, run.GetID(), deliveries)
+	if err != nil || !strings.HasPrefix(after+"\n", before+"\n") {
+		return fmt.Errorf("restart control lost seed observations: %v", err)
+	}
+	seed := len(strings.Split(before, "\n"))
+	rows := strings.Split(after, "\n")
+	for index, row := range rows {
+		fields := strings.Split(row, "|")
+		if len(fields) != 3 {
+			return fmt.Errorf("invalid restart observation")
+		}
+		if fields[0] != "tasks" && fields[0] != "tasks_v2" {
+			if index >= seed {
+				return fmt.Errorf("unexpected restart write %s %s", fields[0], fields[1])
+			}
+			continue
+		}
+		data, err := hex.DecodeString(fields[2])
+		var delivery persistencepb.AllocatedTaskInfo
+		if err != nil || proto.Unmarshal(data, &delivery) != nil || delivery.GetData().GetNamespaceId() != ns || delivery.GetData().GetWorkflowId() != run.GetID() || delivery.GetData().GetRunId() != run.GetRunID() || delivery.GetData().GetScheduledEventId() != 2 {
+			return fmt.Errorf("restart delivery does not match seed workflow task")
+		}
+		fmt.Printf("restart control owner=%s additional=%t source=%s operation=%s scheduled=2 task=%d\n", owner, index >= seed, fields[0], fields[1], delivery.GetTaskId())
+	}
+	task, err := env.pollWorkflow(ctx, run.GetID())
+	if err != nil {
+		return err
+	}
+	if err := env.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
+		return err
+	}
+	if _, err := env.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace, Identity: "transfer-eval", TaskToken: task.TaskToken,
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("restart control owner=%s rejections=0 extraMatching=%d seedCompleted=true\n", owner, len(rows)-seed)
+	return nil
+}
+
 func rejectionObservers(ctx context.Context, ns, id string) (func() (string, error), error) {
 	db, visibility := os.Getenv("DBNAME"), os.Getenv("VISIBILITY_DBNAME")
 	if os.Getenv("SQL_PORT") != "5432" || !(db == "temporal_baseline" && visibility == "temporal_visibility_baseline" || db == "temporal_rust_history" && visibility == "temporal_visibility_rust_history") {
 		return nil, fmt.Errorf("requires paired disposable databases")
 	}
 	connect := "\n\\connect " + visibility + "\n"
-	setup := `CREATE TABLE eval_queue_writes (source text NOT NULL);
+	setup := `CREATE TABLE eval_queue_writes (seq bigserial PRIMARY KEY, source text NOT NULL, operation text NOT NULL, payload bytea NOT NULL);
 CREATE FUNCTION eval_queue_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF position(convert_to(TG_ARGV[0], 'UTF8') IN NEW.data) > 0 OR
      position(convert_to(TG_ARGV[1], 'UTF8') IN NEW.data) > 0 THEN
-    INSERT INTO eval_queue_writes VALUES (TG_TABLE_NAME);
+    INSERT INTO eval_queue_writes(source,operation,payload) VALUES (TG_TABLE_NAME,TG_OP,NEW.data);
   END IF;
   RETURN NEW;
 END; $$;
