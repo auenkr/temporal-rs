@@ -142,7 +142,8 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	db := &workerCluster{restoreCluster: cell}
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
 	switch outcome {
-	case "reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear",
+	case "reset-terminate-retain", "reset-terminate-clear",
+		"reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear",
 		"reset-timeout-retain", "reset-timeout-clear", "reset-heartbeat-retain", "reset-heartbeat-clear":
 		return runningReset(ctx, cell, req, first, desc, outcome)
 	}

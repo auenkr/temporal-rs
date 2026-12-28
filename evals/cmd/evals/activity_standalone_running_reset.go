@@ -24,6 +24,7 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	clear := strings.HasSuffix(outcome, "-clear")
 	success := strings.HasPrefix(outcome, "reset-success-")
 	canceling := strings.HasPrefix(outcome, "reset-cancel-")
+	terminating := strings.HasPrefix(outcome, "reset-terminate-")
 	heartbeatExpiry := strings.HasPrefix(outcome, "reset-heartbeat-")
 	timeout := heartbeatExpiry || strings.HasPrefix(outcome, "reset-timeout-")
 	client := cell.workflow
@@ -38,6 +39,7 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		return nil
 	}
 	var checkpoint time.Time
+	termination := &wf.TerminateActivityExecutionRequest{Namespace: req.Namespace, ActivityId: req.ActivityId, RunId: first.ActivityRunId, RequestId: uuid.NewString(), Identity: "operator", Reason: "terminate pending reset"}
 	result := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("worker complete")}}
 	cancellation := &wf.RequestCancelActivityExecutionRequest{Namespace: req.Namespace, ActivityId: req.ActivityId, RunId: first.ActivityRunId, RequestId: uuid.NewString(), Identity: "canceler", Reason: "cancel pending reset"}
 	workerDetails := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString("worker acknowledged")}}
@@ -51,7 +53,12 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 			if info.GetCloseTime() == nil || !info.GetLastHeartbeatTime().AsTime().Equal(checkpoint) {
 				return fmt.Errorf("reset terminal checkpoint: %v", resp)
 			}
-			if canceling {
+			if terminating {
+				want := &failure.Failure{Message: termination.Reason, FailureInfo: &failure.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failure.TerminatedFailureInfo{Identity: termination.Identity}}}
+				if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TERMINATED || !proto.Equal(resp.GetOutcome().GetFailure(), want) {
+					return fmt.Errorf("pending reset termination outcome: %v", resp)
+				}
+			} else if canceling {
 				want := &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Details: workerDetails, Identity: cancellation.Identity}}}
 				if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetCanceledReason() != cancellation.Reason || !proto.Equal(resp.GetOutcome().GetFailure(), want) {
 					return fmt.Errorf("pending reset cancellation outcome: %v", resp)
@@ -146,7 +153,7 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		}
 		fmt.Printf("stale heartbeat deadline=%s renewed=%s still started\n", previousDue, renewed)
 	}
-	if success || canceling {
+	if success || canceling || terminating {
 		count := int64(2)
 		respond := func() error {
 			_, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: req.Namespace, TaskToken: first.TaskToken, Identity: req.Identity, Result: result})
@@ -187,7 +194,23 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 				return err
 			}
 		}
-		if err := respond(); err != nil {
+		if terminating {
+			if _, err := client.TerminateActivityExecution(ctx, termination); err != nil {
+				return fmt.Errorf("terminate pending reset: %w", err)
+			}
+			row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND octet_length(chasm_path)=0`, run[:]))
+			if err != nil {
+				return err
+			}
+			data, err := hex.DecodeString(row)
+			if err != nil {
+				return err
+			}
+			var root activity.ActivityState
+			if err := proto.Unmarshal(data, &root); err != nil || root.Status != activity.ACTIVITY_EXECUTION_STATUS_TERMINATED || root.GetTerminateState().GetRequestId() != termination.RequestId || root.LastResetRequestId != reset.RequestId || root.ResetShouldClearHeartbeat != clear {
+				return fmt.Errorf("stored termination during reset %v: %v", &root, err)
+			}
+		} else if err := respond(); err != nil {
 			return fmt.Errorf("terminal response during pending reset: %w", err)
 		}
 		if canceling {
@@ -201,6 +224,16 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		rows, err := standaloneRows(ctx, "global_active", run)
 		if err != nil {
 			return err
+		}
+		if terminating {
+			if _, err := client.TerminateActivityExecution(ctx, termination); err != nil {
+				return fmt.Errorf("termination replay: %w", err)
+			}
+			distinct := proto.Clone(termination).(*wf.TerminateActivityExecutionRequest)
+			distinct.RequestId = uuid.NewString()
+			if _, err := client.TerminateActivityExecution(ctx, distinct); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
+				return fmt.Errorf("distinct termination: %v", err)
+			}
 		}
 		if err := respond(); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 			return fmt.Errorf("terminal token replay: %v", err)

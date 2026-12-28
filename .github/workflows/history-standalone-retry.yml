@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      terminate_pending_reset:
+        type: boolean
+        default: false
       running_reset:
         type: boolean
         default: false
@@ -42,7 +45,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.running_reset && '["reset-retain","reset-clear","reset-success-retain","reset-success-clear","reset-cancel-retain","reset-cancel-clear","reset-timeout-retain","reset-timeout-clear","reset-heartbeat-retain","reset-heartbeat-clear"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
+        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.terminate_pending_reset && '["reset-terminate-retain","reset-terminate-clear"]' || inputs.running_reset && '["reset-retain","reset-clear","reset-success-retain","reset-success-clear","reset-cancel-retain","reset-cancel-clear","reset-timeout-retain","reset-timeout-clear","reset-heartbeat-retain","reset-heartbeat-clear"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
         kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -116,11 +119,11 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           set -o pipefail
           ../bin/evals global-restore | tee ../results/retry.trace
-      - if: inputs.running_reset
+      - if: inputs.running_reset || inputs.terminate_pending_reset
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           case "$RETRY_OUTCOME" in
-            reset-cancel-*|reset-success-*)
+            reset-cancel-*|reset-success-*|reset-terminate-*)
               test "$(grep -Fc "pending reset outcome=$RETRY_OUTCOME checkpoint=" results/retry.trace)" = 1
               ;;
             reset-clear|reset-retain|reset-timeout-*|reset-heartbeat-*)
@@ -154,7 +157,7 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
-      - if: ${{ !inputs.running_reset && !inputs.timeout_retries && !inputs.paused_options && !inputs.reset_and_early && !inputs.schedule_to_start }}
+      - if: ${{ !inputs.terminate_pending_reset && !inputs.running_reset && !inputs.timeout_retries && !inputs.paused_options && !inputs.reset_and_early && !inputs.schedule_to_start }}
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Ec '^retry [0-9a-f-]+ (canceled before |started=)' results/retry.trace)" = 1
