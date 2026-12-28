@@ -155,9 +155,14 @@ async fn paired() {
         }
         let history =
             History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice()).unwrap();
-        replay(registry(), migration_support::NS, execution.unwrap(), history)
-            .await
-            .unwrap();
+        replay(
+            registry(),
+            migration_support::NS,
+            execution.unwrap(),
+            history,
+        )
+        .await
+        .unwrap();
         println!("Rust replay {key}");
     }
 }

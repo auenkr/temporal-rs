@@ -2,10 +2,7 @@ mod migration_support;
 use async_trait::async_trait;
 use prost::Message;
 use serde_json::Value;
-use std::{
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use temporal_proto::temporal::api::{
     command::v1::command::Attributes as Command,

@@ -47,11 +47,21 @@ impl Bindings {
         classic: Arc<dyn Activities>,
         sharded: Arc<dyn Activities>,
     ) -> Result<Self, String> {
-        let suffix = namespace.strip_prefix("evals-migration-").unwrap_or_default();
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        let suffix = namespace
+            .strip_prefix("evals-migration-")
+            .unwrap_or_default();
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err("migration requires a dedicated evals-migration- namespace".into());
         }
-        Ok(Self { namespace: namespace.into(), classic, sharded })
+        Ok(Self {
+            namespace: namespace.into(),
+            classic,
+            sharded,
+        })
     }
 
     /// Add the compatibility registrations to the default worker and return
@@ -73,14 +83,20 @@ impl Bindings {
             }
         }
         for registry in [default, &mut sharded] {
-            for name in COMMON.into_iter().chain(["DescribeTargetCluster", "ReplicateBatch"]) {
+            for name in COMMON
+                .into_iter()
+                .chain(["DescribeTargetCluster", "ReplicateBatch"])
+            {
                 self.activity(registry, &format!("Sharded{name}"), &self.sharded);
             }
         }
         for registry in [&mut classic, &mut sharded] {
             registry.run_activities_as(CallerInfo::new("", caller_type::PREEMPTABLE, ""));
         }
-        [(MIGRATION_ACTIVITY_TASK_QUEUE, classic), (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, sharded)]
+        [
+            (MIGRATION_ACTIVITY_TASK_QUEUE, classic),
+            (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, sharded),
+        ]
     }
 
     fn activity(&self, registry: &mut Registry, name: &str, provider: &Arc<dyn Activities>) {
@@ -89,7 +105,11 @@ impl Bindings {
             let (namespace, name, provider) = handler.clone();
             async move {
                 if ctx.info.namespace != namespace {
-                    return Err(Error::application("migration namespace mismatch", "InvalidArgument", true));
+                    return Err(Error::application(
+                        "migration namespace mismatch",
+                        "InvalidArgument",
+                        true,
+                    ));
                 }
                 provider.execute(&name, ctx, input).await
             }

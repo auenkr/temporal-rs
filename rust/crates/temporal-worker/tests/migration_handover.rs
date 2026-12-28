@@ -143,9 +143,14 @@ async fn pair(mode: &str) {
                 println!("paired command {name}");
             }
         }
-        replay(registry(), migration_support::NS, execution.unwrap(), history)
-            .await
-            .unwrap();
+        replay(
+            registry(),
+            migration_support::NS,
+            execution.unwrap(),
+            history,
+        )
+        .await
+        .unwrap();
         println!("Rust replay {key} tasks={tasks}");
     }
 }

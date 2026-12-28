@@ -125,9 +125,14 @@ async fn paired() {
             let history =
                 History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice())
                     .unwrap();
-            replay(registry(family), migration_support::NS, execution.unwrap(), history)
-                .await
-                .unwrap();
+            replay(
+                registry(family),
+                migration_support::NS,
+                execution.unwrap(),
+                history,
+            )
+            .await
+            .unwrap();
             println!("Rust replay {key}");
         }
     }
@@ -145,7 +150,12 @@ async fn dispatch_inventory() {
     struct Probe(bool, Arc<Mutex<Vec<String>>>);
     #[async_trait]
     impl Activities for Probe {
-        async fn execute(&self, name: &str, ctx: ActivityContext, _: Option<Payloads>) -> Result<Option<Payloads>, Error> {
+        async fn execute(
+            &self,
+            name: &str,
+            ctx: ActivityContext,
+            _: Option<Payloads>,
+        ) -> Result<Option<Payloads>, Error> {
             assert_eq!(self.0, name.starts_with("Sharded"));
             assert_eq!(ctx.info.activity_type, name);
             self.1.lock().unwrap().push(name.to_owned());
@@ -153,13 +163,29 @@ async fn dispatch_inventory() {
         }
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let bind = |ns| Bindings::new(ns, Arc::new(Probe(false, seen.clone())), Arc::new(Probe(true, seen.clone())));
-    for ns in ["default", "temporal-system", "evals-other", "evals-migration-", "evals-migration-a b"] {
+    let bind = |ns| {
+        Bindings::new(
+            ns,
+            Arc::new(Probe(false, seen.clone())),
+            Arc::new(Probe(true, seen.clone())),
+        )
+    };
+    for ns in [
+        "default",
+        "temporal-system",
+        "evals-other",
+        "evals-migration-",
+        "evals-migration-a b",
+    ] {
         assert!(bind(ns).is_err());
     }
     let dir = PathBuf::from(std::env::var_os("RESULTS").unwrap());
     let inventory = |prefix: &str| {
-        fs::read_to_string(dir.join(format!("{prefix}activities.txt"))).unwrap().lines().map(String::from).collect::<Vec<_>>()
+        fs::read_to_string(dir.join(format!("{prefix}activities.txt")))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect::<Vec<_>>()
     };
     let classic = inventory("");
     let sharded = inventory("Sharded");
@@ -173,22 +199,36 @@ async fn dispatch_inventory() {
         let names = expected.clone();
         // Reuse a first task solely as a local SDK dispatcher, even for the
         // activity-only queue. No task is polled or sent to a server.
-        registry.workflow(&response.workflow_type.as_ref().unwrap().name, move |ctx, _| {
-            let names = names.clone();
-            async move {
-                for name in names {
-                    let options = LocalActivityOptions { start_to_close: Duration::from_secs(2), ..Default::default() };
-                    ctx.execute_local_activity(options, &name, []).get().await?;
+        registry.workflow(
+            &response.workflow_type.as_ref().unwrap().name,
+            move |ctx, _| {
+                let names = names.clone();
+                async move {
+                    for name in names {
+                        let options = LocalActivityOptions {
+                            start_to_close: Duration::from_secs(2),
+                            ..Default::default()
+                        };
+                        ctx.execute_local_activity(options, &name, []).get().await?;
+                    }
+                    Ok(None)
                 }
-                Ok(None)
-            }
-        });
-        let mut task = WorkflowTask {response, pages: Box::new(Offline)};
+            },
+        );
+        let mut task = WorkflowTask {
+            response,
+            pages: Box::new(Offline),
+        };
         let mut options = WorkerOptions::default();
         options.namespace = NS.into();
         let mut run = Run::new(Arc::new(registry), Arc::new(options));
-        let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else { panic!("missing dispatch response") };
-        assert!(matches!(reply.commands.last().unwrap().attributes.as_ref(), Some(Command::CompleteWorkflowExecutionCommandAttributes(_))));
+        let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
+            panic!("missing dispatch response")
+        };
+        assert!(matches!(
+            reply.commands.last().unwrap().attributes.as_ref(),
+            Some(Command::CompleteWorkflowExecutionCommandAttributes(_))
+        ));
         assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), expected);
         println!("guarded dispatch {}", expected.len());
     }

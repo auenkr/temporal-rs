@@ -37,36 +37,40 @@ pub(crate) fn register_classic(registry: &mut Registry) {
 }
 
 pub(crate) fn register_sharded(registry: &mut Registry) {
-    bind(registry, SHARDED, "ShardedSeedReplicationQueueWithUserDataEntries");
+    bind(
+        registry,
+        SHARDED,
+        "ShardedSeedReplicationQueueWithUserDataEntries",
+    );
 }
 
 fn bind(registry: &mut Registry, workflow: &str, activity: &'static str) {
-        registry.workflow(workflow, move |ctx, input| async move {
-            let params: Params = value::from_json(value::first(input.as_ref()))
-                .map_err(|err| Error::application(err.to_string(), "", false))?;
-            let parent = ctx.info().parent.ok_or_else(|| {
-                Error::application("missing replication parent", "InvalidArgument", true)
-            })?;
-            let options = ActivityOptions {
-                start_to_close: Duration::from_secs(7 * 24 * 3600),
-                heartbeat: Duration::from_secs(30),
-                retry_policy: Some(RetryPolicy {
-                    initial_interval: Some(to_proto_duration(Duration::from_secs(10))),
-                    maximum_interval: Some(to_proto_duration(Duration::from_secs(300))),
-                    ..Default::default()
-                }),
+    registry.workflow(workflow, move |ctx, input| async move {
+        let params: Params = value::from_json(value::first(input.as_ref()))
+            .map_err(|err| Error::application(err.to_string(), "", false))?;
+        let parent = ctx.info().parent.ok_or_else(|| {
+            Error::application("missing replication parent", "InvalidArgument", true)
+        })?;
+        let options = ActivityOptions {
+            start_to_close: Duration::from_secs(7 * 24 * 3600),
+            heartbeat: Duration::from_secs(30),
+            retry_policy: Some(RetryPolicy {
+                initial_interval: Some(to_proto_duration(Duration::from_secs(10))),
+                maximum_interval: Some(to_proto_duration(Duration::from_secs(300))),
                 ..Default::default()
-            };
-            let result = ctx
-                .execute_activity(options, activity, [value::json(&params)])
-                .get()
-                .await;
-            // A continued parent has a new run ID. Notify its current run and
-            // return the signal outcome even if seeding failed.
-            let reason = result.err().map(|err| err.to_string()).unwrap_or_default();
-            ctx.signal_workflow(&parent.workflow_id, "", DONE, [value::json(&reason)])
-                .get()
-                .await?;
-            Ok(None)
-        });
+            }),
+            ..Default::default()
+        };
+        let result = ctx
+            .execute_activity(options, activity, [value::json(&params)])
+            .get()
+            .await;
+        // A continued parent has a new run ID. Notify its current run and
+        // return the signal outcome even if seeding failed.
+        let reason = result.err().map(|err| err.to_string()).unwrap_or_default();
+        ctx.signal_workflow(&parent.workflow_id, "", DONE, [value::json(&reason)])
+            .get()
+            .await?;
+        Ok(None)
+    });
 }
