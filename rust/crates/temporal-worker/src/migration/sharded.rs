@@ -1,4 +1,6 @@
 //! Isolated sharded force-replication child. Activities are supplied by the caller.
+pub mod parent;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -19,7 +21,7 @@ use temporal_workflow::{ActivityOptions, Context, Error, Registry, value};
 
 pub const WORKER: &str = "force-replication-sharded-worker";
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Params {
     namespace: String,
@@ -35,7 +37,7 @@ struct Params {
     disable_verification: bool,
     shard_no_progress: i64,
     idle_shard_cost: i64,
-    #[serde(rename = "PerBatchGenerateRPS")]
+    #[serde(rename = "PerBatchGenerateRPS", serialize_with = "super::user_data::rate")]
     per_batch_generate_rps: f64,
     start_page_token: Option<String>,
 }
@@ -70,7 +72,7 @@ struct ResultCount {
     verified_count: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Drained {
     verified_count: i64,
