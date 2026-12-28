@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [history_standalone_reuse_token, history_standalone_lost_ack_cancel, history_standalone_lost_ack_partitions]
+        scenario: [history_standalone_reuse_token, history_standalone_reuse_canceled, history_standalone_lost_ack_cancel, history_standalone_lost_ack_partitions]
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: ${{ matrix.scenario }}
