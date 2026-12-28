@@ -1,6 +1,11 @@
 name: Compare scheduler drain with Go and Rust Matching
 on:
   workflow_dispatch:
+    inputs:
+      target_start_fault:
+        description: Inject Unavailable before the first target start and verify redelivery
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -14,5 +19,6 @@ jobs:
       scheduler_backoff_overdue: true
       scheduler_long_outage: true
       scheduler_matching_pair: true
+      scheduler_target_start_fault: ${{ inputs.target_start_fault }}
       scheduler_retry_blocker: true
       iterations: '1'

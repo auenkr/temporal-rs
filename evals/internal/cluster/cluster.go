@@ -535,6 +535,14 @@ func (c *Cluster) StartStoppedHistory(ctx context.Context, impl string) error {
 	return c.RecoverHistory(ctx, impl)
 }
 
+// RecoverFaultingHistory scopes the test overlay to one replacement process.
+func (c *Cluster) RecoverFaultingHistory(ctx context.Context, impl, workflow, run string) error {
+	previous := c.cfg.Env
+	defer func() { c.cfg.Env = previous }()
+	c.cfg.Env = append(append([]string{}, previous...), "EVALS_START_WORKFLOW="+workflow, "EVALS_START_RUN="+run)
+	return c.RecoverHistory(ctx, impl)
+}
+
 // RecoverHistory launches and verifies the chosen binary after the old process has exited.
 func (c *Cluster) RecoverHistory(ctx context.Context, impl string) error {
 	if c.processes["history"] != nil || (impl != Go && impl != Rust) {

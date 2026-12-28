@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_target_start_fault:
+        type: boolean
+        default: false
       scheduler_matching_pair:
         type: boolean
         default: false
@@ -237,6 +240,7 @@ jobs:
       SCHEDULER_BACKOFF_OVERDUE: ${{ inputs.scheduler_backoff_overdue }}
       SCHEDULER_LONG_OUTAGE: ${{ inputs.scheduler_long_outage }}
       SCHEDULER_MATCHING_PAIR: ${{ inputs.scheduler_matching_pair }}
+      SCHEDULER_TARGET_START_FAULT: ${{ inputs.scheduler_target_start_fault }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -563,6 +567,9 @@ jobs:
       - name: Compare watcher history at equal persisted heartbeat ages
         if: ${{ !cancelled() && inputs.scheduler_long_outage && steps.selection.outcome != 'skipped' }}
         run: python3 evals/scripts/watcher-ages.py >> "$GITHUB_STEP_SUMMARY" && cat "$GITHUB_STEP_SUMMARY"
+      - name: Verify failed start and redelivery on both Matching implementations
+        if: ${{ !cancelled() && inputs.scheduler_target_start_fault && steps.selection.outcome != 'skipped' }}
+        run: python3 evals/scripts/check-target-start.py
       - name: Compare Frontend Nexus calls and listener proofs
         if: env.EVALS_SCENARIO == 'frontend_nexus'
         run: |

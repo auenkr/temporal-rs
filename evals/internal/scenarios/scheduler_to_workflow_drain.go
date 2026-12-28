@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -356,7 +357,15 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			}
 			recoveryStart = time.Now().UTC()
 			fmt.Printf("overdue callback stopped=%s due=%s launch=%s owner=%s\n", stopped, due, recoveryStart, replacement)
-			if err := env.Cluster.RecoverHistory(ctx, replacement); err != nil {
+			if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
+				run, err := uuid.Parse(heldRun)
+				if err != nil {
+					return err
+				}
+				if err := env.Cluster.RecoverFaultingHistory(ctx, replacement, targetID(0), run.String()); err != nil {
+					return err
+				}
+			} else if err := env.Cluster.RecoverHistory(ctx, replacement); err != nil {
 				return err
 			}
 		} else {
@@ -608,5 +617,26 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 	}
+	if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
+		first := resetWorkflow{env: env, id: targetID(0), queue: "sentinel-test"}
+		return errors.Join(missed, first.verifyRecoveredStart(ctx, uuid.MustParse(heldRun).String()))
+	}
 	return missed
+}
+
+func (w resetWorkflow) verifyRecoveredStart(ctx context.Context, run string) error {
+	events, err := w.history(ctx, run)
+	if err != nil {
+		return err
+	}
+	if len(events) != 5 || events[0].GetWorkflowExecutionStartedEventAttributes() == nil ||
+		events[1].GetWorkflowTaskScheduledEventAttributes() == nil || events[1].GetEventId() != 2 ||
+		events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 ||
+		events[3].GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId() != 2 ||
+		events[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != events[2].GetEventId() ||
+		events[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != events[3].GetEventId() {
+		return fmt.Errorf("unexpected recovered target history %s: %v", run, events)
+	}
+	fmt.Printf("verified recovered target run=%s events=5 starts=1 completions=1\n", run)
+	return nil
 }

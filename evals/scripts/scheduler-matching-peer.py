@@ -37,3 +37,10 @@ patch('temporal-matching/src/client/workflow.rs', '''let started = call(request,
             before, std::time::SystemTime::now(), data.run_id, data.scheduled_event_id,
             task.is_sync_match(), reply.as_ref().err().map(|s| (s.code(), s.message())));
         let started = reply?.into_inner();''')
+if os.getenv('SCHEDULER_TARGET_START_FAULT') == 'true':
+    workflow = 'temporal-matching/src/client/workflow.rs'
+    patch(workflow, 'let before = std::time::SystemTime::now();', '''let logical_id = request.request_id.clone();
+        let before = std::time::SystemTime::now();''')
+    patch(workflow, 'let started = reply?.into_inner();', '''eprintln!("target-logical run={} request={} failed={} err={:?}",
+            data.run_id, logical_id, reply.is_err(), reply.as_ref().err().map(|s| s.code()));
+        let started = reply?.into_inner();''')
