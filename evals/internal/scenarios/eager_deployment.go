@@ -144,7 +144,7 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 				worker, build := mode, options.BuildId
 				if count == 0 {
-					worker, build = mode + "-initial", "blue"
+					worker, build = mode+"-initial", "blue"
 				}
 				v := a.GetDeploymentVersion()
 				if a.Identity != worker || v.GetDeploymentName() != mode || v.GetBuildId() != build || a.VersioningBehavior != behavior {
