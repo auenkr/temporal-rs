@@ -936,7 +936,11 @@ WHERE n.tree_id=uuid_send(:'rid'::uuid) AND n.branch_id IN (uuid_send(:'original
 				}
 			}
 			request.HistoryBatches = nil
-			if siblingLease {
+			supersededRace := os.Getenv("SUPERSEDED_RACE") == "true"
+			if supersededRace && (!staleThird || siblingLease || nodes != "9" || len(supersededToken) == 0 || bytes.Equal(supersededToken, request.Token)) {
+				t.Fatal("superseded race requires distinct third-fork tokens")
+			}
+			if siblingLease || supersededRace {
 				attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel()
 				sql := func(query string) string {
@@ -950,7 +954,10 @@ WHERE n.tree_id=uuid_send(:'rid'::uuid) AND n.branch_id IN (uuid_send(:'original
 					}
 					return strings.TrimSpace(string(out))
 				}
-				const state = `SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+				state := `SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),md5(string_agg(h::text,',' ORDER BY branch_id,node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+				if supersededRace {
+					state += `SELECT count(*),md5(string_agg(b::text,',' ORDER BY branch_id)) FROM history_tree b WHERE tree_id=uuid_send(:'rid'::uuid);`
+				}
 				const locked = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
 				staged := sql(state)
 				if !strings.HasPrefix(staged, "0|") {
@@ -977,16 +984,17 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 					resp *historyservice.ImportWorkflowExecutionResponse
 					err  error
 				}
-				start := func(client historyservice.HistoryServiceClient) <-chan result {
+				start := func(client historyservice.HistoryServiceClient, token []byte) <-chan result {
 					done := make(chan result, 1)
 					input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+					input.Token = bytes.Clone(token)
 					go func() {
 						resp, err := client.ImportWorkflowExecution(attempt, input)
 						done <- result{resp, err}
 					}()
 					return done
 				}
-				winner := start(host)
+				winner := start(host, request.Token)
 				for sql(locked) != "1" {
 					select {
 					case early := <-winner:
@@ -994,13 +1002,17 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 					case <-time.After(25 * time.Millisecond):
 					}
 				}
-				loser := start(historyservice.NewHistoryServiceClient(conn))
+				losingToken := request.Token
+				if supersededRace {
+					losingToken = supersededToken
+				}
+				loser := start(historyservice.NewHistoryServiceClient(conn), losingToken)
 				select {
 				case <-sent:
 				case <-attempt.Done():
 					t.Fatal(attempt.Err())
 				}
-				verify("0|7")
+				verify("0|" + nodes)
 				if sql(state) != staged || sql(locked) != "1" || len(winner) != 0 || len(loser) != 0 {
 					t.Fatal("missing sibling overlap before publication")
 				}
@@ -1015,7 +1027,11 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 					t.Fatal("changed sibling rows or outstanding insert")
 				}
 				sql(`DROP TRIGGER sibling_pause ON executions; DROP FUNCTION sibling_pause(); DROP SEQUENCE sibling_release;`)
-				t.Log("sibling lease overlap OK+AlreadyExists unchanged seven nodes")
+				if supersededRace {
+					t.Log("superseded overlap replacement OK original AlreadyExists unchanged trees and nine nodes")
+				} else {
+					t.Log("sibling lease overlap OK+AlreadyExists unchanged seven nodes")
+				}
 			} else {
 				commit, err := host.ImportWorkflowExecution(ctx, request)
 				check(err)

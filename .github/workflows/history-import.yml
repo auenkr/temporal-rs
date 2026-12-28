@@ -80,6 +80,17 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          if [[ "$GITHUB_REF_NAME" == t3/history-import-superseded-race ]]; then
+            trace="$RUNNER_TEMP/superseded-race.log"
+            SUPERSEDED_RACE=true SIBLING_LEASE_IMPORT=false STALE_THIRD_IMPORT=true THIRD_FORK_IMPORT=true SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/superseded-race" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$trace"
+            test "$(grep -Fc 'superseded overlap replacement OK original AlreadyExists unchanged trees and nine nodes' "$trace")" = 1
+            test "$(grep -Fc 'stale third fork cold four logical five physical verified' "$trace")" = 1
+            test "$(grep -Fc 'superseded finalize AlreadyExists unchanged replacement verified' "$trace")" = 1
+            grep -F 'mixed cold versions' "$trace" | grep -F 'rows 6|31|31'
+            grep -F 'exact cold nodes [1 3 4 5]' "$trace"
+            test -z "$(gofmt -l "$source" internal/cluster/cluster.go internal/cluster/frontend_pair.go internal/cluster/import_peer.go)"
+            exit 0
+          fi
           STALE_THIRD_IMPORT=false THIRD_FORK_IMPORT=true SIBLING_LEASE_IMPORT=false SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/third-fork" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/third-fork.log"
           test "$(grep -Fc 'third fork cold four branches verified with eight nodes' "$RUNNER_TEMP/third-fork.log")" = 1
           SIBLING_LEASE_IMPORT=false STALE_THIRD_IMPORT=true THIRD_FORK_IMPORT=true SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/stale-third" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/stale-third.log"
