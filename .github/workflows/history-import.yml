@@ -84,6 +84,7 @@ jobs:
           test "$(grep -Fc 'third fork cold four branches verified with eight nodes' "$RUNNER_TEMP/third-fork.log")" = 1
           SIBLING_LEASE_IMPORT=false STALE_THIRD_IMPORT=true THIRD_FORK_IMPORT=true SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/stale-third" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/stale-third.log"
           test "$(grep -Fc 'stale third fork cold four logical five physical verified' "$RUNNER_TEMP/stale-third.log")" = 1
+          test "$(grep -Fc 'superseded finalize AlreadyExists unchanged replacement verified' "$RUNNER_TEMP/stale-third.log")" = 1
           STALE_THIRD_IMPORT=false THIRD_FORK_IMPORT=false SIBLING_LEASE_IMPORT=true SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/sibling" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/sibling.log"
           test "$(grep -Fc 'sibling lease overlap OK+AlreadyExists unchanged seven nodes' "$RUNNER_TEMP/sibling.log")" = 1
           test "$(grep -Fc 'sibling cold middle=' "$RUNNER_TEMP/sibling.log")" = 1

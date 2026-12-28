@@ -843,6 +843,7 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			third := os.Getenv("THIRD_FORK_IMPORT") == "true"
 			staleThird := os.Getenv("STALE_THIRD_IMPORT") == "true"
 			var verifyForks func()
+			var supersededToken []byte
 			if staleThird && !third {
 				t.Fatal("stale continuation requires the third fork")
 			}
@@ -895,6 +896,7 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 					t.Fatalf("third fork changed on replay %v", replay)
 				}
 				if staleThird {
+					supersededToken = bytes.Clone(request.Token)
 					original := &persistencepb.HistoryBranch{}
 					check(proto.Unmarshal(histories.Histories[3].BranchToken, original))
 					request.Token = beforeThird
@@ -1023,6 +1025,38 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 			}
 			verify("1|" + nodes)
 			crash(second)
+			if staleThird {
+				if len(supersededToken) == 0 || bytes.Equal(supersededToken, request.Token) {
+					t.Fatal("missing distinct superseded token")
+				}
+				published := func() string {
+					t.Helper()
+					cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+					cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+					cmd.Stdin = strings.NewReader(`SELECT e.next_event_id,e.last_write_version,c.last_write_version,md5(e::text),md5(c::text)
+FROM executions e JOIN current_executions c ON e.run_id=c.run_id
+WHERE c.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid);
+SELECT count(*),md5(string_agg(b::text,',' ORDER BY branch_id)) FROM history_tree b WHERE tree_id=uuid_send(:'rid'::uuid);
+SELECT count(*),md5(string_agg(n::text,',' ORDER BY branch_id,node_id,txn_id)) FROM history_node n WHERE tree_id=uuid_send(:'rid'::uuid);`)
+					out, err := cmd.CombinedOutput()
+					check(err)
+					rows := strings.Split(strings.TrimSpace(string(out)), "\n")
+					if len(rows) != 3 || !strings.HasPrefix(rows[0], "6|31|31|") || !strings.HasPrefix(rows[1], "5|") || !strings.HasPrefix(rows[2], "9|") {
+						t.Fatalf("unexpected published fork state %s", out)
+					}
+					return string(out)
+				}
+				beforeFinalize := published()
+				request.Token = supersededToken
+				response, err := host.ImportWorkflowExecution(ctx, request)
+				if response != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" {
+					t.Fatalf("superseded finalization: response present=%t error=%v", response != nil, err)
+				}
+				if published() != beforeFinalize {
+					t.Fatal("superseded finalization changed published rows")
+				}
+				crash(first)
+			}
 			got := read(target)
 			if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 				t.Fatalf("cold nodes %v", got.HistoryNodeIds)
@@ -1099,6 +1133,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 			if verifyForks != nil {
 				verifyForks()
 				t.Log("stale third fork cold four logical five physical verified")
+				t.Log("superseded finalize AlreadyExists unchanged replacement verified")
 			} else if third {
 				t.Log("third fork cold four branches verified with eight nodes")
 			}
