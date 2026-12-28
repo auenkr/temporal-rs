@@ -1,5 +1,6 @@
 name: Worker deleted namespace name parity
 on:
+  workflow_call:
   push:
     branches: [wip/m7-delete-namespace-name]
     paths-ignore: ["doc/**"]
