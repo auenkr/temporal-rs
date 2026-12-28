@@ -34,3 +34,5 @@ The union of 79 methods has **70 paired successes, two rejection-only and seven 
 
 - `DescribeWorkflowExecution` has two Go-only and two Rust-only Frontend `Unknown` rows in `queue_executors`. The missing-execution message template matches but all workflow/run ID pairs differ. Paired OK appears in `continue_as_new` and `queue_executors`.
 - `RecordActivityTaskStarted` has four Rust-only Matching OK rows in `cancellation`, `child_workflow`, `visibility_list` and `workflow_activity`. Paired OK appears in `queue_executors` and `transfer_dispatch`. The capture establishes a difference in observed calls. It does not establish the cause or an extra delivery.
+
+See the [unmatched PEERS audit](history-peers-unmatched-audit.md) for raw call counts, the eager delivery comparison and the limits of the frozen trace.
