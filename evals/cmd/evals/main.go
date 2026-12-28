@@ -328,6 +328,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_lost_ack_partitions" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneLostAckPartitions(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_race" {
+		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseRace(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_token" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseToken(impl["history"])}
 	}
