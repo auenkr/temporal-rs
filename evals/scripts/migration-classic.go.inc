@@ -77,7 +77,7 @@ func compareClassic(t *testing.T, local bool) {
 			if err != nil {
 				panic(err)
 			}
-			saveFixture(t, fmt.Sprintf("%s-local-%d-%s.args", key, len(calls), kind), args)
+			saveFixture(t, fmt.Sprintf("%s-local-%s-%s.args", key, info.ActivityID, kind), args)
 			calls = append(calls, kind)
 			return key
 		}
