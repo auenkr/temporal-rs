@@ -101,6 +101,13 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	queue := smokeStartRequest(name).TaskQueue
 	delay := 40 * time.Second
+	pauseReturn := os.Getenv("RETRY_PAUSE_RETURN") == "true"
+	if pauseReturn {
+		if os.Getenv("RETRY_OUTCOME") != "pause" {
+			return fmt.Errorf("pause return requires paused retry")
+		}
+		delay = 80 * time.Second
+	}
 	req := &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: uuid.NewString(), RequestId: uuid.NewString(), Identity: "retry-worker",
 		ActivityType: &common.ActivityType{Name: "retry"}, TaskQueue: queue, RequestEagerExecution: true,
@@ -255,7 +262,48 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	stamp := int32(2)
 	var resumed, acknowledged time.Time
+	initial := os.Getenv("RESTORE_RUST_PEERS")
 	if paused {
+		if pauseReturn {
+			verifyOwner := func(path string) error {
+				want, err := os.Stat(path)
+				if err != nil {
+					return err
+				}
+				got, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cell.peers[0].Process.Pid))
+				if err != nil || !os.SameFile(got, want) {
+					return fmt.Errorf("unexpected paused History owner: %v", err)
+				}
+				return nil
+			}
+			if err := verifyOwner(binary); err != nil {
+				return err
+			}
+			if err := stopRestoreServer(cell.peers[0]); err != nil {
+				return err
+			}
+			cell.peers[0] = nil
+			if err := retryStamp(ctx, db, run, due, 3, 1); err != nil {
+				return err
+			}
+			returnBinary := os.Getenv("GO_SERVER")
+			if initial == "history" {
+				returnBinary = os.Getenv("RUST_SERVER")
+			}
+			cell.peers[0], err = cell.launch(ctx, returnBinary, "paused-return", "history")
+			if err != nil {
+				return err
+			}
+			if err := awaitRestoreFor(ctx, time.Until(due), "returned paused retry", backoff); err != nil {
+				return err
+			}
+			if err := verifyOwner(returnBinary); err != nil {
+				return err
+			}
+			if err := stale(first.TaskToken, "activity not found for ID: "+req.ActivityId); err != nil {
+				return err
+			}
+		}
 		if !time.Now().Before(due) {
 			return fmt.Errorf("missed paused handoff deadline %s", due)
 		}
@@ -264,6 +312,9 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		}
 		if err := backoff(ctx); err != nil {
 			return err
+		}
+		if pauseReturn && time.Now().Before(due.Add(7*time.Second)) {
+			return fmt.Errorf("paused observation ended early")
 		}
 		resume := &wf.UnpauseActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: pause.Identity, RequestId: uuid.NewString()}
 		resumed = time.Now()
@@ -337,7 +388,13 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return fmt.Errorf("post-exhaustion CHASM changed: %v", err)
 	}
 	fmt.Printf("retry %s started=%s stamp=%d exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime(), stamp)
-	return retryStamp(ctx, db, run, due, stamp, stamp)
+	if err := retryStamp(ctx, db, run, due, stamp, stamp); err != nil {
+		return err
+	}
+	if pauseReturn {
+		fmt.Printf("pause-return=%s->%s->%s premature=0 attempt=2 stamp=4 duplicate=0\n", initial, restart, initial)
+	}
+	return nil
 }
 
 func quietRetry(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
