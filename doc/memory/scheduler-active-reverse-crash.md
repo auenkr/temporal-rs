@@ -22,3 +22,20 @@ Integrate the three scenario files on top of the active reverse migration base. 
 `wip/m2-active-reverse-crash` at `061e9a751` includes the active export base `6b29ea2a9` and recovery through `c7297798a`. The three scenario files and Rust conversion match `45063d953`. The cleanup removed only the temporary caller and its two workflow inputs from the source branch. M2 retained its existing reusable inputs and dispatched `scheduler_to_workflow_active` once through Evals.
 
 Run `52168449867` passed both directions (artifact `17999658157`). Go → Rust retained legacy run `01a2b9491ecf7781ad855373cbb7621f` and Rust → Go retained `28291c50bbd141f080d18ae089fea915`. Each preserved its running blocker and both deferred request IDs in enqueue order across recovery. The clean export and restart controls passed too. Archival `52168434887`, delayed failover `52168434826`, readiness `52168434837` and import `52168434911` also passed. This scenario ends before the blocker completes or deferred work drains.
+
+## Blocker completion and ordered drain after recovery
+
+`wip/m5-scheduler-reverse-crash-drain` extends `061e9a751`. Actions `52174989906`, job `161338742189`, artifact `evals` `18002591558` passed at `fecd370ba7bb6825521dfa5684b305ccf6e70483` with one iteration of `scheduler_to_workflow_active`. The temporary workflow caller was removed. Earlier clean drain `52130828202` covered real callback delivery without the crash at source close. Here the existing active seed retains HasCallback=true without attaching a real callback. V1 WatchWorkflow drives the drain.
+
+All earlier export, rollback, opposite-owner recovery, input, replay and zero-target checks remain. The original V1 run scheduled long polls at events 8 and 19 for the exact first execution IDs of the blocker and first target. Complete the blocker and each target by polling its exact workflow task run and require successful results. Pinned Go 6f1263af uses nominal UTC seconds in target IDs. All four paths drained in enqueue order, with the later nominal timestamp first. PostgreSQL showed zero targets with the blocker open, one with target one open and exactly two after completion. The same single V1 run stayed current and the closed source root remained protobuf-equal.
+
+| Export and recovery | Retained V1 run | Target nominal times on 2026-12-27 UTC |
+| --- | --- | --- |
+| Go clean restart | `01a2b97a3191710598bc05d95e1bc6c8` | 21:48:36 then 21:48:35 |
+| Go → Rust crash, PID 30047 → 30203 | `01a2b97a727a7d0581eaaa5ccb6fed50` | 21:48:52 then 21:48:51 |
+| Rust clean restart | `f6c343a791944ee1a79e0a52978ae010` | 21:49:18 then 21:49:17 |
+| Rust → Go crash, PID 31044 → 31157 | `31333e9ac95044d6ac972951b2ca2c39` | 21:49:36 then 21:49:35 |
+
+Initial run `52173026585` drained Go's clean case but the final prefix query also selected its expected target executions. Use schedulerRoot with exact lookup after drain and count targets independently. No production changes, application write retries or deadline extensions. This verifies successful no-result completions, without a periodic tick or a second crash during the drain.
+
+M2 runs this watcher check only for the active seed. The real callback cases already complete their targets in `drainReverse` and return before this check. The source run above covers the isolated active scenario.

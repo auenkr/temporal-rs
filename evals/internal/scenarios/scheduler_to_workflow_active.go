@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -147,7 +148,17 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 					if owner == cluster.Rust {
 						next = cluster.Go
 					}
-					return crashReverseAtClose(ctx, env, c, seed, next, checkInput)
+					if err := crashReverseAtClose(ctx, env, c, seed, next, func(run string) error {
+						legacy = run
+						return checkInput(run)
+					}); err != nil {
+						return err
+					}
+					rid, closed, err = migrationRows(ctx, ns, id)
+					if err != nil || rid != old || !closed.GetClosed() || closed.GetWorkflowMigration() != nil {
+						return fmt.Errorf("invalid recovered source %s %v", rid, err)
+					}
+					return nil
 				}
 				if _, err = c.MigrateToWorkflow(ctx, req); err != nil {
 					return fmt.Errorf("active export %s: %w", exporter, err)
@@ -195,5 +206,91 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 			return err
 		}
 	}
-	return nil
+	if drain {
+		// The callback scenario already completed its targets in drainReverse.
+		return nil
+	}
+	// The V1 worker watches the blocker independently of CHASM callbacks.
+	// Pin the original legacy run and the first execution of each watched ID.
+	legacyRun, err := uuid.Parse(legacy)
+	if err != nil {
+		return err
+	}
+	watch := func(target, run string) error {
+		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		events := env.Client.GetWorkflowHistory(ctx, wid, legacyRun.String(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				return err
+			}
+			a := event.GetActivityTaskScheduledEventAttributes()
+			if !strings.Contains(a.GetActivityType().GetName(), "WatchWorkflow") {
+				continue
+			}
+			var req schedulespb.WatchWorkflowRequest
+			if err := converter.GetDefaultDataConverter().FromPayloads(a.Input, &req); err != nil {
+				return err
+			}
+			if req.LongPoll && req.GetExecution().GetWorkflowId() == target {
+				fmt.Printf("active watch exporter=%s crash=%t legacy=%s event=%d target=%s run=%s\n", owner, crash, legacy, event.EventId, target, req.FirstExecutionRunId)
+				return equal("watched first run", req.FirstExecutionRunId, run)
+			}
+		}
+		return fmt.Errorf("missing V1 watcher for %s", target)
+	}
+	complete := func(target, queue, run string) error {
+		if err := (resetWorkflow{env: env, id: target, queue: queue}).completeTask(ctx, run, true); err != nil {
+			return fmt.Errorf("complete %s: %w", target, err)
+		}
+		return env.Client.GetWorkflow(ctx, target, run).Get(ctx, nil)
+	}
+	if err := watch(blocker, running); err != nil {
+		return err
+	}
+	if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+		return err
+	}
+	if err := complete(blocker, blocker, running); err != nil {
+		return err
+	}
+	for n, start := range i.BufferedStarts[1:] {
+		// Pinned V1 derives IDs from nominal seconds, but drains in enqueue order.
+		target := id + "-target-" + start.NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
+		var rid string
+		if err := eventually(ctx, 30*time.Second, func() error {
+			var err error
+			rid, err = legacyOwner(ctx, ns, target)
+			if err != nil || rid == "" {
+				return fmt.Errorf("waiting for deferred %s: %v", target, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		run, err := uuid.Parse(rid)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if err := watch(target, run.String()); err != nil {
+				return err
+			}
+		}
+		if err := schedulerTargetCount(ctx, ns, id, n+1); err != nil {
+			return err
+		}
+		if err := complete(target, "sentinel-test", run.String()); err != nil {
+			return err
+		}
+		fmt.Printf("active drained exporter=%s crash=%t ordinal=%d target=%s run=%s\n", owner, crash, n+1, target, rid)
+	}
+	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+		return fmt.Errorf("legacy changed after drain %s %v", current, err)
+	}
+	if rid, root, err := schedulerRoot(ctx, ns, id, true); err != nil || rid != old || !proto.Equal(root, closed) {
+		return fmt.Errorf("closed source changed after drain %s %v", rid, err)
+	}
+	return schedulerTargetCount(ctx, ns, id, 2)
 }
