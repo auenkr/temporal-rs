@@ -173,3 +173,24 @@ expected non-retryable error exactly once per replay. Namespace info matched
 before and after. The probe catches that error as a result; it is not the
 live deletion workflow. No mutation, full parent registration, child start,
 Rust-produced history or live cross-language takeover is claimed.
+
+## Reverse multi-task replay
+
+[Actions 52235271584](https://github.com/auenkr/temporal-rs/actions/runs/52235271584)
+passed at `666a70b9c32148426268ba0ccde2bd00f9c8c147`, job 161532044574,
+artifact 18025354953 (lookup-replay-rust). The isolated Rust test worker
+produced the histories on pinned Go services and PostgreSQL. Every started
+workflow task had to match its producer PID identity. The producer registered
+the SQL lookup and validation probe, not the live deletion workflow.
+
+The ID and name probes each recorded completion IDs 4, 10, 10, 18 and
+returned Boundary. The protected probe recorded 4, 10 and returned
+FailedPrecondition. Per-case .calls files count actual SQL attempts and
+guard/sentinel invocations independently of markers: one lookup and one
+protection check each, then one Nexus argument check and one mock mark
+only for allowed cases. The Go log's zero counters are the uninvoked Go
+probe, not Rust execution counts. Both the Rust call files and Go counters
+were checked before and after each of two fresh Go replays. Rust then
+replayed each file twice without activity implementations. Namespace info
+was unchanged. No real mark, Nexus scan, child, or live takeover was tested.
+The earlier Go-produced direction remains separate at 3dea20618.
