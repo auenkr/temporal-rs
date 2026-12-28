@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -171,6 +172,22 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			return err
 		}
 	}
+	mode := os.Getenv("MATCHING_DRAIN")
+	var deliveries []matchingDelivery
+	if mode != "" {
+		if scenario != "history_standalone_lost_ack" || (mode != "observe" && mode != "spaced") {
+			return fmt.Errorf("invalid drain mode %q for %s", mode, scenario)
+		}
+		deliveries, err = lostAckRows(ctx, id)
+		if err != nil || len(deliveries) != 2 || deliveries[0].Key == deliveries[1].Key {
+			return fmt.Errorf("expected two physical rows before pickup, got %d: %v", len(deliveries), err)
+		}
+		if mode == "spaced" {
+			if err := drainInterval(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
 	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	task, err := api.PollActivityTaskQueue(pollCtx, poll)
@@ -185,6 +202,14 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	started, err := api.DescribeActivityExecution(ctx, query)
 	if err != nil || started.GetInfo().GetRunState() != enumspb.PENDING_ACTIVITY_STATE_STARTED || !proto.Equal(started.GetInfo().GetLastStartedTime(), task.GetStartedTime()) || started.GetInfo().GetLastWorkerIdentity() != poll.Identity {
 		return fmt.Errorf("pickup state %v: %v", started, err)
+	}
+	if mode == "spaced" {
+		if err := drainInterval(ctx); err != nil {
+			return err
+		}
+		if n, err := physicalSnapshot(ctx, query, deliveries, "started"); err != nil || n != 1 {
+			return fmt.Errorf("expected one row before second poll, got %d: %v", n, err)
+		}
 	}
 	duplicateCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 	duplicate, duplicateErr := api.PollActivityTaskQueue(duplicateCtx, &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "second-worker"})
@@ -254,6 +279,23 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return err
 	}
 	fmt.Printf("pending %s->%s run=%s starts=1 completions=1 duplicate=false result=verified\n", from, to, query.RunId)
+	if mode != "" {
+		n, err := physicalSnapshot(ctx, query, deliveries, "completed")
+		if err != nil {
+			return err
+		}
+		if mode == "observe" {
+			if err := drainInterval(ctx); err != nil {
+				return err
+			}
+		} else if n != 0 {
+			return fmt.Errorf("%d rows remain after spaced polls", n)
+		}
+		left, err := physicalSnapshot(ctx, query, deliveries, "final")
+		if err != nil || left > n {
+			return fmt.Errorf("physical cleanup %d -> %d: %v", n, left, err)
+		}
+	}
 	return nil
 }
 
