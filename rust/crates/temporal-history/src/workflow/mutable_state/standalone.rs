@@ -16,6 +16,7 @@ use temporal_proto::temporal::api::{
 pub(crate) enum Import {
     Create,
     Replace,
+    DescendantSnapshot,
     Mutation,
 }
 
@@ -90,15 +91,16 @@ impl MutableState {
         let mut info = snapshot
             .execution_info
             .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
-        // Only validated descendant mutations may advance retry attempts.
-        // Full repairs still use the original snapshot admission rules.
-        let prior_attempt = if matches!(mode, Import::Mutation) {
+        // Use the local attempt before a full tree replacement. Creation and
+        // divergent repairs have no comparable predecessor on this branch.
+        let descendant = matches!(mode, Import::Mutation | Import::DescendantSnapshot);
+        let prior_attempt = if descendant {
             self.activity_data::<a::ActivityAttemptState>("LastAttempt")?
                 .count
         } else {
             1
         };
-        if matches!(mode, Import::Replace) {
+        if matches!(mode, Import::Replace | Import::DescendantSnapshot) {
             // A snapshot describes the entire tree. Paths absent from it must
             // disappear from both the live cache and the persisted node map.
             self.chasm_nodes.retain(|path, _| {
@@ -157,7 +159,7 @@ impl MutableState {
             || (matches!(mode, Import::Create) && info.run_state() != PendingActivityState::Started)
             || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
             || info.attempt < prior_attempt
-            || (!matches!(mode, Import::Mutation) && info.attempt != 1)
+            || (!descendant && info.attempt != 1)
         {
             return Err(Error::NotPorted(
                 "invalid eager activity snapshot or retry regression",

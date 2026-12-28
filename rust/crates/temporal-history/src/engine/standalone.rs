@@ -418,6 +418,12 @@ impl WorkflowApi {
                 let fork = history
                     .iter()
                     .any(|t| check_staleness(incoming, t).is_err());
+                let ordered = incoming[0].transition_count > 0
+                    && incoming.windows(2).all(|pair| {
+                        pair[0].transition_count < pair[1].transition_count
+                            && pair[0].namespace_failover_version
+                                < pair[1].namespace_failover_version
+                    });
                 // Only a complete snapshot from the promoted owner can erase
                 // changes on a divergent suffix. Require a shared initial run.
                 let replace_fork = fork
@@ -426,12 +432,7 @@ impl WorkflowApi {
                     && history[0].namespace_failover_version
                         == incoming[0].namespace_failover_version
                     && history[0].transition_count > 0
-                    && incoming[0].transition_count > 0
-                    && incoming.windows(2).all(|pair| {
-                        pair[0].transition_count < pair[1].transition_count
-                            && pair[0].namespace_failover_version
-                                < pair[1].namespace_failover_version
-                    });
+                    && ordered;
                 // A closed run can switch to a competing close, never back to
                 // running. Require the winner's outcome in the full snapshot.
                 let replace_closed = replace_fork
@@ -478,6 +479,14 @@ impl WorkflowApi {
                 }
                 let mode = if incremental.is_some() {
                     Import::Mutation
+                } else if current_owner
+                    && !fork
+                    && ordered
+                    && transition.transition_count > local_tip.transition_count
+                {
+                    // A fresh sender stream can send a full snapshot at retry
+                    // backoff even when the receiver has the previous attempt.
+                    Import::DescendantSnapshot
                 } else {
                     Import::Replace
                 };
