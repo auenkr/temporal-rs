@@ -285,3 +285,45 @@ fn matching_pickup_arms_once_and_heartbeat_supersedes_first_wake() {
     assert!(state.standalone_valid(2).unwrap());
     assert!(!state.expire_standalone(state.now()).unwrap());
 }
+
+#[test]
+fn heartbeat_timer_uses_current_stamp_after_running_options_change() {
+    use prost::Message;
+    use temporal_persistence::blob::DataBlob;
+    use temporal_proto::temporal::server::chasm::lib::activity::proto::v1::ActivityAttemptState;
+
+    let (mut state, shard) = activity_state();
+    state
+        .create_standalone(StartActivityExecutionRequest {
+            request_id: "start".into(),
+            request_eager_execution: true,
+            heartbeat_timeout: Some(to_proto_duration(Duration::from_secs(5))),
+            retry_policy: Some(RetryPolicy {
+                maximum_attempts: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    // Go updates the timer stamp without invalidating the running worker's token.
+    let node = state.chasm_nodes.get_mut("LastAttempt").unwrap();
+    let mut attempt =
+        ActivityAttemptState::decode(node.data.as_ref().unwrap().data.as_slice()).unwrap();
+    assert_eq!((attempt.stamp, attempt.started_stamp), (1, 1));
+    attempt.stamp = 2;
+    node.data = Some(DataBlob::proto3(attempt.encode_to_vec()));
+
+    shard.seconds.store(5, Ordering::SeqCst);
+    assert!(!state.expire_standalone(state.now()).unwrap());
+    let worker = Token {
+        attempt: 1,
+        activity_attempt_stamp: 1,
+        ..Default::default()
+    };
+    state
+        .apply_standalone(&worker, Update::Heartbeat(None))
+        .unwrap();
+    shard.seconds.store(10, Ordering::SeqCst);
+    assert!(state.expire_standalone(state.now()).unwrap());
+    assert!(!state.is_running());
+}

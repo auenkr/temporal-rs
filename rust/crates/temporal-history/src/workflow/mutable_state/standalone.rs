@@ -504,6 +504,7 @@ impl MutableState {
             } else {
                 continue;
             };
+            // Go reissues timers on options changes without changing the worker started stamp.
             if stamp != attempt.stamp || attempt.started_time.is_none() {
                 continue;
             }
