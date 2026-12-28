@@ -11,3 +11,14 @@
 Both implementations recorded eight inline grants, seven Matching starts and fifteen completions per side. The checker joins run, activity ID, scheduled event and attempt across deliveries and completions. Each versioned case additionally checks two scheduled, started and completed events, the worker build stamp, both compatibility flags and exactly one compatible inline grant. The five original fallback controls remain opt-out, disabled, denial, malformed grant and grant RPC failure.
 
 This covers same-queue build-ID eligibility. It does not establish deployment-based versioning, redirection chains, cross-queue eligibility, pause, crash recovery or general PEERS coverage. The dedicated role switches and checker remain independent of the strict History union.
+
+## Combined M2 verification
+
+[Actions 52363888545](https://github.com/auenkr/temporal-rs/actions/runs/52363888545)
+passed at `e9cd92e817fe9d90a11638e23ed778129ee4ba90`, job `161962544584`,
+artifact `18078164193`. All 14 scenarios ran once per History implementation
+with Go peers. Both legacy and assigned build IDs granted only the compatible
+activity inline. The default activity went through Matching. The reporter also
+checked paused, mixed and same-task cancellation cases. Each owner recorded
+11 inline grants, nine Matching starts, two pre-start cancellations and 20
+completions. This focused comparison stays separate from strict RPC counts.
