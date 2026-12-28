@@ -212,9 +212,7 @@ impl WorkflowApi {
         let start = time::from_proto_timestamp(execution.start_time.as_ref());
         let event_time = event.as_ref().and_then(|event| event.event_time);
         let close = time::from_proto_timestamp(event_time.as_ref());
-        let internal = if cfg!(feature = "eval-scheduler-delivery")
-            && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-        {
+        let internal = if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
             if task.destination() != Some(nexus.url.as_str()) || event_time.is_none() {
                 return Err(Error::invalid_argument("invalid internal callback task"));
             }

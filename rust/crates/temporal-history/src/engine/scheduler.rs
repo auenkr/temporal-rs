@@ -392,6 +392,32 @@ impl WorkflowApi {
 }
 
 impl WorkflowApi {
+    pub fn is_scheduler_reattach(task: &Task) -> bool {
+        matches!(&task.kind, crate::tasks::TaskKind::Chasm(c)
+            if c.info.archetype_id == archetype() && c.info.path.is_empty()
+            && c.destination.is_empty() && !task.workflow_key.run_id.is_empty()
+            && c.info.type_id == temporal_chasm::type_id::generate_type_id("scheduler.callbacks"))
+    }
+
+    pub async fn check_scheduler_reattach(&self, task: &Task) -> Result<()> {
+        let shard = self.shard()?;
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        // Match Go SchedulerCallbacksTaskHandler.Validate on redelivery.
+        let invoker = state.scheduler_invoker_state()?;
+        if invoker
+            .buffered_starts
+            .iter()
+            .any(|b| !b.has_callback && !b.run_id.is_empty() && b.completed.is_none())
+        {
+            return Err(Error::NotPorted("scheduler callback reattachment"));
+        }
+        lease.release()
+    }
+
     pub fn is_schedule_export(task: &Task) -> bool {
         matches!(&task.kind, crate::tasks::TaskKind::Chasm(c)
             if c.info.archetype_id == archetype() && c.info.path.is_empty()

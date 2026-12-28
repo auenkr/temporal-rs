@@ -82,10 +82,13 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_to_workflow_active" {
-			if err := checkActiveExport(ctx, env, original, run, migrate(real), false); err != nil {
+			if err := checkActiveExport(ctx, env, original, run, migrate(real), false, false); err != nil {
 				return err
 			}
-			return checkActiveExport(ctx, env, original, run, migrate(reserved), true)
+			return checkActiveExport(ctx, env, original, run, migrate(reserved), true, false)
+		}
+		if name == "scheduler_to_workflow_active" || name == "scheduler_to_workflow_drain" {
+			return checkActiveExport(ctx, env, original, run, migrate(real), false, true)
 		}
 		if name == "scheduler_to_workflow_cross" {
 			next := cluster.Rust

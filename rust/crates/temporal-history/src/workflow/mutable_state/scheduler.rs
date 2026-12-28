@@ -7,7 +7,7 @@ use temporal_chasm::{
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
-    CreateSentinelRequest, SchedulerState,
+    CreateSentinelRequest, InvokerState, SchedulerState,
 };
 
 fn registry() -> Result<Arc<Registry>> {
@@ -22,6 +22,15 @@ fn registry() -> Result<Arc<Registry>> {
 }
 
 impl MutableState {
+    pub(crate) fn scheduler_invoker_state(&self) -> Result<Stored<InvokerState>> {
+        let data = self
+            .chasm_nodes
+            .get("Invoker")
+            .and_then(|n| n.data.as_ref())
+            .ok_or_else(|| Error::internal("missing scheduler invoker"))?;
+        Ok(Stored::<InvokerState>::from_blob(data)?)
+    }
+
     pub(crate) fn scheduler_sentinel(&self) -> Result<bool> {
         Ok(self.scheduler_flags()?.0)
     }
@@ -213,8 +222,28 @@ impl MutableState {
         completion: temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion,
         metrics: &Handler,
     ) -> Result<bool> {
-        if !reference.path.is_empty() || !self.is_running() || self.scheduler_sentinel()? {
+        if !reference.path.is_empty() || self.scheduler_sentinel()? {
             return Err(Error::not_found("scheduler not found"));
+        }
+        if !self.is_running() {
+            // A V1 handoff leaves the original callback attached. Never wake a
+            // closed invoker or redirect the completion to a replacement run.
+            if !(self.scheduler_flags()?.1
+                && !reference.key.run_id.is_empty()
+                && reference.key.run_id == self.execution_state().run_id
+                && !completion.request_id.is_empty()
+                && self
+                    .scheduler_invoker_state()?
+                    .buffered_starts
+                    .iter()
+                    .any(|b| {
+                        b.has_callback
+                            && !b.run_id.is_empty()
+                            && b.request_id == completion.request_id
+                    }))
+            {
+                return Err(Error::not_found("scheduler not found"));
+            }
         }
         if self
             .chasm_nodes

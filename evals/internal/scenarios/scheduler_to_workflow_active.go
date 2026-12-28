@@ -27,7 +27,7 @@ func SchedulerToWorkflowActive(owner string) Scenario {
 
 // Seed on Go so both exporters consume the same persisted shape. A real open
 // execution blocks two deferred actions whose enqueue order differs from time order.
-func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash bool) error {
+func checkActiveExport(ctx context.Context, env *Env, owner string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, crash, drain bool) error {
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	wid := "temporal-sys-scheduler:" + id
@@ -48,13 +48,17 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 		}
 		running = w.GetRunID()
 		at := timestamppb.New(time.Now().Add(-time.Minute))
-		i.BufferedStarts = []*schedulespb.BufferedStart{{Attempt: 1, RequestId: blocker, WorkflowId: blocker, RunId: running, ActualTime: at, NominalTime: at, StartTime: at, HasCallback: true, OverlapPolicy: s.Schedule.Policies.OverlapPolicy}}
+		i.BufferedStarts = []*schedulespb.BufferedStart{{Attempt: 1, RequestId: blocker, WorkflowId: blocker, RunId: running, ActualTime: at, NominalTime: at, StartTime: at, HasCallback: !drain, OverlapPolicy: s.Schedule.Policies.OverlapPolicy}}
 		for _, n := range []int{1, 2} {
 			stamp := timestamppb.New(time.Now().Add(-time.Duration(n) * time.Second))
 			i.BufferedStarts = append(i.BufferedStarts, &schedulespb.BufferedStart{Attempt: -1, RequestId: fmt.Sprintf("%s-%d", id, n), WorkflowId: fmt.Sprintf("%s-target-%d", id, n), NominalTime: stamp, ActualTime: stamp, OverlapPolicy: s.Schedule.Policies.OverlapPolicy})
 		}
 		if _, err = c.CreateFromMigrationState(ctx, seed); err != nil {
 			return err
+		}
+		if drain {
+			i.BufferedStarts[0].HasCallback = true
+			return awaitDrainRegistration(ctx, ns, id, w, i)
 		}
 		return nil
 	}); err != nil {
@@ -90,7 +94,11 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 		phases = 1
 	}
 	for phase := range phases {
-		if err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+		exporter := owner
+		if drain && phase == 0 {
+			exporter = cluster.Go
+		}
+		if err := run(exporter, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				rid, root, err := migrationRows(ctx, ns, id)
 				if err != nil || rid == "" || root.GetClosed() || root.GetSchedule().GetState().GetPaused() || root.GetWorkflowMigration() != nil {
@@ -121,7 +129,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 					return crashReverseAtClose(ctx, env, c, seed, next, checkInput)
 				}
 				if _, err = c.MigrateToWorkflow(ctx, req); err != nil {
-					return fmt.Errorf("active export %s: %w", owner, err)
+					return fmt.Errorf("active export %s: %w", exporter, err)
 				}
 				if err := eventually(ctx, 30*time.Second, func() error {
 					rid, root, err := migrationRows(ctx, ns, id)
@@ -142,7 +150,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 				}
 			}
 			_, err := c.MigrateToWorkflow(ctx, req)
-			fmt.Printf("active export owner=%s phase=%d source=%s legacy=%s blocker=%s deferred=2 replay=%v\n", owner, phase, old, legacy, running, err)
+			fmt.Printf("active export owner=%s phase=%d source=%s legacy=%s blocker=%s deferred=2 replay=%v\n", exporter, phase, old, legacy, running, err)
 			if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "schedule closed" {
 				return fmt.Errorf("unexpected replay %v", err)
 			}
@@ -154,6 +162,12 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 			}
 			if current, err := legacyOwner(ctx, ns, blocker); err != nil || current != strings.ReplaceAll(running, "-", "") {
 				return fmt.Errorf("blocker changed %s %v", current, err)
+			}
+			if drain {
+				if phase == 0 {
+					return awaitWatcher(ctx, env, wid, blocker)
+				}
+				return drainReverse(ctx, env, ns, id, legacy, old, closed, i)
 			}
 			return schedulerTargetCount(ctx, ns, id, 0)
 		}); err != nil {

@@ -39,16 +39,9 @@ fn unsupported() -> Error {
 }
 
 pub(in crate::workflow::mutable_state) fn destination(state: &CallbackState) -> Result<String> {
-    #[cfg(feature = "eval-scheduler-chain")]
-    let manual = temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
-    #[cfg(not(feature = "eval-scheduler-chain"))]
-    let manual = false;
     match state.callback.as_ref().and_then(|cb| cb.variant.as_ref()) {
         Some(Variant::Nexus(nexus)) => {
-            if cfg!(feature = "eval-scheduler-delivery")
-                && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-                && (state.request_id.starts_with("sched-auto-") || manual)
-            {
+            if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
                 return Ok(nexus.url.clone());
             }
             let (scheme, rest) = nexus.url.split_once("://").ok_or_else(unsupported)?;
@@ -225,6 +218,25 @@ impl MutableState {
                     return Err(unsupported());
                 };
                 if self.chasm_nodes.len() != 3 || key != &format!("{}-0", state.request_id) {
+                    return Err(unsupported());
+                }
+                // A migrated workflow can carry a callback attached by Go via
+                // USE_EXISTING. Only accept persisted options-update registrations.
+                let attached = self
+                    .execution_state()
+                    .request_ids
+                    .get(&state.request_id)
+                    .is_some_and(|r| {
+                        r.event_type == EventType::WorkflowExecutionOptionsUpdated as i32
+                    });
+                #[cfg(feature = "eval-scheduler-chain")]
+                let manual =
+                    temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
+                #[cfg(not(feature = "eval-scheduler-chain"))]
+                let manual = false;
+                let enabled = cfg!(feature = "eval-scheduler-delivery")
+                    && (state.request_id.starts_with("sched-auto-") || manual);
+                if !attached && !enabled {
                     return Err(unsupported());
                 }
                 super::scheduler_token(self.namespace().id(), &state.request_id, &nexus.header)?;

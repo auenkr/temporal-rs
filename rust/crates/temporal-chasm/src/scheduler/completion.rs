@@ -45,7 +45,8 @@ pub fn handle_completion(
     completion: ChasmNexusCompletion,
 ) -> Result<bool, ServiceError> {
     let s = ctx.data(root)?;
-    if s.closed || s.sentinel || s.workflow_migration.is_some() {
+    let closed = s.closed;
+    if s.sentinel || s.workflow_migration.is_some() {
         return Err(ServiceError::failed_precondition(
             "scheduler is not accepting callbacks",
         ));
@@ -63,6 +64,14 @@ pub fn handle_completion(
         return Ok(false);
     };
     let tracked = start.overlap_policy != ScheduleOverlapPolicy::AllowAll as i32;
+    if closed {
+        if !tracked || !start.has_callback || start.run_id.is_empty() || id.is_empty() {
+            return Err(ServiceError::not_found("scheduler not found"));
+        }
+        if start.completed.is_some() {
+            return Ok(false);
+        }
+    }
     if !tracked && start.run_id.is_empty() {
         return Ok(false);
     }
@@ -166,7 +175,8 @@ pub fn handle_completion(
         });
     }
     #[cfg(feature = "eval-scheduler-chain")]
-    if buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+    if !closed
+        && buffer::supported(ctx.data(root)?, ctx.data(inv)?)
         && !ctx
             .data(inv)?
             .buffered_starts
@@ -185,7 +195,18 @@ pub fn handle_completion(
         }
     }
     let i = ctx.data_mut(inv)?;
-    if !settled(i) {
+    if closed {
+        // Match Go recordCompletedAction on retained history. Only V1 owns
+        // dispatch after closure, so do not arm invoker or generator tasks.
+        for start in &mut i.buffered_starts {
+            if start.attempt == -1 {
+                start.attempt = 0;
+            }
+        }
+        if let Some(next) = i.buffered_starts.iter_mut().find(|b| b.attempt == 0) {
+            next.desired_time = completion.close_time;
+        }
+    } else if !settled(i) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
     i.buffered_starts.sort_by_key(|b| {
@@ -199,6 +220,9 @@ pub fn handle_completion(
         i.buffered_starts.drain(first..end);
     }
     log(ctx, inv, format!("recording completed action: {id}"))?;
+    if closed {
+        return Ok(true);
+    }
     let generator = ctx
         .component(root, ComponentField::<Generator>::new("Generator"))?
         .ok_or_else(|| ServiceError::internal("missing generator"))?;

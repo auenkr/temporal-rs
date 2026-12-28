@@ -1,0 +1,176 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/chasm"
+	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func SchedulerToWorkflowDrain(owner string) Scenario {
+	return schedulerScenario(owner, "scheduler_to_workflow_drain")
+}
+
+func drainCallback(ctx context.Context, ns string, w client.WorkflowRun) (*callbackpb.CallbackState, error) {
+	rows, err := callbackRows(ctx, ns, w)
+	if err != nil {
+		return nil, err
+	}
+	return decodeCallback(rows["Callbacks#"+w.GetID()+"-0"])
+}
+
+func awaitDrainRegistration(ctx context.Context, ns, id string, w client.WorkflowRun, i *schedulerpb.InvokerState) error {
+	return eventually(ctx, 30*time.Second, func() error {
+		cb, err := drainCallback(ctx, ns, w)
+		if err != nil || cb.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY || cb.Attempt != 0 || cb.RequestId != w.GetID() {
+			return fmt.Errorf("waiting for standby callback %v %v", cb, err)
+		}
+		raw, key, err := chasm.UnpackNexusCallbackToken(cb.GetCallback().GetNexus().GetHeader()["temporal-callback-token"])
+		if err != nil {
+			return err
+		}
+		var ref persistencepb.ChasmComponentRef
+		if err := proto.Unmarshal(raw, &ref); err != nil {
+			return err
+		}
+		old, _, err := migrationRows(ctx, ns, id)
+		if err != nil || old == "" || ref.NamespaceId != ns || ref.BusinessId != id || strings.ReplaceAll(ref.RunId, "-", "") != old || key != w.GetID() {
+			return fmt.Errorf("wrong callback reference %v %v", &ref, err)
+		}
+		return verifyInvoker(ctx, ns, id, i)
+	})
+}
+
+// V1 watches the running workflow independently of the old CHASM callback.
+func awaitWatcher(ctx context.Context, env *Env, wid, target string) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	events := env.Client.GetWorkflowHistory(ctx, wid, "", true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext() {
+		e, err := events.Next()
+		if err != nil {
+			return fmt.Errorf("waiting for watcher of %s: %w", target, err)
+		}
+		a := e.GetActivityTaskScheduledEventAttributes()
+		if a == nil || !strings.Contains(a.GetActivityType().GetName(), "WatchWorkflow") {
+			continue
+		}
+		var req schedulespb.WatchWorkflowRequest
+		if err := converter.GetDefaultDataConverter().FromPayloads(a.Input, &req); err != nil {
+			return err
+		}
+		if req.LongPoll && req.GetExecution().GetWorkflowId() == target {
+			fmt.Printf("reverse watcher target=%s event=%d\n", target, e.EventId)
+			return nil
+		}
+	}
+	return fmt.Errorf("missing watcher of %s", target)
+}
+
+func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState) error {
+	wid := "temporal-sys-scheduler:" + id
+	block := i.BufferedStarts[0]
+	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
+	if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+		return err
+	}
+	if err := (resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}).completeTask(ctx, block.RunId, true); err != nil {
+		return fmt.Errorf("complete blocker: %w", err)
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		cb, err := drainCallback(ctx, ns, w)
+		if err != nil || cb.GetLastAttemptCompleteTime() == nil {
+			return fmt.Errorf("waiting for delivery %v %v", cb, err)
+		}
+		fmt.Printf("reverse callback status=%s attempt=%d failure=%v\n", cb.Status, cb.Attempt, cb.LastAttemptFailure)
+		return nil
+	}); err != nil {
+		return err
+	}
+	closeEvent, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+	if err != nil || closeEvent.GetWorkflowExecutionCompletedEventAttributes() == nil || closeEvent.EventTime == nil {
+		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
+	}
+	want := proto.Clone(i).(*schedulerpb.InvokerState)
+	done := want.BufferedStarts[0]
+	done.Completed = &schedulespb.CompletedResult{Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, CloseTime: closeEvent.EventTime}
+	want.BufferedStarts = append(want.BufferedStarts[1:], done)
+	want.BufferedStarts[0].DesiredTime = closeEvent.EventTime
+	want.BufferedStarts[0].Attempt = 0
+	want.BufferedStarts[1].Attempt = 0
+	if err := verifyInvoker(ctx, ns, id, want); err != nil {
+		return fmt.Errorf("closed scheduler completion: %w", err)
+	}
+	fmt.Printf("reverse recorded blocker=%s closed=%v deferred=2\n", done.RunId, done.Completed.CloseTime)
+
+	for n, start := range i.BufferedStarts[1:] {
+		// Pinned V1 defaults to the version before MigrationHandoffFixes.
+		target := id + "-target-" + start.NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
+		var rid string
+		if err := eventually(ctx, 30*time.Second, func() error {
+			var err error
+			rid, err = legacyOwner(ctx, ns, target)
+			if err != nil || rid == "" {
+				return fmt.Errorf("waiting for deferred %s %v", target, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := schedulerTargetCount(ctx, ns, id, n+1); err != nil {
+			return err
+		}
+		if n == 0 {
+			if err := awaitWatcher(ctx, env, wid, target); err != nil {
+				return err
+			}
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
+				return err
+			}
+		}
+		run, err := uuid.Parse(rid)
+		if err != nil {
+			return err
+		}
+		task := resetWorkflow{env: env, id: target, queue: "sentinel-test"}
+		if err := task.completeTask(ctx, run.String(), true); err != nil {
+			return fmt.Errorf("complete deferred %d: %w", n, err)
+		}
+		if err := env.Client.GetWorkflow(ctx, target, run.String()).Get(ctx, nil); err != nil {
+			return err
+		}
+		fmt.Printf("reverse drained ordinal=%d target=%s run=%s\n", n+1, target, rid)
+	}
+	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+		return fmt.Errorf("legacy changed %s %v", current, err)
+	}
+	if rid, root, err := schedulerRoot(ctx, ns, id, true); err != nil || rid != old || !proto.Equal(root, closed) {
+		return fmt.Errorf("closed source changed %v %v", root, err)
+	}
+	if err := schedulerTargetCount(ctx, ns, id, 2); err != nil {
+		return err
+	}
+	cb, err := drainCallback(ctx, ns, w)
+	if err != nil {
+		return err
+	}
+	if err := verifyInvoker(ctx, ns, id, want); err != nil {
+		return err
+	}
+	return verifySuccess(cb, 1)
+}

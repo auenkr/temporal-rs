@@ -1906,3 +1906,56 @@ open workflow. The fixture does not exercise callback delivery, completion,
 subsequent queue draining, a tick during migration, or a crash during active
 export. Prior crash tests used idle paused schedules. The production delta is
 `git diff 58d8c11b2..89b94f1e3 -- rust/`.
+
+### Real callback and ordered BUFFER_ALL drain after reverse migration
+
+`scheduler_to_workflow_drain` extends the active fixture. Go imports the
+unpaused scheduler with HasCallback false and attaches a real Nexus callback
+via USE_EXISTING. The fixture checks standby status, request ID and exact
+namespace, business ID and run from the token before export. Go exports to V1
+on both sides. The baseline keeps Go History across restarts. The candidate
+moves Go → Rust after V1 schedules its blocker watch, then Rust → Go while
+V1 is watching the first target. Frontend, Matching and Worker stay Go.
+
+* 52122472446 exposed an incorrect test assumption. Pinned Go
+  6f1263af4e13f70502187053004d4680d582e043 defaults to the version before
+  MigrationHandoffFixes. It uses the base workflow ID and nominal UTC time
+  truncated to seconds. The worker log showed the timestamped target.
+* 52124625340 passed Go. Matching reported Unimplemented `unsupported callback
+  tree or task` when Rust loaded the blocker. Its task poll timed out. Rust also
+  dead-lettered an unhandled scheduler transfer. Rust now recognizes an already
+  satisfied scheduler.callbacks task using Go's needsCallback predicate. Real
+  outstanding reattachment remains unsupported. The normal build validates a
+  persisted options-update attachment, one callback, exact key and envelope,
+  namespace, request and scheduler root run. New registration remains gated.
+* 52128149037 drained both queues but diagnostics showed Go changed the closed
+  invoker and Rust merely acknowledged delivery. Rust now records the exact-run
+  completion without updating a replacement current pointer or arming new work.
+* [52130828202](https://github.com/auenkr/temporal-rs/actions/runs/52130828202)
+  at 6aaa5ed4aaa94f35ba0ab05299b95aabc74941d6 passed the stronger check on
+  both sides. The callback succeeded once. The entire persisted invoker matched
+  before drain and after handback. The tracked blocker moved behind the pending
+  entries with its history close time and completed status. Both attempts became
+  zero and the first desired time matched that close time. The source root stayed
+  closed and unchanged, and the same single V1 run remained current. Replay
+  returned FailedPrecondition `schedule closed` before and after takeover.
+
+V1 WatchWorkflow drives the queue separately from the retained CHASM callback.
+Both sides observed watcher events 8 and 19. There were zero targets before
+blocker completion and one before and after the second swap while target one
+was open. Both workflow tasks completed and both exact runs returned success.
+Exactly two executions remained, in reverse nominal timestamp order.
+
+| History | V1 run | First target run | Second target run |
+| --- | --- | --- | --- |
+| Go | 01a2b82ac80075f8804ddf4c92939b0c | 01a2b82addbe765c83a988b59e9c39e7 | 01a2b82af3037003ba1dfeae86bb4652 |
+| Go → Rust → Go | 01a2b82b39d97cf6a840492c95eaca25 | d1327c62ab2b492ab56804aa12d39a4b | 01a2b82b6dcc7a238fc37e1748565b71 |
+
+The mixed run used History PIDs 11485 → 11601 → 11740. No Rust task failure
+or DLQ enqueue appeared in the final artifact. Both worker logs showed transient
+WatchWorkflow Unavailable during swaps and the existing activity retry policy
+recovered. No fixture retries of failed writes or deadline changes were added.
+One iteration per side covers a successful no-result blocker and two deferred
+starts. It does not cover failed blockers, Rust attaching a new callback,
+version 13 target naming, a mid-export crash or uninterrupted watch RPCs.
+Production delta `git diff c4ea9738c..6aaa5ed4a -- rust/`.
