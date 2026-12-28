@@ -1,0 +1,150 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	deploy "go.temporal.io/server/api/deployment/v1"
+    "go.temporal.io/server/common/sdk"
+	wd "go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func TestDeploymentDispatch(t *testing.T) {
+	if os.Getenv("EVALS_SCENARIO") != "deployment_dispatch" {
+		t.Skip("isolated Worker lifecycle comparison")
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_deployment_dispatch" {
+		t.Fatal("requires disposable Actions PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := os.Getenv("WORKER_IMPL")
+	if owner != cluster.Rust {
+		t.Fatal("invalid worker")
+	}
+	target := "evals-deployment-" + uuid.NewString()
+	env, err := serverEnvironment()
+	must(err)
+	env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target)
+	services := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
+	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, Env: env, LogDir: os.Getenv("RESULTS"),
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
+	must(err)
+	defer servers.Kill()
+	initial := servers.PIDs()
+	dial := func(namespace string) client.Client {
+		connection, err := client.DialContext(ctx, client.Options{DataConverter:sdk.PreferProtoDataConverter,HostPort: cluster.FrontendAddress, Namespace: namespace})
+		must(err)
+		if namespace != "temporal-system" {
+			_, err = connection.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+				Namespace: namespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+			})
+			must(err)
+		}
+		for {
+			if _, err := connection.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: namespace}); err == nil {
+				return connection
+			}
+			must(ctx.Err())
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	selected := dial(target)
+	defer selected.Close()
+    other:="evals-deployment-"+uuid.NewString()
+    control:=dial(other);defer control.Close()
+    const queue="temporal-sys-per-ns-tq"
+    start:=func(c client.Client,ns,kind,id string)client.WorkflowRun{
+    desc,err:=c.WorkflowService().DescribeNamespace(ctx,&workflowservice.DescribeNamespaceRequest{Namespace:ns});must(err)
+    var input any=&deploy.WorkerDeploymentWorkflowArgs{NamespaceName:ns,NamespaceId:desc.NamespaceInfo.Id,DeploymentName:"probe"}
+    if kind==wd.WorkerDeploymentVersionWorkflowType {input=&deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName:ns,NamespaceId:desc.NamespaceInfo.Id,VersionState:&deploy.VersionLocalState{Version:&deploy.WorkerDeploymentVersion{DeploymentName:"probe",BuildId:"build"}}}}
+    r,err:=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:queue,WorkflowExecutionTimeout:4*time.Minute},kind,input);must(err);return r
+    }
+	for phase := range 2 {
+		if phase == 1 {
+			must(servers.StopService("worker"))
+			must(servers.StartService(ctx, "worker"))
+		}
+		pids := servers.PIDs()
+		for service, impl := range services {
+			pid := pids[service]
+			path, err := verifiedExecutable(pid, impl)
+			must(err)
+			args, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			must(err)
+			if !strings.Contains(string(args), "start\x00--service\x00"+service+"\x00") || (pid != initial[service]) != (phase == 1 && service == "worker") {
+				t.Fatalf("unexpected %s process %d", service, pid)
+			}
+			t.Logf("%s pid=%d exe=%s", service, pid, path)
+		}
+		identity := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pids["worker"], target)
+ for _,kind:=range []string{wd.WorkerDeploymentWorkflowType,wd.WorkerDeploymentVersionWorkflowType}{
+ id:="mock-"+uuid.NewString()
+ pending:=start(control,other,kind,id)
+ run:=start(selected,target,kind,id)
+ first:=run.GetRunID()
+ activity:="StartWorkerDeploymentWorkflow"
+ if kind==wd.WorkerDeploymentWorkflowType{
+ activity="StartWorkerDeploymentVersionWorkflow"
+ handle,err:=selected.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:id,RunID:first,UpdateName:wd.CreateWorkerDeploymentVersion,Args:[]any{&deploy.CreateWorkerDeploymentVersionArgs{Version:"probe.build",RequestId:"request-1",Identity:"fixture"}},WaitForStage:client.WorkflowUpdateStageCompleted});must(err)
+ var result deploy.CreateWorkerDeploymentVersionResponse;must(handle.Get(ctx,&result))
+ }else{
+ must(selected.SignalWorkflow(ctx,id,first,wd.ForceCANSignalName,&deploy.ForceCANVersionSignalArgs{}))
+ }
+ hist:=selected.GetWorkflowHistory(ctx,id,first,true,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ var events []string
+ var next string
+ for hist.HasNext(){
+ e,err:=hist.Next();must(err)
+ if a:=e.GetWorkflowTaskCompletedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity)}
+ if a:=e.GetActivityTaskScheduledEventAttributes();a!=nil{require.Equal(t,queue,a.TaskQueue.Name);events=append(events,a.ActivityType.Name)}
+ if a:=e.GetActivityTaskStartedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity);require.Equal(t,int32(1),a.Attempt);events=append(events,"started")}
+ if e.GetActivityTaskCompletedEventAttributes()!=nil{events=append(events,"done")}
+ require.Nil(t,e.GetActivityTaskFailedEventAttributes());require.Nil(t,e.GetWorkflowTaskFailedEventAttributes());require.Nil(t,e.GetWorkflowTaskTimedOutEventAttributes())
+ if a:=e.GetWorkflowExecutionContinuedAsNewEventAttributes();a!=nil{
+ next=a.NewExecutionRunId
+ if kind==wd.WorkerDeploymentWorkflowType{
+ var args deploy.WorkerDeploymentWorkflowArgs;must(sdk.PreferProtoDataConverter.FromPayloads(a.Input,&args));require.Equal(t,"request-1",args.State.Versions["probe.build"].CreateRequestId)
+ }else{
+ var args deploy.WorkerDeploymentVersionWorkflowArgs;must(sdk.PreferProtoDataConverter.FromPayloads(a.Input,&args));require.True(t,args.VersionState.StartedDeploymentWorkflow)
+ }
+ break
+ }
+ }
+ require.Equal(t,[]string{activity,"started","done"},events);require.NotEmpty(t,next)
+ // Wait for the new run to process its start. It must not dispatch a second activity.
+ resumed:=selected.GetWorkflowHistory(ctx,id,next,true,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ ready:=false
+ for resumed.HasNext(){
+ e,err:=resumed.Next();must(err)
+ require.Nil(t,e.GetWorkflowTaskFailedEventAttributes())
+ if a:=e.GetWorkflowTaskCompletedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity);ready=true;break}
+ }
+ require.True(t,ready)
+ check:=selected.GetWorkflowHistory(ctx,id,next,false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ for check.HasNext(){e,err:=check.Next();must(err);require.Nil(t,e.GetActivityTaskScheduledEventAttributes())}
+ outside:=control.GetWorkflowHistory(ctx,id,pending.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ var types []enums.EventType
+ for outside.HasNext(){e,err:=outside.Next();must(err);types=append(types,e.EventType)}
+ require.Equal(t,[]enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED},types)
+ t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s",phase,kind,identity,first,next,pending.GetRunID(),activity)
+ }
+ }
+}

@@ -34,6 +34,10 @@ use crate::{
     scheduler,
 };
 
+mod deployment;
+pub use deployment::MockDeploymentStarts;
+const DEPLOYMENT: &str = "deployment-startup-probe";
+
 const SCHEDULER: &str = "scheduler";
 const BATCHER: &str = "batcher";
 const DUMMY: &str = "dummy";
@@ -46,8 +50,7 @@ const STICKY_TIMEOUT: temporal_common::go::Duration = temporal_common::go::Durat
 
 /// What the components get from the server process.
 pub struct Dependencies {
-    /// The only namespace with a worker. The component for worker deployments is not ported, and a
-    /// worker without it would fail the tasks that belong to it.
+    /// The only namespace with a worker. Shared deployment polling remains disabled.
     pub namespace: String,
     pub config: Arc<Collection>,
     pub metrics: Handler,
@@ -63,6 +66,7 @@ pub struct Dependencies {
 }
 
 pub struct Components {
+    deployment: Option<Arc<dyn MockDeploymentStarts>>,
     dependencies: Dependencies,
     specs: Arc<SpecBuilder>,
     cache: Arc<WorkflowCache>,
@@ -78,10 +82,18 @@ impl Components {
             size => usize::try_from(size).unwrap_or(0),
         };
         Self {
+            deployment: None,
             specs: Arc::new(SpecBuilder::new(move || warn.get(), move || max.get())),
             cache: WorkflowCache::new(cache_size),
             dependencies,
         }
+    }
+
+    /// Opt into the two startup workflows only on an isolated namespace.
+    pub fn with_mock_deployment_starts(mut self, providers: Arc<dyn MockDeploymentStarts>) -> Result<Self,String> {
+        deployment::validate(&self.dependencies.namespace)?;
+        self.deployment = Some(providers);
+        Ok(self)
     }
 
     /// Returns what keeps the limit for starts up to date.
@@ -204,6 +216,7 @@ impl NamespaceRuntime for Components {
         if keys::ENABLE_BATCHER_NAMESPACE.get(config).value(name) {
             components.push(BATCHER);
         }
+        if self.deployment.is_some() { components.push(DEPLOYMENT); }
         components.push(DUMMY);
         components
     }
@@ -227,6 +240,13 @@ impl NamespaceRuntime for Components {
                     plan.allocation,
                 )),
                 BATCHER => self.register_batcher(&mut registry, &namespace),
+                DEPLOYMENT => {
+                    if namespace.name() != self.dependencies.namespace || plan.namespace != namespace.name() || plan.task_queue != temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE {
+                        return Err(RuntimeError::Fatal("deployment worker scope mismatch".into()));
+                    }
+                    let provider = self.deployment.clone().ok_or_else(||RuntimeError::Fatal("missing deployment mocks".into()))?;
+                    deployment::register(&mut registry, provider);
+                }
                 DUMMY => dummy::register(&mut registry),
                 other => {
                     let message = format!("unknown component of a namespace worker: {other}");
