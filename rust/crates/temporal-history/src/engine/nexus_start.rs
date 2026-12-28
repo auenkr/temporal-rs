@@ -10,6 +10,7 @@ use temporal_proto::temporal::api::{
     enums::v1::{NexusOperationIdConflictPolicy as Conflict, NexusOperationIdReusePolicy as Reuse},
     errordetails::v1::NexusOperationExecutionAlreadyStartedFailure,
     workflowservice::v1::{
+        DescribeNexusOperationExecutionRequest, DescribeNexusOperationExecutionResponse,
         PollNexusOperationExecutionRequest, PollNexusOperationExecutionResponse,
         StartNexusOperationExecutionResponse as Response,
     },
@@ -18,6 +19,47 @@ use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_targe
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::StartNexusOperationRequest;
 
 impl WorkflowApi {
+    pub(crate) async fn describe_operation(
+        &self,
+        namespace: &str,
+        request: DescribeNexusOperationExecutionRequest,
+        deadline: Option<crate::time::Time>,
+    ) -> Result<DescribeNexusOperationExecutionResponse> {
+        use temporal_dynamicconfig::keys::nexus_operation::{LONG_POLL_BUFFER, LONG_POLL_TIMEOUT};
+        let shard = self.shard()?;
+        let mut key = WorkflowKey::new(namespace, &request.operation_id, &request.run_id);
+        let archetype = generate_type_id("nexusoperation.operation");
+        let long_poll = !request.long_poll_token.is_empty();
+        let wait = async {
+            loop {
+                let mut lease = self.any_run(&shard, &key, archetype).await?;
+                let state = lease.state().expect("loaded operation");
+                key = state.workflow_key();
+                let result = state.describe_operation(&request, &shard.services().metrics)?;
+                lease.release()?;
+                if let Some(response) = result {
+                    return Ok(response);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        if !long_poll {
+            return wait.await;
+        }
+        let timeout = LONG_POLL_TIMEOUT
+            .get(&self.dynamic)
+            .value(&request.namespace);
+        let buffer = LONG_POLL_BUFFER
+            .get(&self.dynamic)
+            .value(&request.namespace);
+        let budget = deadline.map_or(timeout, |end| {
+            timeout.min(crate::time::sub(end, shard.now()) - buffer)
+        });
+        tokio::time::timeout(budget.to_std(), wait)
+            .await
+            .unwrap_or_else(|_| Ok(Default::default()))
+    }
+
     pub(crate) async fn poll_operation(
         &self,
         namespace: &str,

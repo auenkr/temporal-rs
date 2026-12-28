@@ -87,6 +87,10 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if accepted.Version != started.Version+2 || accepted.transition.TransitionCount != started.transition.TransitionCount+2 {
 		return fmt.Errorf("cancel acceptance versions %d->%d transitions %d->%d", started.Version, accepted.Version, started.transition.TransitionCount, accepted.transition.TransitionCount)
 	}
+	initial, err := describeSwap(ctx, op.NewNexusOperationServiceClient(first), env.Namespace, key, nil, accepted, nil)
+	if err != nil {
+		return fmt.Errorf("initial describe: %w", err)
+	}
 	old := env.Cluster.PIDs()["history"]
 	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
@@ -109,6 +113,16 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 		return err
 	}
 	if err := checkCancelReplay(accepted, replayed); err != nil {
+		return err
+	}
+	advanced, err := describeSwap(ctx, client, env.Namespace, key, initial.LongPollToken, replayed, nil)
+	if err != nil {
+		return fmt.Errorf("replay describe: %w", err)
+	}
+	if !proto.Equal(initial.Info.CancellationInfo, advanced.Info.CancellationInfo) {
+		return fmt.Errorf("cancellation changed across replacement")
+	}
+	if err := describeGuards(ctx, client, env.Namespace, key, advanced.LongPollToken); err != nil {
 		return err
 	}
 	frontend, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
@@ -152,6 +166,10 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 			return fmt.Errorf("owner completion explicit=%t stage=%v: %v", rid != "", result.GetWaitStage(), err)
 		}
 	}
+	terminal, err := describeSwap(ctx, client, env.Namespace, key, advanced.LongPollToken, end, completion)
+	if err != nil {
+		return fmt.Errorf("terminal describe: %w", err)
+	}
 	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
@@ -161,6 +179,13 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	}
 	defer reload.Close()
 	client = op.NewNexusOperationServiceClient(reload)
+	control, err := describeSwap(ctx, client, env.Namespace, key, nil, end, completion)
+	if err != nil {
+		return fmt.Errorf("Go control describe: %w", err)
+	}
+	if !proto.Equal(terminal, control) {
+		return fmt.Errorf("terminal describe differs from Go after reload: %s", describeDifferences(terminal, control))
+	}
 	for _, rid := range []string{run, ""} {
 		response, err := client.DescribeNexusOperation(ctx, &op.DescribeNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
 			Namespace: env.Namespace, OperationId: id, RunId: rid, IncludeOutcome: true,
