@@ -9,4 +9,17 @@ successor, preserved cancellation reason, requester, details and close time,
 and exact NotFound for old completion and cancellation tokens while the new
 run is active and after it completes. Compare both executions, CHASM nodes
 and current pointer across each stale call. No replication or concurrency
-claim. Actions verification pending; remove the branch trigger on integration.
+claim.
+
+Actions `52219410601`, paired job `161481535617`, passed at
+`1bbc6ee9b7dcd1916b05bde464f05407cf872114`. The all-Go lane ran three Go
+restarts; the Rust History lane ran Rust → Rust, Rust → Go and Go → Rust
+with Go peers. Both passed the predecessor, successor and stale-call checks
+above. No new production change was required.
+
+M2: take the selector in `evals/cmd/evals/main.go` and shared fixture in
+`evals/internal/scenarios/history_standalone_reuse_token.go` from that SHA.
+Append `history_standalone_reuse_canceled` once to the existing
+`history-reuse-cancel.yml` matrix, retaining successful reuse and both lost-ack
+controls. Omit the temporary `history-reuse-after-cancel.yml` caller. The
+paired job ran only the new selector, not the expanded matrix.
