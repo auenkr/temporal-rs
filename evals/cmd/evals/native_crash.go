@@ -88,6 +88,8 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 	}
 	var checkpoints []int64
 	var rowsAfterKill []string
+	var killedPID int
+	var offlineNext int64
 	deliveries := 3
 	if swap != "" {
 		deliveries = 2
@@ -123,7 +125,23 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 				return err
 			}
 			if index == 0 {
-				if err := stopRestoreServer(active.peers[0]); err != nil {
+				if os.Getenv("NATIVE_SOURCE_LOSS") == "true" {
+					cmd := active.peers[0]
+					if err := cmd.Process.Kill(); err != nil {
+						return err
+					}
+					_ = cmd.Wait()
+					active.peers[0] = nil
+					if cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+						return fmt.Errorf("unexpected source exit %v", cmd.ProcessState)
+					}
+					killedPID = cmd.Process.Pid
+					_, offlineNext, err = pollCheckpoint(ctx)
+					if err != nil || offlineNext != initial {
+						return fmt.Errorf("source offline checkpoint %d expected %d: %v", offlineNext, initial, err)
+					}
+					fmt.Printf("source SIGKILL pid=%d offline next=%d\n", killedPID, offlineNext)
+				} else if err := stopRestoreServer(active.peers[0]); err != nil {
 					return err
 				}
 				active.peers[0] = nil
@@ -267,5 +285,8 @@ WHEN (NEW.shard_id=1 AND NEW.workflow_id LIKE 'native-crash-%') EXECUTE FUNCTION
 	trace := map[string]any{"run": run.RunId, "task": task, "digest": digest, "initial": initial, "durable": durable}
 	trace["events"], trace["closedEvents"] = len(recovered.Events), len(want.Events)
 	trace["checkpoints"], trace["rowsAfterKill"] = checkpoints, rowsAfterKill
+	if killedPID != 0 {
+		trace["killedPID"], trace["offlineNext"] = killedPID, offlineNext
+	}
 	return streamProof(ctx, "recovered", active, standby, trace)
 }

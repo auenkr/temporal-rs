@@ -11,6 +11,8 @@ on:
         required: true
       global_restore:
         type: boolean
+      source_loss:
+        type: boolean
       remote_namespace:
         type: boolean
       frontend_bootstrap:
@@ -487,6 +489,7 @@ jobs:
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#crash-}"
             if [[ '${{ inputs.fixture }}' == native-source-swap ]]; then
               export NATIVE_SOURCE_SWAP="$RESTORE_RUST_PEERS"
+              export NATIVE_SOURCE_LOSS="${{ inputs.source_loss }}"
               if [[ "$RESTORE_RUST_PEERS" == control ]]; then export RESTORE_RUST_PEERS=go; fi
             fi
             export NATIVE_CRASH="$RUNNER_TEMP/native-cut"

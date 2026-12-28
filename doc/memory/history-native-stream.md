@@ -203,3 +203,29 @@ After release it reached `2097152`. Local histories with redirection off
 matched exactly at two events and again at three after termination, with
 one execution at next_event_id 4. This checks History payload identity,
 not identical stream watermarks, abrupt source death or Rust receivers.
+
+## Source SIGKILL with a live Rust receiver
+
+`t3/history-native-source-loss` from `54eb03803`, tested
+`6f8373f63ef767a682ca9d002f7d305e9b8d84c2` with the same pinned Go.
+Dispatch `history-native-source-swap.yml` with `scenario=abrupt`; the
+`graceful` option keeps the Go receiver comparison above. Actions
+`52180069767` attempt 1 passed all three jobs and verifier `161358765415`,
+artifact `history-native-source-swap` `18004741430`.
+
+| Source | Job | Task | Killed → replacement PID | Live Rust receiver PID |
+| --- | --- | --- | --- | --- |
+| Go → Go | 161355138706 | 1048579 | 25192 → 25369 | 25276 |
+| Go → Rust | 161355139102 | 1048582 | 23148 → 23340 | 23231 |
+| Rust → Go | 161355139030 | 1048581 | 23070 → 23266 | 23155 |
+
+The receiver had committed one execution at next_event_id 3 and sent ACK
+`1048584`, withheld by the source Frontend. The harness verified SIGKILL
+of the source listener and read PostgreSQL before launching its replacement.
+In every job next was `1048576` before death, while offline and after replay
+in epoch 2. The same Rust listener PID and socket inode persisted throughout.
+The replay matched the original run, task ID and deterministic History
+attributes digest. After ACK release next reached `2097152`. Exactly two
+events matched before termination and three afterward with one SQL row at
+next_event_id 4. This isolates source History loss, not node or database
+failure. No production change or unary coverage adjustment was required.
