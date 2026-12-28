@@ -1,0 +1,42 @@
+name: History supplemental evidence
+on:
+  push:
+    branches: [t3/history-isolated-validator]
+    paths: [.github/workflows/history-isolated-evidence.yml, evals/scripts/history-isolated-evidence.py]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: JSON array of family, revision and run objects, one per independent report
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets || '[{"family":"replication","revision":"cdeadac9a74d7a14f99df830b6ef13be60976443","run":"52170507268"},{"family":"import","revision":"a2b622ad22c150e99f4d18de75ff443932dfee94","run":"52172275731"},{"family":"stream","revision":"7dd7fc3ffec38d3587bbb6afcfb78bda771610d9","run":"52172433551"}]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.target.revision }}
+          path: tested
+          submodules: true
+          persist-credentials: false
+      - name: Validate archived evidence and rejection controls
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ toJSON(matrix.target) }}
+        run: python3 evals/scripts/history-isolated-evidence.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-supplement-${{ matrix.target.family }}-${{ matrix.target.run }}
+          path: supplement.json
+          if-no-files-found: error

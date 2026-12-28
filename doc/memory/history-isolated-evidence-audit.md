@@ -1,6 +1,18 @@
 # Same-revision History evidence outside the strict checker
 
-Recommendation for M2: keep `history-rpc-evidence.py` and its strict result unchanged. Publish a separate, versioned supplement keyed by measured SHA and Go pin. This is a source audit, not an implemented reader or a new coverage total.
+Keep `history-rpc-evidence.py` and its strict result unchanged. The supplemental validator produces independent reports keyed by measured SHA and Go pin, not a new coverage total.
+
+## Verified supplemental validator
+
+Actions `52174267830` at `50d3fa6bac992df3f4054c866dc0f5b99cceb0ff` read existing archives only. Each job accepted the original evidence, then separately rejected a missing required member (`incomplete`) and an altered embedded SHA (`revision`) in memory. All six rejection controls passed.
+
+| Validator job | Family | Producer run | Measured revision | Accepted methods |
+| --- | --- | --- | --- | --- |
+| 161336407788 | replication | 52170507268 | `cdeadac9a74d7a14f99df830b6ef13be60976443` | ReapplyEvents, ReplicateWorkflowState |
+| 161336408068 | import | 52172275731 | `a2b622ad22c150e99f4d18de75ff443932dfee94` | ImportWorkflowExecution, ReplicateEventsV2 |
+| 161336408120 | stream | 52172433551 | `7dd7fc3ffec38d3587bbb6afcfb78bda771610d9` | StreamWorkflowReplicationMessages (native delivery only) |
+
+Manual `history-isolated-evidence.yml` input `targets` is a JSON array, e.g. `[{"family":"replication","revision":"cdeadac9a74d7a14f99df830b6ef13be60976443","run":"52170507268"}]`. Each job writes `supplement.json` under `history-supplement-<family>-<run>`. Use live artifacts only. The validator requires attempt 1 to avoid ambiguous artifact attribution. It does not reconstruct runner process checks from saved snapshots or aggregate across families. These three measurements have different SHAs; none changes the strict 59 at `2c81a2736`.
 
 ## Admission and reporting
 

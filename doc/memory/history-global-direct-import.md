@@ -50,7 +50,7 @@ GitHub Actions reported one successful attempt (attempt 1) for run
 at the measured SHA above. The attempt's jobs matched all four successful
 job IDs. At audit time the run listed exactly one unexpired artifact per
 expected name, with the IDs above and the same head SHA. This confirms the
-external attempt binding. We did not independently inspect the archive contents.
+external attempt binding. A subsequent [archive validation](history-isolated-evidence-audit.md) accepted all four artifacts in Actions job 161336408068 and rejected both negative controls.
 
 The integrated fixture enables capture with `HISTORY_IMPORT_PROOF=true` in
 the separate supplemental workflow. See [the M2 supplement](history-seven-m2-supplement.md)
