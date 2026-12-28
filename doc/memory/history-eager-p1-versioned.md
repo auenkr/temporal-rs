@@ -36,8 +36,25 @@ controls in the checker, keep VersionedEager after HistoryEagerCancel and
 retain the replacement listener windows. Do not overwrite newer rollout files
 with the baseline evaluation pick. No rollout code was changed here.
 
-Source reconciliation only. No CI dispatched. M5 run `52188554692` covers
-stable deployments on its own branch. `52193036995` covers simulated current
-changes on `1498b924a`. Neither proves this combination. M2 should use the
-final candidate's `history_eager_peers` result for combined evidence. No real
-rollout, competing poll or standalone retry result is inferred here.
+## Combined pre-rollout verification
+
+[Actions 52196983695](https://github.com/auenkr/temporal-rs/actions/runs/52196983695)
+passed on attempt 1 at `b705410b68d6b71959c3a088b1022ed1ea8db5a5`.
+Job `161409652082`, artifact `18012165990` (`evals`). A single dispatch of
+`history_eager_peers` ran all 22 cases once on each PostgreSQL target, first
+with Go and then with Rust History and unchanged Go implementations of
+Frontend, Matching and Worker. Go pin `6f1263af4e13f70502187053004d4680d582e043`.
+
+Both sides verified 16 inline grants, 17 Matching starts, 33 linked completions,
+two pre-start cancellations and two legacy cross-queue rejections. The checker
+required listener and process proofs for each scenario, exact delivery and
+completion identities, mixed grants 5 and 7 with pickup 6, the cancellation
+survivor, destination denial, terminal redirect workers and stable blue
+pinned and auto-upgrade deployments. Formatting and both builds passed.
+No gate edits, retries or replacement dispatches were needed.
+
+This is evidence for the selective combination through `347252dcd` only.
+It excludes M5's later partial deployment and rollout additions, competing
+polls, the separate mixed takeover selectors and standalone retry suite.
+M5 run `52193036995` covers simulated current changes on `1498b924a` only.
+Do not attribute these results to a later integration SHA.
