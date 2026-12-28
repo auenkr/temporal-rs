@@ -359,6 +359,44 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
 }
 
 impl WorkflowApi {
+    pub(super) async fn process_namespace_backoff(&self, task: &Task) -> Result<()> {
+        let key = &task.workflow_key;
+        if key.namespace_id != SYSTEM_NAMESPACE_ID {
+            return Err(Error::invalid_argument("invalid namespace retry task"));
+        }
+        let archetype = generate_type_id("namespacereplication.namespacereplication");
+        let shard = self.shard()?;
+        Self::active_namespace(&shard, SYSTEM_NAMESPACE_ID).await?;
+        let mut lease = self.any_run(&shard, key, archetype).await?;
+        let state = lease.state().expect("loaded");
+        if !state.is_running() || state.root_archetype() != archetype {
+            return lease.release();
+        }
+        let mut component = state.namespace_mutation()?;
+        if component.status() != ComponentStatus::Running {
+            return lease.release();
+        }
+        let due = state.take_namespace_backoffs(task.visibility_time)?;
+        if due.is_empty() {
+            return lease.release();
+        }
+        let mut ready = Vec::new();
+        for retry in due {
+            if let Some(peer) = component.peer_apply.get_mut(&retry.target_cell)
+                && peer.outcome() == Peer::FailedRetriable
+                && peer.attempt_count == retry.attempt
+            {
+                peer.outcome = Peer::Pending.into();
+                ready.push(retry);
+            }
+        }
+        state.store_namespace_mutation(archetype, &component, None)?;
+        for (index, retry) in ready.iter().enumerate() {
+            state.store_namespace_peer(&retry.target_cell, retry.attempt, ZERO, index as i64 + 1)?;
+        }
+        self.persist_update(&shard, lease).await
+    }
+
     pub fn is_namespace_peer(task: &Task) -> bool {
         use crate::tasks::Category;
         matches!(&task.kind, TaskKind::Chasm(c)

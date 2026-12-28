@@ -65,6 +65,55 @@ impl MutableState {
         }
     }
 
+    pub(crate) fn take_namespace_backoffs(
+        &mut self,
+        cutoff: Time,
+    ) -> Result<Vec<ApplyPeerBackoffTask>> {
+        use prost::Message;
+        let root = self.chasm_nodes.get_mut("").expect("namespace root");
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("invalid namespace mutation root"));
+        };
+        let mut due = Vec::new();
+        for task in &attrs.pure_tasks {
+            if time_value(task.scheduled_time.as_ref()) > cutoff {
+                break;
+            }
+            if task.type_id != generate_type_id("namespacereplication.apply_peer_backoff") {
+                return Err(Error::NotPorted("unknown namespace pure task"));
+            }
+            let data = task
+                .data
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing namespace backoff"))?;
+            due.push(
+                ApplyPeerBackoffTask::decode(&data.data[..])
+                    .map_err(|err| Error::internal(err.to_string()))?,
+            );
+        }
+        if !due.is_empty() {
+            attrs.pure_tasks.drain(..due.len());
+            self.schedule_namespace_wakeup()?;
+        }
+        Ok(due)
+    }
+
+    fn schedule_namespace_wakeup(&mut self) -> Result<()> {
+        let root = self.chasm_nodes.get_mut("").expect("namespace root");
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("invalid namespace mutation root"));
+        };
+        if let Some(first) = attrs.pure_tasks.first_mut()
+            && first.physical_task_status == 0
+        {
+            first.physical_task_status = 1;
+            let due = time_value(first.scheduled_time.as_ref());
+            let archetype_id = attrs.type_id;
+            self.add_task(self.new_task(due, crate::tasks::TaskKind::ChasmPure { archetype_id }));
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_namespace_peer(&mut self, cell: &str) -> Result<()> {
         use prost::Message;
         let root = self.chasm_nodes.get_mut("").expect("namespace root");
@@ -102,6 +151,20 @@ impl MutableState {
         let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
             return Err(Error::internal("invalid namespace mutation root"));
         };
+        if type_id == generate_type_id("namespacereplication.apply_peer_backoff") {
+            attrs.pure_tasks.push(Logical {
+                type_id,
+                data: Some(data),
+                scheduled_time: Some(to_proto_timestamp(due)),
+                versioned_transition: version,
+                versioned_transition_offset: offset,
+                ..Default::default()
+            });
+            attrs
+                .pure_tasks
+                .sort_by_key(|task| time_value(task.scheduled_time.as_ref()));
+            return self.schedule_namespace_wakeup();
+        }
         attrs.side_effect_tasks.push(Logical {
             type_id,
             destination: destination.into(),

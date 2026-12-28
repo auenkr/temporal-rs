@@ -1,5 +1,7 @@
 name: History namespace peer
 on:
+  push:
+    branches: [wip/m2-namespace-peer-cold]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,6 +34,7 @@ jobs:
       EVALS_SCENARIO: namespace_peer
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
+      NAMESPACE_PEER_COLD: 'true'
       ACTIVE_REAPPLY_RESTART: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -52,10 +55,9 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: matrix.history == 'rust'
         with:
           workspaces: rust
-      - if: matrix.history == 'rust'
+      - name: Build Rust History for both takeover directions
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -68,12 +70,13 @@ jobs:
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
           bash scripts/setup-postgres.sh global_replica visibility_replica
-          printf '\nhistory.enableTransitionHistory:\n  - value: true\nnamespaceReplication.chasm.peerRetry.initialInterval:\n  - value: 10s\n' >> "$DYNAMIC_CONFIG"
+          printf '\nhistory.enableTransitionHistory:\n  - value: true\nnamespaceReplication.chasm.peerRetry.initialInterval:\n  - value: 25s\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/peer.trace"
           test "$(grep -c '^namespace peer ' "$RESULTS/peer.trace")" -eq 5
           test "$(grep -c '^peer RPC target=replica ' "$RESULTS/peer.trace")" -eq 5
           test "$(grep -c '^peer RPC target=standby ' "$RESULTS/peer.trace")" -eq 6
           test "$(grep -c '^peer RPC target=standby .*attempt=2 outcome=ApplyNamespaceMutationResponseOutcomeDuplicate err=<nil>$' "$RESULTS/peer.trace")" -eq 1
+          test "$(grep -c '^cold namespace History ' "$RESULTS/peer.trace")" -eq 1
           test ! -s "$RESULTS/format.log"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

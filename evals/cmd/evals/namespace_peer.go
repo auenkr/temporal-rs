@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,6 +98,7 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 			AND e.archetype_id=%d AND octet_length(n.chasm_path)=0`, primitives.SystemNamespaceID, req.BusinessId, chasm.NamespaceReplicationComponentID)
 		var saved string
 		var healthy *mutation.PeerApplyStatus
+		var partial string
 		for replay := range 2 {
 			call, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_, err := client.TriggerNamespaceMutation(call, req)
@@ -117,10 +119,16 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 					if state.Status != mutation.COMPONENT_STATUS_RUNNING || retrying.GetOutcome() != mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE || retrying.GetAttemptCount() != 1 || retrying.LastFailure == nil || healthy.GetOutcome() != want || healthy.GetAttemptCount() != 1 {
 						return fmt.Errorf("expected only standby retrying: %v", &state)
 					}
+					partial = root
 					return nil
 				})
 				if err != nil {
 					return err
+				}
+				if os.Getenv("NAMESPACE_PEER_COLD") == "true" {
+					if err := replaceNamespaceHistory(ctx, source, query, partial, req.BusinessId); err != nil {
+						return err
+					}
 				}
 			}
 			err = awaitRestore(ctx, mode, func(ctx context.Context) error {
@@ -171,5 +179,71 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 		}
 		fmt.Printf("namespace peer %s local=%s both=%s replay=stable writes=verified\n", mode, local, want)
 	}
+	return nil
+}
+
+func replaceNamespaceHistory(ctx context.Context, source *workerCluster, query, partial, business string) error {
+	active := source.restoreCluster
+	if len(active.peers) != 2 || os.Getenv("ACTIVE_REAPPLY_RESTART") != "true" {
+		return fmt.Errorf("requires isolated source History")
+	}
+	before, after := os.Getenv("GO_SERVER"), os.Getenv("RUST_SERVER")
+	if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+		before, after = after, before
+	}
+	old := active.peers[0]
+	actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", old.Process.Pid))
+	if err != nil || actual != before || before == after {
+		return fmt.Errorf("unexpected History %s want %s: %v", actual, before, err)
+	}
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	active.peers[0] = nil
+	if err := old.Wait(); err == nil || old.ProcessState == nil || old.ProcessState.Success() {
+		return fmt.Errorf("History did not crash")
+	}
+	if root, err := source.sql(ctx, query); err != nil || root != partial {
+		return fmt.Errorf("partial root changed at crash: %v", err)
+	}
+	meta, err := source.sql(ctx, strings.Replace(query, "n.data", "n.metadata", 1))
+	data, decodeErr := hex.DecodeString(meta)
+	var node persistence.ChasmNodeMetadata
+	if err != nil || decodeErr != nil || proto.Unmarshal(data, &node) != nil {
+		return fmt.Errorf("invalid retry metadata: %v", err)
+	}
+	tasks := node.GetComponentAttributes().GetPureTasks()
+	var backoff mutation.ApplyPeerBackoffTask
+	if len(tasks) != 1 || tasks[0].GetTypeId() != chasm.GenerateTypeID("namespacereplication.apply_peer_backoff") || proto.Unmarshal(tasks[0].GetData().GetData(), &backoff) != nil || backoff.TargetCell != "standby" || backoff.Attempt != 1 {
+		return fmt.Errorf("unexpected peer timer %v", tasks)
+	}
+	rows, err := source.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0", business))
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, row := range strings.Fields(rows) {
+		raw, err := hex.DecodeString(row)
+		var timer persistence.TimerTaskInfo
+		if err != nil || proto.Unmarshal(raw, &timer) != nil {
+			return fmt.Errorf("invalid timer")
+		}
+		if timer.WorkflowId == business && timer.GetTaskType() == server.TASK_TYPE_CHASM_PURE && timer.GetChasmTaskInfo().GetArchetypeId() == chasm.NamespaceReplicationComponentID {
+			count++
+		}
+	}
+	if count != 1 {
+		return fmt.Errorf("expected one durable pure timer, got %d", count)
+	}
+	next, err := active.launch(ctx, after, "history-cold", "history")
+	if err != nil {
+		return err
+	}
+	active.peers[0] = next
+	actual, err = os.Readlink(fmt.Sprintf("/proc/%d/exe", next.Process.Pid))
+	if err != nil || actual != after || next.Process.Pid == old.Process.Pid {
+		return fmt.Errorf("unexpected replacement %s want %s: %v", actual, after, err)
+	}
+	fmt.Printf("cold namespace History %s pid=%d -> %s pid=%d partial=stable timers=%d\n", before, old.Process.Pid, after, next.Process.Pid, count)
 	return nil
 }
