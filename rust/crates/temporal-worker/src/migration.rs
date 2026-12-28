@@ -1,4 +1,6 @@
 //! Migration orchestration for isolated registries. No cluster activity bindings.
+pub mod user_data;
+
 use serde::{Deserialize, Serialize};
 use temporal_common::{go::Duration, timestamp::to_proto_duration};
 use temporal_proto::temporal::api::common::v1::RetryPolicy;
