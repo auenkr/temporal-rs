@@ -38,7 +38,7 @@ const scanID = "11111111-1111-4111-8111-111111111111"
 const scanNS = "evals-schedule-unknown"
 
 func scanDetail() *pb.NamespaceDetail {
-	return &pb.NamespaceDetail{ReplicationConfig:&pb.NamespaceReplicationConfig{ActiveClusterName:"active",Clusters:[]string{"active"}}, Info: &pb.NamespaceInfo{Id: scanID, Name: scanNS, State: 1}, Config: &pb.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)}}
+	return &pb.NamespaceDetail{ReplicationConfig: &pb.NamespaceReplicationConfig{ActiveClusterName: "active", Clusters: []string{"active"}}, Info: &pb.NamespaceInfo{Id: scanID, Name: scanNS, State: 1}, Config: &pb.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)}}
 }
 
 func TestBuildSeed(t *testing.T) {
@@ -69,7 +69,7 @@ func TestBuildSeed(t *testing.T) {
 		return fmt.Sprintf("%x", v)
 	}
 	sql := fmt.Sprintf(`INSERT INTO namespaces VALUES(54321,uuid_send('%s'::uuid),'%s',1,decode('%s','hex'),'Proto3',false);
- INSERT INTO task_queue_user_data VALUES(uuid_send('%s'::uuid),'a',decode('%s','hex'),'Proto3',3),(uuid_send('%s'::uuid),'b',decode('%s','hex'),'Proto3',17);`, scanID, scanNS, hex(scanDetail()), scanID, hex(&pb.TaskQueueUserData{VersioningData:&pb.VersioningData{VersionSets:[]*pb.CompatibleVersionSet{set("used","queue-default")}}}), scanID, hex(data))
+ INSERT INTO task_queue_user_data VALUES(uuid_send('%s'::uuid),'a',decode('%s','hex'),'Proto3',3),(uuid_send('%s'::uuid),'b',decode('%s','hex'),'Proto3',17);`, scanID, scanNS, hex(scanDetail()), scanID, hex(&pb.TaskQueueUserData{VersioningData: &pb.VersioningData{VersionSets: []*pb.CompatibleVersionSet{set("used", "queue-default")}}}), scanID, hex(data))
 	require.NoError(t, os.WriteFile(os.Getenv("SCAN_ORACLE")+".sql", []byte(sql), 0600))
 }
 func TestBuildOracle(t *testing.T) {
