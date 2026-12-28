@@ -38,3 +38,14 @@ Describe LastFailure and Outcome must carry the second checkpoint only on
 the outer Heartbeat timeout; its prior timeout cause carries no details.
 Stale completion returns NotFound without changing rows and a five-second
 poll observes no extra delivery. No namespace promotion or cross-cluster claim.
+
+## M2 combined backoff check
+
+Actions 52298156262 passed at f29860bb5 across Go → Go, Go → Rust,
+Rust → Rust and Rust → Go. The manual caller defaults to replacement
+during persisted backoff. Set renewal_swap=true for the earlier pickup
+boundary instead. Each backoff job required unchanged persisted state
+and deadline, inherited checkpoint one at replacement pickup and a
+distinct second checkpoint on terminal timeout with a clean prior cause.
+Stale tokens returned NotFound and no duplicate was observed. The M2
+runtime was unchanged. This comparison excludes promotion and reset.
