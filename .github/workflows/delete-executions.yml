@@ -1,7 +1,7 @@
 name: Offline execution deletion workflow
 on:
   push:
-    branches: [wip/m6-delete-executions]
+    branches: [wip/m6-delete-executions, wip/m6-delete-exec-chain]
     paths-ignore: ['doc/**']
   workflow_dispatch:
 permissions:
@@ -39,7 +39,16 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/executions,tests/delete_executions}.rs crates/temporal-workflow/src/{env,context,task}.rs
           git diff > "$EXECUTIONS_DIR/format.patch"
-          cargo test --locked -p temporal-worker --test delete_executions -- --ignored --nocapture --test-threads=1
+          cargo test --locked -p temporal-worker --test delete_executions -- --ignored --nocapture --test-threads=1 --skip chain_handoffs
+      - name: Feed both actual continuation commands into the pinned Go workflow
+        working-directory: go
+        run: |
+          for source in go rust; do
+            CONTINUATION_SOURCE="$source" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestExecutionCommands$' ./service/worker/deletenamespace/deleteexecutions
+          done
+      - name: Check Rust successors, cold replay and all four cursor sequences
+        working-directory: rust
+        run: cargo test --locked -p temporal-worker --test delete_executions -- --ignored --exact chain_handoffs --nocapture
       - name: Query runtime regression tests and lint
         if: always()
         working-directory: rust

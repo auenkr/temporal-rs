@@ -102,9 +102,62 @@ func (m *pageFixture) GetNextPageTokenActivity(_ context.Context, p GetNextPageT
 	return []byte{byte(n), 0, 255}, nil
 }
 
+const firstRun = "11111111-2222-4333-8444-555555555555"
+
+func readExecution(t *testing.T, name string, msg proto.Message) {
+ t.Helper()
+ data,err:=os.ReadFile(fixtureFile(name))
+ require.NoError(t,err)
+ require.NoError(t,proto.Unmarshal(data,msg))
+}
+
+// The source reply comes from a pinned Go workflow task or Rust processing that task.
+// Decode only to check invariants. The successor receives the original payloads.
+func handoff(t *testing.T,source string,start *h.WorkflowExecutionStartedEventAttributes,exec *common.WorkflowExecution){
+ t.Helper()
+ var first h.History
+ readExecution(t,"continue_run.pb",&first)
+ closed:=first.Events[len(first.Events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes()
+ require.NotNil(t,closed)
+ require.NotEmpty(t,closed.NewExecutionRunId)
+ require.NotEqual(t,firstRun,closed.NewExecutionRunId)
+ var reply ws.RespondWorkflowTaskCompletedRequest
+ readExecution(t,"continue_run-2."+source,&reply)
+ require.Len(t,reply.Commands,1)
+ next:=reply.Commands[0].GetContinueAsNewWorkflowExecutionCommandAttributes()
+ require.NotNil(t,next)
+ require.Equal(t,WorkflowName,next.WorkflowType.Name)
+ require.Equal(t,queue,next.TaskQueue.Name)
+ var params DeleteExecutionsParams
+ require.NoError(t,converter.GetDefaultDataConverter().FromPayloads(next.Input,&params))
+ want:=DeleteExecutionsParams{Namespace:"retired",NamespaceID:"fixture-id",TotalExecutionsCount:50,
+ PreviousSuccessCount:16,PreviousErrorCount:2,ContinueAsNewCount:1,NextPageToken:[]byte{2,0,255},
+ FirstRunStartTime:first.Events[2].EventTime.AsTime().UTC()}
+ want.Config.PagesPerExecution=2
+ want.Config.ApplyDefaults()
+ require.Equal(t,want,params)
+ exec.RunId=closed.NewExecutionRunId
+ start.OriginalExecutionRunId=exec.RunId
+ start.FirstExecutionRunId=firstRun
+ start.ContinuedExecutionRunId=firstRun
+ start.WorkflowType=next.WorkflowType
+ start.TaskQueue=next.TaskQueue
+ start.WorkflowTaskTimeout=next.WorkflowTaskTimeout
+ start.WorkflowRunTimeout=next.WorkflowRunTimeout
+ start.Header=next.Header
+ start.Input=next.Input
+ t.Logf("%s handoff cursor=%x success=%d errors=%d count=%d",source,params.NextPageToken,params.PreviousSuccessCount,params.PreviousErrorCount,params.ContinueAsNewCount)
+}
+
 func TestExecutionCommands(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-	for _, scenario := range []string{"single", "parallel", "continue_run", "resumed", "failed", "invalid"} {
+	cases:=[]string{"single","parallel","continue_run","resumed","failed","invalid"}
+ source:=os.Getenv("CONTINUATION_SOURCE")
+ if source!=""{
+ require.Contains(t,[]string{"go","rust"},source)
+ cases=[]string{"chain_"+source}
+ }
+ for _,scenario:=range cases {
 		t.Run(scenario, func(t *testing.T) {
 			service := &mockService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -121,7 +174,9 @@ func TestExecutionCommands(t *testing.T) {
 			pages := &pageFixture{target: 1}
 			params := DeleteExecutionsParams{Namespace: "retired", NamespaceID: "fixture-id", TotalExecutionsCount: 50}
 			switch scenario {
-			case "parallel":
+			case "chain_go","chain_rust":
+ pages.target=4
+ case "parallel":
 				pages.target = 3
 				params.Config.ConcurrentDeleteExecutionsActivities = 2
 			case "continue_run":
@@ -145,18 +200,20 @@ func TestExecutionCommands(t *testing.T) {
 			input, err := dc.ToPayloads(params)
 			require.NoError(t, err)
 			typ := &common.WorkflowType{Name: WorkflowName}
-			exec := &common.WorkflowExecution{WorkflowId: "execution-fixture", RunId: "11111111-2222-4333-8444-555555555555"}
+			exec := &common.WorkflowExecution{WorkflowId: "execution-fixture", RunId: firstRun}
 			q := &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}
 			hist := &h.History{}
 			start := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
 			start.Attributes = &h.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: &h.WorkflowExecutionStartedEventAttributes{WorkflowType: typ, TaskQueue: q, Input: input, OriginalExecutionRunId: exec.RunId, WorkflowTaskTimeout: durationpb.New(10 * time.Second)}}
+            if source!="" {handoff(t,source,start.GetWorkflowExecutionStartedEventAttributes(),exec)}
+            var cursors [][]byte
 			var pending []int64
 			var previous int64
 			for turn := 0; turn < 7; turn++ {
 				schedule(hist)
 				started := int64(len(hist.Events))
 				task := &ws.PollWorkflowTaskQueueResponse{TaskToken: []byte("fixture"), WorkflowExecution: exec, WorkflowType: typ, History: hist, StartedEventId: started, PreviousStartedEventId: previous, Attempt: 1, WorkflowExecutionTaskQueue: q}
-				if scenario == "resumed" && turn == 1 {
+				if (scenario == "resumed" || source!="") && turn == 1 {
 					task.Queries = map[string]*query.WorkflowQuery{"progress": {QueryType: StatsQuery}}
 				}
 				key := scenario + "-" + strconv.Itoa(turn)
@@ -181,6 +238,9 @@ func TestExecutionCommands(t *testing.T) {
 					case enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
 						a := cmd.GetScheduleActivityTaskCommandAttributes()
 						require.Equal(t, "DeleteExecutionsActivity", a.ActivityType.Name)
+ var page DeleteExecutionsActivityParams
+ require.NoError(t,dc.FromPayloads(a.Input,&page))
+ cursors=append(cursors,page.NextPageToken)
 						e := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)
 						pending = append(pending, e.EventId)
 						e.Attributes = &h.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &h.ActivityTaskScheduledEventAttributes{ActivityId: a.ActivityId, ActivityType: a.ActivityType, TaskQueue: a.TaskQueue, Input: a.Input, HeartbeatTimeout: a.HeartbeatTimeout, StartToCloseTimeout: a.StartToCloseTimeout, RetryPolicy: a.RetryPolicy, WorkflowTaskCompletedEventId: completed}}
@@ -193,7 +253,7 @@ func TestExecutionCommands(t *testing.T) {
 						a := cmd.GetCompleteWorkflowExecutionCommandAttributes()
 						var result DeleteExecutionsResult
 						require.NoError(t, dc.FromPayloads(a.Result, &result))
-						multiplier := map[string]int{"single": 1, "parallel": 3, "resumed": 4}[scenario]
+						multiplier := map[string]int{"single": 1, "parallel": 3, "resumed": 4,"chain_go":4,"chain_rust":4}[scenario]
 						require.Positive(t, multiplier)
 						require.Equal(t, DeleteExecutionsResult{SuccessCount: 8 * multiplier, ErrorCount: multiplier}, result)
 						e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
@@ -224,6 +284,8 @@ func TestExecutionCommands(t *testing.T) {
 				}
 				if finished {
 					require.Empty(t, pending)
+ if scenario=="continue_run" {require.Equal(t,[][]byte{nil,{1,0,255}},cursors)}
+ if source!="" {require.Equal(t,[][]byte{{2,0,255},{3,0,255}},cursors)}
 					saveFixture(t, scenario+".pb", hist)
 					r := worker.NewWorkflowReplayer()
 					r.RegisterWorkflowWithOptions(DeleteExecutionsWorkflow, workflow.RegisterOptions{Name: WorkflowName})
