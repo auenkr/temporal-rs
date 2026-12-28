@@ -31,3 +31,7 @@ Actions `52165842748` passed at `a9f73a99de280c4c9b29d7172cc16a9a9b6f2c7b`. Ever
 | Rust → Rust | 161309224778 |
 
 For M2 on `6a887d725`, add `b729cd078` only if the lease recheck is absent, then `736e4537` and `a9f73a99`. These replace the standalone sibling fixture picks `49bfed960` and `28644042a`; do not apply both sets. The two scenarios ran separately on the same binaries, not as a concurrent eight-node race. No stale-token or integrated M2 build claim.
+
+## M2 integration
+
+At 88fad9123 the import engine matches a9f73a99d. The combined fixture reuses importSent and the existing target lease recheck. [Run 52317410883](https://github.com/auenkr/temporal-rs/actions/runs/52317410883) logged passing service tests in all four owner pairs. Each observed seven unchanged nodes with one successful commit and one AlreadyExists, cold v11 reads, and a separate ordinary third-fork commit with eight nodes, four readable histories and SQL 6|31|31. The Rust formatting step passed. All four jobs ended red at the final Go formatting check. Diagnostic 52320853067 showed only v21 read indentation. The whitespace-only correction c3d44269a passed the same four-file [format check 52321001156](https://github.com/auenkr/temporal-rs/actions/runs/52321001156) at e7ca48610. No service rerun.
