@@ -103,3 +103,21 @@ from mixed, simultaneously running standby Workers.
   161509903407, 161509903510 and 161509903549, and mock deletion 161509903445
   passed under the same isolation limits as above. No live deletion entry
   or namespace lookup integration was added.
+
+## Local namespace lookup binding
+
+[Run 52229791933](https://github.com/auenkr/temporal-rs/actions/runs/52229791933)
+passed all 12 jobs at `334ef0b8fe4860316443fad238974fe2226f1863`.
+The scoped default registry now binds GetNamespaceInfoActivity to the
+metadata manager and configured current cluster. The local handler reads
+ID then name and returns one NamespaceInfo JSON payload. It propagates the
+resolver error directly, including the missing-namespace cause. The default
+resolver uses nonzero failover version for global status, not the row flag.
+
+Rust lifecycle 161514766095 ran both local handler tests, including remote
+rejection before lookup, renamed output, denial for a global record without
+replication config and preservation of the InvalidArgument cause. Both Worker
+phases passed. Deletion 161514766411 passed the 23 mock comparisons, five
+sequence replays and 26 individual cases. These are mock metadata and handler
+checks, not an end-to-end invocation from a live parent. The deletion workflow
+remains unregistered; no real namespace was marked or renamed.
