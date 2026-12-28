@@ -1,4 +1,4 @@
-name: M2 import format
+name: M2 import format verification
 on:
   push:
     branches: [wip/m2-seven-routes]
