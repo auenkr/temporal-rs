@@ -1,0 +1,19 @@
+# History import integration queue
+
+## Pending live Ringpop discovery
+
+On wip/m2-seven-routes at 646a3f90e the discovery fixture is absent.
+The range bcdd773a3..dd9beead0 from t3/history-import-dynamic does
+not apply cleanly to either the History import workflow or its Go fixture.
+Preserve the integrated cold overlap and rejection swaps. Reconcile the
+automatic route and default retry controls through 9c6fdb0c7, lost reply
+92c833834 and routed raw read d034da4d9 before merging 28ea5fb7b
+and its documentation dd9beead0. The workflow overlay is required to
+expose the pinned resolver constructor. No production changes are queued.
+
+Actions 52148546403 passed all four owner pairs on
+28ea5fb7b4b21644a37c55ec3e814a664877655a. The source test uses pinned
+Go callers, Frontend gossip bootstrap and extended retries. It leaves
+Rust callers, full monitor database bootstrap and default retry survival
+unverified. Include discovery in the next combined import run once the
+controls are reconciled. No combined verification is claimed here.
