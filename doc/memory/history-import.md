@@ -593,3 +593,22 @@ After another SIGKILL the original implementation returns AlreadyExists with
 version 1, execution hashes and physical rows remain stable. Cold raw nodes
 `[1 3 4 5]` match all four source blobs. Other stores and crashes during the
 staging RPC itself are outside this test.
+
+## M2 concurrent commit and lock takeover queue
+
+Queue `b601dc86d..669db5572` with `b601dc86d..8887e78b2`. These are independent
+controls. In Actions `52125803327` at `f33043dae` both Rust-first jobs failed
+with Unavailable while the Go-first jobs passed. Rechecking the current owner
+under the target lease in `f7e1c24ea` passed all four jobs in `52127813281`.
+Use that change once. `b729cd078` in the sibling lease branch has the same
+stable patch ID but that branch alone lacks the concurrent final-token case.
+
+Keep the entire `CONCURRENT_IMPORT` branch through its early return. Require
+one success and one AlreadyExists with `duplicate task, completing it`, then
+the same duplicate on warm and cold replay. For the following handler crash
+path use the `import_release` sequence and 120-second bound from `c54ed489a`
+instead of the old sleeping trigger. Keep the same blocked shard waiter and
+natural rollback checks from `52127892196`. Preserve both workflow steps,
+the natural disconnect marker and both cold node checks. Append both evidence
+sections when resolving the documentation conflict. The separate runs do not
+establish combined verification or simultaneous multi-host writes.
