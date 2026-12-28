@@ -1,7 +1,6 @@
 name: M2 combined close comparisons
 on:
-  push:
-    branches: [wip/m2-history-pages-terminal]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

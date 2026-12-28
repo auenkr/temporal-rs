@@ -1,8 +1,6 @@
 name: History paginated workflow task completion
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/m2-history-pages-terminal]
 permissions:
   contents: read
 jobs:

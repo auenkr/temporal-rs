@@ -1,8 +1,6 @@
 name: History delayed termination after displacement
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/m2-history-pages-terminal]
 permissions:
   contents: read
   actions: read

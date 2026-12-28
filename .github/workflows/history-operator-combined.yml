@@ -2,7 +2,7 @@ name: Combined standalone operators, deletion and polling
 on:
   workflow_dispatch:
   push:
-    branches: [wip/m2-operator-combined, wip/m2-history-pages-terminal]
+    branches: [wip/m2-operator-combined]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-operator-combined.yml']
 permissions:
   contents: read
