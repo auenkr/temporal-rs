@@ -24,7 +24,7 @@ const (
 
 func VersionedEager() []Scenario {
 	var cases []Scenario
-	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto", "eager-pinned-partial", "eager-auto-partial"} {
+	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto", "eager-pinned-partial", "eager-auto-partial", "eager-pinned-rollout", "eager-auto-rollout"} {
 		cases = append(cases, Scenario{Name: mode, Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
