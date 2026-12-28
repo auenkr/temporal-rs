@@ -941,6 +941,61 @@ impl WorkflowApi {
         token: Task,
         update: crate::workflow::mutable_state::standalone::Update,
     ) -> Result<bool> {
+        use crate::workflow::mutable_state::standalone::WriteResult;
+        self.mutate_standalone(&token, |state| {
+            let result = state.apply_standalone(&token, update)?;
+            Ok((
+                !matches!(result, WriteResult::Duplicate),
+                matches!(result, WriteResult::CancelRequested),
+            ))
+        })
+        .await
+    }
+
+    pub(crate) async fn update_standalone_options(
+        &self,
+        token: Task,
+        request: wf::UpdateActivityExecutionOptionsRequest,
+    ) -> Result<wf::UpdateActivityExecutionOptionsResponse> {
+        if !request.workflow_id.is_empty() {
+            return Err(Error::NotPorted("workflow-bound activity option forwarding"));
+        }
+        self.mutate_standalone(&token, |state| {
+            state.update_paused_options(&request, |options| {
+                let mask = request
+                    .update_mask
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_argument("UpdateMask is not provided"))?;
+                let fields = activity_options::Fields::new(mask);
+                if fields.is_empty()
+                    || fields.paths().any(|path| {
+                        !matches!(
+                            path,
+                            "taskQueue.name"
+                                | "priority"
+                                | "priority.priorityKey"
+                                | "priority.fairnessKey"
+                                | "priority.fairnessWeight"
+                        )
+                    })
+                {
+                    return Err(Error::NotPorted("standalone timer or policy update"));
+                }
+                let changes = request
+                    .activity_options
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_argument("ActivityOptions are not provided"))?;
+                activity_options::merge(options, changes, &fields)
+            })
+        })
+        .await
+    }
+
+    async fn mutate_standalone<T>(
+        &self,
+        token: &Task,
+        apply: impl FnOnce(&mut MutableState) -> Result<(bool, T)>,
+    ) -> Result<T> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(&token.namespace_id, &token.activity_id, &token.run_id);
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
@@ -961,11 +1016,10 @@ impl WorkflowApi {
             lease.release()?;
             return Err(ServiceError::namespace_not_active(ns.name(), &cluster, &owner).into());
         }
-        use crate::workflow::mutable_state::standalone::WriteResult;
-        let result = state.apply_standalone(&token, update)?;
-        if matches!(result, WriteResult::Duplicate) {
+        let (changed, result) = apply(state)?;
+        if !changed {
             lease.release()?;
-            return Ok(false);
+            return Ok(result);
         }
         lease
             .persist(
@@ -977,6 +1031,6 @@ impl WorkflowApi {
             )
             .await?
             .release()?;
-        Ok(matches!(result, WriteResult::CancelRequested))
+        Ok(result)
     }
 }

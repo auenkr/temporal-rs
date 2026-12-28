@@ -128,6 +128,15 @@ macro_rules! activity_service {
                 let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing reset request"))?;
                 self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Reset(req)).await
             }
+            async fn update_activity_execution_options(&self, request: Request<svc::UpdateActivityExecutionOptionsRequest>) -> Reply<svc::UpdateActivityExecutionOptionsResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing options request"))?;
+                let engine = self.engine(&input.namespace_id, &req.activity_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+                let token = Task { namespace_id: input.namespace_id, activity_id: req.activity_id.clone(), run_id: req.run_id.clone(), ..Default::default() };
+                let response = api.update_standalone_options(token, req).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(svc::UpdateActivityExecutionOptionsResponse { frontend_response: Some(response) }))
+            }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let input = request.into_inner();
                 let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
@@ -146,5 +155,4 @@ activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
     delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
-    update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
 }

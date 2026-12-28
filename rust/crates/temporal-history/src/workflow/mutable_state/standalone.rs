@@ -600,6 +600,62 @@ impl MutableState {
         Ok(())
     }
 
+    pub(crate) fn update_paused_options(
+        &mut self,
+        request: &wf::UpdateActivityExecutionOptionsRequest,
+        merge: impl FnOnce(&mut ActivityOptions) -> Result<()>,
+    ) -> Result<(bool, wf::UpdateActivityExecutionOptionsResponse)> {
+        let mut root: a::ActivityState = self.activity_data("")?;
+        let mut options = ActivityOptions {
+            task_queue: root.task_queue.clone(),
+            schedule_to_close_timeout: root.schedule_to_close_timeout,
+            schedule_to_start_timeout: root.schedule_to_start_timeout,
+            start_to_close_timeout: root.start_to_close_timeout,
+            heartbeat_timeout: root.heartbeat_timeout,
+            retry_policy: root.retry_policy.clone(),
+            priority: root.priority.clone(),
+            start_delay: root.start_delay,
+        };
+        let replay = !request.request_id.is_empty()
+            && root.last_update_options_request_id == request.request_id;
+        if !replay {
+            if !self.is_running() {
+                return Err(Error::not_found(format!(
+                    "activity not found for ID: {}",
+                    request.activity_id
+                )));
+            }
+            if root.status() == Phase::CancelRequested {
+                return Err(ServiceError::failed_precondition(
+                    "Cannot update options for activity in state CancelRequested",
+                )
+                .into());
+            }
+            if root.status() != Phase::Paused || request.restore_original {
+                return Err(Error::NotPorted("expected paused standalone options update"));
+            }
+            merge(&mut options)?;
+            let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
+            attempt.stamp = attempt
+                .stamp
+                .checked_add(1)
+                .ok_or_else(|| Error::internal("stamp overflow"))?;
+            root.task_queue.clone_from(&options.task_queue);
+            root.priority.clone_from(&options.priority);
+            if !request.request_id.is_empty() {
+                root.last_update_options_request_id.clone_from(&request.request_id);
+            }
+            self.activity_node("", Some(archetype()), &root);
+            self.activity_node("LastAttempt", None, &attempt);
+        }
+        Ok((
+            !replay,
+            wf::UpdateActivityExecutionOptionsResponse {
+                activity_options: Some(options),
+            },
+        ))
+    }
+
     pub(crate) fn apply_standalone(
         &mut self,
         token: &Token,
