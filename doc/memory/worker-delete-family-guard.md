@@ -9,3 +9,17 @@ The pinned Go component registered three workflows and eleven local activity nam
 The Rust harness supplied the synthetic selector fixture. It fed the parent command's workflow type, ID and payload into reclamation, synthesized the five-second refresh timer firing and fed the resulting child command to execution deletion. Both commands targeted the dedicated eval namespace and used the expected tombstone ID suffix. Nine local mock calls ran. Mark and rename were recorded no-ops. The harness inspected exactly one unsent DeleteExecutionsActivity command for abcde123 and fixture-deleted-abcde with page size 1000 on the dedicated activity queue.
 
 Go supplied registration names only in these jobs. Connected dispatch used synthetic Rust workflow tasks. No server, real deletion, namespace writes, activity delivery, child completion, terminal cleanup or live Go/Rust handoff was exercised. Keep production registration disabled.
+
+## Synthetic page completion and terminal outcomes
+
+On top of `f78179a21`, pick `d3b7e99c795282615907fbfd25415f8d205f5009` then `0f96e2babc575dca980c6d10dc9c9bc1190002f8`. [First two cases](https://github.com/auenkr/temporal-rs/actions/runs/52280471390/job/161679243759) and [final three cases](https://github.com/auenkr/temporal-rs/actions/runs/52281692827/job/161683292973) passed on the same Go pin. Default feature exclusion, explicit provider and namespace guards, registration names and target checks remained in place. Only the fixture, eval and Actions workflow changed.
+
+The Rust parent returned abcde123 and fixture-deleted-abcde after the reclamation start event alone. Both child tasks consumed the respective start command's type, workflow ID and payload. The harness correlated synthetic activity starts and completions to the actual scheduled commands. The execution child's completion payload fed reclamation, which passed the error count to EnsureNoExecutionsAdvVisibilityActivity. The Go SDK test environments consumed the Rust command inputs as typed parameters, checked page and child arguments, and compared results. Each Go workflow ran separately with explicit mocks. The parent used a successful child-start stand-in in all cases, including the case where the separately tested reclamation failed.
+
+| Page success / error | Visibility mock | Reclamation outcome | Final cleanup mock calls in Rust |
+| --- | --- | --- | --- |
+| 5 / 0 | Clear | 5 / 0, NamespaceDeleted true | 1 |
+| 4 / 1 | Clear | 4 / 1, NamespaceDeleted true | 1 |
+| 4 / 1 | Blocked | Retryable NoProgress with message blocked and detail 1 | 0 |
+
+The blocked Go trace's zero-valued result variable is unused on failure. The asserted terminal outcome is the application error. Counts and NamespaceDeleted are synthetic workflow values. No real activity was delivered, no namespace or execution was mutated, and no worker or server started. This covers one page per case and compares decoded payloads, not binary identity, live retry timing or server-driven parent and child delivery.
