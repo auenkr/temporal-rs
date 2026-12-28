@@ -15,6 +15,44 @@ use temporal_proto::temporal::server::api::{
 };
 
 impl WorkflowApi {
+    pub(crate) async fn poll_standalone(
+        &self,
+        namespace: &str,
+        query: wf::PollActivityExecutionRequest,
+        deadline: Option<crate::time::Time>,
+    ) -> Result<wf::PollActivityExecutionResponse> {
+        use temporal_dynamicconfig::keys::activity::{LONG_POLL_BUFFER, LONG_POLL_TIMEOUT};
+
+        let timeout = LONG_POLL_TIMEOUT.get(&self.dynamic).value(&query.namespace);
+        let buffer = LONG_POLL_BUFFER.get(&self.dynamic).value(&query.namespace);
+        let budget = deadline.map_or(timeout, |end| {
+            timeout.min(crate::time::sub(end, chrono::Utc::now()) - buffer)
+        });
+        if budget.to_std().is_zero() {
+            return Ok(Default::default());
+        }
+        let shard = self.shard()?;
+        let mut key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
+        let wait = async {
+            loop {
+                let mut lease = self.any_run(&shard, &key, archetype()).await?;
+                let state = lease.state().expect("loaded");
+                if !state.is_running() {
+                    let response = state.standalone_poll_response()?;
+                    lease.release()?;
+                    return Ok(response);
+                }
+                key = state.workflow_key();
+                let mut watch = self.cache.notifier.watch(key.clone());
+                lease.release()?;
+                watch.next().await;
+            }
+        };
+        tokio::time::timeout(budget.to_std(), wait)
+            .await
+            .unwrap_or_else(|_| Ok(Default::default()))
+    }
+
     pub(super) async fn standalone_lease(&self, data: &[u8]) -> Result<Lease> {
         let reference = ComponentRef::deserialize(data)?;
         Self::active_namespace(&self.shard()?, &reference.key.namespace_id).await?;
