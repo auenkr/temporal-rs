@@ -1,14 +1,16 @@
-// Injected only in the Actions checkout. Start callbacks have no service client.
+// Injected only in the Actions checkout. Only the read provider uses Matching.
 use std::sync::Arc;
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentVersionInfo;
 use temporal_proto::temporal::server::api::deployment::v1::{
     StartWorkerDeploymentRequest, StartWorkerDeploymentVersionRequest,
 };
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_worker::components::MockDeploymentStarts;
 use temporal_worker::deployment::workflow::reads::{VersionDiscovery, VersionReader};
 use temporal_workflow::{ActivityContext, Error};
 
-pub(super) struct Mock(pub String);
+#[derive(Clone)]
+pub(super) struct Mock(pub String, pub Arc<dyn MatchingService>);
 
 impl Mock {
     fn check(&self, ctx: &ActivityContext, name: &str) -> Result<(), Error> {
@@ -30,7 +32,7 @@ impl Mock {
 #[async_trait::async_trait]
 impl MockDeploymentStarts for Mock {
     fn reads(&self, discovery: VersionDiscovery) -> Option<Arc<dyn VersionReader>> {
-        Some(Arc::new(Reads(Mock(self.0.clone()), discovery)))
+        Some(Arc::new(Reads(self.clone(), discovery)))
     }
 
     async fn parent(
@@ -100,10 +102,8 @@ impl VersionReader for Reads {
         next: String,
     ) -> Result<bool, Error> {
         self.0.check(&ctx, "probe")?;
-        match (previous.as_str(), next.as_str()) {
-            ("probe.build", "probe.missing") => Ok(true),
-            ("probe.build", "probe.present") => Ok(false),
-            _ => Err(Error::application("invalid pair", "InvalidArgument", true)),
-        }
+        self.1
+            .missing_task_queues(&ctx, self.0.1.as_ref(), &previous, &next)
+            .await
     }
 }

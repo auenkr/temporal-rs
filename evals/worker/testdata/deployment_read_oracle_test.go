@@ -31,13 +31,6 @@ func (mock readOracle) DescribeVersion(_ context.Context, ns *namespace.Namespac
 	}}, nil, 77, nil
 }
 
-func (mock readOracle) IsVersionMissingTaskQueues(_ context.Context, ns *namespace.Namespace, previous, next string) (bool, error) {
-	require.Equal(mock.test, "evals-deployment-oracle", ns.Name().String())
-	require.Equal(mock.test, "probe.build", previous)
-	require.Contains(mock.test, []string{"probe.missing", "probe.present"}, next)
-	return next == "probe.missing", nil
-}
-
 func TestDeploymentReadOracle(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	provider := &Activities{
@@ -52,9 +45,4 @@ func TestDeploymentReadOracle(t *testing.T) {
 	info, err := provider.DescribeVersionFromWorkerDeployment(t.Context(), &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: "probe.build"})
 	require.NoError(t, err)
 	save("describe", info)
-	for _, label := range []string{"missing", "present"} {
-		result, err := provider.IsVersionMissingTaskQueues(t.Context(), &deploy.IsVersionMissingTaskQueuesArgs{PrevCurrentVersion: "probe.build", NewCurrentVersion: "probe." + label})
-		require.NoError(t, err)
-		save(label, result)
-	}
 }
