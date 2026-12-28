@@ -93,3 +93,17 @@ A loopback gRPC relay forwards both competing pickup requests to the promoted ow
 Every race advanced version 3 to 4 exactly once. All four winner replays preserved byte-identical LastAttempt data, request ID, worker, component reference, stamps, count and start time. Every loser replay returned the same typed FailedPrecondition and left both the stored rows and LastAttempt transaction ID unchanged. Validity stayed false after replacement and replay.
 
 The strict physical no-write criterion failed for Rust → Go in [52144087626](https://github.com/auenkr/temporal-rs/actions/runs/52144087626). The Go → Go control reproduced the extra write. The final fixture asserts this distinction explicitly using PostgreSQL xmin and the execution version. Rust replay must leave the entire observed snapshot unchanged. Go replay must advance the version once and rewrite the tuple with identical bytes. No duplicate start occurred. Physical no-write is verified only for Rust replay and only for the observed rows. The controls cover one race per pairing.
+
+## Combined M2 lost pickup reply
+
+[Actions 52263948771](https://github.com/auenkr/temporal-rs/actions/runs/52263948771)
+passed all four pairings at `218d6b10e`. Each race advanced the execution
+version from 3 to 4 once. Winner replay retained exact LastAttempt bytes,
+worker, request ID and start time. Loser replay returned the typed obsolete
+task error without a write.
+
+Go → Rust (161624349012) and Rust → Rust (161624349307) stayed at version
+4 with unchanged observed rows and tuple xmin. Rust → Go (161624348825)
+and Go → Go (161624349424) advanced to version 5 and rewrote the tuple
+with identical bytes. Only Rust replay avoided the observed physical write.
+One race per pair was exercised. No service code changed.

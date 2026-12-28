@@ -1,7 +1,7 @@
 name: Lost promoted pickup response across History swap
 on:
   push:
-    branches: [wip/m5-validity-lost, wip/m2-validity-lost]
+    branches: [wip/m5-validity-lost]
 permissions:
   contents: read
   actions: read
