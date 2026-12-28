@@ -23,5 +23,11 @@ backoff calls. Keep `555b80da9` cancellation separate from exhaustion.
 Manual Actions runs on `ad3e6517009e708669764540754e230eb098ebf7` atop
 `666fac346`: `52189778662` (both replacements during backoff) and
 `52189780954` (return after pickup). Each matrix covers Heartbeat and
-StartToClose from both initial owners. Both were queued at first inspection;
-the source-branch passes above do not establish these results.
+StartToClose from both initial owners. Reported results for this revision:
+
+- Backoff `52189778662`: 4/4 passed (`161386515072`, `161386515376`,
+  `161386515387`, `161386515512`). Both replacements preserved the original
+  deadline, CHASM rows and checkpoint before retry pickup in all four cases.
+- Return after pickup `52189780954`: `161386521074`, `161386521452` and
+  `161386521562` passed. Go → Rust → Go StartToClose `161386521495` was
+  still running at this checkpoint. No full-matrix pass claimed yet.
