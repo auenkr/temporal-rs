@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/history-import.yml
       - evals/history-import/testdata/import_test.go
+      - evals/scripts/history-import-proof.py
       - evals/internal/cluster/frontend_pair.go
       - evals/internal/cluster/import_peer.go
       - rust/crates/temporal-history/src/engine/replication/import.rs
@@ -120,9 +121,13 @@ jobs:
           if [[ "$FIRST" != "$SECOND" ]]; then
             grep -F -- "rejection swap $FIRST -> $SECOND durable nodes 1,3,4,5|" "$RUNNER_TEMP/interrupted.log"
           fi
-          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
+          HISTORY_IMPORT_PROOF=true go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
+          cp "$RUNNER_TEMP/import.log" "$RESULTS/import.log"
           grep -F -- '--- PASS: TestHistoryImport' "$RUNNER_TEMP/import.log"
           test -z "$(gofmt -l "$source" internal/cluster/cluster.go internal/cluster/frontend_pair.go internal/cluster/import_peer.go)"
+          test "$(grep -Fc "ReplicateEventsV2 OK standby=$SECOND peer=127.0.0.1:8234 pid=" "$RUNNER_TEMP/import.log")" = 5
+          test "$(grep -Fc "global direct verified ImportWorkflowExecution $SECOND 127.0.0.1:7234 2" "$RUNNER_TEMP/import.log")" = 1
+          test "$(grep -Fc "global direct verified ReplicateEventsV2 $SECOND 127.0.0.1:8234 4" "$RUNNER_TEMP/import.log")" = 1
       - if: always() && matrix.first == 'go' && matrix.second == 'go'
         working-directory: rust
         run: cargo fmt -p temporal-history --check
