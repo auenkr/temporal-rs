@@ -100,7 +100,7 @@ func timeoutBudget(ctx context.Context, cell *restoreCluster, req *wf.StartActiv
 	want.GetTimeoutFailureInfo().TimeoutType = enums.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
 	var terminal *wf.DescribeActivityExecutionResponse
 	var rejected time.Time
-	if err := awaitRestoreFor(ctx, 20*time.Second, "retry prevented by remaining budget", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, time.Until(earliest)+20*time.Second, "retry prevented by remaining budget", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
 		if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_UNSPECIFIED || info.GetAttempt() != 1 || info.GetCurrentRetryInterval() != nil || info.GetNextAttemptScheduleTime() != nil {

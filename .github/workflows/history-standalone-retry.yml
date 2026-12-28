@@ -218,7 +218,14 @@ jobs:
       - if: inputs.worker_budget
         run: |
           test "$(grep -Fxc "worker-budget=$RESTORE_RUST_PEERS->$TIMEOUT_RESTART status=Failed retry=Timeout checkpoint=1 stale=NotFound redelivery=0" results/retry.trace)" = 1
-      - if: inputs.timeout_takeover && !inputs.schedule_to_start && !inputs.worker_budget
+      - if: inputs.timeout_takeover && inputs.timeout_budget
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "budget-takeover=$TIMEOUT_KIND owner=$from->$to attempt=1 persisted=unchanged before-timeout=true" results/retry.trace)" = 1
+          test "$(grep -c '^budget-takeover=' results/retry.trace)" = 1
+          ! grep -q '^timeout-takeover=' results/retry.trace
+      - if: inputs.timeout_takeover && !inputs.timeout_budget && !inputs.schedule_to_start && !inputs.worker_budget
         run: |
           if test "$WORKER_DELAY" = true; then
             test "$(grep -c '^worker-delay=20.25s policy=40s source=WorkerOverride ' results/retry.trace)" = 1

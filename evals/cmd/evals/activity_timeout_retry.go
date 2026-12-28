@@ -56,8 +56,11 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 		window = 40 * time.Second
 	}
+	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
 	delay := 10 * time.Second
-	if owner != "" {
+	if owner != "" && budget {
+		window = 40 * time.Second
+	} else if owner != "" {
 		delay = 40 * time.Second
 	}
 	client := cell.workflow
@@ -79,11 +82,10 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		req.HeartbeatTimeout = durationpb.New(window)
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
-	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
 	if budget {
-		req.ScheduleToCloseTimeout = durationpb.New(14 * time.Second)
+		req.ScheduleToCloseTimeout = durationpb.New(window + 8*time.Second)
 		if checkpoint != nil {
-			req.StartToCloseTimeout = durationpb.New(12 * time.Second)
+			req.StartToCloseTimeout = durationpb.New(window + 6*time.Second)
 		}
 	}
 	var first *wf.PollActivityTaskQueueResponse
@@ -145,6 +147,11 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	prior := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
 	if budget {
 		prior.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
+		if owner != "" {
+			if err := swapTimeoutOwner(ctx, cell, owner, kind, desc, prior, checkpoint, base.Add(window), delay, first); err != nil {
+				return err
+			}
+		}
 		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
 	}
 	workerDelay := os.Getenv("WORKER_DELAY") == "true"
@@ -183,7 +190,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return err
 	}
 	if owner != "" {
-		if err := swapTimeoutBackoff(ctx, cell, owner, kind, desc, prior, checkpoint, due, delay); err != nil {
+		if err := swapTimeoutOwner(ctx, cell, owner, kind, desc, prior, checkpoint, due, delay, nil); err != nil {
 			return err
 		}
 	}
@@ -434,7 +441,16 @@ func retryOwners(owner string) (string, string, string) {
 	return from, to, next
 }
 
-func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string, kind enums.TimeoutType, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration) error {
+func swapTimeoutOwner(ctx context.Context, cell *restoreCluster, owner string, kind enums.TimeoutType, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration, first *wf.PollActivityTaskQueueResponse) error {
+	var original *wf.DescribeActivityExecutionResponse
+	if first != nil {
+		resp, err := cell.workflow.DescribeActivityExecution(ctx, desc)
+		info := resp.GetInfo()
+		if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetAttempt() != 1 || !proto.Equal(info.GetLastStartedTime(), first.StartedTime) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || info.GetScheduleTime() == nil || info.GetLastFailure() != nil || resp.GetOutcome() != nil {
+			return fmt.Errorf("invalid initial budget attempt %v: %v", resp, err)
+		}
+		original = resp
+	}
 	run := uuid.MustParse(desc.RunId)
 	before, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
@@ -455,7 +471,14 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	}
 	blob, err := hex.DecodeString(row)
 	var attempt activity.ActivityAttemptState
-	if err != nil || proto.Unmarshal(blob, &attempt) != nil || attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != 1 || !attempt.DispatchTime.AsTime().Equal(due) || !attempt.CompleteTime.AsTime().Add(delay).Equal(due) || !proto.Equal(attempt.LastFailureDetails.GetFailure(), prior) {
+	if err != nil || proto.Unmarshal(blob, &attempt) != nil {
+		return fmt.Errorf("invalid persisted attempt for %s", desc.RunId)
+	}
+	if first != nil {
+		if attempt.Count != 1 || attempt.Stamp != 1 || attempt.StartedStamp != 1 || !proto.Equal(attempt.StartedTime, first.StartedTime) || attempt.CompleteTime != nil {
+			return fmt.Errorf("invalid active budget attempt %v", &attempt)
+		}
+	} else if attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != 1 || !attempt.DispatchTime.AsTime().Equal(due) || !attempt.CompleteTime.AsTime().Add(delay).Equal(due) || !proto.Equal(attempt.LastFailureDetails.GetFailure(), prior) {
 		return fmt.Errorf("missing persisted timeout retry at %s", due)
 	}
 	if prior.GetApplicationFailureInfo() != nil && (attempt.CurrentRetryIntervalSource != activity.ACTIVITY_RETRY_INTERVAL_SOURCE_WORKER_OVERRIDE || attempt.CurrentRetryInterval.AsDuration() != delay) {
@@ -465,9 +488,18 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	if err != nil {
 		return err
 	}
-	if err := awaitRestoreFor(ctx, time.Until(due), "replacement saw timeout backoff", func(call context.Context) error {
+	if !time.Now().Before(due) {
+		return fmt.Errorf("replacement launched after deadline %s", due)
+	}
+	if err := awaitRestoreFor(ctx, time.Until(due), "replacement saw timeout state", func(call context.Context) error {
 		resp, err := cell.workflow.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
+		if first != nil {
+			if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetAttempt() != 1 || !proto.Equal(info.GetLastStartedTime(), first.StartedTime) || !proto.Equal(info.GetScheduleTime(), original.Info.ScheduleTime) || !proto.Equal(info.GetLastHeartbeatTime(), original.Info.LastHeartbeatTime) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || info.GetLastFailure() != nil || resp.GetOutcome() != nil {
+				return fmt.Errorf("replacement lost active budget attempt %v: %v", resp, err)
+			}
+			return nil
+		}
 		if err != nil || info.GetRunId() != desc.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || !info.GetNextAttemptScheduleTime().AsTime().Equal(due) || info.GetCurrentRetryInterval().AsDuration() != delay || !proto.Equal(info.GetLastFailure(), prior) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || resp.GetOutcome() != nil {
 			return fmt.Errorf("replacement lost timeout backoff: %v", err)
 		}
@@ -482,7 +514,11 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	if err != nil || after != before || !time.Now().Before(due) {
 		return fmt.Errorf("timeout backoff mutated or deadline missed: %v", err)
 	}
-	fmt.Printf("timeout-takeover=%s owner=%s->%s persisted=unchanged deadline=preserved\n", kind, owner, next)
+	if first != nil {
+		fmt.Printf("budget-takeover=%s owner=%s->%s attempt=1 persisted=unchanged before-timeout=true\n", kind, owner, next)
+	} else {
+		fmt.Printf("timeout-takeover=%s owner=%s->%s persisted=unchanged deadline=preserved\n", kind, owner, next)
+	}
 	return nil
 }
 
