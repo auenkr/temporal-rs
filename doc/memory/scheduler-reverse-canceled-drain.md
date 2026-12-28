@@ -28,3 +28,15 @@ M2: after failed-blocker eval `f2a7907ec` and Rust `8b82591fc`, take
 `8ac6355bc` (eval) then `493b82494` (Rust). Omit branch triggers `f417755c2`
 and `77f307a38`. The separate natural timeout run `52140907133` is pending
 and excluded, as are external cancellation requests and callback retries.
+
+## M2 integration and baseline resolution
+
+[Pre-fix job 161222756341](https://github.com/auenkr/temporal-rs/actions/runs/52138847462/job/161222756341)
+finished with `reverse blocker Canceled: cancel blocker: unsupported callback tree or task`.
+[Combined job 161599977152](https://github.com/auenkr/temporal-rs/actions/runs/52256553538/job/161599977152)
+passed at `71d758119` after eval `e99416100` and internal callback fix
+`4f335cdb4`. Standard Evals ran one iteration per lane. Go and Go → Rust → Go
+each logged Completed, Failed and Canceled with a successful first callback
+and two completed targets in enqueue order for each schedule. The existing
+active-export crash path remains separate. Neither isolated trigger was
+included. This comparison excludes natural timeout and external cancellation.
