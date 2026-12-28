@@ -6,6 +6,9 @@
     }
     switch req := args.(type) {
     case *RespondWorkflowTaskCompletedRequest:
+        if err != nil && string(window) == "eager-cross-legacy" {
+            row["code"], row["message"] = serviceerror.ToStatus(err).Code().String(), serviceerror.ToStatus(err).Message()
+        }
         stamp := req.GetCompleteRequest().GetWorkerVersionStamp()
         row["versioned"], row["build"] = stamp.GetUseVersioning(), stamp.GetBuildId()
         task := decodeTask(req.GetCompleteRequest().GetTaskToken())
@@ -13,7 +16,7 @@
         var requests, grants []map[string]any
         for _, command := range req.GetCompleteRequest().GetCommands() {
             if a := command.GetScheduleActivityTaskCommandAttributes(); a != nil {
-                requests = append(requests, map[string]any{"id": a.GetActivityId(), "eager": a.GetRequestEagerExecution(), "compatible": a.GetUseWorkflowBuildId()})
+                requests = append(requests, map[string]any{"id": a.GetActivityId(), "eager": a.GetRequestEagerExecution(), "compatible": a.GetUseWorkflowBuildId(), "queue": a.GetTaskQueue().GetName()})
             }
         }
         for _, a := range reply.(*RespondWorkflowTaskCompletedResponse).GetActivityTasks() {
@@ -22,6 +25,7 @@
         }
         row["requests"], row["grants"] = requests, grants
     case *RecordActivityTaskStartedRequest:
+        row["queue"] = req.GetPollRequest().GetTaskQueue().GetName()
         start := reply.(*RecordActivityTaskStartedResponse)
         row["run"], row["event"] = req.GetWorkflowExecution().GetRunId(), req.GetScheduledEventId()
         row["id"] = start.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetActivityId()
