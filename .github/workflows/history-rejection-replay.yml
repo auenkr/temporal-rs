@@ -1,0 +1,18 @@
+name: Replay retained History rejection evidence
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check originals and reject altered copies without starting services
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 evals/scripts/history-rejection-replay.py
