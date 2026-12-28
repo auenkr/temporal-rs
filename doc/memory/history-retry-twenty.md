@@ -49,3 +49,15 @@ budget takeover remain outside these twenty jobs.
 Full CI `52189152412` passed on that same revision, including workspace checks,
 Go harness, protobuf comparison, default PostgreSQL swaps and isolated Worker
 controls. The optional timing audit and dedicated Matching jobs were skipped.
+
+## Why the budget comparison allows size drift
+
+The original budget run `52123298021` passed two of four jobs. Both Go jobs
+failed response equality before the SQL checks. Run `52125827056` at
+`7db68baa4` passed all four with the same Rust tree as `d008686d6`. Go jobs
+`161181015319` and `161181015397` observed a 25-byte increase in the size
+estimate after stale completion. The estimate then stayed stable through
+polling. The comparison allows two positive estimates to differ only when
+the SQL columns, outcome and all other information fields match. The observed
+25 bytes are not a threshold. Run `52189149529` later verified the combined
+matrix on one revision.
