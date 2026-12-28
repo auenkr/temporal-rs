@@ -21,6 +21,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
+      - name: Isolate the validated deletion steps and capture mock Go traces
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export SEQUENCE_DIR="$RUNNER_TEMP/sequence"
+          mkdir "$SEQUENCE_DIR"
+          echo "SEQUENCE_DIR=$SEQUENCE_DIR" >> "$GITHUB_ENV"
+          target=go/service/worker/deletenamespace
+          {
+            cat evals/scripts/delete-namespace-sequence.go.inc
+            sed -n '/Step 2\. Mark namespace/,/Step 4\. Reclaim/{ /Step 4\. Reclaim/!p; }' "$target/workflow.go"
+            echo 'return result, nil'
+            echo '}'
+          } | gofmt > "$target/sequence_parity_test.go"
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestSequence$' ./service/worker/deletenamespace
+      - name: Run Rust sequence and replay its marker histories without activities
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/workflow,tests/delete_namespace_sequence}.rs
+          git diff -- crates/temporal-worker
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence -- --nocapture
+      - name: Replay the same five marker histories with the pinned Go SDK
+        working-directory: go
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestSequenceReplay$' ./service/worker/deletenamespace
       - name: Capture Go local activity with mock metadata
         run: |
           set -euo pipefail
