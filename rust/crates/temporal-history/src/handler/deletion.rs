@@ -86,6 +86,8 @@ impl HistoryHandler {
             }
             let name = if archetype == temporal_chasm::type_id::workflow_archetype_id() {
                 "workflow"
+            } else if archetype == crate::workflow::mutable_state::standalone::archetype() {
+                "activity"
             } else if archetype == temporal_chasm::scheduler::archetype() {
                 "scheduler"
             } else if archetype == temporal_chasm::concurrency::archetype() {
