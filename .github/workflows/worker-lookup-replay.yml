@@ -1,8 +1,12 @@
 name: Worker persisted lookup replay
 on:
   workflow_call:
+    inputs:
+      rust_producer:
+        type: boolean
+        default: false
   push:
-    branches: [t3/system-worker-lookup-replay]
+    branches: [t3/system-worker-lookup-replay, t3/system-worker-rust-replay]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -58,6 +62,16 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Build isolated Rust producer
+        if: inputs.rust_producer || github.ref_name == 't3/system-worker-rust-replay'
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test lookup_producer --no-run --message-format=json |
+            jq -r 'select(.target.name == "lookup_producer" and .executable != null) | .executable' > "$RUNNER_TEMP/producer"
+          test -x "$(cat "$RUNNER_TEMP/producer")"
+          echo "RUST_LOOKUP_PRODUCER=$(cat "$RUNNER_TEMP/producer")" >> "$GITHUB_ENV"
       - name: Persist multi-task lookup histories and replay twice with pinned Go
         working-directory: evals
         env:
@@ -79,9 +93,9 @@ jobs:
           rustup toolchain install --no-self-update
           cargo test --locked -p temporal-worker --test lookup_replay -- --ignored --nocapture 2>&1 | tee "$RESULTS/rust.log"
           test "$(grep -c '^verified cold replay ' "$RESULTS/rust.log")" = 3
-          rustfmt --edition 2024 --check crates/temporal-worker/tests/lookup_replay.rs
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/lookup_{producer,replay}.rs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: lookup-replay
+          name: lookup-replay-${{ env.RUST_LOOKUP_PRODUCER && 'rust' || 'go' }}
           path: results

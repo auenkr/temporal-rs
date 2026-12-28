@@ -2,8 +2,11 @@ package main
 
 import (
     "context"
+    "fmt"
     "os"
+    "os/exec"
     "path/filepath"
+    "strings"
     "testing"
     "time"
 
@@ -62,11 +65,23 @@ func TestLookupReplay(t *testing.T) {
             probe:=deletion.NewLookupProbe(manager,fixture.Namespace,mode=="protected")
             queue:="evals-lookup-"+mode
             options:=workflow.RegisterOptions{Name:"LookupReplayProbe"}
-            w:=worker.New(cli,queue,worker.Options{LocalActivityWorkerOnly:true})
-            w.RegisterWorkflowWithOptions(probe.Prefix,options)
-            probe.Register(w)
-            require.NoError(t,w.Start())
-            defer w.Stop()
+            producer:=os.Getenv("RUST_LOOKUP_PRODUCER")
+            calls:=filepath.Join(os.Getenv("RESULTS"),mode+".calls")
+            identity:=""
+            if producer!="" {
+                cmd:=exec.CommandContext(ctx,producer,"--ignored","--exact","produce_lookup_history","--nocapture")
+                cmd.Env=append(os.Environ(),"LOOKUP_MODE="+mode,"LOOKUP_NAMESPACE="+fixture.Namespace,"LOOKUP_ID="+desc.NamespaceInfo.Id,"LOOKUP_CALLS="+calls)
+                cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
+                require.NoError(t,cmd.Start())
+                defer func(){ _=cmd.Process.Kill(); _=cmd.Wait() }()
+                identity=fmt.Sprintf("rust-lookup-%d",cmd.Process.Pid)
+            } else {
+                w:=worker.New(cli,queue,worker.Options{LocalActivityWorkerOnly:true})
+                w.RegisterWorkflowWithOptions(probe.Prefix,options)
+                probe.Register(w)
+                require.NoError(t,w.Start())
+                defer w.Stop()
+            }
             run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:queue,TaskQueue:queue,WorkflowTaskTimeout:2*time.Second}, "LookupReplayProbe",id,name)
             require.NoError(t,err)
             var outcome string
@@ -78,7 +93,17 @@ func TestLookupReplay(t *testing.T) {
                 expected=[4]int32{1,1,0,0}
                 types=types[:2]
             } else { require.Equal(t,"Boundary",outcome) }
-            require.Equal(t,expected,probe.Counts())
+            checkCalls:=func(){
+                if producer=="" {
+                    require.Equal(t,expected,probe.Counts())
+                    return
+                }
+                require.Equal(t,[4]int32{},probe.Counts())
+                data,err:=os.ReadFile(calls)
+                require.NoError(t,err)
+                require.Equal(t,append([]string{"lookup"},types[1:]...),strings.Fields(string(data)))
+            }
+            checkCalls()
             history:=&historypb.History{}
             iter:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
             var activities []string
@@ -88,6 +113,9 @@ func TestLookupReplay(t *testing.T) {
                 event,err:=iter.Next()
                 require.NoError(t,err)
                 history.Events=append(history.Events,event)
+                if task:=event.GetWorkflowTaskStartedEventAttributes();task!=nil && producer!=""{
+                    require.Equal(t,identity,task.Identity)
+                }
                 require.Nil(t,event.GetWorkflowTaskFailedEventAttributes())
                 require.Nil(t,event.GetWorkflowTaskTimedOutEventAttributes())
                 require.Nil(t,event.GetStartChildWorkflowExecutionInitiatedEventAttributes())
@@ -112,7 +140,7 @@ func TestLookupReplay(t *testing.T) {
                 replayer:=worker.NewWorkflowReplayer()
                 replayer.RegisterWorkflowWithOptions(probe.Prefix,options)
                 require.NoError(t,replayer.ReplayWorkflowHistory(log.NewSdkLogger(logger),history))
-                require.Equal(t,expected,probe.Counts())
+                checkCalls()
             }
             t.Logf("verified %s run=%s tasks=%v calls=%v outcome=%s",mode,run.GetRunID(),tasks,probe.Counts(),outcome)
         })
