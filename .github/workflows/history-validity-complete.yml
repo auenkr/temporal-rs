@@ -1,7 +1,7 @@
 name: Complete replayed pickup after History swap
 on:
   push:
-    branches: [wip/m5-validity-complete, wip/m2-validity-complete]
+    branches: [wip/m5-validity-complete]
 permissions:
   contents: read
   actions: read

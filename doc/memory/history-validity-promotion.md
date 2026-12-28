@@ -120,3 +120,13 @@ The earlier standalone terminal fixture uses eager attempt one. The previous los
 After successful replay and rejection of the loser, construct the task token with pinned Go `tasktoken.NewActivityTaskToken` and its serializer using the same fields as Matching `createPollActivityTaskQueueResponse`. The real queued task supplies the namespace, workflow and run fields, scheduled event ID, component bytes and stamp. The replacement History replay supplies the scheduled activity identity and type, attempt, clock and versions. The lost response remains an oracle only. This tests a reconstructed worker token, without automatic Matching redelivery.
 
 Go Frontend accepted RespondActivityTaskCompleted once per direction using the winning worker identity. Each promoted database advanced one version and had exactly one decoded Outcome node with the winner-specific output. DescribeActivityExecution returned the same result, run, Completed status, close time and attempt 2. An identical completion and a conflicting payload using the same token each returned exact activity-specific NotFound with a single empty NotFoundFailure. All observed CHASM rows and the execution record version stayed identical after each rejection. This covers the promoted database only. No production changes were needed.
+
+## Combined M2 public completion after pickup replay
+
+[Actions 52273838076](https://github.com/auenkr/temporal-rs/actions/runs/52273838076)
+passed at `4a1d0a6a0`. Go → Rust job 161657103945 kept version 4 on
+winner replay and advanced to 5 on completion. Rust → Go job 161657104818
+advanced to 5 on replay and 6 on completion. Both logged attempt 2, stamp 2
+and one Completed outcome. Both identical and conflicting duplicate requests
+returned typed NotFound with unchanged observed storage. The test used a
+reconstructed worker token and checked only the promoted database.
