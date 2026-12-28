@@ -1,8 +1,5 @@
 name: History namespace mutation
 on:
-  push:
-    branches: [wip/m2-trigger-namespace-mutation]
-    paths: ['rust/**', 'evals/**', '.github/workflows/history-namespace-mutation.yml']
   workflow_dispatch:
 permissions:
   contents: read

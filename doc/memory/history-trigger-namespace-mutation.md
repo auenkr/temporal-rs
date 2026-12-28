@@ -12,6 +12,8 @@ Actions `52227184321`, job `161506417967`, artifact `18022407782`, revision `b2f
 - Empty successful response and identical replay for shadow create, authoritative create, replicate-only update and authoritative update, all with zero peers. Expected global metadata counter deltas 0, 1, 0, 1. Checked namespace protobuf, system-owned current CHASM root, original mutation, Completed status, resolved timestamp and SkippedShadow or Committed outcome. Root data bytes remained unchanged across each replay.
 - Manual caller: `history-namespace-mutation.yml`. The harness requires Actions, loopback PostgreSQL and the per-implementation disposable database name. Never point it at shared metadata.
 
-## Remaining gaps
+## Remaining gaps at f77339109
+
+The follow-up in `history-namespace-mutation-recovery.md` supersedes the synchronous local apply and caller-driven retry limitations for newly queued local-only mutations.
 
 This is **local-only**, not complete multi-cell transport parity. Nonempty peer_cells returns Unimplemented before persistence; no peer apply, backoff or removed-peer delivery. The local operation runs in the RPC, not a durable CHASM queue executor. A crash or unresolved metadata error after pending persistence requires caller replay. There is no autonomous retry budget, terminal failure/indeterminate recording, visibility child/index or lifecycle publication. Failed writes use a limited readback comparison, not Go's complete reconciliation. Do not enable authoritative multi-cell transport on this evidence. Unverified: malformed shadow bytes, stale CAS, conflicting business IDs, concurrent calls, restart/cross-owner replay and observer visibility. No frozen candidate or main update.
