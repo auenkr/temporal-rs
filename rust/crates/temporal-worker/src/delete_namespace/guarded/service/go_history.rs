@@ -44,7 +44,8 @@ async fn disposable_go_history() {
     .unwrap();
     let stop = CancellationToken::new();
     let mut workers = tokio::task::JoinSet::new();
-    for (queue, registry) in [(QUEUE, family.0), (ACTIVITIES, remote_mocks(1, false))] {
+    let blocked = std::env::var("FAMILY_BLOCKED").as_deref() == Ok("1");
+    for (queue, registry) in [(QUEUE, family.0), (ACTIVITIES, remote_mocks(1, blocked))] {
         let mut config = WorkerConfig::new(EVAL_NAMESPACE, queue, "family-eval");
         config.workflow_pollers = if queue == QUEUE { 2 } else { 0 };
         config.activity_pollers = usize::from(queue == ACTIVITIES);
@@ -73,8 +74,10 @@ async fn disposable_go_history() {
     expected.extend([
         "CountExecutionsAdvVisibilityActivity",
         executions::NEXT_PAGE,
-        "DeleteNamespaceActivity",
     ]);
+    if !blocked {
+        expected.push("DeleteNamespaceActivity");
+    }
     assert_eq!(*calls.lock().unwrap(), expected);
     println!("Go History verified mock-only local calls {expected:?}");
 }

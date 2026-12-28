@@ -71,9 +71,11 @@ jobs:
         working-directory: evals
         env:
           CGO_ENABLED: "0"
+          FAMILY_BLOCKED: "1"
         run: |
           set -euo pipefail
           jq -n --arg to "$PWD/cmd/evals/delete_family_history_test.go" --arg from "$PWD/worker/testdata/delete_family_history_test.go" '{Replace:{($to):$from}}' > "$RUNNER_TEMP/family.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/family.json" -v -count=1 -timeout 6m -run '^TestGuardedFamilyGoHistory$' ./cmd/evals | tee "$RUNNER_TEMP/results.log"
           grep -F 'Go History verified mock-only local calls' "$RUNNER_TEMP/results.log"
           grep -F 'verified Go History parent and both child links' "$RUNNER_TEMP/results.log"
+          grep -F 'verified retryable NoProgress without cleanup' "$RUNNER_TEMP/results.log"

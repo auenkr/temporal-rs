@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -111,10 +112,52 @@ func familyChild(t *testing.T, ctx context.Context, c client.Client, parent clie
 	return child
 }
 
-func familyActivity(t *testing.T, events []*history.HistoryEvent, name string) {
+func familyNoProgress(t *testing.T, f *failure.Failure, nonRetryable bool) {
 	t.Helper()
-	var scheduled, started, completed int64
+	require.Equal(t, "blocked", f.GetMessage())
+	app := f.GetApplicationFailureInfo()
+	require.Equal(t, "NoProgress", app.GetType())
+	require.Equal(t, nonRetryable, app.NonRetryable)
+	require.Len(t, app.Details.GetPayloads(), 1)
+	require.JSONEq(t, "1", string(app.Details.Payloads[0].Data))
+}
+
+func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) {
+	t.Helper()
+	// WorkflowRun.Get would follow retries. Inspect the first close during backoff.
+	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	require.True(t, it.HasNext())
+	closeEvent, err := it.Next()
+	require.NoError(t, err)
+	failed := closeEvent.GetWorkflowExecutionFailedEventAttributes()
+	require.NotNil(t, failed)
+	require.Equal(t, enums.RETRY_STATE_IN_PROGRESS, failed.RetryState)
+	familyNoProgress(t, failed.Failure, false)
+	require.NotEmpty(t, failed.NewExecutionRunId)
+	require.NotEqual(t, run.GetRunID(), failed.NewExecutionRunId)
+	next := c.GetWorkflow(ctx, run.GetID(), failed.NewExecutionRunId)
+	events := familyEvents(t, ctx, c, next)
+	require.Len(t, events, 1)
+	start := events[0].GetWorkflowExecutionStartedEventAttributes()
+	require.NotNil(t, start)
+	require.EqualValues(t, 2, start.Attempt)
+	require.Equal(t, run.GetRunID(), start.ContinuedExecutionRunId)
+	require.Equal(t, run.GetRunID(), start.FirstExecutionRunId)
+	require.Equal(t, time.Minute, start.FirstWorkflowTaskBackoff.AsDuration())
+}
+
+func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, blocked bool) {
+	t.Helper()
+	var scheduled, started, finished int64
+	var locals []string
 	for _, e := range events {
+		if m := e.GetMarkerRecordedEventAttributes(); blocked && m.GetMarkerName() == "LocalActivity" {
+			data := m.Details["data"].GetPayloads()
+			require.Len(t, data, 1)
+			var marker struct{ ActivityType string }
+			require.NoError(t, json.Unmarshal(data[0].Data, &marker))
+			locals = append(locals, marker.ActivityType)
+		}
 		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 			require.Zero(t, scheduled)
 			require.Equal(t, name, a.ActivityType.Name)
@@ -135,19 +178,34 @@ func familyActivity(t *testing.T, events []*history.HistoryEvent, name string) {
 			started = e.EventId
 		}
 		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
-			require.Zero(t, completed)
+			require.False(t, blocked)
+			require.Zero(t, finished)
 			require.Equal(t, scheduled, a.ScheduledEventId)
 			require.Equal(t, started, a.StartedEventId)
 			if name == "DeleteExecutionsActivity" {
 				require.Len(t, a.Result.GetPayloads(), 1)
 				require.JSONEq(t, `{"SuccessCount":4,"ErrorCount":1}`, string(a.Result.Payloads[0].Data))
 			}
-			completed = e.EventId
+			finished = e.EventId
+		}
+		if a := e.GetActivityTaskFailedEventAttributes(); a != nil {
+			require.True(t, blocked)
+			require.Zero(t, finished)
+			require.Equal(t, scheduled, a.ScheduledEventId)
+			require.Equal(t, started, a.StartedEventId)
+			require.Equal(t, enums.RETRY_STATE_NON_RETRYABLE_FAILURE, a.RetryState)
+			familyNoProgress(t, a.Failure, true)
+			finished = e.EventId
 		}
 	}
 	require.Positive(t, scheduled)
 	require.Greater(t, started, scheduled)
-	require.Greater(t, completed, started)
+	require.Greater(t, finished, started)
+	if blocked {
+		require.Equal(t, []string{"GetNamespaceCacheRefreshInterval", "CountExecutionsAdvVisibilityActivity"}, locals)
+		require.Equal(t, enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED, events[len(events)-1].EventType)
+		t.Log("verified retryable NoProgress without cleanup")
+	}
 }
 
 func TestGuardedFamilyGoHistory(t *testing.T) {
@@ -214,16 +272,21 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	require.NoError(t, parent.Get(ctx, &parentResult))
 	require.Equal(t, map[string]string{"DeletedNamespaceID": "abcde123", "DeletedNamespace": familyTombstone}, parentResult)
 	reclaim := familyChild(t, ctx, cli, parent, familyEvents(t, ctx, cli, parent), familyReclaim, false)
-	var outcome map[string]any
-	require.NoError(t, reclaim.Get(ctx, &outcome))
-	require.Equal(t, map[string]any{"DeleteSuccessCount": float64(4), "DeleteErrorCount": float64(1), "NamespaceDeleted": true}, outcome)
+	blocked := os.Getenv("FAMILY_BLOCKED") == "1"
+	if blocked {
+		familyRetry(t, ctx, cli, reclaim)
+	} else {
+		var outcome map[string]any
+		require.NoError(t, reclaim.Get(ctx, &outcome))
+		require.Equal(t, map[string]any{"DeleteSuccessCount": float64(4), "DeleteErrorCount": float64(1), "NamespaceDeleted": true}, outcome)
+	}
 	events := familyEvents(t, ctx, cli, reclaim)
-	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity")
+	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity", blocked)
 	executions := familyChild(t, ctx, cli, reclaim, events, familyExecutions, true)
 	var counts map[string]int
 	require.NoError(t, executions.Get(ctx, &counts))
 	require.Equal(t, map[string]int{"SuccessCount": 4, "ErrorCount": 1}, counts)
-	familyActivity(t, familyEvents(t, ctx, cli, executions), "DeleteExecutionsActivity")
+	familyActivity(t, familyEvents(t, ctx, cli, executions), "DeleteExecutionsActivity", false)
 	require.NoError(t, os.WriteFile(stop, nil, 0600))
 	require.NoError(t, worker.Wait())
 	ns, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: familyNamespace})
