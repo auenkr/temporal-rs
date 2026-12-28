@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -80,6 +81,22 @@ func serviceProcess(t *testing.T, c *cluster.Cluster, service, binary string) in
 }
 
 func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
+	return runBatchReplacement(t, impl, impl, frontend, history, matching)
+}
+
+func TestBatchWorkerSwap(t *testing.T) {
+	if os.Getenv("BATCH_SWAP_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Skip("requires disposable Actions batch fixture")
+	}
+	for _, pair := range [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}} {
+		t.Run(pair[0]+"-to-"+pair[1], func(t *testing.T) {
+			runBatchReplacement(t, pair[0], pair[1], cluster.Go, cluster.Go, cluster.Go)
+		})
+	}
+}
+
+func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, matching string) []int {
+	swap := impl != replacement
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -91,7 +108,8 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	services := map[string]string{"frontend": frontend, "history": history, "matching": matching, "worker": impl}
-	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: t.TempDir()})
+	logDir := t.TempDir()
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: logDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +144,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	})
 	// This namespace is active for the entire job but excluded from Rust polling.
 	other := namespace + "-excluded"
-	if impl == cluster.Rust {
+	if impl == cluster.Rust && !swap {
 		if _, err := svc.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
 			Namespace: other, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 		}); err != nil {
@@ -175,7 +193,10 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		first = "temporal-system@" + host + "@" + namespace
 	}
 	last := first
-	if impl == cluster.Rust {
+	var resumeToken []byte
+	var frontendLog string
+	var offset int64
+	if impl == cluster.Rust || swap {
 		wait("durable partial batch page", func() bool {
 			resp, err := svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: job},
@@ -202,17 +223,58 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 			}
 			return false
 		})
+		peers := c.PIDs()
 		if err := c.CrashService("worker"); err != nil {
 			t.Fatal(err)
+		}
+		if swap {
+			resp, err := svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: job},
+			})
+			if err != nil || len(resp.GetPendingActivities()) != 1 {
+				t.Fatalf("missing checkpoint with Worker down: %v", err)
+			}
+			var persisted batcher.HeartBeatDetails
+			pending := resp.PendingActivities[0]
+			if err := converter.GetDefaultDataConverter().FromPayloads(pending.HeartbeatDetails, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if pending.Attempt != 1 || pending.LastWorkerIdentity != first || persisted.CurrentPage < 1 || len(persisted.PageToken) == 0 || persisted.SuccessCount != 2*persisted.CurrentPage || persisted.SuccessCount >= count || persisted.TotalEstimate != count || persisted.ErrorCount != 0 {
+				t.Fatalf("invalid durable progress: %+v", persisted)
+			}
+			resumeToken = persisted.PageToken
+			logs, err := filepath.Glob(filepath.Join(logDir, "*-frontend-go.log"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("frontend logs: %v %v", logs, err)
+			}
+			frontendLog = logs[0]
+			info, err := os.Stat(frontendLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset = info.Size()
+			services["worker"] = replacement
 		}
 		if err := c.StartService(ctx, "worker"); err != nil {
 			t.Fatal(err)
 		}
-		second := workerProcess(t, c, binaries[impl])
+		second := workerProcess(t, c, binaries[replacement])
 		if second == pid {
 			t.Fatal("expected replacement worker PID")
 		}
 		last = fmt.Sprintf("temporal-system@rust-worker-%d@%s", second, namespace)
+		if replacement == cluster.Go {
+			host, err := os.Hostname()
+			if err != nil {
+				t.Fatal(err)
+			}
+			last = "temporal-system@" + host + "@" + namespace
+		}
+		for _, peer := range []string{"frontend", "history", "matching"} {
+			if c.PIDs()[peer] != peers[peer] {
+				t.Fatalf("peer %s replaced", peer)
+			}
+		}
 	}
 	run := cli.GetWorkflow(ctx, job, "")
 	var details batcher.HeartBeatDetails
@@ -222,7 +284,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	if details.SuccessCount != count || details.TotalEstimate != count || details.ErrorCount != 0 || len(details.PageToken) != 0 {
 		t.Fatalf("batch progress: %+v", details)
 	}
-	if impl == cluster.Rust && details.CurrentPage != (count+1)/2 {
+	if (impl == cluster.Rust || swap) && details.CurrentPage != (count+1)/2 {
 		t.Fatalf("wrong page count: %+v", details)
 	}
 	desc, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: namespace, JobId: job})
@@ -244,7 +306,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 			activityIdentity = a.Identity
-			if impl == cluster.Rust && a.Attempt < 2 {
+			if (impl == cluster.Rust && a.Attempt < 2) || (swap && a.Attempt != 2) {
 				t.Fatalf("missing activity retry: %v", a)
 			}
 		}
@@ -261,7 +323,7 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 			t.Fatalf("unexpected workflow consumer %q", identity)
 		}
 	}
-	if impl == cluster.Rust {
+	if impl == cluster.Rust && !swap {
 		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
 				Namespace: other, TaskQueue: &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue}, TaskQueueType: kind,
@@ -293,6 +355,18 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		if out[i] != 1 {
 			t.Fatalf("target %d received %d signals", i, out[i])
 		}
+	}
+	if swap {
+		logs, err := os.ReadFile(frontendLog)
+		if err != nil || int64(len(logs)) < offset {
+			t.Fatalf("frontend observation failed: %v", err)
+		}
+		_, suffix, found := strings.Cut(string(logs[offset:]), "batch-list "+namespace+" token=")
+		token, _, _ := strings.Cut(suffix, "\n")
+		if !found || token != fmt.Sprintf("%x", resumeToken) {
+			t.Fatal("first replacement list did not resume the durable checkpoint")
+		}
+		t.Logf("batch swap %s->%s token=matched attempt=2 pages=8 targets=15 duplicate=0 skipped=0", impl, replacement)
 	}
 	return out
 }
