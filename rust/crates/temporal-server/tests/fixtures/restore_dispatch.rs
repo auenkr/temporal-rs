@@ -1,8 +1,21 @@
 // Injected only into the disposable Actions binary.
+use std::sync::Arc;
 use temporal_worker::restore_namespace::{Job, RestoreActivities, Stats};
 use temporal_workflow::{ActivityContext, Error};
 
-pub(super) struct Mock;
+struct Mock;
+
+// The same disposable binary serves two separate, single-namespace probes.
+// Production still checks both providers' namespace and queue constraints.
+pub(super) fn provider() -> Result<Option<Arc<dyn RestoreActivities>>, String> {
+    let global = std::env::var_os(super::GLOBAL_NAMESPACE);
+    let batch = std::env::var_os(super::BATCH_NAMESPACE);
+    match (global.as_deref(), batch.as_deref()) {
+        (Some(name), None) if !name.is_empty() => Ok(Some(Arc::new(Mock))),
+        (None, Some(name)) if !name.is_empty() => Ok(None),
+        _ => Err("dispatch fixture requires exactly one namespace".into()),
+    }
+}
 
 fn validate(job: &Job) -> Result<(), Error> {
     if job.namespace_id != "mock-only" || job.restore_version != 9007199254740993 {

@@ -71,7 +71,7 @@ jobs:
           test ! -s "$RESULTS/format.patch"
           cp crates/temporal-server/{tests/fixtures/restore_dispatch.rs,src/services/worker/restore_dispatch.rs}
           sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod restore_dispatch;' crates/temporal-server/src/services/worker.rs
-          sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, Some(Arc::new(restore_dispatch::Mock)))/' crates/temporal-server/src/services/worker.rs
+          sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, restore_dispatch::provider()?)/' crates/temporal-server/src/services/worker.rs
           cargo build -p temporal-server --locked --features worker-batch
           cargo test -p temporal-worker --locked --features sdk --lib global::
           cargo clippy -p temporal-worker --locked --lib -- -D warnings
