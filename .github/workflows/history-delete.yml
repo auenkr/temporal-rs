@@ -271,9 +271,10 @@ jobs:
           once rust 'go->rust'
           test "$(grep -c '^eager takeover=' results/go.trace)" = 1
           test "$(grep -c '^eager takeover=' results/rust.trace)" = 2
-      - name: Verify original eager worker completion after History replacement
-        if: inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
+      - name: Verify workflow eager activity recovery after History replacement
+        if: inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry' || inputs.scenario == 'history_eager_retry_backoff'
         run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           test -z "$(gofmt -l evals/internal/scenarios/history_eager_owner.go)"
           pairs=(go:go rust:go go:rust)
           if [[ $EAGER_RUST_RESTART_ONLY == true ]]; then
@@ -289,6 +290,8 @@ jobs:
               marker="eager heartbeat ${pair%:*}->${pair#*:} recovered checkpoint cancel=false,false,true canceled=1 duplicate=NotFound backlog=0"
             elif [[ $EVALS_SCENARIO == history_eager_heartbeat_retry ]]; then
               marker="eager retry ${pair%:*}->${pair#*:} recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1"
+            elif [[ $EVALS_SCENARIO == history_eager_retry_backoff ]]; then
+              marker="eager backoff ${pair%:*}->${pair#*:}->${pair%:*} recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1"
             fi
             test "$(grep -Fxc "$marker" "$trace")" = 1
           done
