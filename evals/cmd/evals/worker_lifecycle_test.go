@@ -10,10 +10,12 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
-	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -92,7 +94,16 @@ func TestWorkerLifecycle(t *testing.T) {
 			host = fmt.Sprintf("rust-worker-%d", pids["worker"])
 		}
 		identity := "temporal-system@" + host + "@" + local
-		reservation, err := tenant.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: primitives.PerNSWorkerTaskQueue}, "temporal-sys-dummy-workflow")
+		target, err := tenant.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: "no-pollers"}, "lifecycle-target")
+		must(err)
+		job := uuid.NewString()
+		_, err = tenant.WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+			Namespace: local, JobId: job, Reason: "worker lifecycle",
+			TargetExecutions: []*commonpb.Execution{{BusinessId: target.GetID(), RunId: target.GetRunID(), Type: enums.EXECUTION_TYPE_WORKFLOW}},
+			Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+				TerminationOperation: &batchpb.BatchOperationTermination{Identity: "lifecycle"},
+			},
+		})
 		must(err)
 		parent, err := system.SignalWithStartWorkflow(ctx, uuid.NewString(), "ParentClosePolicyProcessorChannelName", map[string]any{"Executions": []any{}},
 			client.StartWorkflowOptions{TaskQueue: "temporal-sys-processor-parent-close-policy"}, "temporal-sys-parent-close-policy-workflow")
@@ -119,36 +130,38 @@ func TestWorkerLifecycle(t *testing.T) {
 		if completed != 1 {
 			t.Fatalf("global completions %d", completed)
 		}
-		for {
-			events := tenant.GetWorkflowHistory(ctx, reservation.GetID(), reservation.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-			timers, tasks := 0, 0
-			for events.HasNext() {
-				event, err := events.Next()
-				must(err)
-				if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
-					if task.Identity != identity {
-						t.Fatalf("unexpected namespace owner %q", task.Identity)
-					}
-					tasks++
-				}
-				if event.GetWorkflowTaskFailedEventAttributes() != nil {
-					t.Fatalf("failed reservation task %v", event)
-				}
-				if timer := event.GetTimerStartedEventAttributes(); timer != nil {
-					if timer.StartToFireTimeout.AsDuration() != 15*time.Minute {
-						t.Fatalf("unexpected timer %v", timer)
-					}
-					timers++
-				}
-			}
-			if timers == 1 && tasks == 1 {
-				break
-			}
-			must(ctx.Err())
-			time.Sleep(200 * time.Millisecond)
+		must(tenant.GetWorkflow(ctx, job, "").Get(ctx, nil))
+		if err := target.Get(ctx, nil); !temporal.IsTerminatedError(err) {
+			t.Fatalf("target outcome: %v", err)
 		}
-		must(tenant.TerminateWorkflow(ctx, reservation.GetID(), reservation.GetRunID(), "probe complete"))
-		t.Logf("phase=%d worker=%s global_activity=1 reservation_timer=900", phase, owner)
+		events = tenant.GetWorkflowHistory(ctx, job, "", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		tasks, starts, finishes := 0, 0, 0
+		for events.HasNext() {
+			event, err := events.Next()
+			must(err)
+			if task := event.GetWorkflowTaskStartedEventAttributes(); task != nil {
+				if task.Identity != identity {
+					t.Fatalf("unexpected namespace owner %q, want %q", task.Identity, identity)
+				}
+				tasks++
+			}
+			if activity := event.GetActivityTaskStartedEventAttributes(); activity != nil {
+				if activity.Identity != identity || activity.Attempt != 1 {
+					t.Fatalf("unexpected batch activity %v", activity)
+				}
+				starts++
+			}
+			if event.GetActivityTaskCompletedEventAttributes() != nil {
+				finishes++
+			}
+			if event.GetWorkflowTaskFailedEventAttributes() != nil || event.GetActivityTaskFailedEventAttributes() != nil {
+				t.Fatalf("failed batch task %v", event)
+			}
+		}
+		if tasks < 2 || starts != 1 || finishes != 1 {
+			t.Fatalf("batch tasks=%d starts=%d finishes=%d", tasks, starts, finishes)
+		}
+		t.Logf("phase=%d worker=%s global_activity=1 batch_termination=1 owner=%s", phase, owner, identity)
 	}
 	must(servers.StopService("worker"))
 }

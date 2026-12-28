@@ -78,7 +78,7 @@ jobs:
           set -o pipefail
           ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestWorkerLifecycle$' | tee "$RESULTS/lifecycle.log"
           grep -F -- '--- PASS: TestWorkerLifecycle' "$RESULTS/lifecycle.log"
-          test "$(grep -c "worker=$WORKER_IMPL global_activity=1 reservation_timer=900" "$RESULTS/lifecycle.log")" = 2
+          test "$(grep -c "worker=$WORKER_IMPL global_activity=1 batch_termination=1" "$RESULTS/lifecycle.log")" = 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
