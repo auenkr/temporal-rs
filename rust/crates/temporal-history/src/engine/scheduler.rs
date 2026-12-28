@@ -2,11 +2,11 @@
 use super::*;
 use crate::tasks::Task;
 use temporal_chasm::scheduler::archetype;
-use temporal_proto::temporal::api::workflowservice::v1 as public;
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
+use temporal_proto::temporal::api::workflowservice::v1 as public;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
@@ -19,7 +19,10 @@ pub(crate) enum Operation<'a> {
     Create(&'a SchedulerMigrationState, &'a str),
     Describe(&'a mut DescribeScheduleResponse),
     Update(&'a public::UpdateScheduleRequest),
-    Times(&'a public::ListScheduleMatchingTimesRequest, &'a mut public::ListScheduleMatchingTimesResponse),
+    Times(
+        &'a public::ListScheduleMatchingTimesRequest,
+        &'a mut public::ListScheduleMatchingTimesResponse,
+    ),
     Delete,
     Reverse,
 }
@@ -79,22 +82,36 @@ impl WorkflowApi {
                 let running = state.is_running();
                 if let Operation::Times(query, response) = op {
                     if sentinel {
-                        return Err(Error::not_found(format!("scheduler not found for ID: {id}")));
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
                     }
                     if closed {
                         return Err(ServiceError::failed_precondition("schedule closed").into());
                     }
-                    response.start_time = temporal_chasm::scheduler::matching_times(&state.scheduler_root()?, query)?;
+                    response.start_time =
+                        temporal_chasm::scheduler::matching_times(&state.scheduler_root()?, query)?;
                     lease.release()?;
                     return pointer.release();
                 }
                 if let Operation::Update(request) = op {
                     if sentinel {
-                        return Err(Error::not_found(format!("scheduler not found for ID: {id}")));
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
                     }
                     super::child::require_active(state, shard.as_ref())?;
                     if state.update_schedule(request, &shard.services().metrics)? {
-                        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+                        lease
+                            .persist(
+                                shard.as_ref(),
+                                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                                TransactionPolicy::Active,
+                                None,
+                                WriteEffects::default(),
+                            )
+                            .await?
+                            .release()?;
                     } else {
                         lease.release()?;
                     }
@@ -231,7 +248,11 @@ impl WorkflowApi {
                     "scheduler not found for ID: {id}"
                 )));
             }
-            Operation::Describe(_) | Operation::Delete | Operation::Reverse | Operation::Times(..) | Operation::Update(_) => {
+            Operation::Describe(_)
+            | Operation::Delete
+            | Operation::Reverse
+            | Operation::Times(..)
+            | Operation::Update(_) => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
                 )));

@@ -12,9 +12,13 @@ pub fn matching_times(
     s: &SchedulerState,
     request: &ListScheduleMatchingTimesRequest,
 ) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
-    matches(s,request,1000)
+    matches(s, request, 1000)
 }
-pub(super) fn matches(s: &SchedulerState, request: &ListScheduleMatchingTimesRequest, count: usize) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
+pub(super) fn matches(
+    s: &SchedulerState,
+    request: &ListScheduleMatchingTimesRequest,
+    count: usize,
+) -> Result<Vec<prost_types::Timestamp>, ServiceError> {
     let (Some(start), Some(end)) = (request.start_time, request.end_time) else {
         return Err(ServiceError::invalid_argument("missing or invalid query"));
     };
@@ -61,9 +65,11 @@ pub fn update(
     if !request.conflict_token.is_empty()
         && request.conflict_token[..] != s.conflict_token.to_le_bytes()
     {
-        return Err(ServiceError::failed_precondition("mismatched conflict token"));
+        return Err(ServiceError::failed_precondition(
+            "mismatched conflict token",
+        ));
     }
-    
+
     let mut schedule = request
         .schedule
         .clone()
@@ -75,17 +81,29 @@ pub fn update(
         .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let i = ctx.data(inv)?;
     if schedule.spec.is_none()
-        || schedule.action.as_ref().and_then(|a| a.action.as_ref()).is_none()
+        || schedule
+            .action
+            .as_ref()
+            .and_then(|a| a.action.as_ref())
+            .is_none()
         || (!paused && active::period(&schedule).is_none())
+        || s.info
+            .as_ref()
+            .is_none_or(|info| !info.running_workflows.is_empty() || info.buffer_size != 0)
         || !i.buffered_starts.is_empty()
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
     {
-        return Err(ServiceError::failed_precondition("unsupported scheduler update state"));
+        return Err(ServiceError::failed_precondition(
+            "unsupported scheduler update state",
+        ));
     }
     if request.search_attributes.is_some() || request.memo.is_some() {
         let vis = ctx
-            .component(root, ComponentField::<visibility::Visibility>::new("Visibility"))?
+            .component(
+                root,
+                ComponentField::<visibility::Visibility>::new("Visibility"),
+            )?
             .ok_or_else(|| ServiceError::internal("missing visibility"))?;
         if let Some(attrs) = &request.search_attributes {
             let mut fields = attrs.indexed_fields.clone();
@@ -105,7 +123,22 @@ pub fn update(
     let generator = ctx
         .component(root, ComponentField::<Generator>::new("Generator"))?
         .ok_or_else(|| ServiceError::internal("missing generator"))?;
-    if ctx.data(generator)?.last_processed_time.is_none_or(|t| from_proto_timestamp(Some(&t)) < ctx.now()) { ctx.data_mut(generator)?.last_processed_time = Some(now); }
+    if ctx
+        .data(generator)?
+        .last_processed_time
+        .is_none_or(|t| from_proto_timestamp(Some(&t)) < ctx.now())
+    {
+        ctx.data_mut(generator)?.last_processed_time = Some(now);
+    }
     ctx.data_mut(generator)?.future_action_times.clear();
-    ctx.add_task::<Generate>(generator, TaskAttributes::immediate(), GeneratorTask::default())
+    completion::log(
+        ctx,
+        generator,
+        "scheduled generatorTask for 0001-01-01T00:00:00Z".into(),
+    )?;
+    ctx.add_task::<Generate>(
+        generator,
+        TaskAttributes::immediate(),
+        GeneratorTask::default(),
+    )
 }

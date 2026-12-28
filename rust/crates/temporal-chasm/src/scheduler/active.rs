@@ -130,7 +130,11 @@ pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<()
 }
 
 fn boundary(after: i64, period: i64) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
-    let seconds = after.div_euclid(period).checked_add(1).and_then(|n| n.checked_mul(period)).ok_or_else(invalid)?;
+    let seconds = after
+        .div_euclid(period)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(period))
+        .ok_or_else(invalid)?;
     chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(invalid)
 }
 
@@ -145,7 +149,12 @@ fn next_fire(
     if let Some(updated) = info.update_time.filter(|t| t.seconds > 0) {
         // Counts include earlier specs. Use the update and most recent scheduled
         // action as the lower bound for the current spec.
-        let after = info.recent_actions.iter().filter_map(|a| a.schedule_time).map(|t| t.seconds).fold(updated.seconds, i64::max);
+        let after = info
+            .recent_actions
+            .iter()
+            .filter_map(|a| a.schedule_time)
+            .map(|t| t.seconds)
+            .fold(updated.seconds, i64::max);
         return boundary(after, period);
     }
     if info.missed_catchup_window < 0 {
@@ -233,8 +242,16 @@ fn token(s: &SchedulerState, pending: bool) -> Result<i64, ServiceError> {
     if count < 0 {
         return Err(invalid());
     }
-    if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
-        return s.conflict_token.checked_sub(i64::from(pending && state.limited_actions)).filter(|v| *v > 0).ok_or_else(invalid);
+    if s.info
+        .as_ref()
+        .and_then(|i| i.update_time)
+        .is_some_and(|t| t.seconds > 0)
+    {
+        return s
+            .conflict_token
+            .checked_sub(i64::from(pending && state.limited_actions))
+            .filter(|v| *v > 0)
+            .ok_or_else(invalid);
     }
     if state.limited_actions {
         count.checked_add(1).ok_or_else(invalid)
@@ -275,10 +292,17 @@ pub(super) fn generate(
         return Err(invalid());
     }
     let first = next_fire(s, period)?;
-    let first = if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
+    let first = if s
+        .info
+        .as_ref()
+        .and_then(|i| i.update_time)
+        .is_some_and(|t| t.seconds > 0)
+    {
         let mark = ctx.data(g)?.last_processed_time.ok_or_else(invalid)?;
         first.max(boundary(mark.seconds, period)?)
-    } else { first };
+    } else {
+        first
+    };
     let now = ctx.now();
     // Go skips strictly older boundaries. Round the cutoff up to a whole
     // second because this path only supports integral UTC boundaries.
@@ -297,7 +321,11 @@ pub(super) fn generate(
     }
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
-    let fire = if expired > 0 { first + chrono::Duration::seconds(((expired - 1) / period + 1) * period) } else { first };
+    let fire = if expired > 0 {
+        first + chrono::Duration::seconds(((expired - 1) / period + 1) * period)
+    } else {
+        first
+    };
     if fire > now {
         let mark = if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
             s.info.as_ref().ok_or_else(invalid)?.create_time
@@ -345,12 +373,24 @@ pub fn request(
         return Err(invalid());
     };
     let fire = next_fire(s, period)?;
-    let fire = if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
-        let mark = super::listing::components(ctx, root)?.0.last_processed_time.ok_or_else(invalid)?;
+    let fire = if s
+        .info
+        .as_ref()
+        .and_then(|i| i.update_time)
+        .is_some_and(|t| t.seconds > 0)
+    {
+        let mark = super::listing::components(ctx, root)?
+            .0
+            .last_processed_time
+            .ok_or_else(invalid)?;
         let at = from_proto_timestamp(Some(&mark));
-        if at < fire || mark.nanos != 0 || mark.seconds.rem_euclid(period) != 0 { return Err(invalid()); }
+        if at < fire || mark.nanos != 0 || mark.seconds.rem_euclid(period) != 0 {
+            return Err(invalid());
+        }
         at
-    } else { fire };
+    } else {
+        fire
+    };
     let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
     let expected = token(s, true)?
         .checked_add(i64::from(limited))

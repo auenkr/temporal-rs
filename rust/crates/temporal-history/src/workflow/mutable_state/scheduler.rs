@@ -485,21 +485,36 @@ impl MutableState {
         let nodes = self.chasm_nodes.clone();
         let closed = self.scheduler_flags()?.1;
         let now = self.now();
-        let mut backend = Backend { state: self, metrics, tasks: Vec::new() };
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
         let mut tree = Tree::load(registry()?, &backend, nodes)?;
         let id = &request.request_id;
         if !id.is_empty() && tree.has_request_id(id, now, MAX_AGE_NS)? {
             return Ok(false);
         }
         if closed {
-            return Err(temporal_common::error::ServiceError::failed_precondition("schedule closed").into());
+            return Err(temporal_common::error::ServiceError::failed_precondition(
+                "schedule closed",
+            )
+            .into());
         }
-        if backend.state.chasm_nodes.keys().any(|p| p.starts_with("Backfillers#")) {
+        if backend
+            .state
+            .chasm_nodes
+            .keys()
+            .any(|p| p.starts_with("Backfillers#"))
+        {
             return Err(Error::NotPorted("scheduler backfills"));
         }
-        tree.update(&mut backend, &ComponentRef::default(), Intent::Progress, |ctx, root| {
-            scheduler::update(ctx, root, request)
-        })?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::update(ctx, root, request),
+        )?;
         if !id.is_empty() {
             tree.attach_request_id(&backend, id.clone(), 50, MAX_AGE_NS)?;
         }

@@ -48,9 +48,15 @@ impl SchedulerService for HistoryHandler {
         request: Request<pb::UpdateScheduleRequest>,
     ) -> Result<Response<pb::UpdateScheduleResponse>, Status> {
         let req = request.into_inner();
-        let f = req.frontend_request.as_ref().ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Update(f)).await?;
-        Ok(Response::new(pb::UpdateScheduleResponse { frontend_response: Some(Default::default()) }))
+        let f = req
+            .frontend_request
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
+        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Update(f))
+            .await?;
+        Ok(Response::new(pb::UpdateScheduleResponse {
+            frontend_response: Some(Default::default()),
+        }))
     }
 
     async fn list_schedule_matching_times(
@@ -58,10 +64,20 @@ impl SchedulerService for HistoryHandler {
         request: Request<pb::ListScheduleMatchingTimesRequest>,
     ) -> Result<Response<pb::ListScheduleMatchingTimesResponse>, Status> {
         let req = request.into_inner();
-        let f = req.frontend_request.as_ref().ok_or_else(|| Status::invalid_argument("missing or invalid query"))?;
+        let f = req
+            .frontend_request
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing or invalid query"))?;
         let mut response = public::ListScheduleMatchingTimesResponse::default();
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Times(f, &mut response)).await?;
-        Ok(Response::new(pb::ListScheduleMatchingTimesResponse { frontend_response: Some(response) }))
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &f.schedule_id,
+            Operation::Times(f, &mut response),
+        )
+        .await?;
+        Ok(Response::new(pb::ListScheduleMatchingTimesResponse {
+            frontend_response: Some(response),
+        }))
     }
 
     async fn create_schedule(
