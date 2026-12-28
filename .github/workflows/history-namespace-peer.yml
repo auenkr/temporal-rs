@@ -1,0 +1,81 @@
+name: History namespace peer
+on:
+  push:
+    branches: [wip/m2-namespace-peer-fanout]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reapply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        history: [go, rust]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_PLUGIN: postgres12
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: namespace_peer
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
+      ACTIVE_REAPPLY_RESTART: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Compile direct fixture then pinned Go peers
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin results
+          go -C evals build -o ../bin/evals ./cmd/evals
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.history == 'rust'
+        with:
+          workspaces: rust
+      - if: matrix.history == 'rust'
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history -p temporal-server -- --check > "$RESULTS/format.log" || cat "$RESULTS/format.log"
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare durable peer outcomes against pinned Go Admin
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          bash scripts/setup-postgres.sh global_active visibility_active
+          bash scripts/setup-postgres.sh global_standby visibility_standby
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          ../bin/evals global-restore 2>&1 | tee "$RESULTS/peer.trace"
+          test "$(grep -c '^namespace peer ' "$RESULTS/peer.trace")" -eq 5
+          test ! -s "$RESULTS/format.log"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-namespace-peer-${{ matrix.history }}
+          path: results/
+          retention-days: 7

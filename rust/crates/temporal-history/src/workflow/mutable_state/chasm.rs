@@ -17,7 +17,7 @@ use temporal_proto::temporal::server::chasm::lib::workflow::proto::v1::WorkflowS
 
 use super::*;
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::{
-    ApplyLocalTask, ComponentStatus, NamespaceMutationState,
+    ApplyLocalTask, ApplyPeerBackoffTask, ApplyPeerTask, ComponentStatus, NamespaceMutationState,
 };
 
 impl MutableState {
@@ -30,16 +30,114 @@ impl MutableState {
         Ok(Stored::from_blob(blob)?)
     }
 
+    pub(crate) fn store_namespace_peer(
+        &mut self,
+        cell: &str,
+        attempt: i32,
+        due: Time,
+        offset: i64,
+    ) -> Result<()> {
+        let target_cell = cell.to_owned();
+        if due == crate::time::ZERO {
+            self.schedule_namespace_task(
+                generate_type_id("namespacereplication.apply_peer"),
+                encode(&ApplyPeerTask { target_cell, attempt }).into(),
+                cell,
+                due,
+                offset,
+            )
+        } else {
+            self.schedule_namespace_task(
+                generate_type_id("namespacereplication.apply_peer_backoff"),
+                encode(&ApplyPeerBackoffTask { target_cell, attempt }).into(),
+                "",
+                due,
+                offset,
+            )
+        }
+    }
+
+    pub(crate) fn clear_namespace_peer(&mut self, cell: &str) -> Result<()> {
+        use prost::Message;
+        let root = self.chasm_nodes.get_mut("").expect("namespace root");
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("invalid namespace mutation root"));
+        };
+        attrs.side_effect_tasks.retain(|task| {
+            if task.type_id == generate_type_id("namespacereplication.apply_peer") {
+                return task.destination != cell;
+            }
+            task.type_id != generate_type_id("namespacereplication.apply_peer_backoff")
+                || !task.data.as_ref().is_some_and(|data| {
+                    ApplyPeerBackoffTask::decode(&data.data[..]).is_ok_and(|t| t.target_cell == cell)
+                })
+        });
+        Ok(())
+    }
+
+    fn schedule_namespace_task(
+        &mut self,
+        type_id: u32,
+        data: common::DataBlob,
+        destination: &str,
+        due: Time,
+        offset: i64,
+    ) -> Result<()> {
+        use crate::tasks::{Chasm, TaskKind};
+        use temporal_proto::temporal::server::api::persistence::v1::{
+            ChasmTaskInfo, chasm_component_attributes::Task as Logical,
+        };
+        let root = self.chasm_nodes.get_mut("").expect("namespace root");
+        let version = root.metadata.last_update_versioned_transition;
+        let initial = root.metadata.initial_versioned_transition;
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("invalid namespace mutation root"));
+        };
+        attrs.side_effect_tasks.push(Logical {
+            type_id,
+            destination: destination.into(),
+            data: Some(data.clone()),
+            scheduled_time: Some(to_proto_timestamp(due)),
+            versioned_transition: version,
+            versioned_transition_offset: offset,
+            physical_task_status: 1,
+            ..Default::default()
+        });
+        let task = Chasm {
+            category: if due != crate::time::ZERO {
+                Category::TIMER
+            } else if destination.is_empty() {
+                Category::TRANSFER
+            } else {
+                Category::OUTBOUND
+            },
+            destination: destination.into(),
+            outbound_task_group: if destination.is_empty() {
+                String::new()
+            } else {
+                "namespacereplication.apply_peer".into()
+            },
+            info: ChasmTaskInfo {
+                archetype_id: attrs.type_id,
+                type_id,
+                data: Some(data),
+                component_initial_versioned_transition: initial,
+                component_last_update_versioned_transition: version,
+                task_versioned_transition: version,
+                task_versioned_transition_offset: offset,
+                path: Vec::new(),
+            },
+        };
+        self.add_task(self.new_task(due, TaskKind::Chasm(Box::new(task))));
+        Ok(())
+    }
+
     pub(crate) fn store_namespace_mutation(
         &mut self,
         archetype: u32,
         component: &Stored<NamespaceMutationState>,
         next: Option<Time>,
     ) -> Result<()> {
-        use crate::tasks::{Chasm, TaskKind};
-        use temporal_proto::temporal::server::api::persistence::v1::{
-            ChasmTaskInfo, chasm_component_attributes::Task as Logical,
-        };
         let version = VersionedTransition {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
@@ -73,38 +171,7 @@ impl MutableState {
                 .as_ref()
                 .expect("pending apply")
                 .attempt_count;
-            let data: Option<common::DataBlob> = Some(encode(&ApplyLocalTask { attempt }).into());
-            attrs.side_effect_tasks.push(Logical {
-                type_id,
-                data: data.clone(),
-                scheduled_time: Some(to_proto_timestamp(due)),
-                versioned_transition: Some(version),
-                versioned_transition_offset: 1,
-                physical_task_status: 1,
-                ..Default::default()
-            });
-            let task = Chasm {
-                category: if due == crate::time::ZERO {
-                    Category::TRANSFER
-                } else {
-                    Category::TIMER
-                },
-                destination: String::new(),
-                outbound_task_group: String::new(),
-                info: ChasmTaskInfo {
-                    archetype_id: archetype,
-                    type_id,
-                    data,
-                    component_initial_versioned_transition: root
-                        .metadata
-                        .initial_versioned_transition,
-                    component_last_update_versioned_transition: Some(version),
-                    task_versioned_transition: Some(version),
-                    task_versioned_transition_offset: 1,
-                    path: Vec::new(),
-                },
-            };
-            self.add_task(self.new_task(due, TaskKind::Chasm(Box::new(task))));
+            self.schedule_namespace_task(type_id, encode(&ApplyLocalTask { attempt }).into(), "", due, 1)?;
         }
         self.chasm_updates.insert(String::new());
         if component.status() == ComponentStatus::Running {

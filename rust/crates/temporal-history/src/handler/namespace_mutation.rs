@@ -90,9 +90,6 @@ impl NamespaceReplicationService for HistoryHandler {
     ) -> std::result::Result<Response<TriggerNamespaceMutationResponse>, Status> {
         let req = request.into_inner();
         let mutation = validate(&req).map_err(|err| self.status(err))?;
-        if !mutation.peer_cells.is_empty() {
-            return Err(Status::unimplemented("namespace mutation peer fan-out"));
-        }
         let engine = self
             .engine(&req.system_namespace_id, &req.business_id)
             .await

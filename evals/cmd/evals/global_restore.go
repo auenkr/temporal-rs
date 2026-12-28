@@ -1445,3 +1445,6 @@ func verifyPlainClose(ctx context.Context, active, standby *restoreCluster) erro
 		return nil
 	})
 }
+	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
+		return namespacePeer(ctx, active, standby)
+	}

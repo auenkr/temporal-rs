@@ -1,4 +1,7 @@
 use super::*;
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::{
+    ApplyPeerTask, PeerApplyOutcome as Peer, PeerApplyStatus,
+};
 use crate::tasks::{Task, TaskKind};
 use crate::time::{Duration, Time, ZERO, add, time_value, to_proto_timestamp};
 use prost::Message;
@@ -50,6 +53,17 @@ impl WorkflowApi {
                     outcome: LocalApplyOutcome::Pending.into(),
                     ..Default::default()
                 }),
+                peer_apply: mutation
+                    .peer_cells
+                    .iter()
+                    .map(|cell| {
+                        let peer = PeerApplyStatus {
+                            outcome: Peer::Pending.into(),
+                            ..Default::default()
+                        };
+                        (cell.clone(), peer)
+                    })
+                    .collect(),
                 started_at: Some(to_proto_timestamp(state.now())),
                 ..Default::default()
             });
@@ -138,7 +152,7 @@ impl WorkflowApi {
             .mutation
             .as_ref()
             .ok_or_else(|| Error::internal("missing mutation"))?;
-        if !mutation.peer_cells.is_empty() || !mutation.is_global_namespace {
+        if !mutation.is_global_namespace {
             return Err(Error::NotPorted("unsupported namespace apply target"));
         }
         let result = if mutation.shadow || mutation.replicate_only {
@@ -167,10 +181,17 @@ impl WorkflowApi {
             .into();
             local.resolved_at = Some(to_proto_timestamp(now));
             local.failure = None;
-            component.status = ComponentStatus::Completed.into();
+            if component.peer_apply.is_empty() {
+                component.status = ComponentStatus::Completed.into();
+            }
         }
         component.local_apply = Some(local);
         state.store_namespace_mutation(archetype, &component, next)?;
+        if component.status() == ComponentStatus::Running && next.is_none() {
+            for (index, cell) in component.peer_apply.keys().enumerate() {
+                state.store_namespace_peer(cell, 0, ZERO, index as i64 + 1)?;
+            }
+        }
         self.persist_update(&shard, lease).await
     }
 }
@@ -336,3 +357,159 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
     }
     Ok(())
 }
+    pub fn is_namespace_peer(task: &Task) -> bool {
+        use crate::tasks::Category;
+        matches!(&task.kind, TaskKind::Chasm(c)
+            if c.info.archetype_id == generate_type_id("namespacereplication.namespacereplication")
+                && c.info.path.is_empty()
+                && ((c.category == Category::OUTBOUND
+                    && c.info.type_id == generate_type_id("namespacereplication.apply_peer"))
+                    || (c.category == Category::TIMER
+                    && c.info.type_id == generate_type_id("namespacereplication.apply_peer_backoff"))))
+    }
+
+    pub async fn process_namespace_peer(&self, task: &Task) -> Result<()> {
+        use crate::tasks::Category;
+        use temporal_dynamicconfig::keys::namespace_replication as config;
+        let key = &task.workflow_key;
+        if !Self::is_namespace_peer(task) || key.namespace_id != SYSTEM_NAMESPACE_ID {
+            return Err(Error::invalid_argument("invalid namespace peer task"));
+        }
+        let TaskKind::Chasm(c) = &task.kind else {
+            unreachable!()
+        };
+        let data = c.info.data.as_ref().ok_or_else(|| Error::internal("missing peer task"))?;
+        let timer = c.category == Category::TIMER;
+        let apply = ApplyPeerTask::decode(&data.data[..])
+            .map_err(|err| Error::internal(err.to_string()))?;
+        let cell = &apply.target_cell;
+        if !timer && cell != &c.destination {
+            return Err(Error::invalid_argument("peer destination mismatch"));
+        }
+        let expected = if timer { Peer::FailedRetriable } else { Peer::Pending };
+        let valid = |state: &NamespaceMutationState| {
+            state.status() == ComponentStatus::Running
+                && state.local_apply.as_ref().is_some_and(|local| matches!(
+                    local.outcome(), LocalApplyOutcome::Committed | LocalApplyOutcome::SkippedShadow
+                ))
+                && state.peer_apply.get(cell).is_some_and(|peer| {
+                    peer.outcome() == expected && peer.attempt_count == apply.attempt
+                })
+        };
+        let shard = self.shard()?;
+        Self::active_namespace(&shard, SYSTEM_NAMESPACE_ID).await?;
+        let archetype = c.info.archetype_id;
+        let mut lease = self.any_run(&shard, key, archetype).await?;
+        let state = lease.state().expect("loaded");
+        let component = state.namespace_mutation()?;
+        if !state.is_running() || !valid(&component) {
+            return lease.release();
+        }
+        let result = if timer {
+            Ok(Peer::Pending)
+        } else {
+            lease.release()?;
+            let mutation = component.mutation.as_ref().ok_or_else(|| Error::internal("missing mutation"))?;
+            let result = self.send_namespace_peer(task, &apply, mutation, shard.current_cluster_name()).await;
+            lease = self.any_run(&shard, key, archetype).await?;
+            result
+        };
+        let state = lease.state().expect("loaded");
+        let mut component = state.namespace_mutation()?;
+        if !state.is_running() || !valid(&component) {
+            return lease.release();
+        }
+        let now = state.now();
+        let peer = component.peer_apply.get_mut(cell).expect("validated peer");
+        let mut due = timer.then_some(ZERO);
+        if !timer {
+            peer.attempt_count += 1;
+            peer.first_attempt_at.get_or_insert(to_proto_timestamp(now));
+            peer.last_attempt_at = Some(to_proto_timestamp(now));
+        }
+        peer.outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                peer.last_failure = Some(Failure {
+                    message: err.message().into(),
+                    ..Default::default()
+                });
+                let positive = |value: Duration, fallback| {
+                    if value > Duration::ZERO { value } else { fallback }
+                };
+                let expiration = config::PEER_RETRY_EXPIRATION_INTERVAL.get(&self.dynamic).get();
+                let deadline = add(time_value(peer.first_attempt_at.as_ref()), positive(expiration, Duration::from_hours(168)));
+                if matches!(err.code(), tonic::Code::InvalidArgument | tonic::Code::NotFound | tonic::Code::Unimplemented) || now >= deadline {
+                    Peer::FailedTerminal
+                } else {
+                    let initial = config::PEER_RETRY_INITIAL_INTERVAL.get(&self.dynamic).get();
+                    let maximum = config::PEER_RETRY_MAXIMUM_INTERVAL.get(&self.dynamic).get();
+                    let initial = positive(initial, Duration::from_secs(1));
+                    let maximum = positive(maximum, Duration::from_mins(5)).max(initial);
+                    let factor = 1_i64 << apply.attempt.clamp(0, 62);
+                    let delay = Duration::from_nanos(initial.as_nanos().saturating_mul(factor));
+                    due = Some(add(now, delay.min(maximum)));
+                    Peer::FailedRetriable
+                }
+            }
+        }.into();
+        let attempt = peer.attempt_count;
+        if component.peer_apply.values().all(|p| !matches!(p.outcome(), Peer::Pending | Peer::FailedRetriable)) {
+            component.status = ComponentStatus::Completed.into();
+        }
+        state.clear_namespace_peer(cell)?;
+        state.store_namespace_mutation(archetype, &component, None)?;
+        if let Some(due) = due {
+            state.store_namespace_peer(cell, attempt, due, 1)?;
+        }
+        self.persist_update(&shard, lease).await
+    }
+
+    async fn send_namespace_peer(
+        &self,
+        task: &Task,
+        apply: &ApplyPeerTask,
+        mutation: &NamespaceMutation,
+        source_cluster: String,
+    ) -> std::result::Result<Peer, tonic::Status> {
+        use temporal_namespace::replication::{payload, task_attributes};
+        use temporal_proto::temporal::server::api::adminservice::v1::{
+            ApplyNamespaceMutationRequest, apply_namespace_mutation_response::Outcome,
+        };
+        let target = &apply.target_cell;
+        let detail = mutation.namespace_detail.as_ref().expect("validated detail");
+        let attributes = task_attributes(mutation.operation(), detail);
+        let removed_peer = !mutation.shadow && mutation.operation() == NamespaceOperation::Update
+            && mutation.removed_peers.as_ref().map_or_else(
+                || !detail.replication_config.as_ref().expect("validated config").clusters.contains(target),
+                |removed| removed.cells.contains(target),
+            );
+        let request = ApplyNamespaceMutationRequest {
+            namespace_task_payload: payload(&attributes).into(),
+            namespace_task: Some(attributes),
+            shadow: mutation.shadow,
+            shadow_legacy_task_payload: mutation.shadow_legacy_task_payload.clone(),
+            source_cluster,
+            component_business_id: task.workflow_key.workflow_id.clone(),
+            component_run_id: task.workflow_key.run_id.clone(),
+            attempt_count: apply.attempt + 1,
+            removed_peer,
+            target_cluster: target.clone(),
+            ..Default::default()
+        };
+        let client = self.replication_clients.as_ref()
+            .ok_or_else(|| tonic::Status::unavailable("missing namespace peer client"))?
+            .admin(target)?;
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(std::time::Duration::from_secs(10));
+        let response = client.apply_namespace_mutation(request).await?.into_inner();
+        match (mutation.shadow, response.outcome()) {
+            (true, Outcome::ShadowMatch) => Ok(Peer::ShadowMatch),
+            (true, Outcome::ShadowMismatch) => Ok(Peer::ShadowMismatch),
+            (false, Outcome::Created | Outcome::Applied | Outcome::Duplicate) => Ok(Peer::Applied),
+            (false, Outcome::NoOpStale) => Ok(Peer::NoOpStale),
+            (false, Outcome::NotAdmitted) => Ok(Peer::NotAdmitted),
+            _ => Err(tonic::Status::internal("unexpected namespace peer outcome")),
+        }
+    }
+
