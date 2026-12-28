@@ -23,6 +23,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -31,7 +32,15 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	historyclient "go.temporal.io/server/client/history"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/membership/static"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -82,7 +91,9 @@ func TestHistoryImport(t *testing.T) {
 	start, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "import"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, RequestId: id})
 	check(err)
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
-	inFlight := os.Getenv("TRANSFER_IMPORT") == "true"
+	defaults := os.Getenv("DEFAULT_IMPORT") == "true"
+	automatic := defaults || os.Getenv("AUTO_IMPORT") == "true"
+	inFlight := automatic || os.Getenv("TRANSFER_IMPORT") == "true"
 	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
 	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
@@ -202,7 +213,9 @@ func TestHistoryImport(t *testing.T) {
 			if other.PIDs()["history"] != pid {
 				t.Fatal("survivor changed")
 			}
-			host = survivor
+			if !automatic {
+				host = survivor
+			}
 		}
 	}
 	request := &historyservice.ImportWorkflowExecutionRequest{NamespaceId: ns, Execution: target, VersionHistory: raw.VersionHistory}
@@ -351,23 +364,41 @@ CREATE TRIGGER import_overlap AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					defer sql(`DROP TRIGGER import_overlap ON executions; DROP FUNCTION import_overlap();`)
 					type result struct {
-						caller int
-						resp   *historyservice.ImportWorkflowExecutionResponse
-						err    error
+						caller  int
+						resp    *historyservice.ImportWorkflowExecutionResponse
+						err     error
+						elapsed time.Duration
 					}
-					attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+					budget := 10 * time.Second
+					if automatic {
+						budget = 90 * time.Second
+					}
+					started := time.Now()
+					attempt, cancel := context.WithTimeout(ctx, budget)
 					defer cancel()
 					start := make(chan struct{})
 					redirected := make(chan struct{})
 					results := make(chan result, 2)
 					var sent [2]chan struct{}
+					var routes [2]*importRoute
+					var callers [2]historyservice.HistoryServiceClient
 					for i := range sent {
 						sent[i] = make(chan struct{}, 1)
-						client := connect(first, grpc.WithStatsHandler(importSent{sent[i]}))
+						var client historyservice.HistoryServiceClient
+						if automatic {
+							routes[i] = &importRoute{sent: sent[i], original: request}
+							client = routes[i].client(t, defaults)
+							callers[i] = client
+							if i == 0 {
+								host = client
+							}
+						} else {
+							client = connect(first, grpc.WithStatsHandler(importSent{sent[i]}))
+						}
 						input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
 						go func() {
 							<-start
-							if multi && i == 1 {
+							if multi && !automatic && i == 1 {
 								select {
 								case <-redirected:
 								case <-attempt.Done():
@@ -375,7 +406,10 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 								}
 							}
 							resp, err := client.ImportWorkflowExecution(attempt, input)
-							results <- result{i, resp, err}
+							if automatic && err != nil {
+								err = serviceerror.ToStatus(err).Err()
+							}
+							results <- result{i, resp, err, time.Since(started)}
 						}()
 					}
 					close(start)
@@ -386,7 +420,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						}
 						time.Sleep(25 * time.Millisecond)
 					}
-					if multi {
+					if multi && !automatic {
 						var remote peer.Peer
 						resp, err := survivor.ImportWorkflowExecution(attempt, request, grpc.Peer(&remote))
 						st := status.Convert(err)
@@ -429,7 +463,9 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						}
 						t.Logf("shard %d range %d -> %d", shardID, old, epoch())
 					}
-					if inFlight {
+					if automatic {
+						moveShard()
+					} else if inFlight {
 						moveShard()
 						for range 2 {
 							r := <-results
@@ -459,7 +495,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 								if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:7334" {
 									err = fmt.Errorf("wrong survivor peer %v: %v", remote.Addr, err)
 								}
-								results <- result{i, resp, err}
+								results <- result{i, resp, err, time.Since(started)}
 							}()
 						}
 						close(release)
@@ -482,9 +518,46 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 						}
 						t.Log("both retries outstanding on survivor with uncommitted insert")
 					}
+					if defaults {
+						want := []string{"127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable", "127.0.0.1:7334/Aborted", "127.0.0.1:7234/Unavailable"}
+						for range 2 {
+							r := <-results
+							trace := routes[r.caller].trace
+							t.Logf("default caller=%d elapsed=%s outcome=%v wire=%v", r.caller, r.elapsed, r.err, trace)
+							if r.resp != nil || status.Code(r.err) != codes.Unavailable || !slices.Equal(trace, want) || attempt.Err() != nil {
+								t.Fatal("expected production policy exhaustion before application retry")
+							}
+						}
+						verify("0|4")
+						if sql(overlap) != "0" || sql(state) != staged || !bytes.Equal(request.Token, original) {
+							t.Fatal("unexpected durable state after default policy exhaustion")
+						}
+						t.Logf("default exhausted, transfer complete, SQL 0|4 staged=%s", staged)
+						// One new application call per original client, using the exact
+						// same token, resolver, policy and remaining caller deadline.
+						resume := make(chan struct{})
+						for i, client := range callers {
+							input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+							go func() {
+								<-resume
+								resp, err := client.ImportWorkflowExecution(attempt, input)
+								if err != nil {
+									err = serviceerror.ToStatus(err).Err()
+								}
+								results <- result{i, resp, err, time.Since(started)}
+							}()
+						}
+						close(resume)
+					}
 					wins := 0
 					for range 2 {
 						r := <-results
+						if automatic {
+							routes[r.caller].verify(t, r.caller, status.Code(r.err))
+							if defaults && len(routes[r.caller].trace) != 5 {
+								t.Fatal("expected exactly one survivor call per explicit retry")
+							}
+						}
 						t.Logf("caller %d: %v", r.caller, r.err)
 						if r.err == nil && r.resp != nil && !r.resp.EventsApplied && len(r.resp.Token) == 0 {
 							wins++
@@ -497,11 +570,26 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					}
 					verify("1|4")
 					before := snapshot()
+					if automatic {
+						if attempt.Err() != nil || !bytes.Equal(request.Token, original) {
+							t.Fatal("automatic recovery exceeded budget or changed token")
+						}
+						if defaults {
+							t.Logf("default exhaustion then explicit retry single commit in %s", time.Since(started))
+						} else {
+							t.Logf("automatic recovery single commit in %s", time.Since(started))
+						}
+					}
 					for index, side := range []string{first, second} {
 						if inFlight {
 							side = second
 						}
-						_, err := host.ImportWorkflowExecution(ctx, request)
+						var err error
+						if automatic {
+							_, err = adminservice.NewAdminServiceClient(frontend).ImportWorkflowExecution(attempt, &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: original})
+						} else {
+							_, err = host.ImportWorkflowExecution(ctx, request)
+						}
 						if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
 							t.Fatalf("%s replay %v", side, err)
 						}
@@ -2112,6 +2200,81 @@ func (r *importRelay) ImportWorkflowExecution(ctx context.Context, req *historys
 	}
 	<-ctx.Done()
 	return nil, ctx.Err()
+}
+
+type importRoute struct {
+	sent     chan struct{}
+	original *historyservice.ImportWorkflowExecutionRequest
+	trace    []string
+}
+
+func (route *importRoute) client(t *testing.T, defaults bool) historyservice.HistoryServiceClient {
+	monitor := static.NewMonitor(map[primitives.ServiceName]static.Hosts{
+		primitives.HistoryService: static.SingleLocalHost("127.0.0.1:7334"),
+	})
+	monitor.Start()
+	resolver, err := monitor.GetResolver(primitives.HistoryService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := historyclient.NewClient(dynamicconfig.NewNoopCollection(), resolver, log.NewNoopLogger(), 4, route, historyclient.DefaultTimeout)
+	t.Cleanup(raw.(interface{ Stop() }).Stop)
+	if defaults {
+		dc := dynamicconfig.NewNoopCollection()
+		policy := common.CreateHistoryClientRetryPolicy(dynamicconfig.RetryUnboundedOnSystemResourceExhausted.Get(dc))
+		return historyclient.NewRetryableClient(raw, policy, common.IsServiceClientTransientError)
+	}
+	policy := backoff.NewExponentialRetryPolicy(250 * time.Millisecond).WithMaximumInterval(2 * time.Second).WithMaximumAttempts(48).WithExpirationInterval(85 * time.Second)
+	return historyclient.NewRetryableClient(raw, policy, common.IsServiceClientTransientError)
+}
+
+func (route *importRoute) CreateHistoryGRPCConnection(address string) *grpc.ClientConn {
+	const owner = "127.0.0.1:7234"
+	const peerAddress = "127.0.0.1:7334"
+	observe := func(ctx context.Context, method string, input, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		request, importing := input.(*historyservice.ImportWorkflowExecutionRequest)
+		if !importing {
+			return invoke(ctx, method, input, reply, conn, opts...)
+		}
+		if !proto.Equal(request, route.original) || len(route.trace) >= 96 {
+			return status.Error(codes.InvalidArgument, "changed import or wire budget exhausted")
+		}
+		var remote peer.Peer
+		err := invoke(ctx, method, input, reply, conn, append(opts, grpc.Peer(&remote))...)
+		if status.Code(err) != codes.Unavailable && (remote.Addr == nil || remote.Addr.String() != address) {
+			return status.Error(codes.InvalidArgument, "wrong import peer")
+		}
+		if status.Code(err) == codes.Aborted {
+			data := status.Convert(err).Details()
+			if len(data) != 1 {
+				return status.Error(codes.InvalidArgument, "missing ownership detail")
+			}
+			hint, ok := data[0].(*details.ShardOwnershipLostFailure)
+			if !ok || hint.OwnerHost != owner || hint.CurrentHost != peerAddress {
+				return status.Error(codes.InvalidArgument, "wrong ownership hint")
+			}
+		}
+		route.trace = append(route.trace, address+"/"+status.Code(err).String())
+		return err
+	}
+	options := []grpc.DialOption{grpc.WithDisableRetry(), grpc.WithChainUnaryInterceptor(observe)}
+	if address == owner {
+		options = append(options, grpc.WithStatsHandler(importSent{route.sent}))
+	}
+	conn, err := rpc.Dial("passthrough:///"+address, nil, log.NewNoopLogger(), metrics.NoopMetricsHandler, options...)
+	if err != nil {
+		panic(err)
+	}
+	return conn
+}
+
+func (route *importRoute) verify(t *testing.T, caller int, result codes.Code) {
+	t.Helper()
+	trace := route.trace
+	t.Logf("automatic caller=%d wire=%v", caller, trace)
+	if len(trace) < 3 || trace[0] != "127.0.0.1:7334/Aborted" || trace[1] != "127.0.0.1:7234/Unavailable" || trace[len(trace)-1] != "127.0.0.1:7334/"+result.String() {
+		t.Fatal("missing automatic redirect, interruption or recovery")
+	}
 }
 
 type importSent struct{ sent chan struct{} }
