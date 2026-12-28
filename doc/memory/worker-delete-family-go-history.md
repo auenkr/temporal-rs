@@ -26,3 +26,11 @@ This verifies one mixed-result page with successful visibility and a rejected se
 The rejected selector produced no side effects. The parent completed with ABANDON and the execution child returned four synthetic successes and one error. The visibility activity failed once with nonretryable NoProgress, message blocked and detail 1. Reclamation run `01a2bce7-8b48-7367-b6e0-e6d96f7d8f66` closed after 31 events with the same message, type and detail, now retryable with retry state IN_PROGRESS. Its successor `875079f6-f141-4c7f-9235-b1caa4ab166e` had one start event, attempt 2, both first and continued run IDs pointing to the failed run and a 60-second first-task backoff.
 
 Reclamation recorded only refresh and count local activity markers. The complete Rust mock call list independently excluded DeleteNamespaceActivity. The eval namespace remained registered under its original ID after shutdown. All activities were mocks. The worker stopped during backoff, so this verifies scheduling only. Execution of the retry, exhaustion and takeover remain untested here. No default worker registration changed.
+
+## Natural retry and recovery
+
+[Actions 52308575529, job 161773094794](https://github.com/auenkr/temporal-rs/actions/runs/52308575529/job/161773094794) passed on `1f19e616f87c9b231ef6eb45ae51c5031ddbcf3d`. The same guarded worker now stays alive. With FAMILY_BLOCKED=1 the visibility mock blocks its first check only. The first reclamation run `01a2bcec-a2a8-7ee3-9273-f30253432f55` failed with retryable NoProgress after 31 events without a cleanup marker.
+
+Go History scheduled the first workflow task of attempt 2 exactly 60.001780663 seconds after its start event, with no time skipping. Run `c5c5d60e-bbba-4267-ab0b-4b2a0dafc41e` completed after 32 events. Each attempt started a distinct execution child under the same workflow ID. Each child returned four synthetic successes and one error. After the second visibility check succeeded, History recorded one DeleteNamespaceActivity marker. The Rust call trace independently showed exactly one mock cleanup at the end. The disposable namespace retained its ID and Registered state.
+
+The mock's first-check flag lives in memory. This covers recovery in one worker process. It does not exercise takeover, retry exhaustion or actual deletion. No default starts or production providers changed.
