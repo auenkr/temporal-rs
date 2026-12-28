@@ -17,8 +17,8 @@ push trigger on integration. Existing operator callers keep their selectors.
 ## M2 seven-route integration
 
 Source comparison against `ee8cbd1b6` from common base `ee8288075` found
-two shared files and no textual conflicts in Git's three-way merge. Once
-verified, pick `3226fdda1` after M2's `cc5085c19`. Exclude `26e9a6d12`
+two shared files and no textual conflicts in Git's three-way merge.
+Pick `3226fdda1` once after M2's `cc5085c19`. Exclude `26e9a6d12`
 which only starts the isolated comparison. Do not reapply the original reset
 stack or termination patches.
 
@@ -31,6 +31,16 @@ stack or termination patches.
 - The shared engine mutation still suppresses Duplicate writes. No overlap
   in the retry workflow, fixtures, retry scheduling or unit tests.
 
-Actions `52277557670` targets `26e9a6d12` on the earlier base. It cannot
-establish behavior for termination during a pending reset or for the merged
-seven-route tree.
+## Verified comparison
+
+The coordinator confirmed [Actions run 52277557670](https://github.com/auenkr/temporal-rs/actions/runs/52277557670)
+passed 40/40 jobs at `26e9a6d128c0aa5a5b15dabc2b97173d99da810a` on
+`ee8288075`. Failure, completion, cancellation, StartToClose and Heartbeat
+each passed 8/8 across Go→Go, Go→Rust, Rust→Go and Rust→Rust with both
+checkpoint settings. The fixture checks heartbeat flags, persisted progress,
+replay, stale worker responses and bounded duplicate delivery.
+
+The separate termination comparison `52283114515` on `212820d07` includes
+`ce6f879d5`, a replay of this same reset delta. Skip that replay if
+`3226fdda1` is present. The 40 jobs do not verify the combined tree or
+termination during pending reset.
