@@ -39,3 +39,26 @@ Canceled and DeadlineExceeded respectively. A propagated deadline returned
 buffered empty OK. SQL stayed unchanged and the same resubmitted token woke
 on pickup. This covers resubmission after replacement. In-flight survival
 and internal waiter cleanup remain unverified. Combined verification is pending.
+
+## M2 queue for pending Describe during abrupt replacement
+
+After `ed7c49bed`, queue `t3/m2-describe-pending-swap` fixture `3e7f43781`
+then notes `644741f1f` once. At `d327afeb3` the previous fixture applies
+cleanly. The new waitSwap branch belongs after the gated partition checks
+and before the ordinary SwapHistory fallback in pendingSwapCase. Preserve
+the other selectors and keep graceful replacement evidence separate.
+
+[Source job 161243432018](https://github.com/auenkr/temporal-rs/actions/runs/52145300060/job/161243432018)
+observed nil responses and Unavailable on all twelve outstanding direct
+and public requests after History was killed. The same token was explicitly
+resubmitted after replacement and woke on pickup. SQL remained unchanged
+through interruption and takeover. Combined verification is pending.
+
+For outstanding work use audit `ec59eef975` at baseline `962e52754`,
+superseding `ce3a6ab1d`. Recheck its list against the current integration.
+At `d327afeb3` the failed-task decode correction, staged batch validation,
+lease recheck, Describe issuance and waits, promotion validity, initial
+and overdue StartToClose handling and both scheduler terminal mappings
+are present. Staged divergent continuation (`77124d417`), renewed passive
+heartbeat wakes (`a719fb6f2`) and running-reset handling remain separate.
+Historical 77/79 evidence spans revisions.
