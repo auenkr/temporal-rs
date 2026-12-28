@@ -88,3 +88,13 @@ On `7c48d2610`, pick `5fdedfec5` and `3787b5fd1` together from `wip/m5-displaced
 While down, PostgreSQL retained the displaced execution's exact second heartbeat, conflict Outcome, Completed/Terminated state and record 3, plus unchanged ordered CHASM rows. The running winner's current pointer including xmin and its rows matched the pre-release snapshot. After replay, those checks passed again with implicit and explicit winner reads. The original winner tokens completed runs `01a2b8e2-1a9b-7d7e-8aac-30a4489edecf` and `aba032e7-1489-4cc9-9645-8fdc2fadc60c` respectively. Both rounds were rechecked on both cells and the repair count remained one through completion. Same-language cold controls 161277918799 and 161277918838 and warm controls 161277918568 and 161277918776 passed.
 
 In `52154614022` Go → Rust and Rust → Rust passed inbound repair replay but the outbound observer queued an old version 1 terminal snapshot as the next winner event. A restarted Rust sender can regenerate earlier task IDs from current persisted state. For changed-count replay, the observer now requires a known run/version/task slot, a full first-round terminal snapshot with Outcome at transition 1/4 and matching original Outcome data. It forwards the frame unchanged. In `52156063213` Go → Rust exercised this for slots 1048579, 1048581 and 1048583. No production changes or application retries. This covers an existing displaced run, one receiver crash and a live Go source. It does not establish sender replacement during repair or missing-start recovery.
+
+## Combined M2 receiver verification
+
+Actions 52290184869 passed all six warm, cold and swap comparisons at
+2302f86121f34f92328b5353651d932e9135807b. Go→Rust job 161711592962
+replayed on stream 12 through exclusive watermark 1048590. Rust→Go
+job 161711593069 used stream 6 through 1048589. Both observed durable
+repair while the receiver was down, one sync after replay and one
+repair through winner completion. The manual workflow keeps all three
+fixtures together without adding a general push trigger.
