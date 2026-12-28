@@ -85,6 +85,10 @@ func (p replicationPair) cleanupOwnership(ctx context.Context, owner string) err
 		cursor = got
 		fmt.Printf("%s stopped with durable ACK %d\n", impl, cursor)
 	}
+	return p.checkSourceCleanup(ctx, owner, cursor, start)
+}
+
+func (p replicationPair) checkSourceCleanup(ctx context.Context, owner string, cursor int64, start func(*workerCluster, string) error) error {
 	cutoff := strconv.FormatInt(cursor, 10)
 	if err := p.register(ctx, "pending-"+uuid.NewString(), "unacknowledged"); err != nil {
 		return err
