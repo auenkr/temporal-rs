@@ -314,16 +314,24 @@ jobs:
             grep -E '^physical .* phase=final rows=0$' "$trace"
           done
       - name: Verify both rejection-only contracts per owner
-        if: inputs.scenario == 'history_rejection_effects'
+        if: inputs.scenario == 'history_rejection_effects' || inputs.scenario == 'history_rejection_swap'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           test -z "$(gofmt -l evals/internal/scenarios/history_rejection_effects.go)"
           for side in go rust; do
-            for label in missing-service missing-operation sync-cancel method-Complete method- method-missing.method; do
-              test "$(grep -Fxc "rejection $label Unknown details=0 nilReply=true mutable=unchanged sql=unchanged" results/$side.trace)" = 1
-              test "$(grep -Fxc "rejection effects $label queues=unchanged visibility=unchanged" results/$side.trace)" = 1
+            owners=("$side")
+            if [[ $EVALS_SCENARIO == history_rejection_swap ]]; then
+              owners+=(go "$side")
+              test "$(grep -Exc "restart control owner=$side rejections=0 extraMatching=[0-9]+ seedCompleted=true" results/$side.trace)" = 1
+            fi
+            for phase in "${!owners[@]}"; do
+              test "$(grep -Fxc "rejection phase=$phase owner=${owners[$phase]} cases=6" results/$side.trace)" = 1
             done
-            test "$(grep -Fxc 'rejection effects seed=observed delayed=unchanged' results/$side.trace)" = 1
+            for label in missing-service missing-operation sync-cancel method-Complete method- method-missing.method; do
+              test "$(grep -Fxc "rejection $label Unknown details=0 nilReply=true mutable=unchanged sql=unchanged" results/$side.trace)" = "${#owners[@]}"
+              test "$(grep -Fxc "rejection effects $label queues=unchanged visibility=unchanged" results/$side.trace)" = "${#owners[@]}"
+            done
+            test "$(grep -Fxc 'rejection effects seed=observed delayed=unchanged' results/$side.trace)" = "${#owners[@]}"
           done
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
