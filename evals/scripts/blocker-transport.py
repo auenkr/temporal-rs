@@ -53,7 +53,7 @@ if os.getenv('SCHEDULER_LOST_START') == 'true':
         raise RuntimeError('requires isolated Go-source History comparison')
     marker = 'var p peer.Peer'
     assert trace.count(marker) == 1
-    text = text.replace('import (', 'import (\n    "sync/atomic"', 1)
+    text = text.replace('import (', 'import (\n    "sync/atomic"\n    "go.temporal.io/api/serviceerror"', 1)
     trace += '\nvar lostStart atomic.Bool\n'
     trace = trace.replace(marker, r'''if path := os.Getenv("EVALS_LOST_START"); path != "" && req.GetScheduledEventId() == 2 {
             run, readErr := os.ReadFile(path)
@@ -68,7 +68,8 @@ if os.getenv('SCHEDULER_LOST_START') == 'true':
                     proof := fmt.Sprintf("%s %d %d", req.GetRequestId(), resp.GetStartedEventId(), resp.GetStartedTime().AsTime().UnixNano())
                     if err := os.WriteFile(path+".reply", []byte(proof), 0600); err != nil { panic(err) }
                     resp.Reset()
-                    return status.Error(codes.Unavailable, "eval lost committed task start")
+                    // Invoke already ran the service error interceptor. Match its client-side type.
+                    return serviceerror.NewUnavailable("eval lost committed task start")
                 }
                 return err
             }
