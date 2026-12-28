@@ -8,6 +8,15 @@ on:
       retry_success:
         type: boolean
         default: false
+      retryable_reset_heartbeat:
+        type: boolean
+        default: false
+      terminate_pending_reset:
+        type: boolean
+        default: false
+      running_reset:
+        type: boolean
+        default: false
       schedule_to_start:
         type: boolean
         default: false
@@ -45,7 +54,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && !(inputs.non_eager_heartbeat && inputs.timeout_takeover) && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
+        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.retryable_reset_heartbeat && '["reset-heartbeat-two-retain","reset-heartbeat-two-clear","heartbeat-exhaust"]' || inputs.terminate_pending_reset && '["reset-terminate-retain","reset-terminate-clear"]' || inputs.running_reset && '["reset-retain","reset-clear","reset-success-retain","reset-success-clear","reset-cancel-retain","reset-cancel-clear","reset-timeout-retain","reset-timeout-clear","reset-heartbeat-retain","reset-heartbeat-clear"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
         kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -116,12 +125,43 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
-          if [[ "$RETRY_OUTCOME" == paused-options || "$RETRY_OUTCOME" == reset || "$RETRY_OUTCOME" == early ]]; then
+          if [[ "$RETRY_OUTCOME" == paused-options || "$RETRY_OUTCOME" == reset || "$RETRY_OUTCOME" == reset-* || "$RETRY_OUTCOME" == early ]]; then
             printf '\nhistory.enableStandaloneActivityOperatorCommands:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           set -o pipefail
           ../bin/evals global-restore | tee ../results/retry.trace
+      - if: inputs.running_reset || inputs.terminate_pending_reset || inputs.retryable_reset_heartbeat
+        run: |
+          test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
+          case "$RETRY_OUTCOME" in
+            heartbeat-exhaust)
+              test "$(grep -Ec '^retry [0-9a-f-]+ started=.* stamp=2 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace)" = 1
+              ;;
+            reset-cancel-*|reset-success-*|reset-terminate-*)
+              test "$(grep -Fc "pending reset outcome=$RETRY_OUTCOME checkpoint=" results/retry.trace)" = 1
+              if [[ "$RETRY_OUTCOME" == reset-terminate-* ]]; then
+                for transition in '3->4' '6->7'; do
+                  test "$(grep -Fxc "operator replay root=$transition data=unchanged children=unchanged" results/retry.trace)" = 1
+                done
+                for stage in distinct-ID stale-completion after-poll; do
+                  test "$(grep -Fxc "reset rows stage=$stage unchanged=true" results/retry.trace)" = 1
+                done
+              fi
+              ;;
+            reset-clear|reset-retain|reset-timeout-*|reset-heartbeat-*)
+              clear=false
+              if [[ "$RETRY_OUTCOME" == *-clear ]]; then clear=true; fi
+              test "$(grep -Fc "running reset clear=$clear dispatch=" results/retry.trace)" = 1
+              if [[ "$RETRY_OUTCOME" == reset-heartbeat-* ]]; then
+                test "$(grep -c '^stale heartbeat deadline=' results/retry.trace)" = 1
+              fi
+              if [[ "$RETRY_OUTCOME" == reset-timeout-* || "$RETRY_OUTCOME" == reset-heartbeat-* ]]; then
+                test "$(grep -c '^natural timeout due=' results/retry.trace)" = 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
       - if: inputs.paused_options
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
@@ -140,7 +180,7 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
-      - if: ${{ !inputs.timeout_retries && !inputs.paused_options && !inputs.reset_and_early && !inputs.schedule_to_start }}
+      - if: ${{ !inputs.retryable_reset_heartbeat && !inputs.terminate_pending_reset && !inputs.running_reset && !inputs.timeout_retries && !inputs.paused_options && !inputs.reset_and_early && !inputs.schedule_to_start }}
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Ec '^retry [0-9a-f-]+ (canceled before |started=)' results/retry.trace)" = 1
