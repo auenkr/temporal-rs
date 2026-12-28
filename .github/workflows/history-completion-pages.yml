@@ -1,0 +1,27 @@
+name: History paginated workflow task completion
+on:
+  push:
+    branches: [wip/m5-wft-pages]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [history_completion_pages, history_completion_disabled]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: ${{ matrix.scenario }}
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: gofmt -d evals/internal/scenarios/history_completion_pages.go evals/cmd/evals/main.go
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/workflow_task_completion,workflow/{cache,mod,completion_pages}}.rs
+          git diff

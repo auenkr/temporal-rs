@@ -25,6 +25,7 @@ use crate::tasks::WorkflowKey;
 
 #[derive(Default)]
 struct Context {
+    pages: Option<super::completion_pages::Pages>,
     // Leases move through nested async calls. Allocate once per loaded run so
     // each suspended caller stores a pointer instead of the whole mutable state.
     state: Option<Box<MutableState>>,
@@ -563,6 +564,10 @@ impl Lease {
         })
     }
 
+    pub(crate) fn completion_pages(&mut self) -> &mut Option<super::completion_pages::Pages> {
+        &mut self.context.pages
+    }
+
     pub fn state(&mut self) -> Option<&mut MutableState> {
         self.context.state.as_deref_mut()
     }
@@ -591,6 +596,13 @@ impl Lease {
     }
 
     pub fn release(mut self) -> Result<()> {
+        if let Some(pages) = &self.context.pages
+            && !self.context.state.as_ref().is_some_and(|state| {
+                state.started_workflow_task().is_some_and(|task| pages.matches(&task))
+            })
+        {
+            self.context.pages = None;
+        }
         if self
             .context
             .state

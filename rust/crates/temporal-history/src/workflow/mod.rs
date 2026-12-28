@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod cache;
 pub mod checksum;
+pub(crate) mod completion_pages;
 pub mod event_loader;
 pub(crate) mod external_payloads;
 pub mod mutable_state;
