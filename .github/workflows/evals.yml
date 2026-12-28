@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_long_outage:
+        type: boolean
+        default: false
       scheduler_backoff_overdue:
         type: boolean
         default: false
@@ -229,6 +232,7 @@ jobs:
       SCHEDULER_BACKOFF_HANDBACK: ${{ inputs.scheduler_backoff_handback }}
       SCHEDULER_BACKOFF_SOURCE: ${{ matrix.backoff_source }}
       SCHEDULER_BACKOFF_OVERDUE: ${{ inputs.scheduler_backoff_overdue }}
+      SCHEDULER_LONG_OUTAGE: ${{ inputs.scheduler_long_outage }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -496,6 +500,7 @@ jobs:
         working-directory: evals
         run: python3 scripts/scheduler-timing.py
       - name: Baseline (all services in Go)
+        id: go_control
         if: inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss'
         working-directory: evals
         env:
@@ -508,11 +513,12 @@ jobs:
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
       - name: Read production service registry
-        if: inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss'
+        id: registry
+        if: ${{ !cancelled() && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) && inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss' }}
         working-directory: rust
         run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
       - name: Compare individual and combined Rust swaps with the Go baseline
-        if: inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss'
+        if: ${{ !cancelled() && steps.registry.outcome == 'success' && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) }}
         id: selection
         working-directory: evals
         env:
@@ -536,6 +542,9 @@ jobs:
             test "$(grep -h -c "nexus-wire .* invoke .* READY" "${logs[@]}")" = "$want"
             test "$(grep -h -c "nexus-wire .* result OK" "${logs[@]}")" = "$want"
           done
+      - name: Compare watcher history at equal persisted heartbeat ages
+        if: ${{ !cancelled() && inputs.scheduler_long_outage && steps.selection.outcome != 'skipped' }}
+        run: python3 evals/scripts/watcher-ages.py >> "$GITHUB_STEP_SUMMARY" && cat "$GITHUB_STEP_SUMMARY"
       - name: Compare Frontend Nexus calls and listener proofs
         if: env.EVALS_SCENARIO == 'frontend_nexus'
         run: |

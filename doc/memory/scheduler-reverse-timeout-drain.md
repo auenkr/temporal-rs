@@ -325,7 +325,7 @@ to the overdue configuration. Stop immediately after observing pending state,
 launch five seconds after the original due time, keep the 25s jittered initial
 interval and the 30s deferred-start assertion. A missed assertion remains a
 failure even if a subsequent diagnostic observation sees recovery. Run the
-mixed fixture even after a failed baseline. M2 retains the evidence only.
+mixed fixture even after a failed baseline. M2 includes the opt-in comparison below.
 The integrated short-outage gate remains unchanged.
 
 Pinned Go `6f1263af4` uses a 65s heartbeat timeout and 1s initial retry
@@ -356,3 +356,41 @@ the exact result, and eventually completed precisely two ordered targets.
 This sample shows a shared timing boundary and no distinct Rust failure
 mechanism. It does not establish identical latency distributions or a passing
 long-outage gate. Keep this diagnostic separate from required green checks.
+
+## Compare recovery at equal persisted heartbeat ages
+
+`wip/m2-scheduler-heartbeat-comparison` on `786da25a9`, tested
+`612bb2c67562c9e327bd5e4d6d3e7fbb80f1719c`. Use the long-outage inputs
+above with scheduler_callback_fault, scheduler_backoff_handback,
+scheduler_backoff_overdue and scheduler_retry_blocker enabled for one iteration. The branch caller is omitted.
+
+Use the unique offline WatchWorkflow activity's last persisted heartbeat as
+zero and its scheduled event ID to select the retry in legacy history.
+Require attempt two with a heartbeat timeout, no start before the stored
+65s limit, and target two no earlier than the retry. Write nanosecond
+observations only after the exact result, callback, ownership, target count
+and ordered drain checks. The paired Actions step compares both lanes at
+the union of their timeout, retry and target ages. These transitions cover
+every interval where their observed states differ. This is deterministic
+replay of event times, not synchronized execution or a latency tolerance.
+The long outage, immediate first-target completion after verification and
+original 30s assertion are unchanged. A miss still fails the job.
+
+[Actions 52176171030](https://github.com/auenkr/temporal-rs/actions/runs/52176171030)
+**failed the strict gate**. All three comparison steps passed. Each job ran
+a pinned Go restart and one candidate on PostgreSQL. Ages in seconds.
+
+| Job | History | Strict wait begins | Watcher retry | Target two | Strict 30s |
+| --- | --- | ---: | ---: | ---: | --- |
+| 161342597057 | Go → Go | 39.090612 | 66.998762 | 67.025309 | pass |
+| 161342597057 | Rust → Rust | 38.257961 | 67.002384 | 67.033448 | pass |
+| 161342597393 | Go → Go | 43.060115 | 66.999032 | 67.022225 | pass |
+| 161342597393 | Go → Rust | 36.527486 | 66.965511 | 67.003443 | fail |
+| 161342597419 | Go → Go | 39.989325 | 67.002652 | 67.021373 | pass |
+| 161342597419 | Rust → Go | 30.941283 | 67.001252 | 67.018980 | fail |
+
+Candidate target ages differed from paired Go by +8.139ms, −18.782ms and
+−2.393ms respectively. Both misses started the strict clock earlier and
+reached target two slightly earlier in heartbeat time than their controls.
+All six recovered in order. One observation per lane cannot establish
+latency equivalence or rule out differences in first-target completion.
