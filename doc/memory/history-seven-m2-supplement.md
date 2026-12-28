@@ -24,3 +24,26 @@ The join rejects altered revision, truncated Nexus trace and wrong passive
 peer controls. Its source is an evaluation-only child of the pinned M2
 base. A passing supplemental run cannot change strict totals or establish
 all payloads, all stream receivers, or unrelated error-path parity.
+
+## Verified supplemental result
+
+[Run 52352616911](https://github.com/auenkr/temporal-rs/actions/runs/52352616911)
+passed at `da22940b6e407286abea74a9b5e4006c4e7029c8`. All ten producers
+and evidence job `161933895705` passed. The unrelated bootstrap comparison
+was skipped. The verifier named all seven methods, reported four paired
+snapshot successes and three active reapply successes, and rejected all
+three altered inputs. The source Rust tree and Go pin match `a1f7b1eda`.
+
+[Supplemental artifact 18074737844](https://github.com/auenkr/temporal-rs/actions/runs/52352616911/artifacts/18074737844)
+has Actions digest `sha256:fdb6d6b6d88fc29ae67175a478557b095e6de2e057c63fd2e19fe5bb7785aac9`.
+
+| Source | Artifact IDs |
+| --- | --- |
+| State, active reapply Go / Rust | 18075620603, 18073947381 / 18074353164 |
+| Import first Go, second Go / Rust | 18074753365 / 18075661194 |
+| Import first Rust, second Go / Rust | 18075331491 / 18075051868 |
+| HSM and CHASM Nexus | 18073633678 |
+| Stream sender Go / Rust | 18073284365 / 18075675892 |
+
+Integrate `8575bea3c` and this evidence note. Omit the temporary
+`da22940b6` push caller. No strict window was regenerated.
