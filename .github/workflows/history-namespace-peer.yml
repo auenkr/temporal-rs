@@ -1,7 +1,5 @@
 name: History namespace peer
 on:
-  push:
-    branches: [wip/m2-namespace-peer-fanout]
   workflow_dispatch:
 permissions:
   contents: read
