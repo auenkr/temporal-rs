@@ -37,6 +37,11 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
+          export FAMILY_TASKS="$RUNNER_TEMP/family-tasks"
+          mkdir "$FAMILY_TASKS"
+          echo "FAMILY_TASKS=$FAMILY_TASKS" >> "$GITHUB_ENV"
+          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/guarded/service,tests/reclaim_child/guarded}.rs
+          git diff -- crates/temporal-worker
           rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/reclaim_child}/guarded.rs
           cargo test --locked -p temporal-worker --test reclaim_child -- --list > "$RUNNER_TEMP/default-tests"
           grep -Fq 'compare_and_replay: test' "$RUNNER_TEMP/default-tests"
@@ -49,3 +54,6 @@ jobs:
       - name: Compare emitted payloads and terminal results with pinned Go mocks
         working-directory: go
         run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 2m -v -run '^TestFamilyTerminal$' ./service/worker/deletenamespace
+      - name: Dispatch captured tasks through loopback mock WorkflowService
+        working-directory: rust
+        run: bash ../evals/scripts/delete-family-service.sh

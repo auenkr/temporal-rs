@@ -1,4 +1,7 @@
-//! Offline registration only. The private registry cannot be installed in a service worker.
+//! Offline registration only. The private registry stays inside this module.
+#[cfg(test)]
+mod service;
+
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;

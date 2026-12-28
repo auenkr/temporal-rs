@@ -17,9 +17,18 @@ fn task(name: &str, id: &str, input: Option<Payloads>) -> WorkflowTask {
 }
 
 async fn turn(run: &mut Run, task: &mut WorkflowTask) -> Vec<RawCommand> {
+    let capture = std::env::var_os("FAMILY_TASKS").map(std::path::PathBuf::from);
+    let request = task.response.clone();
     let Some(Completion::Task(response)) = run.process(task, &Offline).await.unwrap() else {
         panic!("missing response")
     };
+    if let Some(dir) = capture {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TURN: AtomicUsize = AtomicUsize::new(0);
+        let index = TURN.fetch_add(1, Ordering::Relaxed);
+        std::fs::write(dir.join(format!("{index}.task")), request.encode_to_vec()).unwrap();
+        std::fs::write(dir.join(format!("{index}.reply")), response.encode_to_vec()).unwrap();
+    }
     response.commands
 }
 
