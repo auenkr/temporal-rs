@@ -61,3 +61,21 @@ Unavailable alone cannot establish rollback. The explicit retry here depends
 on independently verified state and ownership. This exercise uses a static
 resolver seed with live server membership and PostgreSQL. It does not test
 resource exhaustion, dynamic client discovery or ambiguous post-commit loss.
+
+## Combined routing comparison
+
+Start from 3f436179d after the passing divergent matrix 52277557004.
+The import engine, Go fixture and workflow on M2 212820d07 still match
+the original af0557a1a base. Apply the divergent range first. Use 616cb328f
+and 50521531d for the two fixture additions in that order. Their original
+counterparts dab82dce7 and 685928629 would duplicate the same tests.
+Only the workflow insertion point conflicted. Preserve both mixed-version
+and divergent runs, explicit transfer, both overlap orders and rejection swap.
+No runtime change is part of this routing comparison.
+
+Source runs 52138804014 and 52141591388 covered the static-seed routing
+fixtures separately from the combined receiver. Require all four pairs
+to log both recovery markers and exact raw nodes for each policy. The
+default policy requires independently observed rollback before explicit
+retry. Bounded automatic recovery uses a custom policy. Combined result
+pending.
