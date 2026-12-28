@@ -1,0 +1,11 @@
+# Cold History takeover during a partial peer retry
+
+Integrate the net diff from `173f77bce` through the tip of `wip/m2-namespace-peer-cold`. The temporary artifact verifier and push trigger are removed at the tip. The History namespace peer workflow now builds both servers in each job. Its matrix names identify the initial History owner.
+
+Pinned Go registers apply_peer_backoff as a pure task. Rust had stored it as a side-effect timer. Store the backoff in the root's ordered pure_tasks, wake the earliest outstanding timer with ChasmPure, and promote due peer generations to outbound tasks. The previous Rust side-effect timer reader remains available. Never retry the already successful sibling.
+
+[Paired run 52303098620](https://github.com/auenkr/temporal-rs/actions/runs/52303098620) at `50d47e67bd87c1ed3b0db4f214a071655c4b7105` completed both comparisons. Both jobs ended red on a rustfmt line wrap after the scenario checks. Go to Rust job 161754582918 saved artifact 18055435963. Rust to Go job 161754582422 saved artifact 18054257582. [Follow-up 52306977128](https://github.com/auenkr/temporal-rs/actions/runs/52306977128) at `749d47f31` passed rustfmt and rechecked both original traces, including matching business and run IDs on standby attempts one and two. No second cluster run was dispatched. The only Rust change after the paired run was the line wrap.
+
+The fixture kills isolated active History while standby is FailedRetriable and replica is Applied. With History down it checks the unchanged root, one logical standby backoff at generation one and one matching physical pure timer. The opposite binary starts with a different PID. Recovery occurs before the trigger is replayed. Both directions observed six standby calls including a Duplicate on attempt two and five replica calls. The healthy sibling status stayed unchanged. Transactional counters for the generated ID on all three databases showed one insert and one update total through shadow match, mismatch, creation, replay, update and stale delivery.
+
+Scope is one outstanding retry, two disposable pinned Go receivers, and a crash after the first receiver commit and source retry persistence. Simultaneous backoffs, legacy timer migration during takeover, Rust receivers and crashes before the retry is persisted remain unverified.
