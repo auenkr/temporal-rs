@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
@@ -80,14 +82,72 @@ func rejectFormerPickup(ctx context.Context, former hs.HistoryServiceClient, req
 }
 
 func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs.RecordActivityTaskStartedRequest, run uuid.UUID) error {
-	started, err := client.RecordActivityTaskStarted(ctx, req)
-	fmt.Printf("promoted pickup run=%s attempt=%d start=%v err=%v\n", started.GetActivityRunId(), started.GetAttempt(), started.GetStartedTime(), err)
-	if err != nil || started.GetActivityRunId() != run.String() || started.GetAttempt() != 2 || started.GetStartedTime() == nil {
-		return fmt.Errorf("promoted pickup failed: %v", err)
+	other := proto.Clone(req).(*hs.RecordActivityTaskStartedRequest)
+	other.RequestId = uuid.NewString()
+	other.PollRequest.Identity = "competing-worker"
+	version := func(rows string) (int64, error) {
+		// FAILBACK_INCREMENTAL appends executions.db_record_version after the nodes.
+		_, last, ok := strings.Cut(strings.TrimSpace(rows), "\n")
+		if !ok {
+			return 0, fmt.Errorf("missing execution version")
+		}
+		return strconv.ParseInt(last[strings.LastIndexByte(last, '\n')+1:], 10, 64)
+	}
+	scheduled, err := standaloneRows(ctx, "global_standby", run)
+	if err != nil {
+		return err
+	}
+	base, err := version(scheduled)
+	if err != nil {
+		return err
+	}
+	type result struct {
+		request *hs.RecordActivityTaskStartedRequest
+		reply   *hs.RecordActivityTaskStartedResponse
+		err     error
+		begin   time.Time
+		end     time.Time
+	}
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for _, request := range []*hs.RecordActivityTaskStartedRequest{req, other} {
+		go func(r *hs.RecordActivityTaskStartedRequest) {
+			ready <- struct{}{}
+			<-start
+			begin := time.Now()
+			reply, err := client.RecordActivityTaskStarted(ctx, r)
+			results <- result{r, reply, err, begin, time.Now()}
+		}(request)
+	}
+	<-ready
+	<-ready
+	close(start)
+	winner, loser := <-results, <-results
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	overlap := winner.begin.Before(loser.end) && loser.begin.Before(winner.end)
+	fmt.Printf("pickup race run=%s overlap=%t winner=%s status=%v loser=%s err=%v\n", run, overlap, winner.request.PollRequest.Identity, status.Code(winner.err), loser.request.PollRequest.Identity, loser.err)
+	if !overlap || winner.err != nil || winner.request.RequestId == loser.request.RequestId {
+		return fmt.Errorf("expected overlapping requests with one winner: %v", winner.err)
+	}
+	if err := obsoletePickup(loser.reply, loser.err); err != nil {
+		return err
+	}
+	req, other = winner.request, loser.request
+	started := winner.reply
+	if started.GetActivityRunId() != run.String() || started.GetAttempt() != 2 || started.GetStartedTime() == nil {
+		return fmt.Errorf("unexpected promoted pickup response")
 	}
 	before, err := standaloneRows(ctx, "global_standby", run)
 	if err != nil {
 		return err
+	}
+	committed, err := version(before)
+	fmt.Printf("pickup race execution version=%d to %d\n", base, committed)
+	if err != nil || committed != base+1 {
+		return fmt.Errorf("expected exactly one persisted start: %v", err)
 	}
 	replay, err := client.RecordActivityTaskStarted(ctx, req)
 	fmt.Printf("promoted replay run=%s attempt=%d start=%v err=%v\n", replay.GetActivityRunId(), replay.GetAttempt(), replay.GetStartedTime(), err)
@@ -116,20 +176,24 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 			return fmt.Errorf("persisted retry identity changed")
 		}
 	}
-	other := proto.Clone(req).(*hs.RecordActivityTaskStartedRequest)
-	other.RequestId = uuid.NewString()
-	other.PollRequest.Identity = "competing-worker"
 	duplicate, err := client.RecordActivityTaskStarted(ctx, other)
 	fmt.Printf("competing pickup err=%v\n", err)
+	if err := obsoletePickup(duplicate, err); err != nil {
+		return err
+	}
+	after, err := standaloneRows(ctx, "global_standby", run)
+	if err != nil || replayed != after {
+		return fmt.Errorf("duplicate pickup changed storage: %v", err)
+	}
+	return nil
+}
+
+func obsoletePickup(duplicate *hs.RecordActivityTaskStartedResponse, err error) error {
 	if duplicate != nil || status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "invalid transition from Started" || len(status.Convert(err).Details()) != 1 {
 		return fmt.Errorf("competing pickup: %v", err)
 	}
 	if _, ok := status.Convert(err).Details()[0].(*details.ObsoleteMatchingTaskFailure); !ok {
 		return fmt.Errorf("missing obsolete task detail")
-	}
-	after, err := standaloneRows(ctx, "global_standby", run)
-	if err != nil || replayed != after {
-		return fmt.Errorf("duplicate pickup changed storage: %v", err)
 	}
 	return nil
 }

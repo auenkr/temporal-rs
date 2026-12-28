@@ -28,3 +28,16 @@ the competing request with FailedPrecondition “invalid transition from Started
 Final validity was false. This covers one delayed mutation and sequential
 requests. Automatic Matching redispatch and multi-hop failover remain outside
 the comparison.
+
+## Overlapping pickups after catch-up
+
+[Actions 52140476215](https://github.com/auenkr/temporal-rs/actions/runs/52140476215) passed at `ab07bb88b5ac9af4f5219cdf1c54cc4ef6931815` on `wip/m5-validity-race`. Apply the range after `0163c6c80`. The same `validity-promotion` selector now releases two ready goroutines together after the durable catch-up and valid response. Both use the actual queued component and stamp, distinct request IDs and distinct worker identities. The fixture requires their client RPC intervals to overlap. Either worker may win.
+
+| Promoted History | Job | Artifact | Winner | Execution record version across race |
+| --- | --- | --- | --- | --- |
+| Pinned Go | 161228010073 | 17988478161 | competing-worker | 3 → 4 |
+| Rust (standby PID 23231) | 161228009764 | 17989076642 | promoted-worker | 3 → 4 |
+
+Each pair member produced one successful attempt-two start and one FailedPrecondition `invalid transition from Started` with ObsoleteMatchingTaskFailure. The single version increment is measured before replay. Winner replay returned the original start time. Stored LastAttempt matched the winner's request ID, identity, time, component bytes, attempt 2 and both stamps 2 before and after replay. Loser replay returned the same typed rejection without changing CHASM rows or record version. The reference then validated false. Each job made five validity calls and six direct pickup calls including the former-owner and held probes. No production changes were needed for this extension.
+
+This checks one overlapping client pair per implementation over a shared gRPC connection. It does not measure server critical-section timing, repeated stress, or automatic Matching redispatch.

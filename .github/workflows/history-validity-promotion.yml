@@ -1,7 +1,7 @@
 name: Promoted History activity retry lag
 on:
   push:
-    branches: [wip/m5-validity-promotion]
+    branches: [wip/m5-validity-promotion, wip/m5-validity-race, wip/m2-validity-race]
 permissions:
   contents: read
   actions: read
