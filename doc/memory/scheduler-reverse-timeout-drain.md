@@ -49,3 +49,15 @@ When combining with cancellation `493b82494`, retain both event mappings
 and allow Failed, Canceled and TimedOut for the internal destination only.
 The paired timeout probe does not exercise a whole-chain execution timeout,
 external callback delivery or a retry successor.
+
+## Combined M2 verification
+
+[Actions 52269859355](https://github.com/auenkr/temporal-rs/actions/runs/52269859355/job/161643874394)
+passed at `af0557a1a`. Standard Evals accepts `scheduler_timeout_blocker=true`
+for manual and reusable calls with `scenario=scheduler_to_workflow_drain`
+and one iteration. No branch caller was added. Go and Go → Rust → Go
+each observed the standby callback before the deadline, TimedOut closure
+without a successor, one successful first delivery and two completed targets
+in enqueue order. Mixed History drained nominal 10:06:00Z then 10:05:59Z.
+The internal guard retains Failed and Canceled alongside TimedOut.
+The default non-timeout controls remain separate and were not rerun here.
