@@ -44,7 +44,21 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 	}
 	calls := func() []string { l.mu.Lock(); defer l.mu.Unlock(); return slices.Clone(l.calls) }
 	var killGo func()
-	for _, mode := range []string{"sharded-ready", "default-cancel", "sharded-cancel", "stop", "crash"} {
+	modes := []string{"sharded-ready", "default-cancel", "sharded-cancel", "stop", "crash"}
+	// The Rust fixture namespace has a persistent workflow driver. After the
+	// same-language control, let each replacement become the next victim.
+	if p.kind == cluster.Rust {
+		modes = append(modes, "rust-go", "go-rust")
+	}
+	for _, mode := range modes {
+		next := p.kind
+		if mode == "rust-go" {
+			next = cluster.Go
+		} else if mode == "go-rust" {
+			next = cluster.Rust
+		}
+		cross := next != p.kind
+		crash := mode == "crash" || cross
 		l.mu.Lock()
 		l.namespace, l.calls, l.firstPoll, l.mode = ns, nil, time.Time{}, "hold"
 		if mode == "sharded-ready" {
@@ -88,9 +102,9 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 		switch mode {
 		case "default-cancel", "sharded-cancel":
 			must(p.cli.CancelWorkflow(wait, run.GetID(), run.GetRunID()))
-		case "stop", "crash":
+		case "stop", "crash", "rust-go", "go-rust":
 			oldPID := c.PIDs()["worker"]
-			if mode == "crash" {
+			if crash {
 				before = calls()
 				if p.kind == cluster.Go {
 					killGo()
@@ -114,13 +128,13 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			l.mu.Lock()
 			l.mode = "resumed"
-			if mode == "crash" {
+			if crash {
 				l.mode = "recovered"
 			}
 			l.mu.Unlock()
-			if p.kind == cluster.Go && mode == "stop" {
+			if next == cluster.Go && (mode == "stop" || cross) {
 				owner, killGo = crashPoller(t, ctx, ns, port)
-			} else if p.kind == cluster.Go {
+			} else if next == cluster.Go {
 				owner += "-replacement"
 				w := worker.New(p.cli, p.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
 				registerShardedWait(w, p.cli, status)
@@ -181,7 +195,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
 				attempt := int32(1)
-				if mode == "crash" {
+				if crash {
 					attempt = 2
 					if a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_HEARTBEAT {
 						t.Fatalf("wrong crash cause %v", a)
@@ -261,9 +275,8 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				t.Fatalf("unexpected replacement reads %v", got)
 			}
 			got = before
-			p.owner = owner
 		}
-		if mode == "crash" {
+		if crash {
 			if owner == p.owner || !slices.Equal(got, append(before, "lag-source", mode, mode)) {
 				t.Fatalf("wrong crash owner or stale snapshot %s %v", owner, got)
 			}
@@ -280,10 +293,13 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				t.Fatalf("unexpected read %v", got)
 			}
 		}
-		if mode == "crash" {
+		if cross {
+			t.Logf("verified cross direction=%s victim=%s replacement=%s run=%s reads=%v", mode, p.owner, owner, run.GetRunID(), calls())
+		} else if crash {
 			t.Logf("verified crash victim=%s replacement=%s run=%s reads=%v", p.owner, owner, run.GetRunID(), calls())
 		} else {
 			t.Logf("verified stop owner=%s mode=%s run=%s reads=%v", owner, mode, run.GetRunID(), calls())
 		}
+		p.kind, p.owner = next, owner
 	}
 }

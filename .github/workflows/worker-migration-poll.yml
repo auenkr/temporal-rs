@@ -2,7 +2,7 @@ name: Worker migration catchup service polling
 on:
   workflow_call:
   push:
-    branches: [t3/system-worker-migration-poll, t3/system-worker-migration-dedicated, t3/system-worker-migration-metadata, t3/system-worker-target-cluster, t3/system-worker-target-refresh, t3/system-worker-catchup-reads, t3/system-worker-catchup-stop, t3/system-worker-catchup-crash]
+    branches: [t3/system-worker-migration-poll, t3/system-worker-migration-dedicated, t3/system-worker-migration-metadata, t3/system-worker-target-cluster, t3/system-worker-target-refresh, t3/system-worker-catchup-reads, t3/system-worker-catchup-stop, t3/system-worker-catchup-crash, t3/system-worker-catchup-cross]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -81,6 +81,9 @@ jobs:
           test "$(grep -c 'verified lag ' "$RESULTS/executor.log")" = 8
           test "$(grep -c 'verified stop ' "$RESULTS/executor.log")" = 8
           test "$(grep -c 'verified crash ' "$RESULTS/executor.log")" = 2
+          for direction in rust-go go-rust; do
+            test "$(grep -c "verified cross direction=$direction " "$RESULTS/executor.log")" = 1
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

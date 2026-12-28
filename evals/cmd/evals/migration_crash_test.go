@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -27,8 +28,11 @@ func TestMigrationCrashPoller(t *testing.T) {
 	if ns == "" {
 		t.Skip("only launched from TestMigrationPoll")
 	}
-	if os.Getenv("GITHUB_ACTIONS") != "true" || !strings.HasPrefix(ns, "evals-migration-") || !strings.HasSuffix(ns, "-control") {
-		t.Fatal("isolated control namespace required")
+	// Cross-language retries must poll the Rust fixture's namespace too.
+	id := strings.TrimSuffix(strings.TrimPrefix(ns, "evals-migration-"), "-control")
+	parsed, err := uuid.Parse(id)
+	if os.Getenv("GITHUB_ACTIONS") != "true" || err != nil || parsed.String() != id || (ns != "evals-migration-"+id && ns != "evals-migration-"+id+"-control") {
+		t.Fatal("isolated migration namespace required")
 	}
 	port, err := strconv.ParseUint(os.Getenv("MIGRATION_CRASH_PORT"), 10, 16)
 	if err != nil || port == 0 {
