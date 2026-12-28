@@ -309,3 +309,7 @@ third control drained after about 29s between completions, then its mixed
 step was canceled by the next push. This suggests independent watcher timing
 sensitivity. Long outages remain unresolved. The passing run narrowed only
 the outage, retaining the 25s initial retry interval and all assertions.
+
+### M2 integrated overdue takeover
+
+[Actions 52352788089](https://github.com/auenkr/temporal-rs/actions/runs/52352788089) passed at 16ab45feb with scheduler_backoff_overdue, scheduler_backoff_handback, scheduler_callback_fault and scheduler_retry_blocker enabled. Go→Rust (161924496475), Rust→Go (161924496547), Rust→Rust (161924496029) and their three Go controls stopped before the deadline and launched at least one second after it. Each verified pending state offline, successful delivery on attempt two after launch, the exact result and two ordered starts. This short outage leaves the longer watcher disruption described above unresolved.
