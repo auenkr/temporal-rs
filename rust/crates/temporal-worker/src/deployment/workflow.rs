@@ -5,6 +5,7 @@ mod activities;
 mod creation;
 mod parent;
 pub(crate) mod propagation;
+pub mod reads;
 pub use propagation::register_matching;
 mod version;
 pub use creation::register_start;

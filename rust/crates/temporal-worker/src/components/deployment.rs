@@ -1,5 +1,6 @@
 //! Isolated startup probes only. A shared queue needs the full deployment activity set.
 use super::*;
+use crate::deployment::workflow::reads;
 use temporal_proto::temporal::server::api::deployment::v1::{
     StartWorkerDeploymentRequest, StartWorkerDeploymentVersionRequest,
 };
@@ -8,6 +9,10 @@ use temporal_workflow::{ActivityContext, Error, value};
 /// Both start directions are mandatory. Providers must simulate the calls without creating deployments.
 #[async_trait]
 pub trait MockDeploymentStarts: Send + Sync {
+    fn reads(&self) -> Option<Arc<dyn reads::VersionReader>> {
+        None
+    }
+
     async fn parent(
         &self,
         ctx: ActivityContext,
@@ -29,6 +34,9 @@ pub(super) fn validate(name: &str) -> Result<(), String> {
 
 pub(super) fn register(registry: &mut Registry, providers: Arc<dyn MockDeploymentStarts>) {
     crate::deployment::workflow::register_startup_probe(registry);
+    if let Some(reader) = providers.reads() {
+        reads::register(registry, reader);
+    }
     let parent = providers.clone();
     registry.activity("StartWorkerDeploymentWorkflow", move |ctx, input| {
         let provider = parent.clone();
