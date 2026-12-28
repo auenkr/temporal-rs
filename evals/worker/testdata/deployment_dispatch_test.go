@@ -247,7 +247,7 @@ func TestDeploymentDispatch(t *testing.T) {
 				}
 				_, err := queues.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
 					NamespaceId: nsID, TaskQueue: "probe-queue", DeploymentName: "probe",
-					TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
+					TaskQueueTypes:      []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
 					UpdateRoutingConfig: &deployment.RoutingConfig{RevisionNumber: 1, CurrentDeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: "build"}, CurrentVersionChangedTime: timestamppb.Now()},
 					UpsertVersionsData:  map[string]*deploy.WorkerDeploymentVersionData{"build": {RevisionNumber: 1, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}},
 				})
