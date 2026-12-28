@@ -1,5 +1,8 @@
 //! A namespace runtime has one worker per client. Its lease group lives for that runtime.
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use temporal_proto::temporal::api::{
     enums::v1::WorkerStatus,
@@ -8,46 +11,64 @@ use temporal_proto::temporal::api::{
 };
 use tokio::time::MissedTickBehavior;
 
-use super::Shared;
+use super::{Shared, lock};
 
-impl Shared {
-    pub(super) async fn heartbeats(&self) {
-        let group = uuid::Uuid::new_v4().to_string();
-        let host = WorkerHostInfo {
-            worker_grouping_key: group.clone(),
-            process_id: std::process::id().to_string(),
-            host_name: std::env::var("HOSTNAME").unwrap_or_default(),
+pub(super) struct Reporter {
+    host: WorkerHostInfo,
+    start: SystemTime,
+    previous: Mutex<Option<SystemTime>>,
+}
+
+impl Reporter {
+    pub(super) fn new() -> Self {
+        Self {
+            host: WorkerHostInfo {
+                worker_grouping_key: uuid::Uuid::new_v4().to_string(),
+                process_id: std::process::id().to_string(),
+                host_name: std::env::var("HOSTNAME").unwrap_or_default(),
+                ..Default::default()
+            },
+            start: SystemTime::now(),
+            previous: Mutex::new(None),
+        }
+    }
+
+    fn snapshot(&self, worker: &Shared, status: WorkerStatus) -> WorkerHeartbeat {
+        let now = SystemTime::now();
+        let previous = lock(&self.previous).replace(now);
+        let elapsed = previous.and_then(|last| now.duration_since(last).ok());
+        WorkerHeartbeat {
+            worker_instance_key: worker.instance_key.clone(),
+            worker_identity: worker.config.identity.clone(),
+            host_info: Some(self.host.clone()),
+            task_queue: worker.config.task_queue.clone(),
+            status: status.into(),
+            start_time: Some(self.start.into()),
+            heartbeat_time: Some(now.into()),
+            elapsed_since_last_heartbeat: elapsed.and_then(|d| d.try_into().ok()),
             ..Default::default()
-        };
-        let start = SystemTime::now();
-        let mut previous = None;
+        }
+    }
+
+    // ShutdownWorker forwards this to Matching only. A separate heartbeat would renew the lease.
+    pub(super) fn final_beat(&self, worker: &Shared) -> WorkerHeartbeat {
+        self.snapshot(worker, WorkerStatus::ShuttingDown)
+    }
+
+    pub(super) async fn run(&self, worker: &Shared) {
         // The first tick is immediate, matching the Go SDK default.
         let mut ticks = tokio::time::interval(Duration::from_secs(60));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
-            let now = SystemTime::now();
-            let elapsed = previous.and_then(|last| now.duration_since(last).ok());
-            previous = Some(now);
-            let heartbeat = WorkerHeartbeat {
-                worker_instance_key: self.instance_key.clone(),
-                worker_identity: self.config.identity.clone(),
-                host_info: Some(host.clone()),
-                task_queue: self.config.task_queue.clone(),
-                status: WorkerStatus::Running.into(),
-                start_time: Some(start.into()),
-                heartbeat_time: Some(now.into()),
-                elapsed_since_last_heartbeat: elapsed.and_then(|d| d.try_into().ok()),
-                ..Default::default()
-            };
             let request = RecordWorkerHeartbeatRequest {
-                namespace: self.config.namespace.clone(),
-                identity: self.config.identity.clone(),
-                resource_id: format!("worker:{group}"),
-                worker_heartbeat: vec![heartbeat],
+                namespace: worker.config.namespace.clone(),
+                identity: worker.config.identity.clone(),
+                resource_id: format!("worker:{}", self.host.worker_grouping_key),
+                worker_heartbeat: vec![self.snapshot(worker, WorkerStatus::Running)],
                 ..Default::default()
             };
-            let result = self
+            let result = worker
                 .client
                 .call(request, |mut c, r| async move {
                     c.record_worker_heartbeat(r).await

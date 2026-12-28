@@ -150,6 +150,7 @@ struct Shared {
     eager_activities: mpsc::UnboundedSender<EagerActivity>,
     /// Tells the server which polls end when the worker stops.
     instance_key: String,
+    heartbeat: Option<heartbeat::Reporter>,
     /// Cancelled when running activities have to end.
     end_activities: CancellationToken,
 }
@@ -220,17 +221,18 @@ pub async fn run(
         client,
         balance: Mutex::default(),
         instance_key,
+        heartbeat: heartbeats.then(heartbeat::Reporter::new),
         end_activities: CancellationToken::new(),
     });
     // Of its own, because an error stops all pollers.
     let stop = stop.child_token();
     let running = shared.clone().run(stop.clone(), polls_end, eager);
     tokio::pin!(running);
-    if heartbeats {
+    if let Some(reporter) = &shared.heartbeat {
         tokio::select! {
             result = &mut running => return result,
             () = stop.cancelled() => {}
-            () = shared.heartbeats() => {}
+            () = reporter.run(&shared) => {}
         }
     }
     running.await
@@ -352,6 +354,10 @@ impl Shared {
             sticky_task_queue: self.options.sticky_queue.clone(),
             identity: self.config.identity.clone(),
             reason: "graceful shutdown".to_owned(),
+            worker_heartbeat: self
+                .heartbeat
+                .as_ref()
+                .map(|reporter| reporter.final_beat(self)),
             worker_instance_key: self.instance_key.clone(),
             task_queue: self.config.task_queue.clone(),
             task_queue_types: types,
