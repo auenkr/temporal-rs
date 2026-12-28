@@ -36,6 +36,13 @@ func TestHistoryWorkerState(t *testing.T) {
 	testWorkerLease(t, "go", "go", false)
 }
 
+func TestAutomaticWorkerLease(t *testing.T) {
+	if os.Getenv("EVALS_SCENARIO") != "automatic_worker_lease" {
+		t.Skip("isolated System Worker producer comparison")
+	}
+	testWorkerLease(t, os.Getenv("FRONTEND_IMPL"), os.Getenv("MATCHING_IMPL"), true)
+}
+
 func TestFrontendWorkerLease(t *testing.T) {
 	if os.Getenv("EVALS_SCENARIO") != "frontend_worker_lease" {
 		t.Skip("isolated Frontend lease comparison")
@@ -134,8 +141,14 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		must(ctx.Err())
 		time.Sleep(200 * time.Millisecond)
 	}
+	automatic := os.Getenv("EVALS_SCENARIO") == "automatic_worker_lease"
+	host, err := os.Hostname()
+	must(err)
 	if system == "rust" {
-		want := fmt.Sprintf("temporal-system@rust-worker-%d@%s", initial["worker"], ns)
+		host = fmt.Sprintf("rust-worker-%d", initial["worker"])
+	}
+	want := fmt.Sprintf("temporal-system@%s@%s", host, ns)
+	if system == "rust" || automatic {
 		ready, stop := context.WithTimeout(ctx, 60*time.Second)
 		defer stop()
 		for {
@@ -177,7 +190,7 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		t.Logf("frontend=%s matching=%s peer=%s entries=%d status=%s", frontend, matching, target.Addr, len(beats), status.Code(err))
 		return err
 	}
-	if public {
+	if public && !automatic {
 		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		must(err)
 		defer conn.Close()
@@ -259,6 +272,57 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 			t.Fatal(group.Status)
 		}
 		return state
+	}
+	if automatic {
+		desc, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		must(err)
+		if !desc.GetNamespaceInfo().GetCapabilities().GetWorkerHeartbeats() {
+			t.Fatal("heartbeat capability missing")
+		}
+		start := time.Now()
+		var previous *workerpb.WorkerHeartbeat
+		var original lease
+		for time.Since(start) < 95*time.Second {
+			list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
+			must(err)
+			for _, info := range list.GetWorkersInfo() {
+				hb := info.GetWorkerHeartbeat()
+				if hb.GetWorkerIdentity() != want {
+					continue
+				}
+				group := hb.GetHostInfo().GetWorkerGroupingKey()
+				if _, err := uuid.Parse(group); err != nil || hb.GetWorkerInstanceKey() == "" || int(hb.GetHostInfo().GetProcessId()) != initial["worker"] || hb.GetTaskQueue() != "temporal-sys-per-ns-tq" || hb.GetStatus() != enums.WORKER_STATUS_RUNNING || hb.GetHeartbeatTime() == nil {
+					t.Fatalf("invalid heartbeat for %s", want)
+				}
+				if previous != nil && proto.Equal(previous.GetHeartbeatTime(), hb.GetHeartbeatTime()) {
+					continue
+				}
+				detail, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: hb.WorkerInstanceKey})
+				must(err)
+				if !proto.Equal(detail.GetWorkerInfo().GetWorkerHeartbeat(), hb) {
+					t.Fatal("heartbeat readback mismatch")
+				}
+				t.Logf("automatic worker=%s elapsed=%v group=%s instance=%s", want, time.Since(start), group, hb.WorkerInstanceKey)
+				time.Sleep(time.Second)
+				state := read(uuid.MustParse(group).String())
+				t.Logf("automatic lease %+v", state)
+				if state.due.IsZero() {
+					t.Fatal("inactive heartbeat lease")
+				}
+				if previous == nil {
+					previous, original = hb, state
+					continue
+				}
+				gap := hb.HeartbeatTime.AsTime().Sub(previous.HeartbeatTime.AsTime())
+				if gap < 55*time.Second || gap > 65*time.Second || previous.HostInfo.WorkerGroupingKey != group || previous.WorkerInstanceKey != hb.WorkerInstanceKey || state.run == original.run {
+					t.Fatalf("unexpected heartbeat recurrence %v", gap)
+				}
+				verify(first)
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		t.Fatalf("missing automatic heartbeat pair for %s, first observed=%t", want, previous != nil)
 	}
 	beat(first, key)
 	before := read(key)
