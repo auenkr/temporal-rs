@@ -14,3 +14,19 @@ Both clusters observed promotion before the deadline, with ownership probes acro
 52131434512 failed at harness compilation (embedded restoreCluster initializer); the incidental demotion workflow 52131434582 also ran on that superseded revision. 52132186685 showed the physical timer on both sides but the fixture incorrectly floored the deadline. Pinned `go/service/history/shard/task_key_generator.go` adds one millisecond then truncates to milliseconds. The passing comparison checks equality to that value, not a tolerance. No unpatched runtime baseline was run; the missing enqueue was identified by source inspection.
 
 Scope excludes overdue-before-promotion behavior, restarts, reverse replication, heartbeat renewal, ScheduleToStart, local retry changes and multi-attempt execution. The separate demotion suite was not rerun; the paired fixture runs the existing failback guards before its standalone case.
+
+## Integrated verification
+
+Actions [52234199422](https://github.com/auenkr/temporal-rs/actions/runs/52234199422)
+passed on `1fb87fa38` over pickup and renewal candidate `9b523e52f`. The
+receiver uses `matches!(mode, Import::Create)` after checking the eager,
+started, first-attempt snapshot. Only a running import with maximum attempts
+one and a leading StartToClose timer enqueues the wake. Neither mutations nor
+replacement snapshots enter this path.
+
+Go job 161528652615 and Rust job 161528652902 both logged failover version 2,
+transition count 2 and MaximumAttemptsReached. The fixture verified the exact
+physical wake before promotion and the terminal outcome on the new owner.
+Delayed membership and failover run 52234199413 passed all eight comparisons
+on the same revision. Four conditional bootstrap jobs were skipped.
+These runs did not execute the local pickup and renewal matrix.
