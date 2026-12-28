@@ -1,0 +1,23 @@
+name: Consolidated Worker PostgreSQL scanners
+on:
+  push:
+    branches: [wip/m7-worker-consolidated]
+    paths:
+      - '.github/workflows/m7-worker-scanners.yml'
+      - '.github/workflows/build-id-dry-run.yml'
+      - '.github/workflows/execution-dry-run.yml'
+      - '.github/workflows/schedule-unknown.yml'
+      - 'rust/crates/temporal-server/src/services/worker/**'
+      - 'rust/crates/temporal-worker/src/scanner/**'
+      - 'evals/scripts/build-id-scan.go.inc'
+      - 'evals/scripts/execution-dry-run.go.inc'
+      - 'evals/scripts/schedule-unknown.*'
+permissions:
+  contents: read
+jobs:
+  build-ids:
+    uses: ./.github/workflows/build-id-dry-run.yml
+  executions:
+    uses: ./.github/workflows/execution-dry-run.yml
+  schedules:
+    uses: ./.github/workflows/schedule-unknown.yml
