@@ -22,6 +22,7 @@ import (
 	deploy "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -81,10 +82,13 @@ func TestDeploymentDispatch(t *testing.T) {
 	must(err)
 	defer conn.Close()
 	service := history.NewHistoryServiceClient(conn)
-	start := func(c client.Client, ns, kind, id string) client.WorkflowRun {
+	start := func(c client.Client, ns, kind, id string, probe ...proto.Message) client.WorkflowRun {
 		desc, err := c.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
 		must(err)
 		var input any = &deploy.WorkerDeploymentWorkflowArgs{NamespaceName: ns, NamespaceId: desc.NamespaceInfo.Id, DeploymentName: "probe"}
+		if len(probe) == 1 {
+			input = probe[0]
+		}
 		if kind == wd.WorkerDeploymentVersionWorkflowType {
 			input = &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName: ns, NamespaceId: desc.NamespaceInfo.Id, VersionState: &deploy.VersionLocalState{Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: "build"}}}
 		}
@@ -194,6 +198,56 @@ func TestDeploymentDispatch(t *testing.T) {
 				require.Nil(t, e.GetActivityTaskScheduledEventAttributes())
 			}
 			t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s", phase, kind, identity, first, next, pending.GetRunID(), activity)
+		}
+		if os.Getenv("DEPLOYMENT_READ_PROBE") == "1" {
+			for _, label := range []string{"describe", "missing", "present"} {
+				activity := "IsVersionMissingTaskQueues"
+				var input proto.Message = &deploy.IsVersionMissingTaskQueuesArgs{PrevCurrentVersion: "probe.build", NewCurrentVersion: "probe." + label}
+				var want proto.Message = &deploy.IsVersionMissingTaskQueuesResult{}
+				if label == "describe" {
+					activity = "DescribeVersionFromWorkerDeployment"
+					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: "probe.build"}
+					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{}
+				}
+				data, err := os.ReadFile(os.Getenv("RESULTS") + "/" + label + ".pb")
+				must(err)
+				must(proto.Unmarshal(data, want))
+				id := "mock-read-" + uuid.NewString()
+				kind := "probe-" + activity
+				controls = append(controls, start(control, other, kind, id, input))
+				run := start(selected, target, kind, id, input)
+				hist := selected.GetWorkflowHistory(ctx, id, run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var events []string
+				for hist.HasNext() {
+					event, err := hist.Next()
+					must(err)
+					if attr := event.GetWorkflowTaskCompletedEventAttributes(); attr != nil {
+						require.Equal(t, identity, attr.Identity)
+					}
+					if attr := event.GetActivityTaskScheduledEventAttributes(); attr != nil {
+						require.Equal(t, queue, attr.TaskQueue.Name)
+						events = append(events, attr.ActivityType.Name)
+					}
+					if attr := event.GetActivityTaskStartedEventAttributes(); attr != nil {
+						require.Equal(t, identity, attr.Identity)
+						require.Equal(t, int32(1), attr.Attempt)
+						events = append(events, "started")
+					}
+					if attr := event.GetActivityTaskCompletedEventAttributes(); attr != nil {
+						got := want.ProtoReflect().New().Interface()
+						must(sdk.PreferProtoDataConverter.FromPayloads(attr.Result, got))
+						require.True(t, proto.Equal(want, got), "Go %v Rust %v", want, got)
+						events = append(events, "done")
+					}
+					require.Nil(t, event.GetActivityTaskFailedEventAttributes())
+					require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
+					if event.GetWorkflowExecutionCompletedEventAttributes() != nil {
+						events = append(events, "closed")
+					}
+				}
+				require.Equal(t, []string{activity, "started", "done", "closed"}, events)
+				t.Logf("verified read phase=%d label=%s activity=%s owner=%s", phase, label, activity, identity)
+			}
 		}
 		for _, pending := range controls {
 			outside := control.GetWorkflowHistory(ctx, pending.GetID(), pending.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)

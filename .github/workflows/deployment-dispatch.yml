@@ -1,8 +1,8 @@
 name: Mock deployment service dispatch
 on:
   push:
-    branches: [wip/m6-deployment-components]
-    paths: ['rust/**', 'evals/worker/testdata/deployment_dispatch_test.go', '.github/workflows/deployment-dispatch.yml']
+    branches: [t3/worker-deployment-read]
+    paths: ['rust/**', 'evals/worker/testdata/deployment*_test.go', '.github/workflows/deployment-dispatch.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -36,6 +36,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: deployment_dispatch
+      DEPLOYMENT_READ_PROBE: '1'
       WORKER_IMPL: ${{ matrix.worker }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -57,6 +58,9 @@ jobs:
           cp worker/testdata/deployment_dispatch_test.go cmd/evals/
           cp cmd/evals/deployment_dispatch_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/deployment_dispatch_test.go)"
+          cp worker/testdata/deployment_read_oracle_test.go ../go/service/worker/workerdeployment/
+          test -z "$(gofmt -l worker/testdata/deployment_read_oracle_test.go)"
+          (cd ../go && go test -v -count=1 -run '^TestDeploymentReadOracle$' ./service/worker/workerdeployment)
           go test -mod=mod -c -o ../bin/lifecycle.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: matrix.worker == 'rust'
@@ -67,8 +71,12 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,components/deployment,deployment/workflow}.rs crates/temporal-server/tests/fixtures/deployment_dispatch.rs
-          git diff -- crates > "$RESULTS/format.patch"
-          test ! -s "$RESULTS/format.patch"
+          rustfmt --edition 2024 crates/temporal-worker/{src/deployment/workflow/reads.rs,tests/fixtures/deployment_read_dispatch.rs}
+          git diff -- crates | tee "$RESULTS/format.patch"
+          mkdir -p crates/temporal-worker/src/components/deployment
+          cp crates/temporal-worker/{tests/fixtures,src/components/deployment}/deployment_read_dispatch.rs
+          sed -i '/^use super::\*;/a mod deployment_read_dispatch;' crates/temporal-worker/src/components/deployment.rs
+          sed -i '/reads::register(registry, reader);/a\        deployment_read_dispatch::register(registry);' crates/temporal-worker/src/components/deployment.rs
           cp crates/temporal-server/{tests/fixtures/deployment_dispatch.rs,src/services/worker/deployment_dispatch.rs}
           sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod deployment_dispatch;' crates/temporal-server/src/services/worker.rs
           sed -i '/let hostname = format!("rust-worker-/i let runtime = runtime.with_mock_deployment_starts(Arc::new(deployment_dispatch::Mock(std::env::var(BATCH_NAMESPACE).unwrap())))?;' crates/temporal-server/src/services/worker.rs
@@ -88,7 +96,9 @@ jobs:
           ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestDeploymentDispatch$' | tee "$RESULTS/lifecycle.log"
           grep -F -- '--- PASS: TestDeploymentDispatch' "$RESULTS/lifecycle.log"
           test "$(grep -c "verified deployment phase=" "$RESULTS/lifecycle.log")" = 4
-          grep -F "verified isolation phase=1 pending=4 workflow_pollers=0 activity_pollers=0" "$RESULTS/lifecycle.log"
+          test "$(grep -c "verified read phase=" "$RESULTS/lifecycle.log")" = 6
+          grep -F "verified isolation phase=1 pending=10 workflow_pollers=0 activity_pollers=0" "$RESULTS/lifecycle.log"
+          test ! -s "$RESULTS/format.patch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
