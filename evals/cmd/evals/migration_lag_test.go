@@ -67,6 +67,7 @@ func (l *lagReader) GetReplicationStatus(ctx context.Context, r *hs.GetReplicati
 		return &hs.ShardReplicationStatus{ShardId: id, MaxReplicationTaskId: max, RemoteClusters: map[string]*hs.ShardReplicationStatusPerCluster{key: {AckedTaskId: ack}}}
 	}
 	if key == "active" || key == "lag-source" {
+		if l.mode=="recovered" {return &hs.GetReplicationStatusResponse{Shards:[]*hs.ShardReplicationStatus{shard(1,100,95),shard(2,100,90),{ShardId:3}}},nil}
 		return &hs.GetReplicationStatusResponse{Shards: []*hs.ShardReplicationStatus{shard(1, 100, 80), shard(2, 100, 90), {ShardId: 3}}}, nil
 	}
 	if l.firstPoll.IsZero() {
@@ -76,6 +77,8 @@ func (l *lagReader) GetReplicationStatus(ctx context.Context, r *hs.GetReplicati
 	// Shard 1 reaches its frozen target despite local lag. Shard 2 is
 	// caught up to the local maximum. Shard 3 has no target acknowledgement.
 	a, b := shard(1, 120, 80), shard(2, 60, 60)
+	// The first retry sample satisfies the old snapshot only.
+	if l.mode=="recovered" && len(l.calls)==6 {a.RemoteClusters[key].AckedTaskId=95}
 	if l.mode == "hold" || (l.mode == "sharded-ready" && len(l.calls) < 8) {
 		a.RemoteClusters[key].AckedTaskId = 79
 	}
@@ -108,8 +111,13 @@ func startLagReader(t *testing.T) (*lagReader, hs.HistoryServiceClient, string) 
 	hs.RegisterHistoryServiceServer(server, l)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+	return l, dialLagReader(t,listener.Addr().String()), fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+}
+
+func dialLagReader(t *testing.T, addr string) hs.HistoryServiceClient {
+	t.Helper()
 	// Mirror the normal outgoing caller headers and service error conversion.
-	client := dial(listener.Addr().String(), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, resp any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	conn,err := grpc.NewClient(addr,grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, resp any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		caller := headers.GetCallerInfo(ctx)
 		ctx = metadata.AppendToOutgoingContext(ctx, "caller-name", caller.CallerName, "caller-type", caller.CallerType)
 		if err := invoke(ctx, method, req, resp, cc, opts...); err != nil {
@@ -117,7 +125,7 @@ func startLagReader(t *testing.T) (*lagReader, hs.HistoryServiceClient, string) 
 		}
 		return nil
 	}))
-	return l, client, fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	if err!=nil{t.Fatal(err)};t.Cleanup(func(){conn.Close()});return hs.NewHistoryServiceClient(conn)
 }
 
 func checkLagReads(t *testing.T, ctx context.Context, cli client.Client, kind, owner, dir, ns string, l *lagReader) {

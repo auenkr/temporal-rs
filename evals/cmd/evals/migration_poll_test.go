@@ -163,7 +163,7 @@ func TestMigrationPoll(t *testing.T) {
 		if i == 0 {
 			name += "-control"
 		}
-		checkLagStop(t, ctx, p, name, lag, statusClient, c, stopGo)
+		checkLagStop(t, ctx, p, name, lag, statusClient, c, stopGo, port)
 	}
 }
 
