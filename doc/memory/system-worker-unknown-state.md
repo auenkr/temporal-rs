@@ -1,0 +1,26 @@
+# Read-only unknown-state schedule scanner
+
+Branch `wip/m5-unknown-state` after `9643de882`. The scoped server now supplies real activity bindings for **3/7** pinned scanner workflows across supported configurations. Task queue and history retain their prior guards. Unknown state is a read-only count using the existing visibility manager and Frontend scheduler field mapper. Executions, build ID, stuck open and overdue next action remain injected-only. No new workflow starter, default registration, repair or delete path was added.
+
+The new binding requires worker-batch, the global eval namespace `evals-schedule-unknown`, `TEMPORAL_WORKER_UNKNOWN_STATE_EVAL=1` and dynamic `worker.scheduleinvariantsscanneroptions.UnknownStateEnabled` (false by default). Only loopback IPv4 PostgreSQL on nonzero ports with default database `temporal_scanner_eval` and visibility database `temporal_scanner_visibility_eval` is admitted. No secondary visibility, connection attributes, TLS, password command or alternative backend. The fixture uses a fresh Actions service database with default read-only transactions after seeding. The activity only calls CountChasmExecutions.
+
+[Paired SQL run 52256278835](https://github.com/auenkr/temporal-rs/actions/runs/52256278835/job/161599042344) passed on `a8feaf8f0` against Go `6f1263af4e13f70502187053004d4680d582e043`. [Artifact 18034077001](https://github.com/auenkr/temporal-rs/actions/runs/52256278835/artifacts/18034077001) retains the request, result and formatted fixtures. The notes commit adopts runner formatting. Earlier 52254936542 used a fixed Go count and only established request parity with Rust SQL. Use the newer run for both SQL stores.
+
+Go ScanUnknownState used a test namespace registry and forwarded its intercepted count request to the pinned PostgreSQL visibility store with the scheduler library registered. Rust used its cached fixture namespace and real SQL visibility manager. Both matched scheduler archetype 403648407, namespace, ID, query and count 2 of 9. The seven controls cover next action present, idle close present, paused, completed, wrong division, different namespace and missing paused field. Nine rows remained. Separate controls exclude passive, deleted and soft-deleted namespaces and reject invalid targets. Rust verified one direct pass and one immediate activity pass, two count samples of 2, no error counter, heartbeat after ten seconds and cancellation.
+
+Go normally scans every eligible namespace. This binding deliberately limits reads to the single fixture namespace. No service process, Matching poll, long-interval repeat, outage recovery, production deployment or live schedule was exercised. The server binding compiled in the worker-batch test build. The SQL test invoked the activity directly. Prior injected queue coverage is in system-worker-executions-scanner.md.
+
+## Stuck-open and overdue activity follow-up
+
+On `wip/m5-schedule-invariants` after `1011ee579`, scoped server coverage reaches **5/7** scanner workflow and activity pairs across supported configurations. Task queue, history and all three schedule invariants have guarded bindings. Executions and build ID remain injected-only. No new workflow starts by default. The same namespace and PostgreSQL restrictions above apply. Each additional queue requires both its environment flag set to 1 and the corresponding dynamic configuration field enabled.
+
+| Environment flag | Field in worker.scheduleinvariantsscanneroptions |
+| --- | --- |
+| TEMPORAL_WORKER_STUCK_OPEN_EVAL | StuckOpenEnabled |
+| TEMPORAL_WORKER_OVERDUE_EVAL | OverdueNextActionTimeEnabled |
+
+[Actions 52257529456](https://github.com/auenkr/temporal-rs/actions/runs/52257529456/job/161603153515) passed on `272ff925f` against the same Go pin. [Artifact 18035501147](https://github.com/auenkr/temporal-rs/actions/runs/52257529456/artifacts/18035501147) includes the exact queries and ordered Describe IDs in oracle.txt.more. The evidence commit adopts runner formatting and places the Rust test module last.
+
+At 2026-08-21 12:00 UTC both stores read the same 109 PostgreSQL rows with read-only transactions. Unknown state retained 2 matches. Stuck open used the 7-day default idle time times 2 and matched 1 row before August 7 at noon. Overdue listed 101 candidates before 11:50 UTC in pages of 100 and 1. Both implementations checked schedule-109 through schedule-10 in order and recorded one cap hit. They counted 96 anomalies, including one failed Describe and schedules with unsorted future times containing an overdue entry. One paused candidate was exempt. Three stale entries had a future time, a time exactly equal to the threshold, or no future times. The shared limiter covers visibility pages and Describe calls. A page error aborts count emission for that pass. A Describe failure counts as an anomaly per pinned Go.
+
+The two added Rust scans were invoked as individual passes. Go ran the corresponding activities with cancellation after SQL. DescribeSchedule was mocked, namespace inventory was a fixture, and no live process was started. These pinned workflows only report anomalies and never request a repair. Neither the fixture nor the new server bindings perform repairs. Multi-namespace routing, real Frontend rechecks, failover, periodic rescans and end-to-end worker polling remain outside this comparison.

@@ -4,7 +4,9 @@
 //! The workflow must have [`TASK_QUEUE`] for itself: a worker of that queue without the activity would
 //! take tasks away from one that has it.
 
+pub mod build_id;
 pub mod executions;
+pub mod family;
 pub mod history;
 pub mod taskqueue;
 

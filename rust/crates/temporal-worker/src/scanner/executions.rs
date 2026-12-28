@@ -56,3 +56,14 @@ pub fn validate(
     }
     Ok(failures)
 }
+
+pub mod dry_run;
+
+pub const WORKFLOW_TYPE: &str = "temporal-sys-executions-scanner-workflow";
+pub const TASK_QUEUE: &str = "temporal-sys-executions-scanner-taskqueue-0";
+pub const ACTIVITY: &str = "temporal-sys-executions-scanner-scvg-activity";
+
+/// Workflow-only registration for replay. No scavenger, polling or repair.
+pub fn register_workflow(registry: &mut temporal_workflow::Registry) {
+    super::register_scan(registry, WORKFLOW_TYPE, ACTIVITY);
+}

@@ -1,0 +1,84 @@
+name: Build ID scanner dry run
+on:
+  workflow_call:
+  push:
+    branches: [wip/m5-build-id-dry-run]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SCAN_ORACLE: ${{ github.workspace }}/oracle.txt
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build and seed disposable scanner databases
+        env:
+          PGPASSWORD: temporal
+          PGHOST: 127.0.0.1
+          PGUSER: temporal
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir "$RUNNER_TEMP/proof"
+          gofmt evals/scripts/build-id-scan.go.inc > go/service/worker/scanner/build_ids/oracle_test.go
+          cp go/service/worker/scanner/build_ids/oracle_test.go "$RUNNER_TEMP/proof/"
+          cd rust
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/src/scanner/build_id.rs crates/temporal-server/src/services/worker/build_id_scan.rs
+          cp crates/temporal-worker/src/scanner/build_id.rs crates/temporal-server/src/services/worker/build_id_scan.rs "$RUNNER_TEMP/proof/"
+          cd ..
+          (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestBuildSeed$' ./service/worker/scanner/build_ids)
+          createdb temporal_scanner_eval
+          createdb temporal_scanner_visibility_eval
+          psql -X -v ON_ERROR_STOP=1 -d temporal_scanner_eval -f go/schema/postgresql/v12/temporal/schema.sql -f oracle.txt.sql
+          psql -X -v ON_ERROR_STOP=1 -d temporal_scanner_visibility_eval -f go/schema/postgresql/v12/visibility/schema.sql
+          psql -X -v ON_ERROR_STOP=1 -d temporal_scanner_visibility_eval <<'SQL'
+          INSERT INTO executions_visibility(namespace_id,run_id,start_time,execution_time,workflow_id,workflow_type_name,status,encoding,task_queue,search_attributes)
+          VALUES ('11111111-1111-4111-8111-111111111111','run',now(),now(),'wf','test',1,'Proto3','b','{"BuildIds":["versioned:used"]}'),('11111111-1111-4111-8111-111111111111','run-a',now(),now(),'wf-a','test',1,'Proto3','a','{"BuildIds":["versioned:used"]}');
+          SQL
+          for db in temporal_scanner_eval temporal_scanner_visibility_eval; do
+            psql -X -v ON_ERROR_STOP=1 -d postgres -c "ALTER DATABASE $db SET default_transaction_read_only = on"
+            test "$(psql -XAt -d "$db" -c 'show transaction_read_only')" = on
+          done
+      - name: Compare pinned Go Matching mock with Rust proposals
+        run: |
+          (cd rust && cargo test --locked -p temporal-server --features worker-batch --lib --no-run) &
+          compile=$!
+          (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestBuildOracle$' ./service/worker/scanner/build_ids)
+          wait "$compile"
+          cp oracle.txt "$RUNNER_TEMP/proof/"
+          cat oracle.txt
+          cd rust
+          cargo test --locked -p temporal-server --features worker-batch --lib services::worker::build_id_scan::tests::paired -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/proof/result"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/proof/result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-id-dry-run
+          path: ${{ runner.temp }}/proof
