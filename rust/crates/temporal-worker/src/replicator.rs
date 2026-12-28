@@ -162,10 +162,11 @@ async fn clean_up(dependencies: &Dependencies) {
         let connected = metadata.all_cluster_info();
         let is_connected = |name: &str| connected.contains_key(name);
         let current = metadata.current_cluster_name();
-        let result = delete_acknowledged(levels, current, is_connected, &mut attempted, async |id| {
-            queue.delete_messages_before(id).await
-        })
-        .await;
+        let result =
+            delete_acknowledged(levels, current, is_connected, &mut attempted, async |id| {
+                queue.delete_messages_before(id).await
+            })
+            .await;
         if let Err(error) = result {
             tracing::warn!(%error, "Failed to clean up the namespace replication queue.");
         }
@@ -174,13 +175,13 @@ async fn clean_up(dependencies: &Dependencies) {
 
 /// Deletes the messages before the lowest ack level of the connected clusters, or before the highest
 /// of all if none is connected. Go advances the attempted cutoff even if deletion fails.
-async fn delete_acknowledged(
-    levels: Result<BTreeMap<String, i64>, ServiceError>,
+async fn delete_acknowledged<QueueError>(
+    levels: Result<BTreeMap<String, i64>, QueueError>,
     current_cluster: &str,
     is_connected: impl Fn(&str) -> bool,
     attempted: &mut i64,
-    delete: impl AsyncFnOnce(i64) -> Result<(), ServiceError>,
-) -> Result<(), ServiceError> {
+    delete: impl AsyncFnOnce(i64) -> Result<(), QueueError>,
+) -> Result<(), QueueError> {
     let mut levels = levels?;
     levels.remove(current_cluster);
     let connected = levels.iter().filter(|(name, _)| is_connected(name));
