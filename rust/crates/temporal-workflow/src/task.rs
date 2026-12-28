@@ -796,7 +796,7 @@ fn is_local_activity(event: &temporal_proto::temporal::api::history::v1::History
 
 fn run_query(env: &Env, query: &WorkflowQuery) -> Result<Payloads, String> {
     if let Some(handler) = env.queries.get(&query.query_type) {
-        return handler(query.query_args.as_ref());
+        return handler(query.query_args.as_ref(), env.replay_time);
     }
     let own = [
         "__stack_trace",

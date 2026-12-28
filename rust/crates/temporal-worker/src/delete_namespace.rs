@@ -1,5 +1,6 @@
 //! Local activities from service/worker/deletenamespace/activities.go.
 pub mod contract;
+pub mod executions;
 pub mod parent;
 pub mod reclaim;
 pub mod resolution;

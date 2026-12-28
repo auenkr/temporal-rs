@@ -789,6 +789,16 @@ impl Context {
         query_type: &str,
         handler: impl Fn(Option<&Payloads>) -> Result<Payloads, String> + Send + Sync + 'static,
     ) {
+        self.set_timed_query_handler(query_type, move |args, _| handler(args));
+    }
+
+    /// Query callbacks run with the environment locked. Supply workflow time directly
+    /// so a handler never needs to re-enter the context to read its clock.
+    pub fn set_timed_query_handler(
+        &self,
+        query_type: &str,
+        handler: impl Fn(Option<&Payloads>, DateTime<Utc>) -> Result<Payloads, String> + Send + Sync + 'static,
+    ) {
         lock(&self.env)
             .queries
             .insert(query_type.to_owned(), Arc::new(handler));

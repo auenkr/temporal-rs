@@ -127,11 +127,6 @@ async fn delete_executions(
     if params.total_executions_count == 0 {
         return Ok(Counts::default());
     }
-    let mut input = serde_json::to_value(&*params).expect("serializable reclamation input");
-    input
-        .as_object_mut()
-        .expect("struct input")
-        .remove("NamespaceDeleteDelay");
     let child = ctx.start_child_workflow(
         ChildOptions {
             workflow_id: format!("{DELETE_EXECUTIONS}/{name}"),
@@ -139,7 +134,7 @@ async fn delete_executions(
             ..Default::default()
         },
         DELETE_EXECUTIONS,
-        [value::json(&input)],
+        [super::executions::input(params)],
     );
     let result = child.result.get().await?;
     let counts: Counts = decode(result.as_ref())?;
