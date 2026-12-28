@@ -234,10 +234,25 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return fmt.Errorf("unexpected blocker outcome %s", outcome)
 	}
 	var delivered *callbackpb.CallbackState
+	attempts := int32(1)
+	var backoff *callbackpb.CallbackState
+	if os.Getenv("SCHEDULER_CALLBACK_FAULT") == "true" {
+		if success == nil {
+			return fmt.Errorf("callback fault requires a successful retry")
+		}
+		attempts = 2
+	}
 	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)
 		if err != nil || cb.GetLastAttemptCompleteTime() == nil {
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
+		}
+		if attempts == 2 && cb.GetStatus() == callbackpb.CALLBACK_STATUS_BACKING_OFF {
+			if backoff == nil {
+				backoff = cb
+				fmt.Printf("scheduler callback backoff attempt=%d failed=%v due=%v\n", cb.Attempt, cb.LastAttemptCompleteTime, cb.NextAttemptScheduleTime)
+			}
+			return fmt.Errorf("waiting for callback recovery after attempt %d", cb.Attempt)
 		}
 		delivered = cb
 		fmt.Printf("reverse callback status=%s attempt=%d failure=%v\n", cb.Status, cb.Attempt, cb.LastAttemptFailure)
@@ -274,8 +289,18 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if completed.GetNewExecutionRunId() != "" || !closeEvent.EventTime.AsTime().Before(deadline) || !proto.Equal(completed.GetResult(), &commonpb.Payloads{Payloads: []*commonpb.Payload{success}}) {
 			return fmt.Errorf("unexpected retry completion %v", closeEvent)
 		}
-		if err := verifySuccess(delivered, 1); err != nil {
+		if err := verifySuccess(delivered, attempts); err != nil {
 			return err
+		}
+		if attempts == 2 {
+			if backoff.GetAttempt() != 1 || backoff.LastAttemptFailure == nil || backoff.NextAttemptScheduleTime == nil ||
+				backoff.LastAttemptCompleteTime.AsTime().Before(closeEvent.EventTime.AsTime()) ||
+				!backoff.NextAttemptScheduleTime.AsTime().After(backoff.LastAttemptCompleteTime.AsTime()) ||
+				delivered.LastAttemptCompleteTime.AsTime().Before(backoff.NextAttemptScheduleTime.AsTime()) ||
+				backoff.RequestId != delivered.RequestId || !proto.Equal(backoff.Callback, delivered.Callback) {
+				return fmt.Errorf("invalid callback recovery for %s, first attempt %d", terminal, backoff.GetAttempt())
+			}
+			fmt.Printf("scheduler callback recovered run=%s delivered=%v\n", terminal, delivered.LastAttemptCompleteTime.AsTime())
 		}
 		fmt.Printf("retry success run=%s closed=%s deadline=%s\n", terminal, closeEvent.EventTime.AsTime(), deadline)
 	}
@@ -378,7 +403,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	if err := checkResult(); err != nil {
 		return err
 	}
-	if err := verifySuccess(cb, 1); err != nil {
+	if err := verifySuccess(cb, attempts); err != nil {
 		return err
 	}
 	if success != nil && !proto.Equal(cb, delivered) {
