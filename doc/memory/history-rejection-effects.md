@@ -34,4 +34,14 @@ nodes only by tree IDs matching current execution-table run IDs. It does not
 scan orphan trees, `history_tree` metadata, visibility or task tables, or
 observe writes later rolled back. The checks are snapshots, not a write log.
 
-Actions `52189582698`, job `161385878925`, at `2362c0f5e` pending relay.
+## Paired result
+
+Actions `52189582698`, job `161385878925`, artifact `18008906038`, passed
+`history_rejection_effects` at `2362c0f5e5a40cf913eba20fd3ec20fe9935162a`
+on pinned Go and Rust History with Go peers. Each owner passed all six
+per-request gates: missing service, missing operation and synchronous cancel
+for `CancelNexusOperation`; `Complete` with malformed input, empty method
+and `missing.method` on an absent workflow for `InvokeStateMachineMethod`.
+All returned nil replies and exact Unknown statuses with zero details. After
+each call the reloaded control state and selected SQL snapshot were unchanged.
+This strengthens negative coverage only; neither RPC gains success credit.
