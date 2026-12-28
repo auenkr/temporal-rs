@@ -103,3 +103,13 @@ Scope is graceful backlog-manager replacement within each implementation. No ser
 The collector checked that only ID 1 remained locally after the first completion of ID 2. Both replacement readers loaded IDs 1 and 2 in order and scanned the previous lease through 100000 before finishing either task. Both replayed protobufs matched the original PostgreSQL records. Acknowledging ID 1 alone advanced the persisted prefix to 1. Acknowledging the replayed ID 2 let the reader advance across the unused tail of the allocation. Both rows were gone before the replacement stopped. No forced deletion or metadata writes were used. The existing interop harness syncs acknowledgements every 200 ms and uses the regular deletion settings.
 
 Scope is a graceful handoff of a classic workflow backlog with a collecting test host. The test explicitly selects ID 2 first. It does not measure the likelihood of that selection, public delivery, standalone activity behavior, abrupt process loss or the cause of the earlier partition 3 incident. No production code, routing changes or public polls were involved.
+
+### Abrupt PostgreSQL FIFO handoff after finishing ID 2
+
+[Actions 52197186527, job 161410293376](https://github.com/auenkr/temporal-rs/actions/runs/52197186527/job/161410293376) passed on `161a609aa74ca8ef59f25d7a208387ca0a42ce8a` with pinned Go `6f1263af4e13f70502187053004d4680d582e043`. The crash branch selects only `TestPostgresFIFOCrashGap`. The parent recorded both original PostgreSQL protobufs before allowing the first owner to finish ID 2. Each isolated test owner verified only ID 1 remained locally with ack 0. The parent confirmed SIGKILL via the owner's OS wait status before checking SQL or starting the replacement. Neither first owner ran Stop.
+
+Go → Rust and Rust → Go matched at all six checkpoints above, replacing the first stop with process death. Lease 1 retained both rows and both watermarks at 0. Lease 2 loaded both original tasks in order. Finishing ID 1 moved both watermarks to 1 with two rows still present. Finishing ID 2 advanced through the unused range to 100000 and cleared both rows before replacement shutdown. The final read agreed. A local out-of-order finish did not survive as a durable skip in either direction.
+
+This covers one controlled crash point per direction on the synthetic classic workflow backlog. PostgreSQL and the test parent stayed alive. No public polling, service process termination, production changes or inference about the partition 3 incident.
+
+On M2 the manual PostgreSQL FIFO gap workflow defaults to graceful handoff. Enable `crash` for the isolated SIGKILL cases only. The cited runs cover the source branches.

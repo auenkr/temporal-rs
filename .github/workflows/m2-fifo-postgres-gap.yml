@@ -1,6 +1,11 @@
 name: PostgreSQL FIFO gap handoff
 on:
   workflow_dispatch:
+    inputs:
+      crash:
+        description: Kill the isolated first owner after it finishes ID 2
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -27,6 +32,7 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           docker compose up --detach --wait postgresql
           testfile=rust/crates/temporal-matching/reference/backlog_interop_test.go
+          sed -i '/^import ($/a\ "syscall"' "$testfile"
           sed -i '/^type rustResponse struct {$/a\ gapState' "$testfile"
           cat evals/scripts/fifo-postgres-gap.go.inc >> "$testfile"
           gofmt -w "$testfile"
@@ -45,8 +51,14 @@ jobs:
         working-directory: go
         run: |
           set -euo pipefail
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 10m -v -overlay "$RUNNER_TEMP/overlay.json" -run '^TestPostgresFIFOGap$' ./service/matching | tee "$RUNNER_TEMP/gap.log"
+          selector=TestPostgresFIFOGap
+          if [[ "${{ inputs.crash }}" == true ]]; then selector=TestPostgresFIFOCrashGap; fi
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 10m -v -overlay "$RUNNER_TEMP/overlay.json" -run "^${selector}$" ./service/matching | tee "$RUNNER_TEMP/gap.log"
           for pair in go-rust rust-go; do
+            if [[ $selector == TestPostgresFIFOCrashGap ]]; then
+              grep -Fq "SIGKILL confirmed $pair" "$RUNNER_TEMP/gap.log"
+              grep -Fq "GAP $pair phase=killed-after-2" "$RUNNER_TEMP/gap.log"
+            fi
             grep -E "GAP $pair phase=" "$RUNNER_TEMP/gap.log" | sed 's/.* phase=/phase=/' > "$RUNNER_TEMP/$pair.trace"
             test "$(wc -l < "$RUNNER_TEMP/$pair.trace")" = 6
           done
