@@ -1,5 +1,7 @@
 name: History standalone schedule-to-start
 on:
+  push:
+    branches: [wip/m2-pickup-expiry-downtime]
   workflow_dispatch:
     inputs:
       overdue:
@@ -13,4 +15,4 @@ jobs:
     with:
       schedule_to_start: true
       timeout_takeover: true
-      pickup_overdue: ${{ inputs.overdue }}
+      pickup_overdue: ${{ github.event_name == 'push' || inputs.overdue }}
