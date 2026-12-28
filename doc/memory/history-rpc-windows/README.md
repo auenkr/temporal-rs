@@ -11,7 +11,7 @@ multi-service eval configuration, as in the earlier capture suite.
 
 ## Strict reports
 
-Each TSV preserves the five columns of the Actions methods.tsv for its own
+Each TSV uses LF line endings and preserves the five columns of the Actions methods.tsv for its own
 revision. The linked checker runs retain the corresponding evidence.json.
 Counts require matching OK signatures. They do not certify payload equality,
 all request variants, or a specific Rust owner across an entire handoff.
@@ -89,3 +89,18 @@ CompleteNexusOperationChasm, ImportWorkflowExecution, ReapplyEvents,
 ReplicateEventsV2, ReplicateWorkflowState and StreamWorkflowReplicationMessages.
 The independent checks above used the original frozen SHA. Do not combine
 them with this instrumented report to claim 77 same-revision successes.
+
+## Landing decision
+
+[Full CI 52222541464](https://github.com/auenkr/temporal-rs/actions/runs/52222541464)
+passed on `be268a7e4`, including the workspace check, default PostgreSQL
+service swaps and eight isolated Worker controls. The optional timing audit,
+Matching acceptance and Matching coverage jobs were skipped. They do not
+account for the production gaps listed above. No failed required job remains
+in this recorded set. Full endpoint interchangeability remains unverified.
+
+Separate follow-up `d1f285999` passed seven focused operator, poll, delete
+and reuse comparisons in 52229808911. It retains one missing-execution helper
+in Describe and the shared worker/operator mutation path. It does not change
+the frozen results. Do not include follow-up production changes in the
+frozen evidence without a new verification revision.
