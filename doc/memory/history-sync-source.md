@@ -116,3 +116,12 @@ isolated Worker controls. Dedicated Matching and timing jobs were skipped.
 Actions Evals 52138938953 passed `scenario=nexus_cancel_swap iterations=1` at c2a2ff4f428dd36dd464776ff50ad448a52aa1ed, based on f969bd07a. Go to Go, Rust to Go, Rust to Rust and Go to Rust all reached database versions 3 → 5 → 6 → 7 and transitions 2 → 4 → 5 → 6 for started, worker acknowledgment, same-ID replay on a new PID, and canceled completion. Before replacement the cancellation child was SUCCEEDED with one attempt and the operation STARTED. Replay updated only root and cancellation metadata with unchanged payloads. A dedicated three-second Frontend queue poll observed no redispatch. Both replacement owners returned the exact canceled failure on PollNexusOperation by explicit and current run. Duplicate completion was rejected. Fresh Go History described one successful cancellation attempt and the same outcome through both lookups, with identical final SQL. This covers acknowledged replay, not a lost response or an unbounded delivery guarantee.
 
 Runs 52131501823 and 52134204566 failed the SDK idle-poll error check. The final probe uses raw gRPC with retries disabled and requires locally triggered cancellation after the full window. Run 52137050593 exposed an independent gap after Rust to Rust completion. Rust History DescribeNexusOperation returned Unimplemented. The passing fixture uses direct Poll on both owners and Describe on a separate Go reload. It does not claim Rust Describe support. HistoryService.CancelNexusOperation rejection remains in the separate direct trace fixture.
+
+### M2 combined cancellation replay
+
+[Actions 52251671885](https://github.com/auenkr/temporal-rs/actions/runs/52251671885/job/161584167969)
+passed at `f45e977a4` with one iteration of `nexus_cancel_swap`. All four
+History pairs showed a new PID, DB 3 → 5 → 6 → 7, transitions 2 → 4 → 5 → 6
+and one cancellation attempt. Each replacement returned the canceled outcome
+on Poll. Fresh Go History supplied Describe. Rust Describe remains outside
+this comparison. The existing system cancellation rejection path is unchanged.

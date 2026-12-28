@@ -735,22 +735,6 @@ the blocked takeover. The successful races required one OK and one
 AlreadyExists. Clients followed redirects explicitly. This run does not
 exercise automatic routing or a network partition.
 
-## M2 queue for valid-first overlap
-
-Queued once on the combined import stack. The lock takeover from
-`8887e78b2` is present. The sequential validation base through `dd9e3bd7b`
-is missing. Reconcile its fixture `149040cdf` and validation changes
-`6f1aa75f9`, `dc789c788` separately before taking `81c79fe8c` and notes
-`177f90531`. Preserve the existing lease recheck, multi-host transfers,
-natural rollback and concurrent final-token assertions. The race itself
-changes only the fixture and workflow. It extends INTERRUPTED_IMPORT.
-
-[Source run 52138793222](https://github.com/auenkr/temporal-rs/actions/runs/52138793222)
-passed all four pairs at `81c79fe8c`. One owner received the valid suffix
-first and rejected the same-version overlap. Go and Rust differed in
-response timing. Preserve the exact error and durable checks without
-requiring reply order. Combined verification remains pending.
-
 ## Overlap and ordering on a staged continuation
 
 Branch `wip/m2-import-batch-order` builds on `8887e78b2`. The interrupted
@@ -821,3 +805,22 @@ was available at the blocked-prefix check. Rust's arrived about 1.94 seconds
 later. This asserts overlapping RPCs and exact outcomes without imposing a
 response order or latency guarantee. Only valid-first, same-version requests
 on one History owner are covered. No routing or mixed-version changes.
+
+## Combined staged overlap and multi-host verification
+
+The receiver at `f5508a7fd` lacked staged validation. Commit `1da8ef916`
+integrated it through `dc789c788`. The only remaining difference in the
+import engine from that source was the current-owner lease recheck. The
+overlap fixture reuses the multi-host outbound payload observer.
+
+[Actions 52251641228](https://github.com/auenkr/temporal-rs/actions/runs/52251641228)
+at `f45e977a4` ran the combined fixture once per pair. Go→Go 161584060378,
+Go→Rust 161584060844, Rust→Go 161584060668 and Rust→Rust 161584060715
+all passed the import tests and logged durable nodes 1,3,4,5, record
+version 2 and next event ID 6. The overlap case is valid-first, same-version,
+single-owner and imposes no latency constraint. The multi-host transfers
+are separate controls. The workflow concluded failure because the final
+Go→Go package formatting step flagged the standalone promotion guard.
+[The isolated formatting recheck](https://github.com/auenkr/temporal-rs/actions/runs/52254240296)
+passed at `414afe0e4` after whitespace-only Rust changes. The comparison
+matrix was not repeated.
