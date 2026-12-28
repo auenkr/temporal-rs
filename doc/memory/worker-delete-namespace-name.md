@@ -21,3 +21,19 @@ M7 can bind `RENAME_NAMESPACE` locally to `rename_namespace(&metadata_manager, e
 Bind `MARK_NAMESPACE_DELETED` as a local activity with one string input after validation and before name generation. Await `mark_namespace_deleted(&metadata_manager, name)`, return no success payload and preserve ServiceError. Each invocation scopes the caller name across GetMetadata, GetNamespace by name and UpdateNamespace. The update uses the table version sampled before the read, even when the row's own version is different. Registered, deprecated and already deleted records all receive a Deleted write, preserving the global flag, ID, name, owner, config version and failover version. Metadata, read and write failures stop at the failing call. A subsequent invocation reads a fresh version.
 
 All traces used mock metadata and synthetic details. The real manager adapter compiled but was never invoked. For a malformed row without namespace info Rust returns Internal defensively. Go assumes info exists and the production Rust manager validates it during reads. No shared registration, SDK execution or durable mutation was tested.
+
+## Validated workflow sequence for M7
+
+On top of `74f15e11c`, pick `2771541cc60eb40009ce931de402c233ff1c9248` and `620335d996b697ec0a4a3e03eeeb355b616a137c` in order. [First comparison](https://github.com/auenkr/temporal-rs/actions/runs/52222374154/job/161491081581) and [final comparison](https://github.com/auenkr/temporal-rs/actions/runs/52222790163/job/161492400017) passed. The latter checks committed formatting and independent Rust order and result assertions as well as the cross-language traces.
+
+Call `temporal_worker::delete_namespace::workflow::mark_and_rename(&ctx, id, name).await` only inside the workflow after validating exactly one input selector, resolving both current values, excluding the system namespace, checking versioned cluster eligibility and passing protected namespace and Nexus endpoint validation. The helper assumes these checks have passed. Never expose it as a standalone deletion entry point.
+
+1. Execute MarkNamespaceDeletedActivity with the current name and wait for unit success.
+2. Execute GenerateDeletedNamespaceNameActivity with ID and current name. Decode its single JSON string.
+3. Execute RenameNamespaceActivity with ID, current name and that exact generated string. Wait for unit success.
+
+Each call uses a 30 s start-to-close timeout, 300 s schedule-to-close timeout and retry intervals starting at 1 s and capped at 10 s. The first terminal activity error returns through temporal_workflow::Error. A decode failure becomes an application error. On success the JSON result contains DeletedNamespaceID and DeletedNamespace. The caller may then start the reclamation child. The helper exposes no partial result on failure, although Go populates intermediate fields locally. M7 owns the bindings and shared registration. No workflow is enabled by this change.
+
+The runner extracted steps 2 and 3 from pinned Go workflow.go into a fixture with fixed resolved values. Both runtimes invoked the actual three activity implementations against mock metadata. Ordered calls, arguments, mock lookups and writes, terminal status and successful outputs matched for ordinary success, first-candidate collision and one terminal failure per step. Collision selected test-deleted-abcde1. Mark failure skipped selection and rename. Selection failure skipped rename. Rename failure produced no success result. Fixtures converted injected errors to non-retryable errors to isolate the sequence.
+
+Rust generated one synthetic history per case from the workflow task commands. Both Rust and the Go SDK replayed all five without activity bindings. These are Rust-produced markers in an isolated history, with no production history, full parent replay, retry timing, validation, child start, shared registration or live metadata operations covered. The same job also passed all 26 individual activity cases.
