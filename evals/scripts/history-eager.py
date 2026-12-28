@@ -3,10 +3,13 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
+focused = expected.copy()
+persisted = {}
 controls = ["eager-optout", "eager-disabled", "eager-denied", "eager-malformed", "eager-error", "eager-paused"]
 expected.update(controls)
 expected["eager-mixed"] = 3
@@ -152,3 +155,29 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     for name in partial:
         assert logs.count('eager partial deployment grant ' + name) == 1, name
     print(side, "verified twenty inline grants, twenty-one fallback starts, two pre-start cancellations, forty-one completions and two legacy cross-queue rejections")
+
+    # Join only the original six single-activity runs. Mixed and canceled
+    # schedules have different terminal conditions and retain their own gates.
+    inline = [key for key in grants if key[0] in focused]
+    assert Counter(key[0] for key in inline) == focused
+    assert len({key[1] for key in inline}) == sum(focused.values())
+    keys = [dict(Scenario=name, Run=run_id, Activity=activity, Scheduled=event, Route='inline')
+            for name, run_id, activity, event in inline]
+    rows = json.loads(subprocess.check_output(
+        ['go', 'run', './scripts/testdata/eager_history.go', 'temporal_' + label],
+        input=json.dumps(keys), text=True))
+    assert Counter((r['Scenario'], r['Run'], r['Activity'], r['Scheduled']) for r in rows) == Counter(inline)
+    for row in rows:
+        ids = (row['Scheduled'], row['Started'], row['Completed'], row['Next'])
+        assert ids == ((11, 12, 13, 18) if row['Scenario'] == 'cancellation' else (5, 6, 7, 12)), row
+    persisted[side] = rows
+    print(side, 'persisted activity events', rows)
+
+
+def event_ids(rows):
+    return Counter((r['Scenario'], r['Activity'], r['Scheduled'], r['Started'], r['Completed'], r['Next'])
+                   for r in rows)
+
+
+(results / 'history-peers' / 'activity-events.json').write_text(json.dumps(persisted, indent=2) + '\n')
+assert event_ids(persisted['go']) == event_ids(persisted['rust']), persisted
