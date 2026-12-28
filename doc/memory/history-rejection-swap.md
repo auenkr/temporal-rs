@@ -29,4 +29,23 @@ namespace, workflow, run and scheduled event 2. It then polls and completes
 that task without commands, leaving the workflow open. Only then freeze the
 comparison baseline. Neither subsequent ownership change permits any counter
 adjustment. A replay in setup is diagnostic, not required for a pass.
-Corrected Actions evidence pending.
+
+## Verified result
+
+Actions `52195104232` at `7182decea6a1bf31b46eda49b8f5e2fdf479bd00`
+passed job `161403625306`, artifact `18010820711`. Both independent restart
+controls logged `additional=false` then `additional=true` for `source=tasks
+operation=INSERT scheduled=2 task=1`, followed by `rejections=0 extraMatching=1
+seedCompleted=true`. This reproduces one extra Matching insert for the same
+unstarted workflow task without either rejection RPC. It explains the earlier
+count change without claiming the original count-only trace identified a row.
+
+After setup, Go→Go→Go and Rust→Go→Rust each passed six cases at phases 0, 1
+and 2 (36 rejection calls total). Both RPCs retained exact Unknown messages,
+empty status details and nil replies. Reloaded mutable state stayed equal
+within each phase. The selected SQL rows and monitored queue/visibility
+counts stayed unchanged across the measured replacements, requests and
+delayed checks. These remain negative controls only.
+
+M2: after `3b2a2da54`, pick `97240f407` and `7182decea` together, then this
+evidence note. The first pick alone retains the unpolled seed confounder.
