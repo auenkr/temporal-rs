@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      pickup_return:
+        type: boolean
+        default: false
       pickup_before_deadline:
         type: boolean
         default: false
@@ -55,6 +58,7 @@ jobs:
       TIMEOUT_KIND: ${{ matrix.kind }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
       PICKUP_BEFORE_DEADLINE: ${{ inputs.pickup_before_deadline }}
+      PICKUP_RETURN: ${{ inputs.pickup_return }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -133,5 +137,10 @@ jobs:
       - if: inputs.pickup_before_deadline
         run: |
           test "$(grep -Fxc 'pickup-before-deadline attempt=1 original-wake=observed state=Started token=completed' results/retry.trace)" = 1
+      - if: inputs.pickup_return
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "pickup-return=$to->$from original-wake=observed transitions=unchanged" results/retry.trace)" = 1
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true
