@@ -44,6 +44,9 @@ jobs:
       - name: Replay the same histories in pinned Go
         working-directory: go
         run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestReclaimReplay$' ./service/worker/deletenamespace/reclaimresources
+      - name: Check reclamation runtime and command harness
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-worker --lib --test reclaim_child -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
