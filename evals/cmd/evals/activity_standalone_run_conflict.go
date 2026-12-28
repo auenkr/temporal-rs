@@ -13,7 +13,9 @@ import (
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
@@ -295,7 +297,7 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 // Both real starts come from the same promoted Go shard. The relay observes
 // unmodified frames and the previous run is closed on both cells before reuse.
 func runningClockCase(boundary string) bool {
-	return boundary == "running" || boundary == "late" || strings.HasPrefix(boundary, "running-")
+	return boundary == "running" || strings.HasPrefix(boundary, "late") || strings.HasPrefix(boundary, "running-")
 }
 
 func activityRunClock(ctx context.Context, source, target *restoreCluster, name, ns string, held *failoverActivity) error {
@@ -349,6 +351,22 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			path := ""
 			status := enums.ACTIVITY_EXECUTION_STATUS_RUNNING
 			if count == 2 {
+				if boundary == "late-cancel" && round == 1 {
+					_, err := source.workflow.RequestCancelActivityExecution(ctx, &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Identity: "requester", Reason: "late"})
+					if err != nil {
+						return err
+					}
+					if _, err := fork.next(ctx, run, 2, 2, ""); err != nil {
+						return err
+					}
+					if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
+						return err
+					}
+					previous[target], err = standaloneRows(ctx, "global_"+target.name, uuid.MustParse(run))
+					if err != nil || !strings.HasSuffix(previous[target], "\n3\n") {
+						return fmt.Errorf("cancel request not stored: %v", err)
+					}
+				}
 				if runningClockCase(boundary) && round == 1 {
 					if fork.firstStart == nil {
 						return fmt.Errorf("missing first start")
@@ -357,16 +375,31 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 				}
 				path = "Outcome"
 				status = enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
-				if _, err := source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Result: result}); err != nil {
+				switch boundary {
+				case "late-failure":
+					status = enums.ACTIVITY_EXECUTION_STATUS_FAILED
+					failed := &failure.Failure{Message: "terminal-" + run, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{NonRetryable: true, Type: "Late", Details: result}}}
+					_, err = source.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Failure: failed})
+				case "late-cancel":
+					status = enums.ACTIVITY_EXECUTION_STATUS_CANCELED
+					_, err = source.workflow.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Details: result})
+				default:
+					_, err = source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Result: result})
+				}
+				if err != nil {
 					return err
 				}
 			}
-			node, err := fork.next(ctx, run, 2, count, path)
+			transition := count
+			if boundary == "late-cancel" && count == 2 {
+				transition = 3
+			}
+			node, err := fork.next(ctx, run, 2, transition, path)
 			if err != nil {
 				return err
 			}
 			value, err := clock(source, run)
-			fmt.Printf("clock run=%s round=%d version=2 transition=%d clock=%d prior=%d\n", run, round, count, value, previousClock)
+			fmt.Printf("clock run=%s round=%d version=2 transition=%d clock=%d prior=%d\n", run, round, transition, value, previousClock)
 			if err != nil || value <= previousClock {
 				return fmt.Errorf("expected newer clock: %v", err)
 			}
@@ -378,7 +411,7 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 				firstClock = value
 			}
 			if round == 2 && (boundary == "equal" || boundary == "older" || runningClockCase(boundary)) {
-				if boundary != "running" && boundary != "late" {
+				if boundary != "running" && !strings.HasPrefix(boundary, "late") {
 					want := previousClock
 					if strings.HasSuffix(boundary, "older") {
 						want--
@@ -387,7 +420,7 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 						return fmt.Errorf("injected clock got %d want %d: %v", got, want, err)
 					}
 				}
-				if boundary == "late" {
+				if strings.HasPrefix(boundary, "late") {
 					if err := clockDecision(ctx, target, ns, id, first, run, previous[target], "running"); err != nil {
 						return err
 					}
@@ -412,7 +445,7 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 				}
 				for _, explicit := range []string{"", run} {
 					d, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: explicit, IncludeOutcome: true})
-					if err != nil || d.GetInfo().GetRunId() != run || d.GetInfo().GetStatus() != status || (count == 2 && !proto.Equal(d.GetOutcome().GetResult(), result)) {
+					if err != nil || d.GetInfo().GetRunId() != run || d.GetInfo().GetStatus() != status || (count == 2 && !clockTerminalMatches(boundary, d, result)) {
 						return fmt.Errorf("clock describe %s %s: %v %v", cell.name, explicit, d, err)
 					}
 				}
@@ -488,7 +521,11 @@ func clockDecision(ctx context.Context, target *restoreCluster, ns, id, first, r
 					return fmt.Errorf("running predecessor changed")
 				}
 			} else if boundary == "running" {
-				if !strings.HasSuffix(previous, "\n2\n") || rows != strings.TrimSuffix(previous, "2\n")+"3\n" {
+				priorVersion := "2"
+				if os.Getenv("CLOCK_BOUNDARY") == "late-cancel" {
+					priorVersion, wantVersion = "3", "4"
+				}
+				if !strings.HasSuffix(previous, "\n"+priorVersion+"\n") || rows != strings.TrimSuffix(previous, priorVersion+"\n")+wantVersion+"\n" {
 					return fmt.Errorf("displaced running predecessor nodes changed")
 				}
 			} else {
@@ -512,6 +549,35 @@ func lateClockClose(ctx context.Context, source, target *restoreCluster, name, n
 	if fork.firstClose == nil || fork.firstClose.GetSyncVersionedTransitionTaskAttributes().GetRunId() != first {
 		return fmt.Errorf("missing predecessor completion")
 	}
+	boundary := os.Getenv("CLOCK_BOUNDARY")
+	closeWinner := func() error {
+		if _, err := source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: token, Result: result}); err != nil {
+			return err
+		}
+		if _, err := fork.next(ctx, run, 2, 2, "Outcome"); err != nil {
+			return err
+		}
+		return waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{})
+	}
+	if boundary == "late-closed" {
+		if err := closeWinner(); err != nil {
+			return err
+		}
+		if err := checkClockWinner(ctx, target, name, id, run, result, true); err != nil {
+			return err
+		}
+	}
+	if boundary == "late-snapshot" {
+		a := fork.firstClose.GetSyncVersionedTransitionTaskAttributes()
+		resp, err := admin.NewAdminServiceClient(source.conn).SyncWorkflowState(ctx, &admin.SyncWorkflowStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: id, RunId: first}, TargetClusterId: 1, ArchetypeId: a.ArchetypeId})
+		art := resp.GetVersionedTransitionArtifact()
+		state := art.GetSyncWorkflowStateSnapshotAttributes().GetState()
+		if err != nil || state.GetExecutionState().GetRunId() != first || !proto.Equal(state.GetChasmNodes()["Outcome"], outcome) {
+			return fmt.Errorf("expected full displaced snapshot: %v mutation=%t", err, art.GetSyncWorkflowStateMutationAttributes() != nil)
+		}
+		a.VersionedTransitionArtifact = art
+		fmt.Printf("late snapshot run=%s nodes=%d\n", first, len(state.GetChasmNodes()))
+	}
 	before, err := activityOwner(ctx, target, ns, id)
 	if err != nil {
 		return err
@@ -522,13 +588,19 @@ func lateClockClose(ctx context.Context, source, target *restoreCluster, name, n
 	}
 	fork.clock.Store(&clockOverride{id: id, prior: fork.firstClose})
 	defer fork.clock.Store(nil)
-	if _, err := source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: token, Result: result}); err != nil {
-		return err
-	}
-	if _, err := fork.next(ctx, run, 2, 2, "Outcome"); err != nil {
-		return err
-	}
-	if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
+	if boundary == "late-closed" {
+		// A third source run supplies a slot on the same shard after both closes.
+		s, err := source.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{Namespace: name, ActivityId: id, Identity: worker, RequestId: uuid.NewString(), ActivityType: &common.ActivityType{Name: "clock-slot"}, TaskQueue: &tq.TaskQueue{Name: "clock-slot"}, StartToCloseTimeout: durationpb.New(time.Minute), RequestEagerExecution: true, IdReusePolicy: enums.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE})
+		if err != nil || s.GetRunId() == first || s.GetRunId() == run || s.GetRunId() == "" {
+			return fmt.Errorf("late slot: %v", err)
+		}
+		if _, err := fork.next(ctx, s.RunId, 2, 1, ""); err != nil {
+			return err
+		}
+		if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
+			return err
+		}
+	} else if err := closeWinner(); err != nil {
 		return err
 	}
 	after, err := activityOwner(ctx, target, ns, id)
@@ -540,19 +612,49 @@ func lateClockClose(ctx context.Context, source, target *restoreCluster, name, n
 		return fmt.Errorf("late winner changed: %v", err)
 	}
 	old, err := standaloneRows(ctx, "global_"+target.name, uuid.MustParse(first))
-	if err != nil || !strings.HasSuffix(old, "\n4\n") || checkOutboundRow(old, "Outcome", outcome) != nil {
+	record := "4"
+	if boundary == "late-cancel" {
+		record = "5"
+	}
+	if err != nil || !strings.HasSuffix(old, "\n"+record+"\n") || checkOutboundRow(old, "Outcome", outcome) != nil {
 		return fmt.Errorf("late outcome mismatch record=%q: %v", old[strings.LastIndex(strings.TrimSpace(old), "\n")+1:], err)
 	}
-	for _, key := range []string{first, run, ""} {
+	d, err := target.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: first, IncludeOutcome: true})
+	want := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(first)}}}
+	if err != nil || d.GetInfo().GetRunId() != first || !clockTerminalMatches(boundary, d, want) {
+		return fmt.Errorf("late predecessor result %v: %v", d, err)
+	}
+	fmt.Printf("late close boundary=%s status=%v record=%s unchanged successor=%s\n", boundary, d.GetInfo().GetStatus(), record, after)
+	return checkClockWinner(ctx, target, name, id, run, result, boundary == "late-closed")
+}
+
+func clockTerminalMatches(boundary string, d *wf.DescribeActivityExecutionResponse, payload *common.Payloads) bool {
+	o := d.GetOutcome()
+	status := d.GetInfo().GetStatus()
+	switch boundary {
+	case "late-failure":
+		want := &failure.Failure{Message: "terminal-" + d.GetInfo().GetRunId(), FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{NonRetryable: true, Type: "Late", Details: payload}}}
+		return status == enums.ACTIVITY_EXECUTION_STATUS_FAILED && proto.Equal(o.GetFailure(), want)
+	case "late-cancel":
+		want := &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Details: payload, Identity: "requester"}}}
+		return status == enums.ACTIVITY_EXECUTION_STATUS_CANCELED && proto.Equal(o.GetFailure(), want)
+	default:
+		return status == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED && proto.Equal(o.GetResult(), payload)
+	}
+}
+
+func checkClockWinner(ctx context.Context, target *restoreCluster, name, id, run string, result *common.Payloads, closed bool) error {
+	for _, key := range []string{run, ""} {
 		d, err := target.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: key, IncludeOutcome: true})
-		fmt.Printf("late close key=%s info=%v outcome=%v err=%v\n", key, d.GetInfo().GetStatus(), d.GetOutcome(), err)
-		if key == first {
-			want := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(first)}}}
-			if err != nil || d.GetInfo().GetRunId() != first || d.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(d.GetOutcome().GetResult(), want) {
-				return fmt.Errorf("late predecessor result: %v", err)
-			}
-		} else if err != nil || d.GetInfo().GetRunId() != run || d.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || d.GetOutcome() != nil {
+		if err != nil || d.GetInfo().GetRunId() != run {
 			return fmt.Errorf("late winner read: %v", err)
+		}
+		if closed {
+			if !clockTerminalMatches("late-closed", d, result) {
+				return fmt.Errorf("closed successor changed: %v", d)
+			}
+		} else if d.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || d.GetOutcome() != nil {
+			return fmt.Errorf("running successor changed: %v", d)
 		}
 	}
 	return nil

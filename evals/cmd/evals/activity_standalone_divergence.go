@@ -91,7 +91,13 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 		if prior := override.prior; prior != nil {
 			// Replay the first start, then deliver its held close in the successor close slot.
 			sameRun := prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() == a.GetRunId()
-			if vt.GetTransitionCount() != 2 || sameRun != (prior.GetVersionedTransition().GetTransitionCount() == 1) {
+			slot := int64(2)
+			if sameRun && os.Getenv("CLOCK_BOUNDARY") == "late-cancel" {
+				slot = 3
+			} else if !sameRun && os.Getenv("CLOCK_BOUNDARY") == "late-closed" {
+				slot = 1
+			}
+			if vt.GetTransitionCount() != slot || sameRun != (prior.GetVersionedTransition().GetTransitionCount() == 1) {
 				return fmt.Errorf("unexpected clock completion slot")
 			}
 			task.Attributes, task.VersionedTransition = prior.Attributes, prior.VersionedTransition
@@ -123,7 +129,7 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 		if runningClockCase(os.Getenv("CLOCK_BOUNDARY")) {
 			if count == 1 && g.firstStart == nil {
 				g.firstStart = task
-			} else if count == 2 && g.firstClose == nil {
+			} else if path == "Outcome" && g.firstClose == nil {
 				g.firstClose = task
 			}
 		}
