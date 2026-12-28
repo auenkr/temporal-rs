@@ -260,6 +260,10 @@ func directStandalone(ctx context.Context, env *Env, ns string, client operation
 	if err != nil {
 		return err
 	}
+	return checkCancelReplay(accepted, replayed)
+}
+
+func checkCancelReplay(accepted, replayed nexusSyncRow) error {
 	fmt.Printf("Nexus accepted replay version=%d->%d transitions=%d->%d\n", accepted.Version, replayed.Version, accepted.transition.TransitionCount, replayed.transition.TransitionCount)
 	if replayed.Version != accepted.Version+1 || replayed.transition.TransitionCount != accepted.transition.TransitionCount+1 || replayed.State != accepted.State {
 		return fmt.Errorf("expected one replay transition with unchanged execution state")
