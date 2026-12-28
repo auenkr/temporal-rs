@@ -1,0 +1,148 @@
+use async_trait::async_trait;
+use prost::Message;
+use std::{path::Path, sync::Arc};
+use temporal_proto::temporal::api::{
+    command::v1::command::Attributes as Command,
+    common::v1::WorkflowExecution,
+    history::v1::{History, HistoryEvent},
+    workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
+};
+use temporal_workflow::{
+    Completion, Heartbeat, HistoryPages, Responder, Run, WorkerOptions, WorkflowTask, replay,
+};
+struct Offline;
+
+#[async_trait]
+impl HistoryPages for Offline {
+    fn has_next(&self) -> bool {
+        false
+    }
+    async fn next(&mut self) -> Result<Vec<HistoryEvent>, String> {
+        panic!("no pages")
+    }
+    async fn restart(&mut self) -> Result<(), String> {
+        panic!("no restart")
+    }
+}
+
+#[async_trait]
+impl Responder for Offline {
+    async fn heartbeat(&self, _: RespondWorkflowTaskCompletedRequest) -> Result<Heartbeat, String> {
+        panic!("no server")
+    }
+}
+
+fn load<T: Message + Default>(path: &Path, name: &str) -> T {
+    T::decode(std::fs::read(path.join(name)).unwrap().as_slice()).unwrap()
+}
+use temporal_workflow::value;
+use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentWorkflowArgs;
+fn parent_registry(get:fn()->i64)->temporal_workflow::Registry{let mut r=temporal_workflow::Registry::new();temporal_worker::deployment::workflow::register(&mut r,get);r}
+
+#[tokio::test]
+#[ignore = "requires pinned deployment markers"]
+async fn pinned_parent() {
+    let root = std::env::var_os("DEPLOY_DIR").unwrap();
+    let dir = Path::new(&root);
+    for case in ["create","failed","duplicate","summary","force"] {
+        let hist: History = load(dir, &format!("{case}.pb"));
+        let exec = WorkflowExecution {
+            workflow_id: "execution-fixture".into(),
+            run_id: "11111111-2222-4333-8444-555555555555".into(),
+        };
+        replay(
+            Arc::new(parent_registry(|| {
+                panic!("revision must be recorded")
+            })),
+            "fixture",
+            exec,
+            hist,
+        )
+        .await
+        .unwrap();
+        println!("replayed {case}");
+        let turns = if matches!(case, "create" | "failed") { 3 } else { 2 };
+        for turn in 0..turns {
+            let key = format!("{case}-{turn}");
+            let response: PollWorkflowTaskQueueResponse = load(dir, &format!("{key}.task"));
+            let expected: RespondWorkflowTaskCompletedRequest = load(dir, &format!("{key}.go"));
+            let mut task = WorkflowTask {
+                response,
+                pages: Box::new(Offline),
+            };
+            let mut options = WorkerOptions::default();
+            options.supports_sdk_metadata = true;
+            options.namespace = "fixture".into();
+            let mut run = Run::new(Arc::new(parent_registry(||2)), Arc::new(options));
+            let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
+            else {
+                panic!("no completion")
+            };
+            // Match the Go workflow-only worker at the outbound RPC boundary.
+            let slots =
+                temporal_workflow::worker::eager::reserve(&mut reply.commands, "fixture", None);
+            assert!(slots.is_empty());
+            println!("{key}: {} commands", reply.commands.len());
+            std::fs::write(dir.join(format!("{key}.rust")), reply.encode_to_vec()).unwrap();
+assert_eq!(reply.messages.len(),expected.messages.len());
+for (x,y) in reply.messages.iter().zip(&expected.messages){assert_eq!(x.id,y.id);assert_eq!(x.protocol_instance_id,y.protocol_instance_id);if x.id=="u/complete" && case=="failed"{ compare_failure(x.body.as_ref().unwrap().value.as_ref(),y.body.as_ref().unwrap().value.as_ref()); }else{assert_eq!(x.body,y.body);}}
+            assert_eq!(reply.commands.len(), expected.commands.len());
+            for (a, b) in reply.commands.into_iter().zip(expected.commands) {
+                assert_eq!(a.command_type, b.command_type);
+                match (a.attributes.unwrap(), b.attributes.unwrap()) {
+                    (
+                        Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut a),
+                        Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut b),
+                    ) => {
+                        canonical_versions(&mut a.search_attributes);
+                        canonical_versions(&mut b.search_attributes);
+                        let x: WorkerDeploymentWorkflowArgs =
+                            value::to_message(value::first(a.input.take().as_ref())).unwrap();
+                        let y: WorkerDeploymentWorkflowArgs =
+                            value::to_message(value::first(b.input.take().as_ref())).unwrap();
+                        assert_eq!(x, y);
+                        assert_eq!(a, b);
+                    }
+                    (
+                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut a),
+                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut b),
+                    ) => {
+                        canonical_versions(&mut a.search_attributes);
+                        canonical_versions(&mut b.search_attributes);
+                        assert_eq!(a, b);
+                    }
+                    (a, b) => assert_eq!(a, b, "{key}"),
+                }
+            }
+        }
+    }
+}
+
+// Go places the new change first and iterates a map for the preceding changes.
+// Preserve the head, multiplicity, payload metadata and all other search fields.
+fn canonical_versions(
+    attributes: &mut Option<temporal_proto::temporal::api::common::v1::SearchAttributes>,
+) {
+    if let Some(payload) = attributes
+        .as_mut()
+        .and_then(|sa| sa.indexed_fields.get_mut("TemporalChangeVersion"))
+    {
+        let mut values: Vec<String> = value::from_json(Some(payload)).unwrap();
+        values[1..].sort();
+        payload.data = value::json(&values).data;
+    }
+}
+fn compare_failure(a:&[u8],b:&[u8]){
+use temporal_proto::temporal::api::update::v1::{Response,outcome};
+let failure=|bytes:&[u8]|{
+let r=Response::decode(bytes).unwrap();
+assert_eq!(r.meta.unwrap().update_id,"u");
+let Some(outcome::Value::Failure(f))=r.outcome.unwrap().value else {panic!("update must fail")};
+f
+};
+let a=failure(a);
+let b=failure(b);
+assert_eq!(a.message,b.message);
+assert_eq!(a.failure_info,b.failure_info);
+assert_eq!(a.cause,b.cause);
+}
