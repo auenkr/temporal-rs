@@ -97,7 +97,7 @@ func awaitWatcher(ctx context.Context, env *Env, wid, target string) error {
 	return fmt.Errorf("missing watcher of %s", target)
 }
 
-func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus) error {
+func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus, replacement string) error {
 	wid := "temporal-sys-scheduler:" + id
 	block := i.BufferedStarts[0]
 	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
@@ -287,7 +287,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 		fmt.Printf("backoff before replacement run=%s target=%s now=%s due=%s\n", terminal, heldRun, time.Now().UTC(), due)
-		if err := env.Cluster.SwapHistory(swapCtx, cluster.Go); err != nil {
+		if err := env.Cluster.SwapHistory(swapCtx, replacement); err != nil {
 			return err
 		}
 		if err := checkPending(); err != nil {
@@ -296,7 +296,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if !time.Now().Before(due) {
 			return fmt.Errorf("replacement missed callback deadline %s", due)
 		}
-		fmt.Printf("backoff preserved under Go now=%s due=%s\n", time.Now().UTC(), due)
+		fmt.Printf("backoff preserved under %s now=%s due=%s\n", replacement, time.Now().UTC(), due)
 	}
 	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)

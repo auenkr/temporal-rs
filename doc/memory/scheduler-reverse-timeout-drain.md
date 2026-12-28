@@ -239,3 +239,32 @@ receiver commit remain separate cases. No production changes.
 ### M2 combined verification
 
 [Actions 52323118478](https://github.com/auenkr/temporal-rs/actions/runs/52323118478) job 161822637226 passed at 0bc4136d8 on PostgreSQL, one iteration per lane. Use scheduler_to_workflow_drain with scheduler_retry_blocker, scheduler_callback_fault and scheduler_backoff_handback enabled, scheduler_timeout_blocker disabled and only History swapped. Go→Go preserved the retry due at 15:22:38.835 UTC across replacement at 15:22:20.110. Rust→Go preserved 15:24:56.753 across replacement at 15:24:40.731. Both retained the held first target and passed the second-attempt delivery and ordered start checks. This run covers a pre-send failure with Go taking ownership.
+
+## Rust receives a pending internal callback retry
+
+On `wip/m2-scheduler-backoff-rust` based on `b28131406`, take both scenario
+files and reusable `evals.yml` in `f7cc2be9321c9f329cbdb790bcb3c3d438f75350`.
+Omit the branch caller. Add `scheduler_backoff_rust: true` to the preceding
+handback configuration. Each source fixture runs the unchanged all-Go
+restart control before swapping the selected source to a fresh Rust process.
+The source is the owner of terminal workflow closure and the first failed
+attempt. Initial seeding and migration still use Go. No service changes.
+
+[Actions 52165187284](https://github.com/auenkr/temporal-rs/actions/runs/52165187284)
+passed on PostgreSQL with Go `6f1263af4` and one iteration per cell. Job
+161307097087 used Go as source and 161307097362 used Rust. Times below
+are UTC on December 27, 2026, truncated to milliseconds.
+
+| Source fixture | Replacement | Target one | Replacement checked | Original due | Delivered | Target two |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go control | Go → Go | 20:32:44.414 | 20:32:50.056 | 20:33:04.480 | 20:33:04.498 | 20:33:04.717 |
+| Go | Go → Rust | 20:35:03.165 | 20:35:08.855 | 20:35:25.221 | 20:35:25.245 | 20:35:25.519 |
+| Rust control | Go → Go | 20:29:29.016 | 20:29:34.636 | 20:29:53.592 | 20:29:53.607 | 20:29:53.804 |
+| Rust | Rust → Rust | 20:31:47.365 | 20:31:54.931 | 20:32:07.946 | 20:32:07.964 | 20:32:08.186 |
+
+All four preserved the failed callback, due time and invoker while the
+first target stayed open. Attempt two succeeded after the original deadline.
+The run-specific result and exactly two ordered starts remained intact past
+the unused workflow timeout. This covers replacement before the retry is
+due following a pre-send failure. It does not test a lost acknowledgment
+after receiver commit or a replacement that starts with an overdue timer.

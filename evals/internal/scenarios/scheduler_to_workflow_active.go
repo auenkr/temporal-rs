@@ -76,6 +76,16 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 		return err
 	}
 	req := &schedulerpb.MigrateToWorkflowRequest{NamespaceId: ns, ScheduleId: id}
+	replacement := cluster.Go
+	if source := os.Getenv("SCHEDULER_BACKOFF_SOURCE"); drain && source != "" && source != "default" {
+		if os.Getenv("SCHEDULER_BACKOFF_HANDBACK") != "true" || (source != cluster.Go && source != cluster.Rust) {
+			return fmt.Errorf("invalid scheduler backoff source %q", source)
+		}
+		// Keep the all-Go restart control in each fixture.
+		if owner == cluster.Rust {
+			owner, replacement = source, cluster.Rust
+		}
+	}
 	checkInput := func(legacyID string) error {
 		if current, err := legacyOwner(ctx, ns, blocker); err != nil || current != strings.ReplaceAll(running, "-", "") {
 			return fmt.Errorf("blocker changed %s %v", current, err)
@@ -178,7 +188,7 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 				if phase == 0 {
 					return awaitWatcher(ctx, env, wid, blocker)
 				}
-				return drainReverse(ctx, env, ns, id, legacy, old, closed, i, outcome)
+				return drainReverse(ctx, env, ns, id, legacy, old, closed, i, outcome, replacement)
 			}
 			return schedulerTargetCount(ctx, ns, id, 0)
 		}); err != nil {

@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_backoff_rust:
+        type: boolean
+        default: false
       scheduler_backoff_handback:
         type: boolean
         default: false
@@ -30,6 +33,10 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      scheduler_backoff_rust:
+        description: Replace Go and Rust sources with Rust during callback backoff (requires handback)
+        type: boolean
+        default: false
       scheduler_backoff_handback:
         description: Return History to Go during the first callback backoff (requires retry and callback fault)
         type: boolean
@@ -103,7 +110,7 @@ permissions:
 concurrency:
   # The workflow is CI when that has started the run, so runs by hand are independent of it.
   # Independent focused comparisons can share a frozen SHA without cancelling each other.
-  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}-{2}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault, inputs.scheduler_backoff_handback) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
+  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}-{2}-{3}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault, inputs.scheduler_backoff_handback, inputs.scheduler_backoff_rust) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -182,6 +189,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        backoff_source: ${{ fromJSON(inputs.scheduler_backoff_rust && '["go","rust"]' || '["default"]') }}
         store: ${{ fromJSON(inputs.scenario == 'build_sql' && '["postgres12","mysql8"]' || inputs.scenario == 'build_mysql' && '["mysql8"]' || '["postgres12"]') }}
         fixture: ${{ fromJSON(inputs.scenario == 'matching_combined' && '["matching_query","matching_replication","matching_polls","matching_hosts","matching_dispatch","matching_nexus","matching_force","matching_stream","matching_recovery","matching_poll_restart"]' || (inputs.scenario == 'build_mysql' || inputs.scenario == 'build_sql') && '["build_child","build_fair"]' || '["default"]') }}
     services:
@@ -212,6 +220,7 @@ jobs:
       SCHEDULER_RETRY_BLOCKER: ${{ inputs.scheduler_retry_blocker }}
       SCHEDULER_CALLBACK_FAULT: ${{ inputs.scheduler_callback_fault }}
       SCHEDULER_BACKOFF_HANDBACK: ${{ inputs.scheduler_backoff_handback }}
+      SCHEDULER_BACKOFF_SOURCE: ${{ matrix.backoff_source }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -261,10 +270,11 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Fail the first retry-success callback in disposable server sources
-        if: inputs.scheduler_callback_fault || inputs.scheduler_backoff_handback
+        if: inputs.scheduler_callback_fault || inputs.scheduler_backoff_handback || inputs.scheduler_backoff_rust
         run: |
           test "$EVALS_SCENARIO" = scheduler_to_workflow_drain
           test "$SCHEDULER_CALLBACK_FAULT" = true
+          if [[ "$SCHEDULER_BACKOFF_SOURCE" != default ]]; then test "$SCHEDULER_BACKOFF_HANDBACK" = true; fi
           test "$SCHEDULER_RETRY_BLOCKER" = true
           test "$SCHEDULER_TIMEOUT_BLOCKER" != true
           python3 evals/scripts/scheduler-callback-fault.py
@@ -593,6 +603,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && !inputs.matching_trace
         with:
-          name: ${{ matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
+          name: ${{ inputs.scheduler_backoff_rust && format('evals-{0}-to-rust', matrix.backoff_source) || matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
           path: ${{ env.EVALS_SCENARIO == 'frontend_nexus' && 'results/frontend' || env.EVALS_SCENARIO == 'matching_nexus_hosts' && 'results/*.json' || 'results' }}
           if-no-files-found: error
