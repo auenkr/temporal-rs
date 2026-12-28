@@ -168,7 +168,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				if mode == "stop" {
 					attempt = 2
 					t.Logf("replacement prior failure %s %v", p.kind, a.LastFailure)
-					if f:=a.LastFailure; f.GetMessage()!="context canceled"||f.GetApplicationFailureInfo().GetType()!="Canceled"||f.GetApplicationFailureInfo().GetNonRetryable(){
+					if f := a.LastFailure; f.GetMessage() != "context canceled" || f.GetApplicationFailureInfo().GetType() != "Canceled" || f.GetApplicationFailureInfo().GetNonRetryable() {
 						t.Fatalf("wrong retry cause %v", a.LastFailure)
 					}
 				}
@@ -240,7 +240,9 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			got = before
 		}
-		if mode!="sharded-ready" && len(got)!=3 {t.Fatalf("unexpected reads around interruption %v",got)}
+		if mode != "sharded-ready" && len(got) != 3 {
+			t.Fatalf("unexpected reads around interruption %v", got)
+		}
 		if mode == "sharded-ready" && len(got) != 8 {
 			t.Fatalf("expected seven polls %v", got)
 		}
