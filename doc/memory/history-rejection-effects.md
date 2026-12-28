@@ -65,4 +65,11 @@ positive; investigate any change before attributing it to an RPC. Task
 deletes are normal queue draining and excluded. Encodings without either
 literal UUID, DLQs, in-memory dispatch, external calls, rolled-back writes
 and work after the observation window are not covered. The two databases
-are sampled sequentially. Follow-up Actions result pending.
+are sampled sequentially.
+
+Actions `52192181418` at `a9da2a63c00a815e62daf76648bb8548919abf35`
+passed job `161394263148`, artifact `18008469515`. Both Go and Rust History
+passed the seed controls and all six original rejection gates. Neither owner
+showed additional matching task writes or namespace visibility mutations
+at any per-call sample or at the final two-second check. This is bounded
+negative evidence, not proof of global inactivity or a successful RPC.
