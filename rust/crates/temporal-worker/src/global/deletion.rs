@@ -1,6 +1,8 @@
 use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
+    resolution::{NamespaceReader, get_namespace_info},
+    validation::GET_INFO,
 };
 use temporal_persistence::manager::MetadataManager;
 use temporal_proto::temporal::api::common::v1::Payloads;
@@ -25,7 +27,31 @@ fn arguments<const COUNT: usize>(
     Ok(result)
 }
 
-pub(super) fn register(registry: &mut Registry, metadata: MetadataManager) {
+pub(super) struct Activities {
+    pub metadata: MetadataManager,
+    pub current_cluster: String,
+}
+
+async fn lookup_info(
+    reader: &dyn NamespaceReader,
+    cluster: &str,
+    local: bool,
+    input: Option<Payloads>,
+) -> Result<Option<Payloads>, Error> {
+    let [id, name] = arguments::<2>(local, input)?;
+    let info = get_namespace_info(reader, cluster, &id, &name).await?;
+    Ok(Some(value::single(value::json(&info))))
+}
+
+pub(super) fn register(registry: &mut Registry, activities: &Activities) {
+    let metadata = activities.metadata.clone();
+    let reader = metadata.clone();
+    let cluster = activities.current_cluster.clone();
+    registry.activity(GET_INFO, move |context, input| {
+        let reader = reader.clone();
+        let cluster = cluster.clone();
+        async move { lookup_info(&reader, &cluster, context.info.is_local, input).await }
+    });
     let mark = metadata.clone();
     registry.activity(MARK_NAMESPACE_DELETED, move |context, input| {
         let mark = mark.clone();
@@ -63,6 +89,60 @@ pub(super) fn register(registry: &mut Registry, metadata: MetadataManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temporal_common::error::ServiceError;
+    use temporal_persistence::types::GetNamespaceRequest;
+    use temporal_proto::temporal::server::api::persistence::v1::{NamespaceDetail, NamespaceInfo};
+
+    struct Reader;
+
+    #[async_trait::async_trait]
+    impl NamespaceReader for Reader {
+        async fn read(
+            &self,
+            request: &GetNamespaceRequest,
+        ) -> Result<Option<NamespaceDetail>, ServiceError> {
+            assert!(request.name.is_empty());
+            if request.id == "missing" {
+                return Err(ServiceError::namespace_not_found(&request.id));
+            }
+            assert_eq!(request.id, "id");
+            Ok(Some(NamespaceDetail {
+                info: Some(NamespaceInfo {
+                    id: request.id.clone(),
+                    name: "renamed".into(),
+                    ..Default::default()
+                }),
+                failover_version: 1,
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_preserves_resolution_and_error_cause() {
+        let input = |id: &str| {
+            Some(Payloads {
+                payloads: vec![value::json(id), value::json("")],
+            })
+        };
+        let remote = lookup_info(&Reader, "west", false, input("unexpected")).await;
+        assert!(remote.is_err());
+        let result = lookup_info(&Reader, "west", true, input("id"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.payloads.len(), 1);
+        let info: serde_json::Value = value::from_json(result.payloads.first()).unwrap();
+        assert_eq!(info["NamespaceID"], "id");
+        assert_eq!(info["Namespace"], "renamed");
+        assert_eq!(info["CurrentCluster"], "west");
+        assert_eq!(info["CanDeleteFromCurrentCluster"], false);
+        let error = lookup_info(&Reader, "west", true, input("missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.application_info().unwrap().r#type, "InvalidArgument");
+        assert!(error.failure().cause.is_some());
+    }
 
     #[test]
     fn local_only_ordered_strings() {

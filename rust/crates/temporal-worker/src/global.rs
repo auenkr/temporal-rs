@@ -41,7 +41,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
-    deletion_metadata: Option<temporal_persistence::manager::MetadataManager>,
+    deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
@@ -70,7 +70,7 @@ impl Global {
             metrics,
             dlq,
             forwarding,
-            deletion_metadata: None,
+            deletion: None,
             scanner: None,
             history_scan: None,
         })
@@ -79,8 +79,12 @@ impl Global {
     pub fn with_deletion_metadata(
         mut self,
         metadata: temporal_persistence::manager::MetadataManager,
+        current_cluster: &str,
     ) -> Self {
-        self.deletion_metadata = Some(metadata);
+        self.deletion = Some(deletion::Activities {
+            metadata,
+            current_cluster: current_cluster.to_owned(),
+        });
         self
     }
 
@@ -107,8 +111,8 @@ impl Global {
         let mut default = Registry::new();
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
-        if let Some(metadata) = &self.deletion_metadata {
-            deletion::register(&mut default, metadata.clone());
+        if let Some(activities) = &self.deletion {
+            deletion::register(&mut default, activities);
         }
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
         let mut activities = Registry::new();
