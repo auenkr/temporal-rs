@@ -50,7 +50,7 @@ on:
       history_case:
         description: Focused History comparison (enable global_restore except for shard_control)
         type: choice
-        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_divergence, activity_failback_closed_fork, activity_failback_run_conflict, activity_failback_closed_run_conflict, activity_failback_displaced]
+        options: [none, reset_replay, plain_close_gap, delayed_completion, delayed_markers, fork_control, shard_control, replication_poll, native_stream, native_standby, legacy_dlq, activity_failover, activity_stamp, activity_trace, activity_owner_trace, activity_propagation, activity_failback, activity_failback_outgoing, activity_failback_implicit, activity_failback_terminal, activity_failback_incremental, activity_failback_outbound, activity_failback_reconnect, activity_failback_predelivery, activity_failback_receiver_crash, activity_failback_divergence, activity_failback_closed_fork, activity_failback_run_conflict, activity_failback_closed_run_conflict, activity_failback_run_clock, activity_failback_displaced]
         default: none
       reset_mysql:
         description: Use MySQL 8 for the global reset interruption matrix
@@ -515,6 +515,10 @@ jobs:
                 export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' }}"
                 gofmt -d cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go
                 test -z "$(gofmt -l cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go)"
+              elif [[ '${{ inputs.history_case }}' == activity_failback_run_clock ]]; then
+                export FAILBACK_RUN_CLOCK=true FAILBACK_RUN_CONFLICT=true
+                gofmt -d cmd/evals/{activity_failback,activity_standalone_run_conflict}.go
+                test -z "$(gofmt -l cmd/evals/{activity_failback,activity_standalone_run_conflict}.go)"
               elif [[ '${{ inputs.history_case }}' == activity_failback_closed_run_conflict ]]; then
                 export FAILBACK_CLOSED_RUN=true FAILBACK_RUN_CONFLICT=true
               elif [[ '${{ inputs.history_case }}' == activity_failback_run_conflict ]]; then

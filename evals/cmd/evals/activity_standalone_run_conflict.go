@@ -291,3 +291,102 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 	}
 	return nil
 }
+
+// Both real starts come from the same promoted Go shard. The relay observes
+// unmodified frames and the previous run is closed on both cells before reuse.
+func activityRunClock(ctx context.Context, source, target *restoreCluster, name, ns string, held *failoverActivity) error {
+	id := "split-runs-clock-" + uuid.NewString()
+	worker := held.poll.Identity
+	fork := source.activityRelay.forkActivity
+	cells := []*restoreCluster{source, target}
+	clock := func(cell *restoreCluster, run string) (int64, error) {
+		key := uuid.MustParse(run)
+		query := fmt.Sprintf(`SELECT encode(data,'hex') FROM executions WHERE run_id=decode('%x','hex')`, key[:])
+		cmd := exec.CommandContext(ctx, "psql", "-XAtc", query, "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_"+cell.name)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return 0, fmt.Errorf("read execution: %s %w", out, err)
+		}
+		raw, err := hex.DecodeString(strings.TrimSpace(string(out)))
+		var info pb.WorkflowExecutionInfo
+		if err != nil || proto.Unmarshal(raw, &info) != nil || info.LastRunningClock <= 0 {
+			return 0, fmt.Errorf("missing clock cell=%s run=%s", cell.name, run)
+		}
+		return info.LastRunningClock, nil
+	}
+	var first string
+	var previousClock int64
+	previous := map[*restoreCluster]string{}
+	for round := 1; round <= 2; round++ {
+		s, err := source.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
+			Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: worker,
+			ActivityType: &common.ActivityType{Name: "run-clock"}, TaskQueue: held.poll.TaskQueue,
+			StartToCloseTimeout: durationpb.New(4 * time.Minute), RequestEagerExecution: true,
+			IdReusePolicy: enums.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		})
+		t := s.GetEagerActivityTask()
+		run := s.GetRunId()
+		if err != nil || run == "" || run == first || t.GetActivityRunId() != run || t.GetActivityId() != id || t.GetAttempt() != 1 || len(t.GetTaskToken()) == 0 {
+			return fmt.Errorf("clock start %d run=%s: %v", round, run, err)
+		}
+		result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(run)}}}
+		for count := int64(1); count <= 2; count++ {
+			path := ""
+			status := enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+			if count == 2 {
+				path = "Outcome"
+				status = enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
+				if _, err := source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Result: result}); err != nil {
+					return err
+				}
+			}
+			node, err := fork.next(ctx, run, 2, count, path)
+			if err != nil {
+				return err
+			}
+			value, err := clock(source, run)
+			fmt.Printf("clock run=%s round=%d version=2 transition=%d clock=%d prior=%d\n", run, round, count, value, previousClock)
+			if err != nil || value <= previousClock {
+				return fmt.Errorf("expected newer clock: %v", err)
+			}
+			if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
+				return err
+			}
+			for _, cell := range cells {
+				owner, err := activityOwner(ctx, cell, ns, id)
+				if err != nil || !strings.HasPrefix(owner, strings.ReplaceAll(run, "-", "")+"|2|") {
+					return fmt.Errorf("clock current %s got %s want %s: %v", cell.name, owner, run, err)
+				}
+				if got, err := clock(cell, run); err != nil || got != value {
+					return fmt.Errorf("%s clock %d want %d: %v", cell.name, got, value, err)
+				}
+				for _, explicit := range []string{"", run} {
+					d, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: explicit, IncludeOutcome: true})
+					if err != nil || d.GetInfo().GetRunId() != run || d.GetInfo().GetStatus() != status || (count == 2 && !proto.Equal(d.GetOutcome().GetResult(), result)) {
+						return fmt.Errorf("clock describe %s %s: %v %v", cell.name, explicit, d, err)
+					}
+				}
+				if count == 2 {
+					rows, err := standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(run))
+					if err != nil || checkOutboundRow(rows, path, node) != nil {
+						return fmt.Errorf("clock outcome %s %s: %v", cell.name, run, err)
+					}
+					if round == 1 {
+						previous[cell] = rows
+					}
+				}
+				if round == 2 {
+					rows, err := standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(first))
+					if err != nil || rows != previous[cell] {
+						return fmt.Errorf("clock predecessor changed %s: %v", cell.name, err)
+					}
+				}
+			}
+			if round == 1 && count == 2 {
+				first, previousClock = run, value
+			}
+		}
+	}
+	return nil
+}
