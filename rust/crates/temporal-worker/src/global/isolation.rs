@@ -1,9 +1,12 @@
 //! Build the combined queue topology without starting a poller.
 use super::*;
 use crate::restore_namespace::{Job, RestoreActivities, Stats};
-use temporal_common::primitives::{MIGRATION_ACTIVITY_TASK_QUEUE, MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE};
+use temporal_common::primitives::{
+    MIGRATION_ACTIVITY_TASK_QUEUE, MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+};
 use temporal_proto::temporal::{
-    api::common::v1::Payloads, server::api::historyservice::v1::history_service_server::HistoryService,
+    api::common::v1::Payloads,
+    server::api::historyservice::v1::history_service_server::HistoryService,
 };
 use temporal_rpc::client::{Connection, Options, Target};
 use temporal_workflow::{ActivityContext, Error};
@@ -38,7 +41,8 @@ impl RestoreActivities for Offline {
 
 fn isolated(name: &str) -> Global {
     let config = Collection::noop();
-    let connection = Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap();
+    let connection =
+        Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap();
     Global::isolated(
         name.into(),
         Frontend::new(connection),
@@ -48,7 +52,9 @@ fn isolated(name: &str) -> Global {
             history: Arc::new(Offline),
             admin: Arc::new(|_| panic!("unexpected admin")),
         }),
-        parent_close::Forwarding::new("fixture".into(), config, |_| panic!("unexpected forwarding")),
+        parent_close::Forwarding::new("fixture".into(), config, |_| {
+            panic!("unexpected forwarding")
+        }),
     )
     .unwrap()
 }
@@ -56,7 +62,9 @@ fn isolated(name: &str) -> Global {
 #[tokio::test]
 async fn providers_stay_scoped_and_queue_names_are_unique() {
     let mock = Arc::new(Offline);
-    let restore = isolated("evals-restore-test").with_restore(mock.clone()).unwrap();
+    let restore = isolated("evals-restore-test")
+        .with_restore(mock.clone())
+        .unwrap();
     assert!(restore.migration.is_none() && restore.deletion.is_none());
     assert_eq!(restore.queues(false).len(), 2);
     assert!(restore.with_migration(mock.clone(), mock.clone()).is_err());
@@ -78,7 +86,9 @@ async fn providers_stay_scoped_and_queue_names_are_unique() {
         Scanner::OverdueNextAction,
         Scanner::UnknownState,
     ] {
-        global.bind_scanner(scanner, |_, _| async { panic!("unexpected scan") }).unwrap();
+        global
+            .bind_scanner(scanner, |_, _| async { panic!("unexpected scan") })
+            .unwrap();
         expected.push(scanner.spec().queue);
     }
     let mut actual: Vec<_> = global.queues(true).into_iter().map(|(q, _)| q).collect();

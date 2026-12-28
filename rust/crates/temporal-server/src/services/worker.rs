@@ -1,13 +1,13 @@
 //! Worker startup and shutdown for scoped global and per-namespace runtimes.
 
 #[cfg(feature = "worker-batch")]
-mod scanner_target;
-#[cfg(feature = "worker-batch")]
-mod schedule_invariants;
-#[cfg(feature = "worker-batch")]
 mod build_id_scan;
 #[cfg(feature = "worker-batch")]
 mod executions_scan;
+#[cfg(feature = "worker-batch")]
+mod scanner_target;
+#[cfg(feature = "worker-batch")]
+mod schedule_invariants;
 
 use std::sync::Arc;
 
