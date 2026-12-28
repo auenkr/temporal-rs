@@ -141,7 +141,7 @@ async fn read_only_count() {
     let visibility = store(&p, &config, namespaces.clone(), metrics.clone())
         .await
         .unwrap();
-    let capture=Arc::new(temporal_common::metrics::Capture::default());
+    let capture = Arc::new(temporal_common::metrics::Capture::default());
     let mut scan = UnknownState {
         config,
         namespaces,
@@ -164,15 +164,44 @@ async fn read_only_count() {
             count
         )
     );
-    let cancel=CancellationToken::new();
-    let (send,mut recv)=tokio::sync::watch::channel(None);
-    let ctx=ActivityContext{cancel:cancel.clone(),heartbeat:Some(send),info:temporal_workflow::ActivityInfo{activity_id:"5".into(),activity_type:Scanner::UnknownState.spec().activity.into(),attempt:1,namespace:NAMESPACE.into(),task_queue:Scanner::UnknownState.spec().queue.into(),workflow_type:Scanner::UnknownState.spec().workflow.into(),workflow_execution:Default::default(),scheduled_time:Default::default(),started_time:Default::default(),deadline:Default::default(),heartbeat_timeout:temporal_workflow::Duration::from_secs(30),is_local:false,heartbeat_details:None}};
-    let stop=async { recv.changed().await.unwrap(); cancel.cancel(); };
-    let (result,())=tokio::time::timeout(Duration::from_secs(25),async{tokio::join!(scan.run(ctx),stop)}).await.unwrap();
+    let cancel = CancellationToken::new();
+    let (send, mut recv) = tokio::sync::watch::channel(None);
+    let ctx = ActivityContext {
+        cancel: cancel.clone(),
+        heartbeat: Some(send),
+        info: temporal_workflow::ActivityInfo {
+            activity_id: "5".into(),
+            activity_type: Scanner::UnknownState.spec().activity.into(),
+            attempt: 1,
+            namespace: NAMESPACE.into(),
+            task_queue: Scanner::UnknownState.spec().queue.into(),
+            workflow_type: Scanner::UnknownState.spec().workflow.into(),
+            workflow_execution: Default::default(),
+            scheduled_time: Default::default(),
+            started_time: Default::default(),
+            deadline: Default::default(),
+            heartbeat_timeout: temporal_workflow::Duration::from_secs(30),
+            is_local: false,
+            heartbeat_details: None,
+        },
+    };
+    let stop = async {
+        recv.changed().await.unwrap();
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(scan.run(ctx), stop)
+    })
+    .await
+    .unwrap();
     assert!(result.unwrap_err().is_canceled());
-    let records=capture.named(COUNT.name());
-    assert_eq!(records.len(),2);
-    assert!(records.iter().all(|r| r.value==temporal_common::metrics::RecordedValue::Counter(2)));
+    let records = capture.named(COUNT.name());
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.value == temporal_common::metrics::RecordedValue::Counter(2))
+    );
     assert!(capture.named(ERRORS.name()).is_empty());
     scan.cluster = "other".into();
     assert_eq!(scan.pass().await.unwrap(), None);
