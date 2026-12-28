@@ -242,6 +242,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 			mode = "history"
 		}
 	}
+	if offset != 0 && os.Getenv("DISPLACED_SOURCE") == "true" {
+		mode = "history"
+	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}

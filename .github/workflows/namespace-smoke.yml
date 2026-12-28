@@ -569,8 +569,9 @@ jobs:
               if [[ '${{ inputs.history_case }}' == activity_failback_displaced ]]; then
                 export FAILBACK_DISPLACED=true FAILBACK_RUN_CONFLICT=true
                 export DISPLACED_REPEAT="${{ inputs.fixture == 'displaced-repeat' }}"
-                export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' }}"
-                export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' }}"
+                export DISPLACED_SOURCE="${{ inputs.fixture == 'displaced-source' }}"
+                export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
+                export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
                 export DISPLACED_ORDER="${{ startsWith(inputs.fixture, 'displaced-') }}"
                 gofmt -d cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go
                 test -z "$(gofmt -l cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go)"
