@@ -79,3 +79,42 @@ with the first attempt already persisted and a live Go sender. It does
 not cover missing-state repair, a simultaneous Rust sender and receiver,
 another failback or longer observation. Read polling timestamps include
 the polling interval and do not measure transport latency.
+
+## Simultaneous Rust sender and receiver
+
+From `2a524b71a`, use `history-heartbeat-rust-pair.yml` on
+`wip/m5-heartbeat-rust-pair`. Go starts the eager activity and Rust holds
+the standby. After promotion the old Go History is killed and replaced
+with Rust before the original heartbeat deadline. The promoted Rust
+process stays in place. The harness verifies both Rust History executables
+and both Go peer groups before backoff and after the final observation.
+The Go sender controls remain in 52322621508.
+
+[52351904073](https://github.com/auenkr/temporal-rs/actions/runs/52351904073)
+at `613ec928a` failed both backoff comparisons. The sender stored attempt
+two with stamp 2 and started stamp 1, but the receiver kept the old
+LastAttempt. Both active-reverse-receiver-rust.log artifacts reported
+`invalid eager activity snapshot or retry regression` before acknowledgement.
+The fresh Rust sender can send a complete tree without a prior acknowledged
+base. The importer admitted later attempts only on incremental mutations.
+
+[52354116973](https://github.com/auenkr/temporal-rs/actions/runs/52354116973)
+passed both jobs at `797b1f39f5ed566ee304a6edd6f0b29fa9eeaf63`. The
+same-run receiver now distinguishes full snapshots from the current owner
+whose ordered history covers every local transition and advances the tip.
+It reads the prior attempt before full replacement, rejects regression
+and preserves replacement semantics for removed paths. Creation and fork
+repair retain the original attempt-one restriction.
+
+| Outcome | Job | Rust sender PID | Rust receiver PID |
+| --- | --- | --- | --- |
+| Completion | 161929029716 | 26463 | 27083 |
+| MaximumAttemptsReached | 161929030138 | 25216 | 25819 |
+
+Both retained checkpoint two across the superseded deadlines. Database
+nodes and public reads matched at version 2 counts 4, 5 and 6. Completion
+returned the exact result. Final expiry retained the prior timeout cause.
+Both databases were stable with no extra token over 12s. These two jobs
+cover a preexisting first attempt and a live promoted sender. They do
+not exercise missing-state repair, divergent retries, malformed input,
+another failback or longer-term stability.
