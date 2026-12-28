@@ -88,7 +88,11 @@ func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (
 }
 
 func setupNamespace(ctx context.Context, c *cluster.Cluster, namespace string, startGoWorker bool) (*Env, error) {
-	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
+	options := client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace}
+	if os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
+		options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithStatsHandler(blockerStats{})}
+	}
+	sdk, err := client.DialContext(ctx, options)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}

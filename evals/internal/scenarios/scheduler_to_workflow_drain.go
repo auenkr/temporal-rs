@@ -394,7 +394,14 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}); err != nil {
 		return err
 	}
-	closeEvent, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, terminal, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+	readCtx := ctx
+	if longOutage {
+		readCtx = context.WithValue(ctx, blockerRead{}, terminal)
+	}
+	closeEvent, err := env.Client.GetWorkflowHistory(readCtx, block.WorkflowId, terminal, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+	if longOutage {
+		fmt.Printf("blocker-return run=%s at=%s err=%v\n", terminal, time.Now().UTC().Format(time.RFC3339Nano), err)
+	}
 	if err != nil || closeEvent.GetEventTime() == nil {
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
 	}
