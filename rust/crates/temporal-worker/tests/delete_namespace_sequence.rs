@@ -342,3 +342,6 @@ mod validation_cases;
 
 #[path = "delete_namespace_sequence/sql_lookup.rs"]
 mod sql_lookup;
+
+#[path = "delete_namespace_sequence/parent.rs"]
+mod parent_cases;
