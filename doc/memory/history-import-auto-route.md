@@ -77,5 +77,9 @@ Source runs 52138804014 and 52141591388 covered the static-seed routing
 fixtures separately from the combined receiver. Require all four pairs
 to log both recovery markers and exact raw nodes for each policy. The
 default policy requires independently observed rollback before explicit
-retry. Bounded automatic recovery uses a custom policy. Combined result
-pending.
+retry. Bounded automatic recovery uses a custom policy.
+
+Actions 52283107744 at bc0b2748e passed Go → Go 161687944544,
+Rust → Rust 161687944955, Rust → Go 161687944982 and Go → Rust
+161687945061. This includes the single fork and mixed continuation.
+Sibling and nested imports require separate combined evidence.
