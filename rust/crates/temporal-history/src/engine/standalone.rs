@@ -392,8 +392,8 @@ impl WorkflowApi {
         pointer.release()
     }
 
-    // Called with the current pointer locked. Compare distinct failover versions
-    // only. Equal versions require the last-running clock tie breaker.
+    // Called with the current pointer locked. A completed ID may be reused by
+    // the same owner. Go orders these runs by their last-running clocks.
     async fn resolve_activity_runs(
         &self,
         key: WorkflowKey,
@@ -409,14 +409,18 @@ impl WorkflowApi {
         let mut current = self.any_run(&shard, &current_key, archetype()).await?;
         let old = current.state().expect("loaded");
         let version = old.last_write_version()?;
-        let history = &snapshot
-            .execution_info
-            .as_ref()
-            .expect("validated")
-            .transition_history;
+        let info = snapshot.execution_info.as_ref().expect("validated");
+        let history = &info.transition_history;
         let tip = *history.last().expect("validated");
         let incoming = tip.namespace_failover_version;
-        if incoming == version || incoming > ns.failover_version() || tip.transition_count <= 0 {
+        let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
+        let same_owner = incoming == version;
+        let prior_clock = old.execution_info().last_running_clock;
+        let newer_clock = prior_clock > 0 && info.last_running_clock > prior_clock;
+        if incoming > ns.failover_version()
+            || tip.transition_count <= 0
+            || (same_owner && (!completed || !newer_clock))
+        {
             return Err(Error::NotPorted("ambiguous activity run precedence"));
         }
         if incoming < version {
@@ -518,13 +522,12 @@ impl WorkflowApi {
                 .release()?;
             return Ok(None);
         }
-        let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
+        let prior_owner = shard.cluster_name_for_failover_version(true, version);
         if incoming != ns.failover_version()
             || base.is_some()
             || tip.transition_count != 1
             || (!completed && !old.is_running())
-            || shard.cluster_name_for_failover_version(true, version)
-                != shard.current_cluster_name()
+            || (!same_owner && prior_owner != shard.current_cluster_name())
         {
             return Err(Error::NotPorted("unsupported activity run replacement"));
         }
