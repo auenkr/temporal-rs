@@ -1,0 +1,12 @@
+name: Standalone History activity outcome poll
+on:
+  push:
+    branches: [t3/history-activity-poll]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  poll:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_activity_poll
