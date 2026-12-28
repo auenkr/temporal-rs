@@ -10,6 +10,10 @@ on:
         description: Fail attempt two after backoff restart (takes precedence over success and renewal swap)
         type: boolean
         default: false
+      worker_delay:
+        description: Override the first retry delay and complete attempt two (failure options take precedence)
+        type: boolean
+        default: false
       retry_success:
         description: Complete attempt two after backoff restart (takes precedence over renewal_swap)
         type: boolean
@@ -26,8 +30,9 @@ jobs:
     with:
       timeout_retries: true
       non_eager_heartbeat: true
-      renewal_swap: ${{ inputs.renewal_swap && !inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
-      timeout_takeover: ${{ !inputs.renewal_swap || inputs.retry_success || inputs.retry_failure || inputs.retryable }}
-      retry_success: ${{ inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
+      renewal_swap: ${{ inputs.renewal_swap && !inputs.worker_delay && !inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
+      timeout_takeover: ${{ !inputs.renewal_swap || inputs.worker_delay || inputs.retry_success || inputs.retry_failure || inputs.retryable }}
+      retry_success: ${{ (inputs.retry_success || inputs.worker_delay) && !inputs.retry_failure && !inputs.retryable }}
       retry_failure: ${{ inputs.retry_failure || inputs.retryable }}
       retryable: ${{ inputs.retryable }}
+      worker_delay: ${{ inputs.worker_delay && !inputs.retry_failure && !inputs.retryable }}

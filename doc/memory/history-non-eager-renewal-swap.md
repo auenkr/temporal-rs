@@ -111,3 +111,25 @@ completions and no extra delivery. No proof of physical callback execution,
 no runtime changes and no namespace promotion.
 
 On wip/m2-seven-routes the manual retryable option also enables retry_failure and selects takeover during backoff. The source run covers the identical Go fixture at 8c4e4847f.
+
+## Worker-provided delay before final pickup
+
+`t3/history-non-eager-delay` from `7cfe0e93d` reuses non-eager takeover
+and completion with `worker_delay: true`. Run `52166134467` passed 4/4 at
+`1cf00ed3a7a7ead9859a4d1342e84813aa8ae475`: Go→Go `161310155480`, Go→Rust
+`161310155090`, Rust→Go `161310155318`, Rust→Rust `161310155532`.
+
+After checkpoint one, the first Matching worker reports a retryable Transient
+failure with NextRetryDelay 20.25s instead of waiting for heartbeat expiry.
+With History stopped, SQL LastAttempt shows WorkerOverride, count/stamp/started
+stamp 2/2/1 and dispatch exactly 20.25s after completion, not the 40s policy.
+Restart preserves the rows, failure, interval, deadline and checkpoint. Stamp-two
+Matching pickup reported that exact scheduled time and started 12.54ms after
+due for Go→Rust, 3.29ms for Rust→Go (observations only). After a second
+checkpoint and successful completion the result and CHASM rows survived
+through the later of renewed heartbeat expiry and the unused policy deadline
+plus 5s. Neither token could complete again; no extra task arrived. No Rust
+change required. This covers a positive shorter override, not option updates,
+longer delays or promotion.
+
+On M2, selecting worker_delay enables backoff takeover and successful completion. The explicit failure options retain precedence. The fixture matches 1cf00ed3a, which is the revision covered by the four results above.

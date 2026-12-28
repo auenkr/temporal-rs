@@ -137,13 +137,29 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		prior.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
 		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
 	}
+	workerDelay := os.Getenv("WORKER_DELAY") == "true"
+	earliest := base.Add(window - time.Millisecond)
+	policyDelay := delay
+	if workerDelay {
+		if !nonEager || owner == "" || os.Getenv("RETRY_SUCCESS") != "true" {
+			return fmt.Errorf("worker delay requires non-eager backoff takeover and completion")
+		}
+		delay = 20250 * time.Millisecond
+		prior = &failure.Failure{Message: "retry after checkpoint", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{
+			Type: "Transient", NextRetryDelay: durationpb.New(delay),
+		}}}
+		earliest = time.Now()
+		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Identity: req.Identity, Failure: prior}); err != nil {
+			return fmt.Errorf("worker delay: %w", err)
+		}
+	}
 	var due time.Time
 	if err := awaitRestoreFor(ctx, window+18*time.Second, "timeout backoff", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
 		due = info.GetNextAttemptScheduleTime().AsTime()
 		end := info.GetLastAttemptCompleteTime().AsTime()
-		if err != nil || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !due.Equal(end.Add(delay)) || end.Before(base.Add(window-time.Millisecond)) || !proto.Equal(info.GetLastFailure(), prior) || resp.GetOutcome() != nil {
+		if err != nil || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !due.Equal(end.Add(delay)) || end.Before(earliest) || !proto.Equal(info.GetLastFailure(), prior) || resp.GetOutcome() != nil {
 			return fmt.Errorf("backoff attempt=%d state=%s last=%v due=%s: %v", info.GetAttempt(), info.GetRunState(), info.GetLastFailure(), due, err)
 		}
 		return nil
@@ -151,7 +167,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return err
 	}
 	if owner != "" {
-		if err := swapTimeoutBackoff(ctx, cell, owner, desc, prior, checkpoint, due, delay); err != nil {
+		if err := swapTimeoutBackoff(ctx, cell, owner, kind, desc, prior, checkpoint, due, delay); err != nil {
 			return err
 		}
 	}
@@ -187,6 +203,13 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	var token tokens.Task
 	if err != nil || proto.Unmarshal(second.GetTaskToken(), &token) != nil || token.ActivityAttemptStamp != 2 || second.GetActivityRunId() != first.ActivityRunId || second.GetAttempt() != 2 || second.GetStartedTime().AsTime().Before(due) || !proto.Equal(second.GetHeartbeatDetails(), checkpoint) {
 		return fmt.Errorf("retry delivery attempt=%d stamp=%d: %v", second.GetAttempt(), token.ActivityAttemptStamp, err)
+	}
+	policyDue := due.Add(policyDelay - delay)
+	if workerDelay {
+		if !second.CurrentAttemptScheduledTime.AsTime().Equal(due) || !second.StartedTime.AsTime().Before(policyDue) {
+			return fmt.Errorf("override due=%s scheduled=%v pickup=%v policy=%s", due, second.CurrentAttemptScheduledTime, second.StartedTime, policyDue)
+		}
+		fmt.Printf("worker-delay=%s policy=%s source=WorkerOverride due=%s pickup=%s\n", delay, policyDelay, due, second.StartedTime.AsTime())
 	}
 	want := proto.Clone(prior).(*failure.Failure)
 	want.Cause = prior
@@ -250,7 +273,11 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 			if err != nil {
 				return err
 			}
-			if err := observeRetryQueue(ctx, cell, poll, time.Until(expiry.Add(5*time.Second))); err != nil {
+			through := expiry
+			if workerDelay && policyDue.After(through) {
+				through = policyDue
+			}
+			if err := observeRetryQueue(ctx, cell, poll, time.Until(through.Add(5*time.Second))); err != nil {
 				return err
 			}
 			for _, late := range [][]byte{first.TaskToken, second.TaskToken} {
@@ -311,8 +338,7 @@ func observeRetryQueue(ctx context.Context, cell *restoreCluster, poll *wf.PollA
 	return nil
 }
 
-func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration) error {
-	kind := prior.GetTimeoutFailureInfo().GetTimeoutType()
+func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string, kind enums.TimeoutType, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration) error {
 	run := uuid.MustParse(desc.RunId)
 	before, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
@@ -343,6 +369,9 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	var attempt activity.ActivityAttemptState
 	if err != nil || proto.Unmarshal(blob, &attempt) != nil || attempt.Count != 2 || attempt.Stamp != 2 || attempt.StartedStamp != 1 || !attempt.DispatchTime.AsTime().Equal(due) || !attempt.CompleteTime.AsTime().Add(delay).Equal(due) || !proto.Equal(attempt.LastFailureDetails.GetFailure(), prior) {
 		return fmt.Errorf("missing persisted timeout retry at %s", due)
+	}
+	if prior.GetApplicationFailureInfo() != nil && (attempt.CurrentRetryIntervalSource != activity.ACTIVITY_RETRY_INTERVAL_SOURCE_WORKER_OVERRIDE || attempt.CurrentRetryInterval.AsDuration() != delay) {
+		return fmt.Errorf("missing persisted worker override: %v", &attempt)
 	}
 	cell.peers[0], err = cell.launch(ctx, to, "timeout-retry-"+kind.String(), "history")
 	if err != nil {
