@@ -167,6 +167,7 @@ impl Components {
         WorkerConfig {
             client_name: client_name::SERVER,
             client_version: SERVER_VERSION,
+            worker_heartbeats: true,
             cache: self.cache.clone(),
             workflow_pollers: count(options.max_concurrent_workflow_task_pollers),
             activity_pollers: count(options.max_concurrent_activity_task_pollers),

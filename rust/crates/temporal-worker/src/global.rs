@@ -302,10 +302,14 @@ impl NamespaceRuntime for Global {
                 })
             });
             let mut tasks = JoinSet::new();
-            for (queue, registry) in self.queues(enabled.get()) {
+            let queues = self.queues(enabled.get());
+            let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
+            for (queue, registry) in queues {
+                let mut options = self.options(queue, &plan.options.identity);
+                options.heartbeat_group = Some(leases.clone());
                 tasks.spawn(worker::run(
                     self.frontend.clone(),
-                    self.options(queue, &plan.options.identity),
+                    options,
                     Arc::new(registry),
                     group.clone(),
                 ));
