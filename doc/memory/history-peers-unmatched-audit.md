@@ -22,3 +22,10 @@ The frozen trace records caller, peer, scenario, method, code and message only. 
 ## Two Go-only and two Rust-only Describe keys
 
 `queue_executors` has two Frontend `DescribeWorkflowExecution` observations per side with interceptor code `Unknown` and the same missing-execution text except for distinct workflow and run IDs. Workflow prefixes are `5410ee67`, `d822f111` on Go and `a7a99e4a`, `d30eb6a5` on Rust. Both scenarios passed. This fits the closed and running delete checks in `evals/internal/scenarios/queue_executors.go`, where `wantDeleted` requires typed NotFound and visibility removal. The interceptor value alone cannot establish wire status. Preserve literal IDs and codes in the checker. Both methods also have paired OK observations elsewhere.
+
+## Follow-up on persisted activity events
+
+The [focused PostgreSQL comparison](history-peers-activity-events.md) checked
+all twelve activity identities in fresh executions on the frozen runtime.
+Its Rust Matching route applies only to that runtime. M2 supports inline
+dispatch, so its eager checks retain their own routing expectations.
