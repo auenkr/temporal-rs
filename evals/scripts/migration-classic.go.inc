@@ -2,6 +2,8 @@ package migration
 
 import (
 	"context"
+"sync"
+"go.temporal.io/sdk/temporal"
 	"fmt"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
@@ -28,7 +30,9 @@ import (
 )
 
 // Reuse the loopback service and event builders from the user data overlay.
-func TestClassicOffline(t *testing.T) {
+func TestClassicOffline(t *testing.T) {compareClassic(t,false)}
+func TestClassicV2Offline(t *testing.T) {compareClassic(t,true)}
+func compareClassic(t *testing.T,local bool) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	service := &fixtureService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -43,7 +47,9 @@ func TestClassicOffline(t *testing.T) {
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
 
 	typ := forceReplicationWorkflowName
-	w.RegisterWorkflowWithOptions(ForceReplicationWorkflow, workflow.RegisterOptions{Name: typ})
+implementation:=ForceReplicationWorkflow
+if local{typ=forceReplicationWorkflowV2Name;implementation=ForceReplicationWorkflowV2}
+	w.RegisterWorkflowWithOptions(implementation, workflow.RegisterOptions{Name: typ})
 	w.RegisterWorkflowWithOptions(ForceTaskQueueUserDataReplicationWorkflow, workflow.RegisterOptions{Name: forceTaskQueueUserDataReplicationWorkflow})
 	w.RegisterActivityWithOptions(func(_ context.Context, in MetadataRequest) (MetadataResponse, error) {
 		if in.Namespace != "tenant" {
@@ -52,12 +58,39 @@ func TestClassicOffline(t *testing.T) {
 		return MetadataResponse{NamespaceID: "ns-id", ShardCount: 4}, nil
 	}, activity.RegisterOptions{Name: "GetMetadata"})
 
-	require.NoError(t, w.Start())
+	var mu sync.Mutex
+var calls []string
+dc:=converter.GetDefaultDataConverter()
+if local{
+record:=func(ctx context.Context,kind string,request any)string{
+info:=activity.GetInfo(ctx)
+if info.Attempt!=1{panic("unexpected attempt")}
+mu.Lock()
+defer mu.Unlock()
+key:=info.WorkflowExecution.ID
+args,err:=dc.ToPayloads(request)
+if err!=nil{panic(err)}
+saveFixture(t,fmt.Sprintf("%s-local-%d-%s.args",key,len(calls),kind),args)
+calls=append(calls,kind)
+return key
+}
+w.RegisterActivityWithOptions(func(ctx context.Context,in *generateReplicationTasksRequest)error{
+if record(ctx,"generate",in)=="failed"{return temporal.NewNonRetryableApplicationError("denied","Fixture",nil)}
+return nil
+},activity.RegisterOptions{Name:"GenerateReplicationTasks"})
+w.RegisterActivityWithOptions(func(ctx context.Context,in *verifyReplicationTasksRequest)(verifyReplicationTasksResponse,error){
+record(ctx,"verify",in)
+return verifyReplicationTasksResponse{VerifiedWorkflowCount:1},nil
+},activity.RegisterOptions{Name:"VerifyReplicationTasks"})
+}
+require.NoError(t,w.Start())
 	defer w.Stop()
-	dc := converter.GetDefaultDataConverter()
+	
 	encode := func(v any) *common.Payloads { p, err := dc.ToPayloads(v); require.NoError(t, err); return p }
 	for j, key := range []string{"namespace", "target", "fresh", "continue", "pages", "failed", "late"} {
 		t.Log(key)
+mu.Lock();calls=nil;mu.Unlock()
+notified:=false
 		hist := &h.History{}
 		exec := &common.WorkflowExecution{WorkflowId: key, RunId: fmt.Sprintf("11111111-2222-4333-8444-%012d", j+1)}
 		q := &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}
@@ -127,7 +160,13 @@ func TestClassicOffline(t *testing.T) {
 		pages, generated, verified, children, started, finished := 0, 0, 0, 0, 0, 0
 		done := false
 		for !done && stage < 14 {
-			reply := step()
+			reply:=step()
+if local{
+mu.Lock()
+generated,verified=0,0
+for _,call:=range calls{if call=="generate"{generated++}else{verified++}}
+mu.Unlock()
+}
 			if key == "pages" && stage == 2 {
 				var status ForceReplicationStatus
 				require.NoError(t, dc.FromPayloads(reply.QueryResults["status"].Answer, &status))
@@ -200,9 +239,11 @@ func TestClassicOffline(t *testing.T) {
 						}
 						result = encode(out)
 					case "GenerateReplicationTasks":
+require.False(t,local)
 						generated++
 						failed = key == "failed"
 					case "VerifyReplicationTasks":
+require.False(t,local)
 						verified++
 						result = encode(verifyReplicationTasksResponse{VerifiedWorkflowCount: 1})
 					default:
@@ -230,7 +271,8 @@ func TestClassicOffline(t *testing.T) {
 				case enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
 					require.Equal(t, "continue", key)
 					a := c.GetContinueAsNewWorkflowExecutionCommandAttributes()
-					var carried ForceReplicationParams
+					require.Equal(t,typ,a.WorkflowType.Name)
+var carried ForceReplicationParams
 					require.NoError(t, dc.FromPayloads(a.Input, &carried))
 					require.Equal(t, 2, carried.ContinuedAsNewCount)
 					require.Equal(t, int64(8), carried.ReplicatedWorkflowCount)
@@ -244,7 +286,15 @@ func TestClassicOffline(t *testing.T) {
 			for _, finish := range complete {
 				finish()
 			}
-			if len(reply.Commands) == 0 {
+			if local && !notified && ((key=="late" && generated==1)||(key=="fresh" && verified==1)){
+require.False(t,done)
+require.Zero(t,finished)
+notified=true
+reason:=""
+if key=="late"{reason="seed denied"}
+signal(taskQueueUserDataReplicationDoneSignalType,reason)
+}else if len(reply.Commands)==0{
+require.False(t,local)
 				switch key {
 				case "fresh":
 					signal(taskQueueUserDataReplicationDoneSignalType, "")
@@ -262,7 +312,12 @@ func TestClassicOffline(t *testing.T) {
 				want = 2
 			}
 			require.Equal(t, want, pages)
-			require.Equal(t, want, generated)
+			require.Equal(t,want,generated)
+if local{
+mu.Lock();observed:=append([]string(nil),calls...);mu.Unlock()
+t.Logf("local %s: %v",key,observed)
+require.Equal(t,"generate",observed[0])
+}
 			if params.EnableVerification {
 				require.Equal(t, want, verified)
 			} else {
@@ -283,7 +338,7 @@ func TestClassicOffline(t *testing.T) {
 		}
 		saveFixture(t, key+".pb", hist)
 		r := worker.NewWorkflowReplayer()
-		r.RegisterWorkflowWithOptions(ForceReplicationWorkflow, workflow.RegisterOptions{Name: typ})
+		r.RegisterWorkflowWithOptions(implementation, workflow.RegisterOptions{Name: typ})
 		r.RegisterWorkflowWithOptions(ForceTaskQueueUserDataReplicationWorkflow, workflow.RegisterOptions{Name: forceTaskQueueUserDataReplicationWorkflow})
 		// Child IDs derive from the real parent ID, not the replayer's default.
 		options := worker.ReplayWorkflowHistoryOptions{

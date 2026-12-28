@@ -28,6 +28,7 @@ use temporal_workflow::{
 };
 
 pub const WORKFLOW: &str = "force-replication";
+pub const WORKFLOW_V2: &str = "force-replication-v2";
 const USER_DATA: &str = "replicate-task-queue-user-data";
 const ZERO: &str = "0001-01-01T00:00:00Z";
 
@@ -341,7 +342,21 @@ async fn list(ctx: &Context, state: &Shared, buffer: &Mutex<Buffer>) -> Result<(
 
 // The producer can list the entire run while generation and verification
 // are backpressured. Only select a completed task at the Go yield points.
-async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str) -> Result<(), Error> {
+fn local_task(ctx: &Context, name: &str, input: Payload) -> Future {
+    let options = LocalActivityOptions {
+        start_to_close: Duration::from_secs(3600),
+        retry_policy: policy(),
+        ..Default::default()
+    };
+    ctx.execute_local_activity(options, name, [input])
+}
+
+enum Stage {
+    Generate(Option<Payload>),
+    Verify,
+}
+
+async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str, local: bool) -> Result<(), Error> {
     let buffer = Arc::new(Mutex::new(Buffer::default()));
     let (producer, params, queue) = (ctx.clone(), state.clone(), buffer.clone());
     ctx.spawn(async move {
@@ -352,7 +367,7 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str) -> Result<(
     });
     let limit = state.lock().unwrap().concurrent_activity_count as usize;
     let mut selector = Selector::new();
-    let mut tasks: Vec<(Future, bool)> = Vec::new();
+    let mut tasks: Vec<(Future, Stage)> = Vec::new();
     let mut pending = [0usize; 2];
     loop {
         let page = if pending[0] < limit && pending[1] < limit {
@@ -368,26 +383,37 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str) -> Result<(
         if let Some(executions) = page {
             let p = state.lock().unwrap();
             let targets = (!p.target_cluster_name.is_empty()).then_some([&p.target_cluster_name]);
-            let generate = json!({"NamespaceID":namespace_id,"Executions":executions,"TargetClusters":targets,
-"RPS":rate(p.overall_rps/limit as f64),"GetParentInfoRPS":rate(p.get_parent_info_rps/limit as f64)});
-            let future = ctx.execute_activity(
-                options(3600, 60),
-                "GenerateReplicationTasks",
-                [value::json(&generate)],
-            );
+            let generate = value::json(&json!({
+                "NamespaceID": namespace_id, "Executions": executions, "TargetClusters": targets,
+                "RPS": rate(p.overall_rps / limit as f64),
+                "GetParentInfoRPS": rate(p.get_parent_info_rps / limit as f64)
+            }));
+            let mut verify = p.enable_verification.then(|| value::json(&json!({
+                "Namespace": p.namespace, "NamespaceID": namespace_id,
+                "TargetClusterEndpoint": p.target_cluster_endpoint,
+                "TargetClusterName": p.target_cluster_name,
+                "VerifyInterval": p.verify_interval_in_seconds.wrapping_mul(1_000_000_000),
+                "Executions": executions
+            })));
+            let future = if local {
+                local_task(ctx, "GenerateReplicationTasks", generate)
+            } else {
+                ctx.execute_activity(options(3600, 60), "GenerateReplicationTasks", [generate])
+            };
             selector.add_future(&future);
-            tasks.push((future, false));
+            // V2 binds verification to this page's generation callback. V1
+            // schedules both commands before waiting on either activity.
+            let deferred = if local { verify.take() } else { None };
+            tasks.push((future, Stage::Generate(deferred)));
             pending[0] += 1;
-            if p.enable_verification {
-                let verify = json!({"Namespace":p.namespace,"NamespaceID":namespace_id,"TargetClusterEndpoint":p.target_cluster_endpoint,
-"TargetClusterName":p.target_cluster_name,"VerifyInterval":p.verify_interval_in_seconds.wrapping_mul(1_000_000_000),"Executions":executions});
+            if let Some(verify) = verify {
                 let future = ctx.execute_activity(
                     options(3600, 60),
                     "VerifyReplicationTasks",
-                    [value::json(&verify)],
+                    [verify],
                 );
                 selector.add_future(&future);
-                tasks.push((future, true));
+                tasks.push((future, Stage::Verify));
                 pending[1] += 1;
             }
             continue;
@@ -396,10 +422,20 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str) -> Result<(
             return buffer.lock().unwrap().failure.take().map_or(Ok(()), Err);
         }
         let i = selector.select(ctx).await.expect("pending activity");
-        let (task, verify) = &tasks[i];
-        pending[usize::from(*verify)] -= 1;
-        let out = task.get().await?;
-        if *verify {
+        let (task, stage) = &mut tasks[i];
+        let result = task.get().await;
+        if let Stage::Generate(input) = stage {
+            pending[0] -= 1;
+            if let Some(input) = input.take() {
+                let verify = local_task(ctx, "VerifyReplicationTasks", input);
+                selector.add_future(&verify);
+                tasks.push((verify, Stage::Verify));
+                pending[1] += 1;
+            }
+            result?;
+        } else {
+            pending[1] -= 1;
+            let out = result?;
             let verified = decode::<Response>(out.as_ref())?.verified_workflow_count;
             let mut p = state.lock().unwrap();
             p.replicated_workflow_count += verified;
@@ -409,7 +445,7 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str) -> Result<(
     }
 }
 
-async fn replicate(ctx: &Context, state: &Shared) -> Result<(), Error> {
+async fn replicate(ctx: &Context, state: &Shared, local: bool) -> Result<(), Error> {
     let (namespace, query, needs_count) = {
         let p = state.lock().unwrap();
         (
@@ -445,8 +481,8 @@ async fn replicate(ctx: &Context, state: &Shared) -> Result<(), Error> {
         .await?;
     let id = decode::<Response>(md.as_ref())?.namespace_id;
     start_user_data(ctx, state).await?;
-    pipeline(ctx, state, &id).await?;
-    if state.lock().unwrap().next_page_token.is_none() && ctx.get_version(USER_DATA, -1, 1) > -1 {
+    pipeline(ctx, state, &id, local).await?;
+    if state.lock().unwrap().next_page_token.is_none() && (local || ctx.get_version(USER_DATA, -1, 1) > -1) {
         ctx.wait_until(|| {
             state
                 .lock()
@@ -472,7 +508,7 @@ async fn replicate(ctx: &Context, state: &Shared) -> Result<(), Error> {
     Ok(())
 }
 
-async fn run(ctx: Context, params: Params) -> WorkflowResult {
+async fn run(ctx: Context, params: Params, workflow: &'static str) -> WorkflowResult {
     let start = params.next_page_token.clone();
     let state = Arc::new(Mutex::new(params));
     let query = state.clone();
@@ -486,13 +522,13 @@ async fn run(ctx: Context, params: Params) -> WorkflowResult {
     if events {
         lifecycle(&ctx, &state, None).await;
     }
-    let result = replicate(&ctx, &state).await;
+    let result = replicate(&ctx, &state, workflow == WORKFLOW_V2).await;
     if result.is_ok() {
         let mut p = state.lock().unwrap();
         if p.next_page_token.is_some() {
             p.continued_as_new_count += 1;
             return Err(Exit::ContinueAsNew(Box::new(ContinueAsNew {
-                workflow_type: WORKFLOW.into(),
+                workflow_type: workflow.into(),
                 input: Some(value::single(value::json(&*p))),
                 ..Default::default()
             })));
@@ -508,6 +544,13 @@ async fn run(ctx: Context, params: Params) -> WorkflowResult {
 /// Opt in on a private fixture registry only.
 pub fn register(registry: &mut Registry) {
     registry.workflow(WORKFLOW, |ctx, input| async move {
-        run(ctx, decode(input.as_ref())?).await
+        run(ctx, decode(input.as_ref())?, WORKFLOW).await
+    });
+}
+
+/// Register V2 separately so V1-only workers never consume local tasks.
+pub fn register_v2(registry: &mut Registry) {
+    registry.workflow(WORKFLOW_V2, |ctx, input| async move {
+        run(ctx, decode(input.as_ref())?, WORKFLOW_V2).await
     });
 }
