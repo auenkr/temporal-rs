@@ -55,3 +55,25 @@ the boundary and pending row. Deletion 161496992731 compared five isolated
 sequences, replayed their Rust markers in both runtimes and checked 26 mock
 activity cases. No live parent, validation, concurrent election or mixed
 global executor matrix is claimed for this revision.
+
+## Combined parent validation and global executor
+
+[Run 52225694813](https://github.com/auenkr/temporal-rs/actions/runs/52225694813)
+passed 9/9 on attempt 1 at `9614e4f07aa86f0a9bef312622fe932caa5b5139`.
+The Go pin is unchanged. All checks below ran on that revision:
+
+- Lifecycle Go 161501670712 and Rust 161501670977: two phases around Worker
+  restart, concurrent scoped global and tenant work, unchanged Go peers.
+- Ownership Go 161501671056 and Rust 161501671052: sequential handoff with
+  durable ACK and actual source cleanup. Not a simultaneous election.
+- Deletion 161501671154: 12 mock validation cases (nine pre-mark rejections,
+  three mark sentinels), five isolated post-validation sequences replayed in
+  Rust and Go, and 26 individual mock cases. The live parent stays disabled.
+- Initial Worker/History Go/Go 161501671222, Go/Rust 161501671204,
+  Rust/Go 161501671270 and Rust/Rust 161501671081: opposite replacements
+  with queued global tasks. Go uses temporal-system and Rust an isolated
+  evals-global namespace. This is not shared production queue coverage.
+
+The included batch first-writer fixture was not rerun. Its dedicated evidence
+is 52222810935 job 161492463577, limited to the held final target. No claim
+about first writer for the other targets follows from their final counts.
