@@ -171,58 +171,56 @@ fn append(history: &mut History, kind: EventType, attributes: Event) {
 }
 
 fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
-        let workflow_type = WorkflowType {
-            name: "ValidatedSequence".into(),
-        };
-        let execution = WorkflowExecution {
-            workflow_id: "fixture".into(),
-            run_id: "run".into(),
-        };
-        let mut history = History::default();
-        append(
-            &mut history,
-            EventType::WorkflowExecutionStarted,
-            Event::WorkflowExecutionStartedEventAttributes(
-                WorkflowExecutionStartedEventAttributes {
-                    workflow_type: Some(workflow_type.clone()),
-                    task_queue: Some(TaskQueue {
-                        name: "fixture".into(),
-                        ..Default::default()
-                    }),
-                    workflow_task_timeout: Some(prost_types::Duration {
-                        seconds: 10,
-                        nanos: 0,
-                    }),
-                    original_execution_run_id: "run".into(),
-                    ..Default::default()
-                },
-            ),
-        );
-        append(
-            &mut history,
-            EventType::WorkflowTaskScheduled,
-            Event::WorkflowTaskScheduledEventAttributes(Default::default()),
-        );
-        append(
-            &mut history,
-            EventType::WorkflowTaskStarted,
-            Event::WorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes {
-                scheduled_event_id: 2,
+    let workflow_type = WorkflowType {
+        name: "ValidatedSequence".into(),
+    };
+    let execution = WorkflowExecution {
+        workflow_id: "fixture".into(),
+        run_id: "run".into(),
+    };
+    let mut history = History::default();
+    append(
+        &mut history,
+        EventType::WorkflowExecutionStarted,
+        Event::WorkflowExecutionStartedEventAttributes(WorkflowExecutionStartedEventAttributes {
+            workflow_type: Some(workflow_type.clone()),
+            task_queue: Some(TaskQueue {
+                name: "fixture".into(),
                 ..Default::default()
             }),
-        );
-        let task = WorkflowTask {
-            response: PollWorkflowTaskQueueResponse {
-                workflow_type: Some(workflow_type),
-                workflow_execution: Some(execution.clone()),
-                started_event_id: 3,
-                attempt: 1,
-                history: Some(history.clone()),
-                ..Default::default()
-            },
-            pages: Box::new(Offline),
-        };
-        (task, history, execution)
+            workflow_task_timeout: Some(prost_types::Duration {
+                seconds: 10,
+                nanos: 0,
+            }),
+            original_execution_run_id: "run".into(),
+            ..Default::default()
+        }),
+    );
+    append(
+        &mut history,
+        EventType::WorkflowTaskScheduled,
+        Event::WorkflowTaskScheduledEventAttributes(Default::default()),
+    );
+    append(
+        &mut history,
+        EventType::WorkflowTaskStarted,
+        Event::WorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes {
+            scheduled_event_id: 2,
+            ..Default::default()
+        }),
+    );
+    let task = WorkflowTask {
+        response: PollWorkflowTaskQueueResponse {
+            workflow_type: Some(workflow_type),
+            workflow_execution: Some(execution.clone()),
+            started_event_id: 3,
+            attempt: 1,
+            history: Some(history.clone()),
+            ..Default::default()
+        },
+        pages: Box::new(Offline),
+    };
+    (task, history, execution)
 }
 
 #[tokio::test]

@@ -49,8 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/validation,tests/delete_namespace_sequence}.rs
-          git diff -- crates/temporal-worker
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_sequence}.rs
           cargo test --locked -p temporal-worker --lib cluster_version_preserves_legacy_decision
           cargo test --locked -p temporal-worker --test delete_namespace_sequence -- --nocapture
       - name: Replay the same five marker histories with the pinned Go SDK
