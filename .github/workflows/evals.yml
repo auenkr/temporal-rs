@@ -439,6 +439,8 @@ jobs:
         run: |
           if [[ "$EVALS_SCENARIO" == scheduler_restart || "$EVALS_SCENARIO" == scheduler_create || "$EVALS_SCENARIO" == scheduler_public_trace || "$EVALS_SCENARIO" == scheduler_chain || "$EVALS_SCENARIO" == scheduler_reverse || "$EVALS_SCENARIO" == scheduler_predispatch || "$EVALS_SCENARIO" == scheduler_early || "$EVALS_SCENARIO" == scheduler_ownership || "$EVALS_SCENARIO" == scheduler_concurrent || "$EVALS_SCENARIO" == scheduler_buffer_one || "$EVALS_SCENARIO" == scheduler_mixed || "$EVALS_SCENARIO" == scheduler_patch || "$EVALS_SCENARIO" == scheduler_public ]]; then
             cargo build --release -p temporal-server --locked --features eval-scheduler-chain
+          elif [[ "$SCHEDULER_LONG_OUTAGE" == true ]]; then
+            cargo build --release -p temporal-server --locked --features temporal-history/eval-watcher-timers
           elif [[ "$EVALS_SCENARIO" == scheduler_delivery ]]; then
             cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-delivery
           elif [[ "$EVALS_SCENARIO" == scheduler_active ]]; then

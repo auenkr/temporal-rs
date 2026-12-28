@@ -28,3 +28,7 @@ The largest non-policy component precedes retry scheduling. It was 996.7–998.8
 A possible source of the pre-policy interval is heartbeat timer regeneration. Attempt one started 4–7ms before the persisted heartbeat. An original timer can wake before the updated deadline, clear the heartbeat timer mask and require a new task. Both shard key managers can advance their minimum scheduled time with a default 1s `TimerProcessorMaxTimeShift` and move a newly generated timer behind that cursor (`go/service/history/shard/task_key_manager.go`, `task_key_generator.go`, Rust `shard/keys.rs`). This is a conditional queue rule. No per-task visibility key or cursor was captured here, so attributing the full interval to that rule would require further evidence.
 
 The candidate strict windows had 32.242s, 30.291s and 29.007s remaining to D at W respectively. Even instantaneous timeout handling plus the required second would already exceed each 30s window. Keep the failures and the original timing anchors. This sample gives no reason to change Matching, shorten the policy or extend the deadline.
+
+The [follow-up cursor trace](scheduler-watcher-cursor.md) observed timer
+regeneration in all six new comparisons. It cannot recover cursor positions
+for the earlier run or identify which operation advanced each cursor.
