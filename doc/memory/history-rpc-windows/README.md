@@ -20,6 +20,7 @@ all request variants, or a specific Rust owner across an entire handoff.
 | --- | --- | --- | ---: | ---: | ---: |
 | [04467fbd5](04467fbd5.tsv) | [52189118720](https://github.com/auenkr/temporal-rs/actions/runs/52189118720) | 18008016384 | 70 | 2 | 7 |
 | [be268a7e4](be268a7e4.tsv) | [52227056439](https://github.com/auenkr/temporal-rs/actions/runs/52227056439) | 18021099671 | 40 | 1 | 38 |
+| [7398d4ca8](7398d4ca8.tsv) | [52230438135](https://github.com/auenkr/temporal-rs/actions/runs/52230438135) | 18023074909 | 70 | 2 | 7 |
 
 Frozen HANDOFF 52224364920, SYNC 52224368672 and PEERS 52224374019 include
 the default and legacy DLQ, enabled SyncActivity and traced peer inventories.
@@ -63,3 +64,28 @@ belongs to a future candidate. Neither system cancellation nor unregistered
 state-machine invocation has a successful target in pinned Go. Keep them
 distinct from successful CHASM cancellation. Additional trace instrumentation
 is optional for runtime behavior but required for direct evidence claims.
+
+## Comparable capture result
+
+HANDOFF 52227596536, SYNC 52227603849 and PEERS 52227610984 passed on
+`7398d4ca8`. The unchanged strict checker used all three inputs. Comparing
+the results with `04467fbd5` shows identical method names, outcomes, successful
+tests and rejection tests on all 79 rows. Restoring the probes recovered
+all 30 additional successes and the system cancellation rejection without
+a service change. The 40 to 70 difference measures capture coverage.
+
+Only two unmatched-row counts changed relative to `04467fbd5`. Both went
+from zero to one. In PEERS, Go Matching recorded an extra queue_executors
+RecordWorkflowTaskStarted Unknown with workflow and run IDs. Go Frontend
+recorded an extra child_workflow RespondWorkflowTaskCompleted Unknown with
+message "Workflow task not found." The comparison has ten unmatched rows
+in total, including four each on DescribeWorkflowExecution and
+RecordActivityTaskStarted. The strict result retains all of them. It cannot
+determine whether the differences are timing-sensitive or semantic.
+
+CancelNexusOperation and InvokeStateMachineMethod remain rejection-only.
+The seven unobserved methods are CompleteNexusOperation,
+CompleteNexusOperationChasm, ImportWorkflowExecution, ReapplyEvents,
+ReplicateEventsV2, ReplicateWorkflowState and StreamWorkflowReplicationMessages.
+The independent checks above used the original frozen SHA. Do not combine
+them with this instrumented report to claim 77 same-revision successes.
