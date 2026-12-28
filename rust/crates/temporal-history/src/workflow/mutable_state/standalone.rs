@@ -34,6 +34,7 @@ pub(crate) enum Update {
 pub(crate) enum WriteResult {
     Applied,
     CancelRequested,
+    ResetRequested,
     Duplicate,
 }
 use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
@@ -473,7 +474,10 @@ impl MutableState {
         }
         let root: a::ActivityState = self.activity_data("")?;
         let waiting = root.status() == Phase::Scheduled;
-        let running = matches!(root.status(), Phase::Started | Phase::CancelRequested);
+        let running = matches!(
+            root.status(),
+            Phase::Started | Phase::CancelRequested | Phase::ResetRequested
+        );
         if !waiting && !running {
             return Ok(false);
         }
@@ -568,7 +572,7 @@ impl MutableState {
                 ActivityExecutionStatus::Running,
                 PendingActivityState::Scheduled,
             ),
-            Phase::Started => (
+            Phase::Started | Phase::ResetRequested => (
                 ActivityExecutionStatus::Running,
                 PendingActivityState::Started,
             ),
@@ -799,7 +803,7 @@ impl MutableState {
                 .as_ref()
                 .is_some_and(|previous| previous.request_id == req.request_id)
         {
-            return Ok(WriteResult::Duplicate);
+            return self.replay_activity_operator();
         }
         if let Update::RequestCancel(req) = &update
             && let Some(previous) = &root.cancel_state
@@ -823,6 +827,9 @@ impl MutableState {
             Update::Reset(req)
                 if !req.request_id.is_empty() && root.last_reset_request_id == req.request_id =>
             {
+                if root.status() == Phase::ResetRequested {
+                    return self.replay_activity_operator();
+                }
                 return Ok(WriteResult::Duplicate);
             }
             Update::Pause(req)
@@ -881,6 +888,46 @@ impl MutableState {
         };
         let (phase, identity) = match update {
             Update::Reset(req) => {
+                if root.status() == Phase::CancelRequested {
+                    return Err(ServiceError::failed_precondition(
+                        "cannot reset an activity with a pending cancellation",
+                    )
+                    .into());
+                }
+                if root.status() == Phase::ResetRequested {
+                    return Err(ServiceError::failed_precondition(
+                        "cannot reset an activity with a pending reset",
+                    )
+                    .into());
+                }
+                if root.status() == Phase::Started && !req.restore_original_options {
+                    if root.eager_execution_accepted
+                        && attempt.started_time.is_some()
+                        && attempt.complete_time.is_none()
+                    {
+                        let started = time_value(attempt.started_time.as_ref());
+                        let heartbeat = started.max(time_value(info.last_heartbeat_time.as_ref()));
+                        for (kind, base, timeout) in [
+                            (start_timer(), started, root.start_to_close_timeout),
+                            (heartbeat_timer(), heartbeat, root.heartbeat_timeout),
+                        ] {
+                            if !matches!(
+                                self.chasm_nodes[""].metadata.attributes.as_ref(),
+                                Some(Attributes::ComponentAttributes(attrs))
+                                    if attrs.pure_tasks.iter().any(|task| task.type_id == kind)
+                            ) {
+                                self.schedule_standalone_timer(kind, base, timeout, attempt.stamp)?;
+                            }
+                        }
+                    }
+                    root.status = Phase::ResetRequested as i32;
+                    root.reset_should_clear_heartbeat = req.reset_heartbeat;
+                    if !req.request_id.is_empty() {
+                        root.last_reset_request_id = req.request_id;
+                    }
+                    self.activity_node("", Some(archetype()), &root);
+                    return Ok(WriteResult::Applied);
+                }
                 if !idle
                     || attempt.current_retry_interval.is_none()
                     || req.restore_original_options
@@ -1000,13 +1047,15 @@ impl MutableState {
                     root.heartbeat_timeout,
                     attempt.stamp,
                 )?;
-                return Ok(if root.status() == Phase::CancelRequested {
-                    WriteResult::CancelRequested
-                } else {
-                    WriteResult::Applied
+                return Ok(match root.status() {
+                    Phase::CancelRequested => WriteResult::CancelRequested,
+                    Phase::ResetRequested => WriteResult::ResetRequested,
+                    _ => WriteResult::Applied,
                 });
             }
             Update::RequestCancel(req) => {
+                root.reset_should_clear_heartbeat = false;
+                root.reset_restore_options = false;
                 root.cancel_state = Some(a::ActivityCancelState {
                     identity: req.identity.clone(),
                     request_id: req.request_id,
@@ -1048,8 +1097,11 @@ impl MutableState {
                     })),
                     ..Default::default()
                 };
-                let retry =
-                    retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()));
+                let retry = if root.status() == Phase::ResetRequested {
+                    Ok(Duration::ZERO)
+                } else {
+                    retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()))
+                };
                 let reason = match retry {
                     Ok(delay) => {
                         let identity = attempt.last_worker_identity.clone();
@@ -1106,8 +1158,11 @@ impl MutableState {
                 let Some(failure) = failure else {
                     return Err(Error::NotPorted("standalone failure without details"));
                 };
-                let retry =
-                    retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()));
+                let retry = if root.status() == Phase::ResetRequested {
+                    Ok(Duration::ZERO)
+                } else {
+                    retry::backoff(&root, attempt.count, &failure, time_value(now.as_ref()))
+                };
                 outcome.retry_state = match retry {
                     Ok(delay) => {
                         self.schedule_standalone_retry(

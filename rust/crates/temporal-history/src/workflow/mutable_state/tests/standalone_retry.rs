@@ -23,6 +23,14 @@ fn activity_state() -> (MutableState, Arc<TestShard>) {
 }
 
 fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<TestShard>) {
+    eager_attempt(timeout, window, None)
+}
+
+fn eager_attempt(
+    timeout: Duration,
+    window: Option<Duration>,
+    heartbeat: Option<Duration>,
+) -> (MutableState, Arc<TestShard>) {
     let (mut state, shard) = activity_state();
     state
         .create_standalone(StartActivityExecutionRequest {
@@ -30,6 +38,7 @@ fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<Test
             request_eager_execution: true,
             schedule_to_close_timeout: Some(to_proto_duration(timeout)),
             start_to_close_timeout: window.map(to_proto_duration),
+            heartbeat_timeout: heartbeat.map(to_proto_duration),
             retry_policy: Some(RetryPolicy {
                 initial_interval: Some(to_proto_duration(Duration::SECOND)),
                 maximum_interval: Some(to_proto_duration(Duration::SECOND)),
@@ -40,6 +49,53 @@ fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<Test
         })
         .unwrap();
     (state, shard)
+}
+
+#[test]
+fn pending_reset_uses_original_attempt_deadline_once() {
+    let (mut state, shard) = eager(Duration::HOUR, Some(Duration::MINUTE));
+    shard.seconds.store(15, Ordering::SeqCst);
+    state
+        .apply_standalone(&Token::default(), Update::Reset(Default::default()))
+        .unwrap();
+    let due = NOW + chrono::Duration::minutes(1);
+    assert!(!state.expire_standalone(NOW).unwrap());
+    assert!(state.expire_standalone(due).is_err());
+    shard.seconds.store(60, Ordering::SeqCst);
+    assert!(state.expire_standalone(due).unwrap());
+    assert!(!state.expire_standalone(due).unwrap());
+    assert!(state.standalone_valid(2).unwrap());
+    assert_eq!(state.standalone_info(false).unwrap().attempt, 1);
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+}
+
+#[test]
+fn pending_reset_heartbeat_renewal_fences_old_deadlines() {
+    let (mut state, shard) = eager_attempt(
+        Duration::HOUR,
+        Some(Duration::MINUTE),
+        Some(Duration::SECOND * 20),
+    );
+    let token = Token::default();
+    shard.seconds.store(5, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Heartbeat(None))
+        .unwrap();
+    shard.seconds.store(10, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Reset(Default::default()))
+        .unwrap();
+    shard.seconds.store(15, Ordering::SeqCst);
+    state
+        .apply_standalone(&token, Update::Heartbeat(None))
+        .unwrap();
+    for seconds in [20, 25, 30, 35, 60] {
+        shard.seconds.store(seconds, Ordering::SeqCst);
+        let fire = NOW + chrono::Duration::seconds(seconds);
+        assert_eq!(state.expire_standalone(fire).unwrap(), seconds == 35);
+    }
+    assert!(state.standalone_valid(2).unwrap());
+    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
 }
 
 fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
