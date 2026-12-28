@@ -3,7 +3,7 @@
 [Actions 52281297679, job 161681984660](https://github.com/auenkr/temporal-rs/actions/runs/52281297679/job/161681984660)
 passed at 410f83a76dea5853134cabec2d03db0c637b3b5e on 1c9f79945 with
 Go 6f1263af4e13f70502187053004d4680d582e043.
-[Artifact 18044328049](https://github.com/auenkr/temporal-rs/actions/artifacts/18044328049)
+[Artifact 18044328049](https://github.com/auenkr/temporal-rs/actions/runs/52281297679/artifacts/18044328049)
 retains the protobuf histories, executor log, overlay and formatting patch.
 The follow-up commit retains the runner's Go formatting.
 
