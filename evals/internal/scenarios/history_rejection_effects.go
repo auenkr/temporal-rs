@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -31,8 +32,26 @@ func historyRejectionEffects(ctx context.Context, env *Env) error {
 	}
 	ns := namespace.GetNamespaceInfo().GetId()
 	id := uuid.NewString()
+	observe, err := rejectionObservers(ctx, ns, id)
+	if err != nil {
+		return err
+	}
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id}, "rejection-control")
 	if err != nil {
+		return err
+	}
+	var baseline string
+	if err := eventually(ctx, 30*time.Second, func() error {
+		current, err := observe()
+		if err != nil {
+			return err
+		}
+		if current == "" || current != baseline {
+			baseline = current
+			return fmt.Errorf("waiting for seed queue and visibility writes: %q", current)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
@@ -69,6 +88,10 @@ SELECT jsonb_build_array(
 		if current, err := chainSQL(ctx, ns, snapshot); err != nil || current != stored {
 			return fmt.Errorf("%s changed namespace snapshot: %v", label, err)
 		}
+		if current, err := observe(); err != nil || current != baseline {
+			return fmt.Errorf("%s queue/visibility baseline=%q current=%q: %v", label, baseline, current, err)
+		}
+		fmt.Printf("rejection effects %s queues=unchanged visibility=unchanged\n", label)
 		fmt.Printf("rejection %s Unknown details=0 nilReply=true mutable=unchanged sql=unchanged\n", label)
 		return nil
 	}
@@ -98,5 +121,60 @@ SELECT jsonb_build_array(
 			return err
 		}
 	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+	if current, err := observe(); err != nil || current != baseline {
+		return fmt.Errorf("delayed queue/visibility baseline=%q current=%q: %v", baseline, current, err)
+	}
+	fmt.Println("rejection effects seed=observed delayed=unchanged")
 	return nil
+}
+
+func rejectionObservers(ctx context.Context, ns, id string) (func() (string, error), error) {
+	db, visibility := os.Getenv("DBNAME"), os.Getenv("VISIBILITY_DBNAME")
+	if os.Getenv("SQL_PORT") != "5432" || !(db == "temporal_baseline" && visibility == "temporal_visibility_baseline" || db == "temporal_rust_history" && visibility == "temporal_visibility_rust_history") {
+		return nil, fmt.Errorf("requires paired disposable databases")
+	}
+	connect := "\n\\connect " + visibility + "\n"
+	setup := `CREATE TABLE eval_queue_writes (source text NOT NULL);
+CREATE FUNCTION eval_queue_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF position(convert_to(TG_ARGV[0], 'UTF8') IN NEW.data) > 0 OR
+     position(convert_to(TG_ARGV[1], 'UTF8') IN NEW.data) > 0 THEN
+    INSERT INTO eval_queue_writes VALUES (TG_TABLE_NAME);
+  END IF;
+  RETURN NEW;
+END; $$;
+`
+	if _, err := uuid.Parse(ns); err != nil {
+		return nil, err
+	}
+	for _, table := range []string{"transfer_tasks", "timer_tasks", "visibility_tasks", "replication_tasks", "history_immediate_tasks", "history_scheduled_tasks", "tasks", "tasks_v2"} {
+		setup += fmt.Sprintf("CREATE TRIGGER eval_capture AFTER INSERT OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION eval_queue_write(:'wid', '%s');\n", table, ns)
+	}
+	if _, err := chainSQL(ctx, id, setup); err != nil {
+		return nil, err
+	}
+	if _, err := chainSQL(ctx, ns, connect+`CREATE TABLE eval_visibility_writes (operation text NOT NULL);
+CREATE FUNCTION eval_visibility_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.namespace_id = TG_ARGV[0] OR NEW.namespace_id = TG_ARGV[0] THEN
+    INSERT INTO eval_visibility_writes VALUES (TG_OP);
+  END IF;
+  RETURN NULL;
+END; $$;
+CREATE TRIGGER eval_capture AFTER INSERT OR UPDATE OR DELETE ON executions_visibility FOR EACH ROW EXECUTE FUNCTION eval_visibility_write(:'wid');`); err != nil {
+		return nil, err
+	}
+	return func() (string, error) {
+		return chainSQL(ctx, id, `SELECT count(*) AS writes,
+ coalesce(bool_or(source='transfer_tasks') AND bool_or(source='visibility_tasks') AND bool_or(source IN ('tasks','tasks_v2')),false) AS seeded
+ FROM eval_queue_writes \gset
+`+connect+`SELECT :writes, count(*) FROM eval_visibility_writes
+ WHERE :'seeded'::boolean AND EXISTS (SELECT FROM executions_visibility WHERE workflow_id=:'wid')
+ HAVING count(*) > 0;`)
+	}, nil
 }
