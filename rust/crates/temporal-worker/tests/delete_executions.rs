@@ -222,7 +222,8 @@ async fn chain_handoffs() {
         };
         let hist: History = load(dir, &format!("{case}.pb"));
         use temporal_proto::temporal::api::history::v1::history_event::Attributes as Event;
-        let Some(Event::WorkflowExecutionStartedEventAttributes(start)) = &hist.events[0].attributes
+        let Some(Event::WorkflowExecutionStartedEventAttributes(start)) =
+            &hist.events[0].attributes
         else {
             panic!("missing start")
         };
