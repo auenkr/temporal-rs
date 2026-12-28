@@ -5,6 +5,9 @@ on:
       schedule_to_start:
         type: boolean
         default: false
+      reset_and_early:
+        type: boolean
+        default: false
       paused_options:
         type: boolean
         default: false
@@ -36,7 +39,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
+        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
         kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -104,7 +107,7 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
-          if test "$RETRY_OUTCOME" = paused-options; then
+          if [[ "$RETRY_OUTCOME" == paused-options || "$RETRY_OUTCOME" == reset || "$RETRY_OUTCOME" == early ]]; then
             printf '\nhistory.enableStandaloneActivityOperatorCommands:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
@@ -115,7 +118,20 @@ jobs:
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Fxc 'paused-options replay=unchanged reset=held resumed=1 stamp=6 completed=true' results/retry.trace)" = 1
           test "$(grep -c '^reset dispatch=' results/retry.trace)" = 1
-      - if: ${{ !inputs.timeout_retries && !inputs.paused_options && !inputs.schedule_to_start }}
+      - if: inputs.reset_and_early
+        run: |
+          test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
+          case "$RETRY_OUTCOME" in
+            reset)
+              test "$(grep -Ec '^reset dispatch=.+ started=.+ old due=.+ no duplicate through ' results/retry.trace)" = 1
+              ;;
+            early)
+              test "$(grep -Ec '^retry resumed early at .+ original due=' results/retry.trace)" = 1
+              test "$(grep -Ec '^retry [0-9a-f-]+ started=.* stamp=4 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace)" = 1
+              ;;
+            *) exit 1 ;;
+          esac
+      - if: ${{ !inputs.timeout_retries && !inputs.paused_options && !inputs.reset_and_early && !inputs.schedule_to_start }}
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Ec '^retry [0-9a-f-]+ (canceled before |started=)' results/retry.trace)" = 1

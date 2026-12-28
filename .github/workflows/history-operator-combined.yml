@@ -11,6 +11,10 @@ jobs:
     uses: ./.github/workflows/history-standalone-retry.yml
     with:
       paused_options: true
+  reset-and-early:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      reset_and_early: true
   compare:
     strategy:
       fail-fast: false
