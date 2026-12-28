@@ -35,8 +35,12 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace,tests/reclaim_child}/guarded.rs
-          git diff -- crates/temporal-worker
-          cargo check --locked -p temporal-worker --lib
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/reclaim_child}/guarded.rs
+          cargo test --locked -p temporal-worker --test reclaim_child -- --list > "$RUNNER_TEMP/default-tests"
+          grep -Fq 'compare_and_replay: test' "$RUNNER_TEMP/default-tests"
+          if grep -Fq 'guarded::' "$RUNNER_TEMP/default-tests"; then
+            echo "Unexpected guarded family in default build"
+            exit 1
+          fi
           cargo test --locked -p temporal-worker --features delete-namespace-eval --test reclaim_child -- guarded::guarded_family --exact --nocapture | tee "$RUNNER_TEMP/result"
           grep -Fq 'test guarded::guarded_family ... ok' "$RUNNER_TEMP/result"

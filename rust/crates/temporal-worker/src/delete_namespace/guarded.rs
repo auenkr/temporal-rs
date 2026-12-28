@@ -16,10 +16,17 @@ pub const EVAL_NAMESPACE: &str = "temporal-delete-family-eval";
 pub const PARENT: &str = "temporal-sys-delete-namespace-workflow";
 pub const WORKFLOWS: [&str; 3] = [PARENT, RECLAIM_WORKFLOW, reclaim::DELETE_EXECUTIONS];
 pub const LOCAL_ACTIVITIES: [&str; 11] = [
-    GET_INFO, CHECK_PROTECTED, CHECK_NEXUS, MARK_NAMESPACE_DELETED,
-    GENERATE_DELETED_NAMESPACE_NAME, RENAME_NAMESPACE,
-    "GetNamespaceCacheRefreshInterval", "IsAdvancedVisibilityActivity",
-    "CountExecutionsAdvVisibilityActivity", "DeleteNamespaceActivity", executions::NEXT_PAGE,
+    GET_INFO,
+    CHECK_PROTECTED,
+    CHECK_NEXUS,
+    MARK_NAMESPACE_DELETED,
+    GENERATE_DELETED_NAMESPACE_NAME,
+    RENAME_NAMESPACE,
+    "GetNamespaceCacheRefreshInterval",
+    "IsAdvancedVisibilityActivity",
+    "CountExecutionsAdvVisibilityActivity",
+    "DeleteNamespaceActivity",
+    executions::NEXT_PAGE,
 ];
 
 /// In-memory replies only. No persistence, visibility, History or RPC handles.
@@ -31,10 +38,17 @@ pub struct MockProviders {
 pub struct OfflineFamily(Arc<Registry>);
 
 fn denied() -> Error {
-    Error::application("outside deletion evaluation fixture", "InvalidArgument", true)
+    Error::application(
+        "outside deletion evaluation fixture",
+        "InvalidArgument",
+        true,
+    )
 }
 
-fn decode<T: DeserializeOwned + Default>(ctx: &Context, input: Option<&Payloads>) -> Result<T, Error> {
+fn decode<T: DeserializeOwned + Default>(
+    ctx: &Context,
+    input: Option<&Payloads>,
+) -> Result<T, Error> {
     if ctx.info().namespace != EVAL_NAMESPACE {
         return Err(denied());
     }
@@ -59,7 +73,10 @@ impl OfflineFamily {
         let mut registry = Registry::new();
         registry.workflow(PARENT, |ctx, input| async move {
             let params: parent::DeleteNamespaceParams = decode(&ctx, input.as_ref())?;
-            if !matches!((params.namespace_id.as_str(), params.namespace.as_str()), ("", "fixture") | ("abcde123", "")) {
+            if !matches!(
+                (params.namespace_id.as_str(), params.namespace.as_str()),
+                ("", "fixture") | ("abcde123", "")
+            ) {
                 return Err(denied().into());
             }
             let result = parent::delete_namespace(&ctx, params).await?;
@@ -93,9 +110,14 @@ impl OfflineFamily {
                         GENERATE_DELETED_NAMESPACE_NAME => value::json("fixture-deleted-abcde"),
                         "GetNamespaceCacheRefreshInterval" => value::json(&3_000_000_000i64),
                         "IsAdvancedVisibilityActivity" => value::json(&true),
-                        "CountExecutionsAdvVisibilityActivity" => value::json(&mocks.execution_count),
+                        "CountExecutionsAdvVisibilityActivity" => {
+                            value::json(&mocks.execution_count)
+                        }
                         executions::NEXT_PAGE => temporal_common::payload::from_bytes([]),
-                        CHECK_PROTECTED | CHECK_NEXUS | MARK_NAMESPACE_DELETED | RENAME_NAMESPACE
+                        CHECK_PROTECTED
+                        | CHECK_NEXUS
+                        | MARK_NAMESPACE_DELETED
+                        | RENAME_NAMESPACE
                         | "DeleteNamespaceActivity" => return Ok(None),
                         _ => return Err(denied()),
                     };
