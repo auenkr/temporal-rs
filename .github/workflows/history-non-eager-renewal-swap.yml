@@ -2,8 +2,12 @@ name: History non-eager heartbeat takeover
 on:
   workflow_dispatch:
     inputs:
+      worker_budget:
+        description: Reject a worker delay beyond schedule-to-close (takes precedence over all other options)
+        type: boolean
+        default: false
       retryable:
-        description: Fail attempt two with a retryable worker error (takes precedence over all other options)
+        description: Fail attempt two with a retryable worker error (takes precedence over other failure options)
         type: boolean
         default: false
       retry_failure:
@@ -30,9 +34,10 @@ jobs:
     with:
       timeout_retries: true
       non_eager_heartbeat: true
-      renewal_swap: ${{ inputs.renewal_swap && !inputs.worker_delay && !inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
-      timeout_takeover: ${{ !inputs.renewal_swap || inputs.worker_delay || inputs.retry_success || inputs.retry_failure || inputs.retryable }}
-      retry_success: ${{ (inputs.retry_success || inputs.worker_delay) && !inputs.retry_failure && !inputs.retryable }}
-      retry_failure: ${{ inputs.retry_failure || inputs.retryable }}
-      retryable: ${{ inputs.retryable }}
-      worker_delay: ${{ inputs.worker_delay && !inputs.retry_failure && !inputs.retryable }}
+      renewal_swap: ${{ !inputs.worker_budget && inputs.renewal_swap && !inputs.worker_delay && !inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
+      timeout_takeover: ${{ inputs.worker_budget || !inputs.renewal_swap || inputs.worker_delay || inputs.retry_success || inputs.retry_failure || inputs.retryable }}
+      retry_success: ${{ !inputs.worker_budget && (inputs.retry_success || inputs.worker_delay) && !inputs.retry_failure && !inputs.retryable }}
+      retry_failure: ${{ !inputs.worker_budget && (inputs.retry_failure || inputs.retryable) }}
+      retryable: ${{ !inputs.worker_budget && inputs.retryable }}
+      worker_delay: ${{ !inputs.worker_budget && inputs.worker_delay && !inputs.retry_failure && !inputs.retryable }}
+      worker_budget: ${{ inputs.worker_budget }}

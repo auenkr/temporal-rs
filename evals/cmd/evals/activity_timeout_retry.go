@@ -87,6 +87,15 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	}
 	var first *wf.PollActivityTaskQueueResponse
 	nonEager := os.Getenv("NON_EAGER_HEARTBEAT") == "true"
+	workerBudget := os.Getenv("WORKER_BUDGET") == "true"
+	if workerBudget {
+		if !nonEager || owner == "" || budget {
+			return fmt.Errorf("worker budget requires non-eager takeover")
+		}
+		req.RetryPolicy.InitialInterval = durationpb.New(10 * time.Second)
+		req.ScheduleToCloseTimeout = durationpb.New(20 * time.Second)
+		req.StartToCloseTimeout = durationpb.New(15 * time.Second)
+	}
 	if nonEager {
 		if checkpoint == nil || budget || (swap && owner != "") {
 			return fmt.Errorf("invalid non-eager heartbeat mode")
@@ -140,17 +149,23 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	workerDelay := os.Getenv("WORKER_DELAY") == "true"
 	earliest := base.Add(window - time.Millisecond)
 	policyDelay := delay
-	if workerDelay {
-		if !nonEager || owner == "" || os.Getenv("RETRY_SUCCESS") != "true" {
+	if workerDelay || workerBudget {
+		if !nonEager || owner == "" || (!workerBudget && os.Getenv("RETRY_SUCCESS") != "true") {
 			return fmt.Errorf("worker delay requires non-eager backoff takeover and completion")
 		}
 		delay = 20250 * time.Millisecond
+		if workerBudget {
+			delay = 25250 * time.Millisecond
+		}
 		prior = &failure.Failure{Message: "retry after checkpoint", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{
 			Type: "Transient", NextRetryDelay: durationpb.New(delay),
 		}}}
 		earliest = time.Now()
 		if _, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: first.TaskToken, Identity: req.Identity, Failure: prior}); err != nil {
 			return fmt.Errorf("worker delay: %w", err)
+		}
+		if workerBudget {
+			return workerDelayBudget(ctx, cell, req, desc, first, owner, prior, checkpoint, base)
 		}
 	}
 	var due time.Time
@@ -338,12 +353,7 @@ func observeRetryQueue(ctx context.Context, cell *restoreCluster, poll *wf.PollA
 	return nil
 }
 
-func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string, kind enums.TimeoutType, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration) error {
-	run := uuid.MustParse(desc.RunId)
-	before, err := standaloneRows(ctx, "global_active", run)
-	if err != nil {
-		return err
-	}
+func retryOwners(owner string) (string, string, string) {
 	from, to := os.Getenv("GO_SERVER"), os.Getenv("RUST_SERVER")
 	next := "history"
 	if owner == "history" {
@@ -353,6 +363,16 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	if os.Getenv("TIMEOUT_RESTART") == owner {
 		to, next = from, owner
 	}
+	return from, to, next
+}
+
+func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string, kind enums.TimeoutType, desc *wf.DescribeActivityExecutionRequest, prior *failure.Failure, checkpoint *common.Payloads, due time.Time, delay time.Duration) error {
+	run := uuid.MustParse(desc.RunId)
+	before, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	from, to, next := retryOwners(owner)
 	if err := checkHistoryBinary(cell, from); err != nil {
 		return err
 	}

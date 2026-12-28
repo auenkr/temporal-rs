@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      worker_budget:
+        type: boolean
+        default: false
       worker_delay:
         type: boolean
         default: false
@@ -95,6 +98,7 @@ jobs:
       RETRY_FAILURE: ${{ inputs.retry_failure }}
       WORKER_RETRYABLE: ${{ inputs.retryable }}
       WORKER_DELAY: ${{ inputs.worker_delay }}
+      WORKER_BUDGET: ${{ inputs.worker_budget }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -197,11 +201,14 @@ jobs:
             exhaust) grep -Eq '^retry [0-9a-f-]+ started=.* stamp=2 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace ;;
             *) exit 1 ;;
           esac
-      - if: inputs.timeout_retries && !inputs.timeout_budget && !inputs.retry_success && !inputs.retry_failure
+      - if: inputs.timeout_retries && !inputs.timeout_budget && !inputs.retry_success && !inputs.retry_failure && !inputs.worker_budget
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
-      - if: inputs.timeout_takeover && !inputs.schedule_to_start
+      - if: inputs.worker_budget
+        run: |
+          test "$(grep -Fxc "worker-budget=$RESTORE_RUST_PEERS->$TIMEOUT_RESTART status=Failed retry=Timeout checkpoint=1 stale=NotFound redelivery=0" results/retry.trace)" = 1
+      - if: inputs.timeout_takeover && !inputs.schedule_to_start && !inputs.worker_budget
         run: |
           if test "$WORKER_DELAY" = true; then
             test "$(grep -c '^worker-delay=20.25s policy=40s source=WorkerOverride ' results/retry.trace)" = 1
