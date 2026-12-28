@@ -1,7 +1,7 @@
 name: Frontend durable Worker lease
 on:
   push:
-    branches: [wip/m2-combined-worker-lease, wip/m6-frontend-lease, wip/m6-matching-lease, wip/m6-system-lease]
+    branches: [wip/m6-frontend-lease, wip/m6-matching-lease, wip/m6-system-lease]
     paths: ['rust/**', 'evals/**', '.github/workflows/frontend-worker-lease.yml']
   workflow_dispatch:
     inputs:

@@ -15,3 +15,11 @@ Actions 52238779872 passed 3/3 on a65478c0bad0e92d9186ef23c6945edcddfd89aa. Test
 | Rust | Rust | 6116 | 161543204890 | 18026847710 |
 
 Scope is automatic lease emission by a single per-namespace runtime. Global Worker aggregation, SDK telemetry and resource metrics, shutdown transitions, disabled-capability live controls, and automatic emission spanning a History swap remain unverified. The swap regression still drives its own requests. No full workspace CI claim.
+
+## Combined History and Worker verification
+
+On top of 7cafe4970, candidate 4225dfc6ac4d3017c55b0b331936593dd46a135b incorporates the public lease changes through 65032ccab, then 2564918c4 and 2abc90bbb, then 969f9f140, 83308169f, a65478c0b and fc169f619. The namespace Components implementation already matched the prerequisite. The resulting Worker fixture, Components and workflow Worker heartbeat code match fc169f619.
+
+Actions 52400335905 passed all three automatic emission jobs with pinned Go, Rust Worker on Go peers and all Rust. Both Rust Worker jobs also passed the separate fixture-driven public takeover regression. In all-Rust job 162086851054 the first observation at 10 ms and second at 60.36 s shared the poller PID and grouping and instance keys. The 35-second timeout produced two distinct persisted lease runs. This covers namespace Workers only. Global aggregation and shutdown transitions require separate evidence.
+
+Actions 52400335980 passed all four public lease jobs on the same revision with Go Matching and Go Worker, both Frontends and both initial History implementations. Job 162086851429 passed 12 Frontend and 54 client unit tests. These comparisons are separate from the strict History inventory. The documentation follow-up removes only temporary push triggers from the workflows.
