@@ -61,3 +61,17 @@ polling. The comparison allows two positive estimates to differ only when
 the SQL columns, outcome and all other information fields match. The observed
 25 bytes are not a threshold. Run `52189149529` later verified the combined
 matrix on one revision.
+
+## M2 seven-routes verification
+
+[Actions 52360564540](https://github.com/auenkr/temporal-rs/actions/runs/52360564540)
+passed all 20 jobs on attempt 1 at `57af76e43f876038c0730bba64927a7d6be6de21`.
+The timeout groups each passed 4/4 for same-owner retry, takeover and
+insufficient budget across Heartbeat and StartToClose. The failure group
+passed 8/8 across both initial and replacement owners for cancellation
+and exhaustion. This run excludes timeout-driven cancellation and
+pre-expiry budget takeover.
+
+Earlier run `52360120528` stopped all 14 Rust jobs at the formatting gate.
+Moving the eager module declaration after describe fixed the ordering.
+The successful run repeated the full matrix on one SHA with the same gates.
