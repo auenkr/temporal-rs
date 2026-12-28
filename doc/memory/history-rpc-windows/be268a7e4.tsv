@@ -1,0 +1,80 @@
+method	outcome	successful_tests	rejection_tests	unmatched_rows
+AddTasks	success	history_handoff,history_sync	history_handoff,history_sync	0
+CancelNexusOperation	unobserved			0
+CloseShard	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+CompleteNexusOperation	unobserved			0
+CompleteNexusOperationChasm	unobserved			0
+DeepHealthCheck	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+DeleteDLQTasks	success	history_handoff,history_sync	history_handoff,history_sync	0
+DeleteExecution	unobserved			0
+DeleteWorkflowExecution	success	queue_executors		0
+DeleteWorkflowVisibilityRecord	unobserved			0
+DescribeHistoryHost	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+DescribeMutableState	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+DescribeWorkflowExecution	success	continue_as_new,queue_executors		4
+ExecuteMultiOperation	success	history_handoff,history_sync	history_handoff,history_sync	0
+ForceDeleteWorkflowExecution	unobserved			0
+GenerateLastHistoryReplicationTasks	success	history_handoff,history_sync	history_handoff,history_sync	0
+GetDLQMessages	success	history_handoff,history_handoff:legacy_dlq	history_handoff,history_handoff:legacy_dlq	0
+GetDLQReplicationMessages	success	history_handoff:legacy_dlq	history_handoff	0
+GetDLQTasks	success	history_handoff,history_sync	history_handoff,history_sync	0
+GetMutableState	success	cancellation,child_workflow,history_handoff,history_handoff:legacy_dlq,history_sync,query,queue_executors,signal,timer,transfer_dispatch,update,workflow_activity,workflow_complete	history_handoff,history_handoff:legacy_dlq,history_sync	0
+GetReplicationMessages	success	history_handoff:legacy_dlq	history_handoff	0
+GetReplicationStatus	success	history_handoff:legacy_dlq		0
+GetShard	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+GetWorkflowExecutionHistory	success	cancellation,child_workflow,continue_as_new,history_handoff,history_handoff:legacy_dlq,history_sync,query,queue_executors,signal,timer,transfer_dispatch,update,visibility_list,workflow_activity,workflow_complete		0
+GetWorkflowExecutionHistoryReverse	unobserved			0
+GetWorkflowExecutionRawHistory	success	history_handoff,history_sync	history_handoff,history_sync	0
+GetWorkflowExecutionRawHistoryV2	unobserved			0
+ImportWorkflowExecution	unobserved			0
+InvokeStateMachineMethod	rejection-only		history_handoff,history_handoff:legacy_dlq,history_sync	0
+IsActivityTaskValid	unobserved			0
+IsWorkflowTaskValid	unobserved			0
+ListQueues	success	history_handoff,history_sync	history_handoff,history_sync	0
+ListTasks	success	history_handoff,history_sync	history_handoff,history_sync	0
+MergeDLQMessages	success	history_handoff,history_handoff:legacy_dlq	history_handoff,history_handoff:legacy_dlq	0
+PauseActivity	unobserved			0
+PauseWorkflowExecution	unobserved			0
+PollMutableState	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+PollWorkflowExecutionTimeSkipping	success	history_handoff,history_handoff:legacy_dlq,history_sync		0
+PollWorkflowExecutionUpdate	success	update		0
+PurgeDLQMessages	success	history_handoff,history_handoff:legacy_dlq	history_handoff,history_handoff:legacy_dlq	0
+QueryWorkflow	success	query		0
+ReapplyEvents	unobserved			0
+RebuildMutableState	success	history_handoff,history_sync	history_handoff,history_sync	0
+RecordActivityTaskHeartbeat	unobserved			0
+RecordActivityTaskStarted	success	queue_executors,transfer_dispatch		4
+RecordChildExecutionCompleted	unobserved			0
+RecordWorkflowTaskStarted	success	cancellation,child_workflow,continue_as_new,query,queue_executors,signal,timer,transfer_dispatch,update,visibility_list,workflow_activity,workflow_complete		2
+RefreshWorkflowTasks	unobserved			0
+RemoveSignalMutableState	unobserved			0
+RemoveTask	success	history_handoff,history_sync	history_handoff,history_sync	0
+ReplicateEventsV2	unobserved			0
+ReplicateWorkflowState	unobserved			0
+RequestCancelWorkflowExecution	success	cancellation		0
+ResetActivity	unobserved			0
+ResetStickyTaskQueue	unobserved			0
+ResetWorkflowExecution	unobserved			0
+RespondActivityTaskCanceled	unobserved			0
+RespondActivityTaskCompleted	success	cancellation,child_workflow,queue_executors,transfer_dispatch,visibility_list,workflow_activity	queue_executors	0
+RespondActivityTaskFailed	unobserved			0
+RespondWorkflowTaskCompleted	success	cancellation,child_workflow,continue_as_new,query,queue_executors,signal,timer,transfer_dispatch,update,visibility_list,workflow_activity,workflow_complete	queue_executors	0
+RespondWorkflowTaskFailed	unobserved			0
+ScheduleWorkflowTask	unobserved			0
+SignalWithStartWorkflowExecution	unobserved			0
+SignalWorkflowExecution	success	child_workflow,query,queue_executors,signal,update		0
+StartNexusOperation	unobserved			0
+StartWorkflowExecution	success	cancellation,child_workflow,continue_as_new,query,queue_executors,signal,timer,transfer_dispatch,update,visibility_list,workflow_activity,workflow_complete		0
+StreamWorkflowReplicationMessages	unobserved			0
+SyncActivity	success	history_sync	history_handoff,history_sync	0
+SyncShardStatus	success	history_handoff,history_sync	history_handoff,history_sync	0
+SyncWorkflowState	success	history_handoff,history_sync	history_handoff,history_sync	0
+TerminateWorkflowExecution	unobserved			0
+UnbindSession	unobserved			0
+UnpauseActivity	unobserved			0
+UnpauseWorkflowExecution	unobserved			0
+UpdateActivityOptions	unobserved			0
+UpdateWorkflowExecution	success	update	queue_executors	0
+UpdateWorkflowExecutionOptions	unobserved			0
+VerifyChildExecutionCompletionRecorded	unobserved			0
+VerifyFirstWorkflowTaskScheduled	unobserved			0
