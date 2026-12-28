@@ -23,6 +23,12 @@ passed four jobs. `52189778662` and `52189780954` passed on the base.
 - Pause `52197185522` passed 4/4: `161410301797`, `161410302086`,
   `161410302099`, `161410302221`. All four paused retries remained undelivered
   through due +7s, then delivered attempt two once with stamp four after resume.
-- Cancellation `52197182442`: `161410290278`, `161410290694` and `161410290859`
-  passed. Job `161410290719` was still running at the last coordinator update.
-  Combined verification remains pending.
+- Cancellation `52197182442` passed 4/4: `161410290278`, `161410290694`,
+  `161410290719`, `161410290859`. The returning owner recovered the canceled
+  run before eligibility. Replay preserved close time and outcome; stale failure
+  was rejected and no retry reached the poller through due +7s.
+
+Both manual comparisons passed on the same revision (8/8). This covers
+failure-driven retry backoff with two History replacements and a bounded
+single-poller observation, not a concurrent pickup race or physical timer
+deletion. The twenty-case and timeout round-trip suites were not rerun.
