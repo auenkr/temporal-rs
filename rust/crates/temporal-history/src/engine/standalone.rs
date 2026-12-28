@@ -420,13 +420,28 @@ impl WorkflowApi {
         let state = snapshot.execution_state.as_ref().expect("validated");
         // The owner may have closed the displaced run before starting the
         // current run. Apply its delayed close only to that existing replica.
+        // A full snapshot has no mutation base. Require the same immediate
+        // predecessor in storage as for the corresponding incremental close.
+        let close_base = VersionedTransition {
+            namespace_failover_version: version,
+            transition_count: tip.transition_count.saturating_sub(1),
+        };
+        let success = state.status() == WorkflowExecutionStatus::Completed;
+        let terminal = match (tip.transition_count, base) {
+            (2, None) => success && old.is_running(),
+            (2, Some(v)) if v == close_base => {
+                (success && (old.is_running() || completed))
+                    || (old.is_running() && state.status() == WorkflowExecutionStatus::Failed)
+            }
+            (3, Some(v)) if v == close_base => {
+                old.is_running() && state.status() == WorkflowExecutionStatus::Failed
+            }
+            _ => false,
+        };
         let late_close = loses_tie
             && info.last_running_clock < prior_clock
-            && old.is_running()
-            && tip.transition_count == 2
-            && base.is_some_and(|v| v.namespace_failover_version == version && v.transition_count == 1)
+            && terminal
             && state.state() == WorkflowExecutionState::Completed
-            && state.status() == WorkflowExecutionStatus::Completed
             && info.close_time.is_some()
             && snapshot
                 .chasm_nodes
@@ -460,7 +475,7 @@ impl WorkflowApi {
                         return Ok(None);
                     }
                     if late_close
-                        && (local.last().copied() != base
+                        && (local.last() != Some(&close_base)
                             || prior.execution_info().last_running_clock >= info.last_running_clock)
                     {
                         return Err(Error::NotPorted("invalid displaced activity close"));
@@ -495,6 +510,19 @@ impl WorkflowApi {
                             Import::Replace
                         },
                     )?;
+                    if late_close {
+                        use temporal_proto::temporal::api::enums::v1::ActivityExecutionStatus;
+                        let expected = if success {
+                            ActivityExecutionStatus::Completed
+                        } else if tip.transition_count == 3 {
+                            ActivityExecutionStatus::Canceled
+                        } else {
+                            ActivityExecutionStatus::Failed
+                        };
+                        if prior.standalone_info(false)?.status() != expected {
+                            return Err(Error::NotPorted("unexpected displaced activity outcome"));
+                        }
+                    }
                     // The source still owned this run when it wrote the update.
                     // Suppress it locally until the conflict termination arrives.
                     if prior.is_running() {
