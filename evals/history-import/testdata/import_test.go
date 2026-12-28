@@ -136,7 +136,11 @@ func TestHistoryImport(t *testing.T) {
 	}
 	handlerCrash := mode != ""
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
-	interrupted := concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	successorCommit := os.Getenv("IMPORT_SUCCESSOR_COMMIT") == "true"
+	if successorCommit && (first == second || concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true" || os.Getenv("MIXED_IMPORT") == "true") {
+		t.Fatal("successor commit requires an isolated cross-implementation run")
+	}
+	interrupted := concurrent || handlerCrash || lost || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -803,6 +807,7 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			return
 		}
 		crash(second)
+		resumePID := servers.PIDs()["history"]
 		stagedDigest := func() string {
 			t.Helper()
 			verify("0|2")
@@ -856,6 +861,34 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		}
 		if stagedDigest() != before {
 			t.Fatal("gap changed staged history")
+		}
+		if successorCommit {
+			stage(2, 4, true, 6, "0|4")
+			request.HistoryBatches = nil
+			commit, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			if commit.EventsApplied || len(commit.Token) != 0 {
+				t.Fatalf("invalid commit %v", commit)
+			}
+			verify("1|4")
+			if servers.PIDs()["history"] != resumePID {
+				t.Fatal("History changed between resume and commit")
+			}
+			_, err = verifiedExecutable(resumePID, second)
+			check(err)
+			crash(first)
+			got := read(target)
+			if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+				t.Fatalf("cold nodes %v", got.HistoryNodeIds)
+			}
+			for i, batch := range got.HistoryBatches {
+				if !proto.Equal(batch, raw.HistoryBatches[i]) {
+					t.Fatalf("cold batch %d changed", i)
+				}
+			}
+			verify("1|4")
+			t.Logf("successor commit %s -> %s -> %s pid=%d cold=%d run=%s exact cold nodes %v", first, second, first, resumePID, servers.PIDs()["history"], target.RunId, got.HistoryNodeIds)
+			return
 		}
 		t.Logf("overlap and rejected batches preserved %s", before)
 		if os.Getenv("MIXED_IMPORT") == "true" {
