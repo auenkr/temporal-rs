@@ -68,6 +68,9 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
+	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
+		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

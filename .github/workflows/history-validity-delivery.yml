@@ -2,8 +2,12 @@ name: Matching delivery after lost pickup
 on:
   workflow_dispatch:
     inputs:
+      unsent:
+        description: Replace History before the first Matching send (takes precedence over queued options)
+        type: boolean
+        default: false
       queued_race_loss:
-        description: Withhold the winning pickup response after two competing polls (takes precedence over other options)
+        description: Withhold the winning pickup response after two competing polls (takes precedence over other queued options)
         type: boolean
         default: false
       queued_race:
@@ -23,7 +27,7 @@ permissions:
   actions: read
 jobs:
   control:
-    if: ${{ !inputs.queued_race_loss && !inputs.queued_race && !inputs.queued && !inputs.queued_rust_origin }}
+    if: ${{ !inputs.unsent && !inputs.queued_race_loss && !inputs.queued_race && !inputs.queued && !inputs.queued_rust_origin }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
@@ -33,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: ${{ fromJSON(inputs.queued_race_loss && '["queued-go-race-loss","queued-rust-race-loss","queued-source-go-race-loss","queued-source-rust-race-loss"]' || inputs.queued_race && '["queued-go-race","queued-rust-race","queued-source-go-race","queued-source-rust-race"]' || inputs.queued_rust_origin && '["queued-go","queued-source-go","queued-source-rust"]' || inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
+        direction: ${{ fromJSON(inputs.unsent && '["unsent-go-go","unsent-go-rust","unsent-rust-go","unsent-rust-rust"]' || inputs.queued_race_loss && '["queued-go-race-loss","queued-rust-race-loss","queued-source-go-race-loss","queued-source-rust-race-loss"]' || inputs.queued_race && '["queued-go-race","queued-rust-race","queued-source-go-race","queued-source-rust-race"]' || inputs.queued_rust_origin && '["queued-go","queued-source-go","queued-source-rust"]' || inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
