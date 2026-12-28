@@ -67,6 +67,8 @@ def capture(phase):
         return
     require(phase in ('after', 'cold', 'restart') and json.loads(before.read_text()) == active, active)
     successor = 'rust' if phase == 'restart' and os.environ.get('NATIVE_RUST_TAKEOVER') == 'true' else modes[mode][1]
+    if go_takeover:
+        successor = 'go' if phase == 'restart' else 'rust'
     standby = listener(sys.argv[3], 8234, successor)
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
@@ -80,8 +82,11 @@ def capture(phase):
 
 
 def pair(receiver):
-    successor = 'rust' if receiver == 'go-rust' else receiver
-    receiver = 'go' if receiver == 'go-rust' else receiver
+    require(receiver in ("go", "rust", "go-rust", "rust-go"), receiver)
+    require(go_takeover == (receiver == 'rust-go'), receiver)
+    successor = receiver.split('-')[-1]
+    original_receiver = receiver.split('-')[0]
+    receiver = 'go' if go_takeover else original_receiver
     reports = {}
     for mode, (implementation, destination) in modes.items():
         if destination != receiver:
@@ -92,7 +97,7 @@ def pair(receiver):
         require(trace['active'] == json.loads((folder / 'before.json').read_text()), trace)
         owners = [('active', 7234, implementation), ('standby', 8234, successor)]
         if receiver == 'go':
-            owners.append(('ack_standby', 8234, 'go'))
+            owners.append(('ack_standby', 8234, original_receiver))
         for role, port, impl in owners:
             owner = trace[role]
             binary = 'temporal-server-go' if impl == 'go' else 'temporal-server'
@@ -125,7 +130,7 @@ def pair(receiver):
                                                      'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
                                                      'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), trace)
             old, new = prior['standby'], trace['standby']
-            if successor == 'rust':
+            if successor != original_receiver:
                 require(trace['closed_epoch'] >= trace['restart_epoch'] and trace['closed_next'] > trace['restart_next'], trace)
             require(all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
             require(trace['restart_epoch'] > final and trace['restart_next'] >= ack, trace)
@@ -192,6 +197,8 @@ def crash_pair(replacement):
     print(json.dumps(reports))
 
 
+go_takeover = os.environ.get('NATIVE_GO_TAKEOVER') == 'true'
+require(not go_takeover or os.environ.get('NATIVE_RUST_TAKEOVER') != 'true', 'conflicting takeover directions')
 modes = {'go': ('go', 'go'), 'sender': ('rust', 'go'),
          'receiver': ('go', 'rust'), 'history': ('rust', 'rust')}
 identity = {key: os.environ[key] for key in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}

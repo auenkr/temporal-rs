@@ -130,6 +130,9 @@ func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, 
 }
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
+	if offset == 1000 && os.Getenv("NATIVE_STREAM") == "true" && os.Getenv("NATIVE_GO_TAKEOVER") == "true" {
+		return c.startWithPeers(ctx, offset, "receiver")
+	}
 	return c.startWithPeers(ctx, offset, os.Getenv("RESTORE_RUST_PEERS"))
 }
 
