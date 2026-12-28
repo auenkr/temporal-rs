@@ -154,42 +154,45 @@ async fn clean_up(dependencies: &Dependencies) {
     let mut ticks = interval_at(Instant::now() + CLEANUP_INTERVAL, CLEANUP_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let metadata = &dependencies.cluster;
-    let mut deleted = NO_MESSAGE;
+    let mut attempted = NO_MESSAGE;
     loop {
         ticks.tick().await;
+        let queue = &dependencies.queue;
+        let levels = queue.get_ack_levels().await;
         let connected = metadata.all_cluster_info();
         let is_connected = |name: &str| connected.contains_key(name);
         let current = metadata.current_cluster_name();
-        match delete_acknowledged(&dependencies.queue, current, is_connected, deleted).await {
-            Ok(id) => deleted = id,
-            // Go does not repeat a failed deletion until there is more to delete.
-            Err(error) => {
-                tracing::warn!(%error, "Failed to clean up the namespace replication queue.");
-            }
+        let result = delete_acknowledged(levels, current, is_connected, &mut attempted, async |id| {
+            queue.delete_messages_before(id).await
+        })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "Failed to clean up the namespace replication queue.");
         }
     }
 }
 
 /// Deletes the messages before the lowest ack level of the connected clusters, or before the highest
-/// of all if none is connected. Returns up to where messages are deleted.
+/// of all if none is connected. Go advances the attempted cutoff even if deletion fails.
 async fn delete_acknowledged(
-    queue: &NamespaceReplicationQueue,
+    levels: Result<BTreeMap<String, i64>, ServiceError>,
     current_cluster: &str,
     is_connected: impl Fn(&str) -> bool,
-    deleted: i64,
-) -> Result<i64, ServiceError> {
-    let mut levels = queue.get_ack_levels().await?;
+    attempted: &mut i64,
+    delete: impl AsyncFnOnce(i64) -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
+    let mut levels = levels?;
     levels.remove(current_cluster);
     let connected = levels.iter().filter(|(name, _)| is_connected(name));
     let lowest = connected.map(|(_, level)| *level).min();
     let Some(before) = lowest.or_else(|| levels.values().copied().max()) else {
-        return Ok(deleted);
+        return Ok(());
     };
-    if before <= deleted {
-        return Ok(deleted);
+    if before <= *attempted {
+        return Ok(());
     }
-    queue.delete_messages_before(before).await?;
-    Ok(before)
+    *attempted = before;
+    delete(before).await
 }
 
 /// Reads the queue of one cluster.

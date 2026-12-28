@@ -387,10 +387,18 @@ async fn follows_enabled_clusters_until_it_is_stopped() {
 async fn deletes_what_connected_clusters_have_read() {
     let (standby, _) = standby("replicator-cleanup", "local").await;
     let queue = &standby.queue;
-    let clean = async |connected: &[&str], deleted| {
+    let clean = async |connected: &[&str], mut deleted| {
         let is_connected = |name: &str| connected.contains(&name);
-        let result = delete_acknowledged(queue, "standby", is_connected, deleted).await;
-        result.unwrap()
+        delete_acknowledged(
+            queue.get_ack_levels().await,
+            "standby",
+            is_connected,
+            &mut deleted,
+            async |id| queue.delete_messages_before(id).await,
+        )
+        .await
+        .unwrap();
+        deleted
     };
     let left = async || {
         let page = queue.get_replication_messages(-1, 100).await.unwrap().0;
@@ -417,4 +425,32 @@ async fn deletes_what_connected_clusters_have_read() {
     // If none is connected, everything that one of them has read can go.
     assert_eq!(clean(&["standby"], deleted).await, first + 3);
     assert_eq!(left().await, [first + 3, first + 4, first + 5]);
+}
+
+#[tokio::test]
+async fn cleanup_attempts_after_failures() {
+    let mut attempted = 5;
+    let mut calls = Vec::new();
+    for level in [None, Some(10), Some(10), Some(9), Some(12)] {
+        let levels = level
+            .map(|id| BTreeMap::from([("active".to_owned(), id)]))
+            .ok_or_else(|| ServiceError::internal("read"));
+        let result = delete_acknowledged(
+            levels,
+            "standby",
+            |_| true,
+            &mut attempted,
+            async |id| {
+                calls.push(id);
+                if id == 10 {
+                    return Err(ServiceError::internal("delete"));
+                }
+                Ok(())
+            },
+        )
+        .await;
+        println!("cleanup {attempted} {} {}", result.is_err(), calls.len());
+    }
+    assert_eq!(calls, [10, 12]);
+    assert_eq!(attempted, 12);
 }
