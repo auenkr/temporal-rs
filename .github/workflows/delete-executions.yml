@@ -29,6 +29,7 @@ jobs:
           mkdir "$EXECUTIONS_DIR"
           echo "EXECUTIONS_DIR=$EXECUTIONS_DIR" >> "$GITHUB_ENV"
           gofmt evals/scripts/delete-executions.go.inc > "$EXECUTIONS_DIR/delete-executions.go.inc"
+          cmp evals/scripts/delete-executions.go.inc "$EXECUTIONS_DIR/delete-executions.go.inc"
           cp "$EXECUTIONS_DIR/delete-executions.go.inc" go/service/worker/deletenamespace/deleteexecutions/execution_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestExecutionCommands$' ./service/worker/deletenamespace/deleteexecutions
@@ -39,6 +40,7 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/executions,tests/delete_executions}.rs crates/temporal-workflow/src/{env,context,task}.rs
           git diff > "$EXECUTIONS_DIR/format.patch"
+          test ! -s "$EXECUTIONS_DIR/format.patch"
           cargo test --locked -p temporal-worker --test delete_executions -- --ignored --nocapture --test-threads=1 --skip chain_handoffs
       - name: Feed both actual continuation commands into the pinned Go workflow
         working-directory: go

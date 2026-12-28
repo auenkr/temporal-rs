@@ -182,53 +182,96 @@ async fn compare_tasks(dir: &Path, case: &str, limit: u8) {
         turns += 1;
     }
     assert!(turns > 0);
+    if case.starts_with("chain_") || case == "continue_run" {
+        assert_eq!(turns, 3);
+    }
 }
 
 // Inspect the emitted schedules on each side, including nominally empty turns.
 // History replay alone would not prove that the command payload was carried over.
-fn pages(dir:&Path,case:&str,implementation:&str)->Vec<Value>{
- let mut cursors=Vec::new();
- for turn in 0..3{
- let reply:RespondWorkflowTaskCompletedRequest=load(dir,&format!("{case}-{turn}.{implementation}"));
- for command in reply.commands{
- if let Command::ScheduleActivityTaskCommandAttributes(a)=command.attributes.unwrap(){
- let input=json(a.input.as_ref());
- assert_eq!(input["Namespace"],"retired");
- assert_eq!(input["NamespaceID"],"fixture-id");
- cursors.push(input.get("NextPageToken").unwrap().clone());
- }
- }
- }
- cursors
+fn pages(dir: &Path, case: &str, implementation: &str) -> Vec<Value> {
+    let mut cursors = Vec::new();
+    for turn in 0..3 {
+        let reply: RespondWorkflowTaskCompletedRequest =
+            load(dir, &format!("{case}-{turn}.{implementation}"));
+        for command in reply.commands {
+            if let Command::ScheduleActivityTaskCommandAttributes(a) = command.attributes.unwrap() {
+                let input = json(a.input.as_ref());
+                assert_eq!(input["Namespace"], "retired");
+                assert_eq!(input["NamespaceID"], "fixture-id");
+                cursors.push(input.get("NextPageToken").unwrap().clone());
+            }
+        }
+    }
+    cursors
 }
 
 #[tokio::test]
 #[ignore = "requires both producer replies and mock successor tasks"]
-async fn chain_handoffs(){
- let root=std::env::var_os("EXECUTIONS_DIR").unwrap();
- let dir=Path::new(&root);
- for source in ["go","rust"]{
- let case=format!("chain_{source}");
- let original:RespondWorkflowTaskCompletedRequest=load(dir,&format!("continue_run-2.{source}"));
- let Some(Command::ContinueAsNewWorkflowExecutionCommandAttributes(next))=&original.commands[0].attributes else {panic!("missing continuation")};
- let hist:History=load(dir,&format!("{case}.pb"));
- let Some(temporal_proto::temporal::api::history::v1::history_event::Attributes::WorkflowExecutionStartedEventAttributes(start))=&hist.events[0].attributes else {panic!("missing start")};
- assert_eq!(start.input,next.input);
- assert_eq!(start.continued_execution_run_id,"11111111-2222-4333-8444-555555555555");
- assert_eq!(start.first_execution_run_id,start.continued_execution_run_id);
- assert_ne!(start.original_execution_run_id,start.first_execution_run_id);
- let exec=WorkflowExecution{workflow_id:"execution-fixture".into(),run_id:start.original_execution_run_id.clone()};
- replay(registry(None),"fixture",exec,hist).await.unwrap();
- compare_tasks(dir,&case,4).await;
- for consumer in ["go","rust"]{
- let mut all=pages(dir,"continue_run",source);
- all.extend(pages(dir,&case,consumer));
- assert_eq!(Value::Array(all),serde_json::json!([null,"AQD/","AgD/","AwD/"]));
- let last:RespondWorkflowTaskCompletedRequest=load(dir,&format!("{case}-2.{consumer}"));
- assert_eq!(last.commands.len(),1);
- let Some(Command::CompleteWorkflowExecutionCommandAttributes(done))=&last.commands[0].attributes else {panic!("successor must complete")};
- assert_eq!(json(done.result.as_ref()),serde_json::json!({"SuccessCount":32,"ErrorCount":4}));
- println!("verified {source} -> {consumer}: four distinct page cursors, 32 successes and 4 errors");
- }
- }
+async fn chain_handoffs() {
+    let root = std::env::var_os("EXECUTIONS_DIR").unwrap();
+    let dir = Path::new(&root);
+    for source in ["go", "rust"] {
+        let case = format!("chain_{source}");
+        let original: RespondWorkflowTaskCompletedRequest =
+            load(dir, &format!("continue_run-2.{source}"));
+        let Some(Command::ContinueAsNewWorkflowExecutionCommandAttributes(next)) =
+            &original.commands[0].attributes
+        else {
+            panic!("missing continuation")
+        };
+        let hist: History = load(dir, &format!("{case}.pb"));
+        use temporal_proto::temporal::api::history::v1::history_event::Attributes as Event;
+        let Some(Event::WorkflowExecutionStartedEventAttributes(start)) = &hist.events[0].attributes
+        else {
+            panic!("missing start")
+        };
+        assert_eq!(start.input, next.input);
+        assert_eq!(
+            start.continued_execution_run_id,
+            "11111111-2222-4333-8444-555555555555"
+        );
+        assert_eq!(
+            start.first_execution_run_id,
+            start.continued_execution_run_id
+        );
+        assert_ne!(
+            start.original_execution_run_id,
+            start.first_execution_run_id
+        );
+        let exec = WorkflowExecution {
+            workflow_id: "execution-fixture".into(),
+            run_id: start.original_execution_run_id.clone(),
+        };
+        for turn in 0..3 {
+            let task: PollWorkflowTaskQueueResponse = load(dir, &format!("{case}-{turn}.task"));
+            assert_eq!(task.workflow_execution.as_ref(), Some(&exec));
+            assert_eq!(task.history.unwrap().events[0], hist.events[0]);
+        }
+        replay(registry(None), "fixture", exec, hist).await.unwrap();
+        compare_tasks(dir, &case, 4).await;
+        for consumer in ["go", "rust"] {
+            let mut all = pages(dir, "continue_run", source);
+            all.extend(pages(dir, &case, consumer));
+            assert_eq!(
+                Value::Array(all),
+                serde_json::json!([null, "AQD/", "AgD/", "AwD/"])
+            );
+            let last: RespondWorkflowTaskCompletedRequest =
+                load(dir, &format!("{case}-2.{consumer}"));
+            assert_eq!(last.commands.len(), 1);
+            let Some(Command::CompleteWorkflowExecutionCommandAttributes(done)) =
+                &last.commands[0].attributes
+            else {
+                panic!("successor must complete")
+            };
+            assert_eq!(
+                json(done.result.as_ref()),
+                serde_json::json!({"SuccessCount":32,"ErrorCount":4})
+            );
+            println!(
+                "verified {source} -> {consumer}: four distinct page cursors, 32 successes and 4 errors"
+            );
+        }
+    }
 }
