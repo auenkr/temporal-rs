@@ -81,6 +81,10 @@ async fn produce_lookup_history() {
                 let args = input.unwrap().payloads;
                 let name: String = value::from_json(args.last()).unwrap();
                 assert_eq!(name, expected);
+                if activity == CHECK_PROTECTED && env::var("LOOKUP_BLOCK").as_deref() == Ok("1") {
+                    record("blocked");
+                    std::future::pending::<()>().await;
+                }
                 record(activity);
                 if activity == CHECK_NEXUS {
                     let id: String = value::from_json(args.first()).unwrap();

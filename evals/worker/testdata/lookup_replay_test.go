@@ -68,7 +68,11 @@ func TestLookupReplay(t *testing.T) {
             producer:=os.Getenv("RUST_LOOKUP_PRODUCER")
             calls:=filepath.Join(os.Getenv("RESULTS"),mode+".calls")
             identity:=""
-            if producer!="" {
+            first:=os.Getenv("LOOKUP_FIRST")
+            var source,successor *lookupOwner
+            if first!="" {
+                source=startLookupOwner(t,ctx,first,mode,fixture.Namespace,desc.NamespaceInfo.Id,"1")
+            } else if producer!="" {
                 cmd:=exec.CommandContext(ctx,producer,"--ignored","--exact","produce_lookup_history","--nocapture")
                 cmd.Env=append(os.Environ(),"LOOKUP_MODE="+mode,"LOOKUP_NAMESPACE="+fixture.Namespace,"LOOKUP_ID="+desc.NamespaceInfo.Id,"LOOKUP_CALLS="+calls)
                 cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
@@ -84,6 +88,11 @@ func TestLookupReplay(t *testing.T) {
             }
             run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:queue,TaskQueue:queue,WorkflowTaskTimeout:2*time.Second}, "LookupReplayProbe",id,name)
             require.NoError(t,err)
+            if source!=nil {
+                source.interrupt(t,ctx,cli,run)
+                next:=map[string]string{"go":"rust","rust":"go"}[first]
+                successor=startLookupOwner(t,ctx,next,mode,fixture.Namespace,desc.NamespaceInfo.Id,"0")
+            }
             var outcome string
             require.NoError(t,run.Get(ctx,&outcome))
             expected:=[4]int32{1,1,1,1}
@@ -94,6 +103,12 @@ func TestLookupReplay(t *testing.T) {
                 types=types[:2]
             } else { require.Equal(t,"Boundary",outcome) }
             checkCalls:=func(){
+                if source!=nil {
+                    require.Equal(t,[4]int32{},probe.Counts())
+                    require.Equal(t,[]string{"lookup","blocked"},source.calls(t))
+                    require.Equal(t,types[1:],successor.calls(t))
+                    return
+                }
                 if producer=="" {
                     require.Equal(t,expected,probe.Counts())
                     return
@@ -109,15 +124,30 @@ func TestLookupReplay(t *testing.T) {
             var activities []string
             var tasks []int64
             versions:=0
+            switched:=false
+            var timedOut,started int64
+            var owners []string
             for iter.HasNext(){
                 event,err:=iter.Next()
                 require.NoError(t,err)
                 history.Events=append(history.Events,event)
-                if task:=event.GetWorkflowTaskStartedEventAttributes();task!=nil && producer!=""{
-                    require.Equal(t,identity,task.Identity)
+                if task:=event.GetWorkflowTaskStartedEventAttributes();task!=nil {
+                    if source!=nil {
+                        started=event.EventId
+                        owners=append(owners,task.Identity)
+                        if task.Identity==successor.identity { switched=true }
+                        if switched { require.Equal(t,successor.identity,task.Identity) } else { require.Equal(t,source.identity,task.Identity) }
+                    } else if producer!="" {require.Equal(t,identity,task.Identity)}
                 }
                 require.Nil(t,event.GetWorkflowTaskFailedEventAttributes())
-                require.Nil(t,event.GetWorkflowTaskTimedOutEventAttributes())
+                if timeout:=event.GetWorkflowTaskTimedOutEventAttributes();timeout!=nil {
+                    require.NotNil(t,source)
+                    require.False(t,switched)
+                    require.Zero(t,timedOut)
+                    require.Equal(t,enums.TIMEOUT_TYPE_START_TO_CLOSE,timeout.TimeoutType)
+                    require.Equal(t,started,timeout.StartedEventId)
+                    timedOut=event.EventId
+                }
                 require.Nil(t,event.GetStartChildWorkflowExecutionInitiatedEventAttributes())
                 require.Nil(t,event.GetActivityTaskScheduledEventAttributes())
                 marker:=event.GetMarkerRecordedEventAttributes()
@@ -126,10 +156,17 @@ func TestLookupReplay(t *testing.T) {
                 var data struct{ActivityType string; Attempt int32}
                 require.NoError(t,converter.GetDefaultDataConverter().FromPayloads(marker.Details["data"],&data))
                 require.Equal(t,int32(1),data.Attempt)
+                if source!=nil {require.Equal(t,len(activities)>0,switched)}
                 activities=append(activities,data.ActivityType)
                 tasks=append(tasks,marker.WorkflowTaskCompletedEventId)
             }
             require.Equal(t,types,activities)
+            if source!=nil {
+                require.True(t,switched)
+                require.Greater(t,timedOut,tasks[0])
+                require.Less(t,timedOut,tasks[1])
+                t.Logf("handoff %s owners=%v timeout=%d source=%v successor=%v",mode,owners,timedOut,source.calls(t),successor.calls(t))
+            }
             require.Equal(t,1,versions)
             require.Greater(t,tasks[1],tasks[0])
             if mode!="protected"{require.Greater(t,tasks[3],tasks[2])}

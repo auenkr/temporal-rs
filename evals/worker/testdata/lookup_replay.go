@@ -21,6 +21,11 @@ type LookupProbe struct {
     lookup *localActivities
     reads, checks, nexus, marks atomic.Int32
     resolved namespace.Name
+    OnCall func(string)
+}
+
+func (probe *LookupProbe) record(name string) {
+    if probe.OnCall!=nil {probe.OnCall(name)}
 }
 
 func NewLookupProbe(store persistence.MetadataManager, resolved string, protected bool) *LookupProbe {
@@ -30,12 +35,14 @@ func NewLookupProbe(store persistence.MetadataManager, resolved string, protecte
         clusterMetadata: lookupCluster{},
         replicationResolverFactory: namespace.NewDefaultReplicationResolverFactory(),
         protectedNamespaces: func() []string {
+            probe.record("ValidateProtectedNamespacesActivity")
             probe.checks.Add(1)
             time.Sleep(3*time.Second)
             if protected { return []string{resolved} }
             return nil
         },
         allowDeleteNamespaceIfNexusEndpointTarget: func() bool {
+            probe.record("ValidateNexusEndpointsActivity")
             probe.nexus.Add(1)
             return true
         },
@@ -55,11 +62,13 @@ func (probe *LookupProbe) Register(w worker.Worker) {
 }
 
 func (probe *LookupProbe) GetNamespaceInfoActivity(ctx context.Context, id namespace.ID, name namespace.Name) (getNamespaceInfoResult,error) {
+    probe.record("lookup")
     probe.reads.Add(1)
     return probe.lookup.GetNamespaceInfoActivity(ctx,id,name)
 }
 
 func (probe *LookupProbe) MarkNamespaceDeletedActivity(_ context.Context,name namespace.Name) error {
+    probe.record("MarkNamespaceDeletedActivity")
     probe.marks.Add(1)
     if name!=probe.resolved {return temporal.NewNonRetryableApplicationError("wrong name","Unexpected",nil)}
     time.Sleep(3*time.Second)

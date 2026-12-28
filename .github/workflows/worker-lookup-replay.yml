@@ -6,12 +6,16 @@ on:
         type: boolean
         default: false
   push:
-    branches: [t3/system-worker-lookup-replay, t3/system-worker-rust-replay]
+    branches: [t3/system-worker-lookup-replay, t3/system-worker-rust-replay, t3/system-worker-lookup-takeover]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
 jobs:
   replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        first: ${{ fromJSON(github.ref_name == 't3/system-worker-lookup-takeover' && '["go","rust"]' || '[""]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -27,6 +31,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
+      LOOKUP_FIRST: ${{ matrix.first }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
       SQL_USER: temporal
@@ -63,7 +68,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - name: Build isolated Rust producer
-        if: inputs.rust_producer || github.ref_name == 't3/system-worker-rust-replay'
+        if: matrix.first != '' || inputs.rust_producer || github.ref_name == 't3/system-worker-rust-replay'
         working-directory: rust
         run: |
           set -o pipefail
@@ -81,11 +86,16 @@ jobs:
           mkdir -p "$RESULTS"
           gofmt worker/testdata/lookup_replay.go > "$RUNNER_TEMP/probe.go"
           gofmt worker/testdata/lookup_replay_test.go > "$RUNNER_TEMP/probe_test.go"
-          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+          gofmt worker/testdata/lookup_takeover_test.go > "$RUNNER_TEMP/takeover_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/deletenamespace/eval_lookup.go" "$RUNNER_TEMP/probe.go" \
+            "$PWD/cmd/evals/lookup_takeover_test.go" "$RUNNER_TEMP/takeover_test.go" \
             "$PWD/cmd/evals/lookup_replay_test.go" "$RUNNER_TEMP/probe_test.go" > "$RUNNER_TEMP/overlay.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/overlay.json" -v -count=1 -timeout 5m -run '^TestLookupReplay$' ./cmd/evals 2>&1 | tee "$RESULTS/go.log"
           test "$(grep -c 'verified .* run=.* tasks=' "$RESULTS/go.log")" = 3
+          if [[ -n "$LOOKUP_FIRST" ]]; then
+            test "$(grep -c 'handoff .* owners=' "$RESULTS/go.log")" = 3
+          fi
       - name: Replay the same histories twice without Rust activities
         working-directory: rust
         run: |
@@ -97,5 +107,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: lookup-replay-${{ env.RUST_LOOKUP_PRODUCER && 'rust' || 'go' }}
+          name: lookup-replay-${{ matrix.first || 'single' }}-${{ env.RUST_LOOKUP_PRODUCER && 'rust' || 'go' }}
           path: results
