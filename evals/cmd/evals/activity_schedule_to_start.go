@@ -17,6 +17,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+const pickupOverdueMargin = 3 * time.Second
+
 func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || len(cell.peers) != 2 {
 		return fmt.Errorf("requires isolated History on disposable Actions database")
@@ -62,12 +64,34 @@ func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error 
 		return fmt.Errorf("initial state=%s attempt=%d: %v", info.GetRunState(), info.GetAttempt(), err)
 	}
 	due := info.ScheduleTime.AsTime().Add(window)
+	overdue := os.Getenv("PICKUP_OVERDUE") == "true"
+	if overdue {
+		if !swap {
+			return fmt.Errorf("overdue pickup requires replacement")
+		}
+		db := &workerCluster{restoreCluster: cell}
+		sql := fmt.Sprintf(`SELECT (SELECT count(*) FROM tasks WHERE position(convert_to('%[1]s','UTF8') IN task_queue_id)>0)
+            + (SELECT count(*) FROM tasks_v2 WHERE position(convert_to('%[1]s','UTF8') IN task_queue_id)>0)`, uuid.MustParse(queue.Name))
+		if err := awaitRestoreFor(ctx, 15*time.Second, "one stored Matching task before shutdown", func(call context.Context) error {
+			rows, err := db.sql(call, sql)
+			if err != nil || rows != "1" {
+				return fmt.Errorf("stored Matching count=%q: %v", rows, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	expiryWait := 25 * time.Second
 	if swap {
 		if err := swapWaitingActivity(ctx, cell, query, due, window); err != nil {
 			return err
 		}
-		expiryWait += time.Until(due)
+		if overdue {
+			expiryWait = 60 * time.Second
+		} else {
+			expiryWait += time.Until(due)
+		}
 	}
 	want := &failure.Failure{Message: "activity ScheduleToStart timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_SCHEDULE_TO_START}}}
 	var terminal *wf.DescribeActivityExecutionResponse
@@ -76,6 +100,9 @@ func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error 
 		state := resp.GetInfo()
 		if err != nil || state.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || state.GetRunState() != enums.PENDING_ACTIVITY_STATE_UNSPECIFIED || state.GetAttempt() != 1 || state.GetRunId() != start.RunId || state.GetCloseTime().AsTime().Before(due.Add(-time.Millisecond)) || state.GetLastStartedTime() != nil || state.GetLastAttemptCompleteTime() != nil || state.GetLastFailure() != nil || state.GetNextAttemptScheduleTime() != nil || state.GetCurrentRetryInterval() != nil || resp.GetOutcome().GetRetryState() != enums.RETRY_STATE_TIMEOUT || !proto.Equal(resp.GetOutcome().GetFailure(), want) {
 			return fmt.Errorf("unclaimed status=%s state=%s attempt=%d started=%v complete=%v last=%v outcome=%v: %v", state.GetStatus(), state.GetRunState(), state.GetAttempt(), state.GetLastStartedTime(), state.GetLastAttemptCompleteTime(), state.GetLastFailure(), resp.GetOutcome(), err)
+		}
+		if overdue && state.GetCloseTime().AsTime().Before(due.Add(pickupOverdueMargin)) {
+			return fmt.Errorf("closed before replacement: %v", state.GetCloseTime())
 		}
 		terminal = resp
 		return nil

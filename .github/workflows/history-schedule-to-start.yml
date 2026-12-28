@@ -1,0 +1,16 @@
+name: History standalone schedule-to-start
+on:
+  workflow_dispatch:
+    inputs:
+      overdue:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      schedule_to_start: true
+      timeout_takeover: true
+      pickup_overdue: ${{ inputs.overdue }}

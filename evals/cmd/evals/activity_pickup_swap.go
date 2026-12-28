@@ -88,6 +88,8 @@ func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.De
 	if err := check(from); err != nil {
 		return err
 	}
+	oldPID := cell.peers[0].Process.Pid
+	peerPID := cell.peers[1].Process.Pid
 	if err := stopRestoreServer(cell.peers[0]); err != nil {
 		return err
 	}
@@ -95,10 +97,49 @@ func swapWaitingActivity(ctx context.Context, cell *restoreCluster, query *wf.De
 	if err := checkPickupTimers(ctx, cell, query, due); err != nil {
 		return err
 	}
+	overdue := os.Getenv("PICKUP_OVERDUE") == "true"
+	if overdue {
+		run := uuid.MustParse(query.RunId)
+		before, err := standaloneRows(ctx, "global_active", run)
+		if err != nil || !time.Now().Before(due) {
+			return fmt.Errorf("missing pre-expiry stopped snapshot: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(pickupOverdueMargin))):
+		}
+		after, err := standaloneRows(ctx, "global_active", run)
+		if err != nil || after != before {
+			return fmt.Errorf("waiting activity changed during downtime: %v", err)
+		}
+		if err := checkPickupTimers(ctx, cell, query, due); err != nil {
+			return err
+		}
+	}
 	var err error
 	cell.peers[0], err = cell.launch(ctx, to, "pickup-replacement", "history")
 	if err != nil {
 		return err
+	}
+	if overdue {
+		if err := awaitRestoreFor(ctx, 45*time.Second, "overdue replacement ready", func(call context.Context) error {
+			resp, err := cell.workflow.DescribeActivityExecution(call, query)
+			if err != nil || resp.GetInfo().GetRunId() != query.RunId {
+				return fmt.Errorf("replacement missing original run: %v", err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := check(to); err != nil {
+			return err
+		}
+		if cell.peers[0].Process.Pid == oldPID || cell.peers[1].Process.Pid != peerPID {
+			return fmt.Errorf("unexpected replacement PIDs")
+		}
+		fmt.Printf("pickup-overdue=%s->%s matching=1 stamp=1 physical=1 rows=unchanged\n", owner, next)
+		return nil
 	}
 	if err := awaitRestoreFor(ctx, time.Until(due), "replacement saw waiting activity", func(call context.Context) error {
 		resp, err := cell.workflow.DescribeActivityExecution(call, query)
