@@ -1,8 +1,5 @@
 name: Standalone pickup expiry and heartbeat renewal
 on:
-  push:
-    branches: [wip/m2-verify-pickup-renewal]
-    paths: [.github/workflows/history-pickup-renewal.yml]
   workflow_dispatch:
 permissions:
   contents: read

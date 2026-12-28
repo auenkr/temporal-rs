@@ -140,3 +140,19 @@ unclaimed expiry only. It does not establish expiry after pickup or passive
 promotion. The manual history-pickup-renewal.yml caller keeps these cases
 separate from same-owner heartbeat and original-token renewal. No new run
 was dispatched. The combined candidate has not been validated on Actions.
+
+## Combined verification on the operator revision
+
+[Actions 52238341500](https://github.com/auenkr/temporal-rs/actions/runs/52238341500)
+passed all eight jobs at `29efbba87`. The only difference from `540736957`
+was a temporary branch trigger. The Rust, Go, eval sources and shared matrix
+were unchanged. The evidence commit restores the manual caller.
+
+Same-owner Go and Rust and both History swaps passed for each scenario.
+Jobs 161541815098 and 161541815107 retained stamp 1, one physical timer and
+the original pickup deadline. Both reported attempt-one timeout with zero
+starts, no observed late delivery and successful fresh pickup. After actual
+pickup, jobs 161541815012 and 161541814961 renewed with the original token,
+remained running past the old deadline and exhausted at stamp 2 with stale
+NotFound and no duplicate observed. These are local same-database checks.
+They do not prove passive promotion or that an obsolete physical timer fired.
