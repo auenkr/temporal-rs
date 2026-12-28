@@ -92,7 +92,12 @@ func schedulerScenario(original, name string) Scenario {
 			if os.Getenv("SCHEDULER_TIMEOUT_BLOCKER") == "true" {
 				return checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), false, enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT)
 			}
-			for _, outcome := range []enumspb.WorkflowExecutionStatus{enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED} {
+			for _, outcome := range []enumspb.WorkflowExecutionStatus{
+				enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+				enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
+				enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
+				enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT,
+			} {
 				if err := checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), false, outcome); err != nil {
 					return fmt.Errorf("reverse blocker %s: %w", outcome, err)
 				}
