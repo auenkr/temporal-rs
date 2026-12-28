@@ -11,9 +11,11 @@ use temporal_proto::temporal::api::{
     taskqueue::v1::TaskQueue,
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::scanner::family::{BUILD_ID, INVARIANTS, Scan, BuildIdInput, register_build_id, register_invariant};
 use temporal_worker::scanner::executions::{
     ACTIVITY, TASK_QUEUE, WORKFLOW_TYPE, register_workflow,
+};
+use temporal_worker::scanner::family::{
+    BUILD_ID, BuildIdInput, INVARIANTS, Scan, register_build_id, register_invariant,
 };
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkflowTask, replay,
@@ -74,7 +76,13 @@ fn first_task(scan: Scan, custom: bool) -> (WorkflowTask, History, WorkflowExecu
                 nanos: 0,
             }),
             original_execution_run_id: "run".into(),
-            input: custom.then(|| temporal_workflow::value::single(temporal_workflow::value::json(&BuildIdInput { namespace_list_page_size: 7, task_queue_list_page_size: 13, ignore_retention_time: true }))),
+            input: custom.then(|| {
+                temporal_workflow::value::single(temporal_workflow::value::json(&BuildIdInput {
+                    namespace_list_page_size: 7,
+                    task_queue_list_page_size: 13,
+                    ignore_retention_time: true,
+                }))
+            }),
             ..Default::default()
         }),
     );
@@ -107,170 +115,208 @@ fn first_task(scan: Scan, custom: bool) -> (WorkflowTask, History, WorkflowExecu
 
 #[tokio::test]
 async fn mocked_scavenger() {
-    let executions = Scan {workflow: WORKFLOW_TYPE, activity: ACTIVITY, queue: TASK_QUEUE};
-    for (scan, custom, invariant) in [(executions,false,false),(BUILD_ID,false,false),(BUILD_ID,true,false)].into_iter().chain(INVARIANTS.map(|s| (s,false,true))) {
-    let mut registry = Registry::new();
-    if invariant {register_invariant(&mut registry,scan);} else if scan.workflow == BUILD_ID.workflow {register_build_id(&mut registry);} else {register_workflow(&mut registry);}
-    let registry = Arc::new(registry);
-    for name in ["success", "failure"] {
-        let (mut task, mut h, execution) = first_task(scan,custom);
-        let mut run = Run::new(registry.clone(), Default::default());
-        let Some(Completion::Task(mut request)) = run.process(&mut task, &Offline).await.unwrap()
-        else {
-            panic!("missing schedule");
-        };
-        assert_eq!(request.commands.len(), 1);
-        let Some(Command::ScheduleActivityTaskCommandAttributes(a)) =
-            request.commands.pop().unwrap().attributes
-        else {
-            panic!("expected activity");
-        };
-        assert_eq!(a.activity_type.as_ref().unwrap().name, scan.activity);
-        append(
-            &mut h,
-            EventType::WorkflowTaskCompleted,
-            Event::WorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes {
-                scheduled_event_id: 2,
-                started_event_id: 3,
-                ..Default::default()
-            }),
-        );
-        append(
-            &mut h,
-            EventType::ActivityTaskScheduled,
-            Event::ActivityTaskScheduledEventAttributes(ActivityTaskScheduledEventAttributes {
-                activity_id: a.activity_id,
-                activity_type: a.activity_type,
-                task_queue: a.task_queue,
-                input: a.input,
-                schedule_to_start_timeout: a.schedule_to_start_timeout,
-                schedule_to_close_timeout: a.schedule_to_close_timeout,
-                start_to_close_timeout: a.start_to_close_timeout,
-                heartbeat_timeout: a.heartbeat_timeout,
-                retry_policy: a.retry_policy,
-                workflow_task_completed_event_id: 4,
-                ..Default::default()
-            }),
-        );
-        append(
-            &mut h,
-            EventType::ActivityTaskStarted,
-            Event::ActivityTaskStartedEventAttributes(ActivityTaskStartedEventAttributes {
-                scheduled_event_id: 5,
-                attempt: 1,
-                ..Default::default()
-            }),
-        );
-        if name == "success" {
+    let executions = Scan {
+        workflow: WORKFLOW_TYPE,
+        activity: ACTIVITY,
+        queue: TASK_QUEUE,
+    };
+    for (scan, custom, invariant) in [
+        (executions, false, false),
+        (BUILD_ID, false, false),
+        (BUILD_ID, true, false),
+    ]
+    .into_iter()
+    .chain(INVARIANTS.map(|s| (s, false, true)))
+    {
+        let mut registry = Registry::new();
+        if invariant {
+            register_invariant(&mut registry, scan);
+        } else if scan.workflow == BUILD_ID.workflow {
+            register_build_id(&mut registry);
+        } else {
+            register_workflow(&mut registry);
+        }
+        let registry = Arc::new(registry);
+        for name in ["success", "failure"] {
+            let (mut task, mut h, execution) = first_task(scan, custom);
+            let mut run = Run::new(registry.clone(), Default::default());
+            let Some(Completion::Task(mut request)) =
+                run.process(&mut task, &Offline).await.unwrap()
+            else {
+                panic!("missing schedule");
+            };
+            assert_eq!(request.commands.len(), 1);
+            let Some(Command::ScheduleActivityTaskCommandAttributes(a)) =
+                request.commands.pop().unwrap().attributes
+            else {
+                panic!("expected activity");
+            };
+            assert_eq!(a.activity_type.as_ref().unwrap().name, scan.activity);
             append(
                 &mut h,
-                EventType::ActivityTaskCompleted,
-                Event::ActivityTaskCompletedEventAttributes(ActivityTaskCompletedEventAttributes {
-                    scheduled_event_id: 5,
-                    started_event_id: 6,
+                EventType::WorkflowTaskCompleted,
+                Event::WorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 2,
+                    started_event_id: 3,
                     ..Default::default()
                 }),
             );
-        } else {
             append(
                 &mut h,
-                EventType::ActivityTaskFailed,
-                Event::ActivityTaskFailedEventAttributes(ActivityTaskFailedEventAttributes {
+                EventType::ActivityTaskScheduled,
+                Event::ActivityTaskScheduledEventAttributes(ActivityTaskScheduledEventAttributes {
+                    activity_id: a.activity_id,
+                    activity_type: a.activity_type,
+                    task_queue: a.task_queue,
+                    input: a.input,
+                    schedule_to_start_timeout: a.schedule_to_start_timeout,
+                    schedule_to_close_timeout: a.schedule_to_close_timeout,
+                    start_to_close_timeout: a.start_to_close_timeout,
+                    heartbeat_timeout: a.heartbeat_timeout,
+                    retry_policy: a.retry_policy,
+                    workflow_task_completed_event_id: 4,
+                    ..Default::default()
+                }),
+            );
+            append(
+                &mut h,
+                EventType::ActivityTaskStarted,
+                Event::ActivityTaskStartedEventAttributes(ActivityTaskStartedEventAttributes {
                     scheduled_event_id: 5,
-                    started_event_id: 6,
-                    retry_state: RetryState::NonRetryableFailure as i32,
-                    failure: Some(Failure {
-                        message: "mock failure".into(),
-                        failure_info: Some(FailureInfo::ApplicationFailureInfo(
-                            ApplicationFailureInfo {
-                                r#type: "Mock".into(),
-                                non_retryable: true,
-                                ..Default::default()
-                            },
-                        )),
+                    attempt: 1,
+                    ..Default::default()
+                }),
+            );
+            if name == "success" {
+                append(
+                    &mut h,
+                    EventType::ActivityTaskCompleted,
+                    Event::ActivityTaskCompletedEventAttributes(
+                        ActivityTaskCompletedEventAttributes {
+                            scheduled_event_id: 5,
+                            started_event_id: 6,
+                            ..Default::default()
+                        },
+                    ),
+                );
+            } else {
+                append(
+                    &mut h,
+                    EventType::ActivityTaskFailed,
+                    Event::ActivityTaskFailedEventAttributes(ActivityTaskFailedEventAttributes {
+                        scheduled_event_id: 5,
+                        started_event_id: 6,
+                        retry_state: RetryState::NonRetryableFailure as i32,
+                        failure: Some(Failure {
+                            message: "mock failure".into(),
+                            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                                ApplicationFailureInfo {
+                                    r#type: "Mock".into(),
+                                    non_retryable: true,
+                                    ..Default::default()
+                                },
+                            )),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
+                );
+            }
+            append(
+                &mut h,
+                EventType::WorkflowTaskScheduled,
+                Event::WorkflowTaskScheduledEventAttributes(Default::default()),
+            );
+            append(
+                &mut h,
+                EventType::WorkflowTaskStarted,
+                Event::WorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: 8,
                     ..Default::default()
                 }),
             );
-        }
-        append(
-            &mut h,
-            EventType::WorkflowTaskScheduled,
-            Event::WorkflowTaskScheduledEventAttributes(Default::default()),
-        );
-        append(
-            &mut h,
-            EventType::WorkflowTaskStarted,
-            Event::WorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes {
-                scheduled_event_id: 8,
-                ..Default::default()
-            }),
-        );
-        task.response.started_event_id = 9;
-        task.response.previous_started_event_id = 3;
-        task.response.history = Some(h.clone());
-        let mut cold = Run::new(registry.clone(), Default::default());
-        let Some(Completion::Task(mut reply)) = cold.process(&mut task, &Offline).await.unwrap()
-        else {
-            panic!("missing terminal command");
-        };
-        assert_eq!(reply.commands.len(), 1);
-        append(
-            &mut h,
-            EventType::WorkflowTaskCompleted,
-            Event::WorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes {
-                scheduled_event_id: 8,
-                started_event_id: 9,
-                ..Default::default()
-            }),
-        );
-        match reply.commands.pop().unwrap().attributes.unwrap() {
-            Command::CompleteWorkflowExecutionCommandAttributes(done) if !invariant && name == "success" => {
-                assert!(done.result.is_none());
-                append(
-                    &mut h,
-                    EventType::WorkflowExecutionCompleted,
-                    Event::WorkflowExecutionCompletedEventAttributes(
-                        WorkflowExecutionCompletedEventAttributes {
-                            workflow_task_completed_event_id: 10,
-                            ..Default::default()
-                        },
-                    ),
-                );
+            task.response.started_event_id = 9;
+            task.response.previous_started_event_id = 3;
+            task.response.history = Some(h.clone());
+            let mut cold = Run::new(registry.clone(), Default::default());
+            let Some(Completion::Task(mut reply)) =
+                cold.process(&mut task, &Offline).await.unwrap()
+            else {
+                panic!("missing terminal command");
+            };
+            assert_eq!(reply.commands.len(), 1);
+            append(
+                &mut h,
+                EventType::WorkflowTaskCompleted,
+                Event::WorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 8,
+                    started_event_id: 9,
+                    ..Default::default()
+                }),
+            );
+            match reply.commands.pop().unwrap().attributes.unwrap() {
+                Command::CompleteWorkflowExecutionCommandAttributes(done)
+                    if !invariant && name == "success" =>
+                {
+                    assert!(done.result.is_none());
+                    append(
+                        &mut h,
+                        EventType::WorkflowExecutionCompleted,
+                        Event::WorkflowExecutionCompletedEventAttributes(
+                            WorkflowExecutionCompletedEventAttributes {
+                                workflow_task_completed_event_id: 10,
+                                ..Default::default()
+                            },
+                        ),
+                    );
+                }
+                Command::FailWorkflowExecutionCommandAttributes(failed)
+                    if !invariant && name == "failure" =>
+                {
+                    assert!(failed.failure.is_some());
+                    append(
+                        &mut h,
+                        EventType::WorkflowExecutionFailed,
+                        Event::WorkflowExecutionFailedEventAttributes(
+                            WorkflowExecutionFailedEventAttributes {
+                                failure: failed.failure,
+                                workflow_task_completed_event_id: 10,
+                                ..Default::default()
+                            },
+                        ),
+                    );
+                }
+                Command::ContinueAsNewWorkflowExecutionCommandAttributes(next) if invariant => {
+                    assert_eq!(next.workflow_type.as_ref().unwrap().name, scan.workflow);
+                    assert_eq!(next.task_queue.as_ref().unwrap().name, scan.queue);
+                    assert!(next.input.is_none());
+                    append(
+                        &mut h,
+                        EventType::WorkflowExecutionContinuedAsNew,
+                        Event::WorkflowExecutionContinuedAsNewEventAttributes(
+                            WorkflowExecutionContinuedAsNewEventAttributes {
+                                workflow_type: next.workflow_type,
+                                task_queue: next.task_queue,
+                                workflow_task_completed_event_id: 10,
+                                new_execution_run_id: "next".into(),
+                                ..Default::default()
+                            },
+                        ),
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
             }
-            Command::FailWorkflowExecutionCommandAttributes(failed) if !invariant && name == "failure" => {
-                assert!(failed.failure.is_some());
-                append(
-                    &mut h,
-                    EventType::WorkflowExecutionFailed,
-                    Event::WorkflowExecutionFailedEventAttributes(
-                        WorkflowExecutionFailedEventAttributes {
-                            failure: failed.failure,
-                            workflow_task_completed_event_id: 10,
-                            ..Default::default()
-                        },
-                    ),
-                );
+            replay(registry.clone(), "fixture", execution, h.clone())
+                .await
+                .unwrap();
+            if let Some(dir) = std::env::var_os("SCANNER_DIR") {
+                std::fs::write(
+                    std::path::PathBuf::from(dir)
+                        .join(format!("{}-{custom}-{name}.pb", scan.workflow)),
+                    h.encode_to_vec(),
+                )
+                .unwrap();
             }
-            Command::ContinueAsNewWorkflowExecutionCommandAttributes(next) if invariant => {
-                assert_eq!(next.workflow_type.as_ref().unwrap().name,scan.workflow);
-                assert_eq!(next.task_queue.as_ref().unwrap().name,scan.queue);
-                assert!(next.input.is_none());
-                append(&mut h, EventType::WorkflowExecutionContinuedAsNew, Event::WorkflowExecutionContinuedAsNewEventAttributes(WorkflowExecutionContinuedAsNewEventAttributes {workflow_type:next.workflow_type, task_queue:next.task_queue, workflow_task_completed_event_id:10,new_execution_run_id:"next".into(),..Default::default()}));
-            }
-            other => panic!("unexpected {other:?}"),
         }
-        replay(registry.clone(), "fixture", execution, h.clone())
-            .await
-            .unwrap();
-        if let Some(dir) = std::env::var_os("SCANNER_DIR") {
-            std::fs::write(
-                std::path::PathBuf::from(dir).join(format!("{}-{custom}-{name}.pb",scan.workflow)),
-                h.encode_to_vec(),
-            )
-            .unwrap();
-        }
-    }
     }
 }
