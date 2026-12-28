@@ -162,3 +162,28 @@ For Go→Go, Rust→Go, Rust→Rust and Go→Rust, two independent non-retrying 
 Run 52158285397 first established Go's error and found a running response difference. Run 52159996103 isolated it to `execution_duration.nanos`. Go samples the clock in `buildExecutionInfo`, so each running sample must fall between the writer start and RPC receipt. Other fields compare exactly. Run 52160173691 then showed a Go terminal wake size of 935 versus 957 after duplicate rejection. Compare both full terminal wakes to the live response before rejection and retain the full post-rejection comparison against fresh Go. In the passing run, Go owners reported live → reloaded approximate bytes 944 → 965 and 938 → 959. Rust owners reported 962 → 962 and 965 → 965. Cache-sensitive live estimates remain a difference, with no evidence of a persistence difference. No size field is stripped or adjusted.
 
 M2 integrated the exact three code files from e95097142. Source CI 52160213372 also completed successfully on 54941a3a7 with an identical Rust tree. These results cover the source revisions.
+
+### Combined active Nexus Describe after Worker lease integration
+
+Revision cec677b08500aa413be60500bb4d378f9f15f411 builds on f3a502698.
+The active CHASM Describe handler, projection, long poll, shared cancellation
+helper and swap fixture from the ac395bf4c comparison (52225752588) were
+already present. The c06c5bcaf close behavior and existing termination and
+deletion checks were retained. Only the missing Describe workflow caller
+and trace assertions were added. The follow-up leaves manual dispatch enabled.
+
+Actions 52403140668, job 162096408071, artifact 18094688239 passed
+nexus_cancel_swap with Go 6f1263af4e13f70502187053004d4680d582e043 peers.
+Go to Go, Rust to Go, Rust to Rust and Go to Rust each changed History PID,
+recorded DB versions 3 → 5 → 6 → 7 and transitions 2 → 4 → 5 → 6, and
+finished canceled after one attempt. Both current and explicit reads woke
+on replay and close. Malformed and mismatched tokens returned InvalidArgument.
+Future transition and epoch references returned Unknown with no response.
+An unchanged token timed out with an empty response. Terminal readback
+matched cold Go.
+
+This verifies active NexusOperationService.DescribeNexusOperation directly.
+It does not exercise passive replication or public Frontend routing through
+DescribeNexusOperationExecution. The Rust Frontend requires an explicit run ID
+when a long-poll token is present, while direct CHASM also tests current-run
+reads. Count this separately from the strict 79 HistoryService methods.

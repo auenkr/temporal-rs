@@ -1,9 +1,6 @@
 name: Standalone Nexus History comparisons
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/m2-combined-nexus-describe]
-    paths: ['rust/**', 'evals/**', '.github/workflows/history-chasm-nexus.yml', '.github/workflows/history-delete.yml']
 permissions:
   contents: read
 jobs:
