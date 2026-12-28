@@ -194,3 +194,28 @@ were checked before and after each of two fresh Go replays. Rust then
 replayed each file twice without activity implementations. Namespace info
 was unchanged. No real mark, Nexus scan, child, or live takeover was tested.
 The earlier Go-produced direction remains separate at 3dea20618.
+
+## Live takeover after a persisted lookup
+
+[Actions 52237045204](https://github.com/auenkr/temporal-rs/actions/runs/52237045204)
+passed both directions at `ed453584e031c2ed8c3e4310a88d76a6495f1366`.
+Go to Rust job 161537653710 retained artifact 18026163186; Rust to Go job
+161537653401 retained 18027196257. The first implementation in the artifact
+name is the source; the trailing rust only means a Rust binary was built.
+
+Both lanes used disposable Go peers and PostgreSQL. The first Worker entered
+the protection check but blocked before evaluating it. After reading the
+successful lookup marker from History, the harness killed and waited for that
+process, then started the other runtime on the original queue. Each original
+run showed a single start-to-close workflow task timeout (event 10) between
+the lookup and protection markers. Task start identities changed from the
+source PID to the successor PID and never switched back. No task failed.
+
+In all six runs the source trace was lookup then blocked. The successor
+never repeated lookup. ID and name reached protection, Nexus and the mock
+mark exactly once on the successor (Boundary); protected name stopped after
+protection (FailedPrecondition). One interrupted guard entry was retried;
+this is not a claim of exactly-once activity execution across crashes.
+Go and Rust each replayed every finished history twice. No parent was
+registered, no real mark or child was invoked, and namespace info remained
+unchanged. This tests crash recovery, not graceful drain or concurrent owners.
