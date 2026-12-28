@@ -11,8 +11,7 @@ use temporal_proto::temporal::{
     api::{
         common::v1::WorkflowExecution,
         deployment::v1::worker_deployment_version_info::VersionTaskQueueInfo,
-        query::v1::WorkflowQuery,
-        workflowservice::v1::QueryWorkflowRequest,
+        query::v1::WorkflowQuery, workflowservice::v1::QueryWorkflowRequest,
     },
     server::api::{
         deployment::v1::QueryDescribeVersionResponse,
@@ -104,7 +103,9 @@ impl VersionDiscovery {
         )
         .await
         .map_err(|err| match err.kind() {
-            ErrorKind::NotFound(_) => ServiceError::not_found("Worker Deployment Version not found"),
+            ErrorKind::NotFound(_) => {
+                ServiceError::not_found("Worker Deployment Version not found")
+            }
             ErrorKind::QueryFailed(_) if err.to_string() == "worker deployment version deleted" => {
                 ServiceError::not_found("Worker Deployment Version not found")
             }
