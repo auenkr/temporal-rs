@@ -1,0 +1,48 @@
+name: Synthetic FIFO restart with an acknowledgement gap
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Pinned Go backlog restart
+        working-directory: go
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          file=service/matching/synthetic_fifo_restart_test.go
+          cp ../evals/scripts/fifo-restart-gap.go.inc "$file"
+          test -z "$(gofmt -l "$file")"
+          go test -count=1 -v -run '^TestBacklogManager_Pri_Suite$/^TestSyntheticFIFORestartGap$' ./service/matching | tee "$RUNNER_TEMP/go.log"
+      - name: Rust backlog restart
+        if: '!cancelled()'
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check fixtures/fifo_restart_gap.rs
+          printf '\ninclude!("%s/fixtures/fifo_restart_gap.rs");\n' "$PWD" >> crates/temporal-matching/src/backlog/tests.rs
+          cargo test --locked -p temporal-matching --lib backlog::tests::synthetic_fifo_restart_gap -- --exact --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
+      - name: Compare persisted queue and subqueue watermarks and row counts
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for lang in go rust; do
+            grep -oE 'FIFO phase=.*' "$lang.log" > "$lang.trace"
+            test "$(wc -l < "$lang.trace")" = 4
+          done
+          diff -u go.trace rust.trace

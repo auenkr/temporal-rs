@@ -69,3 +69,20 @@ ID 2 first is sufficient to retain both rows on both readers even when the inter
 ### Evidence boundary
 
 [The traced Rust partition 3 case](https://github.com/auenkr/temporal-rs/actions/runs/52190994928/job/161390433333) actually recorded forwarded ID 1 then forwarded ID 2. It establishes forwarding on this path. [The synthetic comparison](https://github.com/auenkr/temporal-rs/actions/runs/52193256878/job/161397711208) establishes the cleanup consequence of reversing those acknowledgements. Neither observed a local ID 2 pickup during a pending ID 1 forward. The failed case lacks those events and the deletion result. The hypothesis is feasible, remains unconfirmed for that run, and gives no basis to change FIFO ordering or relax the SQL gate. This assessment used retained logs and source only.
+
+## Restart with a hole in the acknowledged prefix
+
+[Actions 52194921590, job 161403028718](https://github.com/auenkr/temporal-rs/actions/runs/52194921590/job/161403028718) passed at `116837e5506abb5580b07dc801f3d53b0c4942fb` against pinned Go `6f1263af4e13f70502187053004d4680d582e043`. Both tests used the regular backlog manager's spool, completion, stop and lease acquisition paths. Each fresh manager reused its implementation's in-memory test store. The tests checked persisted queue and subqueue acknowledgement levels, physical row count and the exact task IDs captured by each owner. All four Go and Rust trace lines matched.
+
+| Checkpoint | Lease | Stored watermark | Stored rows |
+| --- | --- | --- | --- |
+| First owner finishes ID 2 and stops | 1 | 0 | 2 |
+| Replacement reloads IDs 1 and 2 | 2 | 0 | 2 |
+| Replacement finishes ID 1 and syncs metadata | 2 | 1 | 2 |
+| Replacement finishes replayed ID 2, waits for cleanup and stops | 2 | 100000 | 0 |
+
+The contiguous prefix survives restart. The first owner's separate in-memory acknowledgement of ID 2 does not. Without restart, finishing ID 1 in the preceding synthetic test advanced through both IDs. Here it advanced only through ID 1. A queue reader can therefore encounter a previously acknowledged physical task again after ownership changes. This observation alone says nothing about a second public worker token.
+
+Both new readers scanned through the end of the previous 100000-ID allocation before the test acknowledged either replay. With both IDs complete, the drained reader could safely advance over the unused range to 100000. Only two tasks existed. The tests set the deletion interval to one hour to isolate the batch threshold. The final watermark gap exceeded the default threshold of 100 and both rows disappeared before the replacement stopped. No explicit final GC was invoked.
+
+Scope is graceful backlog-manager replacement within each implementation. No service process, SQL backend, cross-language lease handoff, crash, public poll or routing override was involved. The unit test does not determine the acknowledgement order in the original partition 3 incident.
