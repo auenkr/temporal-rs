@@ -7,6 +7,7 @@ mod heartbeat;
 mod rpc;
 
 pub use cache::WorkflowCache;
+pub use heartbeat::HeartbeatGroup;
 pub use rpc::Frontend;
 
 use std::sync::{Arc, Mutex};
@@ -63,6 +64,8 @@ pub struct WorkerConfig {
     pub client_version: &'static str,
     /// Publish this worker as a single-worker SDK client when the namespace supports it.
     pub worker_heartbeats: bool,
+    /// Queues on a shared SDK client publish a single lease instead.
+    pub heartbeat_group: Option<Arc<HeartbeatGroup>>,
     /// The workflow runs that stay in memory, possibly together with those of other workers.
     pub cache: Arc<WorkflowCache>,
     pub workflow_pollers: usize,
@@ -93,6 +96,7 @@ impl WorkerConfig {
             client_name: SDK_NAME,
             client_version: SDK_VERSION,
             worker_heartbeats: false,
+            heartbeat_group: None,
             cache: WorkflowCache::new(10_000),
             workflow_pollers: 2,
             activity_pollers: 2,
@@ -185,7 +189,7 @@ pub async fn run(
         .and_then(|info| info.capabilities)
         .unwrap_or_default();
     let polls_end = namespace_caps.worker_poll_complete_on_shutdown;
-    let heartbeats = config.worker_heartbeats && namespace_caps.worker_heartbeats;
+    let heartbeat = heartbeat::Reporter::for_worker(&config, namespace_caps.worker_heartbeats)?;
 
     let instance_key = uuid::Uuid::new_v4().to_string();
     let sticky_queue = if config.cache.is_enabled() {
@@ -221,14 +225,16 @@ pub async fn run(
         client,
         balance: Mutex::default(),
         instance_key,
-        heartbeat: heartbeats.then(heartbeat::Reporter::new),
+        heartbeat,
         end_activities: CancellationToken::new(),
     });
     // Of its own, because an error stops all pollers.
     let stop = stop.child_token();
     let running = shared.clone().run(stop.clone(), polls_end, eager);
     tokio::pin!(running);
-    if let Some(reporter) = &shared.heartbeat {
+    if let Some(reporter) = &shared.heartbeat
+        && reporter.is_sender(&shared)
+    {
         tokio::select! {
             result = &mut running => return result,
             () = stop.cancelled() => {}
