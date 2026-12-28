@@ -1,4 +1,6 @@
 //! Local activities from service/worker/deletenamespace/activities.go.
+pub mod workflow;
+
 use async_trait::async_trait;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_common::headers::scope;
