@@ -558,3 +558,7 @@ async fn compare_and_replay() {
             .unwrap();
     }
 }
+
+#[cfg(feature = "delete-namespace-eval")]
+#[path = "reclaim_child/guarded.rs"]
+mod guarded;

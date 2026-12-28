@@ -1,6 +1,8 @@
 //! Local activities from service/worker/deletenamespace/activities.go.
 pub mod contract;
 pub mod executions;
+#[cfg(feature = "delete-namespace-eval")]
+pub mod guarded;
 pub mod parent;
 pub mod reclaim;
 pub mod resolution;
