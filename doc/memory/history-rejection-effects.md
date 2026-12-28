@@ -45,3 +45,24 @@ and `missing.method` on an absent workflow for `InvokeStateMachineMethod`.
 All returned nil replies and exact Unknown statuses with zero details. After
 each call the reloaded control state and selected SQL snapshot were unchanged.
 This strengthens negative coverage only; neither RPC gains success credit.
+
+## Queue and visibility follow-up
+
+The original run did not observe asynchronous writes. The isolated follow-up
+installs PostgreSQL AFTER triggers before starting the unpolled control.
+Count committed inserts and updates whose task payload contains the workflow
+UUID or namespace UUID in transfer, timer, visibility, replication, generic
+immediate/scheduled History and Matching tasks/tasks_v2 tables. Record
+inserts, updates and deletes for the namespace in executions_visibility.
+Require transfer, visibility and Matching task writes, a visibility mutation
+and the visible control row before accepting two equal baseline samples.
+Check the cumulative counts after each original rejection and again two
+seconds after the last, retaining the original status and persistence gates.
+
+This observes a quiet isolated namespace, not a request ID in each task.
+The system cancel has no workflow ID. Concurrent work could cause a false
+positive; investigate any change before attributing it to an RPC. Task
+deletes are normal queue draining and excluded. Encodings without either
+literal UUID, DLQs, in-memory dispatch, external calls, rolled-back writes
+and work after the observation window are not covered. The two databases
+are sampled sequentially. Follow-up Actions result pending.

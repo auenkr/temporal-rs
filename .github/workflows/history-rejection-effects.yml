@@ -1,7 +1,7 @@
 name: History rejection status details and persistence
 on:
   push:
-    branches: [t3/history-rejection-effects]
+    branches: [t3/history-rejection-effects, t3/history-rejection-queues]
     paths: ['evals/**', '.github/workflows/history-rejection-effects.yml', '.github/workflows/history-delete.yml']
 permissions:
   contents: read
