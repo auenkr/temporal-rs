@@ -12,6 +12,7 @@ import (
 	h "go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	op "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -106,4 +107,97 @@ func describeGuards(ctx context.Context, client op.NexusOperationServiceClient, 
 		return fmt.Errorf("unchanged long poll elapsed=%v: %v", time.Since(start), err)
 	}
 	return nil
+}
+
+func describeFuture(ctx context.Context, client op.NexusOperationServiceClient, namespace string, key nexusSyncKey, token []byte) error {
+	for _, epoch := range []bool{false, true} {
+		var ref p.ChasmComponentRef
+		if err := proto.Unmarshal(token, &ref); err != nil {
+			return err
+		}
+		if epoch {
+			ref.ExecutionVersionedTransition.NamespaceFailoverVersion++
+			ref.ExecutionVersionedTransition.TransitionCount = 1
+		} else {
+			ref.ExecutionVersionedTransition.TransitionCount++
+		}
+		future, err := proto.Marshal(&ref)
+		if err != nil {
+			return err
+		}
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := client.DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: namespace, OperationId: key.id, RunId: key.run, LongPollToken: future,
+		}})
+		cancel()
+		fmt.Printf("Nexus future epoch=%t response=%t err=%v\n", epoch, resp != nil, err)
+		if resp != nil || status.Code(err) != codes.Unknown || status.Convert(err).Message() != "cached mutable state could potentially be stale" {
+			return fmt.Errorf("expected future reference rejection")
+		}
+	}
+	return nil
+}
+
+// Observe both sends before allowing the writer to advance the operation.
+func pendingDescribe(ctx context.Context, namespace string, key nexusSyncKey, token []byte) (func(*wf.DescribeNexusOperationExecutionResponse) error, error) {
+	sent := make(closePollSent, 2)
+	type result struct {
+		received time.Time
+		explicit bool
+		response *op.DescribeNexusOperationResponse
+		err      error
+	}
+	done := make(chan result, 2)
+	for _, run := range []string{key.run, ""} {
+		conn, err := historyConn(ctx, grpc.WithDisableRetry(), grpc.WithStatsHandler(sent))
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer conn.Close()
+			call, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			resp, err := op.NewNexusOperationServiceClient(conn).DescribeNexusOperation(call, &op.DescribeNexusOperationRequest{NamespaceId: key.ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+				Namespace: namespace, OperationId: key.id, RunId: run, LongPollToken: token, IncludeInput: true, IncludeOutcome: true,
+			}})
+			done <- result{time.Now(), run != "", resp, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-sent:
+		case r := <-done:
+			return nil, fmt.Errorf("Describe returned before both sends: %v", r.err)
+		}
+	}
+	select {
+	case r := <-done:
+		return nil, fmt.Errorf("Describe returned before mutation: %v", r.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	beforeWrite := time.Now()
+	return func(want *wf.DescribeNexusOperationExecutionResponse) error {
+		for range 2 {
+			r := <-done
+			got := r.response.GetFrontendResponse()
+			// Running duration is sampled at projection time. Bound it by the
+			// write and receipt on this runner, then compare every other field.
+			if got.GetInfo() != nil && want.Info.CloseTime == nil {
+				duration := got.Info.ExecutionDuration
+				sampled := got.Info.ScheduleTime.AsTime().Add(duration.AsDuration())
+				if !duration.IsValid() || sampled.Before(beforeWrite) || sampled.After(r.received) {
+					return fmt.Errorf("running duration outside mutation window: %v <= %v <= %v", beforeWrite, sampled, r.received)
+				}
+				got.Info.ExecutionDuration = want.Info.ExecutionDuration
+			}
+			if r.err != nil || !proto.Equal(got, want) {
+				if got != nil {
+					fmt.Printf("wake differences=%s size=%d fresh=%d count=%d fresh=%d\n", describeDifferences(got, want), got.GetInfo().GetStateSizeBytes(), want.Info.StateSizeBytes, got.GetInfo().GetStateTransitionCount(), want.Info.StateTransitionCount)
+				}
+				return fmt.Errorf("Describe wake mismatch explicit=%t transition=%d: %v", r.explicit, want.Info.StateTransitionCount, r.err)
+			}
+			fmt.Printf("Nexus Describe wake matched explicit=%t transition=%d\n", r.explicit, want.Info.StateTransitionCount)
+		}
+		return nil
+	}, nil
 }

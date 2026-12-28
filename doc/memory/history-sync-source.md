@@ -150,3 +150,15 @@ The pending comparison saw two callback requests with no duplicate,
 stable Go reload, and FailedPrecondition with identical row and timer
 for both current and explicit completed requests. Describe polls at
 100 ms. These runs predate the combined route checks.
+
+### Nexus Describe future references and concurrent wakeups after takeover
+
+Starting from 372e67259, Actions Evals 52161958224 passed at e950971429f3cdc8e6e4ec24725cad72cd08e946 with `scenario=nexus_cancel_swap iterations=1 frontend=go history=rust matching=go worker=go`. This isolates direct NexusOperationService on History. The initial owner issues the token. After PID replacement the new owner serves both waiters and the writer. No RPC has to survive a broken connection.
+
+Pinned Go 6f1263af4e13f70502187053004d4680d582e043 `chasm/transition_history.go` returns `consts.ErrStaleState` from the predicate. The direct RPC returns `Unknown` with `cached mutable state could potentially be stale` for both a future count and a higher failover version with count reset to one. This differs from the lease reload retry path. Rust now returns that exact status and message. Eight rejections had nil responses and left the captured SQL unchanged.
+
+For Go→Go, Rust→Go, Rust→Rust and Go→Rust, two independent non-retrying calls (current and explicit run) sent their requests and remained pending for 500 ms before each mutation. All 16 woke correctly on replay at transition 5 or completion at 6. DB versions were 3 → 5 → 6 → 7 and transitions 2 → 4 → 5 → 6. The queue stayed idle, duplicate completion returned FailedPrecondition, and terminal SQL survived rejection and Go reload unchanged.
+
+Run 52158285397 first established Go's error and found a running response difference. Run 52159996103 isolated it to `execution_duration.nanos`. Go samples the clock in `buildExecutionInfo`, so each running sample must fall between the writer start and RPC receipt. Other fields compare exactly. Run 52160173691 then showed a Go terminal wake size of 935 versus 957 after duplicate rejection. Compare both full terminal wakes to the live response before rejection and retain the full post-rejection comparison against fresh Go. In the passing run, Go owners reported live → reloaded approximate bytes 944 → 965 and 938 → 959. Rust owners reported 962 → 962 and 965 → 965. Cache-sensitive live estimates remain a difference, with no evidence of a persistence difference. No size field is stripped or adjusted.
+
+M2 integrated the exact three code files from e95097142. Source CI 52160213372 also completed successfully on 54941a3a7 with an identical Rust tree. These results cover the source revisions.

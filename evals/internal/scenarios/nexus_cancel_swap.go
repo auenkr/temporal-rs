@@ -105,6 +105,17 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	}
 	defer fresh.Close()
 	client := op.NewNexusOperationServiceClient(fresh)
+	if err := describeFuture(ctx, client, env.Namespace, key, initial.LongPollToken); err != nil {
+		return err
+	}
+	afterFuture, err := key.read(ctx)
+	if err != nil || afterFuture.raw != accepted.raw {
+		return fmt.Errorf("future token probes changed persisted state: %v", err)
+	}
+	wakeReplay, err := pendingDescribe(ctx, env.Namespace, key, initial.LongPollToken)
+	if err != nil {
+		return err
+	}
 	if _, err := client.RequestCancelNexusOperation(ctx, request); err != nil {
 		return fmt.Errorf("replay: %w", err)
 	}
@@ -118,6 +129,9 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	advanced, err := describeSwap(ctx, client, env.Namespace, key, initial.LongPollToken, replayed, nil)
 	if err != nil {
 		return fmt.Errorf("replay describe: %w", err)
+	}
+	if err := wakeReplay(advanced); err != nil {
+		return err
 	}
 	if !proto.Equal(initial.Info.CancellationInfo, advanced.Info.CancellationInfo) {
 		return fmt.Errorf("cancellation changed across replacement")
@@ -141,7 +155,23 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 		return fmt.Errorf("expected idle cancellation queue, task=%t err=%T %v poll=%v parent=%v", task.GetRequest() != nil, err, err, poll.Err(), ctx.Err())
 	}
 	history := h.NewHistoryServiceClient(fresh)
+	wakeClose, err := pendingDescribe(ctx, env.Namespace, key, advanced.LongPollToken)
+	if err != nil {
+		return err
+	}
 	if _, err := history.CompleteNexusOperationChasm(ctx, completion); err != nil {
+		return err
+	}
+	// Compare live state before duplicate completion can invalidate the cache.
+	live, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	closed, err := describeSwap(ctx, client, env.Namespace, key, nil, live, completion)
+	if err != nil {
+		return err
+	}
+	if err := wakeClose(closed); err != nil {
 		return err
 	}
 	if _, err := history.CompleteNexusOperationChasm(ctx, completion); status.Code(err) != codes.FailedPrecondition {
@@ -150,6 +180,9 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	end, err := key.read(ctx)
 	if err != nil {
 		return err
+	}
+	if end.raw != live.raw {
+		return fmt.Errorf("duplicate completion changed persisted state")
 	}
 	if end.Version != replayed.Version+1 || end.transition.TransitionCount != replayed.transition.TransitionCount+1 {
 		return fmt.Errorf("completion versions %d->%d transitions %d->%d", replayed.Version, end.Version, replayed.transition.TransitionCount, end.transition.TransitionCount)

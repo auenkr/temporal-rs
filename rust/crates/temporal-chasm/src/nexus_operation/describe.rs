@@ -38,7 +38,7 @@ pub fn describe(
         ) {
             Ordering::Equal => return Ok(None),
             Ordering::Greater => {
-                return Err(ServiceError::unavailable(
+                return Err(ServiceError::unknown(
                     "cached mutable state could potentially be stale",
                 ));
             }
