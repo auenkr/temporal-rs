@@ -17,3 +17,14 @@ Go callers, Frontend gossip bootstrap and extended retries. It leaves
 Rust callers, full monitor database bootstrap and default retry survival
 unverified. Include discovery in the next combined import run once the
 controls are reconciled. No combined verification is claimed here.
+
+## Default retries with live discovery
+
+After dd9beead0, queue cba30a77b and evidence 11929bd3c from
+t3/history-import-dynamic-default. Keep static and extended controls.
+Actions 52152168436 passed all four directions at cba30a77b. With
+DISCOVER_IMPORT and DEFAULT_IMPORT enabled together, each pinned Go
+client exhausted two attempts against 7234 with Unavailable. After
+resolver convergence and verified rollback, one explicit call per
+client yielded one commit. Duplicate replay preserved cold nodes
+[1 3 4 5]. This requires caller recovery and leaves Rust callers untested.
