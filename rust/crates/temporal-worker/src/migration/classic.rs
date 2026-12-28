@@ -356,7 +356,12 @@ enum Stage {
 
 // The producer can list the entire run while generation and verification
 // are backpressured. Only select a completed task at the Go yield points.
-async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str, local: bool) -> Result<(), Error> {
+async fn pipeline(
+    ctx: &Context,
+    state: &Shared,
+    namespace_id: &str,
+    local: bool,
+) -> Result<(), Error> {
     let buffer = Arc::new(Mutex::new(Buffer::default()));
     let (producer, params, queue) = (ctx.clone(), state.clone(), buffer.clone());
     ctx.spawn(async move {
@@ -388,13 +393,15 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str, local: bool
                 "RPS": rate(p.overall_rps / limit as f64),
                 "GetParentInfoRPS": rate(p.get_parent_info_rps / limit as f64)
             }));
-            let mut verify = p.enable_verification.then(|| value::json(&json!({
-                "Namespace": p.namespace, "NamespaceID": namespace_id,
-                "TargetClusterEndpoint": p.target_cluster_endpoint,
-                "TargetClusterName": p.target_cluster_name,
-                "VerifyInterval": p.verify_interval_in_seconds.wrapping_mul(1_000_000_000),
-                "Executions": executions
-            })));
+            let mut verify = p.enable_verification.then(|| {
+                value::json(&json!({
+                    "Namespace": p.namespace, "NamespaceID": namespace_id,
+                    "TargetClusterEndpoint": p.target_cluster_endpoint,
+                    "TargetClusterName": p.target_cluster_name,
+                    "VerifyInterval": p.verify_interval_in_seconds.wrapping_mul(1_000_000_000),
+                    "Executions": executions
+                }))
+            });
             let future = if local {
                 local_task(ctx, "GenerateReplicationTasks", generate)
             } else {
@@ -407,11 +414,8 @@ async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str, local: bool
             tasks.push((future, Stage::Generate(deferred)));
             pending[0] += 1;
             if let Some(verify) = verify {
-                let future = ctx.execute_activity(
-                    options(3600, 60),
-                    "VerifyReplicationTasks",
-                    [verify],
-                );
+                let future =
+                    ctx.execute_activity(options(3600, 60), "VerifyReplicationTasks", [verify]);
                 selector.add_future(&future);
                 tasks.push((future, Stage::Verify));
                 pending[1] += 1;
@@ -466,14 +470,14 @@ async fn replicate(ctx: &Context, state: &Shared, local: bool) -> Result<(), Err
         state.lock().unwrap().total_force_replicate_workflow_count =
             decode::<Response>(out.as_ref())?.workflow_count;
     }
-    let local = LocalActivityOptions {
+    let metadata_options = LocalActivityOptions {
         start_to_close: Duration::from_secs(10),
         retry_policy: policy(),
         ..Default::default()
     };
     let md = ctx
         .execute_local_activity(
-            local,
+            metadata_options,
             "GetMetadata",
             [value::json(&json!({"Namespace":namespace}))],
         )
@@ -482,7 +486,9 @@ async fn replicate(ctx: &Context, state: &Shared, local: bool) -> Result<(), Err
     let id = decode::<Response>(md.as_ref())?.namespace_id;
     start_user_data(ctx, state).await?;
     pipeline(ctx, state, &id, local).await?;
-    if state.lock().unwrap().next_page_token.is_none() && (local || ctx.get_version(USER_DATA, -1, 1) > -1) {
+    if state.lock().unwrap().next_page_token.is_none()
+        && (local || ctx.get_version(USER_DATA, -1, 1) > -1)
+    {
         ctx.wait_until(|| {
             state
                 .lock()

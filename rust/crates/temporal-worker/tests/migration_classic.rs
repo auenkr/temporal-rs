@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use prost::Message;
 use serde_json::Value;
-use std::{path::Path, sync::{Arc, Mutex}};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use temporal_proto::temporal::api::{
     command::v1::command::Attributes as Command,
@@ -19,26 +22,44 @@ fn json(data: Option<&Payloads>) -> Value {
     value::from_json(value::first(data)).unwrap()
 }
 
-type Calls=Arc<Mutex<Vec<(&'static str,Payloads)>>>;
-fn v2()->bool{std::env::var("MIGRATION_VERSION").as_deref()==Ok("v2")}
-fn registry(mock: bool,calls: Calls) -> Arc<Registry> {
+type Calls = Arc<Mutex<Vec<(&'static str, Payloads)>>>;
+fn v2() -> bool {
+    std::env::var("MIGRATION_VERSION").as_deref() == Ok("v2")
+}
+fn registry(mock: bool, calls: Calls) -> Arc<Registry> {
     let mut r = Registry::new();
-    if v2(){classic::register_v2(&mut r);}else{classic::register(&mut r);}
+    if v2() {
+        classic::register_v2(&mut r);
+    } else {
+        classic::register(&mut r);
+    }
     if mock {
-        if v2(){
-        for (name,kind) in [("GenerateReplicationTasks","generate"),("VerifyReplicationTasks","verify")]{
-        let trace=calls.clone();
-        r.activity(name,move |ctx,input|{
-        let trace=trace.clone();
-        async move{
-        assert!(ctx.info.is_local);
-        assert_eq!(ctx.info.attempt,1);
-        trace.lock().unwrap().push((kind,input.unwrap()));
-        if kind=="verify"{return Ok(Some(value::single(value::json(&serde_json::json!({"VerifiedWorkflowCount":1})))));}
-        if ctx.info.workflow_execution.workflow_id=="failed"{return Err(temporal_workflow::Error::application("denied","Fixture",true));}
-        Ok(None)
-        }});
-        }
+        if v2() {
+            for (name, kind) in [
+                ("GenerateReplicationTasks", "generate"),
+                ("VerifyReplicationTasks", "verify"),
+            ] {
+                let trace = calls.clone();
+                r.activity(name, move |ctx, input| {
+                    let trace = trace.clone();
+                    async move {
+                        assert!(ctx.info.is_local);
+                        assert_eq!(ctx.info.attempt, 1);
+                        trace.lock().unwrap().push((kind, input.unwrap()));
+                        if kind == "verify" {
+                            return Ok(Some(value::single(value::json(
+                                &serde_json::json!({"VerifiedWorkflowCount":1}),
+                            ))));
+                        }
+                        if ctx.info.workflow_execution.workflow_id == "failed" {
+                            return Err(temporal_workflow::Error::application(
+                                "denied", "Fixture", true,
+                            ));
+                        }
+                        Ok(None)
+                    }
+                });
+            }
         }
         r.activity("GetMetadata", |ctx, input| async move {
             assert!(ctx.info.is_local);
@@ -114,8 +135,11 @@ fn compare(actual: Command, expected: Command) {
             assert_eq!(a, b);
         }
         (Command::RecordMarkerCommandAttributes(a), Command::RecordMarkerCommandAttributes(b)) => {
-            assert_eq!(a.marker_name,b.marker_name);
-assert_eq!(a.failure.as_ref().map(|f|(&f.message,&f.failure_info)),b.failure.as_ref().map(|f|(&f.message,&f.failure_info)));
+            assert_eq!(a.marker_name, b.marker_name);
+            assert_eq!(
+                a.failure.as_ref().map(|f| (&f.message, &f.failure_info)),
+                b.failure.as_ref().map(|f| (&f.message, &f.failure_info))
+            );
             assert_eq!(json(a.details.get("result")), json(b.details.get("result")));
             let mut x = json(a.details.get("data"));
             let mut y = json(b.details.get("data"));
@@ -173,7 +197,7 @@ macro_rules! scenario {
                 })
                 .count();
             replay(
-                registry(false,Calls::default()),
+                registry(false, Calls::default()),
                 "fixture",
                 first.workflow_execution.unwrap(),
                 hist,
@@ -194,7 +218,7 @@ scenario!(failed, "failed");
 scenario!(late, "late");
 async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
     let mut turns = 0;
-let calls=Calls::default();
+    let calls = Calls::default();
     for turn in 0..14 {
         let key = format!("{case}-{turn}");
         if !dir.join(format!("{key}.task")).exists() {
@@ -209,7 +233,7 @@ let calls=Calls::default();
         let mut options = WorkerOptions::default();
         options.supports_sdk_metadata = true;
         options.namespace = "fixture".into();
-        let mut run = Run::new(registry(true,calls.clone()), Arc::new(options));
+        let mut run = Run::new(registry(true, calls.clone()), Arc::new(options));
         let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
             panic!("no completion")
         };
@@ -227,15 +251,20 @@ let calls=Calls::default();
         }
         turns += 1;
     }
-    assert_eq!(turns,limit);
-if v2(){
-let calls=calls.lock().unwrap();
-let count=match case{"namespace"|"target"=>0,"pages"=>4,"failed"|"late"=>1,_=>2};
-assert_eq!(calls.len(),count);
-for (i,(kind,actual)) in calls.iter().enumerate(){
-let expected=load(dir,&format!("{case}-local-{i}-{kind}.args"));
-compare_input(Some(actual.clone()),Some(expected));
-println!("paired local {case} {i} {kind}");
-}
-}
+    assert_eq!(turns, limit);
+    if v2() {
+        let calls = calls.lock().unwrap();
+        let count = match case {
+            "namespace" | "target" => 0,
+            "pages" => 4,
+            "failed" | "late" => 1,
+            _ => 2,
+        };
+        assert_eq!(calls.len(), count);
+        for (i, (kind, actual)) in calls.iter().enumerate() {
+            let expected = load(dir, &format!("{case}-local-{i}-{kind}.args"));
+            compare_input(Some(actual.clone()), Some(expected));
+            println!("paired local {case} {i} {kind}");
+        }
+    }
 }
