@@ -1,8 +1,10 @@
 name: History standalone schedule-to-start
 on:
-  push:
-    branches: [t3/history-schedule-to-start-swap]
   workflow_dispatch:
+    inputs:
+      overdue:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -11,3 +13,4 @@ jobs:
     with:
       schedule_to_start: true
       timeout_takeover: true
+      pickup_overdue: ${{ inputs.overdue }}

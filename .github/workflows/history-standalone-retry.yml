@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      pickup_overdue:
+        type: boolean
+        default: false
       schedule_to_start:
         type: boolean
         default: false
@@ -51,6 +54,7 @@ jobs:
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       TIMEOUT_KIND: ${{ matrix.kind }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
+      PICKUP_OVERDUE: ${{ inputs.pickup_overdue }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -102,12 +106,18 @@ jobs:
           if test "$from" = go; then to=history; else to=go; fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
-      - if: inputs.timeout_takeover && inputs.schedule_to_start
+      - if: inputs.timeout_takeover && inputs.schedule_to_start && !inputs.pickup_overdue
         run: |
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
           test "$(grep -Fxc "pickup-swap=$from->$to stamp=1 physical=1 deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^pickup-swap=' results/retry.trace)" = 1
+      - if: inputs.pickup_overdue
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "pickup-overdue=$from->$to matching=1 stamp=1 physical=1 rows=unchanged" results/retry.trace)" = 1
+          test "$(grep -c '^pickup-overdue=' results/retry.trace)" = 1
       - if: inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
