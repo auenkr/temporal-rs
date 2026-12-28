@@ -24,4 +24,13 @@ and Go → Rust advanced neither. All four verified terminated outcome,
 FailedPrecondition on conflict, running and closed removal and NotFound
 on repeated deletion. Persist the touched root on successful replay,
 reserving close time and retention scheduling for the first termination.
-The same comparison remains pending on the fix.
+Actions 52227231144 passed at bb22527fa with the unchanged comparison.
+All four pairs matched pinned Go at replayDB=1 and replayTransition=1
+and retained the conflict, terminal outcome and both deletion gates.
+
+From be268a7e4 apply b9309e01e, d3d603d63, ac395bf4c,
+44034857a, b4047ff2e, 81ac6b945 and bb22527fa in order. Skip 303d7a77c
+because ac395bf4c already supplies the helper. Keep 81ac6b945 for the
+documentation context in bb22527fa. Apply this combined evidence note
+last and omit the superseded pending note 339b36230. Describe passed separately in
+52225752588 at ac395bf4c. Neither run verifies a later integration tree.

@@ -13,4 +13,7 @@ and close, SQL transitions and full terminal response against cold Go.
 Live approximate sizes can vary with cache state. This is CHASM
 NexusOperationService, not HistoryService.CancelNexusOperation.
 
-Describe verification pending. Terminate and Delete are not covered here.
+Actions 52225752588 passed at ac395bf4c after the missing shared
+checkCancelReplay extraction was restored. Original run 52225073568
+failed during fixture compilation before either owner ran. The four
+Describe pairs passed independently of the Terminate and Delete scenario.
