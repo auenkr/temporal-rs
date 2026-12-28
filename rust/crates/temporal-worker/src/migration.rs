@@ -1,4 +1,5 @@
 //! Migration orchestration for isolated registries. No cluster activity bindings.
+pub mod sharded;
 pub mod user_data;
 
 use serde::{Deserialize, Serialize};

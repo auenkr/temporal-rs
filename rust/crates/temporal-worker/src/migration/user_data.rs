@@ -18,7 +18,7 @@ struct Params {
 }
 
 // Go's encoding/json writes ordinary whole rates without a decimal suffix.
-fn rate<S: serde::Serializer>(v: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(super) fn rate<S: serde::Serializer>(v: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
         serializer.serialize_i64(*v as i64)
     } else {
