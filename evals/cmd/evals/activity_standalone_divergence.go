@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,7 +19,11 @@ import (
 )
 
 // Only the clock boundary selector changes frames, after recording the source.
-var clockOverrides, clockStart sync.Map
+type clockOverride struct {
+	id    string
+	clock int64
+	prior *rep.ReplicationTask
+}
 
 // Delay one real owner update in each direction without rewriting its envelope.
 type activityFork struct {
@@ -29,6 +33,8 @@ type activityFork struct {
 	terminal       chan struct{}
 	checkpoint     chan int64
 	gap            bool
+	clock          atomic.Pointer[clockOverride]
+	firstStart     *rep.ReplicationTask
 }
 
 func newActivityFork(version, count int64) *activityFork {
@@ -80,8 +86,8 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if override, ok := clockOverrides.Load(a.GetWorkflowId()); ok {
-		if prior, ok := override.(*rep.ReplicationTask); ok {
+	if override := g.clock.Load(); override != nil && override.id == a.GetWorkflowId() {
+		if prior := override.prior; prior != nil {
 			// Replay the first start in place of its completion to leave a running replica.
 			if vt.GetTransitionCount() != 2 || prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() != a.GetRunId() {
 				return fmt.Errorf("unexpected clock completion slot")
@@ -92,11 +98,11 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 			if info == nil {
 				info = art.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetExecutionInfo()
 			}
-			if info == nil || vt.GetTransitionCount() != 1 || info.LastRunningClock <= override.(int64) {
+			if info == nil || vt.GetTransitionCount() != 1 || info.LastRunningClock <= override.clock {
 				return fmt.Errorf("expected fresh clock snapshot")
 			}
-			fmt.Printf("clock injection run=%s original=%d incoming=%d\n", a.RunId, info.LastRunningClock, override)
-			info.LastRunningClock = override.(int64)
+			fmt.Printf("clock injection run=%s original=%d incoming=%d\n", a.RunId, info.LastRunningClock, override.clock)
+			info.LastRunningClock = override.clock
 		}
 	}
 	if hold {
@@ -113,7 +119,7 @@ func (g *activityFork) next(ctx context.Context, run string, version, count int6
 	select {
 	case task := <-g.frames:
 		if os.Getenv("CLOCK_BOUNDARY") == "running" && count == 1 {
-			clockStart.Store(task.GetSyncVersionedTransitionTaskAttributes().GetWorkflowId(), task)
+			g.firstStart = task
 		}
 		a := task.GetSyncVersionedTransitionTaskAttributes()
 		vt := task.GetVersionedTransition()

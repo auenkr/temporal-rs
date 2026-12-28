@@ -325,7 +325,7 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			if boundary == "older" {
 				incoming--
 			}
-			clockOverrides.Store(id, incoming)
+			fork.clock.Store(&clockOverride{id: id, clock: incoming})
 		}
 		s, err := source.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 			Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: worker,
@@ -344,11 +344,10 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			status := enums.ACTIVITY_EXECUTION_STATUS_RUNNING
 			if count == 2 {
 				if boundary == "running" && round == 1 {
-					prior, ok := clockStart.Load(id)
-					if !ok {
+					if fork.firstStart == nil {
 						return fmt.Errorf("missing first start")
 					}
-					clockOverrides.Store(id, prior)
+					fork.clock.Store(&clockOverride{id: id, prior: fork.firstStart})
 				}
 				path = "Outcome"
 				status = enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
@@ -368,7 +367,7 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
 				return err
 			}
-			clockOverrides.Delete(id)
+			fork.clock.Store(nil)
 			if round == 2 && (boundary == "equal" || boundary == "older" || boundary == "running") {
 				if boundary != "running" {
 					want := previousClock
@@ -438,6 +437,13 @@ func clockDecision(ctx context.Context, target *restoreCluster, ns, id, first, r
 		return err
 	}
 	fmt.Printf("clock decision boundary=%s owner=%s first=%s next=%s\n", boundary, owner, first, run)
+	winner := first
+	if boundary == "running" {
+		winner = run
+	}
+	if !strings.HasPrefix(owner, strings.ReplaceAll(winner, "-", "")+"|2|") {
+		return fmt.Errorf("clock owner %s want %s", owner, winner)
+	}
 	for _, key := range []string{first, run} {
 		u := uuid.MustParse(key)
 		query := fmt.Sprintf(`SELECT encode(state,'hex'),db_record_version FROM executions WHERE run_id=decode('%x','hex')`, u[:])
@@ -452,8 +458,25 @@ func clockDecision(ctx context.Context, target *restoreCluster, ns, id, first, r
 		}
 		rows, err := standaloneRows(ctx, "global_"+target.name, u)
 		fmt.Printf("clock state run=%s state=%v status=%v record=%s unchanged=%t\n", key, state.State, state.Status, version, rows == previous)
-		if err != nil || (key == first && boundary != "running" && rows != previous) {
-			return fmt.Errorf("clock previous rows: %v", err)
+		wantState, wantStatus := serverenums.WORKFLOW_EXECUTION_STATE_ZOMBIE, enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+		wantVersion := "2"
+		if key == first {
+			wantVersion = "3"
+			if boundary == "running" {
+				if !strings.HasSuffix(previous, "\n2\n") || rows != strings.TrimSuffix(previous, "2\n")+"3\n" {
+					return fmt.Errorf("displaced running predecessor nodes changed")
+				}
+			} else {
+				wantState, wantStatus = serverenums.WORKFLOW_EXECUTION_STATE_COMPLETED, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED
+				if rows != previous {
+					return fmt.Errorf("completed predecessor changed")
+				}
+			}
+		} else if boundary == "running" {
+			wantState = serverenums.WORKFLOW_EXECUTION_STATE_RUNNING
+		}
+		if err != nil || state.RunId != key || state.State != wantState || state.Status != wantStatus || version != wantVersion {
+			return fmt.Errorf("expected %s %v %v record %s: %v", key, wantState, wantStatus, wantVersion, err)
 		}
 	}
 	return nil

@@ -416,14 +416,23 @@ impl WorkflowApi {
         let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
         let same_owner = incoming == version;
         let prior_clock = old.execution_info().last_running_clock;
-        let newer_clock = prior_clock > 0 && info.last_running_clock > prior_clock;
-        if incoming > ns.failover_version()
-            || tip.transition_count <= 0
-            || (same_owner && (!completed || !newer_clock))
+        let loses_tie = same_owner && info.last_running_clock <= prior_clock;
+        if same_owner
+            && (prior_clock <= 0
+                || info.last_running_clock <= 0
+                || incoming != ns.failover_version()
+                || base.is_some()
+                || tip.transition_count != 1
+                || snapshot.execution_state.as_ref().expect("validated").state()
+                    != WorkflowExecutionState::Running
+                || (loses_tie && !completed))
         {
+            return Err(Error::NotPorted("unsupported activity clock conflict"));
+        }
+        if incoming > ns.failover_version() || tip.transition_count <= 0 {
             return Err(Error::NotPorted("ambiguous activity run precedence"));
         }
-        if incoming < version {
+        if incoming < version || loses_tie {
             current.release()?;
             match self.any_run(&shard, &key, archetype()).await {
                 Ok(mut existing) => {
@@ -561,12 +570,23 @@ impl WorkflowApi {
             current.release()?;
             return Ok(None);
         }
-        old.terminate_standalone_conflict(version)?;
+        // Only the owner can write a termination. If its close has not
+        // arrived yet, keep the displaced replica for that later update.
+        let policy = if same_owner {
+            old.update_state_status(
+                WorkflowExecutionState::Zombie,
+                WorkflowExecutionStatus::Running,
+            )?;
+            TransactionPolicy::Passive
+        } else {
+            old.terminate_standalone_conflict(version)?;
+            TransactionPolicy::Active
+        };
         current
             .persist(
                 shard.as_ref(),
                 Write::ReplaceWithReplica(Box::new(next)),
-                TransactionPolicy::Active,
+                policy,
                 None,
                 WriteEffects::default(),
             )
