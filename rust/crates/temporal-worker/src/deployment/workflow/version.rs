@@ -555,10 +555,7 @@ async fn start_parent(ctx: &Context, handle: &Handle) -> Result<(), Error> {
         deployment_name,
         request_id,
     };
-    let mut options = creation::activity_options(5);
-    if let Some(policy) = &mut options.retry_policy {
-        policy.maximum_interval = Some(Default::default());
-    }
+    let options = creation::activity_options(5);
     ctx.execute_activity(
         options,
         "StartWorkerDeploymentWorkflow",

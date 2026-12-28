@@ -29,12 +29,12 @@ jobs:
           mkdir "$DEPLOY_DIR"
           echo "DEPLOY_DIR=$DEPLOY_DIR" >> "$GITHUB_ENV"
           gofmt evals/scripts/deployment-parent.go.inc > "$DEPLOY_DIR/deployment-parent.go.inc"
+          cmp evals/scripts/deployment-parent.go.inc "$DEPLOY_DIR/deployment-parent.go.inc"
           cp evals/scripts/deployment-version.go.inc go/service/worker/workerdeployment/version_helpers_test.go
           cp "$DEPLOY_DIR/deployment-parent.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestParentCommands$' ./service/worker/workerdeployment
       - name: Rust command comparison and cold replay
-        if: always()
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update

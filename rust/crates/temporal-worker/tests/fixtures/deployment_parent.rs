@@ -35,25 +35,27 @@ impl Responder for Offline {
 fn load<T: Message + Default>(path: &Path, name: &str) -> T {
     T::decode(std::fs::read(path.join(name)).unwrap().as_slice()).unwrap()
 }
-use temporal_workflow::value;
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentWorkflowArgs;
-fn parent_registry(get:fn()->i64)->temporal_workflow::Registry{let mut r=temporal_workflow::Registry::new();temporal_worker::deployment::workflow::register(&mut r,get);r}
+use temporal_workflow::value;
+fn parent_registry(get: fn() -> i64) -> temporal_workflow::Registry {
+    let mut r = temporal_workflow::Registry::new();
+    temporal_worker::deployment::workflow::register(&mut r, get);
+    r
+}
 
 #[tokio::test]
 #[ignore = "requires pinned deployment markers"]
 async fn pinned_parent() {
     let root = std::env::var_os("DEPLOY_DIR").unwrap();
     let dir = Path::new(&root);
-    for case in ["create","failed","duplicate","summary","force"] {
+    for case in ["create", "failed", "duplicate", "summary", "force"] {
         let hist: History = load(dir, &format!("{case}.pb"));
         let exec = WorkflowExecution {
             workflow_id: "execution-fixture".into(),
             run_id: "11111111-2222-4333-8444-555555555555".into(),
         };
         replay(
-            Arc::new(parent_registry(|| {
-                panic!("revision must be recorded")
-            })),
+            Arc::new(parent_registry(|| panic!("revision must be recorded"))),
             "fixture",
             exec,
             hist,
@@ -61,7 +63,11 @@ async fn pinned_parent() {
         .await
         .unwrap();
         println!("replayed {case}");
-        let turns = if matches!(case, "create" | "failed") { 3 } else { 2 };
+        let turns = if matches!(case, "create" | "failed") {
+            3
+        } else {
+            2
+        };
         for turn in 0..turns {
             let key = format!("{case}-{turn}");
             let response: PollWorkflowTaskQueueResponse = load(dir, &format!("{key}.task"));
@@ -73,7 +79,7 @@ async fn pinned_parent() {
             let mut options = WorkerOptions::default();
             options.supports_sdk_metadata = true;
             options.namespace = "fixture".into();
-            let mut run = Run::new(Arc::new(parent_registry(||2)), Arc::new(options));
+            let mut run = Run::new(Arc::new(parent_registry(|| 2)), Arc::new(options));
             let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
             else {
                 panic!("no completion")
@@ -84,8 +90,19 @@ async fn pinned_parent() {
             assert!(slots.is_empty());
             println!("{key}: {} commands", reply.commands.len());
             std::fs::write(dir.join(format!("{key}.rust")), reply.encode_to_vec()).unwrap();
-assert_eq!(reply.messages.len(),expected.messages.len());
-for (x,y) in reply.messages.iter().zip(&expected.messages){assert_eq!(x.id,y.id);assert_eq!(x.protocol_instance_id,y.protocol_instance_id);if x.id=="u/complete" && case=="failed"{ compare_failure(x.body.as_ref().unwrap().value.as_ref(),y.body.as_ref().unwrap().value.as_ref()); }else{assert_eq!(x.body,y.body);}}
+            assert_eq!(reply.messages.len(), expected.messages.len());
+            for (x, y) in reply.messages.iter().zip(&expected.messages) {
+                assert_eq!(x.id, y.id);
+                assert_eq!(x.protocol_instance_id, y.protocol_instance_id);
+                if x.id == "u/complete" && case == "failed" {
+                    compare_failure(
+                        x.body.as_ref().unwrap().value.as_ref(),
+                        y.body.as_ref().unwrap().value.as_ref(),
+                    );
+                } else {
+                    assert_eq!(x.body, y.body);
+                }
+            }
             assert_eq!(reply.commands.len(), expected.commands.len());
             for (a, b) in reply.commands.into_iter().zip(expected.commands) {
                 assert_eq!(a.command_type, b.command_type);
@@ -132,17 +149,19 @@ fn canonical_versions(
         payload.data = value::json(&values).data;
     }
 }
-fn compare_failure(a:&[u8],b:&[u8]){
-use temporal_proto::temporal::api::update::v1::{Response,outcome};
-let failure=|bytes:&[u8]|{
-let r=Response::decode(bytes).unwrap();
-assert_eq!(r.meta.unwrap().update_id,"u");
-let Some(outcome::Value::Failure(f))=r.outcome.unwrap().value else {panic!("update must fail")};
-f
-};
-let a=failure(a);
-let b=failure(b);
-assert_eq!(a.message,b.message);
-assert_eq!(a.failure_info,b.failure_info);
-assert_eq!(a.cause,b.cause);
+fn compare_failure(a: &[u8], b: &[u8]) {
+    use temporal_proto::temporal::api::update::v1::{Response, outcome};
+    let failure = |bytes: &[u8]| {
+        let r = Response::decode(bytes).unwrap();
+        assert_eq!(r.meta.unwrap().update_id, "u");
+        let Some(outcome::Value::Failure(f)) = r.outcome.unwrap().value else {
+            panic!("update must fail")
+        };
+        f
+    };
+    let a = failure(a);
+    let b = failure(b);
+    assert_eq!(a.message, b.message);
+    assert_eq!(a.failure_info, b.failure_info);
+    assert_eq!(a.cause, b.cause);
 }
