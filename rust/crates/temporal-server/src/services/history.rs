@@ -198,6 +198,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         ),
     );
     let replication_clients = shared.clients.clone();
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
     let factory = WorkflowEngineFactory {
         queues: engines,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -269,6 +273,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             .with_search_attributes(search.clone())
             .with_reset_versions(reset_versions.clone())
             .with_replication_clients(replication_clients.clone())
+            .with_namespace_metadata(metadata.clone())
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
@@ -282,10 +287,6 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         shared.metrics.clone(),
     );
     let handler = HistoryHandler {
-        metadata: shared
-            .persistence
-            .metadata_manager()
-            .map_err(|e| e.to_string())?,
         deep,
         grpc_health: Box::new(move || {
             let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());

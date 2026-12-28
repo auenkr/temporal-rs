@@ -100,7 +100,7 @@ impl NamespaceReplicationService for HistoryHandler {
         let api = engine
             .workflows()
             .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-        api.apply_namespace_mutation(&self.metadata, &req.business_id, mutation)
+        api.apply_namespace_mutation(&req.business_id, mutation)
             .await
             .map_err(|err| self.status(err))?;
         Ok(Response::new(TriggerNamespaceMutationResponse {}))

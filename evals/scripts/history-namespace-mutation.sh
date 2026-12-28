@@ -20,7 +20,8 @@ for side in go rust; do
       .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
   ' "$dir/$side.json"
   grep '^mutation probe ' "$dir/$side.log" > "$dir/$side-probes.log"
-  test "$(wc -l < "$dir/$side-probes.log")" -eq 20
+  test "$(wc -l < "$dir/$side-probes.log")" -eq 22
+  test "$(grep -c '^history takeover impl=' "$dir/$side.log")" -eq 2
 done
 diff -u "$dir/go-probes.log" "$dir/rust-probes.log"
 ../bin/evals compare "$dir/go.json" "$dir/rust.json" | tee "$dir/comparison.md" >> "$GITHUB_STEP_SUMMARY"

@@ -120,7 +120,6 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
-    pub metadata: temporal_persistence::manager::MetadataManager,
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,

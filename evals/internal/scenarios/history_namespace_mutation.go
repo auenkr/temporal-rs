@@ -27,7 +27,7 @@ var HistoryNamespaceMutation = Scenario{Name: "history_namespace_mutation", Once
 
 type mutationReq = mutation.TriggerNamespaceMutationRequest
 
-func namespaceMutationProbe(ctx context.Context, _ *Env) error {
+func namespaceMutationProbe(ctx context.Context, env *Env) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_history_namespace_mutation_"+os.Getenv("HISTORY_IMPL") {
 		return fmt.Errorf("requires disposable namespace mutation database")
 	}
@@ -144,6 +144,16 @@ func namespaceMutationProbe(ctx context.Context, _ *Env) error {
 			committed = root
 		}
 		fmt.Printf("mutation probe %s outcome=%s delta=%d replay=stable\n", mode, outcome, wantVersion-before)
+	}
+	owner := os.Getenv("HISTORY_IMPL")
+	other := "rust"
+	if owner == "rust" {
+		other = "go"
+	}
+	for _, target := range []string{owner, other} {
+		if err := recoverNamespaceMutation(ctx, env, base, target, version); err != nil {
+			return fmt.Errorf("mutation recovery %s->%s: %w", owner, target, err)
+		}
 	}
 	return nil
 }
