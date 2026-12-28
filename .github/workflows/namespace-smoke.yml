@@ -573,8 +573,9 @@ jobs:
                 export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
                 export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
                 export DISPLACED_ORDER="${{ startsWith(inputs.fixture, 'displaced-') }}"
-                if [[ '${{ inputs.fixture }}' == displaced-source-restart ]]; then
+                if [[ '${{ inputs.fixture }}' == displaced-source-restart || '${{ inputs.fixture }}' == displaced-source-restart-rust ]]; then
                   export DISPLACED_COLD=true DISPLACED_SOURCE_RESTART=true
+                  export DISPLACED_RUST_RECEIVER="${{ inputs.fixture == 'displaced-source-restart-rust' }}"
                 fi
                 gofmt -d cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go
                 test -z "$(gofmt -l cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go)"

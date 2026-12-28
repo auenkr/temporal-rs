@@ -65,6 +65,14 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 
 func differentActivityRuns(ctx context.Context, active, standby *restoreCluster, name, ns string, held *failoverActivity, move func(int, int64) error) error {
 	worker := held.poll.Identity
+	receiverPID := 0
+	if os.Getenv("DISPLACED_RUST_RECEIVER") == "true" {
+		receiverPID = active.peers[0].Process.Pid
+		if _, err := verifiedExecutable(receiverPID, "rust"); err != nil {
+			return err
+		}
+		fmt.Printf("initial displaced Rust receiver pid=%d\n", receiverPID)
+	}
 	sourcePID := 0
 	if os.Getenv("DISPLACED_SOURCE") == "true" {
 		sourcePID = standby.peers[0].Process.Pid
@@ -215,6 +223,11 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				cold.beat.Store(beat)
 				cold.outcome.Store(termination)
 				checkDown := func() error {
+					if receiverPID != 0 {
+						if _, err := verifiedExecutable(receiverPID, "rust"); err != nil || active.peers[0].Process.Pid != receiverPID {
+							return fmt.Errorf("receiver changed while source down: %v", err)
+						}
+					}
 					if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {
 						return err
 					}
@@ -343,6 +356,12 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				return fmt.Errorf("repair count changed after winner completion: %d", cold.syncs.Load())
 			}
 			fmt.Printf("cold displaced winner completed run=%s repairs=1\n", win.ActivityRunId)
+			if receiverPID != 0 {
+				if _, err := verifiedExecutable(receiverPID, "rust"); err != nil || active.peers[0].Process.Pid != receiverPID {
+					return fmt.Errorf("displaced receiver changed: %v", err)
+				}
+				fmt.Printf("live displaced Rust receiver pid=%d\n", receiverPID)
+			}
 			if sourcePID != 0 {
 				if _, err := verifiedExecutable(sourcePID, "rust"); err != nil || standby.peers[0].Process.Pid != sourcePID {
 					return fmt.Errorf("displaced source changed: %v", err)

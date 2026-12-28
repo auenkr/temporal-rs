@@ -19,3 +19,17 @@ No production change was needed. This covers a single process crash with Postgre
 ## M2 integration
 
 [Actions 52321542190](https://github.com/auenkr/temporal-rs/actions/runs/52321542190) passed at d91eb349f. With the Go receiver live, Go source job 161817298514 replaced PID 6418 with 7009 and replayed from base 2:0 followed by verification counts 2, 3 and 4 on stream 11. Rust source job 161817298925 replaced PID 6598 with 7174 and replayed four 2:4 snapshots on stream 16. Both reached exclusive 2097152 with one repair and completed the winner using its original token. The restart selector keeps the source on standby by excluding this case from receiver reversal. The workflow remains available manually.
+
+## Continuous Rust receiver
+
+Branch `wip/m5-displaced-source-restart-rust-receiver` extends `5b9e7d719`. Actions 52164525208 passed at `0764c33a95299fee6d5c0340f1b53bcb6660c9db` with `fixture=displaced-source-restart-rust`. Both jobs verified the active Rust History executable and PID before the conflict, during standby source downtime and after original-token completion. The Go receiver controls above were reused.
+
+| Observation | Go source job 161304958816 | Rust source job 161304958463 |
+| --- | --- | --- |
+| Continuous Rust receiver PID | 24563 | 24969 |
+| Source PID | 24643 → 25218 | 25049 → 25651 |
+| Stream | 3 → 6 | 2 → 7 |
+| Withheld exclusive watermark | 1048593 | 1048582 |
+| Start, heartbeat slots, termination | 1048587, 1048590, 1048592, 1048596 | 1048577, 1048579, 1048581, 1048583 |
+
+Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed four full terminal snapshots at count 4. Neither reused a stale base. Each replacement stream reached exclusive 2097152. Both jobs observed one repair from version 2 count 1 through winner completion, exact heartbeat and conflict outcome, Completed/Terminated record 3 throughout recovery and unchanged winning pointer and rows until completion. No production fix was needed. This extends the single source crash case to Rust receivers with surviving PostgreSQL. Simultaneous loss of both processes remains untested here.
