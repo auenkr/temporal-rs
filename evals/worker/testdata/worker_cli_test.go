@@ -109,6 +109,10 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	services := map[string]string{"frontend": frontend, "history": history, "matching": matching, "worker": impl}
 	logDir := t.TempDir()
+	barrier := swap && os.Getenv("BATCH_FIRST_WRITER") == "1"
+	if barrier {
+		serverEnv = append(serverEnv, "BATCH_GATE_DIR="+logDir)
+	}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: logDir})
 	if err != nil {
 		t.Fatal(err)
@@ -171,6 +175,19 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 		return err == nil && n.Count == count
 	})
 	const job = "batch-checkpoint"
+	var held *commonpb.WorkflowExecution
+	if barrier {
+		page, err := svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Namespace: namespace, Query: "(" + query + ") AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')", PageSize: count,
+		})
+		if err != nil || len(page.GetExecutions()) != count {
+			t.Fatalf("select last batch target: %v", err)
+		}
+		held = page.Executions[count-1].Execution
+		if err := os.WriteFile(filepath.Join(logDir, "target"), []byte(held.RunId), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	data, err := converter.GetDefaultDataConverter().ToPayloads("checkpoint")
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +214,12 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 	var frontendLog string
 	var offset int64
 	if impl == cluster.Rust || swap {
+		if barrier {
+			wait("last page blocked before History", func() bool {
+				_, err := os.Stat(filepath.Join(logDir, "blocked"))
+				return err == nil
+			})
+		}
 		wait("durable partial batch page", func() bool {
 			resp, err := svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: job},
@@ -243,6 +266,30 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 				t.Fatalf("invalid durable progress: %+v", persisted)
 			}
 			resumeToken = persisted.PageToken
+			if barrier {
+				wait("first Worker request canceled", func() bool {
+					_, err := os.Stat(filepath.Join(logDir, "aborted"))
+					return err == nil
+				})
+				events := cli.GetWorkflowHistory(ctx, held.WorkflowId, held.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				started := false
+				for events.HasNext() {
+					event, err := events.Next()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if event.GetWorkflowExecutionSignaledEventAttributes() != nil {
+						t.Fatal("held target already signaled before replacement")
+					}
+					started = started || event.GetWorkflowExecutionStartedEventAttributes() != nil
+				}
+				if !started {
+					t.Fatal("held target history missing")
+				}
+				if err := os.WriteFile(filepath.Join(logDir, "released"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			logs, err := filepath.Glob(filepath.Join(logDir, "*-frontend-go.log"))
 			if err != nil || len(logs) != 1 {
 				t.Fatalf("frontend logs: %v %v", logs, err)
@@ -337,7 +384,35 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 		}
 	}
 	replayHistory(t, ctx, full, impl)
+	var heldRequest string
+	if barrier {
+		records, err := os.ReadFile(filepath.Join(logDir, "requests"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := map[string]int{}
+		heldAttempts := map[string]int{}
+		for _, record := range strings.Split(strings.TrimSpace(string(records)), "\n") {
+			fields := strings.Fields(record)
+			if len(fields) != 4 || (fields[0] != "first" && fields[0] != "replacement") {
+				t.Fatal("invalid batch attempt")
+			}
+			attempts[fields[0]]++
+			if fields[2] == held.RunId {
+				if fields[1] != held.WorkflowId || (heldRequest != "" && heldRequest != fields[3]) {
+					t.Fatal("held target or deterministic request ID changed")
+				}
+				heldRequest = fields[3]
+				heldAttempts[fields[0]]++
+			}
+		}
+		t.Logf("batch attempts %s->%s total=%v held=%v", impl, replacement, attempts, heldAttempts)
+		if heldAttempts["first"] != 1 || heldAttempts["replacement"] != 1 {
+			t.Fatal("expected one blocked and one replacement attempt")
+		}
+	}
 	out := make([]int, count)
+	heldDelivered := false
 	for i, target := range targets {
 		events := cli.GetWorkflowHistory(ctx, target.GetID(), target.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for events.HasNext() {
@@ -350,6 +425,12 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 					t.Fatalf("target %d wrong signal %v", i, signal)
 				}
 				out[i]++
+				if barrier && target.GetRunID() == held.RunId {
+					if signal.GetRequestId() != heldRequest {
+						t.Fatal("signal event did not match replacement request")
+					}
+					heldDelivered = true
+				}
 			}
 		}
 		if out[i] != 1 {
@@ -367,6 +448,12 @@ func runBatchReplacement(t *testing.T, impl, replacement, frontend, history, mat
 			t.Fatal("first replacement list did not resume the durable checkpoint")
 		}
 		t.Logf("batch swap %s->%s token=matched attempt=2 pages=8 targets=15 duplicate=0 skipped=0", impl, replacement)
+		if barrier {
+			if !heldDelivered {
+				t.Fatal("replacement did not deliver the held signal")
+			}
+			t.Logf("first writer %s->%s blocked=1 outage=0 replacement=1 linked=true", impl, replacement)
+		}
 	}
 	return out
 }
