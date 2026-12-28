@@ -96,7 +96,7 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
-if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending ]]; then
+if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending || ${EVALS_SCENARIO:-} == nexus_cancel_swap ]]; then
   run_candidate rust_history history
   for label in baseline rust_history; do
     jq -e --arg scenario "$EVALS_SCENARIO" '.status == "passed" and (.scenarios | map(.name)) == [$scenario]' "$RESULTS/$label.json"

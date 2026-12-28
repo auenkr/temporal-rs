@@ -1,0 +1,180 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	h "go.temporal.io/server/api/historyservice/v1"
+	op "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+func NexusCancelSwap(owner string) Scenario {
+	return Scenario{Name: "nexus_cancel_swap", Once: true, Run: func(ctx context.Context, env *Env) error {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("requires disposable History databases")
+		}
+		pairs := [][2]string{{owner, cluster.Go}}
+		if owner == cluster.Rust {
+			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
+		}
+		for _, pair := range pairs {
+			if err := cancelSwapRound(ctx, env, pair[0], pair[1]); err != nil {
+				return fmt.Errorf("cancel swap %s->%s: %w", pair[0], pair[1], err)
+			}
+		}
+		return nil
+	}}
+}
+
+func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
+	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
+		return err
+	}
+	const canceled = enums.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED
+	completion, err := standaloneRequest(ctx, env, canceled, nil, nil, true)
+	if err != nil {
+		return err
+	}
+	ns, id, run, err := commonnexus.CompletionTarget(completion.Completion)
+	if err != nil {
+		return err
+	}
+	queue := "standalone-" + id
+	list, err := env.Client.OperatorService().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{Name: queue})
+	if err != nil || len(list.GetEndpoints()) != 1 {
+		return fmt.Errorf("endpoint lookup: %v", err)
+	}
+	key := nexusSyncKey{ns: ns, id: id, run: run}
+	started, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	first, err := historyConn(ctx, grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer first.Close()
+	request := &op.RequestCancelNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.RequestCancelNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: id, RunId: run, RequestId: "cancel-control", Reason: cancelReason,
+	}}
+	if _, err := op.NewNexusOperationServiceClient(first).RequestCancelNexusOperation(ctx, request); err != nil {
+		return err
+	}
+	if err := answerCancel(ctx, env, id, 1, false); err != nil {
+		return err
+	}
+	if err := persistedCancellation(ctx, ns, id, run, list.Endpoints[0].Id); err != nil {
+		return err
+	}
+	accepted, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	if accepted.Version != started.Version+2 || accepted.transition.TransitionCount != started.transition.TransitionCount+2 {
+		return fmt.Errorf("cancel acceptance versions %d->%d transitions %d->%d", started.Version, accepted.Version, started.transition.TransitionCount, accepted.transition.TransitionCount)
+	}
+	old := env.Cluster.PIDs()["history"]
+	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+		return err
+	}
+	next := env.Cluster.PIDs()["history"]
+	if next <= 0 || next == old {
+		return fmt.Errorf("missing replacement History")
+	}
+	fresh, err := historyConn(ctx, grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer fresh.Close()
+	client := op.NewNexusOperationServiceClient(fresh)
+	if _, err := client.RequestCancelNexusOperation(ctx, request); err != nil {
+		return fmt.Errorf("replay: %w", err)
+	}
+	replayed, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	if err := checkCancelReplay(accepted, replayed); err != nil {
+		return err
+	}
+	frontend, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer frontend.Close()
+	poll, stop := context.WithTimeout(ctx, 30*time.Second)
+	window := time.AfterFunc(3*time.Second, stop)
+	defer window.Stop()
+	defer stop()
+	task, err := wf.NewWorkflowServiceClient(frontend).PollNexusTaskQueue(poll, &wf.PollNexusTaskQueueRequest{
+		Namespace: env.Namespace, Identity: "cancel-replay-probe", TaskQueue: &tq.TaskQueue{Name: queue},
+	})
+	if ctx.Err() != nil || status.Code(err) != codes.Canceled || poll.Err() != context.Canceled || task.GetRequest() != nil {
+		return fmt.Errorf("expected idle cancellation queue, task=%t err=%T %v poll=%v parent=%v", task.GetRequest() != nil, err, err, poll.Err(), ctx.Err())
+	}
+	history := h.NewHistoryServiceClient(fresh)
+	if _, err := history.CompleteNexusOperationChasm(ctx, completion); err != nil {
+		return err
+	}
+	if _, err := history.CompleteNexusOperationChasm(ctx, completion); status.Code(err) != codes.FailedPrecondition {
+		return fmt.Errorf("duplicate completion: %v", err)
+	}
+	end, err := key.read(ctx)
+	if err != nil {
+		return err
+	}
+	if end.Version != replayed.Version+1 || end.transition.TransitionCount != replayed.transition.TransitionCount+1 {
+		return fmt.Errorf("completion versions %d->%d transitions %d->%d", replayed.Version, end.Version, replayed.transition.TransitionCount, end.transition.TransitionCount)
+	}
+	if started.Version != 3 || started.transition.TransitionCount != 2 {
+		return fmt.Errorf("unexpected initial version=%d transition=%d", started.Version, started.transition.TransitionCount)
+	}
+	for _, rid := range []string{run, ""} {
+		response, err := client.PollNexusOperation(ctx, &op.PollNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.PollNexusOperationExecutionRequest{
+			Namespace: env.Namespace, OperationId: id, RunId: rid, WaitStage: enums.NEXUS_OPERATION_WAIT_STAGE_CLOSED,
+		}})
+		result := response.GetFrontendResponse()
+		if err != nil || result.GetRunId() != run || result.GetWaitStage() != enums.NEXUS_OPERATION_WAIT_STAGE_CLOSED || !proto.Equal(result.GetFailure(), completion.GetFailure()) {
+			return fmt.Errorf("owner completion explicit=%t stage=%v: %v", rid != "", result.GetWaitStage(), err)
+		}
+	}
+	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	reload, err := historyConn(ctx, grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer reload.Close()
+	client = op.NewNexusOperationServiceClient(reload)
+	for _, rid := range []string{run, ""} {
+		response, err := client.DescribeNexusOperation(ctx, &op.DescribeNexusOperationRequest{NamespaceId: ns, FrontendRequest: &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: env.Namespace, OperationId: id, RunId: rid, IncludeOutcome: true,
+		}})
+		desc := response.GetFrontendResponse()
+		info := desc.GetInfo().GetCancellationInfo()
+		if err != nil || desc.GetRunId() != run || desc.GetInfo().GetStatus() != canceled || !proto.Equal(desc.GetFailure(), completion.GetFailure()) || info.GetAttempt() != 1 || info.GetState() != enums.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED || info.GetReason() != cancelReason {
+			return fmt.Errorf("terminal readback explicit=%t status=%v attempt=%d: %v", rid != "", desc.GetInfo().GetStatus(), info.GetAttempt(), err)
+		}
+	}
+	final, err := key.read(ctx)
+	if err != nil || final.raw != end.raw {
+		return fmt.Errorf("terminal row changed after Go reload: %v", err)
+	}
+	fmt.Printf("Nexus cancel swap %s->%s pid=%d->%d db=%d->%d->%d->%d transitions=%d->%d->%d->%d attempts=1 canceled\n", from, to, old, next, started.Version, accepted.Version, replayed.Version, end.Version, started.transition.TransitionCount, accepted.transition.TransitionCount, replayed.transition.TransitionCount, end.transition.TransitionCount)
+	return nil
+}
