@@ -82,16 +82,17 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 		identity = mode
 		changed := timestamppb.Now()
 		green := &deployment.WorkerDeploymentVersion{DeploymentName: mode, BuildId: "green"}
+		versions := map[string]*dep.WorkerDeploymentVersionData{
+			"blue":  {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, UpdateTime: changed},
+			"green": {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: changed},
+		}
 		updated, err := matching.NewMatchingServiceClient(conn).SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
 			NamespaceId:         ns.GetNamespaceInfo().GetId(),
 			TaskQueue:           q.Name,
 			DeploymentName:      mode,
 			TaskQueueTypes:      []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY},
 			UpdateRoutingConfig: &deployment.RoutingConfig{RevisionNumber: 2, CurrentDeploymentVersion: green, CurrentVersionChangedTime: changed},
-			UpsertVersionsData:  map[string]*dep.WorkerDeploymentVersionData{
-				"blue":  {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, UpdateTime: changed},
-				"green": {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: changed},
-			},
+			UpsertVersionsData:  versions,
 		})
 		if err != nil || updated.GetVersion() <= result.GetVersion() {
 			return fmt.Errorf("change current to green: %v %v", updated, err)
@@ -143,7 +144,7 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 				worker, build := mode, options.BuildId
 				if count == 0 {
-					worker, build = mode+"-initial", "blue"
+					worker, build = mode + "-initial", "blue"
 				}
 				v := a.GetDeploymentVersion()
 				if a.Identity != worker || v.GetDeploymentName() != mode || v.GetBuildId() != build || a.VersioningBehavior != behavior {
