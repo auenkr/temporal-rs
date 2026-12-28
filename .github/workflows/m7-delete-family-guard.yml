@@ -37,8 +37,6 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/tests/reclaim_child/guarded.rs
-          git diff -- crates/temporal-worker
           rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/reclaim_child}/guarded.rs
           cargo test --locked -p temporal-worker --test reclaim_child -- --list > "$RUNNER_TEMP/default-tests"
           grep -Fq 'compare_and_replay: test' "$RUNNER_TEMP/default-tests"

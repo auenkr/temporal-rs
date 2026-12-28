@@ -9,6 +9,7 @@ import (
     "github.com/stretchr/testify/mock"
     "github.com/stretchr/testify/require"
     "go.temporal.io/sdk/testsuite"
+    "go.temporal.io/sdk/temporal"
     "go.temporal.io/server/common/namespace"
     de "go.temporal.io/server/service/worker/deletenamespace/deleteexecutions"
     rr "go.temporal.io/server/service/worker/deletenamespace/reclaimresources"
@@ -29,12 +30,14 @@ func TestFamilyTerminal(t *testing.T) {
         Child de.DeleteExecutionsResult
         Ensure []any
         Reclaim rr.ReclaimResourcesResult
+        Failure []any
     }
     require.NoError(t,json.Unmarshal(data,&traces))
-    require.Len(t,traces,2)
+    require.Len(t,traces,3)
     const id namespace.ID="abcde123"
     const name namespace.Name="fixture-deleted-abcde"
-    for errors,trace:=range traces {
+    for index,trace:=range traces {
+        errors:=min(index,1)
         require.Equal(t,id,trace.ExecutionsInput.NamespaceID)
         require.Equal(t,name,trace.ExecutionsInput.Namespace)
         require.Equal(t,id,trace.ReclaimInput.NamespaceID)
@@ -61,13 +64,27 @@ func TestFamilyTerminal(t *testing.T) {
         reclaim.OnActivity(local.GetNamespaceCacheRefreshInterval,mock.Anything).Return(3*time.Second,nil).Once()
         reclaim.OnActivity(local.CountExecutionsAdvVisibilityActivity,mock.Anything,id,name).Return(int64(5),nil).Once()
         require.Equal(t,[]any{string(id),string(name),float64(counts.ErrorCount)},trace.Ensure)
-        reclaim.OnActivity(visibility.EnsureNoExecutionsAdvVisibilityActivity,mock.Anything,id,name,counts.ErrorCount).Return(nil).Once()
-        reclaim.OnActivity(local.DeleteNamespaceActivity,mock.Anything,id,name).Return(nil).Once()
+        var visibilityError error
+        if index==2 {
+            visibilityError=temporal.NewNonRetryableApplicationError("blocked","NoProgress",nil,counts.ErrorCount)
+        } else {
+            reclaim.OnActivity(local.DeleteNamespaceActivity,mock.Anything,id,name).Return(nil).Once()
+        }
+        reclaim.OnActivity(visibility.EnsureNoExecutionsAdvVisibilityActivity,mock.Anything,id,name,counts.ErrorCount).Return(visibilityError).Once()
         reclaim.ExecuteWorkflow(rr.ReclaimResourcesWorkflow,trace.ReclaimInput)
-        require.NoError(t,reclaim.GetWorkflowError())
         var outcome rr.ReclaimResourcesResult
-        require.NoError(t,reclaim.GetWorkflowResult(&outcome))
-        require.Equal(t,trace.Reclaim,outcome)
+        if index==2 {
+            var app *temporal.ApplicationError
+            require.ErrorAs(t,reclaim.GetWorkflowError(),&app)
+            var remaining int
+            require.NoError(t,app.Details(&remaining))
+            require.Equal(t,trace.Failure,[]any{app.Type(),app.Message(),app.NonRetryable(),float64(remaining)})
+            t.Logf("matched blocked reclamation %v",trace.Failure)
+        } else {
+            require.NoError(t,reclaim.GetWorkflowError())
+            require.NoError(t,reclaim.GetWorkflowResult(&outcome))
+            require.Equal(t,trace.Reclaim,outcome)
+        }
         reclaim.AssertExpectations(t)
 
         parent:=suite.NewTestWorkflowEnvironment()
@@ -80,6 +97,7 @@ func TestFamilyTerminal(t *testing.T) {
         parent.OnActivity(a.GenerateDeletedNamespaceNameActivity,mock.Anything,id,source).Return(name,nil).Once()
         parent.OnActivity(a.RenameNamespaceActivity,mock.Anything,id,source,name).Return(nil).Once()
         parent.RegisterWorkflow(rr.ReclaimResourcesWorkflow)
+        // The parent only waits for start. Its child outcome is tested independently above.
         parent.OnWorkflow(rr.ReclaimResourcesWorkflow,mock.Anything,trace.ReclaimInput).Return(outcome,nil).Once()
         parent.ExecuteWorkflow(DeleteNamespaceWorkflow,DeleteNamespaceWorkflowParams{Namespace:source})
         require.NoError(t,parent.GetWorkflowError())
