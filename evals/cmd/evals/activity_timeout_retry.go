@@ -86,8 +86,9 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 	}
 	var first *wf.PollActivityTaskQueueResponse
-	if os.Getenv("NON_EAGER_HEARTBEAT") == "true" {
-		if checkpoint == nil || budget || owner != "" {
+	nonEager := os.Getenv("NON_EAGER_HEARTBEAT") == "true"
+	if nonEager {
+		if checkpoint == nil || budget || (swap && owner != "") {
 			return fmt.Errorf("invalid non-eager heartbeat mode")
 		}
 		req.RequestEagerExecution = false
@@ -189,16 +190,32 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	}
 	want := proto.Clone(prior).(*failure.Failure)
 	want.Cause = prior
+	secondBase := second.StartedTime.AsTime()
+	if nonEager && owner != "" {
+		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("replacement checkpoint")}}}
+		if _, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: second.TaskToken, Identity: req.Identity, Details: checkpoint}); err != nil {
+			return fmt.Errorf("replacement heartbeat: %w", err)
+		}
+		beat, err := client.DescribeActivityExecution(ctx, desc)
+		info := beat.GetInfo()
+		if err != nil || info.GetTotalHeartbeatCount() != 2 || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || !proto.Equal(info.GetLastFailure(), prior) || info.GetLastHeartbeatTime().AsTime().Before(secondBase) {
+			return fmt.Errorf("replacement checkpoint %v: %v", info, err)
+		}
+		secondBase = info.LastHeartbeatTime.AsTime()
+	}
 	want.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
 	if err := awaitRestoreFor(ctx, window+18*time.Second, "retry exhaustion", func(call context.Context) error {
 		final, err := client.DescribeActivityExecution(call, desc)
 		info := final.GetInfo()
-		if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime().Add(window-time.Millisecond)) || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), want) || !proto.Equal(info.GetLastFailure(), want) {
+		if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(secondBase.Add(window-time.Millisecond)) || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), want) || !proto.Equal(info.GetLastFailure(), want) {
 			return fmt.Errorf("exhaustion status=%s outcome=%v last=%v: %v", info.GetStatus(), final.GetOutcome(), info.GetLastFailure(), err)
 		}
 		return nil
 	}); err != nil {
 		return err
+	}
+	if nonEager && owner != "" {
+		fmt.Println("non-eager backoff checkpoint=2 prior=clean terminal=renewed")
 	}
 	if err := stale(second.TaskToken); err != nil {
 		return err
@@ -232,6 +249,9 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	if owner == "history" {
 		from, to = to, from
 		next = "go"
+	}
+	if os.Getenv("TIMEOUT_RESTART") == owner {
+		to, next = from, owner
 	}
 	if err := checkHistoryBinary(cell, from); err != nil {
 		return err
