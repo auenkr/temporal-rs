@@ -101,7 +101,7 @@ impl Catchup {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            ctx.heartbeat(None);
+            ctx.heartbeat_and_wait().await;
         }
     }
 }

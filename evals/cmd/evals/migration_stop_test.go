@@ -71,7 +71,9 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				if a[0].GetAttempt() != 1 || a[0].GetLastWorkerIdentity() != p.owner {
 					t.Fatalf("wrong pending owner %v", a)
 				}
-				if a[0].GetHeartbeatDetails()!=nil {t.Fatalf("unexpected heartbeat details %v",a[0])}
+				if a[0].GetHeartbeatDetails() != nil {
+					t.Fatalf("unexpected heartbeat details %v", a[0])
+				}
 				t.Logf("heartbeat owner=%s mode=%s details=%v", p.owner, mode, a[0].GetHeartbeatDetails())
 				break
 			}
@@ -132,7 +134,11 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 		must(marshalErr)
 		must(os.WriteFile(filepath.Join(p.dir, p.kind+"-stop-"+mode+".pb"), raw, 0600))
 		canceled := mode == "default-cancel" || mode == "sharded-cancel"
-		if mode=="sharded-cancel" {if err==nil||temporal.IsCanceledError(err){t.Fatalf("expected interrupted History RPC failure %v",err)}} else if canceled {
+		if mode == "sharded-cancel" {
+			if err == nil || temporal.IsCanceledError(err) {
+				t.Fatalf("expected interrupted History RPC failure %v", err)
+			}
+		} else if canceled {
 			if !temporal.IsCanceledError(err) {
 				t.Fatalf("expected cancellation %v", err)
 			}
@@ -162,8 +168,8 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				if mode == "stop" {
 					attempt = 2
 					t.Logf("replacement prior failure %s %v", p.kind, a.LastFailure)
-					if a.LastFailure == nil {
-						t.Fatal("missing retry cause")
+					if f:=a.LastFailure; f.GetMessage()!="context canceled"||f.GetApplicationFailureInfo().GetType()!="Canceled"||f.GetApplicationFailureInfo().GetNonRetryable(){
+						t.Fatalf("wrong retry cause %v", a.LastFailure)
 					}
 				}
 				if started != 0 || a.Attempt != attempt || a.Identity != owner {
@@ -180,10 +186,13 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				}
 				request = e.EventId
 			}
-			if e.GetActivityTaskCanceledEventAttributes()!=nil{t.Fatal("unexpected activity cancellation acknowledgement")}
+			if e.GetActivityTaskCanceledEventAttributes() != nil {
+				t.Fatal("unexpected activity cancellation acknowledgement")
+			}
 			if a := e.GetActivityTaskFailedEventAttributes(); a != nil {
-				f:=a.Failure; app:=f.GetApplicationFailureInfo()
-				if mode!="sharded-cancel"||started==0||a.ScheduledEventId!=scheduled||a.StartedEventId!=started||request==0||a.Identity!=owner||app.GetType()!="Canceled"||app.GetNonRetryable()||f.GetMessage()!="context canceled" {
+				f := a.Failure
+				app := f.GetApplicationFailureInfo()
+				if mode != "sharded-cancel" || started == 0 || a.ScheduledEventId != scheduled || a.StartedEventId != started || request == 0 || a.Identity != owner || app.GetType() != "Canceled" || app.GetNonRetryable() || f.GetMessage() != "context canceled" {
 					t.Fatalf("bad cancel %v", a)
 				}
 				stopped++
@@ -197,7 +206,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			if e.GetActivityTaskTimedOutEventAttributes() != nil || e.GetWorkflowTaskFailedEventAttributes() != nil {
 				t.Fatalf("unexpected failure %v", e)
 			}
-			if mode=="sharded-cancel" && e.GetWorkflowExecutionFailedEventAttributes()!=nil || mode=="default-cancel" && e.GetWorkflowExecutionCanceledEventAttributes() != nil || !canceled && e.GetWorkflowExecutionCompletedEventAttributes() != nil {
+			if mode == "sharded-cancel" && e.GetWorkflowExecutionFailedEventAttributes() != nil || mode == "default-cancel" && e.GetWorkflowExecutionCanceledEventAttributes() != nil || !canceled && e.GetWorkflowExecutionCompletedEventAttributes() != nil {
 				closed++
 			}
 		}
@@ -206,7 +215,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			t.Fatal("missing wait or workflow close")
 		}
 		if canceled {
-			if workflowCancel != 1 || request == 0 || completed != 0 || mode == "sharded-cancel" && stopped != 1 || mode == "default-cancel" && (finish != 1 || started!=0 || stopped!=0) {
+			if workflowCancel != 1 || request == 0 || completed != 0 || mode == "sharded-cancel" && stopped != 1 || mode == "default-cancel" && (finish != 1 || started != 0 || stopped != 0) {
 				t.Fatal("wrong cancellation events")
 			}
 			// Default workflow requests cancellation without waiting for its acknowledgement.
@@ -231,6 +240,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			got = before
 		}
+		if mode!="sharded-ready" && len(got)!=3 {t.Fatalf("unexpected reads around interruption %v",got)}
 		if mode == "sharded-ready" && len(got) != 8 {
 			t.Fatalf("expected seven polls %v", got)
 		}
