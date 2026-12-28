@@ -111,12 +111,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err := down.RecvMsg(req); err != nil {
 			return err
 		}
-		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
-		if r.cold != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "split-runs-2-") {
+		displaced := r.cold != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "split-runs-2-")
+		if displaced {
+			r.cold.syncs.Add(1)
 			if req.GetVersionedTransition().GetNamespaceFailoverVersion() != 2 || req.GetVersionedTransition().GetTransitionCount() != 1 || req.TargetClusterId != 1 {
 				return fmt.Errorf("unexpected displaced repair base %v target %d", req.VersionedTransition, req.TargetClusterId)
 			}
-			r.cold.syncs.Add(1)
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
+		if displaced {
 			fmt.Printf("displaced sync run=%s base=%v err=%v\n", req.Execution.RunId, req.VersionedTransition, err)
 		}
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
@@ -267,6 +270,18 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					r.forkActivity.checkpoint <- ack
 					<-ctx.Done()
 					close(r.cold.disconnected)
+					return
+				}
+				// Hold even partial progress on the first replacement stream.
+				// The returning receiver must see both heartbeats and the close.
+				if r.cold.blocked.Load() == connection && ack > r.cold.original.Load().first {
+					if id := replaySlot.Load(); id == 0 || ack <= id {
+						continue
+					}
+					fmt.Printf("displaced replay blocked stream=%d exclusive=%d\n", connection, ack)
+					r.forkActivity.checkpoint <- ack
+					<-ctx.Done()
+					close(r.cold.secondDown)
 					return
 				}
 				if id := replaySlot.Load(); id > 0 && ack > id {

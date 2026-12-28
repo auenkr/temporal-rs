@@ -445,6 +445,9 @@ func globalRestore() (err error) {
 			observer.forkActivity = newActivityFork(2, 3)
 			if os.Getenv("DISPLACED_COLD") == "true" {
 				observer.cold = &coldDisplaced{disconnected: make(chan struct{})}
+				if os.Getenv("DISPLACED_REPEAT") == "true" {
+					observer.cold.secondDown = make(chan struct{})
+				}
 			}
 		}
 		address, stop, e := observer.listen()

@@ -219,11 +219,29 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 					}
 					return nil
 				}
-				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown); err != nil {
+				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown, false); err != nil {
 					return err
 				}
+				close(fork.terminal)
+				if cold.secondDown != nil {
+					select {
+					case watermark := <-fork.checkpoint:
+						if cold.blocked.Load() == 0 || cold.replay.Load() != cold.blocked.Load() || watermark <= cold.terminal.Load() || cold.covered.Load() != 0 {
+							return fmt.Errorf("unexpected intermediate replay checkpoint %d", watermark)
+						}
+					case <-time.After(45 * time.Second):
+						return fmt.Errorf("missing intermediate replay checkpoint")
+					}
+					if err := checkDown(); err != nil {
+						return err
+					}
+					if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown, true); err != nil {
+						return err
+					}
+				}
+			} else {
+				close(fork.terminal)
 			}
-			close(fork.terminal)
 		}
 		if err := ack(round.winner); err != nil {
 			return err
@@ -231,7 +249,7 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		if cold := round.loser.activityRelay.cold; cold != nil {
 			slots := cold.original.Load()
 			fmt.Printf("cold displaced replay stream=%d exclusive=%d syncs=%d\n", cold.replay.Load(), cold.covered.Load(), cold.syncs.Load())
-			if cold.terminal.Load() <= slots.last || cold.covered.Load() <= cold.terminal.Load() || cold.replay.Load() == 0 || cold.syncs.Load() != 1 {
+			if cold.terminal.Load() <= slots.last || cold.covered.Load() <= cold.terminal.Load() || cold.replay.Load() == 0 || cold.replay.Load() == cold.blocked.Load() || cold.syncs.Load() != 1 {
 				return fmt.Errorf("missing covered heartbeat verification replay or repeated repair")
 			}
 			if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {

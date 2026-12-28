@@ -563,9 +563,10 @@ jobs:
               fi
               if [[ '${{ inputs.history_case }}' == activity_failback_displaced ]]; then
                 export FAILBACK_DISPLACED=true FAILBACK_RUN_CONFLICT=true
-                export DISPLACED_ORDER="${{ inputs.fixture == 'displaced-order' || inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' }}"
-                export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' }}"
-                export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' }}"
+                export DISPLACED_REPEAT="${{ inputs.fixture == 'displaced-repeat' }}"
+                export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' }}"
+                export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' }}"
+                export DISPLACED_ORDER="${{ startsWith(inputs.fixture, 'displaced-') }}"
                 gofmt -d cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go
                 test -z "$(gofmt -l cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go)"
               elif [[ '${{ inputs.history_case }}' == activity_failback_run_clock || '${{ inputs.history_case }}' == activity_failback_clock_* ]]; then

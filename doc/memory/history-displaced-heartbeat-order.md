@@ -98,3 +98,16 @@ job 161711593069 used stream 6 through 1048589. Both observed durable
 repair while the receiver was down, one sync after replay and one
 repair through winner completion. The manual workflow keeps all three
 fixtures together without adding a general push trigger.
+
+## Two receiver crashes before upstream acknowledgment
+
+`wip/m5-displaced-repair-repeat` extends `711a048c2`. The earlier `displaced-swap` fixture stops after one crash. The focused `history-displaced-repeat.yml` calls only the new `displaced-repeat` pair. Actions `52157267940` passed at `77673744ea6c79efd3287b5b9a3a7bbddbcf07f0` with Go `6f1263af4e13f70502187053004d4680d582e043`. Pick `02b205a27` then `77673744e`. No production changes.
+
+After repair from version 2 count 1 the relay blocks the first covering heartbeat acknowledgment. Kill and reap the original receiver. On the first replacement's stream, withhold even partial acknowledgments covering the first heartbeat until all three original verification task IDs have appeared in order. Block the acknowledgment covering termination too, check the database, and kill and reap that replacement. Only the returning receiver may acknowledge those three tasks upstream. Each replacement uses the same database and configuration with a new PID and verified executable. The relay counts repair attempts before validation and forwarding.
+
+| Receiver | Job | PIDs | Streams | Blocked exclusives | Verification IDs on both replay streams | Final exclusive |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go → Rust → Go | 161281728109 | 25516 → 26202 → 26241 | 5 → 11 → 15 | 1048611, 1048613 | 1048608, 1048610, 1048612 | 1048617 |
+| Rust → Go → Rust | 161281728139 | 23682 → 24290 → 24355 | 4 → 6 → 11 | 1048584, 1048588 | 1048581, 1048583, 1048587 | 1048588 |
+
+Both runs retained the second heartbeat, exact conflict Outcome, Completed/Terminated record 3 and ordered displaced CHASM rows through both outages. The winner's pointer including xmin, running rows and record version were unchanged. Implicit and explicit winner reads agreed after replay. The original tokens completed `01a2b8f3-538f-703f-a8b9-4f6c0fcaaeb4` and `bc56ebdd-97a9-4d21-8875-2bc9773b372f` respectively. Each pair observed one repair through completion and rechecked both rounds on both cells. The final exclusive may equal the preceding blocked value, so require a distinct replay stream. The source remained live Go. No sender crash, missing initial state or third receiver crash was tested.
