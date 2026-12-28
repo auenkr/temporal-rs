@@ -381,6 +381,7 @@ impl MutableState {
         metrics: &Handler,
     ) -> Result<()> {
         use temporal_chasm::component::Component;
+        let running = self.is_running();
         let (mut tree, mut backend) = self.operation_tree(metrics)?;
         tree.update(
             &mut backend,
@@ -388,8 +389,8 @@ impl MutableState {
             Intent::Progress,
             |ctx, root| nexus_operation::Operation::terminate(ctx, root, &request),
         )?;
-        if backend.state.is_running() {
-            Self::commit_tree(tree, &mut backend)?;
+        Self::commit_tree(tree, &mut backend)?;
+        if running {
             self.finish_operation_close()?;
         }
         Ok(())

@@ -16,5 +16,12 @@ passive namespace, visibility index or external endpoint claim.
 The original b4047ff2e (52225604897) shares the missing Go helper in
 Describe run 52225073568. Go compiles all scenarios before selection.
 303d7a77c restores the four-line extraction from e95097142. It is equivalent
-to ac395bf4c on the Describe branch. Include only one copy. Corrected
-Actions verification pending.
+to ac395bf4c on the Describe branch. Include only one copy.
+
+Run 52225760793 job 161501889810 failed the replay comparison. Go → Go
+and Rust → Go advanced DB version and transition by one each. Rust → Rust
+and Go → Rust advanced neither. All four verified terminated outcome,
+FailedPrecondition on conflict, running and closed removal and NotFound
+on repeated deletion. Persist the touched root on successful replay,
+reserving close time and retention scheduling for the first termination.
+The same comparison remains pending on the fix.

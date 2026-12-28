@@ -58,7 +58,6 @@ impl WorkflowApi {
         let mut lease = self.any_run(&shard, &key, archetype).await?;
         let state = lease.state().expect("loaded");
         super::child::require_active(state, shard.as_ref())?;
-        let running = state.is_running();
         state.terminate_operation(
             temporal_chasm::component::TerminateRequest {
                 request_id: input.request_id,
@@ -68,9 +67,6 @@ impl WorkflowApi {
             },
             &shard.services().metrics,
         )?;
-        if !running {
-            return lease.release();
-        }
         persist_cancel(lease, shard.as_ref()).await
     }
 
