@@ -1,7 +1,7 @@
-name: Worker namespace ownership
+name: Worker namespace election
 on:
   push:
-    branches: [t3/worker-namespace-ownership]
+    branches: [t3/worker-namespace-election]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -51,7 +51,8 @@ jobs:
           workspaces: rust
       - working-directory: evals
         run: |
-          test -z "$(gofmt -l cmd/evals/namespace_ownership.go cmd/evals/namespace_replication.go)"
+          gofmt -d cmd/evals/namespace_election.go
+          test -z "$(gofmt -l cmd/evals/namespace_{election,ownership,replication}.go)"
           go build -o ../bin/evals ./cmd/evals
       - working-directory: go
         env:
@@ -71,6 +72,7 @@ jobs:
         env:
           DYNAMIC_CONFIG: config/namespace-replication.yaml
           NAMESPACE_DLQ_DISPOSABLE: '1'
+          NAMESPACE_ELECTION: '1'
           NAMESPACE_CLEANUP_OWNER: ${{ matrix.owner }}
         run: ../bin/evals namespace-replication
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
