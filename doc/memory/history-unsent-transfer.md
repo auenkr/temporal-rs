@@ -18,3 +18,20 @@ A public worker poll received the real token matching that queue reference. Its 
 ## M2 integration
 
 [Actions 52327782791](https://github.com/auenkr/temporal-rs/actions/runs/52327782791) passed at d7bcfe98f for Go→Go (161838681065), Go→Rust (161838681398), Rust→Go (161838681617) and Rust→Rust (161838681630). Select unsent in history-validity-delivery.yml. This overrides queued options and uses the pre-send instrumentation exclusively. Existing queued and response-loss modes retain their own overlay. The Rust service source in the repository is unchanged.
+
+## Crash while Matching holds the first successful enqueue reply
+
+Actions `52167191821` passed at `a0eb7e03b1096b4c57da7945f3900aaa47f2e6f3` on `wip/m5-transfer-reply-crash`, a fixture-only change above `449968822`. Earlier `52124102755` injected Unavailable and waited for the original History owner to retry. The `delivery-unsent-*-reply` cases here keep the original RPC open until History dies. No error is returned to trigger an original-owner retry.
+
+The disposable pinned Go Matching handler waits after the engine successfully enqueues asynchronously and before returning the first response. The harness checks one stored stamp-1 task, the pending physical transfer paired with its logical dispatch, and version 2. It kills History, verifies the new executable and sole listener, and checks that the original RPC was canceled. The same Matching PID must record successful replay after the replacement send marker. An early second enqueue fails the case.
+
+| History owners | Job | History PIDs | Matching PID |
+| --- | --- | --- | --- |
+| Go → Go | 161313600386 | 24138 → 24307 | 24139 |
+| Go → Rust | 161313600745 | 23628 → 23801 | 23629 |
+| Rust → Go | 161313600746 | 23098 → 23331 | 23099 |
+| Rust → Rust | 161313600806 | 18674 → 18841 | 18675 |
+
+Every job observed two queued stamp-1 copies with the same original component reference, unchanged scheduled CHASM rows and execution version 2. A public poll delivered one attempt-1 token matching the durable start at version 3. A second worker poll with a five-second deadline returned empty OK while the activity was running, with unchanged rows. Completion using the original token wrote one successful Outcome at version 4. Identical and conflicting duplicates returned exact typed NotFound and preserved storage. This single-partition check does not establish physical queue cleanup, indefinite duplicate suppression or concurrent worker behavior.
+
+On M2 select hold_matching_reply in history-validity-delivery.yml. It takes precedence over unsent and the queued options. The two Go fixture files and runner overlay match a0eb7e03b. The four results above cover that source revision.
