@@ -32,3 +32,7 @@ text. The standard HANDOFF/SYNC/PEERS checker and totals are unchanged.
   local event, double remote event and warm replay. The fresh Go successor
   still checks unchanged state on takeover and one more committed signal on
   redelivery. Its four calls never count as Rust evidence.
+
+## Integrated verification
+
+[Actions 52349686625](https://github.com/auenkr/temporal-rs/actions/runs/52349686625) passed all four jobs at 6a907b79e5bcbb69e213d402883d63d43d6ba495. Snapshot job 161913856383 produced artifact 18072398047. Go and Rust reapply jobs 161913856868 and 161913857016 produced 18071109811 and 18071753581. Evidence job 161916839031 paired four successful ReplicateWorkflowState calls among 14 per owner and three successful ReapplyEvents calls among four per active owner. The other calls exercised expected errors. Artifact 18073441307 contains isolated-replication/calls.json. This supplemental comparison excludes successor calls and does not change HANDOFF inventory totals.
