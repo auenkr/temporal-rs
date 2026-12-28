@@ -200,6 +200,7 @@ pub(super) fn activity_options(maximum_attempts: i32) -> ActivityOptions {
         start_to_close: Duration::from_secs(60),
         retry_policy: Some(RetryPolicy {
             initial_interval: Some(to_proto_duration(Duration::from_millis(100))),
+            maximum_interval: Some(Default::default()),
             maximum_attempts,
             ..Default::default()
         }),
