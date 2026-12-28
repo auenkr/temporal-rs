@@ -184,6 +184,22 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	}
 	mode := os.Getenv("MATCHING_DRAIN")
 	receiver := os.Getenv("MATCHING_RECEIVER")
+	trace := os.Getenv("ACK_TRACE") == "true"
+	if trace && (os.Getenv("GITHUB_ACTIONS") != "true" || mode != "spaced" || receiver != "" || scenario != "history_standalone_lost_ack") {
+		return fmt.Errorf("invalid FIFO trace fixture")
+	}
+	seen := 0
+	traceEvents := func(phase string) error {
+		events, err := env.Cluster.MatchingFIFO(id)
+		if err != nil || len(events) < seen {
+			return fmt.Errorf("reading FIFO trace: %v", err)
+		}
+		for _, event := range events[seen:] {
+			fmt.Printf("%s %s\n", phase, event)
+		}
+		seen = len(events)
+		return nil
+	}
 	if receiver != "" && (mode != "spaced" || os.Getenv("MATCHING_CROSS_ONLY") != "true" || (receiver != cluster.Go && receiver != cluster.Rust)) {
 		return fmt.Errorf("invalid Matching replacement %q", receiver)
 	}
@@ -195,6 +211,10 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		deliveries, err = lostAckRows(ctx, id)
 		if err != nil || len(deliveries) != 2 || deliveries[0].Key == deliveries[1].Key {
 			return fmt.Errorf("expected two physical rows before pickup, got %d: %v", len(deliveries), err)
+		}
+		if trace {
+			prefix := func(key string) string { return key[:strings.LastIndexByte(key, ':')] }
+			fmt.Printf("placement same=%t queue=%s\n", prefix(deliveries[0].Key) == prefix(deliveries[1].Key), id)
 		}
 		if mode == "spaced" {
 			if err := drainInterval(ctx); err != nil {
@@ -217,13 +237,23 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	if err != nil || started.GetInfo().GetRunState() != enumspb.PENDING_ACTIVITY_STATE_STARTED || !proto.Equal(started.GetInfo().GetLastStartedTime(), task.GetStartedTime()) || started.GetInfo().GetLastWorkerIdentity() != poll.Identity {
 		return fmt.Errorf("pickup state %v: %v", started, err)
 	}
+	if trace {
+		if _, err := physicalSnapshot(ctx, query, deliveries, "pickup"); err != nil {
+			return err
+		}
+	}
 	if mode == "spaced" {
 		if err := drainInterval(ctx); err != nil {
 			return err
 		}
 		remaining, err := physicalRows(ctx, query, deliveries, "started")
-		if err != nil || (receiver == "" && len(remaining) != 1) {
+		if err != nil || (!trace && receiver == "" && len(remaining) != 1) {
 			return fmt.Errorf("expected one row before second poll, got %d: %v", len(remaining), err)
+		}
+		if trace {
+			if err := traceEvents("first"); err != nil {
+				return err
+			}
 		}
 		if receiver != "" {
 			// Actions checks exact counts independently after both public delivery cases.
@@ -320,12 +350,15 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			if err := drainInterval(ctx); err != nil {
 				return err
 			}
-		} else if receiver == "" && n != 0 {
+		} else if !trace && receiver == "" && n != 0 {
 			return fmt.Errorf("%d rows remain after spaced polls", n)
 		}
 		left, err := physicalSnapshot(ctx, query, deliveries, "final")
 		if err != nil || left > n {
 			return fmt.Errorf("physical cleanup %d -> %d: %v", n, left, err)
+		}
+		if trace {
+			return traceEvents("second")
 		}
 	}
 	return nil

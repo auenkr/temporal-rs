@@ -19,3 +19,20 @@ Pinned Go `6f1263af4e13f70502187053004d4680d582e043` in `go/service/matching/pri
 With IDs 1 and 2 outstanding and initial level zero, acknowledging 2 first leaves level zero and both rows visible. Acknowledging 1 first permits level one. Go `doGCAt` deletes below `ackLevel + 1`. Rust `backlog/db.rs` passes `level.next()` to `complete_tasks_less_than`, and `fair_level.rs` increments the ID by one. At level one both bounds therefore preserve ID 2. Neither implementation uses partition number in that decision.
 
 This is a possible explanation for the observed count. The failed trace identifies the logical token and both stored keys but lacks the acknowledged physical ID, reader initialization time, acknowledgement level and deletion result. It cannot distinguish an out-of-order acknowledgement from a skipped or unsuccessful deletion. The evidence establishes a missed SQL checkpoint, with no basis to infer a second worker delivery or change service behavior. A future distinct diagnostic should correlate those reader fields with the same queue and poll before changing cleanup policy. Keep the exact counts, default routing, sequential public polls and original time bounds.
+
+## Reader evidence from the targeted diagnostic
+
+[Actions 52190994928](https://github.com/auenkr/temporal-rs/actions/runs/52190994928) passed at `7065c47d65fb5a476c4d5dde621d1df7fc915e10` with pinned Go `6f1263af4e13f70502187053004d4680d582e043`. Both controls switched History from Go to Rust under the lost-success barrier and kept their original Matching process alive across the two sequential public polls. This isolates the reader that owned the failed checkpoint. No direct partition polls or routing overrides were used. Each natural draw used new databases and a new queue. Sampling stopped at the first pair sharing a physical SQL key prefix, with a cap of 16 per implementation. Row-count failures on any draw remain job failures even when trace collection continues.
+
+| Matching and job | Activity run | Shared queue | First acknowledgement | Second acknowledgement |
+| --- | --- | --- | --- | --- |
+| [Go 161390432829](https://github.com/auenkr/temporal-rs/actions/runs/52190994928/job/161390432829) | `01a2b9f8-ba66-783a-b907-f236a745c505` | Draw 4, partition 2 | ID 1, watermark 1, age 23250 ms | ID 2, watermark 2, age 16101 ms |
+| [Rust 161390433333](https://github.com/auenkr/temporal-rs/actions/runs/52190994928/job/161390433333) | `01a2b9f9-a363-795c-93e1-3298228f1d57` | Draw 1, partition 3 | ID 1, watermark 1, age 23412 ms | ID 2, watermark 2, age 16092 ms |
+
+Age measures time since reader creation or the last deletion launch. Both shared queues recorded successful forwarding of ID 1 as the only acknowledgement during the first pickup window. Neither had a deletion already running. Each prefix advanced by one. Deletion below 2 affected one row without error. Only ID 2 remained immediately after pickup and at the 16-second recheck. During the second window, both readers recorded successful forwarding of ID 2 and deletion below 3 affected one row without error. Zero rows remained at completion and final recheck. The public second poll returned no token. The original token completed with the exact result and the audit recorded one start and one completion. The three split Go draws also passed.
+
+The physical ID is correlated by queue, reader outcome and the sole acknowledgement before poll two. The public token itself identifies the logical activity. Forwarding success for the second copy does not imply worker delivery. Only runner-local sources receive the logging hooks. The trace adds an immediate SQL read and log I/O, which may affect timing. This Rust partition 3 sample rules out unconditional retention on that partition. It did not reproduce the earlier failure or establish the historical acknowledgement order. No production cleanup change follows from these observations.
+
+M2 exposes this diagnostic through the manual `history-standalone-ack-order.yml`
+workflow. The existing replacement workflow remains separate. The results
+above apply to the source revision.

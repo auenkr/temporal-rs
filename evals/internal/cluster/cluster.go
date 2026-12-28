@@ -731,3 +731,15 @@ func (c *Cluster) WaitForHistoryDial(ctx context.Context, stopped time.Time) err
 		}
 	}
 }
+
+// MatchingFIFO returns only this disposable fixture's physical task events.
+func (c *Cluster) MatchingFIFO(queue string) ([]string, error) {
+	data, err := os.ReadFile(c.processes["matching"].logPath)
+	var events []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "FIFO ") && strings.Contains(line, queue) {
+			events = append(events, line)
+		}
+	}
+	return events, err
+}
