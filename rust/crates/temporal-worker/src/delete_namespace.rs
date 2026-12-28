@@ -1,4 +1,4 @@
-//! Read-only local activity from service/worker/deletenamespace/activities.go.
+//! Local activities from service/worker/deletenamespace/activities.go.
 use async_trait::async_trait;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_common::headers::scope;
@@ -63,4 +63,58 @@ pub async fn generate_deleted_namespace_name(
         name: name.to_owned(),
         id: id.to_owned(),
     })
+}
+
+pub const RENAME_NAMESPACE: &str = "RenameNamespaceActivity";
+
+#[async_trait]
+pub trait NamespaceRenamer: Sync {
+    async fn rename(&self, previous: &str, new: &str) -> Result<(), ServiceError>;
+}
+
+#[async_trait]
+impl NamespaceRenamer for MetadataManager {
+    async fn rename(&self, previous: &str, new: &str) -> Result<(), ServiceError> {
+        self.rename_namespace(previous, new).await?;
+        Ok(())
+    }
+}
+
+/// The worker supplies its dynamic gate and namespace lifecycle event sink.
+pub trait RenameEvents: Sync {
+    fn enabled(&self) -> bool;
+    fn emit(&self, event: NamespaceRenamed<'_>);
+}
+
+pub struct NamespaceRenamed<'a> {
+    pub phase: &'static str,
+    pub namespace: &'a str,
+    pub namespace_id: &'a str,
+    pub renamed_to: &'a str,
+}
+
+/// A retry with an already resolved tombstone name is a no-op. For different
+/// names, propagate even NamespaceNotFound from the authoritative write.
+pub async fn rename_namespace(
+    metadata: &dyn NamespaceRenamer,
+    events: Option<&dyn RenameEvents>,
+    id: &str,
+    previous: &str,
+    new: &str,
+) -> Result<(), ServiceError> {
+    if previous == new {
+        return Ok(());
+    }
+    let mut caller = scope::current_caller();
+    caller.name = previous.to_owned();
+    scope::with_caller(caller, metadata.rename(previous, new)).await?;
+    if let Some(sink) = events.filter(|sink| sink.enabled()) {
+        sink.emit(NamespaceRenamed {
+            phase: "namespace_renamed",
+            namespace: previous,
+            namespace_id: id,
+            renamed_to: new,
+        });
+    }
+    Ok(())
 }

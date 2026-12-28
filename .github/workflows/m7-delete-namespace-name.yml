@@ -27,9 +27,14 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           export NAME_CASES="$PWD/evals/scripts/delete-namespace-name.json"
           export NAME_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
+          export RENAME_CASES="$PWD/evals/scripts/delete-namespace-rename.json"
+          export RENAME_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
+          gofmt evals/scripts/delete-namespace-rename.go.inc > go/service/worker/deletenamespace/rename_parity_test.go
           gofmt evals/scripts/delete-namespace-name.go.inc > go/service/worker/deletenamespace/name_parity_test.go
           cd go
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeletedNameParity$' ./service/worker/deletenamespace
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeleted(Name|Rename)Parity$' ./service/worker/deletenamespace
+          test "$(wc -l < "$RENAME_TRACE")" = 8
+          cat "$RENAME_TRACE"
           test "$(wc -l < "$NAME_TRACE")" = 11
           cat "$NAME_TRACE"
       - name: Compare Rust mock lookups, results and errors with Go
@@ -38,5 +43,6 @@ jobs:
           set -euo pipefail
           rustup toolchain install --no-self-update
           export DELETED_NAME_GO_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
-          cargo test --locked -p temporal-worker --test delete_namespace_name
-          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_name}.rs
+          export DELETED_RENAME_GO_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
+          cargo test --locked -p temporal-worker --test delete_namespace_name --test delete_namespace_rename
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_name,tests/delete_namespace_rename}.rs
