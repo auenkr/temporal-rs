@@ -1,5 +1,6 @@
 """Observe existing Go Frontend and Matching History channels without initiating connections."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -81,6 +82,34 @@ engine = engine.replace(add, r'''received := time.Now().UnixNano()
             pickup, response.GetStartedTime().AsTime().UnixNano(), recordErr)
     }
     return response, recordErr''')
+extra = {}
+if os.environ.get('SCHEDULER_TARGET_START_FAULT') == 'true':
+    if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('SCHEDULER_MATCHING_PAIR') != 'true':
+        raise RuntimeError('requires disposable Matching pair')
+    handler = Path('service/history/handler.go').resolve()
+    code = handler.read_text().replace('import (', 'import (\n "os"', 1)
+    start = 'response, err := engine.RecordWorkflowTaskStarted(ctx, request)'
+    assert code.count(start) == 1
+    code = code.replace(start, r'''run := workflowExecution.GetRunId()
+    inject := run != "" && run == os.Getenv("EVALS_START_RUN") && workflowID == os.Getenv("EVALS_START_WORKFLOW") && request.GetScheduledEventId() == 2
+    if inject {
+        firstStart.Do(func() { rejectedStart = request.GetRequestId() })
+        if request.GetRequestId() == rejectedStart {
+            fmt.Printf("target-fault run=%s request=%s outcome=Unavailable at=%d\n", run, rejectedStart, time.Now().UnixNano())
+            return nil, serviceerror.NewUnavailable("eval first target start")
+        }
+    }
+    ''' + start + r'''
+    if inject && err == nil {
+        fmt.Printf("target-fault run=%s request=%s outcome=started at=%d\n", run, request.GetRequestId(), time.Now().UnixNano())
+    }''')
+    fault = out / 'target-start.go'
+    fault.write_text(code + '\nvar firstStart sync.Once\nvar rejectedStart string\n')
+    extra[str(handler)] = str(fault)
+    logical = 'resp, err := e.historyClient.RecordWorkflowTaskStarted(ctx, recordStartedRequest)'
+    assert engine.count(logical) == 1
+    engine = engine.replace(logical, logical + r'''
+    fmt.Printf("target-logical run=%s request=%s failed=%t err=%v\n", recordStartedRequest.GetWorkflowExecution().GetRunId(), recordStartedRequest.GetRequestId(), err != nil, err)''')
 engine_path = out / 'watcher-matching.go'
 engine_path.write_text(engine)
 keys = Path('service/history/shard/task_key_generator.go').resolve()
@@ -109,6 +138,7 @@ pool_path.write_text(pool_text.replace('import (', 'import (\n "os"', 1).replace
                 }
             }'''))
 (out / 'blocker.json').write_text(json.dumps({'Replace': {
+    **extra,
     str(pool): str(pool_path),
     str(source): str(dest), str(matching): str(engine_path), str(keys): str(key_path),
 }}))
