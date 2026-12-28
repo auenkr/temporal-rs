@@ -139,3 +139,26 @@ jobs:
           name: history-import-${{ matrix.first }}-${{ matrix.second }}
           path: logs
           retention-days: 3
+  verify-import:
+    needs: import
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tested
+          submodules: true
+          persist-credentials: false
+      - run: python3 tested/evals/scripts/history-isolated-evidence.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: '{"family":"import","revision":"${{ github.sha }}","run":"${{ github.run_id }}"}'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-supplement-import-${{ github.run_id }}
+          path: supplement.json
+          if-no-files-found: error

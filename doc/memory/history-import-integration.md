@@ -24,9 +24,37 @@ launch or executable verification. Recheck these inputs on later bases.
   only for the two retained ZIPs from 52186084166, not a generic validator
   for new PIDs or matrix artifacts.
 
-Git/source audit only. No producers rerun or combined execution claimed.
+The original pick audit was source-only. The integrated run below supersedes that limitation.
 Archive checks 52188372153 (structured) and 52188147501 (text) remain
 separate past results, not evidence for this branch or strict inventory.
+
+## Integrated verification
+
+After the two picks above, take `bc4a2085e` (validator) then `3f9c19b59`
+(dependent workflow job). [History import 52189393741](https://github.com/auenkr/temporal-rs/actions/runs/52189393741)
+attempt 1 passed all five jobs at `3f9c19b592d04f2d5e8aa9cb4b4a4fc3b4b2edc9`
+on 2026-12-28 at 00:03:18 UTC. No individual producer repeats.
+
+| First → second | Job | Archive | Standby PID |
+|---|---|---|---|
+| Go → Go | 161385280580 | 18009480514 | 33924 |
+| Go → Rust | 161385280277 | 18008067108 | 35269 |
+| Rust → Go | 161385280609 | 18008731906 | 34212 |
+| Rust → Rust | 161385280549 | 18008372205 | 34108 |
+
+Every row passed crash, lost-response and interrupted cold checks `[1 3 4 5]`.
+Verifier `161393785081` checked archive digests and provenance, two active
+`ImportWorkflowExecution` OK rows at 7234 and four `ReplicateEventsV2`
+OK rows at 8234. Five console successes including readiness matched the
+structured standby PID and binary before the retained-events marker and
+test completion. It rejected incomplete and wrong-revision inputs and,
+for both standby owners, wrong peer, inode, PID topology, executable and
+transcript PID. The same-run verifier requires four successful matrix
+jobs before it runs; external replay requires a completed successful run.
+
+Supplement artifact `18008049826` (`supplement.json`, producer digests included),
+Actions SHA-256 `0092ea21af81e48830c093b12fa46644b5506d392bd243de5511e5674846bf08`.
+Supplemental only: no strict credit or change to M6's frozen revision.
 
 ## Seven-routes integration
 
@@ -37,5 +65,5 @@ the structured evidence. The existing recovery cases keep their own
 results directories and the four-file formatting check remains in place.
 The isolated validator adds state and reapply to the existing families.
 The separate pinned archive replay uses only its two original ZIPs.
-This integration was reviewed statically. No new producer or strict result
-is claimed.
+The dependent verify-import job now uses the shared validator on M2. Run
+52189393741 verified the source integration only. M2 has no new strict result.
