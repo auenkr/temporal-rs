@@ -28,3 +28,12 @@ reuse comparison takes its raw snapshot after replay. Neither establishes
 which operation changed these rows. Keep the original baseline and compare
 metadata and data separately after replay, distinct termination, stale
 completion and the quiet window. No Rust divergence established yet.
+
+Go control `52284970182`, job `161694085790` at `5a1c4fe0c`, isolated
+the first difference to same-ID termination. Only the root last-update
+transition advanced from 6 to 7. Distinct-ID rejection, stale completion and
+poll retained 7. Rust's Duplicate path released the lease without persisting.
+For termination and pending reset replay, update only the root metadata and
+persist without closing again. Require reset replay 3→4 and termination 6→7,
+all other metadata fields equal, root data and children byte-identical, then
+exact row stability after each rejected request, polling and final Describe.

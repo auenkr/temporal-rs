@@ -188,6 +188,22 @@ impl MutableState {
         Ok(())
     }
 
+    // Successful CHASM updates advance the root even when the operator request
+    // was already applied. Keep the original payload and all child nodes intact.
+    fn replay_activity_operator(&mut self) -> Result<WriteResult> {
+        let transition = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        };
+        let root = self
+            .chasm_nodes
+            .get_mut("")
+            .ok_or_else(|| Error::internal("missing activity root"))?;
+        root.metadata.last_update_versioned_transition = Some(transition);
+        self.chasm_updates.insert(String::new());
+        Ok(WriteResult::Applied)
+    }
+
     fn activity_node(&mut self, path: &str, component: Option<u32>, value: &impl Message) {
         let transition = Some(VersionedTransition {
             namespace_failover_version: self.current_version(),
@@ -771,7 +787,7 @@ impl MutableState {
                 .as_ref()
                 .is_some_and(|previous| previous.request_id == req.request_id)
         {
-            return Ok(WriteResult::Duplicate);
+            return self.replay_activity_operator();
         }
         if let Update::RequestCancel(req) = &update
             && let Some(previous) = &root.cancel_state
@@ -792,6 +808,9 @@ impl MutableState {
             Update::Reset(req)
                 if !req.request_id.is_empty() && root.last_reset_request_id == req.request_id =>
             {
+                if root.status() == Phase::ResetRequested {
+                    return self.replay_activity_operator();
+                }
                 return Ok(WriteResult::Duplicate);
             }
             Update::Pause(req)

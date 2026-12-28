@@ -125,6 +125,14 @@ jobs:
           case "$RETRY_OUTCOME" in
             reset-cancel-*|reset-success-*|reset-terminate-*)
               test "$(grep -Fc "pending reset outcome=$RETRY_OUTCOME checkpoint=" results/retry.trace)" = 1
+              if [[ "$RETRY_OUTCOME" == reset-terminate-* ]]; then
+                for transition in '3->4' '6->7'; do
+                  test "$(grep -Fxc "operator replay root=$transition data=unchanged children=unchanged" results/retry.trace)" = 1
+                done
+                for stage in distinct-ID stale-completion after-poll; do
+                  test "$(grep -Fxc "reset rows stage=$stage unchanged=true" results/retry.trace)" = 1
+                done
+              fi
               ;;
             reset-clear|reset-retain|reset-timeout-*|reset-heartbeat-*)
               clear=false

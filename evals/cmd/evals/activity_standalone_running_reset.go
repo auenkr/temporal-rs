@@ -111,8 +111,21 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if err := awaitRestore(ctx, "pending running reset", pending); err != nil {
 		return err
 	}
+	var pendingRows string
+	if terminating {
+		var err error
+		pendingRows, err = standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+	}
 	if _, err := client.ResetActivityExecution(ctx, reset); err != nil {
 		return fmt.Errorf("reset replay: %w", err)
+	}
+	if terminating {
+		if _, err := checkOperatorReplay(ctx, run, pendingRows, 3); err != nil {
+			return fmt.Errorf("pending reset replay: %w", err)
+		}
 	}
 	other := proto.Clone(reset).(*wf.ResetActivityExecutionRequest)
 	other.RequestId = uuid.NewString()
@@ -231,15 +244,20 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 			if err != nil {
 				return fmt.Errorf("%s snapshot: %w", stage, err)
 			}
-			reportResetRows(stage, rows, observed)
+			if observed != rows {
+				reportResetRows(stage, rows, observed)
+				return fmt.Errorf("%s changed terminal rows", stage)
+			}
+			fmt.Printf("reset rows stage=%s unchanged=true\n", stage)
 			return nil
 		}
 		if terminating {
 			if _, err := client.TerminateActivityExecution(ctx, termination); err != nil {
 				return fmt.Errorf("termination replay: %w", err)
 			}
-			if err := observe("same-ID"); err != nil {
-				return err
+			rows, err = checkOperatorReplay(ctx, run, rows, 6)
+			if err != nil {
+				return fmt.Errorf("termination replay: %w", err)
 			}
 			distinct := proto.Clone(termination).(*wf.TerminateActivityExecutionRequest)
 			distinct.RequestId = uuid.NewString()
@@ -260,6 +278,11 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		}
 		if err := quietRetry(ctx, client, poll, req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second); err != nil {
 			return err
+		}
+		if terminating {
+			if err := observe("after-poll"); err != nil {
+				return err
+			}
 		}
 		if err := check(ctx, latest, count, enums.PENDING_ACTIVITY_STATE_UNSPECIFIED); err != nil {
 			return err
@@ -371,7 +394,48 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	return nil
 }
 
-// Compare each stage to the original terminal snapshot without rebasing the final gate.
+// The root sorts first. Require exact bytes for its data and every child,
+// and compare all root metadata fields with only the expected count advanced.
+func checkOperatorReplay(ctx context.Context, run uuid.UUID, before string, count int64) (string, error) {
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return "", err
+	}
+	decode := func(rows string) (*persistence.ChasmNodeMetadata, string, error) {
+		fields := strings.SplitN(rows, "|", 3)
+		if len(fields) != 3 || fields[0] != "" {
+			return nil, "", fmt.Errorf("missing root")
+		}
+		raw, err := hex.DecodeString(fields[1])
+		if err != nil {
+			return nil, "", err
+		}
+		var meta persistence.ChasmNodeMetadata
+		if err := proto.Unmarshal(raw, &meta); err != nil {
+			return nil, "", err
+		}
+		return &meta, fields[2], nil
+	}
+	want, original, err := decode(before)
+	if err != nil {
+		return "", err
+	}
+	got, actual, err := decode(after)
+	if err != nil {
+		return "", err
+	}
+	if want.GetLastUpdateVersionedTransition().GetTransitionCount() != count {
+		return "", fmt.Errorf("expected pre-replay root transition %d, got %v", count, want)
+	}
+	want.LastUpdateVersionedTransition.TransitionCount++
+	if original != actual || !proto.Equal(want, got) {
+		reportResetRows("operator-replay", before, after)
+		return "", fmt.Errorf("expected transition %d only, want %v got %v", count+1, want, got)
+	}
+	fmt.Printf("operator replay root=%d->%d data=unchanged children=unchanged\n", count, count+1)
+	return after, nil
+}
+
 func reportResetRows(stage, before, after string) {
 	fmt.Printf("reset rows stage=%s unchanged=%t\n", stage, before == after)
 	if before == after {
