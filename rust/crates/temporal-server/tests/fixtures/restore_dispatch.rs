@@ -6,7 +6,11 @@ pub(super) struct Mock;
 
 fn validate(job: &Job) -> Result<(), Error> {
     if job.namespace_id != "mock-only" || job.restore_version != 9007199254740993 {
-        return Err(Error::application("unexpected input", "InvalidArgument", true));
+        return Err(Error::application(
+            "unexpected input",
+            "InvalidArgument",
+            true,
+        ));
     }
     Ok(())
 }
@@ -16,7 +20,11 @@ impl RestoreActivities for Mock {
     async fn refresh(&self, _: ActivityContext, job: Job) -> Result<Stats, Error> {
         validate(&job)?;
         if job.restore_id == "early" {
-            return Err(Error::application("early stop", "NamespaceRestoreStopped", true));
+            return Err(Error::application(
+                "early stop",
+                "NamespaceRestoreStopped",
+                true,
+            ));
         }
         Ok(Stats {
             total_estimate: 12,
@@ -29,9 +37,17 @@ impl RestoreActivities for Mock {
     async fn complete(&self, _: ActivityContext, job: Job) -> Result<(), Error> {
         validate(&job)?;
         match job.restore_id.as_str() {
-            "late" => Err(Error::application("late stop", "NamespaceRestoreStopped", true)),
+            "late" => Err(Error::application(
+                "late stop",
+                "NamespaceRestoreStopped",
+                true,
+            )),
             "success" => Ok(()),
-            _ => Err(Error::application("unexpected completion", "InvalidArgument", true)),
+            _ => Err(Error::application(
+                "unexpected completion",
+                "InvalidArgument",
+                true,
+            )),
         }
     }
 }

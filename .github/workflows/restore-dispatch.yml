@@ -2,7 +2,7 @@ name: Mock restore service dispatch
 on:
   push:
     branches: [wip/m6-restore-dispatch]
-    paths: ['rust/**', 'evals/cmd/evals/restore_dispatch_test.go', '.github/workflows/restore-dispatch.yml']
+    paths: ['rust/**', 'evals/worker/testdata/restore_dispatch_test.go', '.github/workflows/restore-dispatch.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,7 +54,7 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w cmd/evals/restore_dispatch_test.go
+          cp worker/testdata/restore_dispatch_test.go cmd/evals/
           cp cmd/evals/restore_dispatch_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/restore_dispatch_test.go)"
           go test -mod=mod -c -o ../bin/lifecycle.test ./cmd/evals
@@ -68,11 +68,13 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{global,restore_namespace}.rs crates/temporal-server/tests/fixtures/restore_dispatch.rs
           git diff -- crates > "$RESULTS/format.patch"
+          test ! -s "$RESULTS/format.patch"
           cp crates/temporal-server/{tests/fixtures/restore_dispatch.rs,src/services/worker/restore_dispatch.rs}
           sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod restore_dispatch;' crates/temporal-server/src/services/worker.rs
           sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, Some(Arc::new(restore_dispatch::Mock)))/' crates/temporal-server/src/services/worker.rs
           cargo build -p temporal-server --locked --features worker-batch
           cargo test -p temporal-worker --locked --features sdk --lib global::
+          cargo clippy -p temporal-worker --locked --lib -- -D warnings
       - working-directory: go
         env:
           CGO_ENABLED: '0'

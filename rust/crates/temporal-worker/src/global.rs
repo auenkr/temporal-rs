@@ -55,6 +55,14 @@ fn check_namespace(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_restore_namespace(name: &str) -> Result<(), String> {
+    check_namespace(name)?;
+    match name.strip_prefix("evals-restore-") {
+        Some(id) if !id.trim().is_empty() => Ok(()),
+        _ => Err("restore requires a dedicated evals-restore- namespace".into()),
+    }
+}
+
 impl Global {
     pub fn isolated(
         namespace: String,
@@ -80,10 +88,11 @@ impl Global {
     }
 
     /// Never attach a restore implementation to an ordinary global worker.
-    pub fn with_restore(mut self, activities: Arc<dyn crate::restore_namespace::RestoreActivities>) -> Result<Self, String> {
-        if !self.namespace.strip_prefix("evals-restore-").is_some_and(|id| !id.is_empty()) {
-            return Err("restore requires a dedicated evals-restore- namespace".into());
-        }
+    pub fn with_restore(
+        mut self,
+        activities: Arc<dyn crate::restore_namespace::RestoreActivities>,
+    ) -> Result<Self, String> {
+        check_restore_namespace(&self.namespace)?;
         self.restore = Some(activities);
         Ok(self)
     }
@@ -308,6 +317,19 @@ impl NamespaceRuntime for Global {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_requires_a_dedicated_namespace() {
+        for name in [
+            "temporal-system",
+            "evals-other",
+            "evals-restore-",
+            "evals-restore- ",
+        ] {
+            assert!(super::check_restore_namespace(name).is_err());
+        }
+        assert!(super::check_restore_namespace("evals-restore-test").is_ok());
+    }
+
     #[test]
     fn shared_namespaces_are_not_enabled() {
         for name in [

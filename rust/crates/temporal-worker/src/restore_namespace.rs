@@ -73,8 +73,16 @@ pub fn register_workflow(registry: &mut Registry) {
 /// Both handlers must be available on every worker polling the restore queue.
 #[async_trait::async_trait]
 pub trait RestoreActivities: Send + Sync {
-    async fn refresh(&self, ctx: temporal_workflow::ActivityContext, job: Job) -> Result<Stats, Error>;
-    async fn complete(&self, ctx: temporal_workflow::ActivityContext, job: Job) -> Result<(), Error>;
+    async fn refresh(
+        &self,
+        ctx: temporal_workflow::ActivityContext,
+        job: Job,
+    ) -> Result<Stats, Error>;
+    async fn complete(
+        &self,
+        ctx: temporal_workflow::ActivityContext,
+        job: Job,
+    ) -> Result<(), Error>;
 }
 
 pub(crate) fn register(registry: &mut Registry, activities: std::sync::Arc<dyn RestoreActivities>) {

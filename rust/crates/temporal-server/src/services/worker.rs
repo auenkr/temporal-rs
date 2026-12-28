@@ -140,7 +140,10 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
 
 /// Dedicated eval queues share the namespace manager's ownership and drain logic.
 #[cfg(feature = "worker-batch")]
-async fn build_global(shared: &Shared, restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>) -> Result<NamespaceManager, String> {
+async fn build_global(
+    shared: &Shared,
+    restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>,
+) -> Result<NamespaceManager, String> {
     let namespace = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     let clients = shared.clients.clone();
     let dlq = temporal_worker::dlq::Dlq {
