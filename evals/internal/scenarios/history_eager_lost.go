@@ -1,0 +1,207 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	command "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	queue "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/failure"
+	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/tasktoken"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+var HistoryEagerLost = Scenario{Name: "history_eager_lost", Once: true, Run: func(ctx context.Context, env *Env) error {
+	for _, attempts := range []int32{2, 1} {
+		if err := lostEagerGrant(ctx, env, attempts); err != nil {
+			return fmt.Errorf("lost eager grant maximum=%d: %w", attempts, err)
+		}
+	}
+	return nil
+}}
+
+func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
+	const timeout = 6 * time.Second
+	const delay = 3 * time.Second
+	id := uuid.NewString()
+	workflow := resetWorkflow{env: env, id: id, queue: "lost-wf-" + id}
+	activityQueue := &queue.TaskQueue{Name: "lost-act-" + id, Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: workflow.queue}, "lost-eager")
+	if err != nil {
+		return err
+	}
+	task, err := workflow.poll(ctx, run.GetRunID())
+	if err != nil || task.GetStartedEventId() != 3 {
+		return fmt.Errorf("initial workflow task: %v", err)
+	}
+	read := func() (*persistence.ActivityInfo, error) {
+		row, err := chainSQL(ctx, id, `SELECT encode(data,'hex') FROM activity_info_maps WHERE workflow_id=:'wid';`)
+		if err != nil || row == "" {
+			return nil, err
+		}
+		data, err := hex.DecodeString(row)
+		var info persistence.ActivityInfo
+		if err != nil || proto.Unmarshal(data, &info) != nil || info.ActivityId != id || info.ScheduledEventId != 5 {
+			return nil, fmt.Errorf("invalid persisted activity: %v", err)
+		}
+		return &info, nil
+	}
+	noBacklog := func() error {
+		rows, err := chainSQL(ctx, activityQueue.Name, `SELECT (SELECT count(*) FROM tasks WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0)
+            + (SELECT count(*) FROM tasks_v2 WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0);`)
+		if err != nil || rows != "0" {
+			return fmt.Errorf("unexpected Matching backlog %q: %v", rows, err)
+		}
+		return nil
+	}
+	input := payloads.EncodeString(id)
+	var due time.Time
+	drop := func(call context.Context, method string, request, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if err := invoke(call, method, request, reply, conn, opts...); err != nil {
+			return err
+		}
+		response, ok := reply.(*wf.RespondWorkflowTaskCompletedResponse)
+		if !ok {
+			return nil
+		}
+		if !due.IsZero() || len(response.ActivityTasks) != 1 {
+			return fmt.Errorf("unexpected grant count %d", len(response.ActivityTasks))
+		}
+		grant := response.ActivityTasks[0]
+		token, err := tasktoken.NewSerializer().Deserialize(grant.GetTaskToken())
+		if err != nil || token.GetRunId() != run.GetRunID() || token.GetScheduledEventId() != 5 || token.GetAttempt() != 1 || token.GetClock() == nil || grant.GetActivityId() != id || !proto.Equal(grant.GetInput(), input) {
+			return fmt.Errorf("unexpected first grant: %v", err)
+		}
+		stored, err := read()
+		if err != nil || stored.GetAttempt() != 1 || stored.GetStartedEventId() != common.TransientEventID || stored.GetStartedTime() == nil || !proto.Equal(stored.GetStartedClock(), token.Clock) {
+			return fmt.Errorf("grant not durable started=%d attempt=%d: %v", stored.GetStartedEventId(), stored.GetAttempt(), err)
+		}
+		due = stored.StartedTime.AsTime().Add(timeout)
+		response.Reset()
+		return status.Error(codes.Unavailable, "eval dropped committed eager response")
+	}
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(drop))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	api := wf.NewWorkflowServiceClient(conn)
+	schedule := &command.ScheduleActivityTaskCommandAttributes{
+		ActivityId: id, ActivityType: &commonpb.ActivityType{Name: "lost"}, TaskQueue: activityQueue, RequestEagerExecution: true, Input: input,
+		StartToCloseTimeout: durationpb.New(timeout), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(delay), MaximumAttempts: attempts},
+	}
+	response, err := api.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace, Identity: "lost-worker", TaskToken: task.TaskToken, Commands: []*command.Command{{
+			CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
+		}},
+	})
+	if response != nil || due.IsZero() || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed eager response" {
+		return fmt.Errorf("response loss not observed: %v", err)
+	}
+	if err := noBacklog(); err != nil {
+		return err
+	}
+	want := failure.NewTimeoutFailure("activity StartToClose timeout", enums.TIMEOUT_TYPE_START_TO_CLOSE)
+	var retryAt time.Time
+	if err := eventually(ctx, 20*time.Second, func() error {
+		info, err := read()
+		if err != nil {
+			return err
+		}
+		if attempts == 1 && info == nil {
+			return nil
+		}
+		if attempts != 2 || info.GetAttempt() != 2 || info.GetStartedEventId() != 0 || !proto.Equal(info.GetRetryLastFailure(), want) {
+			return fmt.Errorf("pending attempt=%d started=%d failure=%v", info.GetAttempt(), info.GetStartedEventId(), info.GetRetryLastFailure())
+		}
+		retryAt = info.GetScheduledTime().AsTime()
+		return nil
+	}); err != nil {
+		return err
+	}
+	if time.Now().Before(due) {
+		return fmt.Errorf("early timeout before %v", due)
+	}
+	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: activityQueue, Identity: "recovery-worker"}
+	if attempts == 2 {
+		if retryAt.Before(due.Add(delay)) || !time.Now().Before(retryAt) {
+			return fmt.Errorf("retry outside backoff due=%v scheduled=%v", due, retryAt)
+		}
+		if err := noBacklog(); err != nil {
+			return err
+		}
+		if err := wantStoredTask(ctx, activityQueue.Name); err != nil {
+			return err
+		}
+		pickup, stop := context.WithTimeout(ctx, 15*time.Second)
+		retry, err := api.PollActivityTaskQueue(pickup, poll)
+		stop()
+		if err != nil || retry.GetAttempt() != 2 || retry.GetActivityId() != id || retry.GetWorkflowExecution().GetRunId() != run.GetRunID() || retry.GetStartedTime().AsTime().Before(retryAt) || !proto.Equal(retry.GetInput(), input) {
+			return fmt.Errorf("invalid recovery delivery attempt=%d: %v", retry.GetAttempt(), err)
+		}
+		stored, err := read()
+		if err != nil || stored.GetAttempt() != 2 || stored.GetStartedEventId() != common.TransientEventID || !proto.Equal(stored.GetRetryLastFailure(), want) {
+			return fmt.Errorf("recovery not persisted: %v", err)
+		}
+		finish := &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: poll.Identity, TaskToken: retry.TaskToken, Result: input}
+		if _, err := api.RespondActivityTaskCompleted(ctx, finish); err != nil {
+			return err
+		}
+		if _, err := api.RespondActivityTaskCompleted(ctx, finish); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "invalid activityID or activity already timed out or invoking workflow is completed" {
+			return fmt.Errorf("duplicate recovery: %v", err)
+		}
+	}
+	quiet, cancel := context.WithTimeout(ctx, 30*time.Second)
+	timer := time.AfterFunc(timeout+time.Second, cancel)
+	defer timer.Stop()
+	defer cancel()
+	extra, err := api.PollActivityTaskQueue(quiet, poll)
+	if ctx.Err() != nil || quiet.Err() != context.Canceled || status.Code(err) != codes.Canceled || extra != nil {
+		return fmt.Errorf("unexpected recovery poll: %v", err)
+	}
+	if info, err := read(); err != nil || info != nil {
+		return fmt.Errorf("pending after resolution attempt=%d: %v", info.GetAttempt(), err)
+	}
+	if err := workflow.completeTask(ctx, run.GetRunID(), true); err != nil {
+		return err
+	}
+	events, err := workflow.history(ctx, run.GetRunID())
+	if err != nil || len(events) != 11 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != id || events[7].GetWorkflowTaskScheduledEventAttributes() == nil || events[10].GetWorkflowExecutionCompletedEventAttributes() == nil {
+		return fmt.Errorf("unexpected history length=%d: %v", len(events), err)
+	}
+	started := events[5].GetActivityTaskStartedEventAttributes()
+	if started.GetScheduledEventId() != 5 || started.GetAttempt() != attempts {
+		return fmt.Errorf("unexpected final start %v", started)
+	}
+	if attempts == 2 {
+		completed := events[6].GetActivityTaskCompletedEventAttributes()
+		if !proto.Equal(started.LastFailure, want) || completed.GetScheduledEventId() != 5 || completed.GetStartedEventId() != 6 || !proto.Equal(completed.GetResult(), input) {
+			return fmt.Errorf("incorrect recovered history %v %v", started, completed)
+		}
+	} else {
+		terminal := &historypb.ActivityTaskTimedOutEventAttributes{ScheduledEventId: 5, StartedEventId: 6, Failure: want, RetryState: enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
+		if started.LastFailure != nil || !proto.Equal(events[6].GetActivityTaskTimedOutEventAttributes(), terminal) || events[6].EventTime.AsTime().Before(due) {
+			return fmt.Errorf("unexpected terminal timeout %v", events[6])
+		}
+	}
+	fmt.Printf("lost eager run=%s grant=1 dropped due=%s retry=%s finalAttempt=%d terminal=%s events=11 quiet=7s\n", run.GetRunID(), due, retryAt, attempts, events[6].EventType)
+	return nil
+}
