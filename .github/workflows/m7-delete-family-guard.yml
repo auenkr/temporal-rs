@@ -27,6 +27,8 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           export FAMILY_REFERENCE="$RUNNER_TEMP/family.json"
           echo "FAMILY_REFERENCE=$FAMILY_REFERENCE" >> "$GITHUB_ENV"
+          echo "FAMILY_TERMINAL=$RUNNER_TEMP/terminal.json" >> "$GITHUB_ENV"
+          gofmt evals/scripts/delete-family-terminal.go.inc > go/service/worker/deletenamespace/family_terminal_test.go
           gofmt evals/scripts/delete-family-registration.go.inc > go/service/worker/deletenamespace/family_registration_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestFamilyRegistration$' ./service/worker/deletenamespace
@@ -35,6 +37,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/tests/reclaim_child/guarded.rs
+          git diff -- crates/temporal-worker
           rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/reclaim_child}/guarded.rs
           cargo test --locked -p temporal-worker --test reclaim_child -- --list > "$RUNNER_TEMP/default-tests"
           grep -Fq 'compare_and_replay: test' "$RUNNER_TEMP/default-tests"
@@ -44,3 +48,6 @@ jobs:
           fi
           cargo test --locked -p temporal-worker --features delete-namespace-eval --test reclaim_child -- guarded::guarded_family --exact --nocapture | tee "$RUNNER_TEMP/result"
           grep -Fq 'test guarded::guarded_family ... ok' "$RUNNER_TEMP/result"
+      - name: Compare emitted payloads and terminal results with pinned Go mocks
+        working-directory: go
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 2m -v -run '^TestFamilyTerminal$' ./service/worker/deletenamespace
