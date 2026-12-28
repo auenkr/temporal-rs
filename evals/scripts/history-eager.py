@@ -12,7 +12,9 @@ expected.update(controls)
 expected["eager-mixed"] = 3
 cancel = "history_eager_cancel"
 expected[cancel] = 3
-fallbacks = Counter(controls + ["eager-mixed"])
+versioned = ["eager-legacy", "eager-assigned"]
+expected.update({name: 2 for name in versioned})
+fallbacks = Counter(controls + ["eager-mixed"] + versioned)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -52,6 +54,10 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 assert ids == (["removed"] if not canceled_runs else ["removed", "survivor"]), row
                 assert row["run"] and row["run"] not in canceled_runs, row
                 canceled_runs.append(row["run"])
+            if name in versioned and scheduled:
+                assert row["versioned"] and row["build"] == name, row
+                assert [(a["id"], a["compatible"]) for a in scheduled] == [("default", False), ("compatible", True)], row
+                assert [a["id"] for a in row["grants"] or []] == ["compatible"], row
             for item in scheduled:
                 assert item['eager'] == (name != 'eager-optout'), row
                 requests.append((name, row['run'], item['id']))
@@ -77,4 +83,4 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
     for mode in ('mixed', 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
-    print(side, 'verified nine inline grants, seven fallback starts, two pre-start cancellations and sixteen completions')
+    print(side, 'verified eleven inline grants, nine fallback starts, two pre-start cancellations and twenty completions')

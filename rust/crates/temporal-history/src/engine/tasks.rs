@@ -135,15 +135,11 @@ impl WorkflowApi {
             }
             task
         } else {
-            // Matching hides the build ID for legacy compatible sets. A visible
-            // versioned ID needs assignment or deployment handling instead.
+            // Legacy sets hide the build ID. Assignment rules pass it through to mutable state.
             if poll
                 .worker_version_capabilities
                 .as_ref()
-                .is_some_and(|caps| {
-                    caps.use_versioning
-                        && (!caps.build_id.is_empty() || !caps.deployment_series_name.is_empty())
-                })
+                .is_some_and(|caps| caps.use_versioning && !caps.deployment_series_name.is_empty())
                 || poll
                     .deployment_options
                     .as_ref()
@@ -165,6 +161,11 @@ impl WorkflowApi {
                 task_queue: poll.task_queue.clone(),
                 session_info,
                 identity: poll.identity.clone(),
+                version_stamp: temporal_worker_versioning::capabilities::stamp(
+                    poll.worker_version_capabilities.as_ref(),
+                    poll.deployment_options.as_ref(),
+                )
+                .filter(|stamp| stamp.use_versioning),
                 redirect_info: req.build_id_redirect_info,
                 target_deployment_version: req.target_deployment_version,
                 target_revision_number: req.task_dispatch_revision_number,
@@ -278,7 +279,7 @@ impl WorkflowApi {
             return Ok(None);
         }
         let info = state.execution_info();
-        if !info.assigned_build_id.is_empty() || state.effective_versioning_behavior() as i32 != 0 {
+        if state.effective_versioning_behavior() as i32 != 0 {
             return Err(Error::NotPorted("versioned transfer"));
         }
         let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);

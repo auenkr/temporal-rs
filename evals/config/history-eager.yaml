@@ -21,3 +21,11 @@ system.enableActivityEagerDispatchCheck:
   - value: true
     constraints:
       namespace: eager-mixed
+frontend.workerVersioningDataAPIs:
+  - value: true
+    constraints:
+      namespace: eager-legacy
+frontend.workerVersioningRuleAPIs:
+  - value: true
+    constraints:
+      namespace: eager-assigned

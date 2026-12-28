@@ -272,6 +272,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		selected = append(selected, scenarios.EagerFallbacks()...)
 		selected = append(selected, scenarios.EagerMixed, scenarios.HistoryEagerCancel)
+		selected = append(selected, scenarios.VersionedEager()...)
 	}
 	var writes scenarios.HistoryTimeWrites
 	var options scenarios.HistoryOptions

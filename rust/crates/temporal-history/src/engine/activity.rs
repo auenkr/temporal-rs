@@ -201,7 +201,7 @@ impl WorkflowApi {
         if poll
             .worker_version_capabilities
             .as_ref()
-            .is_some_and(|v| v.use_versioning)
+            .is_some_and(|v| v.use_versioning && !v.deployment_series_name.is_empty())
         {
             return Err(Error::NotPorted("versioned activity poll"));
         }
@@ -266,6 +266,12 @@ impl WorkflowApi {
                 scheduled_event_id: id,
                 request_id: req.request_id,
                 identity: poll.identity,
+                version_stamp: capabilities::stamp(
+                    poll.worker_version_capabilities.as_ref(),
+                    poll.deployment_options.as_ref(),
+                )
+                .filter(|stamp| stamp.use_versioning),
+                redirect_info: req.build_id_redirect_info,
                 worker_control_task_queue: poll.worker_control_task_queue,
                 started_clock: Some(shard.new_vector_clock()?),
                 ..Default::default()

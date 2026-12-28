@@ -6,12 +6,14 @@
     }
     switch req := args.(type) {
     case *RespondWorkflowTaskCompletedRequest:
+        stamp := req.GetCompleteRequest().GetWorkerVersionStamp()
+        row["versioned"], row["build"] = stamp.GetUseVersioning(), stamp.GetBuildId()
         task := decodeTask(req.GetCompleteRequest().GetTaskToken())
         row["run"] = task.GetRunId()
         var requests, grants []map[string]any
         for _, command := range req.GetCompleteRequest().GetCommands() {
             if a := command.GetScheduleActivityTaskCommandAttributes(); a != nil {
-                requests = append(requests, map[string]any{"id": a.GetActivityId(), "eager": a.GetRequestEagerExecution()})
+                requests = append(requests, map[string]any{"id": a.GetActivityId(), "eager": a.GetRequestEagerExecution(), "compatible": a.GetUseWorkflowBuildId()})
             }
         }
         for _, a := range reply.(*RespondWorkflowTaskCompletedResponse).GetActivityTasks() {
