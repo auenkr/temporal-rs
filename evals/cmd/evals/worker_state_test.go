@@ -13,6 +13,8 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	enums "go.temporal.io/api/enums/v1"
+	taskqueue "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -70,10 +72,21 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 	if second == "" {
 		t.Fatal(first)
 	}
+	ns := "lease-" + uuid.NewString()
+	system := "go"
+	if public && os.Getenv("WORKER_IMPL") != "" {
+		system = os.Getenv("WORKER_IMPL")
+	}
+	if system != "go" && system != "rust" {
+		t.Fatal(system)
+	}
 	env, err := serverEnvironment()
 	must(err)
+	if system == "rust" {
+		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns, "TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress)
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Impl:     map[string]string{"frontend": frontend, "history": first, "matching": matching, "worker": "go"},
+		Impl:     map[string]string{"frontend": frontend, "history": first, "matching": matching, "worker": system},
 		Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")},
 		Env:      env, LogDir: os.Getenv("RESULTS"),
 	})
@@ -81,8 +94,10 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 	defer c.Kill()
 	initial := c.PIDs()
 	verify := func(owner string) {
-		for service, pid := range c.PIDs() {
-			kind := "go"
+		pids := c.PIDs()
+		for _, service := range cluster.Services {
+			pid := pids[service]
+			kind := system
 			if service == "history" {
 				kind = owner
 			} else if service == "frontend" {
@@ -92,6 +107,11 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 			}
 			path, err := verifiedExecutable(pid, kind)
 			must(err)
+			cmd, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			must(err)
+			if !strings.Contains(string(cmd), "start\x00--service\x00"+service+"\x00") {
+				t.Fatalf("wrong service for %s pid=%d", service, pid)
+			}
 			if (pid != initial[service]) != (service == "history" && owner == second) {
 				t.Fatalf("unexpected replacement %s %d", service, pid)
 			}
@@ -99,7 +119,6 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		}
 	}
 	verify(first)
-	ns := "lease-" + uuid.NewString()
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
 	must(err)
 	defer cli.Close()
@@ -114,6 +133,27 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		}
 		must(ctx.Err())
 		time.Sleep(200 * time.Millisecond)
+	}
+	if system == "rust" {
+		want := fmt.Sprintf("temporal-system@rust-worker-%d@%s", initial["worker"], ns)
+		ready, stop := context.WithTimeout(ctx, 60*time.Second)
+		defer stop()
+		for {
+			res, err := svc.DescribeTaskQueue(ready, &wf.DescribeTaskQueueRequest{
+				Namespace: ns, TaskQueue: &taskqueue.TaskQueue{Name: "temporal-sys-per-ns-tq"}, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
+			})
+			must(err)
+			pollers := res.GetPollers()
+			if len(pollers) > 0 {
+				if len(pollers) != 1 || pollers[0].GetIdentity() != want {
+					t.Fatalf("unexpected system pollers %v", pollers)
+				}
+				t.Logf("verified system poller %s", want)
+				break
+			}
+			must(ready.Err())
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 	key := uuid.NewString()
 	var api wf.WorkflowServiceClient
@@ -271,4 +311,5 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 		t.Fatal("closed run reused")
 	}
 	t.Logf("expired=%s new=%s", renewed.run, reused.run)
+	verify(second)
 }

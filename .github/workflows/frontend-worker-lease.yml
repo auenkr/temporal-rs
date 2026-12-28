@@ -1,10 +1,15 @@
 name: Frontend durable Worker lease
 on:
   push:
-    branches: [wip/m6-frontend-lease, wip/m6-matching-lease]
+    branches: [wip/m6-frontend-lease, wip/m6-matching-lease, wip/m6-system-lease]
     paths: ['rust/**', 'evals/**', '.github/workflows/frontend-worker-lease.yml']
   workflow_dispatch:
     inputs:
+      worker:
+        description: System Worker implementation
+        type: choice
+        options: [go, rust]
+        default: go
       matching:
         description: Matching implementation
         type: choice
@@ -22,7 +27,9 @@ jobs:
         history: [go, rust]
         frontend: [go, rust]
         matching:
-          - ${{ inputs.matching || (github.ref_name == 'wip/m6-matching-lease' && 'rust' || 'go') }}
+          - ${{ inputs.matching || ((github.ref_name == 'wip/m6-matching-lease' || github.ref_name == 'wip/m6-system-lease') && 'rust' || 'go') }}
+        worker:
+          - ${{ inputs.worker || (github.ref_name == 'wip/m6-system-lease' && 'rust' || 'go') }}
     services:
       postgres:
         image: postgres:17.5
@@ -43,6 +50,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: frontend_worker_lease
+      WORKER_IMPL: ${{ matrix.worker }}
       MATCHING_IMPL: ${{ matrix.matching }}
       FRONTEND_IMPL: ${{ matrix.frontend }}
       INITIAL_HISTORY: ${{ matrix.history }}
@@ -74,7 +82,11 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo fmt --all -- --check
-          cargo build -p temporal-server --locked
+          features=()
+          if [[ "$WORKER_IMPL" == rust ]]; then
+            features=(--features worker-batch)
+          fi
+          cargo build -p temporal-server --locked "${features[@]}"
 
       - working-directory: go
         env:
@@ -99,5 +111,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: frontend-lease-${{ matrix.matching }}-${{ matrix.frontend }}-${{ matrix.history }}
+          name: frontend-lease-${{ matrix.worker }}-${{ matrix.matching }}-${{ matrix.frontend }}-${{ matrix.history }}
           path: results
