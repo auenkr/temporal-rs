@@ -12,6 +12,8 @@ use temporal_proto::temporal::api::enums::v1::{WorkflowExecutionStatus, Workflow
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
+const MAX_STAGED_HISTORIES: usize = 4;
+
 #[derive(Deserialize, Serialize)]
 struct ImportToken {
     #[serde(rename = "ExistsInDB")]
@@ -54,7 +56,7 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
     if !token.exists {
         let staged = histories.histories.as_slice();
         let current_index = histories.current_version_history_index as usize;
-        if staged.len() > 3 || current_index != staged.len() - 1 {
+        if staged.len() > MAX_STAGED_HISTORIES || current_index != staged.len() - 1 {
             return Err(invalid_token());
         }
         let mut ids = std::collections::HashSet::new();
@@ -598,7 +600,7 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }
             let staged_fork = !token.exists
-                && histories.histories.len() <= 2
+                && histories.histories.len() < MAX_STAGED_HISTORIES
                 && parse_history_branch(&local.branch_token)?
                     .ancestors
                     .last()

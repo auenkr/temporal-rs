@@ -840,11 +840,142 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 					t.Fatalf("second fork changed on replay %v", replay)
 				}
 			}
+			third := os.Getenv("THIRD_FORK_IMPORT") == "true"
+			siblingLease := os.Getenv("SIBLING_LEASE_IMPORT") == "true"
+			if siblingLease && (!sibling || !divergent || third) {
+				t.Fatal("sibling lease requires the seven-node sibling case without a third fork")
+			}
+			siblingBatches := append([]*commonpb.DataBlob(nil), raw.HistoryBatches...)
+			if third {
+				if !sibling || !divergent {
+					t.Fatal("third fork requires staged siblings")
+				}
+				prior := histories
+				request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 4, Version: 11}, {EventId: 5, Version: 31}}}
+				closeBatch := &historypb.History{}
+				check(proto.Unmarshal(previousClose.Data, closeBatch))
+				closeBatch.Events[0].Version = 31
+				data, err := proto.Marshal(closeBatch)
+				check(err)
+				raw.HistoryBatches[2] = previousSignal
+				raw.HistoryBatches[3] = &commonpb.DataBlob{EncodingType: previousClose.EncodingType, Data: data}
+				nodes = "8"
+				histories = stage(3, 4, true, 6, "0|8")
+				if histories.CurrentVersionHistoryIndex != 3 || len(histories.Histories) != 4 {
+					t.Fatalf("wrong third fork selection %v", histories)
+				}
+				ids := make(map[string]bool)
+				parent := &persistencepb.HistoryBranch{}
+				check(proto.Unmarshal(prior.Histories[1].BranchToken, parent))
+				for index, history := range histories.Histories {
+					branch := &persistencepb.HistoryBranch{}
+					check(proto.Unmarshal(history.BranchToken, branch))
+					if branch.TreeId != target.RunId || branch.BranchId == "" || ids[branch.BranchId] {
+						t.Fatalf("invalid third fork branch %v", branch)
+					}
+					ids[branch.BranchId] = true
+					if index < 3 && !proto.Equal(history, prior.Histories[index]) {
+						t.Fatalf("third fork changed branch %d", index)
+					}
+					if index == 3 {
+						if len(branch.Ancestors) != 2 || !proto.Equal(branch.Ancestors[0], parent.Ancestors[0]) || branch.Ancestors[1].BranchId != parent.BranchId || branch.Ancestors[1].BeginNodeId != 4 || branch.Ancestors[1].EndNodeId != 5 {
+							t.Fatalf("wrong third fork ancestry %v", branch)
+						}
+					}
+				}
+				crash(second)
+				first, second = second, first
+				if replay := stage(3, 4, false, 6, "0|8"); !proto.Equal(histories, replay) {
+					t.Fatalf("third fork changed on replay %v", replay)
+				}
+			}
 			request.HistoryBatches = nil
-			commit, err := host.ImportWorkflowExecution(ctx, request)
-			check(err)
-			if commit.EventsApplied || len(commit.Token) != 0 {
-				t.Fatalf("invalid commit %v", commit)
+			if siblingLease {
+				attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				sql := func(query string) string {
+					t.Helper()
+					cmd := exec.CommandContext(attempt, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+					cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+					cmd.Stdin = strings.NewReader(query)
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						t.Fatalf("sibling SQL %v %s", err, out)
+					}
+					return strings.TrimSpace(string(out))
+				}
+				const state = `SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+				const locked = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
+				staged := sql(state)
+				if !strings.HasPrefix(staged, "0|") {
+					t.Fatal(staged)
+				}
+				sql(`CREATE SEQUENCE sibling_release;
+CREATE FUNCTION sibling_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE expires timestamptz := clock_timestamp() + interval '25 seconds';
+BEGIN
+  PERFORM pg_advisory_xact_lock(827361, 492153);
+  WHILE NOT (SELECT is_called FROM sibling_release) LOOP
+    IF clock_timestamp() >= expires THEN RAISE EXCEPTION 'sibling pause expired'; END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER sibling_pause AFTER INSERT ON executions FOR EACH ROW
+WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
+				sent := make(chan struct{}, 1)
+				conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(importSent{sent}))
+				check(err)
+				defer conn.Close()
+				type result struct {
+					resp *historyservice.ImportWorkflowExecutionResponse
+					err  error
+				}
+				start := func(client historyservice.HistoryServiceClient) <-chan result {
+					done := make(chan result, 1)
+					input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+					go func() {
+						resp, err := client.ImportWorkflowExecution(attempt, input)
+						done <- result{resp, err}
+					}()
+					return done
+				}
+				winner := start(host)
+				for sql(locked) != "1" {
+					select {
+					case early := <-winner:
+						t.Fatalf("missing sibling insert: %v", early.err)
+					case <-time.After(25 * time.Millisecond):
+					}
+				}
+				loser := start(historyservice.NewHistoryServiceClient(conn))
+				select {
+				case <-sent:
+				case <-attempt.Done():
+					t.Fatal(attempt.Err())
+				}
+				verify("0|7")
+				if sql(state) != staged || sql(locked) != "1" || len(winner) != 0 || len(loser) != 0 {
+					t.Fatal("missing sibling overlap before publication")
+				}
+				sql(`SELECT nextval('sibling_release');`)
+				published, duplicate := <-winner, <-loser
+				t.Logf("sibling publication winner=%v duplicate=%v", published.err, duplicate.err)
+				check(published.err)
+				if !proto.Equal(published.resp, &historyservice.ImportWorkflowExecutionResponse{}) || duplicate.resp != nil || status.Code(duplicate.err) != codes.AlreadyExists || status.Convert(duplicate.err).Message() != "duplicate task, completing it" {
+					t.Fatalf("unexpected sibling responses %v %v", published.resp, duplicate.resp)
+				}
+				if sql(state) != "1|"+strings.TrimPrefix(staged, "0|") || sql(locked) != "0" {
+					t.Fatal("changed sibling rows or outstanding insert")
+				}
+				sql(`DROP TRIGGER sibling_pause ON executions; DROP FUNCTION sibling_pause(); DROP SEQUENCE sibling_release;`)
+				t.Log("sibling lease overlap OK+AlreadyExists unchanged seven nodes")
+			} else {
+				commit, err := host.ImportWorkflowExecution(ctx, request)
+				check(err)
+				if commit.EventsApplied || len(commit.Token) != 0 {
+					t.Fatalf("invalid commit %v", commit)
+				}
 			}
 			verify("1|" + nodes)
 			crash(second)
@@ -877,6 +1008,17 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 					if !proto.Equal(middle.HistoryBatches[2], previousSignal) {
 						t.Fatal("wrong v11 signal")
 					}
+				if third {
+					other := readThrough(target, 5, 21)
+					if !proto.Equal(other.VersionHistory, histories.Histories[2]) || fmt.Sprint(other.HistoryNodeIds) != "[1 3 4 5]" || len(other.HistoryBatches) != 4 {
+						t.Fatalf("wrong v21 sibling %v", other)
+					}
+					for index, batch := range other.HistoryBatches {
+						if !proto.Equal(batch, siblingBatches[index]) {
+							t.Fatalf("wrong v21 batch %d", index)
+						}
+					}
+				}
 					if sibling {
 						t.Logf("sibling cold middle=%v", middle.VersionHistory.Items)
 					} else {
@@ -903,10 +1045,16 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			if nested || sibling {
 				want = "6|21|21"
 			}
+			if third {
+				want = "6|31|31"
+			}
 			if strings.TrimSpace(string(out)) != want {
 				t.Fatalf("unexpected mixed execution %s", out)
 			}
 			t.Logf("mixed cold versions %v rows %s", items, out)
+			if third {
+				t.Log("third fork cold four branches verified with eight nodes")
+			}
 			t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
 			return
 		}
