@@ -22,9 +22,9 @@ const (
 	eagerDenied   = "eager-cross-redirect-denied"
 )
 
-func VersionedEager() []Scenario {
+func VersionedEager(replace func(context.Context, string) error) []Scenario {
 	var cases []Scenario
-	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto", "eager-pinned-partial", "eager-auto-partial", "eager-pinned-rollout", "eager-auto-rollout"} {
+	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied, "eager-pinned", "eager-auto", "eager-pinned-partial", "eager-auto-partial", "eager-pinned-rollout", "eager-auto-rollout", "eager-pinned-out-replace", "eager-pinned-back-replace", "eager-auto-out-replace", "eager-auto-back-replace"} {
 		cases = append(cases, Scenario{Name: mode, Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
@@ -32,7 +32,7 @@ func VersionedEager() []Scenario {
 			}
 			defer e.Close()
 			if strings.HasPrefix(mode, "eager-pinned") || strings.HasPrefix(mode, "eager-auto") {
-				return deploymentEager(ctx, e, mode)
+				return deploymentEager(ctx, e, mode, replace)
 			}
 			if strings.HasPrefix(mode, "eager-cross-") && strings.HasSuffix(mode, "-legacy") {
 				if err := versionedEager(ctx, e, mode, true); err != nil {
