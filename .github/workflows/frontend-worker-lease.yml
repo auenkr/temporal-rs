@@ -1,0 +1,115 @@
+name: Frontend durable Worker lease
+on:
+  push:
+    branches: [wip/m2-combined-worker-lease, wip/m6-frontend-lease, wip/m6-matching-lease, wip/m6-system-lease]
+    paths: ['rust/**', 'evals/**', '.github/workflows/frontend-worker-lease.yml']
+  workflow_dispatch:
+    inputs:
+      worker:
+        description: System Worker implementation
+        type: choice
+        options: [go, rust]
+        default: go
+      matching:
+        description: Matching implementation
+        type: choice
+        options: [go, rust]
+        default: go
+permissions:
+  contents: read
+jobs:
+  executor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        history: [go, rust]
+        frontend: [go, rust]
+        matching:
+          - ${{ inputs.matching || ((github.ref_name == 'wip/m6-matching-lease' || github.ref_name == 'wip/m6-system-lease') && 'rust' || 'go') }}
+        worker:
+          - ${{ inputs.worker || (github.ref_name == 'wip/m6-system-lease' && 'rust' || 'go') }}
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_lease
+      VISIBILITY_DBNAME: temporal_visibility_lease
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: frontend_worker_lease
+      WORKER_IMPL: ${{ matrix.worker }}
+      MATCHING_IMPL: ${{ matrix.matching }}
+      FRONTEND_IMPL: ${{ matrix.frontend }}
+      INITIAL_HISTORY: ${{ matrix.history }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: evals
+        run: |
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          cp config/matrix.yaml "$RUNNER_TEMP/lease.yaml"
+          printf "\nworker.minHeartbeatTimeout:\n  - value: 35s\nworker.enableDurableWorkerHeartbeats:\n  - value: true\nhistory.enableTransitionHistory:\n  - value: true\n" >> "$RUNNER_TEMP/lease.yaml"
+          echo "DYNAMIC_CONFIG=$RUNNER_TEMP/lease.yaml" >> "$GITHUB_ENV"
+          gofmt -d cmd/evals/worker_state_test.go
+          test -z "$(gofmt -l cmd/evals/worker_state_test.go)"
+          mkdir -p ../bin
+          go test -c -o ../bin/executor.test ./cmd/evals
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt --all -- --check
+          features=()
+          if [[ "$WORKER_IMPL" == rust ]]; then
+            features=(--features worker-batch)
+          fi
+          cargo build -p temporal-server --locked "${features[@]}"
+
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        run: |
+          set -o pipefail
+          mkdir -p "$RESULTS"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
+          ../bin/executor.test -test.v -test.timeout=8m -test.run '^TestFrontendWorkerLease$' | tee "$RESULTS/executor.log"
+          grep -F -- '--- PASS: TestFrontendWorkerLease' "$RESULTS/executor.log"
+      - working-directory: rust
+        if: matrix.frontend == 'rust' && matrix.history == 'go'
+        run: |
+          cargo test --locked -p temporal-frontend --lib workflow_handler::tests::workers
+          cargo test --locked -p temporal-client --lib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: frontend-lease-${{ matrix.worker }}-${{ matrix.matching }}-${{ matrix.frontend }}-${{ matrix.history }}
+          path: results

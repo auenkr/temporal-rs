@@ -5,10 +5,7 @@ use temporal_common::error::ServiceError;
 use temporal_frontend::{chain::RemoteFrontends, namespace_handler::ArchivalUris};
 use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
-use temporal_proto::temporal::server::chasm::lib::{
-    namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
-    worker::proto::v1::worker_service_server::WorkerService,
-};
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_rpc::client::Connection;
 
 use super::{interceptor_chain, namespace_handler, workflow_handler, workflow_service};
@@ -41,7 +38,6 @@ impl ArchivalUris for Destinations {
 
 // The generated service defaults return UNIMPLEMENTED.
 impl NamespaceReplicationService for Unsupported {}
-impl WorkerService for Unsupported {}
 
 impl ChasmRegistry for Unsupported {
     fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
@@ -61,7 +57,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }
     }
     tracing::warn!(
-        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, cloud archival reads and worker state RPCs are unavailable"
+        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods and cloud archival reads are unavailable"
     );
     let unsupported = Arc::new(Unsupported);
     let chain = interceptor_chain(shared, Arc::new(Remote(shared.clients.clone())))?;
@@ -77,7 +73,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         &shared.config.namespace_defaults.archival,
     )?;
     let http_enabled = shared.rpc_settings().http_port != 0;
-    let workflow = workflow_handler(shared, unsupported.clone(), unsupported, http_enabled)
+    let workflow = workflow_handler(shared, shared.clients.history(), unsupported, http_enabled)
         .await?
         .with_archive_reads(archival.history, provider)
         .with_visibility_reads(visibility);
