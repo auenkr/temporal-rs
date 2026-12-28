@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,19 @@ func TestDeploymentDispatch(t *testing.T) {
 		return c.GetWorkflow(ctx, id, started.RunId)
 	}
 	var controls []client.WorkflowRun
+	build := "read." + uuid.NewString()
+	family := "queue-" + uuid.NewString()
+	normalize := func(message proto.Message) {
+		if description, ok := message.(*deploy.DescribeVersionFromWorkerDeploymentActivityResult); ok {
+			queues := description.TaskQueueInfos
+			sort.Slice(queues, func(left, right int) bool {
+				if queues[left].Name == queues[right].Name {
+					return queues[left].Type < queues[right].Type
+				}
+				return queues[left].Name < queues[right].Name
+			})
+		}
+	}
 	for phase := range 2 {
 		if phase == 1 {
 			must(servers.StopService("worker"))
@@ -200,7 +214,22 @@ func TestDeploymentDispatch(t *testing.T) {
 			t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s", phase, kind, identity, first, next, pending.GetRunID(), activity)
 		}
 		if os.Getenv("DEPLOYMENT_READ_PROBE") == "1" {
-			for _, label := range []string{"describe", "missing", "present"} {
+			if phase == 0 {
+				for _, key := range []string{"build", build} {
+					families := map[string]*deploy.VersionLocalState_TaskQueueFamilyData{
+						"probe-queue": {TaskQueues: map[int32]*deploy.TaskQueueVersionData{1: {}, 2: {}}},
+					}
+					if key == build {
+						families[family] = &deploy.VersionLocalState_TaskQueueFamilyData{TaskQueues: map[int32]*deploy.TaskQueueVersionData{2: {}}}
+						families["empty"] = &deploy.VersionLocalState_TaskQueueFamilyData{}
+					}
+					state := &deploy.QueryDescribeVersionResponse{VersionState: &deploy.VersionLocalState{
+						Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: key}, TaskQueueFamilies: families,
+					}}
+					start(selected, target, "probe-version-state", wd.GenerateVersionWorkflowID("probe", key), state)
+				}
+			}
+			for _, label := range []string{"describe", "discovery", "missing", "present"} {
 				activity := "IsVersionMissingTaskQueues"
 				var input proto.Message = &deploy.IsVersionMissingTaskQueuesArgs{PrevCurrentVersion: "probe.build", NewCurrentVersion: "probe." + label}
 				var want proto.Message = &deploy.IsVersionMissingTaskQueuesResult{}
@@ -209,9 +238,22 @@ func TestDeploymentDispatch(t *testing.T) {
 					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: "probe.build"}
 					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{}
 				}
-				data, err := os.ReadFile(os.Getenv("RESULTS") + "/" + label + ".pb")
-				must(err)
-				must(proto.Unmarshal(data, want))
+				if label == "discovery" {
+					activity = "DescribeVersionFromWorkerDeployment"
+					version := "probe" + []string{".", ":"}[phase] + build
+					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: version}
+					reply, err := selected.WorkflowService().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{Namespace: target, Version: version})
+					must(err)
+					queues := reply.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos()
+					require.Len(t, queues, 3)
+					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{TaskQueueInfos: queues}
+					t.Logf("Go version discovery phase=%d version=%s queues=%v", phase, version, queues)
+				} else {
+					data, err := os.ReadFile(os.Getenv("RESULTS") + "/" + label + ".pb")
+					must(err)
+					must(proto.Unmarshal(data, want))
+				}
+				normalize(want)
 				id := "mock-read-" + uuid.NewString()
 				kind := "probe-" + activity
 				controls = append(controls, start(control, other, kind, id, input))
@@ -236,6 +278,7 @@ func TestDeploymentDispatch(t *testing.T) {
 					if attr := event.GetActivityTaskCompletedEventAttributes(); attr != nil {
 						got := want.ProtoReflect().New().Interface()
 						must(sdk.PreferProtoDataConverter.FromPayloads(attr.Result, got))
+						normalize(got)
 						require.True(t, proto.Equal(want, got), "Go %v Rust %v", want, got)
 						events = append(events, "done")
 					}

@@ -1,16 +1,11 @@
-// Injected only in the Actions checkout. Neither callback has a service client.
+// Injected only in the Actions checkout. Start callbacks have no service client.
 use std::sync::Arc;
-use temporal_proto::temporal::api::{
-    deployment::v1::{
-        WorkerDeploymentVersionInfo, worker_deployment_version_info::VersionTaskQueueInfo,
-    },
-    enums::v1::TaskQueueType,
-};
+use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentVersionInfo;
 use temporal_proto::temporal::server::api::deployment::v1::{
     StartWorkerDeploymentRequest, StartWorkerDeploymentVersionRequest,
 };
 use temporal_worker::components::MockDeploymentStarts;
-use temporal_worker::deployment::workflow::reads::VersionReader;
+use temporal_worker::deployment::workflow::reads::{VersionDiscovery, VersionReader};
 use temporal_workflow::{ActivityContext, Error};
 
 pub(super) struct Mock(pub String);
@@ -34,8 +29,8 @@ impl Mock {
 
 #[async_trait::async_trait]
 impl MockDeploymentStarts for Mock {
-    fn reads(&self) -> Option<Arc<dyn VersionReader>> {
-        Some(Arc::new(Mock(self.0.clone())))
+    fn reads(&self, discovery: VersionDiscovery) -> Option<Arc<dyn VersionReader>> {
+        Some(Arc::new(Reads(Mock(self.0.clone()), discovery)))
     }
 
     async fn parent(
@@ -73,29 +68,25 @@ impl MockDeploymentStarts for Mock {
     }
 }
 
+struct Reads(Mock, VersionDiscovery);
+
 #[async_trait::async_trait]
-impl VersionReader for Mock {
+impl VersionReader for Reads {
     async fn describe_version(
         &self,
         ctx: ActivityContext,
         version: String,
         report_task_queue_stats: bool,
     ) -> Result<WorkerDeploymentVersionInfo, Error> {
-        self.check(&ctx, "probe")?;
-        if report_task_queue_stats || version != "probe.build" {
+        self.0.check(&ctx, "probe")?;
+        if report_task_queue_stats {
             return Err(Error::application(
                 "invalid describe",
                 "InvalidArgument",
                 true,
             ));
         }
-        let task_queue_infos = [TaskQueueType::Workflow, TaskQueueType::Activity]
-            .into_iter()
-            .map(|kind| VersionTaskQueueInfo {
-                name: "probe-queue".into(),
-                r#type: kind as i32,
-            })
-            .collect();
+        let task_queue_infos = self.1.task_queues(&ctx, &version).await?;
         Ok(WorkerDeploymentVersionInfo {
             task_queue_infos,
             ..Default::default()
@@ -108,7 +99,7 @@ impl VersionReader for Mock {
         previous: String,
         next: String,
     ) -> Result<bool, Error> {
-        self.check(&ctx, "probe")?;
+        self.0.check(&ctx, "probe")?;
         match (previous.as_str(), next.as_str()) {
             ("probe.build", "probe.missing") => Ok(true),
             ("probe.build", "probe.present") => Ok(false),

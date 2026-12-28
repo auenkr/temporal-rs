@@ -1,7 +1,7 @@
 name: Mock deployment service dispatch
 on:
   push:
-    branches: [t3/worker-deployment-read]
+    branches: [t3/worker-version-discovery]
     paths: ['rust/**', 'evals/worker/testdata/deployment*_test.go', '.github/workflows/deployment-dispatch.yml']
   workflow_dispatch:
 permissions:
@@ -96,8 +96,8 @@ jobs:
           ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestDeploymentDispatch$' | tee "$RESULTS/lifecycle.log"
           grep -F -- '--- PASS: TestDeploymentDispatch' "$RESULTS/lifecycle.log"
           test "$(grep -c "verified deployment phase=" "$RESULTS/lifecycle.log")" = 4
-          test "$(grep -c "verified read phase=" "$RESULTS/lifecycle.log")" = 6
-          grep -F "verified isolation phase=1 pending=10 workflow_pollers=0 activity_pollers=0" "$RESULTS/lifecycle.log"
+          test "$(grep -c "verified read phase=" "$RESULTS/lifecycle.log")" = 8
+          grep -F "verified isolation phase=1 pending=12 workflow_pollers=0 activity_pollers=0" "$RESULTS/lifecycle.log"
           test ! -s "$RESULTS/format.patch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
