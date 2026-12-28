@@ -30,18 +30,40 @@ func gapReader(q *interopQueue, owner interopOwner, finishSecond bool) gapState 
 	return state
 }
 
+type gapMode string
+
+const (
+	gracefulGap gapMode = "graceful-gap"
+	crashGap gapMode = "crash-gap"
+	crashPrefix gapMode = "crash-prefix"
+)
+
 func TestPostgresFIFOGap(t *testing.T) {
-	runPostgresFIFOGap(t, false)
+	runPostgresFIFOGap(t, gracefulGap)
 }
 
 func TestPostgresFIFOCrashGap(t *testing.T) {
-	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-	runPostgresFIFOGap(t, true)
+	runPostgresFIFOGap(t, crashGap)
 }
 
-func runPostgresFIFOGap(t *testing.T, crash bool) {
+func TestPostgresFIFOConfirmedPrefix(t *testing.T) {
+	runPostgresFIFOGap(t, crashPrefix)
+}
+
+func runPostgresFIFOGap(t *testing.T, mode gapMode) {
+	crash := mode != gracefulGap
+	if crash {
+		require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	}
+	pairs := [][2]ownerKind{{goOwner, rustOwner}, {rustOwner, goOwner}}
+	var prefix int64
+	pending := []int64{1, 2}
+	if mode == crashPrefix {
+		pairs = append(pairs, [2]ownerKind{goOwner, goOwner}, [2]ownerKind{rustOwner, rustOwner})
+		prefix, pending = 1, []int64{2}
+	}
 	db := setUpInteropDatabase(t, "postgresql")
-	for _, pair := range [][2]ownerKind{{goOwner, rustOwner}, {rustOwner, goOwner}} {
+	for _, pair := range pairs {
 		from, to := pair[0], pair[1]
 		t.Run(string(from)+"-"+string(to), func(t *testing.T) {
 			q := newInteropQueue(t, db, false)
@@ -80,12 +102,18 @@ func runPostgresFIFOGap(t *testing.T, crash bool) {
 				t.Logf("GAP %s-%s phase=%s lease=%d watermark=%d rows=%d", from, to, phase, lease, watermark, count)
 			}
 			written := func() { check("written", 1, 0, 2) }
+			beforeExit := func() {
+				if mode == crashPrefix {
+					check("persisted-after-1", 1, 1, 2)
+				}
+			}
 			var dead *os.ProcessState
 			if crash && from == goOwner {
-				dead = crashGoGapOwner(q, written)
+				dead = crashGoGapOwner(q, mode, written, beforeExit)
 			} else {
 				first := q.start(from)
-				prepareGap(q, first, written)
+				prepareGap(q, first, mode, written)
+				beforeExit()
 				if crash {
 					first.kill()
 					dead = first.(*rustInteropOwner).process.ProcessState
@@ -99,22 +127,27 @@ func runPostgresFIFOGap(t *testing.T, crash bool) {
 				q.True(status.Signaled())
 				q.Equal(syscall.SIGKILL, status.Signal())
 				t.Logf("SIGKILL confirmed %s-%s", from, to)
-				check("killed-after-2", 1, 0, 2)
+				if mode == crashPrefix {
+					check("killed-after-1", 1, 1, 2)
+				} else {
+					check("killed-after-2", 1, 0, 2)
+				}
 			} else {
 				check("stopped-after-2", 1, 0, 2)
 			}
 			next := q.start(to)
-			q.eventually("reloaded both IDs and scanned old range", func() bool {
+			q.eventually("reloaded pending IDs and scanned old range", func() bool {
 				s := gapReader(q, next, false)
-				return s.Read == 100000 && s.Ack == 0 && slices.Equal(s.Loaded, []int64{1, 2})
+				return s.Read == 100000 && s.Ack == prefix && slices.Equal(s.Loaded, pending)
 			})
-			check("reloaded", 2, 0, 2)
-			for i := range 2 {
+			check("reloaded", 2, prefix, 2)
+			for _, id := range pending {
 				finished, err := next.finish(1)
 				q.NoError(err)
 				q.Len(finished, 1)
-				q.True(proto.Equal(original[i], finished[0]))
-				if i == 0 {
+				q.True(proto.Equal(original[id-1], finished[0]))
+				t.Logf("REPLAY %s-%s id=%d payload=equal", from, to, id)
+				if id == 1 {
 					state := gapReader(q, next, false)
 					q.Equal([]int64{2}, state.Loaded)
 					q.EqualValues(1, state.Ack)
@@ -128,7 +161,7 @@ func runPostgresFIFOGap(t *testing.T, crash bool) {
 	}
 }
 
-func prepareGap(q *interopQueue, first interopOwner, written func()) {
+func prepareGap(q *interopQueue, first interopOwner, mode gapMode, written func()) {
 	for id := int64(1); id <= 2; id++ {
 		info := &persistencespb.TaskInfo{NamespaceId: q.namespaceID, WorkflowId: fmt.Sprintf("synthetic-%d", id),
 			RunId: uuid.NewString(), ScheduledEventId: id, CreateTime: timestamppb.Now(), ExpiryTime: timestamppb.New(time.Now().Add(time.Hour))}
@@ -140,6 +173,16 @@ func prepareGap(q *interopQueue, first interopOwner, written func()) {
 		return slices.Equal(gapReader(q, first, false).Loaded, []int64{1, 2})
 	})
 	written()
+	if mode == crashPrefix {
+		finished, err := first.finish(1)
+		q.NoError(err)
+		q.Len(finished, 1)
+		q.EqualValues(1, finished[0].TaskId)
+		state := gapReader(q, first, false)
+		q.Equal([]int64{2}, state.Loaded)
+		q.EqualValues(1, state.Ack)
+		return
+	}
 	state := gapReader(q, first, true)
 	q.Equal([]int64{1}, state.Loaded)
 	q.Zero(state.Ack)
@@ -148,6 +191,7 @@ func prepareGap(q *interopQueue, first interopOwner, written func()) {
 type gapFixture struct {
 	SQL *config.SQL
 	Namespace, Queue string
+	Mode gapMode
 }
 
 // Only the parent creates and tears down PostgreSQL. The child owns the Go manager.
@@ -165,18 +209,18 @@ func TestPostgresFIFOGapOwner(t *testing.T) {
 	q := newInteropQueue(t, interopDatabase{fixture.SQL, factory}, false)
 	q.namespaceID, q.name = fixture.Namespace, fixture.Queue
 	var command string
-	prepareGap(q, q.start(goOwner), func() {
+	prepareGap(q, q.start(goOwner), fixture.Mode, func() {
 		q.NoError(out.Encode("written"))
 		q.NoError(in.Decode(&command))
-		q.Equal("finish-2", command)
+		q.Equal("finish", command)
 	})
-	q.NoError(out.Encode("finished-2"))
+	q.NoError(out.Encode("finished"))
 	// Remain alive without calling Stop until the parent kills this test process.
 	_ = in.Decode(&command)
 	t.Fatal("unexpected release of first owner")
 }
 
-func crashGoGapOwner(q *interopQueue, written func()) *os.ProcessState {
+func crashGoGapOwner(q *interopQueue, mode gapMode, written, beforeExit func()) *os.ProcessState {
 	binary, err := os.Executable()
 	q.NoError(err)
 	cmd := exec.Command(binary, "-test.run=^TestPostgresFIFOGapOwner$", "-test.timeout=2m")
@@ -200,14 +244,15 @@ func crashGoGapOwner(q *interopQueue, written func()) *os.ProcessState {
 	q.NoError(writer.Close())
 	q.NoError(reader.SetReadDeadline(time.Now().Add(90*time.Second)))
 	out, in := json.NewEncoder(input), json.NewDecoder(reader)
-	q.NoError(out.Encode(gapFixture{q.db.cfg, q.namespaceID, q.name}))
+	q.NoError(out.Encode(gapFixture{q.db.cfg, q.namespaceID, q.name, mode}))
 	var phase string
 	q.NoError(in.Decode(&phase))
 	q.Equal("written", phase)
 	written()
-	q.NoError(out.Encode("finish-2"))
+	q.NoError(out.Encode("finish"))
 	q.NoError(in.Decode(&phase))
-	q.Equal("finished-2", phase)
+	q.Equal("finished", phase)
+	beforeExit()
 	q.NoError(cmd.Process.Kill())
 	q.Error(cmd.Wait())
 	return cmd.ProcessState
