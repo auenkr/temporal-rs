@@ -54,3 +54,35 @@ and the same two-event history. A new termination produced exactly three
 matching events with redirection disabled. No relay or manual application.
 This is graceful restart around a pending task, not a receiver crash between
 applying a task and sending its acknowledgement. No SyncActivity coverage.
+
+## Same-revision stream evidence, separate from unary coverage
+
+`history-native-stream-evidence.yml` on `t3/history-native-stream-evidence`,
+revision `7dd7fc3ffec38d3587bbb6afcfb78bda771610d9`, Go pin
+`6f1263af4e13f70502187053004d4680d582e043`, passed Actions `52172433551`
+attempt 1. Pair job `161334458035` produced `history-stream-evidence`
+artifact `18001501525`. The two `native_stream` jobs reused the existing
+unproxied PostgreSQL fixture with fast shard writes, not the default timing
+`native_standby` test. No production or unary checker change.
+
+| Active → standby | Job | Active PID / listener inode | Task | Exclusive bound on both reads |
+| --- | --- | --- | --- | --- |
+| Go → Go | 161330452205 | 23933 / 51622 | 1048582 | 1048583 |
+| Rust → Go | 161330452576 | 25100 / 55178 | 1048581 | 1048582 |
+
+The direct `StreamWorkflowReplicationMessages` peer was `127.0.0.1:7234`.
+The active binary, service arguments and listening socket matched before
+the first read and after native delivery. With standby stopped, cancellation
+without acknowledgement and shard reacquisition advanced epoch 1 → 2 but
+left reader `8589934593` at next `1048576`. The same task replayed in each
+lane. After native Go standby restart (verified listener on 8234), both
+local histories matched exactly at two events with redirection disabled,
+and the persisted active reader advanced to `2097152` in epoch 2. The
+artifact pairs deterministic task and history digests **within** each lane;
+independent runs have different IDs. This proves durable acknowledgement,
+not wire ACK timing or Rust receiver behavior. Do not add this bidirectional
+method to unary counts or pool results across revisions.
+
+### M2 integration
+
+The standalone manual workflow uses the same native-stream-evidence fixture and pairing script as the [supplemental audit](https://github.com/auenkr/temporal-rs/actions/runs/52352616911). That run at da22940b6 retained Go and Rust sender artifacts 18073284365 and 18075675892. M2 gates capture with STREAM_PROOF so unrelated native stream cases keep their existing behavior. The standalone wrapper was added separately without repeating the producer runs. The evidence remains separate from unary inventory counts.
