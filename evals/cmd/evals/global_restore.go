@@ -429,6 +429,15 @@ func globalRestore() (err error) {
 			}
 		}()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
+		observer := &gapRelay{source: standby.conn}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.address = address
+	}
 	var outboundAddress string
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
 		standby.outbound = &outboundActivityTrace{}
@@ -485,6 +494,9 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
+		return namespacePeer(ctx, active, standby)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_direct_reapply" {
 		return directHistoryReapply(ctx, active, name)
@@ -1445,6 +1457,3 @@ func verifyPlainClose(ctx context.Context, active, standby *restoreCluster) erro
 		return nil
 	})
 }
-	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
-		return namespacePeer(ctx, active, standby)
-	}

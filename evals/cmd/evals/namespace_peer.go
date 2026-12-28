@@ -53,7 +53,10 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 		change := &mutation.NamespaceMutation{NamespaceDetail: detail, IsGlobalNamespace: true, PeerCells: []string{"standby"}, Operation: server.NAMESPACE_OPERATION_CREATE}
 		want := mutation.PEER_APPLY_OUTCOME_APPLIED
 		local := mutation.LOCAL_APPLY_OUTCOME_COMMITTED
+		attempts := int32(1)
 		switch mode {
+		case "create":
+			attempts = 2
 		case "shadow", "mismatch":
 			change.Shadow = true
 			legacy := nsreplication.NamespaceDetailToTaskAttributes(change.Operation, detail)
@@ -98,7 +101,7 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 					return fmt.Errorf("root %v: %v", &state, err)
 				}
 				peer := state.PeerApply["standby"]
-				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 1 || peer.GetOutcome() != want || peer.GetAttemptCount() != 1 || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || peer.LastFailure != nil || (replay == 1 && saved != root) {
+				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 1 || peer.GetOutcome() != want || peer.GetAttemptCount() != attempts || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (attempts == 2) || (replay == 1 && saved != root) {
 					return fmt.Errorf("unexpected %s root %v", mode, &state)
 				}
 				saved = root

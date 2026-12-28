@@ -106,6 +106,24 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
+	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" && method == adminservice.AdminService_ApplyNamespaceMutation_FullMethodName {
+		req := new(adminservice.ApplyNamespaceMutationRequest)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		if req.SourceCluster != "active" || req.TargetCluster != "standby" || req.ComponentBusinessId == "" || req.ComponentRunId == "" || req.AttemptCount < 1 {
+			return status.Error(codes.InvalidArgument, "incomplete peer identity")
+		}
+		reply, err := adminservice.NewAdminServiceClient(r.source).ApplyNamespaceMutation(ctx, req)
+		fmt.Printf("peer RPC business=%s run=%s attempt=%d outcome=%s err=%v\n", req.ComponentBusinessId, req.ComponentRunId, req.AttemptCount, reply.GetOutcome(), err)
+		if err != nil {
+			return err
+		}
+		if reply.GetOutcome() == adminservice.ApplyNamespaceMutationResponse_OUTCOME_CREATED && req.AttemptCount == 1 {
+			return status.Error(codes.FailedPrecondition, "fixture lost peer creation reply")
+		}
+		return down.SendMsg(reply)
+	}
 	if r.outbound != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
 		req := new(adminservice.SyncWorkflowStateRequest)
 		if err := down.RecvMsg(req); err != nil {

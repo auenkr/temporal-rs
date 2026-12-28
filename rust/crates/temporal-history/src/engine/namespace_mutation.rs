@@ -357,6 +357,8 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
     }
     Ok(())
 }
+
+impl WorkflowApi {
     pub fn is_namespace_peer(task: &Task) -> bool {
         use crate::tasks::Category;
         matches!(&task.kind, TaskKind::Chasm(c)
@@ -512,4 +514,5 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
             _ => Err(tonic::Status::internal("unexpected namespace peer outcome")),
         }
     }
+}
 
