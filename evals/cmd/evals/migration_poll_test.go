@@ -50,7 +50,7 @@ func TestMigrationPoll(t *testing.T) {
 	var targetID string
 	dir := os.Getenv("RESULTS")
 	cfg := filepath.Join(dir, "non-eager.yaml")
-	must(os.WriteFile(cfg, []byte("system.enableActivityEagerExecution:\n  - value: false\n"), 0600))
+	must(os.WriteFile(cfg, []byte("system.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.enableActivityEagerExecution:\n  - value: false\n"), 0600))
 	t.Setenv("DYNAMIC_CONFIG", cfg)
 	env, err := serverEnvironment()
 	must(err)
@@ -66,6 +66,7 @@ func TestMigrationPoll(t *testing.T) {
 		must(err)
 		t.Logf("service=%s pid=%d exe=%s", svc, pids[svc], path)
 	}
+	var probes []targetProbe
 	for _, kind := range []string{cluster.Go, cluster.Rust} {
 		name := ns
 		owner := fmt.Sprintf("temporal-system@rust-global-%d@%s", pids["worker"], ns)
@@ -132,6 +133,7 @@ func TestMigrationPoll(t *testing.T) {
 			}
 		}
 		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir, target, targetID)
+		probes = append(probes, targetProbe{cli, kind, owner, dir, primitives.MigrationShardedActivityTQ})
 		queues := []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ}
 		for _, q := range queues {
 			resp, err := cli.WorkflowService().DescribeTaskQueue(ctx, &ws.DescribeTaskQueueRequest{Namespace: name, TaskQueue: &tq.TaskQueue{Name: q}, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY})
@@ -148,6 +150,7 @@ func TestMigrationPoll(t *testing.T) {
 			t.Logf("activity poller owner=%s queue=%s", owner, q)
 		}
 	}
+	checkTargetRefresh(t, ctx, probes)
 }
 
 func checkCatchup(t *testing.T, h *history.History, owner string, run client.WorkflowRun, p migration.CatchUpParams) {

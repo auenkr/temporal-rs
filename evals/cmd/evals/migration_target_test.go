@@ -46,25 +46,27 @@ func seedTargetClusters(t *testing.T, ctx context.Context) {
 
 func checkTargetCluster(t *testing.T, ctx context.Context, cli client.Client, kind, owner, dir, queue string) {
 	t.Helper()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, tc := range []struct{ mode, name string }{
 		{"read", "evals-migration-west"}, {"repeat", "evals-migration-west"}, {"missing", "evals-migration-\"absent\n"}, {"empty", ""}, {"zero", "evals-migration-zero"}, {"negative", "evals-migration-negative"},
 	} {
 		count, ok := targetCounts[tc.name]
+		checkTargetRead(t, ctx, targetProbe{cli,kind,owner,dir,queue}, tc.mode, tc.name, count, ok)
+	}
+}
+
+func checkTargetRead(t *testing.T, ctx context.Context, p targetProbe, mode, name string, count int32, ok bool) {
+	t.Helper()
+	cli,kind,owner,dir,queue := p.cli,p.kind,p.owner,p.dir,p.queue
+	must := func(err error) { t.Helper(); if err != nil { t.Fatal(err) } }
 		typ, message := "", ""
 		if !ok {
 			typ = "TargetClusterNotRegistered"
-			message = fmt.Sprintf("target cluster %q not registered in cluster metadata", tc.name)
+			message = fmt.Sprintf("target cluster %q not registered in cluster metadata", name)
 		} else if count <= 0 {
 			typ = "InvalidTargetShardCount"
-			message = fmt.Sprintf("target cluster %q has non-positive ShardCount (%d) in cluster metadata", tc.name, count)
+			message = fmt.Sprintf("target cluster %q has non-positive ShardCount (%d) in cluster metadata", name, count)
 		}
-		in := routeInput{queue, targetMethod, tc.mode, tc.name}
+		in := routeInput{queue, targetMethod, mode, name}
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: routeProbe, WorkflowExecutionTimeout: 45 * time.Second}, routeProbe, in)
 		must(err)
 		var result migration.MetadataResponse
@@ -78,7 +80,7 @@ func checkTargetCluster(t *testing.T, ctx context.Context, cli client.Client, ki
 		}
 		raw, marshalErr := proto.Marshal(h)
 		must(marshalErr)
-		must(os.WriteFile(filepath.Join(dir, kind+"-"+targetMethod+"-"+tc.mode+".pb"), raw, 0600))
+		must(os.WriteFile(filepath.Join(dir, kind+"-"+targetMethod+"-"+mode+".pb"), raw, 0600))
 		if typ == "" {
 			must(err)
 			if result.ShardCount != count {
@@ -92,7 +94,7 @@ func checkTargetCluster(t *testing.T, ctx context.Context, cli client.Client, ki
 		for _, e := range h.Events {
 			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 				var request map[string]string
-				if scheduled != 0 || a.TaskQueue.Name != queue || a.ActivityType.Name != targetMethod || a.RetryPolicy.MaximumAttempts != 1 || len(a.Input.Payloads) != 1 || json.Unmarshal(a.Input.Payloads[0].Data, &request) != nil || len(request) != 1 || request["TargetClusterName"] != tc.name {
+				if scheduled != 0 || a.TaskQueue.Name != queue || a.ActivityType.Name != targetMethod || a.RetryPolicy.MaximumAttempts != 1 || len(a.Input.Payloads) != 1 || json.Unmarshal(a.Input.Payloads[0].Data, &request) != nil || len(request) != 1 || request["TargetClusterName"] != name {
 					t.Fatalf("bad target schedule %v", a)
 				}
 				if _, ok := request["TargetClusterName"]; !ok {
@@ -124,6 +126,5 @@ func checkTargetCluster(t *testing.T, ctx context.Context, cli client.Client, ki
 		if terminal != 1 {
 			t.Fatalf("target terminals %d", terminal)
 		}
-		t.Logf("verified target owner=%s mode=%s count=%d type=%s", owner, tc.mode, count, typ)
+		t.Logf("verified target owner=%s mode=%s count=%d type=%s", owner, mode, count, typ)
 	}
-}

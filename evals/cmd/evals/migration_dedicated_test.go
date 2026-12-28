@@ -87,7 +87,7 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 	driver := worker.New(cli, routeProbe, worker.Options{Identity: "probe-driver", LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflowWithOptions(routingWorkflow, workflow.RegisterOptions{Name: routeProbe})
 	must(driver.Start())
-	defer driver.Stop()
+	t.Cleanup(driver.Stop)
 	routes := []struct {
 		queue, prefix string
 		shards        int32
@@ -97,8 +97,9 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
 			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards, metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
 			if r.queue == sharded {
+				cache := startTargetCache(t)
 				w.RegisterActivityWithOptions(func(ctx context.Context, in migration.DescribeTargetClusterRequest) (*migration.DescribeTargetClusterResponse, error) {
-					return migration.EvalDescribeTarget(ctx, targetCounts, in)
+					return migration.EvalDescribeTarget(ctx, cache, in)
 				}, activity.RegisterOptions{Name: targetMethod})
 			}
 			must(w.Start())
