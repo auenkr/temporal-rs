@@ -146,6 +146,11 @@ macro_rules! activity_service {
                 let response = api.update_standalone_options(token, req).await.map_err(|e| self.status(e))?;
                 Ok(Response::new(svc::UpdateActivityExecutionOptionsResponse { frontend_response: Some(response) }))
             }
+            async fn terminate_activity_execution(&self, request: Request<svc::TerminateActivityExecutionRequest>) -> Reply<svc::TerminateActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing termination request"))?;
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Terminate(req)).await
+            }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
                 let input = request.into_inner();
@@ -177,5 +182,4 @@ macro_rules! activity_service {
     };
 }
 activity_service! {
-    terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
 }

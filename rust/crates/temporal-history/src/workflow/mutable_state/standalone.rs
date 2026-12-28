@@ -25,6 +25,7 @@ pub(crate) enum Update {
     Pause(wf::PauseActivityExecutionRequest),
     Unpause(wf::UnpauseActivityExecutionRequest),
     Reset(wf::ResetActivityExecutionRequest),
+    Terminate(wf::TerminateActivityExecutionRequest),
     Complete(Option<Payloads>, String),
     Fail(Option<Box<Failure>>, String),
     Cancel(Option<Payloads>, String),
@@ -759,6 +760,15 @@ impl MutableState {
     ) -> Result<WriteResult> {
         let info = self.standalone_info(false)?;
         let mut root: a::ActivityState = self.activity_data("")?;
+        if let Update::Terminate(req) = &update
+            && !req.request_id.is_empty()
+            && root
+                .terminate_state
+                .as_ref()
+                .is_some_and(|previous| previous.request_id == req.request_id)
+        {
+            return Ok(WriteResult::Duplicate);
+        }
         if let Update::RequestCancel(req) = &update
             && let Some(previous) = &root.cancel_state
         {
@@ -799,7 +809,11 @@ impl MutableState {
         let idle = matches!(root.status(), Phase::Scheduled | Phase::Paused);
         let operator = matches!(
             update,
-            Update::RequestCancel(_) | Update::Pause(_) | Update::Unpause(_) | Update::Reset(_)
+            Update::RequestCancel(_)
+                | Update::Terminate(_)
+                | Update::Pause(_)
+                | Update::Unpause(_)
+                | Update::Reset(_)
         );
         let pickup_expired = root.status() == Phase::Scheduled
             && matches!(update, Update::Timeout(TimeoutType::ScheduleToStart));
@@ -916,6 +930,22 @@ impl MutableState {
                     self.enqueue_standalone_dispatch(attempt.stamp, !reset)?;
                 }
                 return Ok(WriteResult::Applied);
+            }
+            Update::Terminate(req) => {
+                use temporal_proto::temporal::api::failure::v1::TerminatedFailureInfo;
+                root.terminate_state = Some(a::ActivityTerminateState {
+                    request_id: req.request_id,
+                });
+                outcome.variant = Some(Variant::Failed(Failed {
+                    failure: Some(Failure {
+                        message: req.reason,
+                        failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
+                            identity: req.identity,
+                        })),
+                        ..Default::default()
+                    }),
+                }));
+                (Phase::Terminated, attempt.last_worker_identity.clone())
             }
             Update::Heartbeat(details) => {
                 self.activity_node(
@@ -1093,10 +1123,10 @@ impl MutableState {
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
             State::Completed,
-            if phase == Phase::Completed {
-                Status::Completed
-            } else {
-                Status::Failed
+            match phase {
+                Phase::Completed => Status::Completed,
+                Phase::Terminated => Status::Terminated,
+                _ => Status::Failed,
             },
         )?;
         self.execution_info.close_time = now;
