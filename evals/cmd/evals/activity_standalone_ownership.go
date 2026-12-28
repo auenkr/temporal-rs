@@ -24,7 +24,7 @@ func standaloneRows(ctx context.Context, db string, run uuid.UUID) (string, erro
 func readStandaloneRows(ctx context.Context, db string, run uuid.UUID, allowEmpty bool) (string, error) {
 	query := fmt.Sprintf(`SELECT encode(chasm_path,'hex'), encode(metadata,'hex'), encode(data,'hex')
 FROM chasm_node_maps WHERE run_id=decode('%x','hex') ORDER BY chasm_path`, run[:])
-	if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("FAILBACK_RECONNECT") == "true" || os.Getenv("FAILBACK_DIVERGENCE") == "true" || os.Getenv("FAILBACK_OVERDUE") == "true" {
+	if os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("FAILBACK_RECONNECT") == "true" || os.Getenv("FAILBACK_DIVERGENCE") == "true" || os.Getenv("FAILBACK_OVERDUE") == "true" || os.Getenv("FAILBACK_REPEATED_HEARTBEAT") == "true" {
 		query += fmt.Sprintf(`; SELECT db_record_version FROM executions WHERE run_id=decode('%x','hex')`, run[:])
 	}
 	cmd := exec.CommandContext(ctx, "psql", "-X", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", db, "-Atc", query)
