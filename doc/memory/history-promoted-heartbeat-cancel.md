@@ -30,3 +30,16 @@ advanced record 6→7. Rust deduplicated without a write (6→6). Neither
 changed any node data. From replay through the observation window all raw
 nodes and record versions were stable on both sides. No physical replay
 parity, reverse replication or cancellation racing actual pickup is claimed.
+
+## Integrated M2 comparison
+
+Actions 52311216791 passed both standby swaps on 5d246c0d1 with
+cancel_backoff=true. M2 already closed scheduled retries and removed
+dispatch. The remaining change preserves LastAttempt on cancellation
+before pickup. Both jobs retained checkpoint two, started stamp one
+and the prior failure, and observed no delivery through due plus 12s.
+
+Go → Rust job 161782041353 retained version 6 on replay. Rust → Go
+job 161782041905 advanced 6 → 7 with only root metadata changed.
+Neither wrote again at the timer boundary. This confirms a replay
+metadata difference despite matching cancellation data and behavior.
