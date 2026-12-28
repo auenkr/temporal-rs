@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use temporal_common::error::ServiceError;
 use temporal_persistence::manager::metadata::{SYSTEM_LOCAL_NAMESPACE, SYSTEM_NAMESPACE_ID};
-use temporal_persistence::manager::nexus_endpoint::{ListNexusEndpointsResponse, NexusEndpointManager};
+use temporal_persistence::manager::nexus_endpoint::{
+    ListNexusEndpointsResponse, NexusEndpointManager,
+};
 use temporal_persistence::types::ListNexusEndpointsRequest;
 use temporal_proto::temporal::server::api::persistence::v1::nexus_endpoint_target::Variant;
 use temporal_workflow::{Context, Error, value};
@@ -34,7 +36,11 @@ fn denied(message: impl Into<String>) -> Error {
 
 fn eligible(info: &NamespaceInfo, version: i32) -> bool {
     if version == -1 {
-        !info.clusters.as_deref().unwrap_or_default().contains(&info.current_cluster)
+        !info
+            .clusters
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&info.current_cluster)
             || info.active_cluster == info.current_cluster
     } else {
         info.can_delete_from_current_cluster
@@ -53,8 +59,10 @@ pub async fn validate_and_mark(
         (false, false) => return Err(invalid("only one of namespace or namespace ID must be set")),
         _ => {}
     }
-    let result = ctx.execute_local_activity(options(), GET_INFO, [value::json(id), value::json(name)])
-        .get().await?;
+    let result = ctx
+        .execute_local_activity(options(), GET_INFO, [value::json(id), value::json(name)])
+        .get()
+        .await?;
     let info: NamespaceInfo = value::from_json(value::first(result.as_ref()))
         .map_err(|err| Error::application(err.to_string(), "", false))?;
     let (id, name) = (info.namespace_id.as_str(), info.namespace.as_str());
@@ -68,27 +76,37 @@ pub async fn validate_and_mark(
         )));
     }
     ctx.execute_local_activity(options(), CHECK_PROTECTED, [value::json(name)])
-        .get().await?;
+        .get()
+        .await?;
     ctx.execute_local_activity(options(), CHECK_NEXUS, [value::json(id), value::json(name)])
-        .get().await?;
+        .get()
+        .await?;
     mark_and_rename(ctx, id, name).await
 }
 
 pub fn validate_protected(name: &str, protected: &[String]) -> Result<(), Error> {
     if protected.iter().any(|item| item == name) {
-        return Err(denied(format!("namespace {name} is protected from deletion")));
+        return Err(denied(format!(
+            "namespace {name} is protected from deletion"
+        )));
     }
     Ok(())
 }
 
 #[async_trait]
 pub trait EndpointPages: Sync {
-    async fn list(&self, request: &ListNexusEndpointsRequest) -> Result<ListNexusEndpointsResponse, ServiceError>;
+    async fn list(
+        &self,
+        request: &ListNexusEndpointsRequest,
+    ) -> Result<ListNexusEndpointsResponse, ServiceError>;
 }
 
 #[async_trait]
 impl EndpointPages for NexusEndpointManager {
-    async fn list(&self, request: &ListNexusEndpointsRequest) -> Result<ListNexusEndpointsResponse, ServiceError> {
+    async fn list(
+        &self,
+        request: &ListNexusEndpointsRequest,
+    ) -> Result<ListNexusEndpointsResponse, ServiceError> {
         Ok(self.list_nexus_endpoints(request).await?)
     }
 }
@@ -111,14 +129,24 @@ pub async fn validate_nexus(
             page_size: page_size(),
         };
         let page = store.list(&request).await.map_err(|err| {
-            Error::application(format!("unable to list Nexus endpoints for namespace {name}: {err}"), "", false)
+            Error::application(
+                format!("unable to list Nexus endpoints for namespace {name}: {err}"),
+                "",
+                false,
+            )
         })?;
         for entry in page.entries {
-            let Some(spec) = entry.endpoint.spec.as_ref() else { continue };
-            if let Some(Variant::Worker(worker)) = spec.target.as_ref().and_then(|t| t.variant.as_ref())
+            let Some(spec) = entry.endpoint.spec.as_ref() else {
+                continue;
+            };
+            if let Some(Variant::Worker(worker)) =
+                spec.target.as_ref().and_then(|t| t.variant.as_ref())
                 && worker.namespace_id == id
             {
-                return Err(denied(format!("cannot delete a namespace that is a target of a Nexus endpoint {}", spec.name)));
+                return Err(denied(format!(
+                    "cannot delete a namespace that is a target of a Nexus endpoint {}",
+                    spec.name
+                )));
             }
         }
         token = page.next_page_token;
