@@ -33,3 +33,8 @@ func EvalDescribeTarget(ctx context.Context, metadata cluster.Metadata, in Descr
 func EvalWaitCatchup(ctx context.Context, frontend workflowservice.WorkflowServiceClient, history historyservice.HistoryServiceClient, params CatchUpParams) error {
 	return (&activities{frontendClient: frontend, HistoryClient: history, Logger: log.NewNoopLogger()}).WaitCatchup(ctx, params)
 }
+
+func EvalShardedWait(ctx context.Context, frontend workflowservice.WorkflowServiceClient, history historyservice.HistoryServiceClient, params CatchUpParams) error {
+	a := &shardedActivities{activities: &activities{frontendClient: frontend, HistoryClient: history, Logger: log.NewNoopLogger()}}
+	return a.WaitCatchup(ctx, params)
+}

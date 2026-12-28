@@ -69,6 +69,7 @@ func TestMigrationPoll(t *testing.T) {
 		t.Logf("service=%s pid=%d exe=%s", svc, pids[svc], path)
 	}
 	var probes []targetProbe
+	var stopGo func()
 	for _, kind := range []string{cluster.Go, cluster.Rust} {
 		name := ns
 		owner := fmt.Sprintf("temporal-system@rust-global-%d@%s", pids["worker"], ns)
@@ -138,7 +139,7 @@ func TestMigrationPoll(t *testing.T) {
 			}
 		}
 		checkLagReads(t, ctx, cli, kind, owner, dir, name, lag)
-		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir, target, targetID)
+		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir, target, targetID,statusClient,&stopGo)
 		probes = append(probes, targetProbe{cli, kind, owner, dir, primitives.MigrationShardedActivityTQ})
 		queues := []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ}
 		for _, q := range queues {
@@ -157,6 +158,10 @@ func TestMigrationPoll(t *testing.T) {
 		}
 	}
 	checkTargetRefresh(t, ctx, probes)
+	for i,p:= range probes {
+		name:=ns; if i==0{name+="-control"}
+		checkLagStop(t,ctx,p,name,lag,statusClient,c,stopGo)
+	}
 }
 
 func checkCatchup(t *testing.T, h *history.History, owner string, run client.WorkflowRun, p migration.CatchUpParams) {

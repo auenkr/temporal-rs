@@ -21,6 +21,7 @@ use temporal_proto::temporal::{
 use temporal_workflow::{ActivityContext, Error, value};
 use tonic::Request;
 
+#[derive(Clone)]
 pub struct Catchup {
     pub frontend: Arc<dyn WorkflowService>,
     pub history: Arc<dyn HistoryService>,

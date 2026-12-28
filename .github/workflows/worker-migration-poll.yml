@@ -2,7 +2,7 @@ name: Worker migration catchup service polling
 on:
   workflow_call:
   push:
-    branches: [t3/system-worker-migration-poll, t3/system-worker-migration-dedicated, t3/system-worker-migration-metadata, t3/system-worker-target-cluster, t3/system-worker-target-refresh, t3/system-worker-catchup-reads]
+    branches: [t3/system-worker-migration-poll, t3/system-worker-migration-dedicated, t3/system-worker-migration-metadata, t3/system-worker-target-cluster, t3/system-worker-target-refresh, t3/system-worker-catchup-reads, t3/system-worker-catchup-stop]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           git -C ../go rev-parse HEAD | grep -x 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w cmd/evals/migration_{poll,dedicated,metadata,target,refresh,lag}_test.go
+          gofmt -w cmd/evals/migration_{poll,dedicated,metadata,target,refresh,lag,stop}_test.go
           git diff -- . > "$RESULTS/go.patch"
           gofmt scripts/migration-dedicated.go.inc > ../go/service/worker/migration/eval_routes.go
           cp ../go/service/worker/migration/eval_routes.go "$RESULTS/"
@@ -79,6 +79,7 @@ jobs:
           test "$(grep -c 'verified metadata ' "$RESULTS/executor.log")" = 16
           test "$(grep -c 'verified target ' "$RESULTS/executor.log")" = 28
           test "$(grep -c 'verified lag ' "$RESULTS/executor.log")" = 8
+          test "$(grep -c 'verified stop ' "$RESULTS/executor.log")" = 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
