@@ -1,0 +1,35 @@
+name: History deleted workflow error regression
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the original Evals archive and run negative controls in memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: bcdc4f25de7401f51ea2b667d652bc4021ea558e
+          RUN: '52192242689'
+          ARTIFACT: '18008723933'
+          DIGEST: d20e18d726c5446583300f2f33ff6d6b76a818630c146fcb12407fbc79920cb3
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$RUN" | jq -e '.head_sha == env.PRODUCER and .run_attempt == 1 and .conclusion == "success" and .path == ".github/workflows/evals.yml"'
+          gh api "$api/artifacts/$ARTIFACT" | jq -e '.workflow_run.id == (env.RUN|tonumber) and .workflow_run.head_sha == env.PRODUCER and .name == "evals" and .expired == false and .digest == ("sha256:" + env.DIGEST)'
+          gh api "$api/artifacts/$ARTIFACT/zip" > retained.zip
+          echo "$DIGEST  retained.zip" | sha256sum --check
+          unzip -q retained.zip 'history-peers/*' baseline.json rust_history.json -d retained
+          python3 evals/scripts/history-missing.py retained --regression
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: missing-workflow-regression
+          path: missing-regression.json
+          if-no-files-found: error
