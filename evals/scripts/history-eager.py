@@ -23,6 +23,12 @@ redirect = ["eager-cross-redirect", "eager-cross-redirect-denied"]
 cross.extend(redirect)
 expected.update({redirect[0]: 2, redirect[1]: 1})
 deployments = ["eager-pinned", "eager-auto"]
+partial = [name + "-partial" for name in deployments]
+rollout = [name + "-rollout" for name in deployments]
+replacements = [f'{name}-{direction}-replace' for name in deployments for direction in ('out', 'back')]
+rollout.extend(replacements)
+deployments.extend(partial)
+deployments.extend(rollout)
 expected.update({name: 2 for name in deployments})
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
@@ -37,20 +43,38 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
     assert [s['name'] for s in run['scenarios']] == list(expected)
     folder = results / 'history-peers' / side
+    current = side
+    pid = run['services']['history']['pid']
+    seen = {pid}
     for scenario in run['scenarios']:
         assert scenario['status'] == 'passed' and len(scenario['latencies_ms']) == 1
-        proof = json.loads((folder / scenario['name'] / 'history-baseline' / side / 'target.json').read_text())
-        assert proof['commit'] == run['commit'] and proof['listener']['address'] == '127.0.0.1:7234'
-        for service in ('frontend', 'history', 'matching', 'worker'):
-            assert proof['services'][service]['pid'] == run['services'][service]['pid']
-            assert proof['services'][service]['impl'] == (side if service == 'history' else 'go')
+        name = scenario['name']
+        for resumed in ([False, True] if name in replacements else [False]):
+            phase = name
+            if resumed:
+                phase += '-resumed'
+                current = side if name.endswith('-back-replace') else 'go'
+            proof = json.loads((folder / phase / 'history-baseline' / current / 'target.json').read_text())
+            assert proof['commit'] == run['commit'] and proof['listener']['address'] == '127.0.0.1:7234'
+            if resumed:
+                pid = proof['services']['history']['pid']
+                assert pid not in seen, proof
+                seen.add(pid)
+            for service in ('frontend', 'history', 'matching', 'worker'):
+                assert proof['services'][service]['pid'] == (pid if service == 'history' else run['services'][service]['pid'])
+                assert proof['services'][service]['impl'] == (current if service == 'history' else 'go')
+    assert current == side and len(seen) == 5
     requests, grants, starts, completions = [], [], [], []
     canceled_runs = []
     destinations, polls, rejected = {}, {}, {}
     followups = {}
+    workflow_counts = Counter()
+    replacement_runs = {}
     for line in (folder / 'calls.jsonl').read_text().splitlines():
         row = json.loads(line)
-        name = row['scenario']
+        name = row['scenario'].removesuffix('-resumed')
+        resumed = name != row['scenario']
+        assert not resumed or name in replacements, row
         assert name in expected and row['peer'] == '127.0.0.1:7234', row
         assert row['method'].startswith(prefix)
         method = row['method'][len(prefix):]
@@ -67,9 +91,17 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         assert row['code'] == 'OK' and not row['message'], row
         assert row['caller'] == ('matching' if method == 'RecordActivityTaskStarted' else 'frontend'), row
         if name in deployments:
-            assert row["deployment"] == name and row["version"] == "blue", row
+            if name in replacements:
+                assert resumed == bool(workflow_counts[name]), row
+                if not resumed:
+                    assert method == 'RespondWorkflowTaskCompleted' and not row['requests'] and row['run'], row
+                    replacement_runs[name] = row['run']
+                assert row['run'] == replacement_runs[name], row
+            build = "green" if name in rollout and name.startswith('eager-auto') and workflow_counts[name] else "blue"
+            assert row["deployment"] == name and row["version"] == build, row
             if method == "RespondWorkflowTaskCompleted":
-                assert row["behavior"] == ("Pinned" if name == "eager-pinned" else "AutoUpgrade"), row
+                workflow_counts[name] += 1
+                assert row["behavior"] == ("Pinned" if name.startswith("eager-pinned") else "AutoUpgrade"), row
                 if row["requests"]:
                     assert [a["id"] for a in row["grants"] or []] == ["inline"], row
             else:
@@ -97,7 +129,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 assert name not in followups, row
                 followups[name] = row['run']
             for item in scheduled:
-                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and item['id'] == 'queued')), row
+                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and name not in partial and item['id'] == 'queued')), row
                 requests.append((name, row['run'], item['id']))
             for grant in row['grants'] or []:
                 assert grant['run'] == row['run'] and grant['id'] in [a['id'] for a in scheduled], row
@@ -139,4 +171,8 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     for mode in ("mixed", 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
     assert logs.count('eager grant control denied destination-denied-') == 1
+    for name in rollout:
+        assert workflow_counts[name] == 3, workflow_counts
+    for name in partial:
+        assert logs.count('eager partial deployment grant ' + name) == 1, name
     print(side, "verified", len(grants), "inline grants,", len(starts), "fallback starts,", len(completions), "completions, two cancellations and two legacy cross-queue rejections")
