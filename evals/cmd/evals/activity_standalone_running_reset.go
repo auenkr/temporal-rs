@@ -12,6 +12,7 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	tokens "go.temporal.io/server/api/token/v1"
 	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common/payload"
@@ -225,18 +226,37 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		if err != nil {
 			return err
 		}
+		observe := func(stage string) error {
+			observed, err := standaloneRows(ctx, "global_active", run)
+			if err != nil {
+				return fmt.Errorf("%s snapshot: %w", stage, err)
+			}
+			reportResetRows(stage, rows, observed)
+			return nil
+		}
 		if terminating {
 			if _, err := client.TerminateActivityExecution(ctx, termination); err != nil {
 				return fmt.Errorf("termination replay: %w", err)
+			}
+			if err := observe("same-ID"); err != nil {
+				return err
 			}
 			distinct := proto.Clone(termination).(*wf.TerminateActivityExecutionRequest)
 			distinct.RequestId = uuid.NewString()
 			if _, err := client.TerminateActivityExecution(ctx, distinct); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 				return fmt.Errorf("distinct termination: %v", err)
 			}
+			if err := observe("distinct-ID"); err != nil {
+				return err
+			}
 		}
 		if err := respond(); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 			return fmt.Errorf("terminal token replay: %v", err)
+		}
+		if terminating {
+			if err := observe("stale-completion"); err != nil {
+				return err
+			}
 		}
 		if err := quietRetry(ctx, client, poll, req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second); err != nil {
 			return err
@@ -245,8 +265,12 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 			return err
 		}
 		after, err := standaloneRows(ctx, "global_active", run)
-		if err != nil || rows != after {
-			return fmt.Errorf("completed reset mutated: %v", err)
+		if err != nil {
+			return fmt.Errorf("completed reset snapshot: %w", err)
+		}
+		if rows != after {
+			reportResetRows("after-poll-and-describe", rows, after)
+			return fmt.Errorf("completed reset mutated: %s", outcome)
 		}
 		fmt.Printf("pending reset outcome=%s checkpoint=%s no duplicate through %s\n", outcome, checkpoint, time.Now())
 		return nil
@@ -345,4 +369,44 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	}
 	fmt.Printf("running reset clear=%t dispatch=%s no duplicate through %s\n", clear, dispatch, time.Now())
 	return nil
+}
+
+// Compare each stage to the original terminal snapshot without rebasing the final gate.
+func reportResetRows(stage, before, after string) {
+	fmt.Printf("reset rows stage=%s unchanged=%t\n", stage, before == after)
+	if before == after {
+		return
+	}
+	parse := func(rows string) map[string][2]string {
+		nodes := make(map[string][2]string)
+		for _, line := range strings.Split(strings.TrimSpace(rows), "\n") {
+			fields := strings.Split(line, "|")
+			if len(fields) == 3 {
+				nodes[fields[0]] = [2]string{fields[1], fields[2]}
+			}
+		}
+		return nodes
+	}
+	old, current := parse(before), parse(after)
+	for key, previous := range old {
+		next, found := current[key]
+		delete(current, key)
+		if found && previous == next {
+			continue
+		}
+		path, _ := hex.DecodeString(key)
+		fmt.Printf("reset stage=%s path=%q present=%t metadataChanged=%t dataChanged=%t\n", stage, path, found, previous[0] != next[0], previous[1] != next[1])
+		if found && previous[0] != next[0] {
+			for index, encoded := range []string{previous[0], next[0]} {
+				var metadata persistence.ChasmNodeMetadata
+				data, err := hex.DecodeString(encoded)
+				if err == nil && proto.Unmarshal(data, &metadata) == nil {
+					fmt.Printf("reset stage=%s path=%q metadata[%d]=%v\n", stage, path, index, &metadata)
+				}
+			}
+		}
+	}
+	for key := range current {
+		fmt.Printf("reset stage=%s added pathHex=%s\n", stage, key)
+	}
 }

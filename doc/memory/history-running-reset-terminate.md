@@ -17,3 +17,14 @@ and no early replacement. After termination check same-ID success, distinct-ID
 NotFound, stale worker completion NotFound, unchanged CHASM rows and no pickup
 for the retry interval plus five seconds. This bounds the observation to the
 initial eager attempt and this window.
+
+## Initial Actions evidence
+
+Run `52283114515` at `3fbf30eed` failed Go→Go clear `161687967860` and
+retain `161687967972`. Clear reached terminal Describe with count two and
+details present. The final raw CHASM comparison differed with no SQL error.
+Its baseline precedes same-ID termination replay. The older predecessor
+reuse comparison takes its raw snapshot after replay. Neither establishes
+which operation changed these rows. Keep the original baseline and compare
+metadata and data separately after replay, distinct termination, stale
+completion and the quiet window. No Rust divergence established yet.
