@@ -132,8 +132,12 @@ impl Generator {
                                 task.workflow_key.run_id,
                                 now.timestamp_nanos_opt().unwrap_or_default(),
                                 requested.timestamp_nanos_opt().unwrap_or_default(),
-                                self.min_scheduled_time.timestamp_nanos_opt().unwrap_or_default(),
-                                task.visibility_time.timestamp_nanos_opt().unwrap_or_default(),
+                                self.min_scheduled_time
+                                    .timestamp_nanos_opt()
+                                    .unwrap_or_default(),
+                                task.visibility_time
+                                    .timestamp_nanos_opt()
+                                    .unwrap_or_default(),
                                 task.task_id,
                             );
                         }

@@ -364,7 +364,7 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 	if _, err := client.RespondActivityTaskFailed(ctx, yield); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+req.ActivityId {
 		return fmt.Errorf("old token after reset: %v", err)
 	}
-	window := time.Until(ack.Add(req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second))
+	window := time.Until(ack.Add(req.RetryPolicy.InitialInterval.AsDuration() + 5*time.Second))
 	if timeout {
 		window = 5 * time.Second
 	}

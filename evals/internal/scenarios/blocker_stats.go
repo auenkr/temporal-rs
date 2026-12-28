@@ -13,7 +13,7 @@ type blockerRead struct{}
 type blockerStats struct{}
 
 func (blockerStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
-func (blockerStats) HandleConn(context.Context, stats.ConnStats)                      {}
+func (blockerStats) HandleConn(context.Context, stats.ConnStats)                       {}
 func (blockerStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
 
 // A stats End records one gRPC attempt inside the SDK's history iterator.

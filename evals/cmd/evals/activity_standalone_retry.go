@@ -227,7 +227,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		update = &wf.UpdateActivityExecutionOptionsRequest{
 			Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(),
 			ActivityOptions: &activitypb.ActivityOptions{TaskQueue: &taskqueue.TaskQueue{Name: uuid.NewString()}, Priority: &common.Priority{PriorityKey: 2}},
-			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name", "priority.priority_key"}},
+			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name", "priority.priority_key"}},
 		}
 		var err error
 		applied, err = client.UpdateActivityExecutionOptions(ctx, update)

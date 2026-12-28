@@ -17,8 +17,8 @@ import (
 
 type proof struct {
 	Scenario, Run, Activity, Route string
-	Scheduled, Started, Completed int64
-	Next, Version                 int64
+	Scheduled, Started, Completed  int64
+	Next, Version                  int64
 }
 
 func require(ok bool, p proof, detail string) {

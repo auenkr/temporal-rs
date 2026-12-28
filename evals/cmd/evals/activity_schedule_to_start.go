@@ -41,7 +41,7 @@ func standaloneScheduleToStart(ctx context.Context, cell *restoreCluster) error 
 		ActivityType: &common.ActivityType{Name: "unclaimed"}, TaskQueue: queue,
 		ScheduleToStartTimeout: durationpb.New(window), ScheduleToCloseTimeout: durationpb.New(2 * time.Minute),
 		StartToCloseTimeout: durationpb.New(time.Minute),
-		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
+		RetryPolicy:         &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
 	}
 	var start *wf.StartActivityExecutionResponse
 	if err := awaitRestore(ctx, "scheduled without a poller", func(call context.Context) error {

@@ -459,8 +459,10 @@ impl WorkflowApi {
             lease.release()?;
             return Err(Error::invalid_argument(failure.message()));
         }
-        let mut response = api::RespondWorkflowTaskCompletedResponse::default();
-        response.activity_tasks = activity_tasks;
+        let mut response = api::RespondWorkflowTaskCompletedResponse {
+            activity_tasks,
+            ..Default::default()
+        };
         if completed.is_none() {
             // The events of a speculative task are gone, so the worker has to forget them.
             response.reset_history_event_id = state
