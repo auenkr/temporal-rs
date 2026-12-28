@@ -38,6 +38,8 @@ pub async fn delete_namespace(
     let options = ChildOptions {
         workflow_id: format!("{RECLAIM_WORKFLOW}/{}", input.namespace),
         parent_close_policy: ParentClosePolicy::Abandon,
+        // Match the pinned Go reclamation child command (deletenamespace/workflow.go).
+        #[allow(deprecated)]
         id_reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
         retry_policy: Some(RetryPolicy {
             initial_interval: Some(to_proto_duration(Duration::from_secs(60))),
