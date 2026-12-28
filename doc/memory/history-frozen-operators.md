@@ -26,3 +26,20 @@ Describe and one activity_execution helper for Describe and mutate_standalone.
 The latter preserves active ownership checks and maps a missing lease to the
 CHASM activity error after deletion. Terminate remains a separate stub in
 this revision. These are focused comparisons, outside the strict 79 methods.
+
+## Reset and early resume on the promotion branch
+
+[Actions 52235797904](https://github.com/auenkr/temporal-rs/actions/runs/52235797904)
+passed all 15 jobs at `65cda14ce`. The runtime and eval fixtures match
+`1fb87fa38`. Only the two workflows changed. The operator caller now requests
+reset and early resume in a separate matrix, with each of Go and Rust as
+both initial and replacement owner. The original four paused-options cases
+and the Poll, Delete and stale-token reuse comparisons also passed.
+
+All four reset jobs required one reset dispatch, a fresh start and no duplicate
+through the original deadline window. All four early jobs required the original
+schedule, stamp 4, exhaustion and stale-token and duplicate-poll rejection.
+The workflow checks the ownership marker for each pair. The default cancellation,
+exhaustion, heartbeat and pickup matrices retain their selectors. No separate
+reset or early workflow was dispatched. This run did not exercise passive
+promotion, pickup expiration or heartbeat renewal.
