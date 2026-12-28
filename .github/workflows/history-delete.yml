@@ -197,6 +197,23 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Verify standalone Nexus Describe across History replacement
+        if: inputs.scenario == 'nexus_cancel_swap'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for pair in go:go rust:go rust:rust go:rust; do
+            trace=results/rust.trace
+            if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            test "$(grep -Ec "^Nexus cancel swap ${pair%:*}->${pair#*:} pid=[0-9]+->[0-9]+ db=3->5->6->7 transitions=2->4->5->6 attempts=1 canceled$" "$trace")" = 1
+          done
+          for side in go rust; do
+            pairs=1
+            if [[ $side == rust ]]; then pairs=3; fi
+            for flag in true false; do
+              test "$(grep -c "^Nexus future epoch=$flag response=false " results/$side.trace)" = "$pairs"
+              test "$(grep -c "^Nexus Describe wake matched explicit=$flag " results/$side.trace)" = "$((2*pairs))"
+            done
+          done
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
         run: |
