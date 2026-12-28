@@ -2,7 +2,7 @@ name: Lost eager workflow activity grant
 on:
   push:
     branches: [wip/m2-eager-failure-loss]
-    paths: ['.github/workflows/history-eager-lost.yml']
+    paths: ['.github/workflows/history-eager-lost.yml', 'evals/internal/scenarios/history_eager_lost.go']
   workflow_dispatch:
     inputs:
       scenario:
