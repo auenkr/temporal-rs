@@ -210,9 +210,10 @@ func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.H
 		return fmt.Errorf("replay: %v %v", replay, err)
 	}
 	again, after, err := read()
-	if err != nil || after.next != row.next || !proto.Equal(again, ai) || !proto.Equal(after.info, row.info) {
+	fmt.Printf("activity replay=%s versions=%d/%d transitions=%d/%d activityEqual=%t next=%d/%d\n", mode, row.version, after.version, row.info.GetStateTransitionCount(), after.info.GetStateTransitionCount(), proto.Equal(again, ai), row.next, after.next)
+	if err != nil || after.next != row.next || after.version != row.version+1 || after.info.GetStateTransitionCount() != row.info.GetStateTransitionCount()+1 || !proto.Equal(again, ai) || !proto.Equal(after.info.GetVersioningInfo(), row.info.GetVersioningInfo()) {
 		return fmt.Errorf("replay mutated state: %v %v", again, err)
 	}
-	fmt.Printf("activity routing=%s worker=%s deployment=routing.blue replay=unchanged versions=%d/%d\n", mode, ai.StartedIdentity, row.version, after.version)
+	fmt.Printf("activity routing=%s worker=%s deployment=routing.blue replay=original-start versions=%d/%d\n", mode, ai.StartedIdentity, row.version, after.version)
 	return nil
 }

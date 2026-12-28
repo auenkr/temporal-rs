@@ -347,10 +347,9 @@ impl WorkflowApi {
                 .clone(),
             ..Default::default()
         };
-        if !duplicate {
-            lease = persist_active(lease, shard.as_ref()).await?;
-        }
-        lease.release()?;
+        // Go commits the workflow update even on a same-request replay. The
+        // activity itself retains its original clock, routing and start time.
+        persist_active(lease, shard.as_ref()).await?.release()?;
         Ok(response)
     }
 
