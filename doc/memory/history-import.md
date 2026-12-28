@@ -687,3 +687,34 @@ log marker refers to the transferred shard. In the interrupted case the read
 is warm after retry on the survivor. These are direct History clients with
 explicit routing, no automatic Frontend retry, network partition or split
 brain. The gate proves overlapping RPCs, not simultaneous critical sections.
+
+## Takeover before rollback of a disconnected import
+
+`wip/m2-import-lock-takeover` extends b601dc86d. The handler crash fixture now
+uses a sequence visible across transactions to release the AFTER INSERT gate.
+After SIGKILL of History, its PostgreSQL transaction still holds the marker.
+Start replacement History while the original statement remains paused.
+Actions 52125567517 at 39c5fe4ea showed that all pairs block during startup
+on `SELECT range_id FROM shards WHERE shard_id = $1 FOR UPDATE`.
+
+Actions 52127892196 at c54ed489a2d6aeed25b055efdab8a3be68e347a8 requires
+that precise transaction ID wait. `pg_blocking_pids` identifies the original
+marker holder as blocker. The same waiter must still be blocked after checking
+zero execution rows, zero current owners and the four unchanged staged nodes.
+
+| History replacement | Job | Original backend | Waiting backend | New History PID |
+| --- | --- | --- | --- | --- |
+| Go to Go | 161187615659 | 790 | 972 | 6336 |
+| Go to Rust | 161187615649 | 1006 | 1181 | 7153 |
+| Rust to Go | 161187615630 | 809 | 989 | 6367 |
+| Rust to Rust | 161187615342 | 834 | 1025 | 6492 |
+
+The trigger returns normally on release. PostgreSQL detects the disconnected
+client and rolls back without backend cancellation or termination. Before
+submitting the replacement RPC, the fixture verifies backend and marker
+absence, unchanged token, zero execution and current rows, and identical staged
+history. All pairs committed once and passed cold duplicate rejection, exact
+raw nodes `[1 3 4 5]`, lost replies, interrupted staging and the full import
+suite. The gate keeps its 120-second failure bound. This measures overlapping
+shard acquisition on PostgreSQL 17.5. It does not measure disconnect detection
+while a statement sleeps indefinitely or two simultaneous commit RPCs.
