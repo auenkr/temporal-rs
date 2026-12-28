@@ -34,6 +34,8 @@ jobs:
           cp "$DEPLOY_DIR/deployment-parent.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestParentCommands$' ./service/worker/workerdeployment
+          mkdir "$DEPLOY_DIR/version"
+          DEPLOY_DIR="$DEPLOY_DIR/version" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run "^TestVersionCommands$" ./service/worker/workerdeployment
       - name: Rust command comparison and cold replay
         working-directory: rust
         run: |
@@ -41,10 +43,12 @@ jobs:
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/creation.rs
           git diff -- crates > "$DEPLOY_DIR/format.patch"
           cp crates/temporal-worker/tests/{fixtures/,}deployment_parent.rs
+          cp crates/temporal-worker/tests/{fixtures/,}deployment_version.rs
           # Expose the real pre-send reservation step only inside this disposable checkout.
           sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
           sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
           cargo test --locked -p temporal-worker --test deployment_parent -- --ignored --nocapture --test-threads=1
+          DEPLOY_DIR="$DEPLOY_DIR/version" cargo test --locked -p temporal-worker --test deployment_version -- --ignored --nocapture
       - name: Workflow runtime regression tests and lint
         working-directory: rust
         run: |

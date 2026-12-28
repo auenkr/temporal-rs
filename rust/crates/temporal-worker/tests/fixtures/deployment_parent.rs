@@ -43,12 +43,24 @@ fn parent_registry(get: fn() -> i64) -> temporal_workflow::Registry {
     r
 }
 
-#[tokio::test]
-#[ignore = "requires pinned deployment markers"]
-async fn pinned_parent() {
+macro_rules! scenario {
+    ($name:ident) => {
+        #[tokio::test]
+        #[ignore = "requires pinned deployment markers"]
+        async fn $name() {
+            compare_parent(stringify!($name)).await;
+        }
+    };
+}
+scenario!(create);
+scenario!(failed);
+scenario!(duplicate);
+scenario!(summary);
+scenario!(force);
+
+async fn compare_parent(case: &str) {
     let root = std::env::var_os("DEPLOY_DIR").unwrap();
     let dir = Path::new(&root);
-    for case in ["create", "failed", "duplicate", "summary", "force"] {
         let hist: History = load(dir, &format!("{case}.pb"));
         let exec = WorkflowExecution {
             workflow_id: "execution-fixture".into(),
@@ -94,13 +106,18 @@ async fn pinned_parent() {
             for (x, y) in reply.messages.iter().zip(&expected.messages) {
                 assert_eq!(x.id, y.id);
                 assert_eq!(x.protocol_instance_id, y.protocol_instance_id);
-                if x.id == "u/complete" && case == "failed" {
-                    compare_failure(
-                        x.body.as_ref().unwrap().value.as_ref(),
-                        y.body.as_ref().unwrap().value.as_ref(),
-                    );
-                } else {
-                    assert_eq!(x.body, y.body);
+                use temporal_proto::temporal::api::update::v1::{Acceptance, Response};
+                assert_eq!(x.sequencing_id, y.sequencing_id);
+                let x_body = x.body.as_ref().unwrap();
+                let y_body = y.body.as_ref().unwrap();
+                assert_eq!(x_body.type_url, y_body.type_url);
+                let a = &x_body.value[..];
+                let b = &y_body.value[..];
+                match x.id.as_str() {
+                    "u/accept" => assert_eq!(Acceptance::decode(a).unwrap(), Acceptance::decode(b).unwrap()),
+                    "u/complete" if case == "failed" => compare_failure(a, b),
+                    "u/complete" => assert_eq!(Response::decode(a).unwrap(), Response::decode(b).unwrap()),
+                    _ => panic!("unexpected update message"),
                 }
             }
             assert_eq!(reply.commands.len(), expected.commands.len());
@@ -132,7 +149,6 @@ async fn pinned_parent() {
                 }
             }
         }
-    }
 }
 
 // Go places the new change first and iterates a map for the preceding changes.
