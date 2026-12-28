@@ -90,16 +90,20 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			must(p.cli.CancelWorkflow(wait, run.GetID(), run.GetRunID()))
 		case "stop", "crash":
 			oldPID := c.PIDs()["worker"]
-			if mode=="crash" {
-				before=calls()
-				if p.kind==cluster.Go {killGo()} else {must(c.CrashService("worker"))}
-				waitCrashRetry(t,wait,p,run)
+			if mode == "crash" {
+				before = calls()
+				if p.kind == cluster.Go {
+					killGo()
+				} else {
+					must(c.CrashService("worker"))
+				}
+				waitCrashRetry(t, wait, p, run)
 			} else if p.kind == cluster.Go {
 				stopGo()
 			} else {
 				must(c.StopService("worker"))
 			}
-			if mode=="stop" {
+			if mode == "stop" {
 				// The Go SDK can return before the canceled attempt leaves its sleep.
 				time.Sleep(1500 * time.Millisecond)
 				before = calls()
@@ -110,10 +114,12 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			l.mu.Lock()
 			l.mode = "resumed"
-			if mode=="crash" {l.mode="recovered"}
+			if mode == "crash" {
+				l.mode = "recovered"
+			}
 			l.mu.Unlock()
-			if p.kind==cluster.Go && mode=="stop" {
-				owner,killGo=crashPoller(t,ctx,ns,port)
+			if p.kind == cluster.Go && mode == "stop" {
+				owner, killGo = crashPoller(t, ctx, ns, port)
 			} else if p.kind == cluster.Go {
 				owner += "-replacement"
 				w := worker.New(p.cli, p.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
@@ -175,9 +181,11 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
 				attempt := int32(1)
-				if mode=="crash" {
-					attempt=2
-					if a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType()!=enums.TIMEOUT_TYPE_HEARTBEAT {t.Fatalf("wrong crash cause %v",a)}
+				if mode == "crash" {
+					attempt = 2
+					if a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_HEARTBEAT {
+						t.Fatalf("wrong crash cause %v", a)
+					}
 				}
 				if mode == "stop" {
 					attempt = 2
@@ -253,11 +261,13 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				t.Fatalf("unexpected replacement reads %v", got)
 			}
 			got = before
-			p.owner=owner
+			p.owner = owner
 		}
-		if mode=="crash" {
-			if owner==p.owner||!slices.Equal(got,append(before,"lag-source",mode,mode)) {t.Fatalf("wrong crash owner or stale snapshot %s %v",owner,got)}
-			got=before
+		if mode == "crash" {
+			if owner == p.owner || !slices.Equal(got, append(before, "lag-source", mode, mode)) {
+				t.Fatalf("wrong crash owner or stale snapshot %s %v", owner, got)
+			}
+			got = before
 		}
 		if mode != "sharded-ready" && len(got) != 3 {
 			t.Fatalf("unexpected reads around interruption %v", got)
@@ -270,8 +280,8 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				t.Fatalf("unexpected read %v", got)
 			}
 		}
-		if mode=="crash" {
-			t.Logf("verified crash victim=%s replacement=%s run=%s reads=%v",p.owner,owner,run.GetRunID(),calls())
+		if mode == "crash" {
+			t.Logf("verified crash victim=%s replacement=%s run=%s reads=%v", p.owner, owner, run.GetRunID(), calls())
 		} else {
 			t.Logf("verified stop owner=%s mode=%s run=%s reads=%v", owner, mode, run.GetRunID(), calls())
 		}
