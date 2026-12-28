@@ -40,3 +40,15 @@ Select queued=true in history-validity-delivery.yml for these three
 sequences. The default keeps the single replacement after lost pickup.
 Replay may enqueue more than one Matching copy. It must not rewrite
 the durable retry deadline or the activity root.
+
+## Rust-origin queued takeover
+
+Actions `52160726008` at `9eb8524c7d11db62228af0557f45594399eba389` passed all three cases on `wip/m5-rust-queued-takeover`. The two Rust-origin cases start with Rust History and Go standby before eager attempt 1. They use the corrected dispatch from `438d4bb84` without further production changes. The control uses Go `6f1263af4e13f70502187053004d4680d582e043` throughout. Go Frontend and Matching remain running while History is replaced before polling and again after committing stamp 2.
+
+| History owners | Job | Attempt 2 dispatch before and after first swap (UTC, Dec 27 2026) | Time between starts |
+| --- | --- | --- | --- |
+| Go → Go → Go | 161292776533 | 19:42:30.225554216 | 17.005720890 s |
+| Rust → Go → Rust | 161292776189 | 19:44:03.276569181 | 17.009014075 s |
+| Rust → Rust → Go | 161292776376 | 19:46:05.894247135 | 17.005096934 s |
+
+Each deadline equaled the stored completion time plus one second and matched the logical dispatch timestamp exactly. Each replacement preserved the CHASM rows and version 3, root and Matching transition 2. Matching had one stamp-2 entry before replacement and two afterward with identical references. Pickup preserved the deadline and moved version 3 → 4. The lost response produced same-ID Unavailable and two fresh obsolete requests in every job. One real poll returned attempt 3 after StartToClose and the two-second persisted retry interval. Neither pickup preceded its deadline. Version 6 → 7 completion with the returned token produced one successful Outcome. Both duplicate variants returned typed NotFound without further writes. These observations cover the single-partition worker fixture above. Replay count and exact elapsed time are observations, not guarantees.

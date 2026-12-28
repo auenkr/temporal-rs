@@ -2,6 +2,10 @@ name: Matching delivery after lost pickup
 on:
   workflow_dispatch:
     inputs:
+      queued_rust_origin:
+        description: Run both Rust-origin queued sequences and the Go control
+        type: boolean
+        default: false
       queued:
         description: Replace History before polling and again after committed pickup
         type: boolean
@@ -11,7 +15,7 @@ permissions:
   actions: read
 jobs:
   control:
-    if: ${{ !inputs.queued }}
+    if: ${{ !inputs.queued && !inputs.queued_rust_origin }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
@@ -21,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: ${{ fromJSON(inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
+        direction: ${{ fromJSON(inputs.queued_rust_origin && '["queued-go","queued-source-go","queued-source-rust"]' || inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
