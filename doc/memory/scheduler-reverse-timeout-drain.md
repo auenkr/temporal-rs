@@ -313,3 +313,46 @@ the outage, retaining the 25s initial retry interval and all assertions.
 ### M2 integrated overdue takeover
 
 [Actions 52352788089](https://github.com/auenkr/temporal-rs/actions/runs/52352788089) passed at 16ab45feb with scheduler_backoff_overdue, scheduler_backoff_handback, scheduler_callback_fault and scheduler_retry_blocker enabled. Go→Rust (161924496475), Rust→Go (161924496547), Rust→Rust (161924496029) and their three Go controls stopped before the deadline and launched at least one second after it. Each verified pending state offline, successful delivery on attempt two after launch, the exact result and two ordered starts. This short outage leaves the longer watcher disruption described above unresolved.
+
+## Long-outage diagnosis with the original 30s assertion
+
+[Actions 52173604025](https://github.com/auenkr/temporal-rs/actions/runs/52173604025)
+at `2f047f81fc3671fdc37d234dd7c665e653369229` on `wip/m2-scheduler-watcher-diagnosis`
+reproduced the timing failure from 52168288410. **All three jobs failed.**
+The opt-in diagnostic lives on the source branch based on `8ed50e81b`.
+To reproduce there, add `scheduler_long_outage: true`
+to the overdue configuration. Stop immediately after observing pending state,
+launch five seconds after the original due time, keep the 25s jittered initial
+interval and the 30s deferred-start assertion. A missed assertion remains a
+failure even if a subsequent diagnostic observation sees recovery. Run the
+mixed fixture even after a failed baseline. M2 retains the evidence only.
+The integrated short-outage gate remains unchanged.
+
+Pinned Go `6f1263af4` uses a 65s heartbeat timeout and 1s initial retry
+interval for the V1 long poll in `go/service/worker/scheduler/workflow.go`.
+The original Worker logs showed loss of History and a heartbeat RPC deadline.
+The reproduction captured PostgreSQL activity event 19 (WatchWorkflow) on
+attempt one while offline. In **every** lane its next started event recorded
+attempt two with `activity Heartbeat timeout`. It started 66.0–67.1s after
+the persisted heartbeat. The second target followed 15–21ms later. The
+earlier event 8 watches the blocker and is a separate activity.
+
+| Job | History | Last heartbeat | First drain logged | Watcher retry | Target two | 30s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 161334213612 | Go → Go | 21:38:15.649 | 21:38:53.035 | 21:39:22.652 | 21:39:22.669 | pass |
+| 161334213612 | Rust → Go | 21:40:40.190 | 21:41:15.562 | 21:41:47.192 | 21:41:47.209 | fail |
+| 161334213895 | Go → Go | 21:37:57.997 | 21:38:36.695 | 21:39:04.998 | 21:39:05.015 | pass |
+| 161334213895 | Go → Rust | 21:40:22.583 | 21:40:58.453 | 21:41:29.129 | 21:41:29.150 | fail |
+| 161334214029 | Go → Go | 21:38:12.063 | 21:38:45.936 | 21:39:19.065 | 21:39:19.081 | fail |
+| 161334214029 | Rust → Rust | 21:40:36.753 | 21:41:12.300 | 21:41:42.758 | 21:41:42.778 | fail |
+
+UTC December 27, 2026. The test starts its 30s clock after draining target
+one. Earlier completion leaves more of the independent heartbeat interval
+outstanding. The failing Go control waited about 33.1s, longer than any mixed
+lane. Both Rust receivers had already recorded the heartbeat timeout and
+queued attempt two at the cutoff. The failing Go receivers were still on
+attempt one. All six recovered the internal callback on attempt two, retained
+the exact result, and eventually completed precisely two ordered targets.
+This sample shows a shared timing boundary and no distinct Rust failure
+mechanism. It does not establish identical latency distributions or a passing
+long-outage gate. Keep this diagnostic separate from required green checks.
