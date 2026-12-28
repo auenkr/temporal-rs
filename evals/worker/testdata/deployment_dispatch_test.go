@@ -20,8 +20,10 @@ import (
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
 	query "go.temporal.io/api/query/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	deploy "go.temporal.io/server/api/deployment/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	internal "go.temporal.io/server/api/taskqueue/v1"
@@ -270,7 +272,7 @@ func TestDeploymentDispatch(t *testing.T) {
 				must(err)
 			}
 			checkBacklog(t, ctx, queues, nsID, phase)
-			labels := []string{"describe", "discovery", "missing", "empty", "present", "rate", "broken"}
+			labels := []string{"describe", "discovery", "missing", "empty", "present", "rate", "broken", "broken-check"}
 			if phase == 1 {
 				labels = append(labels, "reassigned")
 			}
@@ -278,6 +280,8 @@ func TestDeploymentDispatch(t *testing.T) {
 				activity := "IsVersionMissingTaskQueues"
 				previous, next := "probe.build", "probe."+label
 				switch label {
+				case "broken-check":
+					next = "probe.broken"
 				case "rate":
 					previous, next = "probe.rate", "probe.present"
 					if phase == 0 {
@@ -307,11 +311,20 @@ func TestDeploymentDispatch(t *testing.T) {
 					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: "probe.build"}
 					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{}
 				}
-				if label == "broken" {
-					activity = "DescribeVersionFromWorkerDeployment"
-					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: next}
+				var expectedError error
+				if label == "broken" || label == "broken-check" {
 					_, err := selected.WorkflowService().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{Namespace: target, Version: next})
 					require.ErrorContains(t, err, "controller probe failure")
+					var queryFailed *serviceerror.QueryFailed
+					require.ErrorAs(t, err, &queryFailed)
+					if label == "broken" {
+						activity = "DescribeVersionFromWorkerDeployment"
+						input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: next}
+						expectedError = queryFailed
+					} else {
+						expectedError = wd.DescribeFailureForEval(next, queryFailed)
+						require.IsType(t, &serviceerror.FailedPrecondition{}, expectedError)
+					}
 				} else if label == "discovery" {
 					activity = "DescribeVersionFromWorkerDeployment"
 					version := "probe" + []string{".", ":"}[phase] + build
@@ -323,6 +336,13 @@ func TestDeploymentDispatch(t *testing.T) {
 					require.Len(t, groups, 1)
 					require.Equal(t, []string{"fixture"}, groups["primary"].GetRegionIds())
 					require.Equal(t, []enums.TaskQueueType{1, 2}, groups["primary"].GetTaskQueueTypes())
+					provider, scaler := groups["primary"].GetProvider(), groups["primary"].GetScaler()
+					require.Equal(t, "fixture-provider", provider.GetType())
+					require.Equal(t, "fixture-scaler", scaler.GetType())
+					low, high := []byte{1, 2, 3}, []byte{255, 0, 128}
+					require.True(t, proto.Equal(&common.Payload{Metadata: map[string][]byte{"tag": low}, Data: high}, provider.GetDetails()), "provider %v", provider)
+					require.True(t, proto.Equal(&common.Payload{Metadata: map[string][]byte{"tag": high}, Data: low}, scaler.GetDetails()), "scaler %v", scaler)
+					t.Logf("Go controller phase=%d provider=%v scaler=%v", phase, provider, scaler)
 					require.Len(t, queues, 3)
 					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{TaskQueueInfos: queues}
 					t.Logf("Go version discovery phase=%d version=%s queues=%v", phase, version, queues)
@@ -372,8 +392,13 @@ func TestDeploymentDispatch(t *testing.T) {
 						events = append(events, "done")
 					}
 					if attr := event.GetActivityTaskFailedEventAttributes(); attr != nil {
-						require.Equal(t, "broken", label)
-						require.Contains(t, attr.GetFailure().GetMessage(), "controller probe failure")
+						require.Error(t, expectedError)
+						expected := temporal.GetDefaultFailureConverter().ErrorToFailure(expectedError)
+						actual := attr.GetFailure()
+						require.Equal(t, expected.GetMessage(), actual.GetMessage())
+						require.NotEmpty(t, expected.GetApplicationFailureInfo().GetType())
+						require.Equal(t, expected.GetApplicationFailureInfo().GetType(), actual.GetApplicationFailureInfo().GetType())
+						require.Equal(t, expected.GetApplicationFailureInfo().GetNonRetryable(), actual.GetApplicationFailureInfo().GetNonRetryable())
 						events = append(events, "failed")
 					}
 					if event.GetWorkflowExecutionFailedEventAttributes() != nil {
@@ -384,9 +409,9 @@ func TestDeploymentDispatch(t *testing.T) {
 						events = append(events, "closed")
 					}
 				}
-				if label == "broken" {
+				if expectedError != nil {
 					require.Equal(t, []string{activity, "started", "failed", "failed workflow"}, events)
-					t.Logf("verified controller failure phase=%d owner=%s", phase, identity)
+					t.Logf("verified controller failure phase=%d owner=%s activity=%s error=%T", phase, identity, activity, expectedError)
 					continue
 				}
 				require.Equal(t, []string{activity, "started", "done", "closed"}, events)

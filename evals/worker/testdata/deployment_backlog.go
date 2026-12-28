@@ -11,6 +11,10 @@ import (
 )
 
 // Compiled into the pinned Go package only in the disposable Actions checkout.
+func DescribeFailureForEval(version string, err error) error {
+	return describeVersionFailedPrecondition(version, err)
+}
+
 func MissingQueuesForEval(ctx context.Context, client matching.MatchingServiceClient, name, id string, previous, next *deployment.WorkerDeploymentVersionInfo) (bool, error) {
 	reader := &ClientImpl{matchingClient: client, logger: log.NewNoopLogger()}
 	ns := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: name, Id: id}, nil, "active")

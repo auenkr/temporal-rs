@@ -1,5 +1,6 @@
 // Injected only in the Actions checkout. Only the read provider uses Matching.
 use std::sync::Arc;
+use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentVersionInfo;
 use temporal_proto::temporal::server::api::deployment::v1::{
     StartWorkerDeploymentRequest, StartWorkerDeploymentVersionRequest,
@@ -72,6 +73,14 @@ impl MockDeploymentStarts for Mock {
 
 struct Reads(Mock, VersionDiscovery);
 
+fn payload(tag: &[u8], data: &[u8]) -> Payload {
+    Payload {
+        metadata: [("tag".into(), tag.to_vec())].into(),
+        data: data.to_vec(),
+        ..Default::default()
+    }
+}
+
 #[async_trait::async_trait]
 impl VersionReader for Reads {
     async fn describe_version(
@@ -96,7 +105,18 @@ impl VersionReader for Reads {
                 configured
                     && config.scaling_groups.len() == 1
                     && config.scaling_groups.get("primary").is_some_and(|group| {
-                        group.task_queue_types == [1, 2] && group.region_ids == ["fixture"]
+                        let low = &[1, 2, 3];
+                        let high = &[255, 0, 128];
+                        group.task_queue_types == [1, 2]
+                            && group.region_ids == ["fixture"]
+                            && group.provider.as_ref().is_some_and(|p| {
+                                p.r#type == "fixture-provider"
+                                    && p.details == Some(payload(low, high))
+                            })
+                            && group.scaler.as_ref().is_some_and(|s| {
+                                s.r#type == "fixture-scaler"
+                                    && s.details == Some(payload(high, low))
+                            })
                     })
             }
         };

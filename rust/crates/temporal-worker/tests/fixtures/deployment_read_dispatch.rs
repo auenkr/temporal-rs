@@ -4,7 +4,17 @@ use temporal_workflow::{ActivityOptions, Duration, Registry, value};
 pub(super) fn register(registry: &mut Registry) {
     registry.workflow("probe-controller", |ctx, _| async move {
         ctx.set_query_handler("describe-wci", |_| {
-            let group = serde_json::json!({"task_types": [1, 2], "region_ids": ["fixture"]});
+            let group = serde_json::json!({
+                "task_types": [1, 2], "region_ids": ["fixture"],
+                "compute": {
+                    "provider_type": "fixture-provider",
+                    "config": {"metadata": {"tag": "AQID"}, "data": "/wCA"}
+                },
+                "scaling": {
+                    "scaling_algorithm": "fixture-scaler",
+                    "config": {"metadata": {"tag": "/wCA"}, "data": "AQID"}
+                }
+            });
             let spec = serde_json::json!({"scaling_group_specs": {"primary": group}});
             Ok(value::single(value::json(
                 &serde_json::json!({"spec": spec}),
