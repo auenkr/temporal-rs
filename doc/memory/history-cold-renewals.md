@@ -42,3 +42,39 @@ The close timestamp is now checked explicitly alongside unchanged durable
 rows 12 seconds later. These observations cover one attempt and the stated
 window. They do not establish individual timer dequeue order or longer-term
 absence of duplicate work.
+
+## Combined M2 verification on ee8288075
+
+[Actions 52277567173](https://github.com/auenkr/temporal-rs/actions/runs/52277567173)
+passed all eight jobs at `6c05af2f49da6968d8dce43964e2512f53877e83` on
+`wip/m5-passive-heartbeat-renewal`. The four fixtures in
+`history-cold-renewals.yml` share the namespace smoke comparison. Each
+starts with Go active. Columns identify the initial standby History.
+
+| Fixture | Go standby job | Rust standby job |
+| --- | --- | --- |
+| renewed-heartbeat | 161669500201 | 161669499878 |
+| repeated-heartbeat | 161669499791 | 161669499931 |
+| cold-repeated-heartbeat | 161669500061 | 161669499837 |
+| swap-repeated-heartbeat | 161669499561 | 161669499766 |
+
+This integrates the renewal work from `892a4b7ee` through `b8635e2f4`
+once, including `a719fb6f2`, adapted to M2's import modes. Preserve the
+locally queued leading deadline before replacing the root. A changed
+leading heartbeat or StartToClose deadline needs a new physical wake
+for a running single-attempt eager replica. An unchanged queued deadline
+or a mutation without the root needs none. Existing standby queue handling,
+attempt admission, conflict repair, validity swap isolation and reconnect
+and divergence row checks remain in place. The earlier overdue-completion
+fixture and retryable expiry changes are separate work.
+
+Warm cases kept 30s heartbeat intervals and cold cases 55s. Single renewal
+produced version 2/count 3 and both renewals version 2/count 4. All four
+cold cases retained three physical timer rows, the second checkpoint and
+unchanged CHASM rows and database record version across replacement.
+Go to Rust closed 3.450 ms after the final due time and Rust to Go closed
+2.470 ms after it. Both superseded deadlines passed while the activity was
+still running. The final Heartbeat failure carried the latest checkpoint
+and MaximumAttemptsReached. The same close time and outcome remained
+stable at the 12s readback. This covers one eager attempt per job and
+does not establish dequeue order, retryable expiry or longer stability.
