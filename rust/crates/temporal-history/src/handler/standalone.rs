@@ -100,6 +100,15 @@ macro_rules! activity_service {
     ($($method:ident: $req:ident => $res:ident),* $(,)?) => {
         #[tonic::async_trait]
         impl svc::activity_service_server::ActivityService for HistoryHandler {
+            async fn poll_activity_execution(&self, request: Request<svc::PollActivityExecutionRequest>) -> Reply<svc::PollActivityExecutionResponse> {
+                let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
+                let input = request.into_inner();
+                let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
+                let engine = self.engine(&input.namespace_id, &query.activity_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+                let response = api.poll_standalone(&input.namespace_id, query, deadline).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(svc::PollActivityExecutionResponse { frontend_response: Some(response) }))
+            }
             async fn start_activity_execution(&self, request: Request<svc::StartActivityExecutionRequest>) -> Reply<svc::StartActivityExecutionResponse> {
                 let input = request.into_inner();
                 let start = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity request"))?;
@@ -167,6 +176,5 @@ macro_rules! activity_service {
     };
 }
 activity_service! {
-    poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
 }

@@ -1,0 +1,21 @@
+name: Combined standalone operators, deletion and polling
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/m2-operator-combined]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-operator-combined.yml']
+permissions:
+  contents: read
+jobs:
+  operators:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      paused_options: true
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [history_activity_poll, history_standalone_delete, history_standalone_reuse_token]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: ${{ matrix.scenario }}

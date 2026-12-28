@@ -546,6 +546,15 @@ impl MutableState {
         })
     }
 
+    pub(crate) fn standalone_poll_response(&self) -> Result<wf::PollActivityExecutionResponse> {
+        let data: a::ActivityRequestData = self.activity_data("RequestData")?;
+        Ok(wf::PollActivityExecutionResponse {
+            run_id: self.workflow_key().run_id,
+            outcome: self.standalone_outcome()?,
+            propagated_nexus_serialization_context: data.propagated_nexus_serialization_context,
+        })
+    }
+
     pub(crate) fn standalone_outcome(&self) -> Result<Option<ActivityExecutionOutcome>> {
         use a::activity_outcome::Variant;
         if self.is_running() || self.execution_state.state() == State::Zombie {
