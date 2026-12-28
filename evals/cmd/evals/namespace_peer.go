@@ -32,6 +32,7 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 		return err
 	}
 	defer conn.Close()
+	dual := os.Getenv("NAMESPACE_DUAL_BACKOFF") == "true"
 	client := mutation.NewNamespaceReplicationServiceClient(conn)
 	id := uuid.NewString()
 	detail := &persistence.NamespaceDetail{
@@ -97,7 +98,7 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 			WHERE namespace_id=uuid_send('%s'::uuid) AND n.workflow_id='%s' AND e.business_id=n.workflow_id
 			AND e.archetype_id=%d AND octet_length(n.chasm_path)=0`, primitives.SystemNamespaceID, req.BusinessId, chasm.NamespaceReplicationComponentID)
 		var saved string
-		var healthy *mutation.PeerApplyStatus
+		var pending map[string]*mutation.PeerApplyStatus
 		var partial string
 		for replay := range 2 {
 			call, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -114,11 +115,20 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 					if err != nil || decodeErr != nil || proto.Unmarshal(data, &state) != nil {
 						return fmt.Errorf("partial root: %v", err)
 					}
-					retrying := state.PeerApply["standby"]
-					healthy = state.PeerApply["replica"]
-					if state.Status != mutation.COMPONENT_STATUS_RUNNING || retrying.GetOutcome() != mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE || retrying.GetAttemptCount() != 1 || retrying.LastFailure == nil || healthy.GetOutcome() != want || healthy.GetAttemptCount() != 1 {
-						return fmt.Errorf("expected only standby retrying: %v", &state)
+					if state.Status != mutation.COMPONENT_STATUS_RUNNING || len(state.PeerApply) != 2 || state.GetLocalApply().GetOutcome() != local || !proto.Equal(state.Mutation, change) {
+						return fmt.Errorf("expected running mutation with two peers: %v", &state)
 					}
+					for _, cell := range change.PeerCells {
+						peer := state.PeerApply[cell]
+						outcome := want
+						if dual || cell == "standby" {
+							outcome = mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE
+						}
+						if peer.GetOutcome() != outcome || peer.GetAttemptCount() != 1 || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (outcome == mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE) {
+							return fmt.Errorf("expected %s %v: %v", cell, outcome, &state)
+						}
+					}
+					pending = state.PeerApply
 					partial = root
 					return nil
 				})
@@ -126,7 +136,7 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 					return err
 				}
 				if os.Getenv("NAMESPACE_PEER_COLD") == "true" {
-					if err := replaceNamespaceHistory(ctx, source, query, partial, req.BusinessId); err != nil {
+					if err := replaceNamespaceHistory(ctx, source, query, partial, req.BusinessId, pending); err != nil {
 						return err
 					}
 				}
@@ -138,13 +148,26 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 				if err != nil || decodeErr != nil || proto.Unmarshal(data, &state) != nil || state.Status != mutation.COMPONENT_STATUS_COMPLETED {
 					return fmt.Errorf("root %v: %v", &state, err)
 				}
-				peer := state.PeerApply["standby"]
-				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 2 || peer.GetOutcome() != want || peer.GetAttemptCount() != attempts || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (attempts == 2) || (replay == 1 && saved != root) {
+				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 2 || (replay == 1 && saved != root) {
 					return fmt.Errorf("unexpected %s root %v", mode, &state)
 				}
-				other := state.PeerApply["replica"]
-				if other.GetOutcome() != want || other.GetAttemptCount() != 1 || other.FirstAttemptAt == nil || other.LastAttemptAt == nil || other.LastFailure != nil || (healthy != nil && !proto.Equal(healthy, other)) {
-					return fmt.Errorf("unexpected %s replica state %v", mode, other)
+				for _, cell := range change.PeerCells {
+					peer := state.PeerApply[cell]
+					count := attempts
+					if cell == "replica" && !dual {
+						count = 1
+					}
+					if peer.GetOutcome() != want || peer.GetAttemptCount() != count || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (count == 2) {
+						return fmt.Errorf("unexpected %s %s state %v", mode, cell, peer)
+					}
+					if prior := pending[cell]; prior != nil {
+						if count == 1 && !proto.Equal(prior, peer) {
+							return fmt.Errorf("healthy %s changed during retry", cell)
+						}
+						if count == 2 && (!proto.Equal(prior.FirstAttemptAt, peer.FirstAttemptAt) || !proto.Equal(prior.LastFailure, peer.LastFailure) || !peer.LastAttemptAt.AsTime().After(prior.LastAttemptAt.AsTime())) {
+							return fmt.Errorf("%s lost retry history: %v -> %v", cell, prior, peer)
+						}
+					}
 				}
 				saved = root
 				return nil
@@ -182,7 +205,7 @@ func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster
 	return nil
 }
 
-func replaceNamespaceHistory(ctx context.Context, source *workerCluster, query, partial, business string) error {
+func replaceNamespaceHistory(ctx context.Context, source *workerCluster, query, partial, business string, pending map[string]*mutation.PeerApplyStatus) error {
 	active := source.restoreCluster
 	if len(active.peers) != 2 || os.Getenv("ACTIVE_REAPPLY_RESTART") != "true" {
 		return fmt.Errorf("requires isolated source History")
@@ -213,9 +236,28 @@ func replaceNamespaceHistory(ctx context.Context, source *workerCluster, query, 
 		return fmt.Errorf("invalid retry metadata: %v", err)
 	}
 	tasks := node.GetComponentAttributes().GetPureTasks()
-	var backoff mutation.ApplyPeerBackoffTask
-	if len(tasks) != 1 || tasks[0].GetTypeId() != chasm.GenerateTypeID("namespacereplication.apply_peer_backoff") || proto.Unmarshal(tasks[0].GetData().GetData(), &backoff) != nil || backoff.TargetCell != "standby" || backoff.Attempt != 1 {
-		return fmt.Errorf("unexpected peer timer %v", tasks)
+	waiting := make(map[string]bool)
+	for cell, peer := range pending {
+		if peer.GetOutcome() == mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE {
+			waiting[cell] = true
+		}
+	}
+	var previous time.Time
+	for _, task := range tasks {
+		var backoff mutation.ApplyPeerBackoffTask
+		if task.GetTypeId() != chasm.GenerateTypeID("namespacereplication.apply_peer_backoff") || proto.Unmarshal(task.GetData().GetData(), &backoff) != nil || !waiting[backoff.TargetCell] || backoff.Attempt != 1 {
+			return fmt.Errorf("unexpected peer timer %v", tasks)
+		}
+		due := task.GetScheduledTime().AsTime()
+		if !due.After(previous) {
+			return fmt.Errorf("expected distinct ordered deadlines: %v", tasks)
+		}
+		previous = due
+		delete(waiting, backoff.TargetCell)
+		fmt.Printf("durable retry target=%s attempt=%d due=%s\n", backoff.TargetCell, backoff.Attempt, due)
+	}
+	if len(waiting) != 0 {
+		return fmt.Errorf("missing backoffs %v", waiting)
 	}
 	rows, err := source.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0", business))
 	if err != nil {

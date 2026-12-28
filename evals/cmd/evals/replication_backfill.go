@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -120,7 +121,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err != nil {
 			return err
 		}
-		if r.namespaceTarget == "standby" && reply.GetOutcome() == adminservice.ApplyNamespaceMutationResponse_OUTCOME_CREATED && req.AttemptCount == 1 {
+		if (r.namespaceTarget == "standby" || os.Getenv("NAMESPACE_DUAL_BACKOFF") == "true") && reply.GetOutcome() == adminservice.ApplyNamespaceMutationResponse_OUTCOME_CREATED && req.AttemptCount == 1 {
+			if r.namespaceTarget == "replica" {
+				select {
+				case <-time.After(time.Second):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return status.Error(codes.FailedPrecondition, "fixture lost peer creation reply")
 		}
 		return down.SendMsg(reply)
