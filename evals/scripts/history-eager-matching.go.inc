@@ -10,7 +10,7 @@
         }}, nil
     }
     for _, mode := range []string{"denied", "malformed", "error"} {
-        if strings.HasPrefix(queue, "eager-"+mode+"-") {
+        if strings.HasPrefix(queue, "eager-"+mode+"-") || (mode == "denied" && strings.HasPrefix(queue, "destination-denied-")) {
             if len(request.Items) != 1 || request.Items[0].Count != 1 { panic("unexpected grant batch") }
             println("eager grant control", mode, queue)
             switch mode {

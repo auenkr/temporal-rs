@@ -351,8 +351,8 @@ jobs:
       - name: Check eager dispatch formatting
         if: inputs.scenario == 'history_eager_peers' || inputs.scenario == 'history_eager_mixed_swap' || inputs.scenario == 'history_eager_mixed_partial' || inputs.scenario == 'history_eager_matching_first' || inputs.scenario == 'history_eager_both_inline' || inputs.scenario == 'history_eager_mixed_matrix'
         run: |
-          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/engine/{commands,eager,workflow_task_completion}.rs
-          test -z "$(gofmt -l evals/internal/scenarios/{transfer_dispatch,history_eager_mixed,history_eager_mixed_swap,history_eager_cancel}.go)"
+          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/engine/{activity,commands,eager,tasks,workflow_task_completion}.rs
+          test -z "$(gofmt -l evals/internal/scenarios/{transfer_dispatch,eager_versioned,eager_deployment,history_eager_mixed,history_eager_mixed_swap,history_eager_cancel}.go)"
       - name: Build the Rust server
         working-directory: rust
         run: |
