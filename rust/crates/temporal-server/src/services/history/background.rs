@@ -195,6 +195,9 @@ impl Background {
                     api.save_operation_delivery(task, outcome).await?;
                 }
             }
+            TaskKind::Chasm(_) if WorkflowApi::is_namespace_peer(task) => {
+                api.process_namespace_peer(task).await?
+            }
             TaskKind::Chasm(chasm)
                 if chasm.category == Category::TIMER && WorkflowApi::is_namespace_apply(task) =>
             {
