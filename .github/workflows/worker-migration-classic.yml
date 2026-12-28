@@ -1,0 +1,55 @@
+name: Worker migration classic replay
+on:
+  workflow_call:
+  push:
+    branches: [t3/system-worker-migration-classic]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  classic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RESULTS: ${{ github.workspace }}/classic
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare pinned Go against synthetic histories
+        working-directory: go
+        run: |
+          set -o pipefail
+          mkdir -p "$RESULTS"
+          git rev-parse HEAD | grep -x 6f1263af4e13f70502187053004d4680d582e043
+          gofmt ../evals/scripts/migration-user-data.go.inc > service/worker/migration/eval_user_data_test.go
+          gofmt ../evals/scripts/migration-classic.go.inc > service/worker/migration/eval_classic_test.go
+          cp service/worker/migration/eval_classic_test.go "$RESULTS/"
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestClassicOffline$' ./service/worker/migration | tee "$RESULTS/go.log"
+          test "$(grep -c 'Go replay ' "$RESULTS/go.log")" = 7
+      - name: Replay identical histories with isolated Rust registry
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/{src/migration/{classic,progress,sharded/parent},tests/migration_classic}.rs
+          git diff > "$RESULTS/format.patch"
+          cargo test --locked -p temporal-worker --test migration_classic -- --ignored --nocapture --test-threads=1 | tee "$RESULTS/rust.log"
+          test "$(grep -c 'Rust replay ' "$RESULTS/rust.log")" = 7
+          test "$(grep -c 'paired command ' "$RESULTS/rust.log")" -ge 30
+          cargo clippy --locked -p temporal-worker --test migration_classic -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: classic-replays
+          path: classic
