@@ -22,8 +22,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || active.name != "active" || standby.name != "standby" {
+func namespacePeer(ctx context.Context, active, standby, replica *restoreCluster) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || active.name != "active" || standby.name != "standby" || replica.name != "replica" {
 		return fmt.Errorf("requires disposable namespace peer databases")
 	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
@@ -36,10 +36,20 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 	detail := &persistence.NamespaceDetail{
 		Info:              &persistence.NamespaceInfo{Id: id, Name: "eval-" + id, State: enums.NAMESPACE_STATE_REGISTERED},
 		Config:            &persistence.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)},
-		ReplicationConfig: &persistence.NamespaceReplicationConfig{ActiveClusterName: "active", Clusters: []string{"active", "standby"}},
+		ReplicationConfig: &persistence.NamespaceReplicationConfig{ActiveClusterName: "active", Clusters: []string{"active", "standby", "replica"}},
 	}
 	source := &workerCluster{restoreCluster: active}
-	target := &workerCluster{restoreCluster: standby}
+	databases := []*workerCluster{source, {restoreCluster: standby}, {restoreCluster: replica}}
+	for _, db := range databases {
+		_, err := db.sql(ctx, fmt.Sprintf(`CREATE TABLE peer_writes (op text);
+			CREATE FUNCTION record_peer_write() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN INSERT INTO peer_writes VALUES (TG_OP); RETURN NEW; END; $$;
+			CREATE TRIGGER peer_write AFTER INSERT OR UPDATE ON namespaces
+			FOR EACH ROW WHEN (NEW.id = uuid_send('%s'::uuid)) EXECUTE FUNCTION record_peer_write()`, id))
+		if err != nil {
+			return err
+		}
+	}
 	row := fmt.Sprintf("SELECT encode(data,'hex') FROM namespaces WHERE id=uuid_send('%s'::uuid) AND is_global", id)
 	for _, mode := range []string{"shadow", "mismatch", "create", "update", "stale"} {
 		version, err := source.sql(ctx, "SELECT notification_version FROM namespace_metadata")
@@ -50,7 +60,7 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 		if err != nil {
 			return err
 		}
-		change := &mutation.NamespaceMutation{NamespaceDetail: detail, IsGlobalNamespace: true, PeerCells: []string{"standby"}, Operation: server.NAMESPACE_OPERATION_CREATE}
+		change := &mutation.NamespaceMutation{NamespaceDetail: detail, IsGlobalNamespace: true, PeerCells: []string{"standby", "replica"}, Operation: server.NAMESPACE_OPERATION_CREATE}
 		want := mutation.PEER_APPLY_OUTCOME_APPLIED
 		local := mutation.LOCAL_APPLY_OUTCOME_COMMITTED
 		attempts := int32(1)
@@ -86,12 +96,32 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 			WHERE namespace_id=uuid_send('%s'::uuid) AND n.workflow_id='%s' AND e.business_id=n.workflow_id
 			AND e.archetype_id=%d AND octet_length(n.chasm_path)=0`, primitives.SystemNamespaceID, req.BusinessId, chasm.NamespaceReplicationComponentID)
 		var saved string
+		var healthy *mutation.PeerApplyStatus
 		for replay := range 2 {
 			call, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_, err := client.TriggerNamespaceMutation(call, req)
 			cancel()
 			if err != nil {
 				return fmt.Errorf("%s trigger: %w", mode, err)
+			}
+			if mode == "create" && replay == 0 {
+				err = awaitRestoreFor(ctx, 20*time.Second, "partial retry persisted", func(ctx context.Context) error {
+					root, err := source.sql(ctx, query)
+					data, decodeErr := hex.DecodeString(root)
+					var state mutation.NamespaceMutationState
+					if err != nil || decodeErr != nil || proto.Unmarshal(data, &state) != nil {
+						return fmt.Errorf("partial root: %v", err)
+					}
+					retrying := state.PeerApply["standby"]
+					healthy = state.PeerApply["replica"]
+					if state.Status != mutation.COMPONENT_STATUS_RUNNING || retrying.GetOutcome() != mutation.PEER_APPLY_OUTCOME_FAILED_RETRIABLE || retrying.GetAttemptCount() != 1 || retrying.LastFailure == nil || healthy.GetOutcome() != want || healthy.GetAttemptCount() != 1 {
+						return fmt.Errorf("expected only standby retrying: %v", &state)
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
 			}
 			err = awaitRestore(ctx, mode, func(ctx context.Context) error {
 				root, err := source.sql(ctx, query)
@@ -101,8 +131,12 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 					return fmt.Errorf("root %v: %v", &state, err)
 				}
 				peer := state.PeerApply["standby"]
-				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 1 || peer.GetOutcome() != want || peer.GetAttemptCount() != attempts || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (attempts == 2) || (replay == 1 && saved != root) {
+				if !proto.Equal(state.Mutation, change) || state.GetLocalApply().GetOutcome() != local || len(state.PeerApply) != 2 || peer.GetOutcome() != want || peer.GetAttemptCount() != attempts || peer.FirstAttemptAt == nil || peer.LastAttemptAt == nil || (peer.LastFailure != nil) != (attempts == 2) || (replay == 1 && saved != root) {
 					return fmt.Errorf("unexpected %s root %v", mode, &state)
+				}
+				other := state.PeerApply["replica"]
+				if other.GetOutcome() != want || other.GetAttemptCount() != 1 || other.FirstAttemptAt == nil || other.LastAttemptAt == nil || other.LastFailure != nil || (healthy != nil && !proto.Equal(healthy, other)) {
+					return fmt.Errorf("unexpected %s replica state %v", mode, other)
 				}
 				saved = root
 				return nil
@@ -110,7 +144,17 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 			if err != nil {
 				return err
 			}
-			for _, db := range []*workerCluster{source, target} {
+			for _, db := range databases {
+				writes, err := db.sql(ctx, "SELECT count(*) FILTER (WHERE op='INSERT'), count(*) FILTER (WHERE op='UPDATE') FROM peer_writes")
+				expectedWrites := "1|1"
+				if change.Shadow {
+					expectedWrites = "0|0"
+				} else if mode == "create" {
+					expectedWrites = "1|0"
+				}
+				if err != nil || writes != expectedWrites {
+					return fmt.Errorf("%s %s replay=%d writes=%q want=%q: %v", mode, db.name, replay, writes, expectedWrites, err)
+				}
 				value, err := db.sql(ctx, row)
 				if err != nil {
 					return err
@@ -125,7 +169,7 @@ func namespacePeer(ctx context.Context, active, standby *restoreCluster) error {
 				}
 			}
 		}
-		fmt.Printf("namespace peer %s local=%s remote=%s replay=stable\n", mode, local, want)
+		fmt.Printf("namespace peer %s local=%s both=%s replay=stable writes=verified\n", mode, local, want)
 	}
 	return nil
 }

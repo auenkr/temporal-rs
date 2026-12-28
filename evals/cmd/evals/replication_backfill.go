@@ -31,6 +31,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	namespaceTarget   string
 	validityLag       atomic.Pointer[validityGate]
 	forkActivity      *activityFork
 	seenDisplaced     sync.Map
@@ -111,15 +112,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err := down.RecvMsg(req); err != nil {
 			return err
 		}
-		if req.SourceCluster != "active" || req.TargetCluster != "standby" || req.ComponentBusinessId == "" || req.ComponentRunId == "" || req.AttemptCount < 1 {
+		if req.SourceCluster != "active" || req.TargetCluster != r.namespaceTarget || req.ComponentBusinessId == "" || req.ComponentRunId == "" || req.AttemptCount < 1 {
 			return status.Error(codes.InvalidArgument, "incomplete peer identity")
 		}
 		reply, err := adminservice.NewAdminServiceClient(r.source).ApplyNamespaceMutation(ctx, req)
-		fmt.Printf("peer RPC business=%s run=%s attempt=%d outcome=%s err=%v\n", req.ComponentBusinessId, req.ComponentRunId, req.AttemptCount, reply.GetOutcome(), err)
+		fmt.Printf("peer RPC target=%s business=%s run=%s attempt=%d outcome=%s err=%v\n", req.TargetCluster, req.ComponentBusinessId, req.ComponentRunId, req.AttemptCount, reply.GetOutcome(), err)
 		if err != nil {
 			return err
 		}
-		if reply.GetOutcome() == adminservice.ApplyNamespaceMutationResponse_OUTCOME_CREATED && req.AttemptCount == 1 {
+		if r.namespaceTarget == "standby" && reply.GetOutcome() == adminservice.ApplyNamespaceMutationResponse_OUTCOME_CREATED && req.AttemptCount == 1 {
 			return status.Error(codes.FailedPrecondition, "fixture lost peer creation reply")
 		}
 		return down.SendMsg(reply)

@@ -145,6 +145,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	config = strings.Replace(config, `policy: "noop"`, `policy: "selected-apis-forwarding"`, 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)
+		if c.name == "replica" {
+			config = strings.NewReplacer(`currentClusterName: "standby"`, `currentClusterName: "replica"`, "        standby:", "        replica:", "initialFailoverVersion: 2", "initialFailoverVersion: 3").Replace(config)
+		}
 		// Go validates master membership before the first remote-cluster upsert.
 		config = strings.Replace(config, "    clusterInformation:", `    clusterInformation:
         active:
@@ -429,14 +432,24 @@ func globalRestore() (err error) {
 			}
 		}()
 	}
+	pairs := [][2]*restoreCluster{{active, standby}, {standby, active}}
+	var replica *restoreCluster
 	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
-		observer := &gapRelay{source: standby.conn}
-		address, stop, err := observer.listen()
-		if err != nil {
+		replica = &restoreCluster{name: "replica"}
+		defer func() { err = errors.Join(err, replica.close()) }()
+		if err := replica.start(ctx, 2000); err != nil {
 			return err
 		}
-		defer stop()
-		standby.address = address
+		pairs = append(pairs, [2]*restoreCluster{active, replica}, [2]*restoreCluster{replica, active})
+		for _, peer := range []*restoreCluster{standby, replica} {
+			observer := &gapRelay{source: peer.conn, namespaceTarget: peer.name}
+			address, stop, err := observer.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
+			peer.address = address
+		}
 	}
 	var outboundAddress string
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
@@ -456,7 +469,7 @@ func globalRestore() (err error) {
 		defer stop()
 		outboundAddress = address
 	}
-	for _, pair := range [][2]*restoreCluster{{active, standby}, {standby, active}} {
+	for _, pair := range pairs {
 		address := pair[1].address
 		if pair[1] == standby && outboundAddress != "" {
 			address = outboundAddress
@@ -474,7 +487,7 @@ func globalRestore() (err error) {
 		if err != nil {
 			return err
 		}
-		if len(resp.GetClusters()) != 2 {
+		if len(resp.GetClusters()) != 1+len(pairs)/2 {
 			return fmt.Errorf("unexpected clusters: %v", resp)
 		}
 		return nil
@@ -496,7 +509,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
-		return namespacePeer(ctx, active, standby)
+		return namespacePeer(ctx, active, standby, replica)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_direct_reapply" {
 		return directHistoryReapply(ctx, active, name)

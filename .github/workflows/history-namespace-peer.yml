@@ -1,5 +1,7 @@
 name: History namespace peer
 on:
+  push:
+    branches: [wip/m2-namespace-multi-peer]
   workflow_dispatch:
 permissions:
   contents: read
@@ -67,9 +69,13 @@ jobs:
           set -euo pipefail
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
-          printf '\nhistory.enableTransitionHistory:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          bash scripts/setup-postgres.sh global_replica visibility_replica
+          printf '\nhistory.enableTransitionHistory:\n  - value: true\nnamespaceReplication.chasm.peerRetry.initialInterval:\n  - value: 10s\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/peer.trace"
           test "$(grep -c '^namespace peer ' "$RESULTS/peer.trace")" -eq 5
+          test "$(grep -c '^peer RPC target=replica ' "$RESULTS/peer.trace")" -eq 5
+          test "$(grep -c '^peer RPC target=standby ' "$RESULTS/peer.trace")" -eq 6
+          test "$(grep -c '^peer RPC target=standby .*attempt=2 outcome=ApplyNamespaceMutationResponseOutcomeDuplicate err=<nil>$' "$RESULTS/peer.trace")" -eq 1
           test ! -s "$RESULTS/format.log"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
