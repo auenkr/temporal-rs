@@ -1,0 +1,11 @@
+name: M2 supplemental History verification
+on:
+  push:
+    branches: [t3/history-seven-supplemental]
+    paths: [.github/workflows/history-seven-m2-probe.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  supplemental:
+    uses: ./.github/workflows/history-seven-supplemental.yml
