@@ -6,6 +6,7 @@ use prost::Message;
 use std::time::{Duration, SystemTime};
 use temporal_common::{
     clock::{RealTimeSource, TimeSource},
+    error::{ErrorKind, ServiceError},
     quotas::RateLimiter,
 };
 use temporal_proto::temporal::{
@@ -25,20 +26,20 @@ use tonic::{Code, Request, Status};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+// A duplicate start and a generic AlreadyExists share a gRPC code. The scheduler
+// recognizes the former by its application failure type, as in Go translateError.
+fn translated(label: &str, status: Status) -> (String, String, bool) {
+    let error = ServiceError::from(status);
+    let retry = error.is_service_transient() || matches!(error.kind(), ErrorKind::DeadlineExceeded);
+    (format!("{label}: {error}"), error.type_name(), !retry)
+}
+
 fn error(label: &str, status: Status) -> ActivityError {
-    let retry = matches!(
-        status.code(),
-        Code::DeadlineExceeded
-            | Code::Unavailable
-            | Code::Internal
-            | Code::ResourceExhausted
-            | Code::Aborted
-            | Code::Unknown
-    );
+    let (message, name, non_retryable) = translated(label, status);
     ActivityError::application(
-        ApplicationFailure::builder(format!("{label}: {}", status.message()))
-            .type_name(format!("{:?}", status.code()))
-            .non_retryable(!retry)
+        ApplicationFailure::builder(message)
+            .type_name(name)
+            .non_retryable(non_retryable)
             .build(),
     )
 }
@@ -52,7 +53,7 @@ pub(super) async fn start(
         if !reservation.ok() {
             return Err(error(
                 "StartWorkflowExecution",
-                Status::failed_precondition("rate limiter doesn't allow any progress"),
+                Status::unknown("rate limiter doesn't allow any progress"),
             ));
         }
         let delay = reservation.delay_from(RealTimeSource.now());
@@ -188,9 +189,7 @@ fn closed(state: State, event: HistoryEvent, limit: usize) -> Result<Outcome, St
         }
         (State::Canceled | State::Terminated, _) => None,
         _ => {
-            return Err(Status::failed_precondition(
-                "last event did not have correct attrs",
-            ));
+            return Err(Status::unknown("last event did not have correct attrs"));
         }
     };
     Ok(Outcome::Complete(schedule::WatchWorkflowResponse {
@@ -224,7 +223,7 @@ async fn poll(
         if req.execution.as_ref().is_some_and(|e| e.run_id.is_empty()) {
             return Ok(Outcome::Follow(req.first_execution_run_id.clone()));
         }
-        return Err(Status::failed_precondition(
+        return Err(Status::unknown(
             "found running workflow with wrong FirstExecutionRunId",
         ));
     }
@@ -256,7 +255,7 @@ async fn poll(
     let event = result
         .history
         .and_then(|h| h.events.into_iter().next())
-        .ok_or_else(|| Status::failed_precondition("GetEvents didn't return any events"))?;
+        .ok_or_else(|| Status::unknown("GetEvents didn't return any events"))?;
     closed(
         status,
         sdk_message(&event)?,
@@ -298,6 +297,55 @@ pub(super) async fn watch(
             Ok(Outcome::Follow(run)) => req.execution.get_or_insert_default().run_id = run,
             Err(err) if req.long_poll && err.code() == Code::DeadlineExceeded => continue,
             Err(err) => return Err(error("WatchWorkflow", err)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_duplicate_start_from_generic_conflict() {
+        let label = "StartWorkflowExecution";
+        let duplicate =
+            ServiceError::workflow_execution_already_started("exists", Default::default());
+        let (_, name, permanent) = translated(label, duplicate.into());
+        assert_eq!(name, "serviceerror.WorkflowExecutionAlreadyStarted");
+        assert!(permanent);
+        let (_, name, permanent) = translated(label, Status::already_exists("exists"));
+        assert_eq!(name, "serviceerror.AlreadyExists");
+        assert!(!permanent);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Go scheduler vectors"]
+    fn pinned_go_schedule_errors() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            label: String,
+            code: i32,
+            message: String,
+            status: String,
+            application: String,
+            kind: String,
+            permanent: bool,
+        }
+
+        let path = std::env::var("SCHEDULE_ERRORS").unwrap();
+        let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(cases.len(), 48);
+        for case in cases {
+            let status = Status::with_details(
+                Code::from(case.code),
+                case.message,
+                STANDARD.decode(case.status).unwrap().into(),
+            );
+            let got = translated(&case.label, status);
+            println!("{} {} permanent={}", case.label, got.1, got.2);
+            assert_eq!(got, (case.application, case.kind, case.permanent));
         }
     }
 }
