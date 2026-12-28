@@ -459,6 +459,9 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 				path = "Outcome"
 				status = enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
 				switch boundary {
+				case "late-termination":
+					status = enums.ACTIVITY_EXECUTION_STATUS_TERMINATED
+					_, err = source.workflow.TerminateActivityExecution(ctx, &wf.TerminateActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: run, Identity: "operator", Reason: "terminate-" + run, RequestId: uuid.NewString()})
 				case "late-failure":
 					status = enums.ACTIVITY_EXECUTION_STATUS_FAILED
 					failed := &failure.Failure{Message: "terminal-" + run, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{NonRetryable: true, Type: "Late", Details: result}}}
@@ -715,6 +718,9 @@ func clockTerminalMatches(boundary string, d *wf.DescribeActivityExecutionRespon
 	o := d.GetOutcome()
 	status := d.GetInfo().GetStatus()
 	switch boundary {
+	case "late-termination":
+		want := &failure.Failure{Message: "terminate-" + d.GetInfo().GetRunId(), FailureInfo: &failure.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failure.TerminatedFailureInfo{Identity: "operator"}}}
+		return status == enums.ACTIVITY_EXECUTION_STATUS_TERMINATED && proto.Equal(o.GetFailure(), want)
 	case "late-failure":
 		want := &failure.Failure{Message: "terminal-" + d.GetInfo().GetRunId(), FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{NonRetryable: true, Type: "Late", Details: payload}}}
 		return status == enums.ACTIVITY_EXECUTION_STATUS_FAILED && proto.Equal(o.GetFailure(), want)

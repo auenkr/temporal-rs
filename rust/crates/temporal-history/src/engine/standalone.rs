@@ -675,14 +675,31 @@ impl WorkflowApi {
                     )?;
                     if late_close {
                         use temporal_proto::temporal::api::enums::v1::ActivityExecutionStatus;
+                        let status = prior.standalone_info(false)?.status();
                         let expected = if success {
                             ActivityExecutionStatus::Completed
                         } else if tip.transition_count == 3 {
                             ActivityExecutionStatus::Canceled
+                        } else if status == ActivityExecutionStatus::Terminated {
+                            // Go records operator termination as a failed execution
+                            // with a terminated activity and a typed failure.
+                            use temporal_proto::temporal::api::{
+                                activity::v1::activity_execution_outcome::Value,
+                                failure::v1::failure::FailureInfo::TerminatedFailureInfo,
+                            };
+                            let outcome = prior.standalone_outcome()?.and_then(|o| o.value);
+                            if !matches!(
+                                outcome,
+                                Some(Value::Failure(f))
+                                    if matches!(f.failure_info, Some(TerminatedFailureInfo(_)))
+                            ) {
+                                return Err(Error::NotPorted("missing displaced termination"));
+                            }
+                            ActivityExecutionStatus::Terminated
                         } else {
                             ActivityExecutionStatus::Failed
                         };
-                        if prior.standalone_info(false)?.status() != expected {
+                        if status != expected {
                             return Err(Error::NotPorted("unexpected displaced activity outcome"));
                         }
                     }

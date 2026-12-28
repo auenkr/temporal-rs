@@ -526,6 +526,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_task_validity" {
 		selected = []scenarios.Scenario{scenarios.HistoryTaskValidity}
 	}
+	if name := os.Getenv("EVALS_SCENARIO"); name == "history_completion_pages" || name == "history_completion_disabled" || name == "history_completion_replace" {
+		selected = []scenarios.Scenario{scenarios.HistoryCompletionPages(name)}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_completion_order" {
 		selected = []scenarios.Scenario{scenarios.HistoryCompletionOrder}
 	}

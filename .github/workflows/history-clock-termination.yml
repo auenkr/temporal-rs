@@ -1,0 +1,21 @@
+name: History delayed termination after displacement
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/m2-history-pages-terminal]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  termination:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_run_clock
+      fixture: late-termination
+  prior-terminal:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_clock_terminal_rust
+      fixture: prior-terminal

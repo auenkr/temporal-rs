@@ -200,21 +200,50 @@ impl WorkflowApi {
             .into());
         }
         normalize_versioning(&mut request)?;
+        let mut overflow = false;
+        let mut _reservation = None;
+        let mut prefix = Vec::new();
         if request.intermediate_page || request.page_number > 0 {
-            if keys::ENABLE_WORKFLOW_TASK_COMPLETION_PAGINATION
+            use crate::workflow::completion_pages::{Action, Pages};
+            if !keys::ENABLE_WORKFLOW_TASK_COMPLETION_PAGINATION
                 .get(&self.dynamic)
                 .value(&namespace)
             {
-                return Err(Error::NotPorted("workflow task completion pagination"));
+                lease.release()?;
+                return Err(ServiceError::failed_precondition(format!(
+                    "workflow task completion pagination is disabled for this namespace {namespace}"
+                ))
+                .into());
             }
-            return Err(ServiceError::failed_precondition(format!(
-                "workflow task completion pagination is disabled for this namespace {namespace}"
-            ))
-            .into());
+            match Pages::apply(
+                lease.completion_pages(),
+                &task,
+                &namespace,
+                &mut request,
+                &self.dynamic,
+            ) {
+                Ok(Action::Buffered) => {
+                    lease.release()?;
+                    return Ok(Default::default());
+                }
+                Ok(Action::Merged(pages, commands)) => {
+                    _reservation = Some(pages);
+                    prefix = commands;
+                }
+                Ok(Action::Overflow) => overflow = true,
+                Err(err) => {
+                    lease.release()?;
+                    return Err(err);
+                }
+            }
         }
+        let state = lease.state().expect("loaded");
 
         // A worker can keep a task that makes no progress alive only for so long.
-        let is_heartbeat = force && request.commands.is_empty() && request.messages.is_empty();
+        let is_heartbeat = force
+            && prefix.is_empty()
+            && request.commands.is_empty()
+            && request.messages.is_empty();
         let timed_out = is_heartbeat && {
             let timeout = keys::WORKFLOW_TASK_HEARTBEAT_TIMEOUT
                 .get(&self.dynamic)
@@ -259,7 +288,18 @@ impl WorkflowApi {
         let mut activity_tasks = Vec::new();
         let mut next = None;
         let mut effects = WriteEffects::default();
-        let mut failure = unacceptable(state, &request, timed_out);
+        let mut failure = if overflow {
+            Some(TaskFailure {
+                cause: Cause::RequestTooLarge,
+                error: Some(
+                    "workflow task completion buffer size exceeds the per-workflow limit"
+                        .to_owned(),
+                ),
+                terminate: true,
+            })
+        } else {
+            unacceptable(state, &request, timed_out)
+        };
         let (state, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
         if failure.is_none() {
             let limits = Limits::new(&self.dynamic, &namespace);
@@ -284,6 +324,11 @@ impl WorkflowApi {
                     .value(&namespace),
                 eager: Vec::new(),
             };
+            // Speculative task bookkeeping above sees the final request as sent.
+            if !prefix.is_empty() {
+                prefix.append(&mut request.commands);
+                request.commands = prefix;
+            }
             let result = Box::pin(commands.run(&request.commands)).await;
             if result.is_ok() && !commands.eager.is_empty() && commands.state.is_running() {
                 let check = keys::ENABLE_ACTIVITY_EAGER_DISPATCH_CHECK
