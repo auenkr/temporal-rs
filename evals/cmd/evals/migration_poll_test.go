@@ -38,7 +38,7 @@ func TestMigrationPoll(t *testing.T) {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -56,7 +56,7 @@ func TestMigrationPoll(t *testing.T) {
 	impl := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Rust}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
-	defer c.Kill()
+	t.Cleanup(c.Kill)
 	pids := c.PIDs()
 	for svc, kind := range impl {
 		path, err := verifiedExecutable(pids[svc], kind)
@@ -72,7 +72,7 @@ func TestMigrationPoll(t *testing.T) {
 		}
 		cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: name})
 		must(err)
-		defer cli.Close()
+		t.Cleanup(cli.Close)
 		_, err = cli.WorkflowService().RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 		must(err)
 		for {
@@ -93,7 +93,7 @@ func TestMigrationPoll(t *testing.T) {
 				return nil
 			}, activity.RegisterOptions{Name: "WaitCatchup"})
 			must(w.Start())
-			defer w.Stop()
+			t.Cleanup(w.Stop)
 		}
 		for _, mode := range []string{"success", "retry"} {
 			params := migration.CatchUpParams{Namespace: "mock-tenant", CatchupCluster: "mock-west", TargetCluster: mode}

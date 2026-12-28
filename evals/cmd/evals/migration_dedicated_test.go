@@ -3,119 +3,171 @@
 package main
 
 import (
- "context"
- "encoding/json"
- "os"
- "path/filepath"
- "strings"
- "testing"
- "time"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
 
- "github.com/auenkr/temporal-rs/evals/internal/cluster"
- "github.com/google/uuid"
- enums "go.temporal.io/api/enums/v1"
- history "go.temporal.io/api/history/v1"
- "go.temporal.io/sdk/activity"
- "go.temporal.io/sdk/client"
- "go.temporal.io/sdk/temporal"
- "go.temporal.io/sdk/worker"
- "go.temporal.io/sdk/workflow"
- "go.temporal.io/server/common/primitives"
- "go.temporal.io/server/service/worker/migration"
- "google.golang.org/protobuf/proto"
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/service/worker/migration"
+	"google.golang.org/protobuf/proto"
 )
 
-const routeProbe="migration-routing-probe"
+const routeProbe = "migration-routing-probe"
 
 type routeInput struct {
- Queue, Activity, Mode string
+	Queue, Activity, Mode string
 }
 
-func routingWorkflow(ctx workflow.Context, in routeInput)(migration.MetadataResponse,error){
- attempts:=int32(1)
- if in.Mode=="retry"{attempts=2}
- ctx=workflow.WithActivityOptions(ctx,workflow.ActivityOptions{TaskQueue:in.Queue, StartToCloseTimeout:10*time.Second,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:attempts, InitialInterval:time.Second,MaximumInterval:time.Second,BackoffCoefficient:1}})
- var out migration.MetadataResponse
- err:=workflow.ExecuteActivity(ctx,in.Activity,migration.MetadataRequest{Namespace:"mock-"+in.Mode}).Get(ctx,&out)
- return out,err
+func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataResponse, error) {
+	attempts := int32(1)
+	if in.Mode == "retry" {
+		attempts = 2
+	}
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: 10 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts, InitialInterval: time.Second, MaximumInterval: time.Second, BackoffCoefficient: 1}})
+	var out migration.MetadataResponse
+	err := workflow.ExecuteActivity(ctx, in.Activity, migration.MetadataRequest{Namespace: "mock-" + in.Mode}).Get(ctx, &out)
+	return out, err
 }
 
-type routeMock struct{queue string; shards int32}
-func(m *routeMock) GetMetadata(ctx context.Context,in migration.MetadataRequest)(migration.MetadataResponse,error){
- info:=activity.GetInfo(ctx)
- if info.TaskQueue!=m.queue {return migration.MetadataResponse{},temporal.NewNonRetryableApplicationError("wrong queue","Fixture",nil)}
- if in.Namespace=="mock-retry"&&info.Attempt==1{return migration.MetadataResponse{},temporal.NewApplicationError("retry once","RetryOnce")}
- return migration.MetadataResponse{NamespaceID:m.queue,ShardCount:m.shards},nil
+type routeMock struct {
+	queue  string
+	shards int32
 }
 
-func checkDedicatedRoutes(t *testing.T,ctx context.Context,cli client.Client,kind,owner,dir string){
- t.Helper()
- must:=func(err error){t.Helper();if err!=nil{t.Fatal(err)}}
- classic,sharded,prefix:=migration.EvalMigrationRoutes()
- if classic!=primitives.MigrationActivityTQ||sharded!=primitives.MigrationShardedActivityTQ||prefix!="Sharded"{t.Fatal("unexpected pinned routes")}
- driver:=worker.New(cli,routeProbe,worker.Options{Identity:"probe-driver",LocalActivityWorkerOnly:true,DisableEagerActivities:true})
- driver.RegisterWorkflowWithOptions(routingWorkflow,workflow.RegisterOptions{Name:routeProbe})
- must(driver.Start());defer driver.Stop()
- routes:=[]struct{queue,prefix string; shards int32}{{classic,"",4},{sharded,prefix,32}}
- if kind==cluster.Go{
- for _,r:=range routes{
- w:=worker.New(cli,r.queue,worker.Options{Identity:owner,DisableWorkflowWorker:true})
- w.RegisterActivityWithOptions(&routeMock{r.queue,r.shards},activity.RegisterOptions{Name:r.prefix})
- must(w.Start());defer w.Stop()
- }
- }
- for i,r:=range routes{
- for _,mode:=range []string{"success","retry","cross"}{
- in:=routeInput{r.queue,r.prefix+"GetMetadata",mode}
- if mode=="cross"{in.Activity=routes[1-i].prefix+"GetMetadata"}
- run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:routeProbe,WorkflowExecutionTimeout:45*time.Second},routeProbe,in)
- must(err)
- var out migration.MetadataResponse
- err=run.Get(ctx,&out)
- if mode=="cross"{
- if err==nil{t.Fatalf("cross-queue activity executed: %v",in)}
- }else{
- must(err)
- if out.NamespaceID!=r.queue||out.ShardCount!=r.shards{t.Fatalf("wrong provider for %v: %v",in,out)}
- }
- it:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- h:=&history.History{}
- for it.HasNext(){e,err:=it.Next();must(err);h.Events=append(h.Events,e)}
- raw,err:=proto.Marshal(h);must(err)
- must(os.WriteFile(filepath.Join(dir,kind+"-"+r.queue+"-"+mode+".pb"),raw,0600))
- checkRouteHistory(t,h,owner,in)
- t.Logf("verified dedicated owner=%s queue=%s activity=%s mode=%s run=%s",owner,in.Queue,in.Activity,mode,run.GetRunID())
- }
- }
+func (m *routeMock) GetMetadata(ctx context.Context, in migration.MetadataRequest) (migration.MetadataResponse, error) {
+	info := activity.GetInfo(ctx)
+	if info.TaskQueue != m.queue {
+		return migration.MetadataResponse{}, temporal.NewNonRetryableApplicationError("wrong queue", "Fixture", nil)
+	}
+	if in.Namespace == "mock-retry" && info.Attempt == 1 {
+		return migration.MetadataResponse{}, temporal.NewApplicationError("retry once", "RetryOnce")
+	}
+	return migration.MetadataResponse{NamespaceID: m.queue, ShardCount: m.shards}, nil
 }
 
-func checkRouteHistory(t *testing.T,h *history.History,owner string,in routeInput){
- t.Helper()
- var scheduled,started int64
- var terminal,closed int
- attempt:=int32(1)
- if in.Mode=="retry"{attempt=2}
- for _,e:=range h.Events{
- if a:=e.GetActivityTaskScheduledEventAttributes();a!=nil{
- var input migration.MetadataRequest
- if scheduled!=0||a.TaskQueue.Name!=in.Queue||a.ActivityType.Name!=in.Activity||a.RetryPolicy.MaximumAttempts!=attempt||len(a.Input.Payloads)!=1||json.Unmarshal(a.Input.Payloads[0].Data,&input)!=nil||input.Namespace!="mock-"+in.Mode{t.Fatalf("bad routing schedule %v",a)}
- scheduled=e.EventId
- }
- if a:=e.GetActivityTaskStartedEventAttributes();a!=nil{
- if started!=0||scheduled==0||a.ScheduledEventId!=scheduled||a.Identity!=owner||a.Attempt!=attempt{t.Fatalf("bad routing start %v",a)}
- if attempt==2 && a.GetLastFailure().GetApplicationFailureInfo().GetType()!="RetryOnce"{t.Fatalf("missing retry cause %v",a)}
- started=e.EventId
- }
- if a:=e.GetActivityTaskCompletedEventAttributes();a!=nil{
- if in.Mode=="cross"||started==0||a.StartedEventId!=started||a.ScheduledEventId!=scheduled||a.Identity!=owner{t.Fatalf("bad routing completion %v",a)}
- terminal++
- }
- if a:=e.GetActivityTaskFailedEventAttributes();a!=nil{
- if in.Mode!="cross"||started==0||a.StartedEventId!=started||a.ScheduledEventId!=scheduled||a.Identity!=owner||a.Failure.GetApplicationFailureInfo().GetType()!="ActivityNotRegisteredError"||!strings.Contains(a.Failure.Message,in.Activity){t.Fatalf("unexpected rejection %v",a)}
- terminal++
- }
- if e.GetWorkflowExecutionCompletedEventAttributes()!=nil&&in.Mode!="cross"||e.GetWorkflowExecutionFailedEventAttributes()!=nil&&in.Mode=="cross"{closed++}
- if e.GetWorkflowTaskFailedEventAttributes()!=nil||e.GetWorkflowTaskTimedOutEventAttributes()!=nil{t.Fatalf("workflow task failure %v",e)}
- }
- if terminal!=1||closed!=1{t.Fatalf("terminal=%d closed=%d",terminal,closed)}
+func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, kind, owner, dir string) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	classic, sharded, prefix := migration.EvalMigrationRoutes()
+	if classic != primitives.MigrationActivityTQ || sharded != primitives.MigrationShardedActivityTQ || prefix != "Sharded" {
+		t.Fatal("unexpected pinned routes")
+	}
+	driver := worker.New(cli, routeProbe, worker.Options{Identity: "probe-driver", LocalActivityWorkerOnly: true, DisableEagerActivities: true})
+	driver.RegisterWorkflowWithOptions(routingWorkflow, workflow.RegisterOptions{Name: routeProbe})
+	must(driver.Start())
+	defer driver.Stop()
+	routes := []struct {
+		queue, prefix string
+		shards        int32
+	}{{classic, "", 4}, {sharded, prefix, 32}}
+	if kind == cluster.Go {
+		for _, r := range routes {
+			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
+			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards}, activity.RegisterOptions{Name: r.prefix})
+			must(w.Start())
+			// The caller checks live poller identities after these cases.
+			t.Cleanup(w.Stop)
+		}
+	}
+	for i, r := range routes {
+		for _, mode := range []string{"success", "retry", "cross"} {
+			in := routeInput{r.queue, r.prefix + "GetMetadata", mode}
+			if mode == "cross" {
+				in.Activity = routes[1-i].prefix + "GetMetadata"
+			}
+			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: routeProbe, WorkflowExecutionTimeout: 45 * time.Second}, routeProbe, in)
+			must(err)
+			var out migration.MetadataResponse
+			err = run.Get(ctx, &out)
+			if mode == "cross" {
+				if err == nil {
+					t.Fatalf("cross-queue activity executed: %v", in)
+				}
+			} else {
+				must(err)
+				if out.NamespaceID != r.queue || out.ShardCount != r.shards {
+					t.Fatalf("wrong provider for %v: %v", in, out)
+				}
+			}
+			it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			h := &history.History{}
+			for it.HasNext() {
+				e, err := it.Next()
+				must(err)
+				h.Events = append(h.Events, e)
+			}
+			raw, err := proto.Marshal(h)
+			must(err)
+			must(os.WriteFile(filepath.Join(dir, kind+"-"+r.queue+"-"+mode+".pb"), raw, 0600))
+			checkRouteHistory(t, h, owner, in)
+			t.Logf("verified dedicated owner=%s queue=%s activity=%s mode=%s run=%s", owner, in.Queue, in.Activity, mode, run.GetRunID())
+		}
+	}
+}
+
+func checkRouteHistory(t *testing.T, h *history.History, owner string, in routeInput) {
+	t.Helper()
+	var scheduled, started int64
+	var terminal, closed int
+	attempt := int32(1)
+	if in.Mode == "retry" {
+		attempt = 2
+	}
+	for _, e := range h.Events {
+		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+			var input migration.MetadataRequest
+			if scheduled != 0 || a.TaskQueue.Name != in.Queue || a.ActivityType.Name != in.Activity || a.RetryPolicy.MaximumAttempts != attempt || len(a.Input.Payloads) != 1 || json.Unmarshal(a.Input.Payloads[0].Data, &input) != nil || input.Namespace != "mock-"+in.Mode {
+				t.Fatalf("bad routing schedule %v", a)
+			}
+			scheduled = e.EventId
+		}
+		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+			if started != 0 || scheduled == 0 || a.ScheduledEventId != scheduled || a.Identity != owner || a.Attempt != attempt {
+				t.Fatalf("bad routing start %v", a)
+			}
+			if attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() != "RetryOnce" {
+				t.Fatalf("missing retry cause %v", a)
+			}
+			started = e.EventId
+		}
+		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if in.Mode == "cross" || started == 0 || a.StartedEventId != started || a.ScheduledEventId != scheduled || a.Identity != owner {
+				t.Fatalf("bad routing completion %v", a)
+			}
+			terminal++
+		}
+		if a := e.GetActivityTaskFailedEventAttributes(); a != nil {
+			if in.Mode != "cross" || started == 0 || a.StartedEventId != started || a.ScheduledEventId != scheduled || a.Identity != owner || a.Failure.GetApplicationFailureInfo().GetType() != "ActivityNotRegisteredError" || !strings.Contains(a.Failure.Message, in.Activity) {
+				t.Fatalf("unexpected rejection %v", a)
+			}
+			terminal++
+		}
+		if e.GetWorkflowExecutionCompletedEventAttributes() != nil && in.Mode != "cross" || e.GetWorkflowExecutionFailedEventAttributes() != nil && in.Mode == "cross" {
+			closed++
+		}
+		if e.GetWorkflowTaskFailedEventAttributes() != nil || e.GetWorkflowTaskTimedOutEventAttributes() != nil {
+			t.Fatalf("workflow task failure %v", e)
+		}
+	}
+	if terminal != 1 || closed != 1 {
+		t.Fatalf("terminal=%d closed=%d", terminal, closed)
+	}
 }
