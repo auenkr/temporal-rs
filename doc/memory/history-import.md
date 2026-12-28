@@ -852,3 +852,18 @@ exposed Rust rejection of divergent continuation and Go fork tokens.
 passed all four owner pairs. Scope is one sequential, batch-aligned fork
 before publication. Preserve both branch reads and the 6/11/11 SQL check.
 Combined verification remains pending.
+
+## M2 queue for default retry exhaustion
+
+After the queued static routing fixture through `4cbf6e742`, apply
+`t3/m2-import-default-retry` fixture `685928629` and notes `9c6fdb0c7`
+once. The combined range from `d79274d96` applies cleanly at `eb83a50eb`.
+No service changes. Combined verification remains pending.
+
+[Source run 52141591388](https://github.com/auenkr/temporal-rs/actions/runs/52141591388)
+passed all four pairs. The default two attempts exhausted with Unavailable.
+Before explicit same-token replay, the fixture verified the surviving owner,
+rollback, absent execution and current rows, and unchanged staged nodes.
+Unavailable alone does not establish rollback. One replay committed and
+the other returned AlreadyExists. The bounded backoff control recovered
+without application retry. Both cases use a static non-owner seed.
