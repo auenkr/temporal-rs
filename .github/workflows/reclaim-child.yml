@@ -29,6 +29,7 @@ jobs:
           mkdir "$RECLAIM_DIR"
           echo "RECLAIM_DIR=$RECLAIM_DIR" >> "$GITHUB_ENV"
           gofmt evals/scripts/reclaim-child.go.inc > go/service/worker/deletenamespace/reclaimresources/parity_test.go
+          cp go/service/worker/deletenamespace/reclaimresources/parity_test.go "$RECLAIM_DIR/reclaim-child.go.inc"
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestReclaimOracle$' ./service/worker/deletenamespace/reclaimresources
       - name: Rust mock commands and offline replay

@@ -7,7 +7,9 @@ use temporal_proto::temporal::api::{
     common::v1::{Payloads, RetryPolicy},
     failure::v1::failure::FailureInfo,
 };
-use temporal_workflow::{ActivityOptions, CancelHandle, ChildOptions, Context, Duration, Error, value};
+use temporal_workflow::{
+    ActivityOptions, CancelHandle, ChildOptions, Context, Duration, Error, value,
+};
 
 use super::{contract::ReclaimResourcesParams, workflow::options};
 
@@ -43,7 +45,11 @@ fn parse_delay(text: &str) -> Result<Duration, Error> {
         return Err(invalid("delay duration is required"));
     }
     let delay = Duration::parse(text).map_err(|e| {
-        invalid("unable to parse delay duration").with_cause(Error::application(e.to_string(), "", false))
+        invalid("unable to parse delay duration").with_cause(Error::application(
+            e.to_string(),
+            "",
+            false,
+        ))
     })?;
     if delay < Duration::ZERO {
         return Err(invalid("delay duration must be positive"));
@@ -80,7 +86,10 @@ impl Delay {
 fn visibility_error(error: Error) -> Error {
     for failure in std::iter::successors(Some(error.failure()), |f| f.cause.as_deref()) {
         if let Some(FailureInfo::ApplicationFailureInfo(app)) = &failure.failure_info {
-            if matches!(app.r#type.as_str(), "ExecutionsStillExist" | "NoProgress" | "NotDeletedExecutionsStillExist") {
+            if matches!(
+                app.r#type.as_str(),
+                "ExecutionsStillExist" | "NoProgress" | "NotDeletedExecutionsStillExist"
+            ) {
                 let count = decode::<i64>(app.details.as_ref()).unwrap_or_default();
                 return Error::application(&failure.message, &app.r#type, false)
                     .with_details(value::single(value::json(&count)));
@@ -91,22 +100,38 @@ fn visibility_error(error: Error) -> Error {
     error
 }
 
-async fn delete_executions(ctx: &Context, params: &mut ReclaimResourcesParams) -> Result<Counts, Error> {
+async fn delete_executions(
+    ctx: &Context,
+    params: &mut ReclaimResourcesParams,
+) -> Result<Counts, Error> {
     let name = &params.namespace;
     let id = &params.namespace_id;
     if ctx.get_version("remove-std-vis", -1, 0) == -1 {
-        ctx.execute_local_activity(options(), "IsAdvancedVisibilityActivity", [value::json(name)])
-            .get().await?;
+        ctx.execute_local_activity(
+            options(),
+            "IsAdvancedVisibilityActivity",
+            [value::json(name)],
+        )
+        .get()
+        .await?;
     }
-    let count = ctx.execute_local_activity(
-        options(), "CountExecutionsAdvVisibilityActivity", [value::json(id), value::json(name)],
-    ).get().await?;
+    let count = ctx
+        .execute_local_activity(
+            options(),
+            "CountExecutionsAdvVisibilityActivity",
+            [value::json(id), value::json(name)],
+        )
+        .get()
+        .await?;
     params.total_executions_count = decode(count.as_ref())?;
     if params.total_executions_count == 0 {
         return Ok(Counts::default());
     }
     let mut input = serde_json::to_value(&*params).expect("serializable reclamation input");
-    input.as_object_mut().expect("struct input").remove("NamespaceDeleteDelay");
+    input
+        .as_object_mut()
+        .expect("struct input")
+        .remove("NamespaceDeleteDelay");
     let child = ctx.start_child_workflow(
         ChildOptions {
             workflow_id: format!("{DELETE_EXECUTIONS}/{name}"),
@@ -132,12 +157,22 @@ async fn delete_executions(ctx: &Context, params: &mut ReclaimResourcesParams) -
             ..Default::default()
         },
         "EnsureNoExecutionsAdvVisibilityActivity",
-        [value::json(id), value::json(name), value::json(&counts.error_count)],
-    ).get().await.map_err(visibility_error)?;
+        [
+            value::json(id),
+            value::json(name),
+            value::json(&counts.error_count),
+        ],
+    )
+    .get()
+    .await
+    .map_err(visibility_error)?;
     Ok(counts)
 }
 
-pub async fn run(ctx: &Context, mut params: ReclaimResourcesParams) -> Result<ReclaimResourcesResult, Error> {
+pub async fn run(
+    ctx: &Context,
+    mut params: ReclaimResourcesParams,
+) -> Result<ReclaimResourcesResult, Error> {
     if params.namespace_id.is_empty() {
         return Err(invalid("namespace ID is required"));
     }
@@ -162,12 +197,15 @@ pub async fn run(ctx: &Context, mut params: ReclaimResourcesParams) -> Result<Re
                 Ok(Some(value::single(value::json(&reply))))
             }
         },
-    ).await;
+    )
+    .await;
     let refresh = if ctx.get_version("namespace-refresh-dc", -1, 0) == -1 {
         Duration::from_secs(9)
     } else {
-        let result = ctx.execute_local_activity(options(), "GetNamespaceCacheRefreshInterval", [])
-            .get().await?;
+        let result = ctx
+            .execute_local_activity(options(), "GetNamespaceCacheRefreshInterval", [])
+            .get()
+            .await?;
         Duration::from_nanos(decode(result.as_ref())?)
     };
     ctx.sleep(refresh + Duration::from_secs(2)).await?;
@@ -185,9 +223,15 @@ pub async fn run(ctx: &Context, mut params: ReclaimResourcesParams) -> Result<Re
         let _ = timer.sleep(duration).await;
     }
     ctx.execute_local_activity(
-        options(), "DeleteNamespaceActivity",
-        [value::json(&params.namespace_id), value::json(&params.namespace)],
-    ).get().await?;
+        options(),
+        "DeleteNamespaceActivity",
+        [
+            value::json(&params.namespace_id),
+            value::json(&params.namespace),
+        ],
+    )
+    .get()
+    .await?;
     Ok(ReclaimResourcesResult {
         delete_success_count: counts.success_count,
         delete_error_count: counts.error_count,
@@ -206,14 +250,28 @@ mod tests {
             assert!(err.application_info().unwrap().non_retryable);
         }
         assert_eq!(parse_delay("720h").unwrap(), Duration::from_hours(720));
-        let mut state = Delay { next: Duration::ZERO, cancel: None };
-        assert_eq!(state.update(parse_delay("90m").unwrap()), "Namespace delete delay is updated to 1h30m0s.");
-        assert_eq!(state.update(parse_delay("0").unwrap()), "Namespace delete delay is removed.");
+        let mut state = Delay {
+            next: Duration::ZERO,
+            cancel: None,
+        };
+        assert_eq!(
+            state.update(parse_delay("90m").unwrap()),
+            "Namespace delete delay is updated to 1h30m0s."
+        );
+        assert_eq!(
+            state.update(parse_delay("0").unwrap()),
+            "Namespace delete delay is removed."
+        );
     }
 
     #[test]
     fn visibility_failure_retry_scope() {
-        for kind in ["ExecutionsStillExist", "NoProgress", "NotDeletedExecutionsStillExist", "other"] {
+        for kind in [
+            "ExecutionsStillExist",
+            "NoProgress",
+            "NotDeletedExecutionsStillExist",
+            "other",
+        ] {
             let cause = Error::application("still present", kind, true)
                 .with_details(value::single(value::json(&3)));
             let err = visibility_error(cause);
