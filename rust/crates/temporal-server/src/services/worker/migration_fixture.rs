@@ -1,21 +1,22 @@
-//! Mock-only service probe. Never construct a migration client here.
+//! Isolated service probe. Only namespace metadata can use a real reader.
 use async_trait::async_trait;
 use std::sync::Arc;
 use temporal_common::primitives::{
     DEFAULT_WORKER_TASK_QUEUE, MIGRATION_ACTIVITY_TASK_QUEUE, MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
 };
 use temporal_proto::temporal::api::common::v1::Payloads;
-use temporal_worker::global::{Global, migration::Activities};
+use temporal_worker::global::{Global, migration::{Activities, Metadata}};
 use temporal_workflow::{ActivityContext, Error, value};
 
-pub(super) fn bind(global: Global) -> Result<Global, String> {
+pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, String> {
+    let metadata = Arc::new(Metadata::new(shared.namespaces.clone(), shared.config.persistence.num_history_shards)?);
     global.with_migration(
-        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE)),
-        Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE)),
+        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone())),
+        Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, metadata)),
     )
 }
 
-struct Probe(&'static str);
+struct Probe(&'static str, Arc<Metadata>);
 
 #[async_trait]
 impl Activities for Probe {
@@ -25,7 +26,7 @@ impl Activities for Probe {
         ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
-        let info = ctx.info;
+        let info = &ctx.info;
         let invalid = || Error::application("unexpected migration probe", "Fixture", true);
         let body: serde_json::Value =
             value::from_json(value::first(input.as_ref())).map_err(|_| invalid())?;
@@ -33,6 +34,11 @@ impl Activities for Probe {
             && !info.is_local
             && info.task_queue == self.0
         {
+            if let Some(ns) = body["Namespace"].as_str()
+                && (ns.is_empty() || ns.starts_with("evals-migration-data-"))
+            {
+                return self.1.execute(name, ctx, input).await;
+            }
             let shards = match (self.0, name) {
                 (MIGRATION_ACTIVITY_TASK_QUEUE, "GetMetadata") => 4,
                 (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, "ShardedGetMetadata") => 32,

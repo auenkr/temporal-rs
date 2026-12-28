@@ -180,7 +180,7 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
     };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
-        migration_fixture::bind(global)?
+        migration_fixture::bind(global, shared)?
     } else {
         global
     };

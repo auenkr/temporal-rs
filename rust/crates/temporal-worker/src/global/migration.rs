@@ -1,4 +1,6 @@
-//! Opt-in migration queues for a dedicated test namespace. No built-in activity clients.
+//! Opt-in migration queues for a dedicated test namespace.
+mod metadata;
+pub use metadata::Metadata;
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};
 use async_trait::async_trait;
 use std::sync::Arc;

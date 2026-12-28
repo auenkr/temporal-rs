@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/worker/migration"
 	"google.golang.org/protobuf/proto"
 )
@@ -28,7 +29,7 @@ import (
 const routeProbe = "migration-routing-probe"
 
 type routeInput struct {
-	Queue, Activity, Mode string
+	Queue, Activity, Mode, Namespace string
 }
 
 func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataResponse, error) {
@@ -38,13 +39,14 @@ func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataRes
 	}
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: 10 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts, InitialInterval: time.Second, MaximumInterval: time.Second, BackoffCoefficient: 1}})
 	var out migration.MetadataResponse
-	err := workflow.ExecuteActivity(ctx, in.Activity, migration.MetadataRequest{Namespace: "mock-" + in.Mode}).Get(ctx, &out)
+	err := workflow.ExecuteActivity(ctx, in.Activity, migration.MetadataRequest{Namespace: in.Namespace}).Get(ctx, &out)
 	return out, err
 }
 
 type routeMock struct {
 	queue  string
 	shards int32
+	registry namespace.Registry
 }
 
 func (m *routeMock) GetMetadata(ctx context.Context, in migration.MetadataRequest) (migration.MetadataResponse, error) {
@@ -52,13 +54,18 @@ func (m *routeMock) GetMetadata(ctx context.Context, in migration.MetadataReques
 	if info.TaskQueue != m.queue {
 		return migration.MetadataResponse{}, temporal.NewNonRetryableApplicationError("wrong queue", "Fixture", nil)
 	}
+	if !strings.HasPrefix(in.Namespace,"mock-"){
+		result,err:=migration.EvalMetadata(ctx,m.registry,4,m.queue==primitives.MigrationShardedActivityTQ,in)
+		if err!=nil{return migration.MetadataResponse{},err}
+		return *result,nil
+	}
 	if in.Namespace == "mock-retry" && info.Attempt == 1 {
 		return migration.MetadataResponse{}, temporal.NewApplicationError("retry once", "RetryOnce")
 	}
 	return migration.MetadataResponse{NamespaceID: m.queue, ShardCount: m.shards}, nil
 }
 
-func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, kind, owner, dir string) {
+func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, kind, owner, dir, target, targetID string) {
 	t.Helper()
 	must := func(err error) {
 		t.Helper()
@@ -81,15 +88,16 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 	if kind == cluster.Go {
 		for _, r := range routes {
 			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
-			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards}, activity.RegisterOptions{Name: r.prefix})
+			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards,metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
 			must(w.Start())
 			// The caller checks live poller identities after these cases.
 			t.Cleanup(w.Stop)
 		}
 	}
 	for i, r := range routes {
+		checkMetadata(t,ctx,cli,kind,owner,dir,target,targetID,r.queue,r.prefix+"GetMetadata")
 		for _, mode := range []string{"success", "retry", "cross"} {
-			in := routeInput{r.queue, r.prefix + "GetMetadata", mode}
+			in := routeInput{r.queue, r.prefix + "GetMetadata", mode,"mock-"+mode}
 			if mode == "cross" {
 				in.Activity = routes[1-i].prefix + "GetMetadata"
 			}

@@ -46,6 +46,8 @@ func TestMigrationPoll(t *testing.T) {
 		}
 	}
 	ns := "evals-migration-" + uuid.NewString()
+	target := "evals-migration-data-"+uuid.NewString()
+	var targetID string
 	dir := os.Getenv("RESULTS")
 	cfg := filepath.Join(dir, "non-eager.yaml")
 	must(os.WriteFile(cfg, []byte("system.enableActivityEagerExecution:\n  - value: false\n"), 0600))
@@ -118,7 +120,15 @@ func TestMigrationPoll(t *testing.T) {
 			checkCatchup(t, hist, owner, run, params)
 			t.Logf("verified owner=%s mode=%s run=%s", owner, mode, run.GetRunID())
 		}
-		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir)
+		if kind==cluster.Go {
+			_,err=cli.WorkflowService().RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:target,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)})
+			must(err)
+			desc,err:=cli.WorkflowService().DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:target})
+			must(err)
+			targetID=desc.NamespaceInfo.Id
+			if _,err:=uuid.Parse(targetID);err!=nil{t.Fatal(err)}
+		}
+		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir,target,targetID)
 		queues := []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ}
 		for _, q := range queues {
 			resp, err := cli.WorkflowService().DescribeTaskQueue(ctx, &ws.DescribeTaskQueueRequest{Namespace: name, TaskQueue: &tq.TaskQueue{Name: q}, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY})
