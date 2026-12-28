@@ -1,0 +1,20 @@
+name: Lost promoted pickup response across History swap
+on:
+  push:
+    branches: [wip/m5-validity-lost, wip/m2-validity-lost]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lag:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-lost
+  restart:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-lost-restart

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -101,6 +102,18 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	if err != nil {
 		return err
 	}
+	raceClient := client
+	var relay *pickupRelay
+	var evidence pickupEvidence
+	if os.Getenv("VALIDITY_LOST") == "true" {
+		relay = &pickupRelay{owner: client, run: run, evidence: make(chan pickupEvidence, 2)}
+		var closeRelay func()
+		raceClient, closeRelay, err = relay.open()
+		if err != nil {
+			return err
+		}
+		defer closeRelay()
+	}
 	type result struct {
 		request *hs.RecordActivityTaskStartedRequest
 		reply   *hs.RecordActivityTaskStartedResponse
@@ -116,7 +129,7 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 			ready <- struct{}{}
 			<-start
 			begin := time.Now()
-			reply, err := client.RecordActivityTaskStarted(ctx, r)
+			reply, err := raceClient.RecordActivityTaskStarted(ctx, r)
 			results <- result{r, reply, err, begin, time.Now()}
 		}(request)
 	}
@@ -124,12 +137,23 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	<-ready
 	close(start)
 	winner, loser := <-results, <-results
-	if winner.err != nil {
+	if status.Code(winner.err) == codes.FailedPrecondition {
 		winner, loser = loser, winner
 	}
 	overlap := winner.begin.Before(loser.end) && loser.begin.Before(winner.end)
 	fmt.Printf("pickup race run=%s overlap=%t winner=%s status=%v loser=%s err=%v\n", run, overlap, winner.request.PollRequest.Identity, status.Code(winner.err), loser.request.PollRequest.Identity, loser.err)
-	if !overlap || winner.err != nil || winner.request.RequestId == loser.request.RequestId {
+	if relay != nil {
+		if relay.calls.Load() != 2 || len(relay.evidence) != 1 || winner.reply != nil || status.Code(winner.err) != codes.Unavailable || status.Convert(winner.err).Message() != lostPickupMessage {
+			return fmt.Errorf("expected a single suppressed response, calls=%d successes=%d err=%v", relay.calls.Load(), len(relay.evidence), winner.err)
+		}
+		evidence = <-relay.evidence
+		if evidence.id != winner.request.RequestId {
+			return fmt.Errorf("lost response request mismatch")
+		}
+	} else if winner.err != nil {
+		return winner.err
+	}
+	if !overlap || winner.request.RequestId == loser.request.RequestId {
 		return fmt.Errorf("expected overlapping requests with one winner: %v", winner.err)
 	}
 	if err := obsoletePickup(loser.reply, loser.err); err != nil {
@@ -137,6 +161,10 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	}
 	req, other = winner.request, loser.request
 	started := winner.reply
+	if relay != nil {
+		// Only the oracle sees the suppressed response. Replay uses the original request.
+		started = evidence.reply
+	}
 	if started.GetActivityRunId() != run.String() || started.GetAttempt() != 2 || started.GetStartedTime() == nil {
 		return fmt.Errorf("unexpected promoted pickup response")
 	}
@@ -148,6 +176,9 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	fmt.Printf("pickup race execution version=%d to %d\n", base, committed)
 	if err != nil || committed != base+1 {
 		return fmt.Errorf("expected exactly one persisted start: %v", err)
+	}
+	if relay != nil && evidence.rows != before {
+		return fmt.Errorf("commit read at response loss differs from pre-swap storage")
 	}
 	if err := beforeReplay(before); err != nil {
 		return err
@@ -162,6 +193,30 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 	replayed, err := standaloneRows(ctx, "global_standby", run)
 	if err != nil {
 		return err
+	}
+	if relay != nil {
+		tuple, err := attemptTuple(ctx, run)
+		v, versionErr := version(replayed)
+		fmt.Printf("lost pickup replay committed=%d replayed=%d attemptTupleUnchanged=%t rowsUnchanged=%t\n", committed, v, evidence.attempt == tuple, before == replayed)
+		if err != nil || versionErr != nil {
+			return fmt.Errorf("winning replay read: %v %v", err, versionErr)
+		}
+		_, original, _ := strings.Cut(evidence.attempt, "|")
+		_, current, _ := strings.Cut(tuple, "|")
+		goReplay := (os.Getenv("RESTORE_RUST_PEERS") == "go") == (os.Getenv("VALIDITY_RESTART") == "true")
+		fmt.Printf("lost pickup goReplay=%t exactAttemptBytes=%t physicalNoWrite=%t\n", goReplay, original == current, evidence.attempt == tuple && before == replayed)
+		if original != current {
+			return fmt.Errorf("winning replay changed LastAttempt bytes")
+		}
+		if goReplay {
+			// Pin the Go rewrite separately from the strict Rust no-write check.
+			if v != committed+1 || evidence.attempt == tuple {
+				return fmt.Errorf("unexpected Go replay write pattern")
+			}
+		} else if v != committed || evidence.attempt != tuple || before != replayed {
+			return fmt.Errorf("Rust replay rewrote persisted start")
+		}
+		evidence.attempt = tuple
 	}
 	for _, rows := range []string{before, replayed} {
 		var attempt activity.ActivityAttemptState
@@ -185,6 +240,12 @@ func promotedPickup(ctx context.Context, client hs.HistoryServiceClient, req *hs
 		return err
 	}
 	after, err := standaloneRows(ctx, "global_standby", run)
+	if relay != nil {
+		tuple, tupleErr := attemptTuple(ctx, run)
+		if tupleErr != nil || tuple != evidence.attempt {
+			return fmt.Errorf("loser replay rewrote persisted attempt: %v", tupleErr)
+		}
+	}
 	if err != nil || replayed != after {
 		return fmt.Errorf("duplicate pickup changed storage: %v", err)
 	}

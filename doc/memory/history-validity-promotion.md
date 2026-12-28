@@ -76,3 +76,20 @@ The reference was invalid before and after replay. Each replacement kept
 the original attempt-two start on winner replay and rejected the loser
 without a write. Winner replay checks logical identity independently of
 record version. These were graceful same-database switches after acknowledgment.
+
+## Lost successful pickup response before replacement
+
+[Actions 52145417392](https://github.com/auenkr/temporal-rs/actions/runs/52145417392) passed the four measured behaviors at `27d8afd5568919df2464bce48372f2db16e0c374`. Apply after `1b29d5e0a` from `wip/m5-validity-lost`. The isolated `history-validity-lost.yml` wrapper uses the same global incremental scenario with `fixture=validity-lost` for swaps and `fixture=validity-lost-restart` for same-implementation controls. No production or pinned Go changes.
+
+A loopback gRPC relay forwards both competing pickup requests to the promoted owner with retries disabled. Only after the upstream success and separate committed PostgreSQL reads does it suppress that response and return Unavailable with no response body. The loser receives the original typed obsolete rejection. Require exactly two forwards, one upstream success matching the suppressed request ID, and identical committed CHASM rows and DB version at loss and before shutdown. The caller replays the original request directly on the replacement. The harness uses the suppressed response only as an oracle for the original start. This models response loss after commit, followed by graceful process replacement, without a crash during commit.
+
+| Race → replay | Job | Artifact | Winner replay DB version | LastAttempt tuple |
+| --- | --- | --- | --- | --- |
+| Go → Rust | 161243786477 | 17989663860 | 4 → 4 | unchanged |
+| Rust → Go | 161243786967 | 17989544303 | 4 → 5 | rewritten |
+| Go → Go | 161243787152 | 17990663220 | 4 → 5 | rewritten |
+| Rust → Rust | 161243787214 | 17990917293 | 4 → 4 | unchanged |
+
+Every race advanced version 3 to 4 exactly once. All four winner replays preserved byte-identical LastAttempt data, request ID, worker, component reference, stamps, count and start time. Every loser replay returned the same typed FailedPrecondition and left both the stored rows and LastAttempt transaction ID unchanged. Validity stayed false after replacement and replay.
+
+The strict physical no-write criterion failed for Rust → Go in [52144087626](https://github.com/auenkr/temporal-rs/actions/runs/52144087626). The Go → Go control reproduced the extra write. The final fixture asserts this distinction explicitly using PostgreSQL xmin and the execution version. Rust replay must leave the entire observed snapshot unchanged. Go replay must advance the version once and rewrite the tuple with identical bytes. No duplicate start occurred. Physical no-write is verified only for Rust replay and only for the observed rows. The controls cover one race per pairing.

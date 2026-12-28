@@ -23,6 +23,9 @@ func swapPickupHistory(ctx context.Context, cell *restoreCluster) error {
 	default:
 		return fmt.Errorf("unexpected pickup swap topology")
 	}
+	if os.Getenv("VALIDITY_RESTART") == "true" {
+		to = from
+	}
 	listener := func(ctx context.Context, impl string, pid int) error {
 		path, err := verifiedExecutable(pid, impl)
 		if err != nil {
