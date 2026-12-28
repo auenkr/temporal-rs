@@ -1,0 +1,9 @@
+# Isolated deployment version reads
+
+Branch t3/worker-deployment-read from 00386a2e7. Runtime 3252490c adds an optional VersionReader to the guarded deployment startup probe. The default provider returns None, and normal Components startup still does not register deployment polling. Commit 1bd911a238e7d2d7156498a60d566cb53ff40763 adds the comparison and branch-specific workflow selector. Preserve the receiving branch's push selector on integration.
+
+Actions 52277741594 job 161670097609 artifact 18042592985 passed. Pinned Go 6f1263af4e13f70502187053004d4680d582e043 ran the real workerdeployment.Activities methods with a client-free test double. DescribeVersionFromWorkerDeployment must pass reportTaskQueueStats=false and return only the ordered queue infos (same name, workflow and activity types). IsVersionMissingTaskQueues passes previous then new version, returning the provider's boolean. Both missing and present were compared, including the zero-length protobuf for false.
+
+The Actions-only build added synthetic probe workflows to the guarded registry. Rust Workers 37675 and 37822 each dispatched the three reads on the per-namespace queue before and after restart. Each history required one scheduled activity, attempt 1, selected Worker identity, Go-equivalent decoded completion and workflow closure. The four earlier startup cases remained green. The excluded namespace retained five then ten pending histories and no workflow or activity pollers. Public internal-queue rejection, four component tests, formatting and Worker Clippy passed.
+
+This verifies activity adapters and service dispatch, not live version discovery, Matching backlog/add-rate decisions, deployment changes or in-flight recovery. The oracle and Rust provider both use fixed inputs and no deployment clients. The production lookup implementation and remaining deployment dependencies are still required before enabling shared polling.
