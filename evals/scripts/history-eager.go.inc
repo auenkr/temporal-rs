@@ -6,7 +6,7 @@
     }
     switch req := args.(type) {
     case *RespondWorkflowTaskCompletedRequest:
-        if err != nil && string(window) == "eager-cross-legacy" {
+        if err != nil && (string(window) == "eager-cross-legacy" || string(window) == "eager-cross-different-legacy") {
             row["code"], row["message"] = serviceerror.ToStatus(err).Code().String(), serviceerror.ToStatus(err).Message()
         }
         stamp := req.GetCompleteRequest().GetWorkerVersionStamp()
@@ -26,11 +26,15 @@
         row["requests"], row["grants"] = requests, grants
     case *RecordActivityTaskStartedRequest:
         row["queue"] = req.GetPollRequest().GetTaskQueue().GetName()
+        row["worker"] = req.GetPollRequest().GetIdentity()
+        row["pollBuild"] = req.GetPollRequest().GetWorkerVersionCapabilities().GetBuildId()
         start := reply.(*RecordActivityTaskStartedResponse)
         row["run"], row["event"] = req.GetWorkflowExecution().GetRunId(), req.GetScheduledEventId()
         row["id"] = start.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetActivityId()
         row["attempt"] = start.GetAttempt()
     case *RespondActivityTaskCompletedRequest:
+        row["worker"] = req.GetCompleteRequest().GetIdentity()
+        row["build"] = req.GetCompleteRequest().GetWorkerVersion().GetBuildId()
         task := decodeTask(req.GetCompleteRequest().GetTaskToken())
         row["run"], row["event"] = task.GetRunId(), task.GetScheduledEventId()
         row["id"], row["attempt"] = task.GetActivityId(), task.GetAttempt()

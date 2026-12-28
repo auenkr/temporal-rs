@@ -28,6 +28,9 @@ frontend.workerVersioningDataAPIs:
   - value: true
     constraints:
       namespace: eager-cross-legacy
+  - value: true
+    constraints:
+      namespace: eager-cross-different-legacy
 frontend.workerVersioningRuleAPIs:
   - value: true
     constraints:
@@ -35,3 +38,6 @@ frontend.workerVersioningRuleAPIs:
   - value: true
     constraints:
       namespace: eager-cross-assigned
+  - value: true
+    constraints:
+      namespace: eager-cross-different-assigned

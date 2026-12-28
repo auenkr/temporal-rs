@@ -39,3 +39,25 @@ two cross-queue scenarios. Its 16 scenarios expect 12 inline grants, 11
 Matching starts, two pre-start cancellations, 23 completions and one separate
 legacy rejection per owner. These are combined expectations. The two runs
 above verified different scenario sets.
+
+## Different destination builds
+
+`wip/m5-eager-destination` extends `d32506f36`. The single targeted `history_eager_peers` Actions run `52183666525`, job `161366810922`, passed at `bef09d86f2684604a13246be1d34307ad0668f7b` against pinned Go `6f1263af4e13f70502187053004d4680d582e043`. Artifact `18005693776` contains both peer traces and listener proofs. No production change was required.
+
+The destination queue has its own default build, different from the workflow worker build. The two new cases compare actual worker identities, completion stamps and destination queues. After workflow closure the fixture links each scheduled event to its unique attempt-one start and completion and checks both worker identities. Recorded event IDs were identical on Go and Rust History.
+
+| Case | Outcome | Schedule → start → completion |
+| --- | --- | --- |
+| Legacy compatible | Exact InvalidArgument, one failed workflow task, no activity scheduled | None |
+| Legacy default | Destination worker through Matching | 5 → 6 → 7 |
+| Assigned compatible | Source workflow worker inline | 6 → 7 → 8 |
+| Assigned default | Destination worker through Matching | 5 → 10 → 11 |
+
+Go Matching clears the legacy poll build ID before RecordActivityTaskStarted when using a compatibility set. The trace therefore requires an empty legacy poll build, the destination worker identity and the destination build on completion. Assignment rules retain the destination build on the poll. Both assigned commands target the destination queue, yet the compatible one still executes on the source worker under the default unchecked eager policy.
+
+All fifteen scenarios together produced ten inline grants, eleven Matching starts and twenty-one completions per implementation. Two legacy compatible rejections per side cover same and different destination builds separately. No redirects, deployments or forced grant checks were added to these versioned cases.
+
+The expanded M2 checker keeps the mixed, paused and same-task cancellation
+cases. The 18 scenarios now expect 13 inline grants, 13 Matching starts,
+two pre-start cancellations, 26 completions and two separate legacy
+rejections per owner. Run 52183666525 verified the 15 source scenarios.
