@@ -2,7 +2,11 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -11,9 +15,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/historyservice/v1"
 	commonnexus "go.temporal.io/server/common/nexus"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -47,7 +49,11 @@ func nexusCompletion(name, frontend, history string) Scenario {
 		var cases []completionCase
 		for _, state := range []string{"succeeded", "failed", "canceled"} {
 			early := state == "succeeded"
-			run, _, token, err := StartNexusCompletion(ctx, env.Client, env.Namespace, early)
+			id := ""
+			if os.Getenv("NEXUS_WINDOW") == "true" {
+				id = "history-window-" + state
+			}
+			run, _, token, err := startNexusCompletion(ctx, env.Client, env.Namespace, early, id)
 			if err != nil {
 				return fmt.Errorf("prepare %s: %w", state, err)
 			}
@@ -85,7 +91,31 @@ func nexusCompletion(name, frontend, history string) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
 			return err
 		}
-		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		proof := func(phase string) error {
+			pids, err := json.Marshal(env.Cluster.PIDs())
+			if err != nil {
+				return err
+			}
+			cmd := exec.CommandContext(ctx, "python3", "scripts/history-baseline.py", phase, history, string(pids))
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
+		}
+		if os.Getenv("NEXUS_WINDOW") == "true" {
+			dir := filepath.Join(os.Getenv("RESULTS"), "history-baseline", history)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return err
+			}
+			if err := proof("before"); err != nil {
+				return err
+			}
+			f, err := os.Create(filepath.Join(dir, "calls.jsonl"))
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(f))
+		}
+		conn, err := historyConn(ctx)
 		if err != nil {
 			return err
 		}
@@ -119,6 +149,11 @@ func nexusCompletion(name, frontend, history string) Scenario {
 			}
 			if _, err := h.CompleteNexusOperation(ctx, req); status.Code(err) != codes.NotFound {
 				return fmt.Errorf("%s duplicate: want NotFound, got %v", req.State, err)
+			}
+		}
+		if os.Getenv("NEXUS_WINDOW") == "true" {
+			if err := proof("after"); err != nil {
+				return err
 			}
 		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
