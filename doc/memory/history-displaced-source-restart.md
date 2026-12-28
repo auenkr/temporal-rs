@@ -37,3 +37,17 @@ Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed fo
 ### M2 with continuous Rust receiver
 
 [Actions 52326581032](https://github.com/auenkr/temporal-rs/actions/runs/52326581032) passed at 9c43c2768. Go source job 161834549498 restarted PID 6400 → 6984 with Rust receiver 6323 unchanged. Rust source job 161834549066 restarted PID 7237 → 7779 with Rust receiver 7152 unchanged. Streams 6 and 8 respectively reached exclusive 2097152 with one sync and one repair through completion using the original token. The workflow remains available manually.
+
+## Cross-language source replacement before acknowledgment
+
+`wip/m5-displaced-source-swap` extends `82f24b9a6`. Actions 52166395415 passed at `56dee305274af0875e99cbbd941604aa5f6dee2c` with `fixture=displaced-source-swap`. Both jobs kept Rust receiver History alive and replaced only standby History on the original database. Compare with same-language restarts in 52164525208 above. The relay chooses its replay checks from the replacement language.
+
+| Observation | Go → Rust job 161310996014 | Rust → Go job 161310995698 |
+| --- | --- | --- |
+| Continuous Rust receiver PID | 23191 | 24817 |
+| Source PID | 23273 → 23829 | 24901 → 25500 |
+| Stream | 4 → 7 | 4 → 8 |
+| Withheld exclusive watermark | 1048611 | 1048609 |
+| Start, heartbeat slots, termination | 1048606, 1048608, 1048610, 1048614 | 1048604, 1048606, 1048608, 1048610 |
+
+Rust read Go's queue and regenerated four count 4 terminal snapshots. Go read Rust's queue and sent a mutation from count zero followed by verification of 2, 3 and 4. Each matched its own restart control. Both reached exclusive 2097152 without stale base reuse. Exactly one repair from version 2 count 1 occurred through original-token completion. The loser retained the exact heartbeat and termination at record 3 across downtime and replay. The winner's pointer including xmin and rows stayed unchanged until completion. No production fix was needed. This pair covers one source replacement with a live Rust receiver and surviving PostgreSQL. It does not exercise a fixed Go receiver or concurrent crashes.

@@ -576,9 +576,10 @@ jobs:
                 export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
                 export DISPLACED_COLD="${{ inputs.fixture == 'displaced-cold' || inputs.fixture == 'displaced-swap' || inputs.fixture == 'displaced-repeat' || inputs.fixture == 'displaced-source' }}"
                 export DISPLACED_ORDER="${{ startsWith(inputs.fixture, 'displaced-') }}"
-                if [[ '${{ inputs.fixture }}' == displaced-source-restart || '${{ inputs.fixture }}' == displaced-source-restart-rust ]]; then
+                if [[ '${{ inputs.fixture }}' == displaced-source-restart || '${{ inputs.fixture }}' == displaced-source-restart-rust || '${{ inputs.fixture }}' == displaced-source-swap ]]; then
                   export DISPLACED_COLD=true DISPLACED_SOURCE_RESTART=true
-                  export DISPLACED_RUST_RECEIVER="${{ inputs.fixture == 'displaced-source-restart-rust' }}"
+                  export DISPLACED_RUST_RECEIVER="${{ inputs.fixture != 'displaced-source-restart' }}"
+                  export DISPLACED_SWAP="${{ inputs.fixture == 'displaced-source-swap' }}"
                 fi
                 gofmt -d cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go
                 test -z "$(gofmt -l cmd/evals/{displaced_cold,replication_backfill,global_restore,activity_standalone_run_conflict}.go)"
