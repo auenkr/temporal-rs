@@ -1,7 +1,4 @@
 use super::*;
-use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::{
-    ApplyPeerTask, PeerApplyOutcome as Peer, PeerApplyStatus,
-};
 use crate::tasks::{Task, TaskKind};
 use crate::time::{Duration, Time, ZERO, add, time_value, to_proto_timestamp};
 use prost::Message;
@@ -16,6 +13,9 @@ use temporal_proto::temporal::api::failure::v1::{
     ApplicationFailureInfo, Failure, failure::FailureInfo,
 };
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::ApplyLocalTask;
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::{
+    ApplyPeerTask, PeerApplyOutcome as Peer, PeerApplyStatus,
+};
 use temporal_proto::temporal::{
     api::enums::v1::EventType,
     server::{
@@ -380,7 +380,11 @@ impl WorkflowApi {
         let TaskKind::Chasm(c) = &task.kind else {
             unreachable!()
         };
-        let data = c.info.data.as_ref().ok_or_else(|| Error::internal("missing peer task"))?;
+        let data = c
+            .info
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing peer task"))?;
         let timer = c.category == Category::TIMER;
         let apply = ApplyPeerTask::decode(&data.data[..])
             .map_err(|err| Error::internal(err.to_string()))?;
@@ -388,12 +392,19 @@ impl WorkflowApi {
         if !timer && cell != &c.destination {
             return Err(Error::invalid_argument("peer destination mismatch"));
         }
-        let expected = if timer { Peer::FailedRetriable } else { Peer::Pending };
+        let expected = if timer {
+            Peer::FailedRetriable
+        } else {
+            Peer::Pending
+        };
         let valid = |state: &NamespaceMutationState| {
             state.status() == ComponentStatus::Running
-                && state.local_apply.as_ref().is_some_and(|local| matches!(
-                    local.outcome(), LocalApplyOutcome::Committed | LocalApplyOutcome::SkippedShadow
-                ))
+                && state.local_apply.as_ref().is_some_and(|local| {
+                    matches!(
+                        local.outcome(),
+                        LocalApplyOutcome::Committed | LocalApplyOutcome::SkippedShadow
+                    )
+                })
                 && state.peer_apply.get(cell).is_some_and(|peer| {
                     peer.outcome() == expected && peer.attempt_count == apply.attempt
                 })
@@ -411,8 +422,13 @@ impl WorkflowApi {
             Ok(Peer::Pending)
         } else {
             lease.release()?;
-            let mutation = component.mutation.as_ref().ok_or_else(|| Error::internal("missing mutation"))?;
-            let result = self.send_namespace_peer(task, &apply, mutation, shard.current_cluster_name()).await;
+            let mutation = component
+                .mutation
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing mutation"))?;
+            let result = self
+                .send_namespace_peer(task, &apply, mutation, shard.current_cluster_name())
+                .await;
             lease = self.any_run(&shard, key, archetype).await?;
             result
         };
@@ -437,11 +453,26 @@ impl WorkflowApi {
                     ..Default::default()
                 });
                 let positive = |value: Duration, fallback| {
-                    if value > Duration::ZERO { value } else { fallback }
+                    if value > Duration::ZERO {
+                        value
+                    } else {
+                        fallback
+                    }
                 };
-                let expiration = config::PEER_RETRY_EXPIRATION_INTERVAL.get(&self.dynamic).get();
-                let deadline = add(time_value(peer.first_attempt_at.as_ref()), positive(expiration, Duration::from_hours(168)));
-                if matches!(err.code(), tonic::Code::InvalidArgument | tonic::Code::NotFound | tonic::Code::Unimplemented) || now >= deadline {
+                let expiration = config::PEER_RETRY_EXPIRATION_INTERVAL
+                    .get(&self.dynamic)
+                    .get();
+                let deadline = add(
+                    time_value(peer.first_attempt_at.as_ref()),
+                    positive(expiration, Duration::from_hours(168)),
+                );
+                if matches!(
+                    err.code(),
+                    tonic::Code::InvalidArgument
+                        | tonic::Code::NotFound
+                        | tonic::Code::Unimplemented
+                ) || now >= deadline
+                {
                     Peer::FailedTerminal
                 } else {
                     let initial = config::PEER_RETRY_INITIAL_INTERVAL.get(&self.dynamic).get();
@@ -454,9 +485,14 @@ impl WorkflowApi {
                     Peer::FailedRetriable
                 }
             }
-        }.into();
+        }
+        .into();
         let attempt = peer.attempt_count;
-        if component.peer_apply.values().all(|p| !matches!(p.outcome(), Peer::Pending | Peer::FailedRetriable)) {
+        if component
+            .peer_apply
+            .values()
+            .all(|p| !matches!(p.outcome(), Peer::Pending | Peer::FailedRetriable))
+        {
             component.status = ComponentStatus::Completed.into();
         }
         state.clear_namespace_peer(cell)?;
@@ -479,11 +515,22 @@ impl WorkflowApi {
             ApplyNamespaceMutationRequest, apply_namespace_mutation_response::Outcome,
         };
         let target = &apply.target_cell;
-        let detail = mutation.namespace_detail.as_ref().expect("validated detail");
+        let detail = mutation
+            .namespace_detail
+            .as_ref()
+            .expect("validated detail");
         let attributes = task_attributes(mutation.operation(), detail);
-        let removed_peer = !mutation.shadow && mutation.operation() == NamespaceOperation::Update
+        let removed_peer = !mutation.shadow
+            && mutation.operation() == NamespaceOperation::Update
             && mutation.removed_peers.as_ref().map_or_else(
-                || !detail.replication_config.as_ref().expect("validated config").clusters.contains(target),
+                || {
+                    !detail
+                        .replication_config
+                        .as_ref()
+                        .expect("validated config")
+                        .clusters
+                        .contains(target)
+                },
                 |removed| removed.cells.contains(target),
             );
         let request = ApplyNamespaceMutationRequest {
@@ -499,7 +546,9 @@ impl WorkflowApi {
             target_cluster: target.clone(),
             ..Default::default()
         };
-        let client = self.replication_clients.as_ref()
+        let client = self
+            .replication_clients
+            .as_ref()
             .ok_or_else(|| tonic::Status::unavailable("missing namespace peer client"))?
             .admin(target)?;
         let mut request = tonic::Request::new(request);
@@ -515,4 +564,3 @@ impl WorkflowApi {
         }
     }
 }
-

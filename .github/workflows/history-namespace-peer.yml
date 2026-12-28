@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  reapply:
+  compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
-          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          printf '\nhistory.enableTransitionHistory:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/peer.trace"
           test "$(grep -c '^namespace peer ' "$RESULTS/peer.trace")" -eq 5
           test ! -s "$RESULTS/format.log"

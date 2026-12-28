@@ -41,7 +41,11 @@ impl MutableState {
         if due == crate::time::ZERO {
             self.schedule_namespace_task(
                 generate_type_id("namespacereplication.apply_peer"),
-                encode(&ApplyPeerTask { target_cell, attempt }).into(),
+                encode(&ApplyPeerTask {
+                    target_cell,
+                    attempt,
+                })
+                .into(),
                 cell,
                 due,
                 offset,
@@ -49,7 +53,11 @@ impl MutableState {
         } else {
             self.schedule_namespace_task(
                 generate_type_id("namespacereplication.apply_peer_backoff"),
-                encode(&ApplyPeerBackoffTask { target_cell, attempt }).into(),
+                encode(&ApplyPeerBackoffTask {
+                    target_cell,
+                    attempt,
+                })
+                .into(),
                 "",
                 due,
                 offset,
@@ -69,7 +77,8 @@ impl MutableState {
             }
             task.type_id != generate_type_id("namespacereplication.apply_peer_backoff")
                 || !task.data.as_ref().is_some_and(|data| {
-                    ApplyPeerBackoffTask::decode(&data.data[..]).is_ok_and(|t| t.target_cell == cell)
+                    ApplyPeerBackoffTask::decode(&data.data[..])
+                        .is_ok_and(|t| t.target_cell == cell)
                 })
         });
         Ok(())
@@ -171,7 +180,13 @@ impl MutableState {
                 .as_ref()
                 .expect("pending apply")
                 .attempt_count;
-            self.schedule_namespace_task(type_id, encode(&ApplyLocalTask { attempt }).into(), "", due, 1)?;
+            self.schedule_namespace_task(
+                type_id,
+                encode(&ApplyLocalTask { attempt }).into(),
+                "",
+                due,
+                1,
+            )?;
         }
         self.chasm_updates.insert(String::new());
         if component.status() == ComponentStatus::Running {
