@@ -1,0 +1,14 @@
+name: History delayed termination after displacement
+on:
+  push:
+    branches: [wip/m5-clock-termination]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  termination:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_run_clock
+      fixture: late-termination

@@ -533,6 +533,7 @@ jobs:
                   export CLOCK_BOUNDARY="$ACTIVITY_PROMOTION" ACTIVITY_PROMOTION=default
                   if [[ '${{ inputs.history_case }}' == activity_failback_clock_origin ]]; then export CLOCK_BOUNDARY=origin; fi
                 fi
+                if [[ "${{ inputs.fixture == 'late-termination' }}" == true ]]; then export CLOCK_BOUNDARY=late-termination; fi
                 export FAILBACK_RUN_CLOCK=true FAILBACK_RUN_CONFLICT=true
                 gofmt -d cmd/evals/{activity_failback,activity_standalone_run_conflict,activity_standalone_divergence}.go
                 test -z "$(gofmt -l cmd/evals/{activity_failback,activity_standalone_run_conflict,activity_standalone_divergence}.go)"
