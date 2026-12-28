@@ -268,3 +268,7 @@ The run-specific result and exactly two ordered starts remained intact past
 the unused workflow timeout. This covers replacement before the retry is
 due following a pre-send failure. It does not test a lost acknowledgment
 after receiver commit or a replacement that starts with an overdue timer.
+
+### M2 integrated Rust takeover
+
+[Actions 52337160958](https://github.com/auenkr/temporal-rs/actions/runs/52337160958) passed at 938bcf788 with scheduler_backoff_rust enabled alongside scheduler_backoff_handback, scheduler_callback_fault and scheduler_retry_blocker. Timeout was disabled. Go→Rust job 161870868701 verified the pending callback at 16:45:23.422 UTC before its original due time of 16:45:40.751. Rust→Rust job 161870869081 verified it at 16:45:47.823 before 16:46:00.576. Both paired Go→Go controls passed. Attempt two preserved the expected result and the two ordered starts. Overdue startup and loss after receiver commit remain outside this comparison.
