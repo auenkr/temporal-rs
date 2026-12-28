@@ -16,7 +16,8 @@ use temporal_proto::temporal::{
         deployment::v1::{
             WorkerDeploymentVersionInfo, worker_deployment_version_info::VersionTaskQueueInfo,
         },
-        query::v1::WorkflowQuery, workflowservice::v1::QueryWorkflowRequest,
+        query::v1::WorkflowQuery,
+        workflowservice::v1::QueryWorkflowRequest,
     },
     server::api::{
         deployment::v1::QueryDescribeVersionResponse,

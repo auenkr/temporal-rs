@@ -6,7 +6,9 @@ pub(super) fn register(registry: &mut Registry) {
         ctx.set_query_handler("describe-wci", |_| {
             let group = serde_json::json!({"task_types": [1, 2], "region_ids": ["fixture"]});
             let spec = serde_json::json!({"scaling_group_specs": {"primary": group}});
-            Ok(value::single(value::json(&serde_json::json!({"spec": spec}))))
+            Ok(value::single(value::json(
+                &serde_json::json!({"spec": spec}),
+            )))
         });
         ctx.sleep(Duration::from_secs(180)).await?;
         Ok(None)

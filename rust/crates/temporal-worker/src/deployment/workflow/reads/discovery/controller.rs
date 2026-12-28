@@ -8,7 +8,10 @@ use temporal_proto::temporal::api::{
 };
 
 impl VersionDiscovery {
-    pub(super) async fn controller(&self, id: String) -> Result<Option<ComputeConfig>, ServiceError> {
+    pub(super) async fn controller(
+        &self,
+        id: String,
+    ) -> Result<Option<ComputeConfig>, ServiceError> {
         let request = history::QueryWorkflowRequest {
             namespace_id: self.namespace_id.clone(),
             request: Some(QueryWorkflowRequest {
