@@ -43,3 +43,5 @@ Go → Rust job 161782041353 retained version 6 on replay. Rust → Go
 job 161782041905 advanced 6 → 7 with only root metadata changed.
 Neither wrote again at the timer boundary. This confirms a replay
 metadata difference despite matching cancellation data and behavior.
+
+Resolved on 3bddfddbd in [the combined replay and handback comparison](history-promoted-cancel-replay.md#combined-branch), Actions 52315589311.
