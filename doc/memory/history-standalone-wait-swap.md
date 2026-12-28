@@ -27,3 +27,15 @@ The separate package formatting job failed in that workflow.
 [Formatting recheck 52260115906](https://github.com/auenkr/temporal-rs/actions/runs/52260115906)
 passed after rustfmt layout changes at `5db5a32b1`. The paired job was
 not repeated. Temporary verification wiring was removed.
+
+## M2 queue for cancellation and deadlines after replacement
+
+Queue `t3/history-describe-wait-cancel` fixture `af5ba7a1d` then evidence
+`ed7c49bed` once after the integrated Describe wait fix. The full delta
+from `bb559bf9c` applies cleanly at `98a6a6695`. No Rust changes.
+[Source job 161237621325](https://github.com/auenkr/temporal-rs/actions/runs/52143479823/job/161237621325)
+passed all owner pairs. Explicit cancellation and client-only expiry returned
+Canceled and DeadlineExceeded respectively. A propagated deadline returned
+buffered empty OK. SQL stayed unchanged and the same resubmitted token woke
+on pickup. This covers resubmission after replacement. In-flight survival
+and internal waiter cleanup remain unverified. Combined verification is pending.
