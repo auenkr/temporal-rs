@@ -1,0 +1,64 @@
+name: Worker deletion parent scheduling
+on:
+  workflow_call:
+  push:
+    branches: [t3/system-worker-delete-parent]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  parent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PARENT_DIR: ${{ github.workspace }}/parent
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare isolated SDK probe and formatting
+        run: |
+          mkdir -p "$PARENT_DIR"
+          git rev-parse HEAD > "$PARENT_DIR/revision"
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt evals/scripts/delete-parent.go.inc > "$PARENT_DIR/delete-parent.go.inc"
+          cp "$PARENT_DIR/delete-parent.go.inc" go/service/worker/deletenamespace/eval_parent_test.go
+          cd rust
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/{contract,parent}.rs crates/temporal-workflow/src/context.rs crates/temporal-worker/tests/delete_namespace_sequence/parent.rs
+      - name: Capture pinned Go SDK commands against fake service
+        working-directory: go
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 2m -v -run '^TestParentCommands$' ./service/worker/deletenamespace
+      - name: Capture Rust commands from the identical tasks
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-workflow --lib
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence parent_cases::capture -- --ignored --exact --nocapture
+      - name: Compare commands and replay both sets with pinned Go
+        working-directory: go
+        run: |
+          set -o pipefail
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestParentReplay$' ./service/worker/deletenamespace | tee "$PARENT_DIR/go.log"
+          test "$(grep -c 'verified Go replay ' "$PARENT_DIR/go.log")" = 14
+      - name: Replay both sets without activities in Rust
+        working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence parent_cases::replay_both -- --ignored --exact --nocapture | tee "$PARENT_DIR/rust.log"
+          test "$(grep -c 'verified Rust replay ' "$PARENT_DIR/rust.log")" = 14
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/delete_namespace_sequence/parent.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: parent-captures
+          path: parent

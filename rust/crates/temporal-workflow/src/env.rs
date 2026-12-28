@@ -34,7 +34,7 @@ pub(crate) type Value = Option<Payloads>;
 pub(crate) type Outcome = Result<Option<Payloads>, Error>;
 pub(crate) type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(crate) type QueryHandler =
-    Arc<dyn Fn(Option<&Payloads>) -> Result<Payloads, String> + Send + Sync>;
+    Arc<dyn Fn(Option<&Payloads>, DateTime<Utc>) -> Result<Payloads, String> + Send + Sync>;
 
 pub(crate) type FutureId = usize;
 pub(crate) type ChannelId = usize;

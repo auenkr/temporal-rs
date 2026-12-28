@@ -796,7 +796,7 @@ fn is_local_activity(event: &temporal_proto::temporal::api::history::v1::History
 
 fn run_query(env: &Env, query: &WorkflowQuery) -> Result<Payloads, String> {
     if let Some(handler) = env.queries.get(&query.query_type) {
-        return handler(query.query_args.as_ref());
+        return handler(query.query_args.as_ref(), env.replay_time);
     }
     let own = [
         "__stack_trace",
@@ -894,6 +894,7 @@ fn next_run(env: &Env, next: &ContinueAsNew) -> ContinueAsNewWorkflowExecutionCo
             name: or(&next.workflow_type, &info.workflow_type),
         }),
         input: next.input.clone(),
+        header: Some(Default::default()),
         inherit_build_id: task_queue == info.task_queue,
         task_queue: Some(TaskQueue {
             name: task_queue,

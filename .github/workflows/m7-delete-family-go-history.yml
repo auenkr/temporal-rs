@@ -1,0 +1,84 @@
+name: Guarded family on disposable Go History
+on:
+  push:
+    branches: [wip/m7-delete-family-go-history, wip/m7-delete-family-worker-replacement]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  history:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_delete_family_eval
+      VISIBILITY_DBNAME: temporal_delete_family_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compile the ignored mock-only worker fixture
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/guarded/service.rs
+          test -z "$(gofmt -l ../evals/worker/testdata/delete_family_history_test.go)"
+          cargo test --locked -p temporal-worker --lib --features delete-namespace-eval --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_worker" and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$binary"
+          "$binary" --ignored --list | grep -F 'delete_namespace::guarded::service::go_history::disposable_go_history: test'
+          echo "FAMILY_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Install pinned Go services and disposable schemas
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Follow actual Go History child and activity events
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+          FAMILY_BLOCKED: "1"
+          FAMILY_REPLACE: "1"
+        run: |
+          set -euo pipefail
+          jq -n --arg to "$PWD/cmd/evals/delete_family_history_test.go" --arg from "$PWD/worker/testdata/delete_family_history_test.go" '{Replace:{($to):$from}}' > "$RUNNER_TEMP/family.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/family.json" -v -count=1 -timeout 6m -run '^TestGuardedFamilyGoHistory$' ./cmd/evals | tee "$RUNNER_TEMP/results.log"
+          grep -F 'Go History verified mock-only local calls' "$RUNNER_TEMP/results.log"
+          grep -F 'verified Go History parent and both child links' "$RUNNER_TEMP/results.log"
+          grep -F 'verified retryable NoProgress without cleanup' "$RUNNER_TEMP/results.log"
+          grep -F 'verified attempt 2 recovery' "$RUNNER_TEMP/results.log"
+          grep -F 'replacement started during backoff' "$RUNNER_TEMP/results.log"
