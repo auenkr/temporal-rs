@@ -5,12 +5,17 @@ from pathlib import Path
 import sys
 
 results = Path(sys.argv[1])
-matching_first = os.environ["EVALS_SCENARIO"] == "history_eager_matching_first"
-partial = matching_first or os.environ["EVALS_SCENARIO"] == "history_eager_mixed_partial"
 phases = ['mixed-deliver', 'mixed-complete']
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 duplicate = 'invalid activityID or activity already timed out or invoking workflow is completed'
 activities = [('first', 5), ('middle', 6), ('last', 7)]
+committed = {
+    "history_eager_mixed_swap": [],
+    "history_eager_mixed_partial": activities[:1],
+    "history_eager_matching_first": activities[1:2],
+    "history_eager_both_inline": activities[::2],
+}[os.environ["EVALS_SCENARIO"]]
+count = len(committed)
 
 
 def check_lane(label, source, target):
@@ -45,18 +50,18 @@ def check_lane(label, source, target):
     ok = ('OK', '')
     # The Go peer wrapper observes converted service errors. The fixture also
     # checks the public typed NotFound and exact message for each replay.
-    boundary = [(phases[0], "RespondActivityTaskCompleted", *ok),
-                (phases[1], "RespondActivityTaskCompleted", "Unknown", duplicate)] if partial else []
+    boundary = [(phases[0], "RespondActivityTaskCompleted", *ok)] * count
+    boundary += [(phases[1], "RespondActivityTaskCompleted", "Unknown", duplicate)] * count
     assert relevant == [
         (phases[0], 'RespondWorkflowTaskCompleted', *ok),
         (phases[0], 'RecordActivityTaskStarted', *ok),
         *boundary,
-        *[(phases[1], 'RespondActivityTaskCompleted', *ok)] * (3 - int(partial)),
+        *[(phases[1], 'RespondActivityTaskCompleted', *ok)] * (3 - count),
         *[(phases[1], 'RespondActivityTaskCompleted', 'Unknown', duplicate)] * 3,
         (phases[1], 'RespondWorkflowTaskCompleted', *ok),
     ], relevant
     rows = [r for r in calls if 'run' in r]
-    assert len(rows) == 9 + int(partial) and rows[0]['run'] and len({r['run'] for r in rows}) == 1
+    assert len(rows) == 9 + count and rows[0]['run'] and len({r['run'] for r in rows}) == 1
     assert rows[0]['requests'] == [{'id': name, 'eager': True} for name, _ in activities]
     assert not rows[-1]['requests'] and not rows[-1]['grants']
     def identity(task):
@@ -64,14 +69,13 @@ def check_lane(label, source, target):
         return task['id'], task['event']
     assert list(map(identity, rows[0]['grants'])) == activities[::2]
     assert identity(rows[1]) == activities[1]
-    committed = activities[1:2] if matching_first else activities[:int(partial)]
     pending = [a for a in activities if a not in committed]
     assert list(map(identity, rows[2:-1])) == committed * 2 + pending + activities
-    print(label, owners, 'inline=5,7 Matching=6 completed=3 duplicate-NotFound=', 3 + int(partial), "before-crash=", committed)
+    print(label, owners, 'inline=5,7 Matching=6 completed=3 duplicate-NotFound=', 3 + count, "before-crash=", committed)
 
 
 check_lane('baseline', 'go', 'go')
 check_lane('go_to_rust', 'go', 'rust')
 check_lane('rust_to_go', 'rust', 'go')
-if partial:
+if committed:
     check_lane("rust_to_rust", "rust", "rust")

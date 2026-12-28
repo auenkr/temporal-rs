@@ -63,7 +63,7 @@ def overlay(tmp):
     dest = tmp / 'history-grpc.go'
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
-    if active in ("history_eager_peers", "history_eager_mixed_swap", "history_eager_mixed_partial", "history_eager_matching_first"):
+    if active in ("history_eager_peers", "history_eager_mixed_swap", "history_eager_mixed_partial", "history_eager_matching_first", "history_eager_both_inline"):
         text = text.replace("import (", 'import (\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
         fields = Path(__file__).with_name("history-eager.go.inc").read_text()
         trace = trace.replace("map[string]string", "map[string]any").replace("    f, e :=", fields + "    f, e :=")
@@ -75,7 +75,7 @@ def overlay(tmp):
             'status.Convert(err)', 'serviceerror.ToStatus(err)')
     dest.write_text(text + trace)
     replacements = {str(src): str(dest)}
-    if active in ("history_eager_peers", "history_eager_mixed_swap", "history_eager_mixed_partial", "history_eager_matching_first"):
+    if active in ("history_eager_peers", "history_eager_mixed_swap", "history_eager_mixed_partial", "history_eager_matching_first", "history_eager_both_inline"):
         handler = root / "go/service/matching/handler.go"
         source = handler.read_text()
         anchor = "return h.engine.GrantEagerDispatch(ctx, request)"
