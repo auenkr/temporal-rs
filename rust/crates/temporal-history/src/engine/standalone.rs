@@ -17,13 +17,14 @@ use temporal_proto::temporal::server::api::{
 impl WorkflowApi {
     pub(super) async fn standalone_lease(&self, data: &[u8]) -> Result<Lease> {
         let reference = ComponentRef::deserialize(data)?;
+        Self::active_namespace(&self.shard()?, &reference.key.namespace_id).await?;
         self.load_standalone(&reference).await
     }
 
     async fn load_standalone(&self, reference: &ComponentRef) -> Result<Lease> {
         let shard = self.shard()?;
         let key = &reference.key;
-        Self::active_namespace(&shard, &key.namespace_id).await?;
+        validate_namespace(&key.namespace_id)?;
         let workflow = WorkflowKey::new(&key.namespace_id, &key.business_id, &key.run_id);
         self.any_run(&shard, &workflow, archetype()).await
     }

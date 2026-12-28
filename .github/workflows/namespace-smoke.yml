@@ -433,6 +433,8 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
           BEFORE_DEMOTION: ${{ endsWith(inputs.fixture, '-before') }}
+          VALIDITY_LAG: ${{ inputs.fixture == 'validity-lag' || inputs.fixture == 'validity-source' }}
+          VALIDITY_SOURCE: ${{ inputs.fixture == 'validity-source' }}
           PROMOTION_DURING_JOIN: ${{ inputs.promotion_during_join }}
           MATCHING_XDC_CASSANDRA: ${{ inputs.matching_cassandra || inputs.matching_rf3 }}
           MATCHING_DEST_QUORUM: ${{ inputs.matching_quorum }}
@@ -528,7 +530,7 @@ jobs:
               if [[ '${{ inputs.history_case }}' == activity_failback_divergence || "${FAILBACK_CLOSED_FORK:-}" == true || "${FAILBACK_RUN_CONFLICT:-}" == true ]]; then
                 export FAILBACK_TERMINAL=true FAILBACK_OUTBOUND=true FAILBACK_DIVERGENCE=true
               fi
-              if [[ ( '${{ inputs.history_case }}' == activity_failback || '${{ inputs.history_case }}' == activity_failback_missing_initial || '${{ inputs.history_case }}' == activity_failback_receiver_crash || "${FAILBACK_DIVERGENCE:-}" == true ) && "$RESTORE_RUST_PEERS" == receiver ]]; then
+              if [[ ( '${{ inputs.history_case }}' == activity_failback || "$VALIDITY_SOURCE" == true || '${{ inputs.history_case }}' == activity_failback_missing_initial || '${{ inputs.history_case }}' == activity_failback_receiver_crash || "${FAILBACK_DIVERGENCE:-}" == true ) && "$RESTORE_RUST_PEERS" == receiver ]]; then
                 export RESTORE_RUST_PEERS=receiver-reverse
               fi
               sed -i '/^system.namespaceCacheRefreshInterval:/{N;d;}' "$DYNAMIC_CONFIG"

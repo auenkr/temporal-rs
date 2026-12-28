@@ -83,6 +83,14 @@ impl MutableState {
         let mut info = snapshot
             .execution_info
             .ok_or_else(|| Error::invalid_argument("missing activity info"))?;
+        // Only validated descendant mutations may advance retry attempts.
+        // Full repairs still use the original snapshot admission rules.
+        let prior_attempt = if matches!(mode, Import::Mutation) {
+            self.activity_data::<a::ActivityAttemptState>("LastAttempt")?
+                .count
+        } else {
+            1
+        };
         if matches!(mode, Import::Replace) {
             // A snapshot describes the entire tree. Paths absent from it must
             // disappear from both the live cache and the persisted node map.
@@ -129,9 +137,12 @@ impl MutableState {
         if !info.eager_execution_accepted
             || (matches!(mode, Import::Create) && info.run_state() != PendingActivityState::Started)
             || self.is_running() != (info.status() == ActivityExecutionStatus::Running)
-            || info.attempt != 1
+            || info.attempt < prior_attempt
+            || (!matches!(mode, Import::Mutation) && info.attempt != 1)
         {
-            return Err(Error::NotPorted("expected initial eager activity snapshot"));
+            return Err(Error::NotPorted(
+                "invalid eager activity snapshot or retry regression",
+            ));
         }
         if !self.is_running() {
             self.standalone_outcome()?;
