@@ -105,7 +105,7 @@ if [[ ${EVALS_SCENARIO:-} == history_eager_lost_combined ]]; then
   done
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel ||
+if [[ ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel || ${EVALS_SCENARIO:-} == history_eager_completion_loss ||
       ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending ]]; then
   run_candidate rust_history history
   for label in baseline rust_history; do

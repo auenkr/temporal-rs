@@ -6,7 +6,7 @@ on:
         type: choice
         required: true
         default: history_eager_lost
-        options: [history_eager_lost, history_eager_lost_swap, history_eager_lost_cancel, history_eager_lost_combined]
+        options: [history_eager_lost, history_eager_lost_swap, history_eager_lost_cancel, history_eager_lost_combined, history_eager_completion_loss]
 permissions:
   contents: read
   actions: read
