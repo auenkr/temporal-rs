@@ -795,51 +795,81 @@ WHEN (NEW.tree_id = uuid_send(:'rid'::uuid) AND NEW.node_id = 4) EXECUTE FUNCTIO
 			t.Fatal("overlap missed the uncommitted valid append")
 		}
 		t.Log("overlap [3 4 5] sent while valid node 4 blocked, prefix unchanged")
-		rejected := <-overlap
-		failure := status.Convert(rejected.err)
-		if rejected.resp != nil || failure.Code() != codes.Internal || failure.Message() != "cannot add version history with a lower event id 3. Last event id: 3" || len(failure.Details()) != 0 {
-			t.Fatalf("concurrent overlap: %v", rejected.err)
+		checkOverlap := func(resp *historyservice.ImportWorkflowExecutionResponse, err error) {
+			t.Helper()
+			failure := status.Convert(err)
+			if resp != nil || failure.Code() != codes.Internal || failure.Message() != "cannot add version history with a lower event id 3. Last event id: 3" || len(failure.Details()) != 0 {
+				t.Fatalf("unexpected overlap response %v: %v", resp, err)
+			}
 		}
+		rejected := <-overlap
+		checkOverlap(rejected.resp, rejected.err)
 		t.Logf("concurrent rejection %v", rejected.err)
 		accepted := <-valid
 		check(accepted.err)
 		acceptStage(2, 4, true, 6, "0|4", accepted.resp)
-		const nodes = `SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
-		physical := query(nodes)
-		if !strings.HasPrefix(physical, "1,3,4,5|") || query(`SELECT count(*) FROM current_executions WHERE workflow_id=:'wid';`) != "0" {
-			t.Fatalf("unexpected rows after race %s", physical)
-		}
-		crash(first)
-		stage(2, 4, false, 6, "0|4")
-		request.HistoryBatches = nil
-		commit, err := host.ImportWorkflowExecution(ctx, request)
-		check(err)
-		if commit.EventsApplied || len(commit.Token) != 0 {
-			t.Fatalf("invalid commit %v", commit)
-		}
-		verify("1|4")
-		const persisted = `SELECT e.run_id=uuid_send(:'rid'::uuid),e.db_record_version,e.next_event_id,e.last_write_version,c.last_write_version,md5(e.data),md5(e.state),md5(c.data) FROM executions e JOIN current_executions c ON c.run_id=e.run_id WHERE c.workflow_id=:'wid';`
-		committed := query(persisted)
-		if !strings.HasPrefix(committed, "t|2|6|1|1|") || query(nodes) != physical {
-			t.Fatalf("unexpected committed state %s", committed)
-		}
-		crash(second)
-		duplicate, err := host.ImportWorkflowExecution(ctx, request)
-		if duplicate != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || query(persisted) != committed || query(nodes) != physical {
-			t.Fatalf("cold commit replay after overlap: %v", err)
-		}
-		t.Logf("overlap race durable nodes %s execution %s", physical, committed)
-		got := read(target)
-		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
-			t.Fatalf("cold nodes %v", got.HistoryNodeIds)
-		}
-		for i, batch := range got.HistoryBatches {
-			if !proto.Equal(batch, raw.HistoryBatches[i]) {
-				t.Fatalf("cold batch %d changed", i)
+		finish := func(label string) {
+			t.Helper()
+			const nodes = `SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+			physical := query(nodes)
+			if !strings.HasPrefix(physical, "1,3,4,5|") || query(`SELECT count(*) FROM current_executions WHERE workflow_id=:'wid';`) != "0" {
+				t.Fatalf("unexpected rows after race %s", physical)
 			}
+			crash(first)
+			stage(2, 4, false, 6, "0|4")
+			request.HistoryBatches = nil
+			commit, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			if commit.EventsApplied || len(commit.Token) != 0 {
+				t.Fatalf("invalid commit %v", commit)
+			}
+			verify("1|4")
+			const persisted = `SELECT e.run_id=uuid_send(:'rid'::uuid),e.db_record_version,e.next_event_id,e.last_write_version,c.last_write_version,md5(e.data),md5(e.state),md5(c.data) FROM executions e JOIN current_executions c ON c.run_id=e.run_id WHERE c.workflow_id=:'wid';`
+			committed := query(persisted)
+			if !strings.HasPrefix(committed, "t|2|6|1|1|") || query(nodes) != physical {
+				t.Fatalf("unexpected committed state %s", committed)
+			}
+			crash(second)
+			duplicate, err := host.ImportWorkflowExecution(ctx, request)
+			if duplicate != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || query(persisted) != committed || query(nodes) != physical {
+				t.Fatalf("cold commit replay after overlap: %v", err)
+			}
+			t.Logf("%s durable nodes %s execution %s", label, physical, committed)
+			got := read(target)
+			if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+				t.Fatalf("cold nodes %v", got.HistoryNodeIds)
+			}
+			for i, batch := range got.HistoryBatches {
+				if !proto.Equal(batch, raw.HistoryBatches[i]) {
+					t.Fatalf("cold batch %d changed", i)
+				}
+			}
+			verify("1|4")
+			t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
 		}
-		verify("1|4")
-		t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
+		finish("overlap race")
+
+		// Fresh target, no duplicate replay to refresh the original prefix token.
+		crash(first)
+		target = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+		request = &historyservice.ImportWorkflowExecutionRequest{NamespaceId: ns, Execution: target, VersionHistory: raw.VersionHistory}
+		stage(0, 2, true, 4, "0|2")
+		prefix := bytes.Clone(request.Token)
+		original := stagedDigest()
+		crash(second)
+		request.HistoryBatches = raw.HistoryBatches[1:]
+		resp, err := host.ImportWorkflowExecution(ctx, request)
+		checkOverlap(resp, err)
+		if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
+			t.Fatal("first overlap changed prefix or token")
+		}
+		t.Logf("rejected first run=%s err=%v prefix=%s", target.RunId, err, original)
+		crash(second)
+		if stagedDigest() != original || !bytes.Equal(request.Token, prefix) {
+			t.Fatal("prefix or token changed before cold continuation")
+		}
+		stage(2, 4, true, 6, "0|4")
+		finish("rejected first")
 		return
 	}
 	for index, batch := range raw.HistoryBatches {

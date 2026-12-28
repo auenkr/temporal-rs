@@ -93,6 +93,7 @@ jobs:
           INTERRUPTED_IMPORT=true RESULTS="$RESULTS/interrupted" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/interrupted.log"
           grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/interrupted.log"
           grep -F -- "overlap race durable nodes 1,3,4,5|" "$RUNNER_TEMP/interrupted.log"
+          grep -F -- "rejected first durable nodes 1,3,4,5|" "$RUNNER_TEMP/interrupted.log"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
           grep -F -- '--- PASS: TestHistoryImport' "$RUNNER_TEMP/import.log"
           test -z "$(gofmt -l "$source" internal/cluster/cluster.go internal/cluster/frontend_pair.go internal/cluster/import_peer.go)"

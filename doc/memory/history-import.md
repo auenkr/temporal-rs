@@ -867,3 +867,27 @@ rollback, absent execution and current rows, and unchanged staged nodes.
 Unavailable alone does not establish rollback. One replay committed and
 the other returned AlreadyExists. The bounded backoff control recovered
 without application retry. Both cases use a static non-owner seed.
+
+## Overlap rejected on the first cold continuation
+
+M2 pick `9921a2c418a1736fed02e8974e19ebce78510a42` on `177f90531` from
+`wip/m2-import-overlap-first`. [Actions 52141193700](https://github.com/auenkr/temporal-rs/actions/runs/52141193700)
+passed Go→Go 161230335680, Go→Rust 161230336007, Rust→Go 161230335795 and
+Rust→Rust 161230335802, including the valid-first race and full import suite.
+Go pin `6f1263af4e13f70502187053004d4680d582e043`. No Rust change needed.
+
+The earlier sequential checks refresh the token with a duplicate request.
+Here a fresh target stages `[1,3]` and the replacement's first import sends
+`[3,4,5]` with that original token. Require nil response, Internal,
+`cannot add version history with a lower event id 3. Last event id: 3` and
+zero details. After rejection and again after killing and restarting the
+receiver, the token bytes and ordered physical prefix digest are unchanged,
+with no execution or current row. The next call applies `[4,5]` once and
+returns next ID 6. No intervening token refresh or restaging occurs.
+
+Both orderings share cold suffix replay, commit, cold duplicate commit and
+raw blob checks. All jobs retained nodes `[1,3,4,5]`, one current execution,
+record version 2, next ID 6, write versions 1 and unchanged hashes across
+commit replay. This new sequence orders the calls by waiting for rejection
+before restart. It covers a single-version PostgreSQL branch and makes no
+claim about simultaneously executing two requests in reverse order.
