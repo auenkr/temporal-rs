@@ -316,9 +316,17 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 		return info.LastRunningClock, nil
 	}
 	var first string
+	boundary := os.Getenv("CLOCK_BOUNDARY")
 	var previousClock int64
 	previous := map[*restoreCluster]string{}
 	for round := 1; round <= 2; round++ {
+		if round == 2 && (boundary == "equal" || boundary == "older") {
+			incoming := previousClock
+			if boundary == "older" {
+				incoming--
+			}
+			clockOverrides.Store(id, incoming)
+		}
 		s, err := source.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 			Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: worker,
 			ActivityType: &common.ActivityType{Name: "run-clock"}, TaskQueue: held.poll.TaskQueue,
@@ -335,6 +343,13 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			path := ""
 			status := enums.ACTIVITY_EXECUTION_STATUS_RUNNING
 			if count == 2 {
+				if boundary == "running" && round == 1 {
+					prior, ok := clockStart.Load(id)
+					if !ok {
+						return fmt.Errorf("missing first start")
+					}
+					clockOverrides.Store(id, prior)
+				}
 				path = "Outcome"
 				status = enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
 				if _, err := source.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, Identity: worker, TaskToken: t.TaskToken, Result: result}); err != nil {
@@ -353,7 +368,18 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			if err := waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{}); err != nil {
 				return err
 			}
+			clockOverrides.Delete(id)
+			if round == 2 && (boundary == "equal" || boundary == "older" || boundary == "running") {
+				return clockDecision(ctx, target, ns, id, first, run, previous[target], boundary)
+			}
 			for _, cell := range cells {
+				if boundary == "running" && cell == target && count == 2 {
+					rows, err := standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(run))
+					if err != nil || rows != previous[cell] {
+						return fmt.Errorf("expected untouched running predecessor: %v", err)
+					}
+					continue
+				}
 				owner, err := activityOwner(ctx, cell, ns, id)
 				if err != nil || !strings.HasPrefix(owner, strings.ReplaceAll(run, "-", "")+"|2|") {
 					return fmt.Errorf("clock current %s got %s want %s: %v", cell.name, owner, run, err)
@@ -365,6 +391,12 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 					d, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: id, RunId: explicit, IncludeOutcome: true})
 					if err != nil || d.GetInfo().GetRunId() != run || d.GetInfo().GetStatus() != status || (count == 2 && !proto.Equal(d.GetOutcome().GetResult(), result)) {
 						return fmt.Errorf("clock describe %s %s: %v %v", cell.name, explicit, d, err)
+					}
+				}
+				if boundary == "running" && cell == target && count == 1 {
+					previous[cell], err = standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(run))
+					if err != nil {
+						return err
 					}
 				}
 				if count == 2 {
@@ -386,6 +418,33 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			if round == 1 && count == 2 {
 				first, previousClock = run, value
 			}
+		}
+	}
+	return nil
+}
+
+func clockDecision(ctx context.Context, target *restoreCluster, ns, id, first, run, previous, boundary string) error {
+	owner, err := activityOwner(ctx, target, ns, id)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("clock decision boundary=%s owner=%s first=%s next=%s\n", boundary, owner, first, run)
+	for _, key := range []string{first, run} {
+		u := uuid.MustParse(key)
+		query := fmt.Sprintf(`SELECT encode(state,'hex'),db_record_version FROM executions WHERE run_id=decode('%x','hex')`, u[:])
+		cmd := exec.CommandContext(ctx, "psql", "-XAtc", query, "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_"+target.name)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		out, err := cmd.CombinedOutput()
+		raw, version, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
+		data, decErr := hex.DecodeString(raw)
+		var state pb.WorkflowExecutionState
+		if err != nil || decErr != nil || proto.Unmarshal(data, &state) != nil || version == "" {
+			return fmt.Errorf("clock state run=%s: %s %v", key, out, err)
+		}
+		rows, err := standaloneRows(ctx, "global_"+target.name, u)
+		fmt.Printf("clock state run=%s state=%v status=%v record=%s unchanged=%t\n", key, state.State, state.Status, version, rows == previous)
+		if err != nil || (key == first && boundary != "running" && rows != previous) {
+			return fmt.Errorf("clock previous rows: %v", err)
 		}
 	}
 	return nil

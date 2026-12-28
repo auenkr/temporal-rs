@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,9 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+// Only the clock boundary selector changes frames, after recording the source.
+var clockOverrides, clockStart sync.Map
 
 // Delay one real owner update in each direction without rewriting its envelope.
 type activityFork struct {
@@ -76,6 +80,22 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if override, ok := clockOverrides.Load(a.GetWorkflowId()); ok {
+		if prior, ok := override.(*rep.ReplicationTask); ok {
+			// Replay the first start in place of its completion to leave a running replica.
+			if vt.GetTransitionCount() != 2 || prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() != a.GetRunId() {
+				return fmt.Errorf("unexpected clock completion slot")
+			}
+			task.Attributes, task.VersionedTransition = prior.Attributes, prior.VersionedTransition
+		} else {
+			info := art.GetSyncWorkflowStateSnapshotAttributes().GetState().GetExecutionInfo()
+			if info == nil || vt.GetTransitionCount() != 1 || info.LastRunningClock <= override.(int64) {
+				return fmt.Errorf("expected fresh clock snapshot")
+			}
+			fmt.Printf("clock injection run=%s original=%d incoming=%d\n", a.RunId, info.LastRunningClock, override)
+			info.LastRunningClock = override.(int64)
+		}
+	}
 	if hold {
 		select {
 		case <-gate:
@@ -89,6 +109,9 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 func (g *activityFork) next(ctx context.Context, run string, version, count int64, path string) (*pb.ChasmNode, error) {
 	select {
 	case task := <-g.frames:
+		if os.Getenv("CLOCK_BOUNDARY") == "running" && count == 1 {
+			clockStart.Store(task.GetSyncVersionedTransitionTaskAttributes().GetWorkflowId(), task)
+		}
 		a := task.GetSyncVersionedTransitionTaskAttributes()
 		vt := task.GetVersionedTransition()
 		if a.GetRunId() != run || vt.GetNamespaceFailoverVersion() != version || vt.GetTransitionCount() != count {
