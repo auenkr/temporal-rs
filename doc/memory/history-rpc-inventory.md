@@ -111,3 +111,20 @@ CancelNexusOperation error only 52051269715 52051269715
 PollWorkflowExecutionTimeSkipping trace + error 52051242246 52051239534
 
 ```
+
+## Next combined verification window
+
+For the next planned integration check, use artifact discovery from
+`c800a1b74` against one full candidate SHA before scheduling missing
+windows. At `962e527541c65470598d63ffd9f33c0238916ff4`, CI 52139820504,
+eager 52139816801 and import 52139799790 passed. These runs do not
+establish a three-window inventory. Coverage for that revision is unknown.
+
+Reuse compatible successful Evals runs. For missing windows use
+frontend=go, history=rust, matching=go, worker=go and iterations=1.
+Use history_handoff with history_trace=false for default and DLQ,
+history_sync with history_trace=false for enabled SyncActivity, and
+dispatch all with history_trace=true for PEERS via workflow_dispatch.
+Keep the full SHA and three distinct run IDs for the artifact join.
+Keep the earlier 7398d4ca8 capture separate. No service runs were
+requested at queue time.
