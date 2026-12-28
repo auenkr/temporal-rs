@@ -5,6 +5,7 @@ mod deletion;
 pub(crate) mod dlq;
 pub mod health;
 mod legacy_dlq;
+mod namespace_mutation;
 mod nexus;
 mod replication;
 mod replication_poll;
@@ -119,6 +120,7 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub metadata: temporal_persistence::manager::MetadataManager,
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,

@@ -282,6 +282,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         shared.metrics.clone(),
     );
     let handler = HistoryHandler {
+        metadata: shared
+            .persistence
+            .metadata_manager()
+            .map_err(|e| e.to_string())?,
         deep,
         grpc_health: Box::new(move || {
             let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());
@@ -322,6 +326,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationServiceServer;
     use temporal_proto::temporal::server::chasm::lib::activity::proto::v1::activity_service_server::ActivityServiceServer;
     let routes = Routes::new(reporter)
+        .add_service(
+            temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
         .add_service(
             ActivityServiceServer::from_arc(handler.clone())
                 .accept_compressed(tonic::codec::CompressionEncoding::Gzip),

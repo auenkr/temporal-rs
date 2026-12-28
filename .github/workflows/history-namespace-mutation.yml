@@ -1,0 +1,70 @@
+name: History namespace mutation
+on:
+  push:
+    branches: [wip/m2-trigger-namespace-mutation]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-namespace-mutation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      DYNAMIC_CONFIG: config/matrix.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Pin sources and build once
+        id: build
+        run: |
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
+          (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
+          (cd evals && gofmt -d internal/scenarios/history_namespace_mutation.go && go build -o ../bin/evals ./cmd/evals)
+          (cd rust && rustup toolchain install --no-self-update && cargo fmt -p temporal-history -p temporal-server -- --check > ../results/format.log) || cat results/format.log
+          (cd rust && cargo build --locked -p temporal-server)
+      - name: Compare local namespace mutations and CHASM persistence
+        working-directory: evals
+        run: bash scripts/history-namespace-mutation.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: history-namespace-mutation
+          path: |
+            results/format.log
+            results/revision.txt
+            results/*/*.json
+            results/*/*.log
+            results/*/*.md
+          if-no-files-found: warn

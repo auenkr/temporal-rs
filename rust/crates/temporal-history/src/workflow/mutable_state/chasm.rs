@@ -16,6 +16,52 @@ use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{
 use temporal_proto::temporal::server::chasm::lib::workflow::proto::v1::WorkflowState;
 
 use super::*;
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::{
+    ComponentStatus, NamespaceMutationState,
+};
+
+impl MutableState {
+    pub(crate) fn namespace_mutation(&self) -> Result<Stored<NamespaceMutationState>> {
+        let blob = self
+            .chasm_nodes
+            .get("")
+            .and_then(|root| root.data.as_ref())
+            .ok_or_else(|| Error::internal("missing namespace mutation root"))?;
+        Ok(Stored::from_blob(blob)?)
+    }
+
+    pub(crate) fn store_namespace_mutation(
+        &mut self,
+        archetype: u32,
+        component: &Stored<NamespaceMutationState>,
+    ) -> Result<()> {
+        let version = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        };
+        let root = self.chasm_nodes.entry(String::new()).or_insert_with(|| ChasmNode {
+            metadata: Stored::new(ChasmNodeMetadata {
+                initial_versioned_transition: Some(version),
+                attributes: Some(Attributes::ComponentAttributes(ChasmComponentAttributes {
+                    type_id: archetype,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            data: None,
+        });
+        root.metadata.last_update_versioned_transition = Some(version);
+        root.data = Some(component.to_blob()?);
+        self.chasm_updates.insert(String::new());
+        if component.status() == ComponentStatus::Running {
+            self.update_state_status(State::Running, Status::Running)?;
+        } else {
+            self.update_state_status(State::Completed, Status::Completed)?;
+            self.execution_info.close_time = Some(to_proto_timestamp(self.now()));
+        }
+        Ok(())
+    }
+}
 
 impl MutableState {
     /// Go synthesizes a workflow root for an empty tree. Its persisted default state

@@ -17,6 +17,7 @@ pub mod external;
 mod history;
 mod history_reverse;
 pub mod machines;
+mod namespace_mutation;
 pub mod nexus_cancel;
 mod nexus_completion;
 mod nexus_start;
