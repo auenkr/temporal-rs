@@ -10,7 +10,13 @@ pos = text.index('func (c *clientImpl) RecordActivityTaskStarted(')
 pos = text.index('\tif err := c.executeWithRedirect', pos)
 text = text[:pos] + r'''    raceDir := os.Getenv("PICKUP_GATE")
     worker := request.GetPollRequest().GetIdentity()
-    race := raceDir != "" && (worker == "race-a" || worker == "race-b") && request.GetStamp() == 2 && len(request.GetComponentRef()) > 0
+    competing := raceDir != "" && (worker == "race-a" || worker == "race-b") && len(request.GetComponentRef()) > 0
+    race := competing && request.GetStamp() == 2
+    track := worker == "delivery-worker"
+    if competing {
+        _, lossErr := os.Stat(raceDir+"/race-loss")
+        track = lossErr == nil
+    }
     if race {
         if err := os.WriteFile(raceDir+"/"+worker, []byte(request.RequestId), 0600); err != nil { return nil, err }
         for {
@@ -26,7 +32,7 @@ pos = text.index('\t\treturn nil, err', text.index('if err := c.executeWithRedir
 text = text[:pos] + r'''        if race {
             _ = os.WriteFile(raceDir+"/"+worker+"-error", []byte(fmt.Sprintf("%s %T %v", request.RequestId, err, err)), 0600)
         }
-        if dir := os.Getenv("PICKUP_GATE"); dir != "" && request.GetPollRequest().GetIdentity() == "delivery-worker" {
+        if dir := os.Getenv("PICKUP_GATE"); dir != "" && track {
             if f, e := os.OpenFile(dir+"/reject", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); e == nil {
                 fmt.Fprintf(f, "%s %d %T %v\n", request.RequestId, request.Stamp, err, err)
                 f.Close()
@@ -37,7 +43,7 @@ pos = text.index('\treturn response, nil', pos)
 text = text[:pos] + r'''    if race {
         _ = os.WriteFile(raceDir+"/"+worker+"-success", []byte(fmt.Sprintf("%s %d", request.RequestId, os.Getpid())), 0600)
     }
-    if dir := os.Getenv("PICKUP_GATE"); dir != "" && request.GetPollRequest().GetIdentity() == "delivery-worker" && request.GetStamp() >= 2 && len(request.GetComponentRef()) > 0 {
+    if dir := os.Getenv("PICKUP_GATE"); dir != "" && track && request.GetStamp() >= 2 && len(request.GetComponentRef()) > 0 {
         line := fmt.Sprintf("%s %s %d %d %d\n", request.RequestId, response.GetActivityRunId(), response.GetAttempt(), response.GetStartedTime().AsTime().UnixNano(), os.Getpid())
         file, err := os.OpenFile(dir+"/calls", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
         if err != nil { return nil, err }

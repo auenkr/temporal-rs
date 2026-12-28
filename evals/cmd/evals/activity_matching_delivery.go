@@ -62,11 +62,6 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		return fmt.Errorf("expected isolated active History and Go Matching")
 	}
 	const worker = "delivery-worker"
-	dir := os.Getenv("RESULTS")
-	read := func(name string) string {
-		data, _ := os.ReadFile(filepath.Join(dir, name))
-		return string(data)
-	}
 	before, err := standaloneRows(ctx, "global_active", run)
 	if err != nil {
 		return err
@@ -77,7 +72,8 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	origin, from, to := "go", "go", "go"
 	var due time.Time
-	selector := strings.TrimSuffix(os.Getenv("PICKUP_DELIVERY"), "-race")
+	mode := strings.TrimSuffix(os.Getenv("PICKUP_DELIVERY"), "-loss")
+	selector := strings.TrimSuffix(mode, "-race")
 	switch selector {
 	case "delivery-queued-go", "delivery-queued-rust", "delivery-queued-go-rust",
 		"delivery-queued-source-go", "delivery-queued-source-rust":
@@ -123,8 +119,8 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		if after != before || err != nil || pending == nil {
 			return fmt.Errorf("queued takeover changed state rowsEqual=%t queueEqual=%t err=%v", after == before, pending != nil, err)
 		}
-		if strings.HasSuffix(os.Getenv("PICKUP_DELIVERY"), "-race") {
-			return raceQueuedPolls(ctx, cell, query, queued, run, q, due, base)
+		if strings.HasSuffix(mode, "-race") {
+			return raceQueuedPolls(ctx, cell, query, queued, run, q, due, base, from, to)
 		}
 	case "delivery-go":
 	case "delivery-go-rust":
@@ -140,20 +136,33 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	pollCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: query.Namespace, TaskQueue: q, Identity: worker}
-	var task *wf.PollActivityTaskQueueResponse
-	var pollErr error
-	done := make(chan struct{})
+	results := make(chan deliveryResult, 1)
 	go func() {
-		defer close(done)
-		task, pollErr = cell.workflow.PollActivityTaskQueue(pollCtx, poll)
+		task, err := cell.workflow.PollActivityTaskQueue(pollCtx, poll)
+		results <- deliveryResult{worker, task, err}
 	}()
+	return lostPickup(ctx, pollCtx, cell, query, queued, run, base, due, from, to, results, nil)
+}
+
+type deliveryResult struct {
+	worker string
+	task   *wf.PollActivityTaskQueueResponse
+	err    error
+}
+
+func lostPickup(ctx, pollCtx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, base int64, due time.Time, from, to string, results <-chan deliveryResult, racers map[string]string) error {
+	dir := os.Getenv("RESULTS")
+	read := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		return string(data)
+	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "held")); err == nil {
 			break
 		}
 		select {
-		case <-done:
-			return fmt.Errorf("poll ended before gate attempt=%d err=%v", task.GetAttempt(), pollErr)
+		case r := <-results:
+			return fmt.Errorf("poll ended before gate attempt=%d err=%v", r.task.GetAttempt(), r.err)
 		case <-pollCtx.Done():
 			return pollCtx.Err()
 		case <-time.After(10 * time.Millisecond):
@@ -177,6 +186,27 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if !due.IsZero() && (!attempt.GetDispatchTime().AsTime().Equal(due) || attempt.GetStartedTime().AsTime().Before(due)) {
 		return fmt.Errorf("pickup changed or preceded queued deadline %v", due)
 	}
+	worker := "delivery-worker"
+	if racers != nil {
+		worker = attempt.LastWorkerIdentity
+		if racers[worker] == "" || racers[worker] != attempt.StartRequestId {
+			return fmt.Errorf("winning request differs from gated pair")
+		}
+		for other, id := range racers {
+			if other == worker {
+				continue
+			}
+			if err := awaitRestoreFor(ctx, 4*time.Second, "racing pickup obsolete before loss", func(context.Context) error {
+				if read(other+"-error") != id+" *serviceerror.ObsoleteMatchingTask invalid transition from Started" || read(other+"-success") != "" {
+					return fmt.Errorf("unexpected racing request %s: %q", id, read(other+"-error"))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("race held winner=%s request=%s\n", worker, attempt.StartRequestId)
+	}
 	line := fmt.Sprintf("%s %s 2 %d %d\n", attempt.StartRequestId, run, attempt.StartedTime.AsTime().UnixNano(), cell.peers[1].Process.Pid)
 	fmt.Printf("Matching commit version=%d to %d budget=%s calls=%q\n", base, v, read("budget"), read("calls"))
 	if err != nil || v != base+1 || attempt.Count != 2 || attempt.StartedStamp != 2 || attempt.LastWorkerIdentity != worker || !bytes.Equal(attempt.ComponentRef, queued.ComponentRef) || read("calls") != line {
@@ -188,7 +218,28 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 		return err
 	}
-	<-done
+	first := <-results
+	task, pollErr := first.task, first.err
+	fmt.Printf("response recipient=%s initial=%s\n", first.worker, worker)
+	finish := func(requestID string, token *tokens.Task) error {
+		if err := completeDelivered(ctx, cell, query, run, task.TaskToken, first.worker, requestID, token.Attempt, token.ActivityAttemptStamp); err != nil || racers == nil {
+			return err
+		}
+		closed, err := standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		calls := read("calls")
+		other := <-results
+		fmt.Printf("race remaining worker=%s attempt=%d tokenBytes=%d err=%v\n", other.worker, other.task.GetAttempt(), len(other.task.GetTaskToken()), other.err)
+		if other.worker == first.worker || other.err != nil || other.task == nil || proto.Size(other.task) != 0 || read("calls") != calls {
+			return fmt.Errorf("expected one delivery after loss")
+		}
+		if after, err := standaloneRows(ctx, "global_active", run); err != nil || after != closed {
+			return fmt.Errorf("late write after loss: %v", err)
+		}
+		return nil
+	}
 	fmt.Printf("Matching poll attempt=%d err=%v lost=%s calls=%q\n", task.GetAttempt(), pollErr, read("lost"), read("calls"))
 	var t tokens.Task
 	if pollErr != nil || task.GetActivityId() != query.ActivityId || task.GetActivityRunId() != run.String() || proto.Unmarshal(task.GetTaskToken(), &t) != nil || t.Attempt != task.GetAttempt() || t.ActivityAttemptStamp != t.Attempt || len(t.ComponentRef) == 0 || read("lost") != attempt.StartRequestId {
@@ -200,11 +251,11 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	// The native retry can reach the new owner before Matching replaces the request ID.
 	if t.Attempt == 2 {
-		if rows != committed || read("calls") != line+line || !proto.Equal(task.StartedTime, attempt.StartedTime) || !bytes.Equal(t.ComponentRef, attempt.ComponentRef) {
+		if first.worker != worker || rows != committed || read("calls") != line+line || !proto.Equal(task.StartedTime, attempt.StartedTime) || !bytes.Equal(t.ComponentRef, attempt.ComponentRef) {
 			return fmt.Errorf("replayed pickup changed committed start")
 		}
 		fmt.Println("Matching delivered original start after same-ID replay")
-		return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, attempt.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
+		return finish(attempt.StartRequestId, &t)
 	}
 	if t.Attempt != 3 {
 		return fmt.Errorf("unexpected delivered attempt %d", t.Attempt)
@@ -237,7 +288,7 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	delay := current.StartedTime.AsTime().Sub(attempt.StartedTime.AsTime())
 	kind := current.GetLastFailureDetails().GetFailure().GetTimeoutFailureInfo().GetTimeoutType()
 	fmt.Printf("delivered attempt=%d stamp=%d delay=%v failure=%v\n", current.Count, current.StartedStamp, delay, kind)
-	if read("calls") != line+second || current.StartRequestId == attempt.StartRequestId || current.Count != 3 || current.StartedStamp != 3 || current.LastWorkerIdentity != worker || !proto.Equal(task.StartedTime, current.StartedTime) || !bytes.Equal(t.ComponentRef, current.ComponentRef) || kind != enums.TIMEOUT_TYPE_START_TO_CLOSE || delay < 15*time.Second {
+	if read("calls") != line+second || current.StartRequestId == attempt.StartRequestId || current.Count != 3 || current.StartedStamp != 3 || current.LastWorkerIdentity != first.worker || !proto.Equal(task.StartedTime, current.StartedTime) || !bytes.Equal(t.ComponentRef, current.ComponentRef) || kind != enums.TIMEOUT_TYPE_START_TO_CLOSE || delay < 15*time.Second {
 		return fmt.Errorf("unexpected retry lineage")
 	}
 	obsolete, unavailable := false, false
@@ -246,7 +297,7 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 		if len(fields) >= 3 && fields[0] == attempt.StartRequestId && fields[1] == "2" && fields[2] == "*serviceerror.Unavailable" {
 			unavailable = true
 		}
-		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[1] == "2" && strings.Contains(row, "*serviceerror.ObsoleteMatchingTask invalid transition from Started") {
+		if len(fields) >= 3 && fields[0] != attempt.StartRequestId && fields[0] != racers["race-a"] && fields[0] != racers["race-b"] && fields[1] == "2" && strings.Contains(row, "*serviceerror.ObsoleteMatchingTask invalid transition from Started") {
 			obsolete = true
 			fmt.Printf("Matching rejected=%s\n", row)
 		}
@@ -254,7 +305,7 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	if !obsolete || !unavailable {
 		return fmt.Errorf("stamp-two replay unavailable=%t fresh obsolete=%t", unavailable, obsolete)
 	}
-	return completeDelivered(ctx, cell, query, run, task.TaskToken, worker, current.StartRequestId, t.Attempt, t.ActivityAttemptStamp)
+	return finish(current.StartRequestId, &t)
 }
 
 // Check the persisted attempt, logical dispatch and actual Matching reference together.
@@ -299,20 +350,21 @@ func queuedDeadline(rows string, queued *pb.TaskInfo) (time.Time, error) {
 
 // Hold both real Matching requests before either can commit a start. Leave the
 // losing poll open through completion so a second delivery remains observable.
-func raceQueuedPolls(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, q *tq.TaskQueue, due time.Time, base int64) error {
+func raceQueuedPolls(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, queued *pb.TaskInfo, run uuid.UUID, q *tq.TaskQueue, due time.Time, base int64, from, to string) error {
 	dir := os.Getenv("RESULTS")
 	read := func(name string) string {
 		b, _ := os.ReadFile(filepath.Join(dir, name))
 		return string(b)
 	}
-	type result struct {
-		worker string
-		task   *wf.PollActivityTaskQueueResponse
-		err    error
+	loss := strings.HasSuffix(os.Getenv("PICKUP_DELIVERY"), "-race-loss")
+	if loss {
+		if err := os.WriteFile(filepath.Join(dir, "race-loss"), nil, 0600); err != nil {
+			return err
+		}
 	}
 	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	results := make(chan result, 2)
+	results := make(chan deliveryResult, 2)
 	start := make(chan struct{})
 	for _, worker := range []string{"race-a", "race-b"} {
 		go func() {
@@ -320,7 +372,7 @@ func raceQueuedPolls(ctx context.Context, cell *restoreCluster, query *wf.Descri
 			task, err := cell.workflow.PollActivityTaskQueue(pollCtx, &wf.PollActivityTaskQueueRequest{
 				Namespace: query.Namespace, TaskQueue: q, Identity: worker,
 			})
-			results <- result{worker, task, err}
+			results <- deliveryResult{worker, task, err}
 		}()
 	}
 	close(start)
@@ -341,6 +393,9 @@ func raceQueuedPolls(ctx context.Context, cell *restoreCluster, query *wf.Descri
 	}
 	if err := os.WriteFile(filepath.Join(dir, "race-release"), nil, 0600); err != nil {
 		return err
+	}
+	if loss {
+		return lostPickup(ctx, pollCtx, cell, query, queued, run, base, due, from, to, results, map[string]string{"race-a": a, "race-b": b})
 	}
 	winner := <-results
 	task := winner.task
