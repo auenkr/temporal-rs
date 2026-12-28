@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+pub mod migration;
 mod scanners;
 pub use deletion::register_namespace_lookup;
 pub use scanners::Scanner;
@@ -45,6 +46,7 @@ pub struct Global {
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
     restore: Option<Arc<dyn crate::restore_namespace::RestoreActivities>>,
+    migration: Option<migration::Bindings>,
     deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
@@ -84,6 +86,7 @@ impl Global {
             dlq,
             forwarding,
             restore: None,
+            migration: None,
             deletion: None,
             scanner: None,
             history_scan: None,
@@ -98,6 +101,15 @@ impl Global {
     ) -> Result<Self, String> {
         check_restore_namespace(&self.namespace)?;
         self.restore = Some(activities);
+        Ok(self)
+    }
+
+    pub fn with_migration(
+        mut self,
+        classic: Arc<dyn migration::Activities>,
+        sharded: Arc<dyn migration::Activities>,
+    ) -> Result<Self, String> {
+        self.migration = Some(migration::Bindings::new(&self.namespace, classic, sharded)?);
         Ok(self)
     }
 
@@ -142,6 +154,10 @@ impl Global {
         if let Some(activities) = &self.deletion {
             deletion::register(&mut default, activities);
         }
+        let migration = self
+            .migration
+            .as_ref()
+            .map(|bindings| bindings.bind(&mut default));
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
         let mut activities = Registry::new();
         dlq::register_activities(&mut activities, self.dlq.clone());
@@ -150,6 +166,9 @@ impl Global {
             (DEFAULT_WORKER_TASK_QUEUE, default),
             (DLQ_ACTIVITY_TASK_QUEUE, activities),
         ];
+        if let Some(queues) = migration {
+            result.extend(queues);
+        }
         if let Some((tasks, _)) = &self.scanner {
             let mut scan = Registry::new();
             scanner::register_workflow(&mut scan);

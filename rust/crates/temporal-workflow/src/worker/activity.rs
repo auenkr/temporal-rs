@@ -13,13 +13,35 @@ use temporal_proto::temporal::api::{
         RespondActivityTaskFailedRequest,
     },
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{Shared, unregistered};
 use crate::{ActivityContext, ActivityInfo, Error, local};
 
 type Outcome = Result<Option<Payloads>, Error>;
+
+tokio::task_local! {
+    static CHECKPOINT: mpsc::Sender<oneshot::Sender<()>>;
+}
+
+impl ActivityContext {
+    /// In a remote activity's main task, send a detail-free heartbeat and
+    /// wait for cancellation feedback before issuing the next read.
+    pub async fn heartbeat_and_wait(&self) {
+        let Ok(sender) = CHECKPOINT.try_with(Clone::clone) else {
+            self.heartbeat(None);
+            return;
+        };
+        let (done, response) = oneshot::channel();
+        if sender.send(done).await.is_ok() {
+            let _ = response.await;
+        }
+    }
+}
 
 /// Heartbeats are sent at most this often.
 fn heartbeat_interval(timeout: go::Duration, maximum: Duration) -> Duration {
@@ -104,7 +126,8 @@ impl Shared {
             cancel: cancel.clone(),
             heartbeat: Some(heartbeat),
         };
-        let run = tokio::spawn(activity(context, task.input.take()));
+        let (checkpoint, mut checks) = mpsc::channel(1);
+        let run = tokio::spawn(CHECKPOINT.scope(checkpoint, activity(context, task.input.take())));
 
         let mut requested = false;
         let sends = async {
@@ -118,6 +141,14 @@ impl Shared {
             }
             std::future::pending::<()>().await;
         };
+        let mut checkpoint_cancel = false;
+        let checkpoints = async {
+            while let Some(done) = checks.recv().await {
+                checkpoint_cancel |= self.beat(&task, &resource, None, interval, &cancel).await;
+                let _ = done.send(());
+            }
+            std::future::pending::<()>().await;
+        };
         let result = tokio::select! {
             biased;
             result = run => result.unwrap_or_else(|error| Err(local::panicked(error))),
@@ -128,7 +159,9 @@ impl Shared {
                 return;
             }
             () = sends => return,
+            () = checkpoints => return,
         };
+        requested |= checkpoint_cancel;
         if result.is_err() && beats.has_changed().unwrap_or(false) {
             // The next attempt can go on from there.
             let details = beats.borrow_and_update().clone();

@@ -58,6 +58,7 @@ prost = { workspace = true }
 eval-scheduler-chain = ["temporal-history/eval-scheduler-chain"]
 # The worker service, as long as components are missing. See `doc/memory/worker.md`.
 worker-batch = []
+eval-migration-catchup = ["worker-batch"]
 
 [lints]
 workspace = true
