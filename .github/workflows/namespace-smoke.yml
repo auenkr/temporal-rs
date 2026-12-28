@@ -227,6 +227,9 @@ jobs:
       - name: Trace activity dispatch in disposable server builds
         if: inputs.global_restore && (inputs.history_case == 'activity_trace' || inputs.history_case == 'activity_owner_trace' || inputs.history_case == 'activity_propagation')
         run: python3 evals/scripts/activity-dispatch.py instrument
+      - name: Delay original owner timer before execution lock
+        if: inputs.fixture == 'overdue-start-timeout'
+        run: python3 evals/scripts/overdue-timer-gate.py
       - name: Build the Go server and schema tool
         working-directory: go
         env:
@@ -521,9 +524,13 @@ jobs:
               export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
               if [[ '${{ inputs.history_case }}' == activity_failback_promoted_timeout ]]; then
                 export FAILBACK_TERMINAL=true FAILBACK_PROMOTED_TIMEOUT=true
+                export FAILBACK_OVERDUE="${{ inputs.fixture == 'overdue-start-timeout' }}"
                 gofmt -d cmd/evals/activity_promoted_timeout.go
                 test -z "$(gofmt -l cmd/evals/activity_promoted_timeout.go)"
                 rustfmt --edition 2024 --check --config skip_children=true ../rust/crates/temporal-history/src/workflow/mutable_state/standalone.rs
+                if [[ "$FAILBACK_OVERDUE" == true ]]; then
+                  rustfmt --edition 2024 --check --config skip_children=true ../rust/crates/temporal-history/src/engine/standby.rs ../rust/crates/temporal-server/src/services/history/queues.rs
+                fi
               fi
               if [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
                 export FAILBACK_CLOSED_FORK=true
