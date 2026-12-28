@@ -23,3 +23,15 @@ The two conflicts were in Global and server Worker construction. Global keeps se
 - [Replacement](https://github.com/auenkr/temporal-rs/actions/runs/52352405605/job/161923148891) verified graceful handoff from PID 26340 to 26416 during natural backoff. The first task arrived after 60.001974584 seconds. The second attempt returned four synthetic successes and one error, then performed one mock cleanup after visibility cleared. The namespace remained registered.
 
 Three PostgreSQL scanner oracle tests were ignored by the server unit job. The combined run did not repeat the separate migration polling job or perform live restore, deployment, scanning or deletion. No default starts were added. The follow-up retains the runner's rustfmt output for the module order and isolation test and switches the formatting probe to check mode. Those formatting and CI-only changes were not rerun.
+
+## PostgreSQL scanner follow-up
+
+[Run 52354703566](https://github.com/auenkr/temporal-rs/actions/runs/52354703566) passed all three previously ignored tests at `979dcefd777fa4a035522a90f73eb305ce069f72`. Only CI files changed after `4d8484fce`. Each reusable job seeded its own disposable PostgreSQL 17.5 service on loopback, enabled and checked read-only transactions, and selected the ignored test by exact name under worker-batch. The Go reference remained pinned to `6f1263af4e13f70502187053004d4680d582e043`.
+
+| Test | Evidence | Result |
+| --- | --- | --- |
+| build_id_scan::tests::paired | [Job 161931034710](https://github.com/auenkr/temporal-rs/actions/runs/52354703566/job/161931034710), artifact 18074983400 | Matching mock proposals agreed for normal, retention override and resume. Corrupt and canceled inputs produced no proposals. |
+| executions_scan::tests::paired | [Job 161931035195](https://github.com/auenkr/temporal-rs/actions/runs/52354703566/job/161931035195), artifact 18075431809 | Shallow and deep reports matched the Admin mock. All 16 execution and history snapshot rows were identical before and after. |
+| schedule_invariants::tests::read_only_count | [Job 161931035236](https://github.com/auenkr/temporal-rs/actions/runs/52354703566/job/161931035236), artifact 18076470011 | Go and Rust agreed on 2 unknown, 1 stuck and 96 overdue. The visibility table retained 109 rows. |
+
+The schedule job first runs ordinary guard tests, where read_only_count is listed as ignored. Its later database step explicitly ran and passed that test. Keep the ignored annotations for ordinary unit runs. No scanner implementation or guard changes were needed. These checks cover read-only counts and proposals only.
