@@ -63,6 +63,7 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 
 func differentActivityRuns(ctx context.Context, active, standby *restoreCluster, name, ns string, held *failoverActivity, move func(int, int64) error) error {
 	worker := held.poll.Identity
+	previousClosed := os.Getenv("FAILBACK_CLOSED_RUN") == "true"
 	ack := func(target *restoreCluster) error {
 		return waitForReplicationAcks(ctx, target.name, time.Time{}, time.Time{})
 	}
@@ -105,6 +106,18 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 					return fmt.Errorf("invalid displaced heartbeat %v: %v", &b, err)
 				}
 			}
+		}
+		previousResult := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("previous-" + old.ActivityRunId)}}}
+		var previousRows string
+		if previousClosed {
+			if _, err := round.loser.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: old.TaskToken, Identity: worker, Result: previousResult}); err != nil {
+				return fmt.Errorf("close previous run: %w", err)
+			}
+			previousRows, err = standaloneRows(ctx, "global_"+round.loser.name, uuid.MustParse(old.ActivityRunId))
+			if err != nil || previousRows == "" {
+				return fmt.Errorf("snapshot previous run: %v", err)
+			}
+			fmt.Printf("runs previous completed before promotion run=%s version=%d\n", old.ActivityRunId, round.old)
 		}
 		if owner, err := activityOwner(ctx, round.winner, ns, id); err != nil || owner != "" {
 			return fmt.Errorf("held start escaped %s %v", owner, err)
@@ -210,10 +223,14 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			}
 		}
 		wantFailure := &failure.Failure{Message: "Terminate Workflow Due To Version Conflict.", FailureInfo: &failure.Failure_TerminatedFailureInfo{TerminatedFailureInfo: &failure.TerminatedFailureInfo{Identity: "history-service"}}}
-		terminated := func(cell *restoreCluster) (string, error) {
+		previous := func(cell *restoreCluster) (string, error) {
 			d, err := describe(cell, old.ActivityRunId)
 			i, o := d.GetInfo(), d.GetOutcome()
-			if err != nil || i.GetRunId() != old.ActivityRunId || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TERMINATED || i.GetCloseTime() == nil || i.GetAttempt() != 1 || o.GetRetryState() != enums.RETRY_STATE_UNSPECIFIED || !proto.Equal(o.GetFailure(), wantFailure) {
+			valid := i.GetStatus() == enums.ACTIVITY_EXECUTION_STATUS_TERMINATED && proto.Equal(o.GetFailure(), wantFailure)
+			if previousClosed {
+				valid = i.GetStatus() == enums.ACTIVITY_EXECUTION_STATUS_COMPLETED && proto.Equal(o.GetResult(), previousResult) && o.GetFailure() == nil
+			}
+			if err != nil || i.GetRunId() != old.ActivityRunId || !valid || i.GetCloseTime() == nil || i.GetAttempt() != 1 || o.GetRetryState() != enums.RETRY_STATE_UNSPECIFIED {
 				return "", fmt.Errorf("%s old run %v outcome %v: %v", cell.name, i, o, err)
 			}
 			rows, err := standaloneRows(ctx, "global_"+cell.name, uuid.MustParse(old.ActivityRunId))
@@ -225,6 +242,9 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 					return "", err
 				}
 			}
+			if previousClosed && cell == round.loser && rows != previousRows {
+				return "", fmt.Errorf("replacement rewrote completed run %s", old.ActivityRunId)
+			}
 			return rows, checkOutboundRow(rows, "Outcome", termination)
 		}
 		losers := map[*restoreCluster]string{}
@@ -233,14 +253,14 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			if err != nil || got != prior {
 				return fmt.Errorf("late start changed current %s: %v", cell.name, err)
 			}
-			losers[cell], err = terminated(cell)
+			losers[cell], err = previous(cell)
 			if cell == round.winner && repairedRows != "" && losers[cell] != repairedRows {
 				return fmt.Errorf("terminal replay changed repaired run %s", old.ActivityRunId)
 			}
 			if err != nil {
 				return err
 			}
-			fmt.Printf("runs old cell=%s run=%s exact termination, current unchanged\n", cell.name, old.ActivityRunId)
+			fmt.Printf("runs old cell=%s run=%s previousClosed=%t exact outcome, current unchanged\n", cell.name, old.ActivityRunId, previousClosed)
 		}
 		_, err = round.winner.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: win.TaskToken, Identity: worker, Result: result})
 		if err != nil {
@@ -254,7 +274,7 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		}
 		checks = append(checks, func() error {
 			for _, cell := range []*restoreCluster{active, standby} {
-				if got, err := terminated(cell); err != nil || got != losers[cell] {
+				if got, err := previous(cell); err != nil || got != losers[cell] {
 					return fmt.Errorf("displaced run changed on %s: %v", cell.name, err)
 				}
 				if _, err := current(cell, true); err != nil {
