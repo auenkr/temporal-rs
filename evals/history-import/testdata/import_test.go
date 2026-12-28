@@ -841,6 +841,11 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				}
 			}
 			third := os.Getenv("THIRD_FORK_IMPORT") == "true"
+			staleThird := os.Getenv("STALE_THIRD_IMPORT") == "true"
+			var verifyForks func()
+			if staleThird && !third {
+				t.Fatal("stale continuation requires the third fork")
+			}
 			siblingLease := os.Getenv("SIBLING_LEASE_IMPORT") == "true"
 			if siblingLease && (!sibling || !divergent || third) {
 				t.Fatal("sibling lease requires the seven-node sibling case without a third fork")
@@ -860,6 +865,7 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				raw.HistoryBatches[2] = previousSignal
 				raw.HistoryBatches[3] = &commonpb.DataBlob{EncodingType: previousClose.EncodingType, Data: data}
 				nodes = "8"
+				beforeThird := bytes.Clone(request.Token)
 				histories = stage(3, 4, true, 6, "0|8")
 				if histories.CurrentVersionHistoryIndex != 3 || len(histories.Histories) != 4 {
 					t.Fatalf("wrong third fork selection %v", histories)
@@ -887,6 +893,44 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				first, second = second, first
 				if replay := stage(3, 4, false, 6, "0|8"); !proto.Equal(histories, replay) {
 					t.Fatalf("third fork changed on replay %v", replay)
+				}
+				if staleThird {
+					original := &persistencepb.HistoryBranch{}
+					check(proto.Unmarshal(histories.Histories[3].BranchToken, original))
+					request.Token = beforeThird
+					nodes = "9"
+					resumed := stage(3, 4, true, 6, "0|9")
+					if len(resumed.Histories) != 4 || resumed.CurrentVersionHistoryIndex != 3 {
+						t.Fatalf("wrong stale continuation %v", resumed)
+					}
+					replacement := &persistencepb.HistoryBranch{}
+					check(proto.Unmarshal(resumed.Histories[3].BranchToken, replacement))
+					if replacement.BranchId == "" || ids[replacement.BranchId] || replacement.TreeId != target.RunId || len(replacement.Ancestors) != 2 || !proto.Equal(original.Ancestors[0], replacement.Ancestors[0]) || !proto.Equal(original.Ancestors[1], replacement.Ancestors[1]) {
+						t.Fatalf("wrong resumed ancestry %v", replacement)
+					}
+					histories.Histories[3].BranchToken = resumed.Histories[3].BranchToken
+					if !proto.Equal(histories, resumed) {
+						t.Fatalf("stale continuation changed more than the fork token %v", resumed)
+					}
+					verifyForks = func() {
+						t.Helper()
+						cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "original="+original.BranchId, "-v", "replacement="+replacement.BranchId)
+						cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+						cmd.Stdin = strings.NewReader(`SELECT count(*),count(DISTINCT n.branch_id),min(n.node_id),max(n.node_id)
+FROM history_node n JOIN history_tree b USING (shard_id,tree_id,branch_id)
+WHERE n.tree_id=uuid_send(:'rid'::uuid) AND n.branch_id IN (uuid_send(:'original'::uuid),uuid_send(:'replacement'::uuid));`)
+						out, err := cmd.CombinedOutput()
+						check(err)
+						if strings.TrimSpace(string(out)) != "2|2|5|5" {
+							t.Fatalf("wrong durable third forks %s", out)
+						}
+					}
+					verifyForks()
+					crash(second)
+					first, second = second, first
+					if replay := stage(3, 4, false, 6, "0|9"); !proto.Equal(resumed, replay) {
+						t.Fatalf("resumed fork changed on replay %v", replay)
+					}
 				}
 			}
 			request.HistoryBatches = nil
@@ -1052,7 +1096,10 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 				t.Fatalf("unexpected mixed execution %s", out)
 			}
 			t.Logf("mixed cold versions %v rows %s", items, out)
-			if third {
+			if verifyForks != nil {
+				verifyForks()
+				t.Log("stale third fork cold four logical five physical verified")
+			} else if third {
 				t.Log("third fork cold four branches verified with eight nodes")
 			}
 			t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
