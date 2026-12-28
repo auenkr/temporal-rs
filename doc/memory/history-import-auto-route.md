@@ -94,4 +94,8 @@ orderings. Require cold nodes 1,3,4,5 in each branch case, SQL 6/11/11
 for mixed and divergent, and 6/21/21 for nested and sibling. The last
 two must read the middle branch as well. Routing exercises separate
 operations in the same build, without injecting failure into a fork.
-Combined verification pending.
+Actions 52302962187 passed at 7b9ec08f3 on e0b262cf6. Go → Go
+161754122852, Rust → Rust 161754123298, Go → Rust 161754123377 and
+Rust → Go 161754123432 passed the four branch cases, both routing policies,
+explicit transfer and the overlap controls. This run predates the third
+fork and sibling publication race.
