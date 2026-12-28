@@ -131,7 +131,18 @@ impl MutableState {
             }
         }
         let key = self.workflow_key();
-        let data: a::ActivityRequestData = self.activity_data("RequestData")?;
+        let data: a::ActivityRequestData = match self.chasm_nodes.get("RequestData") {
+            Some(node)
+                if node.data.is_none()
+                    && matches!(
+                        node.metadata.attributes.as_ref(),
+                        Some(Attributes::DataAttributes(_))
+                    ) =>
+            {
+                Default::default()
+            }
+            _ => self.activity_data("RequestData")?,
+        };
         let heartbeat_details = if self.chasm_nodes.contains_key("LastHeartbeat") {
             self.activity_data::<a::ActivityHeartbeatState>("LastHeartbeat")?
                 .details

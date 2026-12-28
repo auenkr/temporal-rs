@@ -532,7 +532,14 @@ jobs:
                 export FAILBACK_OVERDUE="${{ inputs.fixture == 'overdue-start-timeout' }}"
                 export FAILBACK_RENEWED_HEARTBEAT="${{ inputs.fixture == 'renewed-heartbeat' || inputs.fixture == 'repeated-heartbeat' }}"
                 export FAILBACK_REPEATED_HEARTBEAT="${{ inputs.fixture == 'repeated-heartbeat' }}"
-                if [[ '${{ inputs.fixture }}' == cold-repeated-heartbeat || '${{ inputs.fixture }}' == swap-repeated-heartbeat ]]; then
+                if [[ '${{ inputs.fixture }}' == *promoted-heartbeat-retry ]]; then
+                  export FAILBACK_HEARTBEAT_RETRY=true FAILBACK_REPEATED_HEARTBEAT=true FAILBACK_RENEWED_HEARTBEAT=true
+                  rustfmt --edition 2024 --check --config skip_children=true ../rust/crates/temporal-history/src/workflow/mutable_state/standalone/dispatch.rs
+                fi
+                if [[ '${{ inputs.fixture }}' == swap-promoted-heartbeat-retry || '${{ inputs.fixture }}' == limit-promoted-heartbeat-retry ]]; then
+                  export FAILBACK_COLD_RENEWALS=true FAILBACK_SWAP_RENEWALS=true
+                  export FAILBACK_HEARTBEAT_LIMIT="${{ inputs.fixture == 'limit-promoted-heartbeat-retry' }}"
+                elif [[ '${{ inputs.fixture }}' == cold-repeated-heartbeat || '${{ inputs.fixture }}' == swap-repeated-heartbeat ]]; then
                   export FAILBACK_COLD_RENEWALS=true FAILBACK_REPEATED_HEARTBEAT=true FAILBACK_RENEWED_HEARTBEAT=true
                   export FAILBACK_SWAP_RENEWALS="${{ inputs.fixture == 'swap-repeated-heartbeat' }}"
                 fi

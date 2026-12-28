@@ -165,12 +165,7 @@ impl MutableState {
         }
         if !self.is_running() {
             self.standalone_outcome()?;
-        } else if snapshot_has_root
-            && info
-                .retry_policy
-                .as_ref()
-                .is_some_and(|policy| policy.maximum_attempts == 1)
-        {
+        } else if snapshot_has_root {
             let root = self
                 .chasm_nodes
                 .get_mut("")
@@ -179,7 +174,12 @@ impl MutableState {
                 return Err(Error::internal("invalid activity component"));
             };
             if let Some(timer) = attrs.pure_tasks.first_mut()
-                && (timer.type_id == start_timer() || timer.type_id == heartbeat_timer())
+                && (timer.type_id == heartbeat_timer()
+                    || (timer.type_id == start_timer()
+                        && info
+                            .retry_policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.maximum_attempts == 1)))
             {
                 let due = timer
                     .scheduled_time

@@ -15,7 +15,10 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	tokens "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm/lib/activity"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -35,11 +38,18 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		heartbeat = durationpb.New(interval)
 	}
 	id := "promote-timeout-" + uuid.NewString()
+	policy := &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 1}
+	poll := proto.Clone(held.poll).(*wf.PollActivityTaskQueueRequest)
+	if os.Getenv("FAILBACK_HEARTBEAT_RETRY") == "true" {
+		policy.MaximumAttempts = 2
+		policy.InitialInterval = durationpb.New(10 * time.Second)
+		poll.Namespace, poll.TaskQueue.Name = name, id
+	}
 	start, err := active.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: held.poll.Identity,
-		ActivityType: &common.ActivityType{Name: "promotion"}, TaskQueue: held.poll.TaskQueue,
+		ActivityType: &common.ActivityType{Name: "promotion"}, TaskQueue: poll.TaskQueue,
 		HeartbeatTimeout: heartbeat, StartToCloseTimeout: durationpb.New(startTimeout), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 1}, RequestEagerExecution: true,
+		RetryPolicy: policy, RequestEagerExecution: true,
 	})
 	task := start.GetEagerActivityTask()
 	if err != nil || task.GetActivityId() != id || task.GetActivityRunId() != start.GetRunId() || task.GetAttempt() != 1 || task.GetStartedTime() == nil || len(task.GetTaskToken()) == 0 {
@@ -297,6 +307,9 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		fmt.Printf("renewed attempt still running run=%s after deadline %d by %s count=%d\n", run, n, time.Since(stale), len(offsets))
 	}
+	if policy.MaximumAttempts == 2 {
+		return promotedHeartbeatRetry(ctx, &db, query, poll, due, want, policy.InitialInterval.AsDuration())
+	}
 	var timeoutClose time.Time
 	check := func(ctx context.Context) error {
 		desc, err := standby.workflow.DescribeActivityExecution(ctx, query)
@@ -342,5 +355,121 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		return fmt.Errorf("duplicate timeout write for %s: %v", run, err)
 	}
 	fmt.Printf("overdue run=%s single outcome stable for 12s\n", run)
+	return nil
+}
+
+func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration) error {
+	client := db.restoreCluster.workflow
+	run := uuid.MustParse(query.RunId)
+	requestData, err := db.sql(ctx, fmt.Sprintf(`SELECT data_encoding,coalesce(octet_length(data),-1) FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('RequestData','UTF8')`, run[:]))
+	if err != nil || requestData == "" {
+		return fmt.Errorf("missing request data row: %v", err)
+	}
+	fmt.Printf("promoted retry RequestData encoding|bytes=%s (-1 means NULL)\n", requestData)
+	query.IncludeLastFailure = true
+	details := want.GetTimeoutFailureInfo().LastHeartbeatDetails
+	want.GetTimeoutFailureInfo().LastHeartbeatDetails = nil
+	var dispatch time.Time
+	if err := awaitRestore(ctx, "promoted heartbeat backoff", func(call context.Context) error {
+		desc, err := client.DescribeActivityExecution(call, query)
+		info := desc.GetInfo()
+		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED || info.GetCurrentRetryInterval().AsDuration() != delay || !proto.Equal(info.GetLastFailure(), want) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil {
+			return fmt.Errorf("retry state %v: %v", desc, err)
+		}
+		dispatch = info.GetNextAttemptScheduleTime().AsTime()
+		if info.LastAttemptCompleteTime.AsTime().Before(due) || !dispatch.Equal(info.LastAttemptCompleteTime.AsTime().Add(delay)) || !time.Now().Before(dispatch) {
+			return fmt.Errorf("wrong retry schedule %v", info)
+		}
+		return retryStamp(call, db, run, dispatch, 2, 1)
+	}); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var second *wf.PollActivityTaskQueueResponse
+	for len(second.GetTaskToken()) == 0 {
+		var err error
+		second, err = client.PollActivityTaskQueue(wait, poll)
+		if err != nil {
+			return fmt.Errorf("replacement poll: %w", err)
+		}
+	}
+	var token tokens.Task
+	if err := proto.Unmarshal(second.TaskToken, &token); err != nil || token.ActivityAttemptStamp != 2 || second.ActivityRunId != query.RunId || second.ActivityId != query.ActivityId || second.Attempt != 2 || second.StartedTime.AsTime().Before(dispatch) || !proto.Equal(second.GetHeartbeatDetails(), details) {
+		return fmt.Errorf("wrong replacement run=%s attempt=%d stamp=%d details=%v: %v", second.ActivityRunId, second.Attempt, token.ActivityAttemptStamp, second.GetHeartbeatDetails(), err)
+	}
+	if err := retryStamp(ctx, db, run, dispatch, 2, 2); err != nil {
+		return err
+	}
+	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("success-" + query.RunId)}}}
+	limit := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
+	var closed time.Time
+	if limit {
+		if second.GetHeartbeatTimeout().AsDuration() != 55*time.Second {
+			return fmt.Errorf("unexpected replacement heartbeat interval %v", second.GetHeartbeatTimeout())
+		}
+		due = second.StartedTime.AsTime().Add(second.HeartbeatTimeout.AsDuration())
+		want.Cause = proto.Clone(want).(*failure.Failure)
+		want.GetTimeoutFailureInfo().LastHeartbeatDetails = details
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(-5 * time.Second))):
+		}
+		desc, err := client.DescribeActivityExecution(ctx, query)
+		info := desc.GetInfo()
+		if err != nil || !time.Now().Before(due) || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetAttempt() != 2 || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetLastFailure(), want.Cause) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil {
+			return fmt.Errorf("replacement before expiry %v: %v", desc, err)
+		}
+	} else if _, err := client.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: poll.Identity, TaskToken: second.TaskToken, Result: result}); err != nil {
+		return err
+	}
+	check := func(call context.Context) (string, error) {
+		desc, err := client.DescribeActivityExecution(call, query)
+		info, outcome := desc.GetInfo(), desc.GetOutcome()
+		if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) {
+			return "", fmt.Errorf("replacement result %v: %v", desc, err)
+		}
+		if limit {
+			if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.CloseTime.AsTime().Before(due) || outcome.GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(outcome.GetFailure(), want) || !proto.Equal(info.GetHeartbeatDetails(), details) || info.GetTotalHeartbeatCount() != 2 || (!closed.IsZero() && !closed.Equal(info.CloseTime.AsTime())) {
+				return "", fmt.Errorf("replacement terminal mismatch %v", desc)
+			}
+			closed = info.CloseTime.AsTime()
+		} else if info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(outcome.GetResult(), result) || outcome.GetFailure() != nil {
+			return "", fmt.Errorf("replacement completion mismatch %v", desc)
+		}
+		return standaloneRows(call, "global_"+db.restoreCluster.name, run)
+	}
+	if limit {
+		if err := awaitRestore(ctx, "replacement expiry", func(call context.Context) error {
+			_, err := check(call)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	before, err := check(ctx)
+	if err != nil {
+		return err
+	}
+	quiet, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	window := time.AfterFunc(12*time.Second, stop)
+	defer window.Stop()
+	for quiet.Err() == nil {
+		extra, err := client.PollActivityTaskQueue(quiet, poll)
+		if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
+			return fmt.Errorf("duplicate replacement: %v %v", extra, err)
+		}
+	}
+	after, err := check(ctx)
+	if ctx.Err() != nil || quiet.Err() != context.Canceled || err != nil || after != before {
+		return fmt.Errorf("unstable replacement outcome: %v %v", ctx.Err(), err)
+	}
+	if limit {
+		fmt.Printf("promoted heartbeat limit run=%s started=%s due=%s closed=%s stamp=2 checkpoint=2 MaximumAttemptsReached exact cause no extra token for 12s\n", run, second.StartedTime.AsTime(), due, closed)
+	} else {
+		fmt.Printf("promoted heartbeat retry run=%s due=%s dispatch=%s started=%s stamp=2 checkpoint=2 success no extra token for 12s\n", run, due, dispatch, second.StartedTime.AsTime())
+	}
 	return nil
 }
