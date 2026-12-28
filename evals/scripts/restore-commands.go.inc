@@ -87,10 +87,12 @@ func completeTask(hist *h.History) int64 {
 	e.Attributes = &h.HistoryEvent_WorkflowTaskCompletedEventAttributes{WorkflowTaskCompletedEventAttributes: &h.WorkflowTaskCompletedEventAttributes{ScheduledEventId: e.EventId - 2, StartedEventId: e.EventId - 1}}
 	return e.EventId
 }
+
 const firstRun = "11111111-2222-4333-8444-555555555555"
+
 func TestRestoreCommands(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-cases:=[]string{"success","refresh_failed","complete_failed","empty_stats","retried"}
+	cases := []string{"success", "refresh_failed", "complete_failed", "empty_stats", "retried"}
 	for _, scenario := range cases {
 		t.Run(scenario, func(t *testing.T) {
 			service := &mockService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
@@ -105,9 +107,11 @@ cases:=[]string{"success","refresh_failed","complete_failed","empty_stats","retr
 			defer cli.Close()
 			w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
 
-params:=RestoreJobInput{NamespaceID:"fixture-id", RestoreID:"restore-id", RestoreVersion:9007199254740993}
-stats:=RefreshStats{TotalEstimate:101,ProcessedCount:99,SkippedCount:2,RefreshStartTime:time.Date(2026,1,2,3,4,5,123456789,time.UTC)}
-if scenario=="empty_stats"{stats=RefreshStats{}}
+			params := RestoreJobInput{NamespaceID: "fixture-id", RestoreID: "restore-id", RestoreVersion: 9007199254740993}
+			stats := RefreshStats{TotalEstimate: 101, ProcessedCount: 99, SkippedCount: 2, RefreshStartTime: time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)}
+			if scenario == "empty_stats" {
+				stats = RefreshStats{}
+			}
 			w.RegisterWorkflowWithOptions(RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: WorkflowName})
 			require.NoError(t, w.Start())
 			defer w.Stop()
@@ -142,29 +146,39 @@ if scenario=="empty_stats"{stats=RefreshStats{}}
 				hist.Events[completed-1].GetWorkflowTaskCompletedEventAttributes().SdkMetadata = reply.SdkMetadata
 				previous = started
 				finished := false
-expected:=[][]enums.CommandType{{enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK},{enums.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES,enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK},{enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION}}
-if scenario=="refresh_failed"{expected[1]=[]enums.CommandType{enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION}}
-if scenario=="complete_failed"{expected[2]=[]enums.CommandType{enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION}}
-require.Len(t,reply.Commands,len(expected[turn]))
-for i,c:=range reply.Commands{require.Equal(t,expected[turn][i],c.CommandType)}
+				expected := [][]enums.CommandType{{enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK}, {enums.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES, enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK}, {enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION}}
+				if scenario == "refresh_failed" {
+					expected[1] = []enums.CommandType{enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION}
+				}
+				if scenario == "complete_failed" {
+					expected[2] = []enums.CommandType{enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION}
+				}
+				require.Len(t, reply.Commands, len(expected[turn]))
+				for i, c := range reply.Commands {
+					require.Equal(t, expected[turn][i], c.CommandType)
+				}
 				for _, cmd := range reply.Commands {
 					t.Logf("%s %v", key, cmd.CommandType)
 					switch cmd.CommandType {
 					case enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
 						a := cmd.GetScheduleActivityTaskCommandAttributes()
-require.Equal(t,[]string{RefreshExecutionsActivityName,CompleteRestoreActivityName}[turn],a.ActivityType.Name)
-require.True(t,proto.Equal(input,a.Input))
+						require.Equal(t, []string{RefreshExecutionsActivityName, CompleteRestoreActivityName}[turn], a.ActivityType.Name)
+						require.True(t, proto.Equal(input, a.Input))
 						e := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)
 						pending = append(pending, e.EventId)
 						e.Attributes = &h.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &h.ActivityTaskScheduledEventAttributes{ActivityId: a.ActivityId, ActivityType: a.ActivityType, TaskQueue: a.TaskQueue, Input: a.Input, HeartbeatTimeout: a.HeartbeatTimeout, StartToCloseTimeout: a.StartToCloseTimeout, RetryPolicy: a.RetryPolicy, WorkflowTaskCompletedEventId: completed}}
-case enums.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
-a:=cmd.GetModifyWorkflowPropertiesCommandAttributes()
-want,err:=dc.ToPayload(stats);require.NoError(t,err);require.True(t,proto.Equal(want,a.UpsertedMemo.Fields[StatsMemoKey]))
-e:=event(hist,enums.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED)
-e.Attributes=&h.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{WorkflowPropertiesModifiedEventAttributes:&h.WorkflowPropertiesModifiedEventAttributes{WorkflowTaskCompletedEventId:completed,UpsertedMemo:a.UpsertedMemo}}
+					case enums.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
+						a := cmd.GetModifyWorkflowPropertiesCommandAttributes()
+						want, err := dc.ToPayload(stats)
+						require.NoError(t, err)
+						require.True(t, proto.Equal(want, a.UpsertedMemo.Fields[StatsMemoKey]))
+						e := event(hist, enums.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED)
+						e.Attributes = &h.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{WorkflowPropertiesModifiedEventAttributes: &h.WorkflowPropertiesModifiedEventAttributes{WorkflowTaskCompletedEventId: completed, UpsertedMemo: a.UpsertedMemo}}
 					case enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 						a := cmd.GetCompleteWorkflowExecutionCommandAttributes()
-want,err:=dc.ToPayloads(stats);require.NoError(t,err);require.True(t,proto.Equal(want,a.Result))
+						want, err := dc.ToPayloads(stats)
+						require.NoError(t, err)
+						require.True(t, proto.Equal(want, a.Result))
 						e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
 						e.Attributes = &h.HistoryEvent_WorkflowExecutionCompletedEventAttributes{WorkflowExecutionCompletedEventAttributes: &h.WorkflowExecutionCompletedEventAttributes{Result: a.Result, WorkflowTaskCompletedEventId: completed}}
 						finished = true
@@ -190,13 +204,17 @@ want,err:=dc.ToPayloads(stats);require.NoError(t,err);require.True(t,proto.Equal
 				pending = pending[:len(pending)-1]
 				e := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_STARTED)
 				e.Attributes = &h.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes: &h.ActivityTaskStartedEventAttributes{ScheduledEventId: scheduled, Attempt: 1}}
-if scenario=="retried"{e.GetActivityTaskStartedEventAttributes().Attempt=3}
-if (turn==0 && scenario=="refresh_failed") || (turn==1 && scenario=="complete_failed"){
+				if scenario == "retried" {
+					e.GetActivityTaskStartedEventAttributes().Attempt = 3
+				}
+				if (turn == 0 && scenario == "refresh_failed") || (turn == 1 && scenario == "complete_failed") {
 					f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_FAILED)
 					f.Attributes = &h.HistoryEvent_ActivityTaskFailedEventAttributes{ActivityTaskFailedEventAttributes: &h.ActivityTaskFailedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId, RetryState: enums.RETRY_STATE_NON_RETRYABLE_FAILURE, Failure: &failure.Failure{Message: "restore superseded", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "NamespaceRestoreStopped", NonRetryable: true}}}}}
 				} else {
-var out *common.Payloads
-if turn==0 {out,err=dc.ToPayloads(stats)}
+					var out *common.Payloads
+					if turn == 0 {
+						out, err = dc.ToPayloads(stats)
+					}
 					require.NoError(t, err)
 					f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
 					f.Attributes = &h.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: &h.ActivityTaskCompletedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId, Result: out}}

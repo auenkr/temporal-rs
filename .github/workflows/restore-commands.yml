@@ -39,8 +39,11 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 crates/temporal-worker/tests/restore_commands.rs
           git diff > "$RESTORE_DIR/format.patch"
+          # Expose the real pre-send reservation step only inside this disposable checkout.
+          sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
+          sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
           cargo test --locked -p temporal-worker --test restore_commands -- --ignored --nocapture --test-threads=1
-      - name: Query runtime regression tests and lint
+      - name: Workflow runtime regression tests and lint
         if: always()
         working-directory: rust
         run: |
