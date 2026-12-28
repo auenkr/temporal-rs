@@ -16,7 +16,8 @@ use temporal_proto::temporal::api::{
 use temporal_proto::temporal::server::api::persistence::v1::{NamespaceDetail, NamespaceInfo};
 use temporal_worker::delete_namespace::{workflow::mark_and_rename, *};
 use temporal_workflow::{
-    Completion, Error, Heartbeat, HistoryPages, Registry, Responder, Run, WorkflowTask, replay, value,
+    Completion, Error, Heartbeat, HistoryPages, Registry, Responder, Run, WorkflowTask, replay,
+    value,
 };
 
 struct Fixture {
@@ -26,7 +27,10 @@ struct Fixture {
 
 impl Fixture {
     fn record(&self, fields: &[&str]) {
-        self.trace.lock().unwrap().push(fields.iter().map(|s| s.to_string()).collect());
+        self.trace
+            .lock()
+            .unwrap()
+            .push(fields.iter().map(|s| s.to_string()).collect());
     }
 
     fn fail_at(&self, step: &str) -> Result<(), ServiceError> {
@@ -101,21 +105,30 @@ fn registry(fixture: Option<Arc<Fixture>>) -> Arc<Registry> {
             registry.activity(activity, move |_, input| {
                 let f = f.clone();
                 async move {
-                    let args: Vec<String> = input.unwrap().payloads.iter()
-                        .map(|p| value::from_json(Some(p)).unwrap()).collect();
+                    let args: Vec<String> = input
+                        .unwrap()
+                        .payloads
+                        .iter()
+                        .map(|p| value::from_json(Some(p)).unwrap())
+                        .collect();
                     let mut call = vec![label];
                     call.extend(args.iter().map(String::as_str));
                     f.record(&call);
-                    let terminal = |e: ServiceError| Error::application(e.to_string(), "fixture", true);
+                    let terminal =
+                        |e: ServiceError| Error::application(e.to_string(), "fixture", true);
                     match label {
-                        "mark" => mark_namespace_deleted(&*f, &args[0]).await.map_err(terminal)?,
+                        "mark" => mark_namespace_deleted(&*f, &args[0])
+                            .await
+                            .map_err(terminal)?,
                         "name" => {
                             let new = generate_deleted_namespace_name(&*f, &args[0], &args[1])
-                                .await.map_err(|e| Error::application(e.to_string(), "fixture", true))?;
+                                .await
+                                .map_err(|e| Error::application(e.to_string(), "fixture", true))?;
                             return Ok(Some(value::single(value::json(&new))));
                         }
                         _ => rename_namespace(&*f, None, &args[0], &args[1], &args[2])
-                            .await.map_err(terminal)?,
+                            .await
+                            .map_err(terminal)?,
                     }
                     Ok(None)
                 }
@@ -129,9 +142,15 @@ struct Offline;
 
 #[async_trait]
 impl HistoryPages for Offline {
-    fn has_next(&self) -> bool { false }
-    async fn next(&mut self) -> Result<Vec<HistoryEvent>, String> { panic!("no pages") }
-    async fn restart(&mut self) -> Result<(), String> { panic!("no restart") }
+    fn has_next(&self) -> bool {
+        false
+    }
+    async fn next(&mut self) -> Result<Vec<HistoryEvent>, String> {
+        panic!("no pages")
+    }
+    async fn restart(&mut self) -> Result<(), String> {
+        panic!("no restart")
+    }
 }
 
 #[async_trait]
@@ -155,24 +174,50 @@ fn append(history: &mut History, kind: EventType, attributes: Event) {
 async fn compare_and_replay() {
     let directory = std::env::var_os("SEQUENCE_DIR").map(std::path::PathBuf::from);
     for case in ["ok", "collision", "mark", "name", "rename"] {
-        let fixture = Arc::new(Fixture { case, trace: Mutex::default() });
-        let workflow_type = WorkflowType { name: "ValidatedSequence".into() };
-        let execution = WorkflowExecution { workflow_id: "fixture".into(), run_id: "run".into() };
+        let fixture = Arc::new(Fixture {
+            case,
+            trace: Mutex::default(),
+        });
+        let workflow_type = WorkflowType {
+            name: "ValidatedSequence".into(),
+        };
+        let execution = WorkflowExecution {
+            workflow_id: "fixture".into(),
+            run_id: "run".into(),
+        };
         let mut history = History::default();
-        append(&mut history, EventType::WorkflowExecutionStarted,
-            Event::WorkflowExecutionStartedEventAttributes(WorkflowExecutionStartedEventAttributes {
-                workflow_type: Some(workflow_type.clone()),
-                task_queue: Some(TaskQueue { name: "fixture".into(), ..Default::default() }),
-                workflow_task_timeout: Some(prost_types::Duration { seconds: 10, nanos: 0 }),
-                original_execution_run_id: "run".into(),
-                ..Default::default()
-            }));
-        append(&mut history, EventType::WorkflowTaskScheduled,
-            Event::WorkflowTaskScheduledEventAttributes(Default::default()));
-        append(&mut history, EventType::WorkflowTaskStarted,
+        append(
+            &mut history,
+            EventType::WorkflowExecutionStarted,
+            Event::WorkflowExecutionStartedEventAttributes(
+                WorkflowExecutionStartedEventAttributes {
+                    workflow_type: Some(workflow_type.clone()),
+                    task_queue: Some(TaskQueue {
+                        name: "fixture".into(),
+                        ..Default::default()
+                    }),
+                    workflow_task_timeout: Some(prost_types::Duration {
+                        seconds: 10,
+                        nanos: 0,
+                    }),
+                    original_execution_run_id: "run".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        append(
+            &mut history,
+            EventType::WorkflowTaskScheduled,
+            Event::WorkflowTaskScheduledEventAttributes(Default::default()),
+        );
+        append(
+            &mut history,
+            EventType::WorkflowTaskStarted,
             Event::WorkflowTaskStartedEventAttributes(WorkflowTaskStartedEventAttributes {
-                scheduled_event_id: 2, ..Default::default()
-            }));
+                scheduled_event_id: 2,
+                ..Default::default()
+            }),
+        );
         let mut task = WorkflowTask {
             response: PollWorkflowTaskQueueResponse {
                 workflow_type: Some(workflow_type),
@@ -185,52 +230,106 @@ async fn compare_and_replay() {
             pages: Box::new(Offline),
         };
         let mut run = Run::new(registry(Some(fixture.clone())), Default::default());
-        let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap() else {
+        let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
+        else {
             panic!("missing workflow task completion");
         };
-        append(&mut history, EventType::WorkflowTaskCompleted,
+        append(
+            &mut history,
+            EventType::WorkflowTaskCompleted,
             Event::WorkflowTaskCompletedEventAttributes(WorkflowTaskCompletedEventAttributes {
-                scheduled_event_id: 2, started_event_id: 3, ..Default::default()
-            }));
+                scheduled_event_id: 2,
+                started_event_id: 3,
+                ..Default::default()
+            }),
+        );
         let success = matches!(case, "ok" | "collision");
-        let expected = match case { "mark" => 1, "name" => 2, _ => 3 };
+        let expected = match case {
+            "mark" => 1,
+            "name" => 2,
+            _ => 3,
+        };
         assert_eq!(request.commands.len(), expected + 1);
         for command in request.commands {
             match command.attributes.unwrap() {
-                Command::RecordMarkerCommandAttributes(marker) => append(&mut history, EventType::MarkerRecorded,
+                Command::RecordMarkerCommandAttributes(marker) => append(
+                    &mut history,
+                    EventType::MarkerRecorded,
                     Event::MarkerRecordedEventAttributes(MarkerRecordedEventAttributes {
                         marker_name: marker.marker_name,
                         details: marker.details,
                         failure: marker.failure,
                         workflow_task_completed_event_id: 4,
                         ..Default::default()
-                    })),
+                    }),
+                ),
                 Command::CompleteWorkflowExecutionCommandAttributes(done) if success => {
                     let result: workflow::DeleteNamespaceResult =
                         value::from_json(value::first(done.result.as_ref())).unwrap();
-                    fixture.record(&["result", &result.deleted_namespace_id, &result.deleted_namespace]);
-                    append(&mut history, EventType::WorkflowExecutionCompleted,
-                        Event::WorkflowExecutionCompletedEventAttributes(WorkflowExecutionCompletedEventAttributes {
-                            result: done.result, workflow_task_completed_event_id: 4, ..Default::default()
-                        }));
+                    fixture.record(&[
+                        "result",
+                        &result.deleted_namespace_id,
+                        &result.deleted_namespace,
+                    ]);
+                    append(
+                        &mut history,
+                        EventType::WorkflowExecutionCompleted,
+                        Event::WorkflowExecutionCompletedEventAttributes(
+                            WorkflowExecutionCompletedEventAttributes {
+                                result: done.result,
+                                workflow_task_completed_event_id: 4,
+                                ..Default::default()
+                            },
+                        ),
+                    );
                 }
                 Command::FailWorkflowExecutionCommandAttributes(failed) if !success => {
                     fixture.record(&["failed"]);
-                    append(&mut history, EventType::WorkflowExecutionFailed,
-                        Event::WorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes {
-                            failure: failed.failure, workflow_task_completed_event_id: 4, ..Default::default()
-                        }));
+                    append(
+                        &mut history,
+                        EventType::WorkflowExecutionFailed,
+                        Event::WorkflowExecutionFailedEventAttributes(
+                            WorkflowExecutionFailedEventAttributes {
+                                failure: failed.failure,
+                                workflow_task_completed_event_id: 4,
+                                ..Default::default()
+                            },
+                        ),
+                    );
                 }
                 other => panic!("unexpected command {other:?}"),
             }
         }
-        let trace = serde_json::to_vec(&*fixture.trace.lock().unwrap()).unwrap();
+        let calls = fixture.trace.lock().unwrap().clone();
+        let activities: Vec<_> = calls
+            .iter()
+            .map(|row| row[0].as_str())
+            .filter(|label| matches!(*label, "mark" | "name" | "rename"))
+            .collect();
+        assert_eq!(activities, &["mark", "name", "rename"][..expected]);
+        let last = calls.last().unwrap();
+        if success {
+            let name = if case == "collision" {
+                "test-deleted-abcde1"
+            } else {
+                "test-deleted-abcde"
+            };
+            assert_eq!(last, &["result", "abcde123", name]);
+        } else {
+            assert_eq!(last, &["failed"]);
+        }
+        let trace = serde_json::to_vec(&calls).unwrap();
         println!("{case} {}", String::from_utf8_lossy(&trace));
         if let Some(dir) = &directory {
-            assert_eq!(trace, std::fs::read(dir.join(format!("{case}.json"))).unwrap());
+            assert_eq!(
+                trace,
+                std::fs::read(dir.join(format!("{case}.json"))).unwrap()
+            );
             std::fs::write(dir.join(format!("{case}.pb")), history.encode_to_vec()).unwrap();
         }
         // No activity implementations on replay. All outcomes must come from markers.
-        replay(registry(None), "fixture", execution, history).await.unwrap();
+        replay(registry(None), "fixture", execution, history)
+            .await
+            .unwrap();
     }
 }
