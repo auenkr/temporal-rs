@@ -16,13 +16,30 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
         shared.namespaces.clone(),
         shared.config.persistence.num_history_shards,
     )?);
-    let lag = std::env::var("TEMPORAL_WORKER_MIGRATION_STATUS_PORT").ok().map(|raw| {
-        let port = raw.parse::<std::num::NonZeroU16>().map_err(|e|e.to_string())?;
-        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
-        Ok::<_,String>(Catchup {frontend: shared.clients.frontend(),history: Arc::new(StatusReader(HistoryServiceClient::new(endpoint.connect_lazy())))})
-    }).transpose()?;
+    let lag = std::env::var("TEMPORAL_WORKER_MIGRATION_STATUS_PORT")
+        .ok()
+        .map(|raw| {
+            let port = raw
+                .parse::<std::num::NonZeroU16>()
+                .map_err(|e| e.to_string())?;
+            let endpoint =
+                tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+                    .map_err(|e| e.to_string())?;
+            Ok::<_, String>(Catchup {
+                frontend: shared.clients.frontend(),
+                history: Arc::new(StatusReader(HistoryServiceClient::new(
+                    endpoint.connect_lazy(),
+                ))),
+            })
+        })
+        .transpose()?;
     global.with_migration(
-        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone(), None, lag)),
+        Arc::new(Probe(
+            MIGRATION_ACTIVITY_TASK_QUEUE,
+            metadata.clone(),
+            None,
+            lag,
+        )),
         Arc::new(Probe(
             MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
             metadata,
@@ -32,7 +49,12 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
     )
 }
 
-struct Probe(&'static str, Arc<Metadata>, Option<TargetCluster>, Option<Catchup>);
+struct Probe(
+    &'static str,
+    Arc<Metadata>,
+    Option<TargetCluster>,
+    Option<Catchup>,
+);
 
 #[async_trait]
 impl Activities for Probe {
@@ -83,10 +105,22 @@ impl Activities for Probe {
                 "NamespaceID": self.0, "ShardCount": shards
             })))));
         }
-        if !info.is_local && info.workflow_type == "catchup" && info.task_queue == DEFAULT_WORKER_TASK_QUEUE && body["Namespace"].as_str().is_some_and(|s|s.starts_with("evals-migration-")) {
+        if !info.is_local
+            && info.workflow_type == "catchup"
+            && info.task_queue == DEFAULT_WORKER_TASK_QUEUE
+            && body["Namespace"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("evals-migration-"))
+        {
             return match name {
                 "EmitNamespaceMigrationWorkflowLifecycle" => Ok(None),
-                "WaitCatchup" => self.3.as_ref().ok_or_else(invalid)?.execute(name,ctx,input).await,
+                "WaitCatchup" => {
+                    self.3
+                        .as_ref()
+                        .ok_or_else(invalid)?
+                        .execute(name, ctx, input)
+                        .await
+                }
                 _ => Err(invalid()),
             };
         }
