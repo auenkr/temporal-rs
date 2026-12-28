@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
 import zipfile
 
@@ -16,13 +17,38 @@ def api(path):
     return subprocess.check_output(['gh', 'api', 'repos/{owner}/{repo}/actions/' + path])
 
 
-def retained(run, artifact, name, files, revision=None):
+pin = '6f1263af4e13f70502187053004d4680d582e043'
+
+
+def inputs(revision, *ids):
+    if not any((revision, *ids)):
+        return ('04467fbd5665f69ae740c43f29a7543a1bc8bb6a', 52189118720, 18008016384,
+                '7182decea6a1bf31b46eda49b8f5e2fdf479bd00', 52195104232, 18010820711)
+    require(re.fullmatch('[0-9a-f]{40}', revision), 'full consolidated SHA required')
+    require(all(re.fullmatch('[1-9][0-9]*', value) for value in ids), 'all four IDs required')
+    strict_run, strict_artifact, swap_run, swap_artifact = map(int, ids)
+    require(strict_run != swap_run and strict_artifact != swap_artifact, 'distinct sources required')
+    return revision, strict_run, strict_artifact, revision, swap_run, swap_artifact
+
+
+def provenance(source, meta, run, artifact, name, workflow, revision):
+    require(source['id'] == run and source['conclusion'] == 'success', 'unsuccessful or wrong run')
+    require(source['path'] == '.github/workflows/' + workflow, 'unexpected workflow')
+    require(source['head_sha'] == revision, 'unexpected producer revision')
+    require(meta['id'] == artifact and meta['workflow_run']['id'] == run, 'wrong artifact binding')
+    require(meta['name'] == name and not meta['expired'], 'wrong or expired artifact')
+
+
+def retained(run, artifact, name, workflow, files, revision):
     source = json.loads(api(f'runs/{run}'))
-    require(source['conclusion'] == 'success', run)
-    if revision:
-        require(source['head_sha'] == revision, 'unexpected producer revision')
     meta = json.loads(api(f'artifacts/{artifact}'))
-    require(meta['workflow_run']['id'] == run and meta['name'] == name and not meta['expired'], artifact)
+    provenance(source, meta, run, artifact, name, workflow, revision)
+    for wrong_source, wrong_meta in [
+        (dict(source, head_sha='invalid'), meta), (dict(source, conclusion='failure'), meta),
+        (dict(source, path='wrong.yml'), meta), (source, dict(meta, workflow_run={'id': 0})),
+        (source, dict(meta, name='wrong')), (source, dict(meta, expired=True)),
+    ]:
+        reject(provenance, wrong_source, wrong_meta, run, artifact, name, workflow, revision)
     require(meta['size_in_bytes'] < 50_000_000, 'oversized archive')
     print('source', run, artifact, source['head_sha'])
     with zipfile.ZipFile(io.BytesIO(api(f'artifacts/{artifact}/zip'))) as archive:
@@ -92,10 +118,28 @@ def reject(check, *args):
 
 
 require(os.environ.get('GITHUB_ACTIONS') == 'true', 'Actions only')
-raw, table = retained(52189118720, 18008016384, 'history-rpc-evidence', ['evidence.json', 'methods.tsv'])
+fields = ('REPLAY_REVISION', 'STRICT_RUN', 'STRICT_ARTIFACT', 'SWAP_RUN', 'SWAP_ARTIFACT')
+revision, strict_run, strict_artifact, swap_revision, swap_run, swap_artifact = inputs(
+    *(os.environ.get(field, '') for field in fields))
+sample = (revision, '1', '2', '3', '4')
+require(inputs(*sample) == (revision, 1, 2, revision, 3, 4), 'explicit inputs')
+for index in range(len(sample)):
+    reject(inputs, *sample[:index], '', *sample[index + 1:])
+reject(inputs, revision[:9], *sample[1:])
+reject(inputs, revision, '1', '2', '1', '4')
+reject(inputs, revision, '1', '2', '3', '2')
+for head in sorted({revision, swap_revision}):
+    tree = json.loads(subprocess.check_output(['gh', 'api', 'repos/{owner}/{repo}/git/trees/' + head]))
+    require(not tree['truncated'] and any(entry['path'] == 'go' and entry['mode'] == '160000' and
+                                          entry['sha'] == pin for entry in tree['tree']), 'unexpected Go gitlink')
+raw, table = retained(strict_run, strict_artifact, 'history-rpc-evidence', 'history-rpc-evidence.yml',
+                      ['evidence.json', 'methods.tsv'], revision)
 report = json.loads(raw)
-require(report['revision'] == '04467fbd5665f69ae740c43f29a7543a1bc8bb6a' and
-        report['go'] == '6f1263af4e13f70502187053004d4680d582e043', 'frozen revision or pin')
+require(report['revision'] == revision and report['go'] == pin,
+        'unexpected tested revision or Go pin')
+windows = {item['test'] for row in report['methods'].values() for lane in ('ok', 'error', 'go_only', 'rust_only')
+           for item in row[lane]}
+require(windows == {'history_handoff', 'history_handoff:legacy_dlq', 'history_sync', 'all'}, 'missing strict windows')
 inventory = list(csv.DictReader(io.StringIO(table), delimiter='\t'))
 for method in (cancel, invoke):
     row = report['methods'][method]
@@ -113,8 +157,9 @@ for method in (cancel, invoke):
     require(rejected == 10, method)
     print(method, 'rejection-only mutations rejected', rejected)
 
-traces = retained(52195104232, 18010820711, 'history_rejection_swap', ['go.trace', 'rust.trace'],
-                  '7182decea6a1bf31b46eda49b8f5e2fdf479bd00')
+traces = retained(swap_run, swap_artifact, 'history_rejection_swap', 'history-rejection-swap.yml',
+                  ['go.trace', 'rust.trace'], swap_revision)
+print('Rejected 8 invalid input sets and 12 mutated provenance records')
 for side, text in zip(('go', 'rust'), traces):
     rows = list(trace_rows(text))
     validate_trace(side, rows)
