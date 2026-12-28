@@ -177,10 +177,8 @@ async fn compare_and_replay() {
             assert_eq!(input, o["input"]);
         }
         let log = Arc::new(Mutex::new(Vec::new()));
-        let options = temporal_workflow::WorkerOptions {
-            supports_sdk_metadata: true,
-            ..Default::default()
-        };
+        let mut options = temporal_workflow::WorkerOptions::default();
+        options.supports_sdk_metadata = true;
         let mut run = Run::new(registry(Some(count), log.clone()), Arc::new(options));
         let (mut task, mut history, execution) = first_task(&input);
         let mut trace = Vec::new();
