@@ -1,8 +1,5 @@
 name: History displaced source restart
 on:
-  push:
-    paths:
-      - .github/workflows/history-displaced-source-restart.yml
   workflow_dispatch:
 permissions:
   contents: read
