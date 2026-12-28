@@ -1,0 +1,12 @@
+name: Local standalone reuse after termination versus cancellation
+on:
+  push:
+    branches: [t3/history-terminated-reuse]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_reuse_terminated

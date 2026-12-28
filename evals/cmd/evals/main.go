@@ -290,6 +290,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_token" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseToken(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_terminated" {
+		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseTerminated(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_reuse_canceled" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneReuseCanceled(impl["history"])}
 	}
