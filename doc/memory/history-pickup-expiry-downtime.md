@@ -1,0 +1,9 @@
+# Initial standalone pickup expiry while active History is stopped
+
+Previous run `52135386007` replaced History before ScheduleToStart expired. This check stops the active owner before expiry and starts its replacement only after the 40s deadline plus three seconds. Same PostgreSQL database, pinned Go `6f1263af4e13f70502187053004d4680d582e043`, Go peers, no passive promotion.
+
+Actions `52219517550` at `361a6c425885c6251a600bb488ca35f876414646` passed Go → Rust job `161481882587` and Rust → Go job `161481882341`. Each passed Rust formatting and six standalone retry tests. Each logged one overdue marker and one terminal marker.
+
+The unique unpolled queue had exactly one stored Matching task before shutdown. With History stopped, the stamp-one logical timer and its single shard-rounded physical wake were present before and after the deadline; CHASM rows were unchanged. The verified replacement closed the original run with the exact ScheduleToStart timeout and retry state Timeout, attempt one despite three allowed, no start or last failure. A five-second late poll returned no task. A fresh activity on the same queue completed, and the expired outcome, close time, transition count and CHASM rows remained stable. This does not identify which layer discarded stale work or test simultaneous pickup.
+
+M2: use the pickup runtime `70082286e` once and prerequisites in `history-schedule-to-start.md` through `008e4749d`. No further Rust change was needed. Apply `a102c99b8` and this note, not the trigger or its removal. Merge shared workflow inputs rather than replacing newer retry axes. Use schedule_to_start, timeout_takeover and pickup_overdue together; leave other axes neutral. The manual caller exposes overdue; false retains the before-deadline check. Evidence is for this isolated pickup tree, not a combined integration revision.
