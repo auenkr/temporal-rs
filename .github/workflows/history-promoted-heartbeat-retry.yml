@@ -1,7 +1,7 @@
 name: Retry promoted heartbeat expiry
 on:
   push:
-    branches: [wip/m5-passive-heartbeat-retry]
+    branches: [wip/m5-promoted-heartbeat-reverse]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-promoted-heartbeat-retry.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [promoted-heartbeat-retry, swap-promoted-heartbeat-retry, limit-promoted-heartbeat-retry]
+        fixture: [reverse-swap-promoted-heartbeat-retry, reverse-limit-promoted-heartbeat-retry]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}
