@@ -261,6 +261,11 @@ func runningReset(ctx context.Context, cell *restoreCluster, req *wf.StartActivi
 		if err := quietRetry(ctx, client, poll, req.RetryPolicy.InitialInterval.AsDuration()+5*time.Second); err != nil {
 			return err
 		}
+		if terminating {
+			if err := observe("after-poll"); err != nil {
+				return err
+			}
+		}
 		if err := check(ctx, latest, count, enums.PENDING_ACTIVITY_STATE_UNSPECIFIED); err != nil {
 			return err
 		}
@@ -396,6 +401,29 @@ func reportResetRows(stage, before, after string) {
 		}
 		path, _ := hex.DecodeString(key)
 		fmt.Printf("reset stage=%s path=%q present=%t metadataChanged=%t dataChanged=%t\n", stage, path, found, previous[0] != next[0], previous[1] != next[1])
+		if found && previous[1] != next[1] {
+			for index, encoded := range []string{previous[1], next[1]} {
+				var node proto.Message
+				switch string(path) {
+				case "":
+					node = &activity.ActivityState{}
+				case "LastAttempt":
+					node = &activity.ActivityAttemptState{}
+				case "LastHeartbeat":
+					node = &activity.ActivityHeartbeatState{}
+				case "Outcome":
+					node = &activity.ActivityOutcome{}
+				case "RequestData":
+					node = &activity.ActivityRequestData{}
+				}
+				data, err := hex.DecodeString(encoded)
+				if node != nil && err == nil && proto.Unmarshal(data, node) == nil {
+					fmt.Printf("reset stage=%s path=%q data[%d]=%v\n", stage, path, index, node)
+				} else {
+					fmt.Printf("reset stage=%s path=%q raw[%d]=%s\n", stage, path, index, encoded)
+				}
+			}
+		}
 		if found && previous[0] != next[0] {
 			for index, encoded := range []string{previous[0], next[0]} {
 				var metadata persistence.ChasmNodeMetadata

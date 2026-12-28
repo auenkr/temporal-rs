@@ -1,7 +1,7 @@
 name: Termination during pending standalone reset
 on:
   push:
-    branches: [t3/history-running-reset-terminate]
+    branches: [t3/history-reset-termination-go-control]
   workflow_dispatch:
 permissions:
   contents: read

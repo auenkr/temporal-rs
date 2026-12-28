@@ -43,9 +43,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [go, history]
-        restart: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.terminate_pending_reset && '["reset-terminate-retain","reset-terminate-clear"]' || inputs.running_reset && '["reset-retain","reset-clear","reset-success-retain","reset-success-clear","reset-cancel-retain","reset-cancel-clear","reset-timeout-retain","reset-timeout-clear","reset-heartbeat-retain","reset-heartbeat-clear"]' || inputs.reset_and_early && '["reset","early"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
+        peers: [go]
+        restart: [go]
+        outcome: [reset-terminate-clear]
         kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
