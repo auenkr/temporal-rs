@@ -14,11 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         target:
-          - {family: stream, revision: 04467fbd5665f69ae740c43f29a7543a1bc8bb6a, run: '52182898960', receiver_path: baseline, artifact: '18005976782', go: '18005354175', sender: '18006490558', controls: 52}
-          - {family: stream, revision: 0b9d388a988b19f717ebe024e0de6ab2f1627ed7, run: '52190889790', receiver_path: go-go, artifact: '18007884285', go: '18008372546', sender: '18008357668', controls: 74}
-          - {family: stream, revision: 7e02439f6a2245ac439999822dfbe6e4f4b335c7, run: '52193011472', receiver_path: go-rust, artifact: '18008823731', go: '18010040755', sender: '18010090831', controls: 76}
-          - {family: stream, revision: 05117a84265c7d1444943589127f4b55ed43bf55, run: '52194749535', receiver_path: rust-go, artifact: '18010780639', go: '18010756232', sender: '18010800409', controls: 76}
-          - {family: stream, revision: 99cac0a69fab72f697c1de09dc2ab8af1c399452, run: '52196705493', receiver_path: rust-go, artifact: '18009589317', go: '18011222247', sender: '18011730225', controls: 76}
+          - {family: stream, revision: 99cac0a69fab72f697c1de09dc2ab8af1c399452, run: '52198115097', receiver_path: baseline, artifact: '18012265238', go: '18011217892', sender: '18011736591', controls: 52}
+          - {family: stream, revision: 99cac0a69fab72f697c1de09dc2ab8af1c399452, run: '52198798208', receiver_path: go-go, artifact: '18010693392', go: '18012181101', sender: '18011786486', controls: 74}
+          - {family: stream, revision: 99cac0a69fab72f697c1de09dc2ab8af1c399452, run: '52199647687', receiver_path: go-rust, artifact: '18011992685', go: '18011478770', sender: '18011633644', controls: 76}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
