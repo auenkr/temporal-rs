@@ -28,3 +28,13 @@ reuse comparison takes its raw snapshot after replay. Neither establishes
 which operation changed these rows. Keep the original baseline and compare
 metadata and data separately after replay, distinct termination, stale
 completion and the quiet window. No Rust divergence established yet.
+
+## Isolated Go control
+
+`5a1c4fe0c` on `t3/history-reset-termination-go-control` selects only
+Go→Go clear. This branch's workflow edits are diagnostic only. Compare
+each stage to the initial post-termination snapshot, in order of same-ID
+replay, distinct-ID rejection, stale completion, quiet poll and final
+Describe. Log changed node paths and decode both metadata and data for
+field comparison. The final byte equality gate remains in place. Hold
+integration until the first discrepancy can be attributed.
