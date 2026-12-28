@@ -46,7 +46,7 @@ jobs:
           git diff > "$RESULTS/format.patch"
           cargo test --locked -p temporal-worker --test migration_classic -- --ignored --nocapture --test-threads=1 | tee "$RESULTS/rust.log"
           test "$(grep -c 'Rust replay ' "$RESULTS/rust.log")" = 7
-          test "$(grep -c 'paired command ' "$RESULTS/rust.log")" -ge 30
+          test "$(grep -c 'paired command ' "$RESULTS/rust.log")" = 51
           cargo clippy --locked -p temporal-worker --test migration_classic -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

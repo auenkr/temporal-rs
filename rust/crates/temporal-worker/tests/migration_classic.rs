@@ -33,7 +33,6 @@ fn registry(mock: bool) -> Arc<Registry> {
                 &serde_json::json!({"ShardCount":4,"NamespaceID":"ns-id"}),
             ))))
         });
-
     }
     Arc::new(r)
 }
@@ -74,8 +73,15 @@ fn load<T: Message + Default>(path: &Path, name: &str) -> T {
 
 fn compare(actual: Command, expected: Command) {
     match (actual, expected) {
-(Command::UpsertWorkflowSearchAttributesCommandAttributes(a),Command::UpsertWorkflowSearchAttributesCommandAttributes(b))=>assert_eq!(a,b),
-(Command::RecordMarkerCommandAttributes(a),Command::RecordMarkerCommandAttributes(b)) if a.marker_name=="Version"=>assert_eq!(a,b),
+        (
+            Command::UpsertWorkflowSearchAttributesCommandAttributes(a),
+            Command::UpsertWorkflowSearchAttributesCommandAttributes(b),
+        ) => assert_eq!(a, b),
+        (Command::RecordMarkerCommandAttributes(a), Command::RecordMarkerCommandAttributes(b))
+            if a.marker_name == "Version" =>
+        {
+            assert_eq!(a, b)
+        }
         (
             Command::StartChildWorkflowExecutionCommandAttributes(mut a),
             Command::StartChildWorkflowExecutionCommandAttributes(mut b),
@@ -121,7 +127,10 @@ fn compare(actual: Command, expected: Command) {
             let b = b.failure.unwrap();
             assert_eq!(a.message, b.message);
             assert_eq!(a.failure_info, b.failure_info);
-            assert_eq!(a.cause.as_ref().map(|f|&f.message),b.cause.as_ref().map(|f|&f.message));
+            assert_eq!(
+                a.cause.as_ref().map(|f| &f.message),
+                b.cause.as_ref().map(|f| &f.message)
+            );
         }
         other => panic!("unexpected command {other:?}"),
     }
@@ -137,8 +146,15 @@ macro_rules! scenario {
             let case = $case;
             let first: PollWorkflowTaskQueueResponse = load(dir, &format!("{case}-0.task"));
             let hist: History = load(dir, &format!("{case}.pb"));
-            let tasks = hist.events.iter().filter(|e|e.event_type()==temporal_proto::temporal::api::enums::v1::EventType::WorkflowTaskStarted).count();
-replay(
+            let tasks = hist
+                .events
+                .iter()
+                .filter(|e| {
+                    e.event_type()
+                        == temporal_proto::temporal::api::enums::v1::EventType::WorkflowTaskStarted
+                })
+                .count();
+            replay(
                 registry(false),
                 "fixture",
                 first.workflow_execution.unwrap(),
@@ -151,13 +167,13 @@ replay(
         }
     };
 }
-scenario!(namespace,"namespace");
-scenario!(target,"target");
-scenario!(fresh,"fresh");
-scenario!(pages,"pages");
-scenario!(continuation,"continue");
-scenario!(failed,"failed");
-scenario!(late,"late");
+scenario!(namespace, "namespace");
+scenario!(target, "target");
+scenario!(fresh, "fresh");
+scenario!(pages, "pages");
+scenario!(continuation, "continue");
+scenario!(failed, "failed");
+scenario!(late, "late");
 async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
     let mut turns = 0;
     for turn in 0..14 {

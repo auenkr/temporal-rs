@@ -1,11 +1,9 @@
 //! Sharded migration parent for a private workflow registry.
 use super::{Drained, Params as Child, WORKER, decode, invalid};
-use crate::migration::user_data;
 use crate::migration::progress::{Done, UserData, Window};
+use crate::migration::user_data;
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use temporal_common::{
     go::Duration,
     payload::{ENCODING, encoding},

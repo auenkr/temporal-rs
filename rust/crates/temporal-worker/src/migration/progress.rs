@@ -1,7 +1,7 @@
 //! Common user-data state and sliding rate window for migration parents.
 use super::user_data;
-use chrono::{DateTime,Utc};
-use serde::{Deserialize,Serialize};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
