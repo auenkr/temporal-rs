@@ -413,7 +413,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_failure_limits" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityFailureLimits}
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_owner" || focus == "history_eager_heartbeat_cancel" || focus == "history_eager_heartbeat_retry" || focus == "history_eager_retry_backoff" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_owner" || focus == "history_eager_heartbeat_cancel" || focus == "history_eager_heartbeat_retry" || focus == "history_eager_retry_backoff" || focus == "history_eager_retry_started" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerOwner(impl["history"], focus)}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_timeouts" {
