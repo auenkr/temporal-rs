@@ -6,6 +6,7 @@ on:
       - evals/worker/testdata/schedule_local_test.go
       - .github/workflows/worker-schedule-local.yml
       - rust/crates/temporal-worker/examples/scheduler.rs
+      - rust/crates/temporal-workflow/src/task.rs
   workflow_dispatch:
 
 permissions:
@@ -51,7 +52,8 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-worker --features sdk --example scheduler
-          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/examples/scheduler.rs
+          cargo test --locked -p temporal-workflow --lib
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/examples/scheduler.rs crates/temporal-workflow/src/task.rs
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -77,8 +79,6 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
             "$PWD/cmd/evals/schedule_local_test.go" "$PWD/worker/testdata/schedule_local_test.go" \
             "$PWD/cmd/evals/schedule_live_test.go" "$PWD/worker/testdata/schedule_live_test.go" > "$RUNNER_TEMP/live.json"
-          sdk_dir=$(go list -mod=mod -m -f '{{.Dir}}' go.temporal.io/sdk)
-          grep -nE "noRetryBackoff|localActivityRetryPolicy|retryBackoff|result.backoff" "$sdk_dir"/internal/internal_{task_handlers,workflow,worker}.go || true
           go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 6m -run '^TestScheduleLocalAttempts$' ./cmd/evals 2>&1 | tee local.log
           test "$(grep -c 'verified .* run=.* calls=' local.log)" = 4
           gofmt -d worker/testdata/schedule_local_test.go
