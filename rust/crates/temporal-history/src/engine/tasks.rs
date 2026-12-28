@@ -1,4 +1,4 @@
-//! Workflow task delivery for unversioned workers and legacy compatible build sets.
+//! Workflow task delivery and versioning checks at dispatch.
 use super::*;
 use crate::time::to_proto_timestamp;
 use crate::workflow::mutable_state::{WorkflowTask, WorkflowTaskStart};
@@ -6,12 +6,14 @@ use crate::workflow::update::Registry;
 use temporal_common::error::ErrorKind;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_proto::temporal::api::common::v1::WorkflowType;
-use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
+use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, VersioningBehavior};
 use temporal_proto::temporal::api::history::v1::{History, HistoryEvent};
 use temporal_proto::temporal::api::session::v1::SessionInfo;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
-use temporal_worker_versioning::capabilities::{WorkflowTaskVersioning, workflow_task_directive};
+use temporal_worker_versioning::capabilities::{
+    self, WorkflowTaskVersioning, workflow_task_directive,
+};
 
 /// `CreateRecordWorkflowTaskStartedResponse`, without the history. Marks the updates as sent.
 pub(super) fn started_response(
@@ -135,16 +137,22 @@ impl WorkflowApi {
             }
             task
         } else {
-            // Legacy sets hide the build ID. Assignment rules pass it through to mutable state.
-            if poll
-                .worker_version_capabilities
-                .as_ref()
-                .is_some_and(|caps| caps.use_versioning && !caps.deployment_series_name.is_empty())
-                || !req.limiters.is_empty()
-            {
-                return Err(Error::NotPorted("versioned or limited workflow dispatch"));
+            if !req.limiters.is_empty() {
+                return Err(Error::NotPorted("limited workflow dispatch"));
             }
             super::session::check_queue(state, &poll)?;
+            let worker = capabilities::deployment(
+                poll.worker_version_capabilities.as_ref(),
+                poll.deployment_options.as_ref(),
+            )?;
+            let current = state.effective_deployment();
+            let behavior = state.effective_versioning_behavior();
+            capabilities::validate_directive(
+                req.version_directive.as_ref(),
+                behavior,
+                current.as_ref(),
+                req.scheduled_deployment.as_ref(),
+            )?;
             let session_info = super::session::worker_queue(&poll)
                 .filter(|(queue, _)| !queue.is_empty())
                 .map(|(queue, exclusive_worker)| SessionInfo {
@@ -157,7 +165,7 @@ impl WorkflowApi {
                 task_queue: poll.task_queue.clone(),
                 session_info,
                 identity: poll.identity.clone(),
-                version_stamp: temporal_worker_versioning::capabilities::stamp(
+                version_stamp: capabilities::stamp(
                     poll.worker_version_capabilities.as_ref(),
                     poll.deployment_options.as_ref(),
                 )
@@ -177,6 +185,21 @@ impl WorkflowApi {
                 too_many_updates: updates.suggest_continue_as_new(),
                 ..Default::default()
             })?;
+            // Starting the task first prevents the transition from rescheduling it.
+            // Speculative tasks defer the transition until completion.
+            if task.kind != WorkflowTaskType::Speculative && worker != current {
+                if behavior == VersioningBehavior::Pinned {
+                    return Err(ServiceError::new(
+                        ErrorKind::ObsoleteMatchingTask,
+                        "unable to start transition on pinned workflows",
+                    )
+                    .into());
+                }
+                state.start_deployment_transition(
+                    worker.as_ref(),
+                    req.task_dispatch_revision_number,
+                )?;
+            }
             let is_bound_anew = super::session::bind(state, &poll)?;
             // A speculative task stays in memory if its start changed nothing else.
             if task.kind != WorkflowTaskType::Speculative || is_bound_anew || state.is_dirty() {

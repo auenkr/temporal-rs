@@ -1,0 +1,23 @@
+name: History workflow task deployment routing
+on:
+  push:
+    branches: [wip/m5-wft-routing]
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_wft_routing
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: gofmt -w evals/internal/scenarios/eager_deployment.go evals/internal/scenarios/history_wft_routing.go evals/cmd/evals/main.go
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-history/src/engine/tasks.rs
+          git diff --exit-code
