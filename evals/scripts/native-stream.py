@@ -72,6 +72,9 @@ def capture(phase):
     standby = listener(sys.argv[3], 8234, successor)
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
+    if modes[mode][1] == 'go':
+        trace['receiver_path'] = 'rust-go' if go_takeover else (
+            'go-rust' if os.environ.get('NATIVE_RUST_TAKEOVER') == 'true' else 'go-go')
     if phase == 'after' and modes[mode][1] == 'go':
         (folder / 'ack.json').write_text(json.dumps(trace, indent=2))
         return
@@ -125,6 +128,7 @@ def pair(receiver):
             trace['cold'] = cold
         else:
             prior = json.loads((folder / 'ack.json').read_text())
+            require(prior['receiver_path'] == trace['receiver_path'] == f'{original_receiver}-{successor}', trace)
             require(prior['standby'] == trace['ack_standby'] and all(
                 prior[key] == trace[key] for key in ('identity', 'mode', 'active', 'method', 'peer', 'reader',
                                                      'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
