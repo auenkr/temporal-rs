@@ -31,3 +31,11 @@ Actions 52379507759 passed at `5bc788fe7`, job 162016130876, artifact 1808785025
 Full CI 52382882871 passed on the candidate, artifact 18091497602. Job 162027666765 passed formatting, Clippy, Rust build and tests, Go harness checks and protobuf comparisons. Job 162037452637 passed the Go baseline, individual and combined Rust swaps and isolated Rust Worker comparisons against all eight Go Worker controls. Earlier CI 52381580971 also passed on 9646bde01.
 
 The follow-up documentation commit removes temporary candidate push triggers and keeps manual comparison entry points. The tested SHA above identifies the source of all candidate evidence.
+
+## Concurrent reuse follow-up on wip/m2-combined-reuse-race
+
+Starting at 3536771e6, the combined server still returned an unsupported conflict for a distinct request against a running incumbent. Commit 2abc4c413 reconciled e5f29403e and the race selector from fc1f63aa6 after isolated comparison 52133926260. Same-request replay remains first. Running FAIL conflicts return the incumbent create request ID and run ID in ActivityExecutionAlreadyStartedFailure. Passive imports and the separate replicated conflict resolver are unchanged.
+
+Actions 52397521749 at 2abc4c413 passed seven jobs including race job 162077357379, artifact 18091928892. Three Go controls plus Rust to Rust, Rust to Go and Go to Rust each yielded one eager winner and one typed AlreadyExists rejection matching the winner. Winner replay left SQL unchanged. The predecessor token stayed fenced before and after successor completion. The barrier synchronizes client submissions and does not guarantee database lock contention.
+
+Nine operator jobs stopped at the formatting gate. Commit 638f610c7 applied the runner's line wrapping. Actions 52398322285 at 1ff10fe0f passed precisely those nine jobs. Together the two runs cover the original 15 jobs and the additional race job. The final workflow restores the full matrix and removes the temporary branch trigger. This follow-up adds no strict inventory credit.
