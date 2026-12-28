@@ -256,7 +256,9 @@ impl WorkflowApi {
             }
             let token = crate::workflow::mutable_state::callbacks::scheduler_token(
                 &task.workflow_key.namespace_id,
-                &cb.request_id,
+                state
+                    .inherited_scheduler_id(&cb.request_id)
+                    .unwrap_or(&cb.request_id),
                 &nexus.header,
             )?;
             Some(Box::new(api::CompleteNexusOperationChasmRequest {

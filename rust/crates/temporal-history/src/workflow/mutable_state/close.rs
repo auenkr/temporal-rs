@@ -218,6 +218,11 @@ impl MutableState {
         new_execution_run_id: String,
     ) -> Result<()> {
         self.fail_started_workflow_task_for_close()?;
+        if retry_state == RetryState::InProgress && !new_execution_run_id.is_empty() {
+            // Validate the standby tree while still running. Only the successor
+            // may schedule the inherited callback on terminal close.
+            self.prepare_callback_workflow_task()?;
+        }
         self.add_workflow_execution_timed_out(WorkflowExecutionTimedOutEventAttributes {
             retry_state: retry_state as i32,
             new_execution_run_id,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/chasm/lib/scheduler/migration"
@@ -47,6 +49,9 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 		if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT {
 			options.WorkflowRunTimeout = drainRunTimeout
 			options.WorkflowExecutionTimeout = time.Hour
+			if os.Getenv("SCHEDULER_RETRY_BLOCKER") == "true" {
+				options.RetryPolicy = &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 2}
+			}
 		}
 		w, err := env.Client.ExecuteWorkflow(ctx, options, "waiting")
 		if err != nil {

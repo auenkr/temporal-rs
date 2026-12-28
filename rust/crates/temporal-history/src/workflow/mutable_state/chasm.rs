@@ -197,6 +197,16 @@ impl StartCallbacks {
         registration_time: Option<prost_types::Timestamp>,
         callbacks: &[common::Callback],
     ) -> Result<Self> {
+        Self::for_run(namespace_id, request_id, registration_time, callbacks, None)
+    }
+
+    pub(super) fn for_run(
+        namespace_id: &str,
+        request_id: &str,
+        registration_time: Option<prost_types::Timestamp>,
+        callbacks: &[common::Callback],
+        inherited_scheduler_id: Option<&str>,
+    ) -> Result<Self> {
         let mut children = Vec::with_capacity(callbacks.len());
         let mut total_callbacks_size = 0;
         for (index, cb) in callbacks.iter().enumerate() {
@@ -221,13 +231,17 @@ impl StartCallbacks {
             // A scheduler token identifies a CHASM root, never an HTTP
             // destination. New registrations still require the start feature.
             if nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
-                if !cfg!(feature = "eval-scheduler-start") {
+                if inherited_scheduler_id.is_none() && !cfg!(feature = "eval-scheduler-start") {
                     return Err(Error::NotPorted("internal scheduler registration"));
                 }
                 if callbacks.len() != 1 {
                     return Err(Error::invalid_argument("invalid scheduler callback"));
                 }
-                super::callbacks::scheduler_token(namespace_id, request_id, &nexus.header)?;
+                super::callbacks::scheduler_token(
+                    namespace_id,
+                    inherited_scheduler_id.unwrap_or(request_id),
+                    &nexus.header,
+                )?;
             } else {
                 super::callbacks::destination(&state)?;
             }

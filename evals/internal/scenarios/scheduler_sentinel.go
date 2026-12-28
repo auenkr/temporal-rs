@@ -89,7 +89,7 @@ func schedulerScenario(original, name string) Scenario {
 			return checkActiveExport(ctx, env, original, run, migrate(reserved), true, enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED)
 		}
 		if name == "scheduler_to_workflow_drain" {
-			if os.Getenv("SCHEDULER_TIMEOUT_BLOCKER") == "true" {
+			if os.Getenv("SCHEDULER_TIMEOUT_BLOCKER") == "true" || os.Getenv("SCHEDULER_RETRY_BLOCKER") == "true" {
 				return checkActiveExport(ctx, env, original, run, migrate(uuid.NewString()), false, enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT)
 			}
 			for _, outcome := range []enumspb.WorkflowExecutionStatus{

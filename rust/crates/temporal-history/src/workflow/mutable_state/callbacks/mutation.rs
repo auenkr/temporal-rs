@@ -164,6 +164,53 @@ impl MutableState {
             .ok_or_else(unsupported)
     }
 
+    // A retry gets a new registration key, but the scheduler still identifies
+    // the original buffered start by workflow ID in its completion token.
+    pub(crate) fn inherited_scheduler_id(&self, request_id: &str) -> Option<&str> {
+        let info = self.execution_info();
+        let state = self.execution_state();
+        (info.attempt > 1
+            && !info.first_execution_run_id.is_empty()
+            && info.first_execution_run_id != state.run_id
+            && state.create_request_id == request_id
+            && !request_id.is_empty())
+        .then_some(info.workflow_id.as_str())
+    }
+
+    pub(in crate::workflow::mutable_state) fn retry_scheduler_callbacks(
+        &self,
+    ) -> Result<Vec<common::Callback>> {
+        if !self.chasm_nodes.contains_key("Callbacks") {
+            return Ok(Vec::new());
+        }
+        let callbacks = self.checked_callbacks()?;
+        let mut result = Vec::new();
+        for state in callbacks.values() {
+            if state.status() != CallbackStatus::Standby
+                || destination(state)? != temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+            {
+                return Err(unsupported());
+            }
+            let callback = state.callback.as_ref().ok_or_else(unsupported)?;
+            let Some(Variant::Nexus(nexus)) = &callback.variant else {
+                return Err(unsupported());
+            };
+            super::scheduler_token(
+                self.namespace().id(),
+                &self.execution_info().workflow_id,
+                &nexus.header,
+            )?;
+            result.push(common::Callback {
+                links: callback.links.clone(),
+                variant: Some(common::callback::Variant::Nexus(common::callback::Nexus {
+                    url: nexus.url.clone(),
+                    header: nexus.header.clone(),
+                })),
+            });
+        }
+        Ok(result)
+    }
+
     fn checked_callbacks(&self) -> Result<BTreeMap<String, Stored<CallbackState>>> {
         if self.chasm_nodes.contains_key("Updates") {
             return self.checked_update_callbacks();
@@ -236,10 +283,15 @@ impl MutableState {
                 let manual = false;
                 let enabled = cfg!(feature = "eval-scheduler-delivery")
                     && (state.request_id.starts_with("sched-auto-") || manual);
-                if !attached && !enabled {
+                let inherited = self.inherited_scheduler_id(&state.request_id);
+                if !attached && !enabled && inherited.is_none() {
                     return Err(unsupported());
                 }
-                super::scheduler_token(self.namespace().id(), &state.request_id, &nexus.header)?;
+                super::scheduler_token(
+                    self.namespace().id(),
+                    inherited.unwrap_or(&state.request_id),
+                    &nexus.header,
+                )?;
             }
             let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
                 return Err(unsupported());

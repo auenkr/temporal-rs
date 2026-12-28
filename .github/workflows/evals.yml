@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_retry_blocker:
+        type: boolean
+        default: false
       scheduler_timeout_blocker:
         type: boolean
         default: false
@@ -21,6 +24,10 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      scheduler_retry_blocker:
+        description: Retry the timed-out scheduler blocker once and complete it unless timeout is selected
+        type: boolean
+        default: false
       scheduler_timeout_blocker:
         description: Exercise a natural run timeout in scheduler_to_workflow_drain
         type: boolean
@@ -82,7 +89,7 @@ permissions:
 concurrency:
   # The workflow is CI when that has started the run, so runs by hand are independent of it.
   # Independent focused comparisons can share a frozen SHA without cancelling each other.
-  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
+  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}', inputs.scheduler_timeout_blocker) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -188,6 +195,7 @@ jobs:
           --health-retries 40
     env:
       SCHEDULER_TIMEOUT_BLOCKER: ${{ inputs.scheduler_timeout_blocker }}
+      SCHEDULER_RETRY_BLOCKER: ${{ inputs.scheduler_retry_blocker }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -360,6 +368,7 @@ jobs:
       - name: Check drain formatting
         if: inputs.scenario == 'scheduler_to_workflow_drain'
         run: |
+          rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/background,workflow/mutable_state/{chain,close,start}}.rs
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/{engine/{callback,nexus_completion,scheduler},workflow/mutable_state/{scheduler,chasm,callbacks/mutation}}.rs rust/crates/temporal-server/src/services/history/transfer.rs rust/crates/temporal-chasm/src/scheduler/completion.rs
       - name: Check reverse migration formatting
         if: inputs.scenario == 'scheduler_to_workflow' || inputs.scenario == 'scheduler_to_workflow_cross' || inputs.scenario == 'scheduler_to_workflow_active' || inputs.scenario == 'scheduler_to_workflow_drain'

@@ -2,7 +2,7 @@
 
 use temporal_proto::temporal::api::common::v1::WorkflowExecution;
 use temporal_proto::temporal::api::enums::v1::{
-    VersioningBehavior, WorkflowExecutionStatus as Status,
+    ContinueAsNewInitiator, VersioningBehavior, WorkflowExecutionStatus as Status,
 };
 use temporal_proto::temporal::api::history::v1::{
     HistoryEvent, WorkflowExecutionStartedEventAttributes,
@@ -114,11 +114,15 @@ impl MutableState {
             {
                 return Err(Error::NotPorted("legacy callback registration"));
             }
-            self.start_callbacks = Some(super::chasm::StartCallbacks::new(
+            let retry = event.initiator() == ContinueAsNewInitiator::Retry
+                && event.attempt > 1
+                && !event.continued_execution_run_id.is_empty();
+            self.start_callbacks = Some(super::chasm::StartCallbacks::for_run(
                 &self.execution_info.namespace_id,
                 request_id,
                 start_event.event_time,
                 &event.completion_callbacks,
+                retry.then_some(execution.workflow_id.as_str()),
             )?);
         }
         let propagated = event.time_skipping_state_propagation.as_ref();

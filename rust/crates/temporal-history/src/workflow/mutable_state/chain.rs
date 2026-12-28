@@ -11,7 +11,7 @@ use temporal_proto::temporal::api::deployment::v1::{
 };
 use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewInitiator, ContinueAsNewVersioningBehavior, RetryState, TaskQueueKind,
-    VersioningBehavior,
+    VersioningBehavior, WorkflowExecutionStatus as Status,
 };
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::api::history::v1::{
@@ -352,7 +352,14 @@ impl MutableState {
         let stays_on_queue = queue.as_ref().is_none_or(|queue| *queue == info.task_queue);
         let keeps_session =
             stays_on_queue && input.initiator != ContinueAsNewInitiator::CronSchedule;
+        let timed_out = previous.execution_state().status() == Status::TimedOut;
+        let completion_callbacks = if is_retry && timed_out {
+            previous.retry_scheduler_callbacks()?
+        } else {
+            Vec::new()
+        };
         let start_request = FrontendStartRequest {
+            completion_callbacks,
             input: start.input,
             header: start.header,
             retry_policy: start.retry_policy,
