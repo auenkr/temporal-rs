@@ -68,7 +68,10 @@ jobs:
           done
       - name: Compare pinned Go Matching mock with Rust proposals
         run: |
+          (cd rust && cargo test --locked -p temporal-server --features worker-batch --lib --no-run) &
+          compile=$!
           (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestBuildOracle$' ./service/worker/scanner/build_ids)
+          wait "$compile"
           cp oracle.txt "$RUNNER_TEMP/proof/"
           cat oracle.txt
           cd rust

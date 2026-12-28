@@ -38,7 +38,7 @@ const scanID = "11111111-1111-4111-8111-111111111111"
 const scanNS = "evals-schedule-unknown"
 
 func scanDetail() *pb.NamespaceDetail {
-	return &pb.NamespaceDetail{Info: &pb.NamespaceInfo{Id: scanID, Name: scanNS, State: 1}, Config: &pb.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)}}
+	return &pb.NamespaceDetail{ReplicationConfig:&pb.NamespaceReplicationConfig{ActiveClusterName:"active",Clusters:[]string{"active"}}, Info: &pb.NamespaceInfo{Id: scanID, Name: scanNS, State: 1}, Config: &pb.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)}}
 }
 
 func TestBuildSeed(t *testing.T) {
@@ -86,7 +86,7 @@ func TestBuildOracle(t *testing.T) {
 	defer ms.Close()
 	registry := namespace.NewMockRegistry(ctrl)
 	ns := scanDetail()
-	registry.EXPECT().GetNamespaceByID(namespace.ID(scanID)).Return(namespace.NewNamespaceForTest(ns.Info, ns.Config, false, nil, 0), nil).AnyTimes()
+	registry.EXPECT().GetNamespaceByID(namespace.ID(scanID)).Return(namespace.NewNamespaceForTest(ns.Info, ns.Config, false, ns.ReplicationConfig, 0), nil).AnyTimes()
 	cfg.DatabaseName = "temporal_scanner_visibility_eval"
 	store, err := vis.NewSQLVisibilityStore(cfg, resolver.NewNoopResolver(), searchattribute.NewSystemProvider(), searchattribute.NewTestMapperProvider(nil), registry, nil, logger, metrics.NoopMetricsHandler, ser)
 	require.NoError(t, err)
