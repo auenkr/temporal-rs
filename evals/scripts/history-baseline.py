@@ -29,7 +29,12 @@ def identity(side, pids):
                 b'--allow-no-auth', b'start', b'--service', service.encode(), b'']:
             raise RuntimeError((service, pid, exe, args))
         proof['services'][service] = dict(pid=pid, executable=str(exe), impl=impl)
-    proc = Path('/proc') / str(pids['history'])
+    proof['listener'] = listener(pids['history'])
+    return proof
+
+
+def listener(pid):
+    proc = Path('/proc') / str(pid)
     listeners = []
     for table in ('tcp', 'tcp6'):
         for line in (proc / 'net' / table).read_text().splitlines()[1:]:
@@ -44,7 +49,23 @@ def identity(side, pids):
             pass
     if len(listeners) != 1 or f'socket:[{listeners[0]}]' not in links:
         raise RuntimeError(listeners)
-    proof['listener'] = dict(address='127.0.0.1:7234', inode=listeners[0])
+    return dict(address='127.0.0.1:7234', inode=listeners[0])
+
+
+def reapply_identity(mode, path, frontend, history, peers):
+    if mode not in ('go', 'sender') or len({frontend, history, peers}) != 3:
+        raise RuntimeError((mode, frontend, history, peers))
+    proof = dict(commit=os.environ['GITHUB_SHA'], go=pin, services={}, listener=listener(history))
+    for pid, roles in [(frontend, ['frontend']), (history, ['history']), (peers, ['worker', 'matching'])]:
+        proc = Path('/proc') / pid
+        exe = (proc / 'exe').resolve(strict=True)
+        impl = 'rust' if pid == history and mode == 'sender' else 'go'
+        args = ['--config-file', path, '--allow-no-auth', 'start']
+        for role in roles:
+            args.extend(['--service', role])
+            proof['services'][role] = dict(pid=int(pid), executable=str(exe), impl=impl)
+        if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or (proc / 'cmdline').read_text().split('\0')[1:] != args + ['']:
+            raise RuntimeError((pid, exe, args))
     return proof
 
 
@@ -149,6 +170,13 @@ if sys.argv[1] == 'remote-registry':
     remote_registry()
 elif sys.argv[1] == 'report':
     report()
+elif sys.argv[1] in ('reapply-before', 'reapply-after'):
+    target = Path(os.environ['RESULTS']) / 'reapply-target.json'
+    proof = reapply_identity(*sys.argv[2:])
+    if sys.argv[1] == 'reapply-before':
+        target.write_text(json.dumps(proof, indent=2))
+    elif proof != json.loads(target.read_text()):
+        raise RuntimeError('active ReapplyEvents listener changed')
 else:
     phase, side, raw = sys.argv[1:]
     target = out / side / 'target.json'
