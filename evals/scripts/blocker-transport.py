@@ -1,4 +1,4 @@
-"""Observe the existing Go Frontend History channel without initiating connections."""
+"""Observe existing Go Frontend and Matching History channels without initiating connections."""
 import json
 from pathlib import Path
 import sys
@@ -12,6 +12,7 @@ text = text.replace('import (', '''import (
     "os"
     "fmt"
     "time"
+    "google.golang.org/grpc/peer"
     "google.golang.org/grpc/connectivity"''').replace(anchor, '''if conn, ok := cc.(*grpc.ClientConn); ok && os.Getenv("EVALS_BLOCKER_TRACE") == "1" {
         go observeHistoryState(conn)
         cc = blockerConn{conn}
@@ -29,6 +30,15 @@ func observeHistoryState(conn *grpc.ClientConn) {
 type blockerConn struct { *grpc.ClientConn }
 
 func (c blockerConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+    if req, ok := args.(*RecordWorkflowTaskStartedRequest); ok {
+        var p peer.Peer
+        start, state := time.Now().UTC(), c.GetState()
+        err := c.ClientConn.Invoke(ctx, method, args, reply, append(opts, grpc.Peer(&p))...)
+        fmt.Fprintf(os.Stderr, "target-record start=%s end=%s conn=%p target=%s peer=%v run=%s event=%d state=%s err=%v\n",
+            start.Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), c.ClientConn, c.Target(), p.Addr,
+            req.GetWorkflowExecution().GetRunId(), req.GetScheduledEventId(), state, err)
+        return err
+    }
     r, ok := args.(*GetWorkflowExecutionHistoryRequest)
     if !ok { return c.ClientConn.Invoke(ctx, method, args, reply, opts...) }
     start, state := time.Now().UTC(), c.GetState()
@@ -44,6 +54,15 @@ dest.write_text(text + trace)
 # existing calls without issuing a probe or changing any request or response.
 matching = Path('service/matching/matching_engine.go').resolve()
 engine = matching.read_text()
+workflow = 'partition, err := tqid.PartitionFromProto(addRequest.TaskQueue, addRequest.NamespaceId, enumspb.TASK_QUEUE_TYPE_WORKFLOW)'
+assert engine.count(workflow) == 1
+engine = engine.replace(workflow, r'''arrival := time.Now().UTC()
+    defer func() {
+        fmt.Printf("target-add start=%s end=%s run=%s event=%d sync=%t err=%v\n",
+            arrival.Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), addRequest.GetExecution().GetRunId(),
+            addRequest.GetScheduledEventId(), syncMatch, err)
+    }()
+    ''' + workflow)
 add = 'partition, err := tqid.PartitionFromProto(addRequest.TaskQueue, addRequest.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)'
 record = 'return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)'
 assert engine.count(add) == engine.count(record) == 1
@@ -75,6 +94,21 @@ key_path.write_text(generator.replace(assign, r'''if timer, ok := task.(*tasks.A
                         timer.GetVisibilityTime().UnixNano(), a.taskMinScheduledTime.UnixNano(), taskScheduledTime.UnixNano(), id)
                 }
                 ''' + assign))
+pool = Path('client/history/connections.go').resolve()
+pool_text = pool.read_text()
+change = 'case event := <-ch:'
+assert pool_text.count(change) == 1
+pool_path = out / 'matching-pool.go'
+pool_path.write_text(pool_text.replace('import (', 'import (\n "os"', 1).replace(change, change + r'''
+            if os.Getenv("EVALS_BLOCKER_TRACE") == "1" {
+                for _, h := range event.HostsRemoved {
+                    fmt.Printf("history-membership at=%s removed=%s delay=%s\n", time.Now().UTC().Format(time.RFC3339Nano), h.GetAddress(), c.connectionCloseDelay())
+                }
+                for _, h := range event.HostsAdded {
+                    fmt.Printf("history-membership at=%s added=%s\n", time.Now().UTC().Format(time.RFC3339Nano), h.GetAddress())
+                }
+            }'''))
 (out / 'blocker.json').write_text(json.dumps({'Replace': {
+    str(pool): str(pool_path),
     str(source): str(dest), str(matching): str(engine_path), str(keys): str(key_path),
 }}))
