@@ -26,3 +26,7 @@ without `SIBLING_LEASE_IMPORT`. Run the stale continuation before clearing
 batches, then take the ordinary commit path. Retain the seven-node lease
 race and eight-node third-fork controls separately. This run did not test
 the merged lease fixture.
+
+## M2 integrated verification
+
+[Actions 52331344552](https://github.com/auenkr/temporal-rs/actions/runs/52331344552) at ae2313789 passed Go→Go (161850962430), Go→Rust (161850962984), Rust→Go (161850962938) and Rust→Rust (161850962860), including formatting. Each pair ran three independent cases on the combined implementation. The seven-node sibling lease race produced one successful publication and one AlreadyExists. The ordinary third fork used eight nodes. Reusing the pre-third token created a fifth physical branch with nine nodes while publishing four histories. The replacement replay applied no events. Both event-5 rows survived publication and cold reads. This checks sequential stale continuation separately from concurrent sibling publication.
