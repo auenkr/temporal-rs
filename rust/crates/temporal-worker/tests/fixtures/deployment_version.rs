@@ -8,8 +8,7 @@ use temporal_proto::temporal::api::{
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
 use temporal_workflow::{
-    Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkerOptions, WorkflowTask,
-    replay,
+    Completion, Heartbeat, HistoryPages, Responder, Run, WorkerOptions, WorkflowTask, replay,
 };
 struct Offline;
 
@@ -156,10 +155,13 @@ async fn pinned_version() {
                         assert_eq!(a.failure_info, b.failure_info);
                         assert_eq!(a.cause, b.cause);
                     }
-                    (Command::UpsertWorkflowSearchAttributesCommandAttributes(mut a),Command::UpsertWorkflowSearchAttributesCommandAttributes(mut b))=>{
+                    (
+                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut a),
+                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut b),
+                    ) => {
                         canonical_versions(&mut a.search_attributes);
                         canonical_versions(&mut b.search_attributes);
-                        assert_eq!(a,b);
+                        assert_eq!(a, b);
                     }
                     (a, b) => assert_eq!(a, b, "{key}"),
                 }
@@ -171,10 +173,15 @@ async fn pinned_version() {
 
 // Go places the new change first and iterates a map for the preceding changes.
 // Preserve the head, multiplicity, payload metadata and all other search fields.
-fn canonical_versions(attributes: &mut Option<temporal_proto::temporal::api::common::v1::SearchAttributes>) {
-    if let Some(payload)=attributes.as_mut().and_then(|sa|sa.indexed_fields.get_mut("TemporalChangeVersion")){
-        let mut values:Vec<String>=value::from_json(Some(payload)).unwrap();
+fn canonical_versions(
+    attributes: &mut Option<temporal_proto::temporal::api::common::v1::SearchAttributes>,
+) {
+    if let Some(payload) = attributes
+        .as_mut()
+        .and_then(|sa| sa.indexed_fields.get_mut("TemporalChangeVersion"))
+    {
+        let mut values: Vec<String> = value::from_json(Some(payload)).unwrap();
         values[1..].sort();
-        payload.data=value::json(&values).data;
+        payload.data = value::json(&values).data;
     }
 }

@@ -263,6 +263,8 @@ pub(super) async fn run(
     handlers(&ctx, &handle).await;
     if needs_parent {
         start_parent(&ctx, &handle).await?;
+        // Revisions 0 and 1 persist this bit across continue-as-new.
+        state(&handle).data.started_deployment_workflow = true;
     }
     compute::bootstrap(&ctx, &handle);
     let gate = ctx.get_version("wait-for-pending-propagations", -1, 1);
@@ -564,6 +566,5 @@ async fn start_parent(ctx: &Context, handle: &Handle) -> Result<(), Error> {
     )
     .get()
     .await?;
-    state(handle).data.started_deployment_workflow = true;
     Ok(())
 }
