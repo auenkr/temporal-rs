@@ -205,7 +205,21 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				}
 			}
 			if cold := round.loser.activityRelay.cold; cold != nil {
-				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows); err != nil {
+				checkDown := func() error {
+					if err := displacedHeartbeat(ctx, round.winner, uuid.MustParse(old.ActivityRunId), beat, termination); err != nil {
+						return err
+					}
+					owner, err := activityOwner(ctx, round.winner, ns, id)
+					if err != nil {
+						return err
+					}
+					rows, err := standaloneRows(ctx, "global_"+round.winner.name, uuid.MustParse(win.ActivityRunId))
+					if err != nil || owner+"\n"+rows != before[round.winner] {
+						return fmt.Errorf("winner changed while receiver down: %v", err)
+					}
+					return nil
+				}
+				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown); err != nil {
 					return err
 				}
 			}
@@ -289,6 +303,12 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			if err := check(); err != nil {
 				return err
 			}
+		}
+		if cold := round.loser.activityRelay.cold; cold != nil {
+			if cold.syncs.Load() != 1 {
+				return fmt.Errorf("repair count changed after winner completion: %d", cold.syncs.Load())
+			}
+			fmt.Printf("cold displaced winner completed run=%s repairs=1\n", win.ActivityRunId)
 		}
 	}
 	return nil

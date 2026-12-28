@@ -1,0 +1,17 @@
+name: History displaced heartbeat order
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [displaced-order, displaced-cold, displaced-swap]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: ${{ matrix.fixture }}
+      global_restore: true
+      history_case: activity_failback_displaced

@@ -75,3 +75,16 @@ both directions. The observer now forwards already seen run/task/version/count
 identities unchanged without reordering or queuing them as new expectations.
 This tests same-binary PostgreSQL restart after a specific mutation gap. The
 replay consists of verification tasks, not retransmitted mutation bytes.
+
+## Cross-language replacement after repair
+
+On `7c48d2610`, pick `5fdedfec5` and `3787b5fd1` together from `wip/m5-displaced-repair-swap`. Actions `52156063213` passed at `3787b5fd11b31fc5ae60aa36bc2dfee2c45dace7`. The `displaced-swap` pair replaces only the original active History at failback to version 11, after one successful SyncWorkflowState from base 2/1 and before the relay forwards a covering acknowledgment. The source and remaining peers stay Go. The harness verifies both executables and a changed PID against the same configuration and database.
+
+| Receiver | Job | PID | Stream | Blocked exclusive | Replayed task IDs for 2/2, 2/3, 2/4 | New exclusive |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go → Rust | 161277918937 | 6304 → 6931 | 6 → 10 | 1048596 | 1048593, 1048595, 1048599 | 1048602 |
+| Rust → Go | 161277918766 | 7405 → 8041 | 7 → 9 | 1048584 | 1048581, 1048583, 1048586 | 1048588 |
+
+While down, PostgreSQL retained the displaced execution's exact second heartbeat, conflict Outcome, Completed/Terminated state and record 3, plus unchanged ordered CHASM rows. The running winner's current pointer including xmin and its rows matched the pre-release snapshot. After replay, those checks passed again with implicit and explicit winner reads. The original winner tokens completed runs `01a2b8e2-1a9b-7d7e-8aac-30a4489edecf` and `aba032e7-1489-4cc9-9645-8fdc2fadc60c` respectively. Both rounds were rechecked on both cells and the repair count remained one through completion. Same-language cold controls 161277918799 and 161277918838 and warm controls 161277918568 and 161277918776 passed.
+
+In `52154614022` Go → Rust and Rust → Rust passed inbound repair replay but the outbound observer queued an old version 1 terminal snapshot as the next winner event. A restarted Rust sender can regenerate earlier task IDs from current persisted state. For changed-count replay, the observer now requires a known run/version/task slot, a full first-round terminal snapshot with Outcome at transition 1/4 and matching original Outcome data. It forwards the frame unchanged. In `52156063213` Go → Rust exercised this for slots 1048579, 1048581 and 1048583. No production changes or application retries. This covers an existing displaced run, one receiver crash and a live Go source. It does not establish sender replacement during repair or missing-start recovery.
