@@ -1,0 +1,27 @@
+# History production routing audit at be268a7e4
+
+Frozen Rust `be268a7e48f8b97e3e7d29d2349ab32c196828c2` pins Go `6f1263af4e13f70502187053004d4680d582e043`. Source only. No CI, runtime or integration edits. Full interchangeability is blocked. The narrower HistoryService inventory cannot certify the whole History endpoint.
+
+## Routing boundary
+
+Go declares 79 RPCs in `go/proto/internal/temporal/server/api/historyservice/v1/service.proto`. Rust `rust/crates/temporal-history/src/handler.rs:223–695` has 41 explicit handlers and 38 macro entries. `rust/crates/temporal-server/src/services/history.rs:201–271,319–344` constructs the Rust engine and registers the handler. The production engine returns a workflow API (`handler.rs:53–68`). The optional engine guard is not a missing route. No generic fallback to Go or Go subprocess was found. Matching, reset reactivation via the History client (:184–195), and remote replication clients are explicit peer dependencies. Such peers can run Go. Source inspection cannot identify a particular live peer.
+
+Pinned Go also registers CHASM on this endpoint (`go/service/history/service.go:87–89`, `fx.go:141–149`). Rust enables default unimplemented methods in `rust/crates/temporal-proto/build.rs:68–69`. A registered service can therefore have missing methods. Paths below are relative to `rust/crates/temporal-history/src` unless qualified.
+
+## First blockers for Go callers outside the 79
+
+1. **Two entire routes absent.** Rust server `services/history.rs:319–344` omits WorkerService.RecordHeartbeat and NamespaceReplicationService.TriggerNamespaceMutation. Go `go/chasm/lib/worker/library.go:58–59`, `handler.go:24` renew or create durable worker leases. `go/service/frontend/workflow_handler.go:7977–8001` sends grouped heartbeats when durable tracking is used. Empty grouping keys skip this path. `go/chasm/lib/namespacereplication/fx.go:15–28`, `library.go:24–42` and `handler.go:26` wire a real mutation handler. The nil registration helper is not the production constructor. These are separate from system Worker process liveness and namespace replication queue polling.
+2. **Seven unconditional ActivityService stubs.** `handler/standalone.rs:102–116` returns Unimplemented for Poll, Terminate, Delete, Pause, Unpause and Reset ActivityExecution plus UpdateActivityExecutionOptions. Go `go/chasm/lib/activity/handler.go:387,455,431,511,547,583,626` implements each. Start, Describe and RequestCancel have Rust handlers. Workflow-bound PauseActivity and the standalone retry suite do not establish these seven routes.
+3. **Five generated defaults.** `handler/scheduler.rs:34–219` omits UpdateSchedule and ListScheduleMatchingTimes (Go `go/chasm/lib/scheduler/handler.go:206,312`). Create rejects memo, search attributes and initial patches at :55–68. Patch accepts only an isolated immediate trigger at :150–177, excluding pause, unpause and backfill. `handler/nexus.rs:15–88` omits DescribeNexusOperation, TerminateNexusOperation and DeleteNexusOperation (Go `go/chasm/lib/nexusoperation/handler.go:157,299,329`). Keep these distinct from the system Nexus RPC below.
+
+## Reachable partial implementations within the 79
+
+`handler.rs:213` maps NotPorted to gRPC Unimplemented. Prioritize these valid request shapes before claiming general parity.
+
+- **Versioned task dispatch.** `engine/activity.rs:198–206` rejects versioned workflow activity polls. `engine/tasks.rs:137–154,280–283` rejects visible versioned or limited workflow dispatch and transfers for assigned builds or effective versioning. Go handles stamps and redirects in `go/service/history/api/recordactivitytaskstarted/api.go:290` and `recordworkflowtaskstarted/api.go:207–232`. `engine/workflow_options.rs:111–116,188` rejects pinned or targeted version checks instead of Go's Matching validation in `updateworkflowoptions/api.go:85`. Reconcile versioned picks separately and retain workflow transfer and override checks.
+- **Paginated workflow task completion.** `engine/workflow_task_completion.rs:194–202` rejects intermediate or later pages even when enabled. Go `go/service/history/api/respondworkflowtaskcompleted/api.go:921–940` handles enabled pages. Disabled namespace rejection is expected.
+- **Replication task kinds and branch transitions.** `handler/replication_poll.rs:153–169` only converts HistoryReplication. `handler/replication.rs:355–369` explicitly supports SyncActivity on the stream before its History-only guard. Do not infer poll support from stream success. Compare Go `go/service/history/replication/raw_task_converter.go:134,222` for activity and workflow-state conversion. `engine/replication/state.rs:121–142` rejects changed legacy HSM snapshots and some transition-history branch switches or backfills. Preserve earlier supported backfill paths and reject malformed inputs separately.
+
+## Intentional negative cases
+
+`handler.rs:434–453` returns unregistered for InvokeStateMachineMethod and NOT_IMPLEMENTED for the registered synchronous system CancelNexusOperation. Pinned Go has no production caller of `RegisterRemoteMethod` beyond its definition in `go/service/history/hsm/registry.go:113`. The sole workflow Nexus provider registers SignalWithStart synchronously (`go/chasm/lib/workflow/library.go:95`, `nexus_service.go:67`). Keep both as rejection-only while those registrations hold. CHASM RequestCancelNexusOperation is a different RPC. Do not promote older 70/2/7 counts to this revision or infer that every NotPorted guard accepts a valid Go input.
