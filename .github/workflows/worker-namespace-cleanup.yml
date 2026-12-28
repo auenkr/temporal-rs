@@ -30,7 +30,7 @@ jobs:
           cp evals/worker-namespace-cleanup/cleanup_test.go go/service/worker/replicator/worker_cleanup_eval_test.go
           cd rust
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-worker -- --check || echo "::warning::Review formatting"
+          cargo fmt -p temporal-worker -- --check
           (cd ../go && go test -count=1 -v ./service/worker/replicator -run '^TestCleanup' | tee ../go.log) &
           oracle=$!
           cargo test --locked -p temporal-worker --lib replicator::tests:: -- --nocapture --test-threads=1 | tee ../rust.log
