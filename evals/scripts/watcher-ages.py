@@ -25,7 +25,8 @@ def state(age, row):
 print('### Watcher recovery relative to the last persisted heartbeat')
 print('| Lane | Wait begins (s) | Watcher retry (s) | Target two (s) | Retry to target (ms) | Strict 30s passed |')
 print('|---|---:|---:|---:|---:|---|')
-go, mixed = read('baseline'), read('rust_history')
+candidate = 'rust_matching' if os.environ.get('SCHEDULER_MATCHING_PAIR') == 'true' else 'rust_history'
+go, mixed = read('baseline'), read(candidate)
 if go[0] != mixed[0]:
     raise ValueError('different heartbeat timeouts')
 print('\n| Heartbeat age (s) | Go | Candidate |\n|---:|---|---|')

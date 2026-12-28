@@ -45,8 +45,13 @@ run_candidate() {
   bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
   for service in "${services[@]}"; do export "${service^^}_IMPL=go"; done
   for service in "$@"; do export "${service^^}_IMPL=rust"; done
+  local status=0
   ../bin/evals run "${run_flags[@]}" -label "$label" -iterations "$ITERATIONS" \
-    -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs"
+    -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs" || status=$?
+  if ((status != 0)); then
+    if [[ ${SCHEDULER_MATCHING_PAIR:-} == true ]]; then verify_processes "$label" "$@"; fi
+    return "$status"
+  fi
   verify_processes "$label" "$@"
   ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/$label.json" | tee -a "$GITHUB_STEP_SUMMARY"
 }
@@ -96,6 +101,11 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${SCHEDULER_MATCHING_PAIR:-} == true ]]; then
+  [[ $EVALS_SCENARIO == scheduler_to_workflow_drain && $SCHEDULER_LONG_OUTAGE == true ]]
+  run_candidate rust_matching matching
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == history_eager_lost_combined ]]; then
   run_candidate rust_history history
   for label in baseline rust_history; do

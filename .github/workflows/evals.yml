@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_matching_pair:
+        type: boolean
+        default: false
       scheduler_long_outage:
         type: boolean
         default: false
@@ -199,7 +202,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backoff_source: ${{ fromJSON(inputs.scheduler_backoff_overdue && '["default","go","rust"]' || inputs.scheduler_backoff_rust && '["go","rust"]' || '["default"]') }}
+        backoff_source: ${{ fromJSON(inputs.scheduler_matching_pair && '["default"]' || inputs.scheduler_backoff_overdue && '["default","go","rust"]' || inputs.scheduler_backoff_rust && '["go","rust"]' || '["default"]') }}
         store: ${{ fromJSON(inputs.scenario == 'build_sql' && '["postgres12","mysql8"]' || inputs.scenario == 'build_mysql' && '["mysql8"]' || '["postgres12"]') }}
         fixture: ${{ fromJSON(inputs.scenario == 'matching_combined' && '["matching_query","matching_replication","matching_polls","matching_hosts","matching_dispatch","matching_nexus","matching_force","matching_stream","matching_recovery","matching_poll_restart"]' || (inputs.scenario == 'build_mysql' || inputs.scenario == 'build_sql') && '["build_child","build_fair"]' || '["default"]') }}
     services:
@@ -233,6 +236,7 @@ jobs:
       SCHEDULER_BACKOFF_SOURCE: ${{ matrix.backoff_source }}
       SCHEDULER_BACKOFF_OVERDUE: ${{ inputs.scheduler_backoff_overdue }}
       SCHEDULER_LONG_OUTAGE: ${{ inputs.scheduler_long_outage }}
+      SCHEDULER_MATCHING_PAIR: ${{ inputs.scheduler_matching_pair }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -435,6 +439,12 @@ jobs:
           rustfmt --edition 2024 --check --config skip_children=true rust/crates/temporal-history/src/engine/{activity,commands,eager,tasks,workflow_task_completion}.rs
           gofmt -d evals/internal/scenarios/{transfer_dispatch,history_eager_mixed,history_eager_cancel,eager_versioned,eager_deployment}.go
           test -z "$(gofmt -l evals/internal/scenarios/{transfer_dispatch,history_eager_mixed,history_eager_cancel,eager_versioned,eager_deployment}.go)"
+      - name: Observe Rust Matching in the disposable scheduler comparison
+        if: inputs.scheduler_matching_pair
+        run: |
+          test "$EVALS_SCENARIO" = scheduler_to_workflow_drain
+          test "$SCHEDULER_LONG_OUTAGE" = true
+          python3 evals/scripts/scheduler-matching-peer.py
       - name: Build the Rust server
         working-directory: rust
         run: |
@@ -633,6 +643,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && !inputs.matching_trace
         with:
-          name: ${{ inputs.scheduler_backoff_overdue && matrix.backoff_source == 'default' && 'evals-rust-to-go' || (inputs.scheduler_backoff_rust || inputs.scheduler_backoff_overdue) && format('evals-{0}-to-rust', matrix.backoff_source) || matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
+          name: ${{ inputs.scheduler_matching_pair && 'evals-scheduler-matching' || inputs.scheduler_backoff_overdue && matrix.backoff_source == 'default' && 'evals-rust-to-go' || (inputs.scheduler_backoff_rust || inputs.scheduler_backoff_overdue) && format('evals-{0}-to-rust', matrix.backoff_source) || matrix.fixture == 'default' && 'evals' || format('{0}-{1}', matrix.store, matrix.fixture) }}
           path: ${{ env.EVALS_SCENARIO == 'frontend_nexus' && 'results/frontend' || env.EVALS_SCENARIO == 'matching_nexus_hosts' && 'results/*.json' || 'results' }}
           if-no-files-found: error

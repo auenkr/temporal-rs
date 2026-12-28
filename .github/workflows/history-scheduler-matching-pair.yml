@@ -1,0 +1,18 @@
+name: Compare scheduler drain with Go and Rust Matching
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: scheduler_to_workflow_drain
+      scheduler_callback_fault: true
+      scheduler_backoff_handback: true
+      scheduler_backoff_overdue: true
+      scheduler_long_outage: true
+      scheduler_matching_pair: true
+      scheduler_retry_blocker: true
+      iterations: '1'
