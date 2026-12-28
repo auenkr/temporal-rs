@@ -837,3 +837,18 @@ passed all four owner pairs. AUTO_IMPORT seeds only the initial non-owner
 and uses explicit bounded backoff. It covers neither dynamic client discovery
 nor the default retry budget. The survivor read is live. Combined verification
 remains pending.
+
+## M2 queue for a divergent staged import
+
+Queue `wip/history-import-divergent-swap` once. First reconcile the missing
+mixed-version fixture `9c6239683` and notes `0a5b3426e` with the combined
+multi-host and overlap controls. Then apply `d9cca715b` (eval and workflow),
+`77124d417` (Rust), and `678525f9f` (evidence) in order. The Rust patch
+applies cleanly at `b44144ea8`. The fixture and workflow need reconciliation.
+
+[Baseline 52139866521](https://github.com/auenkr/temporal-rs/actions/runs/52139866521)
+exposed Rust rejection of divergent continuation and Go fork tokens.
+[Source run 52141762850](https://github.com/auenkr/temporal-rs/actions/runs/52141762850)
+passed all four owner pairs. Scope is one sequential, batch-aligned fork
+before publication. Preserve both branch reads and the 6/11/11 SQL check.
+Combined verification remains pending.
