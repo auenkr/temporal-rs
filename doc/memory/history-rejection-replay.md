@@ -48,5 +48,10 @@ raw inventory runs independently. The strict checker remains responsible
 for those. Dispatch requires the replay workflow on the default branch;
 this does not make a producer dispatchable or launch a producer.
 
-Portable replay verification pending. Explicit input parsing is exercised
-with synthetic IDs; no new same-revision producer pair is claimed.
+Actions `52197974649`, job `161412878791`, passed at
+`4305b21ff471bebdf1312b23fae1015c00b8237a` using the pinned defaults.
+It rejected eight invalid input sets and 12 altered provenance records.
+The original classification and all three phases per trace remained intact:
+10 mutations rejected per RPC and 118 per Go and Rust trace, for 276
+negative checks including input and provenance controls. Explicit input
+parsing used synthetic IDs; no new same-revision producer pair was tested.
