@@ -86,3 +86,20 @@ The contiguous prefix survives restart. The first owner's separate in-memory ack
 Both new readers scanned through the end of the previous 100000-ID allocation before the test acknowledged either replay. With both IDs complete, the drained reader could safely advance over the unused range to 100000. Only two tasks existed. The tests set the deletion interval to one hour to isolate the batch threshold. The final watermark gap exceeded the default threshold of 100 and both rows disappeared before the replacement stopped. No explicit final GC was invoked.
 
 Scope is graceful backlog-manager replacement within each implementation. No service process, SQL backend, cross-language lease handoff, crash, public poll or routing override was involved. The unit test does not determine the acknowledgement order in the original partition 3 incident.
+
+## PostgreSQL handoff across languages with ID 2 acknowledged first
+
+[Actions 52196016021, job 161406538089](https://github.com/auenkr/temporal-rs/actions/runs/52196016021/job/161406538089) passed at `780353759ae4bd91ea75c45b8e20680666883281` with pinned Go `6f1263af4e13f70502187053004d4680d582e043`. `TestPostgresFIFOGap` used the backlog interoperability harness on disposable PostgreSQL with the Go schema. A separate Go persistence manager read the queue and subqueue metadata and the priority task rows. The workflow compared six checkpoints for fresh Go to Rust and Rust to Go queues. Both traces matched.
+
+| Checkpoint | Lease | Stored queue and subqueue watermark | Physical IDs |
+| --- | --- | --- | --- |
+| Two sequential synthetic writes | 1 | 0 | 1, 2 |
+| First owner finishes only ID 2 and stops | 1 | 0 | 1, 2 |
+| Other implementation loads both IDs | 2 | 0 | 1, 2 |
+| Replacement finishes ID 1 | 2 | 1 | 1, 2 |
+| Replacement finishes ID 2 | 2 | 100000 | None |
+| Replacement stops | 2 | 100000 | None |
+
+The collector checked that only ID 1 remained locally after the first completion of ID 2. Both replacement readers loaded IDs 1 and 2 in order and scanned the previous lease through 100000 before finishing either task. Both replayed protobufs matched the original PostgreSQL records. Acknowledging ID 1 alone advanced the persisted prefix to 1. Acknowledging the replayed ID 2 let the reader advance across the unused tail of the allocation. Both rows were gone before the replacement stopped. No forced deletion or metadata writes were used. The existing interop harness syncs acknowledgements every 200 ms and uses the regular deletion settings.
+
+Scope is a graceful handoff of a classic workflow backlog with a collecting test host. The test explicitly selects ID 2 first. It does not measure the likelihood of that selection, public delivery, standalone activity behavior, abrupt process loss or the cause of the earlier partition 3 incident. No production code, routing changes or public polls were involved.

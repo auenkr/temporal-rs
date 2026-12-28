@@ -1,0 +1,53 @@
+name: PostgreSQL FIFO gap handoff
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: go/develop/github/docker-compose.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare isolated PostgreSQL and test overlay
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          docker compose up --detach --wait postgresql
+          testfile=rust/crates/temporal-matching/reference/backlog_interop_test.go
+          sed -i '/^type rustResponse struct {$/a\ gapState' "$testfile"
+          cat evals/scripts/fifo-postgres-gap.go.inc >> "$testfile"
+          gofmt -w "$testfile"
+          jq -n --arg to "$PWD/go/service/matching/backlog_interop_test.go" --arg from "$PWD/$testfile" '{Replace: {($to): $from}}' > "$RUNNER_TEMP/overlay.json"
+      - name: Build Rust test owner
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check crates/temporal-matching/src/backlog/tests/interop.rs
+          cargo test --locked -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching" and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$binary"
+          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Compare both handoffs on the pinned Go schema
+        working-directory: go
+        run: |
+          set -euo pipefail
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 10m -v -overlay "$RUNNER_TEMP/overlay.json" -run '^TestPostgresFIFOGap$' ./service/matching | tee "$RUNNER_TEMP/gap.log"
+          for pair in go-rust rust-go; do
+            grep -E "GAP $pair phase=" "$RUNNER_TEMP/gap.log" | sed 's/.* phase=/phase=/' > "$RUNNER_TEMP/$pair.trace"
+            test "$(wc -l < "$RUNNER_TEMP/$pair.trace")" = 6
+          done
+          diff -u "$RUNNER_TEMP/go-rust.trace" "$RUNNER_TEMP/rust-go.trace"

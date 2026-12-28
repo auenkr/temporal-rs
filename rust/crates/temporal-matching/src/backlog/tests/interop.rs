@@ -55,6 +55,9 @@ enum Request {
     Finish {
         max: usize,
     },
+    FifoGap {
+        finish_second: bool,
+    },
     Assign {
         workflow_id: String,
     },
@@ -64,6 +67,9 @@ enum Request {
 
 #[derive(Default, Serialize)]
 struct Response {
+    loaded_ids: Vec<i64>,
+    read_level: i64,
+    ack_level: i64,
     error: String,
     /// For each spooled task, empty if it was written.
     errors: Vec<String>,
@@ -175,6 +181,21 @@ impl Owner {
                 });
                 Response {
                     tasks: tasks.collect(),
+                    ..Default::default()
+                }
+            }
+            Request::FifoGap { finish_second } => {
+                if finish_second {
+                    let task = lock(&self.host.tasks).remove(1).unwrap();
+                    assert_eq!(task.fair_level().id, 2);
+                    finish(&task, Ok(()));
+                }
+                let (read, ack) = self.manager.readers()[0].levels();
+                let tasks = self.host.tasks();
+                Response {
+                    loaded_ids: tasks.iter().map(|t| t.fair_level().id).collect(),
+                    read_level: read.id,
+                    ack_level: ack.id,
                     ..Default::default()
                 }
             }
