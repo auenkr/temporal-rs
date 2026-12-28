@@ -193,6 +193,7 @@ impl WorkflowApi {
         normalize_versioning(&mut request)?;
         let mut overflow = false;
         let mut _reservation = None;
+        let mut prefix = Vec::new();
         if request.intermediate_page || request.page_number > 0 {
             use crate::workflow::completion_pages::{Action, Pages};
             if !keys::ENABLE_WORKFLOW_TASK_COMPLETION_PAGINATION
@@ -216,7 +217,10 @@ impl WorkflowApi {
                     lease.release()?;
                     return Ok(Default::default());
                 }
-                Ok(Action::Merged(pages)) => _reservation = Some(pages),
+                Ok(Action::Merged(pages, commands)) => {
+                    _reservation = Some(pages);
+                    prefix = commands;
+                }
                 Ok(Action::Overflow) => overflow = true,
                 Err(err) => {
                     lease.release()?;
@@ -227,7 +231,8 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
 
         // A worker can keep a task that makes no progress alive only for so long.
-        let is_heartbeat = force && request.commands.is_empty() && request.messages.is_empty();
+        let is_heartbeat =
+            force && prefix.is_empty() && request.commands.is_empty() && request.messages.is_empty();
         let timed_out = is_heartbeat && {
             let timeout = keys::WORKFLOW_TASK_HEARTBEAT_TIMEOUT
                 .get(&self.dynamic)
@@ -275,7 +280,8 @@ impl WorkflowApi {
             Some(TaskFailure {
                 cause: Cause::RequestTooLarge,
                 error: Some(
-                    "workflow task completion buffer size exceeds the per-workflow limit".to_owned(),
+                    "workflow task completion buffer size exceeds the per-workflow limit"
+                        .to_owned(),
                 ),
                 terminate: true,
             })
@@ -302,6 +308,11 @@ impl WorkflowApi {
                 children: HashSet::new(),
                 worker_commands: Default::default(),
             };
+            // Speculative task bookkeeping above sees the final request as sent.
+            if !prefix.is_empty() {
+                prefix.append(&mut request.commands);
+                request.commands = prefix;
+            }
             let result = Box::pin(commands.run(&request.commands)).await;
             buffered = commands.buffered;
             activity_canceled = commands.activity_canceled;

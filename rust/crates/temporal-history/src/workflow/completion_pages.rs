@@ -28,7 +28,7 @@ pub(crate) enum Action {
     Buffered,
     Overflow,
     // Keep the budget reservation until the completion transaction finishes.
-    Merged(Pages),
+    Merged(Pages, Vec<Command>),
 }
 
 fn lost(message: impl Into<String>) -> Error {
@@ -81,9 +81,12 @@ impl Pages {
             || (share > 0.0 && used + bytes > share.ceil() as i64)
         {
             return Err(lost(if new {
-                "workflow task completion buffer memory limit for new paginations reached".to_owned()
+                "workflow task completion buffer memory limit for new paginations reached"
+                    .to_owned()
             } else {
-                format!("workflow task completion buffer memory limit reached while buffering page {page}")
+                format!(
+                    "workflow task completion buffer memory limit reached while buffering page {page}"
+                )
             }));
         }
         usage.total += bytes;
@@ -125,7 +128,11 @@ impl Pages {
                 bytes: 0,
             });
             if !pages.commands.contains_key(&page) {
-                let bytes = request.commands.iter().map(Message::encoded_len).sum::<usize>() as i64;
+                let bytes = request
+                    .commands
+                    .iter()
+                    .map(Message::encoded_len)
+                    .sum::<usize>() as i64;
                 let limit = keys::WORKFLOW_TASK_COMPLETION_BUFFER_SIZE_LIMIT
                     .get(config)
                     .value(ns);
@@ -133,7 +140,9 @@ impl Pages {
                     return Ok(Action::Overflow);
                 }
                 pages.reserve(config, bytes, page)?;
-                pages.commands.insert(page, std::mem::take(&mut request.commands));
+                pages
+                    .commands
+                    .insert(page, std::mem::take(&mut request.commands));
             }
             *slot = Some(pages);
             return Ok(Action::Buffered);
@@ -148,12 +157,12 @@ impl Pages {
         let mut commands = Vec::new();
         for index in 0..page {
             let part = pages.commands.remove(&index).ok_or_else(|| {
-                lost(format!("workflow task completion buffer missing page {index} of {page}"))
+                lost(format!(
+                    "workflow task completion buffer missing page {index} of {page}"
+                ))
             })?;
             commands.extend(part);
         }
-        commands.append(&mut request.commands);
-        request.commands = commands;
-        Ok(Action::Merged(pages))
+        Ok(Action::Merged(pages, commands))
     }
 }

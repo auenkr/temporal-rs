@@ -598,7 +598,9 @@ impl Lease {
     pub fn release(mut self) -> Result<()> {
         if let Some(pages) = &self.context.pages
             && !self.context.state.as_ref().is_some_and(|state| {
-                state.started_workflow_task().is_some_and(|task| pages.matches(&task))
+                state
+                    .started_workflow_task()
+                    .is_some_and(|task| pages.matches(&task))
             })
         {
             self.context.pages = None;

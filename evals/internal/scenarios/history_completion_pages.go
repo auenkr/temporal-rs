@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -113,6 +114,10 @@ func historyCompletionPages(ctx context.Context, env *Env) error {
 			{1, false, codes.Aborted, lost, complete},
 			{-1, true, codes.InvalidArgument, "workflow task completion pagination page number must be non-negative", marker("negative")},
 			{1024, true, codes.InvalidArgument, limit, marker("oversized")},
+			{0, true, codes.Aborted, "workflow task completion buffer memory limit for new paginations reached", marker(strings.Repeat("a", 400))},
+			{0, true, codes.OK, "", marker(strings.Repeat("b", 300))},
+			{1, true, codes.Aborted, "workflow task completion buffer memory limit reached while buffering page 1", marker(strings.Repeat("c", 220))},
+			{1, false, codes.Aborted, lost, complete},
 			{0, true, codes.OK, "", marker("discard")},
 			{1, true, codes.InvalidArgument, "intermediate workflow task page must carry at least one command", nil},
 			{1, false, codes.Aborted, lost, complete},
@@ -148,5 +153,64 @@ func historyCompletionPages(ctx context.Context, env *Env) error {
 		}
 	}
 	fmt.Printf("completion pages markers=%v events=%d\n", labels, len(events))
+	if len(labels) != 0 {
+		// The terminal command can be on an intermediate page, followed by
+		// a commandless final request. The task has to stay started until then.
+		id = uuid.NewString()
+		queue = "empty-final-" + id
+		run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: id, TaskQueue: queue, WorkflowTaskTimeout: time.Minute, WorkflowRunTimeout: 5 * time.Minute,
+		}, waitWorkflow)
+		if err != nil {
+			return err
+		}
+		task, err = env.pollWorkflow(ctx, queue)
+		if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() {
+			return fmt.Errorf("empty final task: %v", err)
+		}
+		start, err = readRepair(ctx, ns, run)
+		if err != nil || start.next != 4 {
+			return fmt.Errorf("empty final initial state: %v", err)
+		}
+		if err := send(0, true, codes.OK, "", complete); err != nil {
+			return err
+		}
+		if err := send(1, false, codes.OK, ""); err != nil {
+			return err
+		}
+		closed, err := (resetWorkflow{env: env, id: id}).history(ctx, run.GetRunID())
+		if err != nil || len(closed) != 5 || closed[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 || closed[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+			return fmt.Errorf("commandless final history: %v %v", closed, err)
+		}
+
+		// A task-local overflow consumes the attempt and terminates the workflow.
+		// Use another run so the previous success remains independently observable.
+		id = uuid.NewString()
+		queue = "oversize-" + id
+		run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: id, TaskQueue: queue, WorkflowTaskTimeout: time.Minute, WorkflowRunTimeout: 5 * time.Minute,
+		}, waitWorkflow)
+		if err != nil {
+			return err
+		}
+		task, err = env.pollWorkflow(ctx, queue)
+		if err != nil || task.GetWorkflowExecution().GetRunId() != run.GetRunID() {
+			return fmt.Errorf("overflow task: %v", err)
+		}
+		_, err = history.RespondWorkflowTaskCompleted(ctx, &h.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: ns, CompleteRequest: &wf.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace, TaskToken: task.TaskToken, Identity: "pages", IntermediatePage: true,
+				Commands: []*cmd.Command{marker(strings.Repeat("x", 1050))},
+			},
+		})
+		want := "RequestTooLarge: workflow task completion buffer size exceeds the per-workflow limit"
+		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != want {
+			return fmt.Errorf("overflow response: %v", err)
+		}
+		terminal, err := (resetWorkflow{env: env, id: id}).history(ctx, run.GetRunID())
+		if err != nil || len(terminal) != 5 || terminal[3].GetWorkflowTaskFailedEventAttributes().GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE || terminal[4].GetWorkflowExecutionTerminatedEventAttributes().GetReason() != want {
+			return fmt.Errorf("overflow history: %v %v", terminal, err)
+		}
+	}
 	return nil
 }

@@ -1,2 +1,10 @@
 history.enableWorkflowTaskCompletionPagination:
   - value: true
+history.workflowTaskCompletionBufferSizeLimit:
+  - value: 1024
+history.workflowTaskCompletionBufferTotalSizeLimit:
+  - value: 1024
+history.workflowTaskCompletionBufferNamespaceRatio:
+  - value: 0.5
+history.workflowTaskCompletionBufferNewPaginationRatio:
+  - value: 0.75
