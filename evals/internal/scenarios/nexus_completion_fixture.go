@@ -74,7 +74,13 @@ func completionWorker(ctx context.Context, c client.Client, namespace, queue str
 // StartNexusCompletion uses Go History and Frontend to issue a real callback token.
 // Stop the SDK worker before returning so terminal history stays available for inspection.
 func StartNexusCompletion(ctx context.Context, c client.Client, namespace string, early bool) (client.WorkflowRun, string, *tokenpb.NexusOperationCompletion, error) {
-	id := uuid.NewString()
+	return startNexusCompletion(ctx, c, namespace, early, "")
+}
+
+func startNexusCompletion(ctx context.Context, c client.Client, namespace string, early bool, id string) (client.WorkflowRun, string, *tokenpb.NexusOperationCompletion, error) {
+	if id == "" {
+		id = uuid.NewString()
+	}
 	queue := "completion-" + id
 	w, op, err := completionWorker(ctx, c, namespace, queue, early)
 	if err != nil {
