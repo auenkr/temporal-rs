@@ -97,3 +97,16 @@ Pinned Go 6f1263af4e13f70502187053004d4680d582e043 routes HistoryService.CancelN
 Run 52117732185 exposed the quoted service name. Runs 52119758367 and 52122165751 disproved whole-row and metadata equality on Go replay. Diagnostic 52124521642 showed Go advancing DB 6 to 7 and transition 5 to 6 while Rust stayed at 5 and 4. Both accepted the cancellation through NexusOperationService.RequestCancelNexusOperation. Rust now commits the touched root and Cancellation metadata for same-ID replay on an open operation without scheduling another cancellation. Closed-run handling is unchanged.
 
 Actions 52126583760 at 96dc0efa46ebe22df7d49ffed8460476ddd22c5f passed nexus_standalone with history_trace=true, frontend=go history=rust matching=go worker=go iterations=1. Both peers on 7234 accepted explicit-run cancellation and duplicate, rejected the conflicting ID, and accepted current-run replay after cancellation succeeded while the operation remained STARTED. The worker and SQL checks verified one attempt. Both advanced DB 6 to 7 and transition 5 to 6. All payloads, execution state, event cursor and other node metadata stayed unchanged. Untraced handoff regression 52126633341 also passed on that SHA. No deadlines or retries changed.
+
+### M2 integrated open cancellation replay
+
+At `ff315f859` the two Rust files and direct fixture match `f969bd07a`.
+Traced Actions `52208465851` (artifact `18016271437`) recorded DB 6 to 7
+and transition 5 to 6 on both Go and Rust. Only root and Cancellation metadata
+changed. Payloads stayed identical and the single-attempt check passed.
+HistoryService.CancelNexusOperation returned gRPC Unknown with NOT_FOUND for
+the worker endpoint and NOT_IMPLEMENTED for the synchronous target. Count
+only NexusOperationService.RequestCancelNexusOperation as successful.
+Untraced nexus_standalone handoff `52208512442` and full CI `52208516694`
+passed on the same commit, including default PostgreSQL service swaps and
+isolated Worker controls. Dedicated Matching and timing jobs were skipped.
