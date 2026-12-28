@@ -33,3 +33,14 @@ passed Go and Rust warm controls and same-binary cold restarts. Checkpoint
 two survived both superseded deadlines. The final heartbeat timeout produced
 one outcome at version 2/count 4, stable for 12 seconds. This does not establish
 stale timer dequeue or cross-binary restart. Combined verification is pending.
+
+## M2 queue for cross-language standby renewal swaps
+
+After cold renewal evidence `1e80d8d59`, queue `t3/m2-standby-renewal-swap`
+fixture `7c0d7f785` then notes `b8635e2f4` once. No production changes.
+[Source Actions 52148082027](https://github.com/auenkr/temporal-rs/actions/runs/52148082027)
+passed six warm, cold and mixed-binary cases. Preserve exact PostgreSQL
+timer row comparisons across replacement, the second checkpoint after
+both superseded deadlines, and the final close timestamp and durable rows
+at 12 seconds. The single-attempt observation does not establish timer
+dequeue order. Combined verification remains pending.
