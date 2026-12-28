@@ -417,15 +417,32 @@ impl WorkflowApi {
         let same_owner = incoming == version;
         let prior_clock = old.execution_info().last_running_clock;
         let loses_tie = same_owner && info.last_running_clock <= prior_clock;
+        let state = snapshot.execution_state.as_ref().expect("validated");
+        // The owner may have closed the displaced run before starting the
+        // current run. Apply its delayed close only to that existing replica.
+        let late_close = loses_tie
+            && info.last_running_clock < prior_clock
+            && old.is_running()
+            && tip.transition_count == 2
+            && base.is_some_and(|v| v.namespace_failover_version == version && v.transition_count == 1)
+            && state.state() == WorkflowExecutionState::Completed
+            && state.status() == WorkflowExecutionStatus::Completed
+            && info.close_time.is_some()
+            && snapshot
+                .chasm_nodes
+                .get("Outcome")
+                .and_then(|node| node.metadata.as_ref())
+                .and_then(|meta| meta.last_update_versioned_transition)
+                == Some(tip);
+        let initial = base.is_none()
+            && tip.transition_count == 1
+            && state.state() == WorkflowExecutionState::Running
+            && (completed || old.is_running());
         if same_owner
             && (prior_clock <= 0
                 || info.last_running_clock <= 0
                 || incoming != ns.failover_version()
-                || base.is_some()
-                || tip.transition_count != 1
-                || snapshot.execution_state.as_ref().expect("validated").state()
-                    != WorkflowExecutionState::Running
-                || (loses_tie && !completed))
+                || !(initial || late_close))
         {
             return Err(Error::NotPorted("unsupported activity clock conflict"));
         }
@@ -441,6 +458,12 @@ impl WorkflowApi {
                     if check_staleness(local, &tip).is_ok() {
                         existing.release()?;
                         return Ok(None);
+                    }
+                    if late_close
+                        && (local.last().copied() != base
+                            || prior.execution_info().last_running_clock >= info.last_running_clock)
+                    {
+                        return Err(Error::NotPorted("invalid displaced activity close"));
                     }
                     if prior.execution_state().state() != WorkflowExecutionState::Zombie
                         || !matches!(
