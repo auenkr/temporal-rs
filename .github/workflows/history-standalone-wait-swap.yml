@@ -1,20 +1,11 @@
 name: Standalone Describe waits across History takeover
 on:
   push:
-    branches: [t3/history-standalone-wait-swap, t3/history-standalone-wait-candidate, wip/m2-standalone-wait]
+    branches: [t3/history-standalone-wait-swap, t3/history-standalone-wait-candidate]
 permissions:
   contents: read
 jobs:
   wait-swap:
-    if: github.ref_name != 'wip/m2-standalone-wait'
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_standalone_wait_swap
-  format:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history --check

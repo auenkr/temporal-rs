@@ -12,3 +12,18 @@ The isolated selector retains the reuse gates. After replacement, resubmit the o
 - Candidate `b3f908244bcdeda46270205346207b57e92e01c7`, run `52140442326`, job `161227901051`: Go passed in 72,360.9 ms and Rust History with Go peers passed in 73,398.1 ms. The same fixture passed Go restart controls plus Rust→Rust, Rust→Go and Go→Rust. Open and closed SQL snapshots were unchanged across the read comparisons.
 
 After the verified reuse and issuance changes, pick `beb7ec97526fe144c7dcc8f23d7e04eebac50b72` for production. Only the History standalone handler and engine differ between the paired revisions. The handler captures the caller deadline; the engine uses existing namespace timeout and buffer settings, subscribes under the lease, releases it before waiting and rechecks the transition after notification. Integrate fixture picks `026395845` then `b3f908244` preserving shared selectors; omit the empty trigger. These results do not verify malformed, cross-run or future tokens, custom timeout settings or PollActivityExecution.
+
+## Combined M2 verification
+
+[Paired job 161610751709](https://github.com/auenkr/temporal-rs/actions/runs/52259849977/job/161610751709)
+passed at `523380db0` with the integrated activity lookup and existing
+partition checks preserved. Three Go restart controls, Rust restart and
+both swaps logged delayed empty responses for unchanged canceled and
+completed states, a started snapshot for the scheduled token and a wake
+on completion. Tokens were resubmitted after takeover. The experiment
+does not establish survival of an in-flight connection.
+
+The separate package formatting job failed in that workflow.
+[Formatting recheck 52260115906](https://github.com/auenkr/temporal-rs/actions/runs/52260115906)
+passed after rustfmt layout changes at `5db5a32b1`. The paired job was
+not repeated. Temporary verification wiring was removed.
