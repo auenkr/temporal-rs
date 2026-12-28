@@ -45,7 +45,7 @@ def capture(phase):
         before.write_text(json.dumps(active))
         return
     require(phase in ('after', 'restart') and json.loads(before.read_text()) == active, active)
-    standby = listener(sys.argv[3], 8234, 'go')
+    standby = listener(sys.argv[3], 8234, successor if phase == 'restart' else 'go')
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
     if phase == 'after':
@@ -62,7 +62,8 @@ def pair():
         trace = json.loads((folder / 'trace.json').read_text())
         require(trace['identity'] == identity and trace['mode'] == mode, trace)
         require(trace['active'] == json.loads((folder / 'before.json').read_text()), trace)
-        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, 'go')]:
+        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, successor),
+                                 ('ack_standby', 8234, 'go')]:
             owner = trace[role]
             binary = 'temporal-server-go' if impl == 'go' else 'temporal-server'
             require(owner['binary'] == binary and owner['port'] == port and owner['inode'] > 0, owner)
@@ -83,8 +84,9 @@ def pair():
                                                  'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
                                                  'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), trace)
         old, new = prior['standby'], trace['standby']
-        require(all(old[key] == new[key] for key in ('port', 'binary', 'services')) and
-                all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
+        require(all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
+        if successor == 'rust':
+            require(trace['closed_epoch'] >= trace['restart_epoch'] and trace['closed_next'] > trace['restart_next'], trace)
         require(trace['restart_epoch'] > final and trace['restart_next'] >= ack, trace)
         require(trace['restored'] == trace['source'] and trace['closed_events'] == 3 and
                 re.fullmatch('[0-9a-f]{64}', trace['closed']) and trace['closed'] != trace['source'] and
@@ -95,6 +97,7 @@ def pair():
 
 
 modes = {'go': 'go', 'sender': 'rust'}
+successor = 'rust' if os.environ.get('NATIVE_RUST_TAKEOVER') == 'true' else 'go'
 identity = {key: os.environ[key] for key in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
 identity['go'] = '6f1263af4e13f70502187053004d4680d582e043'
 root = Path(__file__).resolve().parents[2]

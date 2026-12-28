@@ -464,6 +464,7 @@ jobs:
           fi
           if [[ "$RESTORE_RUST_PEERS" == native-* ]]; then
             export NATIVE_STREAM=true
+            export NATIVE_RUST_TAKEOVER=${{ github.ref_name == 't3/history-stream-go-rust-takeover' }}
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#native-}"
             cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
             if [[ "$RESTORE_RUST_PEERS" == go ]]; then

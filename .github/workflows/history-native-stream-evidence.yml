@@ -1,7 +1,7 @@
 name: History native stream evidence
 on:
   push:
-    branches: [t3/history-native-stream-evidence, t3/history-stream-postack]
+    branches: [t3/history-native-stream-evidence, t3/history-stream-postack, t3/history-stream-go-rust-takeover]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-native-stream-evidence.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
@@ -25,6 +25,7 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          NATIVE_RUST_TAKEOVER: ${{ github.ref_name == 't3/history-stream-go-rust-takeover' }}
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'stream-evidence-*' --dir captures
           python3 evals/scripts/native-stream.py pair
