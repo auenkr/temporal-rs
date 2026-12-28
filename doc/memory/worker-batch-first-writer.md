@@ -19,4 +19,7 @@ Other targets retain exactly-once outcome checks, not first-writer claims.
 Preserve the original two-item paging overlay, cursor, attempt, service,
 count, identity and dual replay gates. No production files change.
 
-Actions evidence pending.
+Actions 52222810935 job 161492463577 passed at 75d83c4d1 in both
+Go → Rust and Rust → Go. Each reported blocked=1 outage=0 replacement=1
+linked=true, token=matched attempt=2 pages=8 targets=15 duplicate=0
+skipped=0. Apply 75d83c4d1 after 36ede9082 for this fixture.
