@@ -1,5 +1,7 @@
 //! Read-only deployment activities. The provider owns version and Matching lookups.
 use super::*;
+mod discovery;
+pub use discovery::VersionDiscovery;
 use temporal_proto::temporal::{
     api::deployment::v1::WorkerDeploymentVersionInfo,
     server::api::deployment::v1::{

@@ -258,7 +258,12 @@ impl NamespaceRuntime for Components {
                         .deployment
                         .clone()
                         .ok_or_else(|| RuntimeError::Fatal("missing deployment mocks".into()))?;
-                    deployment::register(&mut registry, provider);
+                    let discovery = crate::deployment::workflow::reads::VersionDiscovery::new(
+                        self.dependencies.history.clone(),
+                        &namespace,
+                        self.dependencies.config.clone(),
+                    );
+                    deployment::register(&mut registry, provider, discovery);
                 }
                 DUMMY => dummy::register(&mut registry),
                 other => {

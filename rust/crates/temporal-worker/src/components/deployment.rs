@@ -9,7 +9,7 @@ use temporal_workflow::{ActivityContext, Error, value};
 /// Both start directions are mandatory. Providers must simulate the calls without creating deployments.
 #[async_trait]
 pub trait MockDeploymentStarts: Send + Sync {
-    fn reads(&self) -> Option<Arc<dyn reads::VersionReader>> {
+    fn reads(&self, _: reads::VersionDiscovery) -> Option<Arc<dyn reads::VersionReader>> {
         None
     }
 
@@ -32,9 +32,13 @@ pub(super) fn validate(name: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn register(registry: &mut Registry, providers: Arc<dyn MockDeploymentStarts>) {
+pub(super) fn register(
+    registry: &mut Registry,
+    providers: Arc<dyn MockDeploymentStarts>,
+    discovery: reads::VersionDiscovery,
+) {
     crate::deployment::workflow::register_startup_probe(registry);
-    if let Some(reader) = providers.reads() {
+    if let Some(reader) = providers.reads(discovery) {
         reads::register(registry, reader);
     }
     let parent = providers.clone();
