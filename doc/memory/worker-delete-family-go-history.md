@@ -34,3 +34,11 @@ Reclamation recorded only refresh and count local activity markers. The complete
 Go History scheduled the first workflow task of attempt 2 exactly 60.001780663 seconds after its start event, with no time skipping. Run `c5c5d60e-bbba-4267-ab0b-4b2a0dafc41e` completed after 32 events. Each attempt started a distinct execution child under the same workflow ID. Each child returned four synthetic successes and one error. After the second visibility check succeeded, History recorded one DeleteNamespaceActivity marker. The Rust call trace independently showed exactly one mock cleanup at the end. The disposable namespace retained its ID and Registered state.
 
 The mock's first-check flag lives in memory. This covers recovery in one worker process. It does not exercise takeover, retry exhaustion or actual deletion. No default starts or production providers changed.
+
+## Worker replacement during natural backoff
+
+[Actions 52322504759, job 161820556723](https://github.com/auenkr/temporal-rs/actions/runs/52322504759/job/161820556723) passed on `75fe2faf00897b17fa77d76374896a47d9f36b4c` with FAMILY_BLOCKED=1 and FAMILY_REPLACE=1. The driver waited for family-eval (PID 24612) to exit cleanly after retryable NoProgress on run `01a2bd36-d55c-7955-a597-1781e9b3a056`. Its call trace ended at GetNextPageTokenActivity without cleanup.
+
+The new family-replacement process (PID 24666) verified the same fresh namespace ID and nonce and launched its workers. Go History still showed only WorkflowExecutionStarted for retry `b6f49348-54fd-4a26-9840-e681e886ecc4` at that point. Its first workflow task was scheduled 60.00144537 seconds after the start event. Workflow task and remote activity identities matched the expected process on each reclamation run and its execution child. The replacement received a clear mock visibility response, recorded the only mock cleanup and completed attempt 2 with 32 events. Both execution children returned four synthetic successes and one error. The namespace remained registered under its original ID.
+
+This covers graceful replacement between attempts with Go services left running. Visibility clearance is configured on the replacement. No mock state transfers between processes. Abrupt exit, replay midway through an attempt, retry exhaustion and real deletion are outside this check. Default worker startup remains unchanged.
