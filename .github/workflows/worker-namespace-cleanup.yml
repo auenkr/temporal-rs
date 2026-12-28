@@ -1,0 +1,42 @@
+name: Worker namespace cleanup parity
+on:
+  push:
+    branches: [t3/worker-namespace-cleanup]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - shell: bash
+        run: |
+          git -C go rev-parse HEAD
+          cp evals/worker-namespace-cleanup/cleanup_test.go go/service/worker/replicator/worker_cleanup_eval_test.go
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-worker -- --check || echo "::warning::Review formatting"
+          (cd ../go && go test -count=1 -v ./service/worker/replicator -run '^TestCleanup' | tee ../go.log) &
+          oracle=$!
+          cargo test --locked -p temporal-worker --lib replicator::tests:: -- --nocapture --test-threads=1 | tee ../rust.log
+          wait "$oracle"
+          cd ..
+          grep '^cleanup ' go.log > expected
+          grep -o 'cleanup [0-9]* [a-z]* [0-9]*$' rust.log > actual
+          test "$(wc -l < expected)" = 5
+          diff -u expected actual
