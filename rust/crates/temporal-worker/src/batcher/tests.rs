@@ -372,6 +372,54 @@ async fn a_batch_signals_what_a_query_finds() {
 }
 
 #[tokio::test]
+async fn checkpoint_wire_resume() {
+    for (index, line) in include_str!("progress.jsonl").lines().enumerate() {
+        let cluster = Cluster::new(5);
+        let mut activity = context(None);
+        let mut payload = value::json(&Progress::default());
+        payload.data = Bytes::copy_from_slice(line.as_bytes());
+        let decoded = value::from_json::<Progress>(Some(&payload));
+        let resume = index < 4;
+        assert_eq!(decoded.is_ok(), resume, "{line}");
+        if let Ok(progress) = decoded {
+            let canonical = serde_json::to_string(&progress).unwrap();
+            println!("checkpoint {index} {canonical}");
+        } else {
+            println!("checkpoint {index} restart");
+        }
+        activity.info.heartbeat_details = Some(value::single(payload));
+        let worker = batcher(&cluster, "test", "id");
+        let progress = run_batch(worker, activity, signal(QUERY)).await.unwrap();
+        let calls = cluster.calls();
+        assert_eq!(progress.current_page, 3);
+        assert!(progress.page_token.is_empty());
+        assert_eq!(progress.total_estimate, if resume { 7 } else { 5 });
+        assert_eq!(progress.success_count, if resume { 4 } else { 5 });
+        assert_eq!(progress.error_count, if resume { 1 } else { 0 });
+        assert_eq!(calls.counts.len(), usize::from(!resume));
+        if resume {
+            assert_eq!(calls.lists, ["2", "4"]);
+        } else {
+            assert_eq!(calls.lists, ["", "2", "4"]);
+        }
+        let mut ids: Vec<_> = calls
+            .signals
+            .iter()
+            .map(|request| {
+                let execution = request.workflow_execution.as_ref().unwrap();
+                execution.workflow_id.as_str()
+            })
+            .collect();
+        ids.sort_unstable();
+        if resume {
+            assert_eq!(ids, ["w2", "w3", "w4"]);
+        } else {
+            assert_eq!(ids, ["w0", "w1", "w2", "w3", "w4"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_attempt_goes_on_from_the_last_heartbeat() {
     let cluster = Cluster::new(5);
     let before = Progress {
