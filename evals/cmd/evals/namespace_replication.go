@@ -305,6 +305,10 @@ func (p replicationPair) stage(ctx context.Context, label, binary string, letter
 }
 
 func namespaceReplication() (err error) {
+	owner := os.Getenv("NAMESPACE_CLEANUP_OWNER")
+	if owner != "" && (os.Getenv("NAMESPACE_DLQ_DISPOSABLE") != "1" || os.Getenv("SQL_PLUGIN") != "postgres12" || (owner != "go" && owner != "rust")) {
+		return errors.New("cleanup ownership requires disposable PostgreSQL and a go or rust owner")
+	}
 	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" || os.Getenv("SQL_PLUGIN") == "mysql8" {
 		port := map[string]string{"mysql8": "33306", "postgres12": "5432"}[os.Getenv("SQL_PLUGIN")]
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("NAMESPACE_DLQ_DISPOSABLE") != "1" || os.Getenv("SQL_HOST") != "127.0.0.1" || port == "" || os.Getenv("SQL_PORT") != port {
@@ -336,6 +340,9 @@ func namespaceReplication() (err error) {
 		}); err != nil {
 			return err
 		}
+	}
+	if owner != "" {
+		return p.cleanupOwnership(ctx, owner)
 	}
 	var want []proto.Message
 	var clashes []string
