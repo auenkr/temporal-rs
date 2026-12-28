@@ -2,12 +2,12 @@ package main
 
 import (
 	"context"
-    common "go.temporal.io/api/common/v1"
-    tq "go.temporal.io/api/taskqueue/v1"
-    history "go.temporal.io/server/api/historyservice/v1"
-    "google.golang.org/grpc"
-    "google.golang.org/grpc/credentials/insecure"
 	"fmt"
+	common "go.temporal.io/api/common/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
+	history "go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"os"
 	"strings"
 	"testing"
@@ -77,8 +77,10 @@ func TestDeploymentDispatch(t *testing.T) {
 	control := dial(other)
 	defer control.Close()
 	const queue = "temporal-sys-per-ns-tq"
-    conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()));must(err);defer conn.Close()
-    service:=history.NewHistoryServiceClient(conn)
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	must(err)
+	defer conn.Close()
+	service := history.NewHistoryServiceClient(conn)
 	start := func(c client.Client, ns, kind, id string) client.WorkflowRun {
 		desc, err := c.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
 		must(err)
@@ -86,14 +88,17 @@ func TestDeploymentDispatch(t *testing.T) {
 		if kind == wd.WorkerDeploymentVersionWorkflowType {
 			input = &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName: ns, NamespaceId: desc.NamespaceInfo.Id, VersionState: &deploy.VersionLocalState{Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: "build"}}}
 		}
-        // Public callers cannot start directly on a per-namespace queue. Use the same History path as the system client.
-        _,err=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:queue,WorkflowExecutionTimeout:4*time.Minute},kind,input)
-        require.ErrorContains(t,err,"cannot use internal per-namespace task queue")
-        payloads,err:=sdk.PreferProtoDataConverter.ToPayloads(input);must(err)
-        request:=&workflowservice.StartWorkflowExecutionRequest{Namespace:ns,WorkflowId:id,WorkflowType:&common.WorkflowType{Name:kind},TaskQueue:&tq.TaskQueue{Name:queue,Kind:enums.TASK_QUEUE_KIND_NORMAL},Input:payloads,RequestId:uuid.NewString(),Identity:"fixture",WorkflowTaskTimeout:durationpb.New(10*time.Second),WorkflowExecutionTimeout:durationpb.New(4*time.Minute),WorkflowRunTimeout:durationpb.New(4*time.Minute)}
-        started,err:=service.StartWorkflowExecution(ctx,&history.StartWorkflowExecutionRequest{NamespaceId:desc.NamespaceInfo.Id,StartRequest:request});must(err)
-        return c.GetWorkflow(ctx,id,started.RunId)
+		// Public callers cannot start directly on a per-namespace queue. Use the same History path as the system client.
+		_, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 4 * time.Minute}, kind, input)
+		require.ErrorContains(t, err, "cannot use internal per-namespace task queue")
+		payloads, err := sdk.PreferProtoDataConverter.ToPayloads(input)
+		must(err)
+		request := &workflowservice.StartWorkflowExecutionRequest{Namespace: ns, WorkflowId: id, WorkflowType: &common.WorkflowType{Name: kind}, TaskQueue: &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}, Input: payloads, RequestId: uuid.NewString(), Identity: "fixture", WorkflowTaskTimeout: durationpb.New(10 * time.Second), WorkflowExecutionTimeout: durationpb.New(4 * time.Minute), WorkflowRunTimeout: durationpb.New(4 * time.Minute)}
+		started, err := service.StartWorkflowExecution(ctx, &history.StartWorkflowExecutionRequest{NamespaceId: desc.NamespaceInfo.Id, StartRequest: request})
+		must(err)
+		return c.GetWorkflow(ctx, id, started.RunId)
 	}
+	var controls []client.WorkflowRun
 	for phase := range 2 {
 		if phase == 1 {
 			must(servers.StopService("worker"))
@@ -115,6 +120,7 @@ func TestDeploymentDispatch(t *testing.T) {
 		for _, kind := range []string{wd.WorkerDeploymentWorkflowType, wd.WorkerDeploymentVersionWorkflowType} {
 			id := "mock-" + uuid.NewString()
 			pending := start(control, other, kind, id)
+			controls = append(controls, pending)
 			run := start(selected, target, kind, id)
 			first := run.GetRunID()
 			activity := "StartWorkerDeploymentWorkflow"
@@ -187,7 +193,10 @@ func TestDeploymentDispatch(t *testing.T) {
 				must(err)
 				require.Nil(t, e.GetActivityTaskScheduledEventAttributes())
 			}
-			outside := control.GetWorkflowHistory(ctx, id, pending.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s", phase, kind, identity, first, next, pending.GetRunID(), activity)
+		}
+		for _, pending := range controls {
+			outside := control.GetWorkflowHistory(ctx, pending.GetID(), pending.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var types []enums.EventType
 			for outside.HasNext() {
 				e, err := outside.Next()
@@ -195,7 +204,14 @@ func TestDeploymentDispatch(t *testing.T) {
 				types = append(types, e.EventType)
 			}
 			require.Equal(t, []enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED}, types)
-			t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s", phase, kind, identity, first, next, pending.GetRunID(), activity)
 		}
+		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+			response, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+				Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind,
+			})
+			must(err)
+			require.Empty(t, response.Pollers)
+		}
+		t.Logf("verified isolation phase=%d pending=%d workflow_pollers=0 activity_pollers=0", phase, len(controls))
 	}
 }
