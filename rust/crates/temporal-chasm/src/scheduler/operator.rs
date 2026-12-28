@@ -80,6 +80,7 @@ pub fn update(
         .component(root, invoker::INVOKER)?
         .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let i = ctx.data(inv)?;
+    let s = ctx.data(root)?;
     if schedule.spec.is_none()
         || schedule
             .action
