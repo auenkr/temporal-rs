@@ -26,3 +26,17 @@ Actions `52159089455` passed at `438d4bb84e51b9c1b081c470f614a2134232acc0` on `w
 | Go → Go → Rust | 161287529146 | 17.009145059 s |
 
 All three went from one queued stamp-2 entry to two with identical references, unchanged execution version 3, root transition 2 and byte-identical CHASM state. Pickup moved 3 → 4. After the injected loss, same-ID Unavailable and a fresh obsolete stamp-2 request, the original poll returned attempt 3 with prior StartToClose failure at version 6. Public completion with the actual token moved 6 → 7 with one Outcome. Both duplicate completions returned exact typed NotFound without writes. Job 161287529191 also passed all four focused Rust tests. This resolves the previously observed pre-pickup mutation and extra timeout dispatch version for these cases. The fixture exercises an active History process swap on one database, with one partition and one poll. It does not measure namespace promotion or the frequency of backlog replay.
+
+## Combined M2 verification
+
+Actions 52300169584 at b2c4e345f passed Go → Go → Go, Go → Rust → Go
+and Go → Go → Rust. All three kept version 3 and root transition 2
+through pre-poll takeover, preserved the original Matching references,
+then advanced to version 4 on pickup. Attempt 3 arrived after 17.005
+to 17.010 seconds. Job 161744868165 also passed all 12 standalone retry
+unit tests including the newer operator and timer stamp checks.
+
+Select queued=true in history-validity-delivery.yml for these three
+sequences. The default keeps the single replacement after lost pickup.
+Replay may enqueue more than one Matching copy. It must not rewrite
+the durable retry deadline or the activity root.
