@@ -23,3 +23,25 @@ by the first Heartbeat timeout without details, with MaximumAttemptsReached.
 Close time and ordered CHASM rows were stable and no further worker token
 was observed for 12 seconds. This does not measure internal enqueue counts,
 renewal on attempt two, further attempts, or reverse replication.
+
+## Timer stamp versus worker stamp on M2
+
+Actions 52293609262 at b95d78996 passed the focused Rust regression
+heartbeat_timer_uses_current_stamp_after_running_options_change and
+the temporal-history format check. No promotion matrix was repeated.
+
+The promoted runs only saw equal stamps after pickup. The extra timer
+guard in 22075ead5 would change behavior for a valid running state.
+Pinned Go 6f1263af4e13f70502187053004d4680d582e043 allows a running
+options change (chasm/lib/activity/operator_commands.go, lines 117–119).
+It increments Stamp and reissues timers using that stamp (attempt.go,
+364–389). StartedStamp stays with the worker. tasks.go lines 221 and
+287 compare timer stamps against Stamp. activity.go lines 633–641
+check worker tokens against StartedStamp with legacy zero support.
+
+The Rust regression models the persisted stamp split directly. It
+advances Stamp to 2 while StartedStamp remains 1, rejects a due stamp-1
+timer, accepts a heartbeat with worker token 1, then expires the new
+stamp-2 timer. Requiring timer equality with StartedStamp would strand
+the activity. Keep the existing M2 predicate. This test exercises timer
+consumption, not a running options RPC or a full cross-owner import.

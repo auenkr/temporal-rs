@@ -111,3 +111,9 @@ After repair from version 2 count 1 the relay blocks the first covering heartbea
 | Rust → Go → Rust | 161281728139 | 23682 → 24290 → 24355 | 4 → 6 → 11 | 1048584, 1048588 | 1048581, 1048583, 1048587 | 1048588 |
 
 Both runs retained the second heartbeat, exact conflict Outcome, Completed/Terminated record 3 and ordered displaced CHASM rows through both outages. The winner's pointer including xmin, running rows and record version were unchanged. Implicit and explicit winner reads agreed after replay. The original tokens completed `01a2b8f3-538f-703f-a8b9-4f6c0fcaaeb4` and `bc56ebdd-97a9-4d21-8875-2bc9773b372f` respectively. Each pair observed one repair through completion and rechecked both rounds on both cells. The final exclusive may equal the preceding blocked value, so require a distinct replay stream. The source remained live Go. No sender crash, missing initial state or third receiver crash was tested.
+
+Combined M2 Actions 52293609303 passed both repeated crashes at
+b95d78996. Rust → Go → Rust job 161722926951 finished on stream 12
+at exclusive 1048589. Go → Rust → Go job 161722927200 finished on
+stream 14 at exclusive 1048590. Both logged durable repair during
+each outage and exactly one repair through winner completion.

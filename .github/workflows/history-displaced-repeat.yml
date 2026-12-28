@@ -1,8 +1,5 @@
 name: History repeated displaced receiver crash
 on:
-  push:
-    paths:
-      - .github/workflows/history-displaced-repeat.yml
   workflow_dispatch:
 permissions:
   contents: read
