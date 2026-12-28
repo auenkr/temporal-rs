@@ -71,3 +71,7 @@ Branch `wip/m5-displaced-source-swap-go-receiver` extends `2c54c95fc`. Actions 5
 Rust regenerated four count 4 terminal snapshots from Go's queue. Go rebuilt from count zero and verified counts 2, 3 and 4 from Rust's queue. Both matched the corresponding restart control without stale base reuse. Each reached exclusive 2097152 with one repair from version 2 count 1 through original-token completion. Exact heartbeat and conflict termination persisted at record 3 before, during and after replacement. The winning pointer including xmin and ordered rows remained unchanged until completion.
 
 Together with 52166395415 this covers both source swap directions for each fixed receiver. No production change was needed. These cases use surviving PostgreSQL and one source crash. Concurrent process loss and database loss remain outside this comparison.
+
+### Integrated source swaps with Go receiving
+
+[Actions 52340788004](https://github.com/auenkr/temporal-rs/actions/runs/52340788004) passed at 2da4134b0. Rust→Go job 161883298035 retained Go receiver PID 6347 on stream 11. Go→Rust job 161883298485 retained Go receiver PID 6300 on stream 10. Each replacement reached exclusive 2097152 with one sync and one repair through original-token completion. Together with 52329218280 this covers both source swap directions with each receiver implementation kept running. Simultaneous receiver and source loss remains outside these tests.
