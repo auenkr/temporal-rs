@@ -568,7 +568,7 @@ macro_rules! workflow_methods {
                     }
                     let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
                     let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                    api.respond_workflow_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+                    api.complete_with_matching(token, input, Some(self.matching.as_ref())).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             }
 

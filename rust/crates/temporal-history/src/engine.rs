@@ -9,6 +9,7 @@ pub mod callback;
 pub mod child;
 mod command_attributes;
 mod commands;
+mod eager;
 pub(crate) mod concurrency;
 mod continuation;
 mod delete;
