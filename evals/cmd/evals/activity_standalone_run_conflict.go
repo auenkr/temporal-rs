@@ -66,12 +66,16 @@ func displacedHeartbeat(ctx context.Context, cell *restoreCluster, run uuid.UUID
 func differentActivityRuns(ctx context.Context, active, standby *restoreCluster, name, ns string, held *failoverActivity, move func(int, int64) error) error {
 	worker := held.poll.Identity
 	receiverPID := 0
-	if os.Getenv("DISPLACED_RUST_RECEIVER") == "true" {
+	receiverImpl := "go"
+	if os.Getenv("DISPLACED_SOURCE_RESTART") == "true" {
+		if os.Getenv("DISPLACED_RUST_RECEIVER") == "true" {
+			receiverImpl = "rust"
+		}
 		receiverPID = active.peers[0].Process.Pid
-		if _, err := verifiedExecutable(receiverPID, "rust"); err != nil {
+		if _, err := verifiedExecutable(receiverPID, receiverImpl); err != nil {
 			return err
 		}
-		fmt.Printf("initial displaced Rust receiver pid=%d\n", receiverPID)
+		fmt.Printf("initial displaced %s receiver pid=%d\n", receiverImpl, receiverPID)
 	}
 	sourcePID := 0
 	if os.Getenv("DISPLACED_SOURCE") == "true" {
@@ -224,7 +228,7 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 				cold.outcome.Store(termination)
 				checkDown := func() error {
 					if receiverPID != 0 {
-						if _, err := verifiedExecutable(receiverPID, "rust"); err != nil || active.peers[0].Process.Pid != receiverPID {
+						if _, err := verifiedExecutable(receiverPID, receiverImpl); err != nil || active.peers[0].Process.Pid != receiverPID {
 							return fmt.Errorf("receiver changed while source down: %v", err)
 						}
 					}
@@ -357,10 +361,10 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 			}
 			fmt.Printf("cold displaced winner completed run=%s repairs=1\n", win.ActivityRunId)
 			if receiverPID != 0 {
-				if _, err := verifiedExecutable(receiverPID, "rust"); err != nil || active.peers[0].Process.Pid != receiverPID {
+				if _, err := verifiedExecutable(receiverPID, receiverImpl); err != nil || active.peers[0].Process.Pid != receiverPID {
 					return fmt.Errorf("displaced receiver changed: %v", err)
 				}
-				fmt.Printf("live displaced Rust receiver pid=%d\n", receiverPID)
+				fmt.Printf("live displaced %s receiver pid=%d\n", receiverImpl, receiverPID)
 			}
 			if sourcePID != 0 {
 				if _, err := verifiedExecutable(sourcePID, "rust"); err != nil || standby.peers[0].Process.Pid != sourcePID {
