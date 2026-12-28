@@ -369,11 +369,26 @@ impl WorkflowApi {
                             && pair[0].namespace_failover_version
                                 < pair[1].namespace_failover_version
                     });
+                // A closed run can switch to a competing close, never back to
+                // running. Require the winner's outcome in the full snapshot.
+                let replace_closed = replace_fork
+                    && state.execution_state().state() == WorkflowExecutionState::Completed
+                    && snapshot
+                        .execution_state
+                        .as_ref()
+                        .is_some_and(|s| s.state() == WorkflowExecutionState::Completed)
+                    && info.close_time.is_some()
+                    && snapshot
+                        .chasm_nodes
+                        .get("Outcome")
+                        .and_then(|node| node.metadata.as_ref())
+                        .and_then(|meta| meta.last_update_versioned_transition)
+                        == Some(transition);
                 if ns.active_cluster_name() != source
                     || ns.failover_version() != transition.namespace_failover_version
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || (fork && !replace_fork)
-                    || !state.is_running()
+                    || (!state.is_running() && !replace_closed)
                 {
                     return Err(Error::NotPorted("standalone mutation gap or fork"));
                 }
@@ -398,7 +413,11 @@ impl WorkflowApi {
                     .release()?;
                 return pointer.release();
             }
-            Ok(_) => return Err(Error::NotPorted("standalone current run conflict")),
+            Ok(current) => {
+                Box::pin(self.resolve_activity_runs(key, current.run_id, snapshot, incremental))
+                    .await?;
+                return pointer.release();
+            }
             Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
             Err(err) => return Err(err),
         }
@@ -438,6 +457,143 @@ impl WorkflowApi {
             .await?
             .release()?;
         pointer.release()
+    }
+
+    // Called with the current pointer locked. Compare distinct failover versions
+    // only. Equal versions require the last-running clock tie breaker.
+    async fn resolve_activity_runs(
+        &self,
+        key: WorkflowKey,
+        current_id: String,
+        snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
+        base: Option<VersionedTransition>,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::check_staleness;
+        use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+        let shard = self.shard()?;
+        let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
+        let current_key = WorkflowKey::new(&key.namespace_id, &key.workflow_id, current_id);
+        let mut current = self.any_run(&shard, &current_key, archetype()).await?;
+        let old = current.state().expect("loaded");
+        let version = old.last_write_version()?;
+        let history = &snapshot
+            .execution_info
+            .as_ref()
+            .expect("validated")
+            .transition_history;
+        let tip = *history.last().expect("validated");
+        let incoming = tip.namespace_failover_version;
+        if incoming == version || incoming > ns.failover_version() || tip.transition_count <= 0 {
+            return Err(Error::NotPorted("ambiguous activity run precedence"));
+        }
+        if incoming < version {
+            current.release()?;
+            match self.any_run(&shard, &key, archetype()).await {
+                Ok(mut existing) => {
+                    let prior = existing.state().expect("loaded");
+                    let local = &prior.execution_info().transition_history;
+                    if check_staleness(local, &tip).is_ok() {
+                        return existing.release();
+                    }
+                    if prior.execution_state().state() != WorkflowExecutionState::Zombie
+                        || snapshot
+                            .execution_state
+                            .as_ref()
+                            .is_none_or(|s| s.state() != WorkflowExecutionState::Completed)
+                        || local.is_empty()
+                        || local.iter().any(|v| check_staleness(history, v).is_err())
+                        || base.is_some_and(|v| check_staleness(local, &v).is_err())
+                    {
+                        return Err(Error::NotPorted("unsupported noncurrent activity update"));
+                    }
+                    prior.import_standalone(
+                        snapshot,
+                        if base.is_some() {
+                            Import::Mutation
+                        } else {
+                            Import::Replace
+                        },
+                    )?;
+                    return existing
+                        .persist(
+                            shard.as_ref(),
+                            Write::Update(UpdateWorkflowMode::BypassCurrent),
+                            TransactionPolicy::Passive,
+                            None,
+                            WriteEffects::default(),
+                        )
+                        .await?
+                        .release();
+                }
+                Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
+                Err(err) => return Err(err),
+            }
+            if base.is_some() || tip.transition_count != 1 {
+                return Err(Error::NotPorted("missing noncurrent activity start"));
+            }
+            let mut state = MutableState::new(
+                shard.clone(),
+                (self.settings)(&key.namespace_id),
+                ns,
+                &key.workflow_id,
+                &key.run_id,
+                shard.now(),
+            );
+            state.import_standalone(snapshot, Import::Create)?;
+            state.update_state_status(
+                WorkflowExecutionState::Zombie,
+                WorkflowExecutionStatus::Running,
+            )?;
+            let mut lease = self.cache.acquire(key, archetype(), Priority::High).await?;
+            lease.install(state)?;
+            let write = Write::Create {
+                mode: CreateWorkflowMode::BypassCurrent,
+                previous_run_id: String::new(),
+                previous_last_write_version: 0,
+                check_run_already_exists: true,
+            };
+            return lease
+                .persist(
+                    shard.as_ref(),
+                    write,
+                    TransactionPolicy::Passive,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?
+                .release();
+        }
+        if incoming != ns.failover_version()
+            || base.is_some()
+            || tip.transition_count != 1
+            || !old.is_running()
+            || shard.cluster_name_for_failover_version(true, version)
+                != shard.current_cluster_name()
+        {
+            return Err(Error::NotPorted("unsupported activity run replacement"));
+        }
+        let mut state = MutableState::new(
+            shard.clone(),
+            (self.settings)(&key.namespace_id),
+            ns,
+            &key.workflow_id,
+            &key.run_id,
+            shard.now(),
+        );
+        state.import_standalone(snapshot, Import::Create)?;
+        let mut next = self.cache.acquire(key, archetype(), Priority::High).await?;
+        next.install(state)?;
+        old.terminate_standalone_conflict(version)?;
+        current
+            .persist(
+                shard.as_ref(),
+                Write::ReplaceWithReplica(Box::new(next)),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 
     pub(crate) async fn start_standalone(
