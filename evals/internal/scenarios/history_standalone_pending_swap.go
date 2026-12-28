@@ -71,7 +71,17 @@ WHEN (NEW.workflow_id LIKE 'pending-swap-%' AND NEW.chasm_path=convert_to('LastA
 			return err
 		}
 		from := original
-		for _, to := range []string{original, cluster.Go, original} {
+		replacements := []string{original, cluster.Go, original}
+		if os.Getenv("MATCHING_CROSS_ONLY") == "true" {
+			if name != "history_standalone_lost_ack" || os.Getenv("MATCHING_DRAIN") != "spaced" {
+				return fmt.Errorf("cross-only requires spaced lost-ack polling")
+			}
+			replacements = []string{cluster.Go}
+			if original == cluster.Go {
+				replacements[0] = cluster.Rust
+			}
+		}
+		for _, to := range replacements {
 			if err := pendingSwapCase(ctx, env, api, from, to, name); err != nil {
 				return fmt.Errorf("pending %s -> %s: %w", from, to, err)
 			}

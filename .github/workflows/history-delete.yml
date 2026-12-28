@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      matching_cross_only:
+        type: boolean
+        default: false
       matching_drain:
         type: string
         default: ''
@@ -60,7 +63,9 @@ jobs:
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
-      MATCHING_DRAIN: ${{ inputs.matching_drain }}
+      MATCHING_CROSS_ONLY: ${{ inputs.matching_cross_only }}
+      # Both spaced fixtures use identical polls and SQL assertions.
+      MATCHING_DRAIN: ${{ inputs.matching_drain == 'spaced-default' && 'spaced' || inputs.matching_drain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -80,8 +85,11 @@ jobs:
         run: |
           test "$EVALS_SCENARIO" = history_standalone_lost_ack
           test -z "$(gofmt -l evals/internal/scenarios/history_standalone_{lost_ack,pending_swap}.go)"
-          if [[ "$MATCHING_DRAIN" == spaced ]]; then
+          if [[ "${{ inputs.matching_drain == 'spaced' }}" == true ]]; then
             printf '\nmatching.numTaskqueueReadPartitions:\n  - value: 1\nmatching.numTaskqueueWritePartitions:\n  - value: 1\n' >> evals/config/matrix.yaml
+          elif [[ "$MATCHING_DRAIN" == spaced ]]; then
+            test "$DYNAMIC_CONFIG" = config/matrix.yaml
+            if grep -iE 'matching\.numTaskqueue(Read|Write)Partitions' evals/config/matrix.yaml; then exit 1; fi
           fi
       - name: Gate standalone transfers at Matching
         if: inputs.scenario == 'history_standalone_unsent_swap' || inputs.scenario == 'history_standalone_lost_ack' || inputs.scenario == 'history_standalone_lost_ack_partitions' || inputs.scenario == 'history_standalone_lost_ack_cancel'
@@ -172,6 +180,13 @@ jobs:
             history_eager_owner|history_eager_heartbeat_cancel|history_eager_heartbeat_retry) ;;
             *) exit 1 ;;
           esac
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
       - name: Go History
         if: env.RETEST != 'true' && !inputs.eager_rust_restart_only
         working-directory: evals
@@ -183,13 +198,6 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo build --locked -p temporal-server
       - name: Check Rust heartbeat capture and bounded result labels
         if: inputs.scenario == 'history_heartbeat_dispatch'
         working-directory: rust
@@ -236,6 +244,20 @@ jobs:
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
             test "$(grep -Fxc "Nexus terminate ${pair%:*}->${pair#*:} $expected" "$trace")" = 1
             test "$(grep -Fxc "Nexus delete ${pair%:*}->${pair#*:} closed=removed running=removed repeat=NotFound" "$trace")" = 1
+          done
+      - name: Verify only the two missing default-spaced directions ran
+        if: inputs.matching_cross_only
+        run: |
+          test "$EVALS_SCENARIO" = history_standalone_lost_ack
+          test '${{ inputs.matching_drain == 'spaced-default' }}' = true
+          for side in go rust; do
+            to=go
+            if [[ "$side" == go ]]; then to=rust; fi
+            trace="results/$side.trace"
+            test "$(grep -c '^pending ' "$trace")" = 1
+            grep -E "^pending $side->$to run=.* starts=1 completions=1 duplicate=false result=verified$" "$trace"
+            grep -E '^physical .* phase=started rows=1$' "$trace"
+            grep -E '^physical .* phase=final rows=0$' "$trace"
           done
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
