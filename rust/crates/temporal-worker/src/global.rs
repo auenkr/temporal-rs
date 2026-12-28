@@ -42,6 +42,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    restore: Option<Arc<dyn crate::restore_namespace::RestoreActivities>>,
     deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
@@ -52,6 +53,14 @@ fn check_namespace(name: &str) -> Result<(), String> {
         return Err("global worker requires a dedicated evals- namespace".into());
     }
     Ok(())
+}
+
+fn check_restore_namespace(name: &str) -> Result<(), String> {
+    check_namespace(name)?;
+    match name.strip_prefix("evals-restore-") {
+        Some(id) if !id.trim().is_empty() => Ok(()),
+        _ => Err("restore requires a dedicated evals-restore- namespace".into()),
+    }
 }
 
 impl Global {
@@ -71,10 +80,21 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            restore: None,
             deletion: None,
             scanner: None,
             history_scan: None,
         })
+    }
+
+    /// Never attach a restore implementation to an ordinary global worker.
+    pub fn with_restore(
+        mut self,
+        activities: Arc<dyn crate::restore_namespace::RestoreActivities>,
+    ) -> Result<Self, String> {
+        check_restore_namespace(&self.namespace)?;
+        self.restore = Some(activities);
+        Ok(self)
     }
 
     pub fn with_deletion_metadata(
@@ -110,6 +130,9 @@ impl Global {
 
     fn queues(&self, parent_enabled: bool) -> Vec<(&'static str, Registry)> {
         let mut default = Registry::new();
+        if let Some(activities) = &self.restore {
+            crate::restore_namespace::register(&mut default, activities.clone());
+        }
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
         if let Some(activities) = &self.deletion {
@@ -294,6 +317,19 @@ impl NamespaceRuntime for Global {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_requires_a_dedicated_namespace() {
+        for name in [
+            "temporal-system",
+            "evals-other",
+            "evals-restore-",
+            "evals-restore- ",
+        ] {
+            assert!(super::check_restore_namespace(name).is_err());
+        }
+        assert!(super::check_restore_namespace("evals-restore-test").is_ok());
+    }
+
     #[test]
     fn shared_namespaces_are_not_enabled() {
         for name in [
