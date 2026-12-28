@@ -148,7 +148,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: namespace-smoke-${{ github.ref }}-${{ inputs.fixture || 'standalone' }}${{ inputs.history_case == 'activity_stamp' && '-stamp' || '' }}
+  group: namespace-smoke-${{ github.ref }}-${{ inputs.fixture || 'standalone' }}${{ inputs.history_case == 'activity_stamp' && '-stamp' || '' }}${{ startsWith(inputs.history_case, 'activity_failback_clock_') && inputs.history_case || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
