@@ -96,6 +96,15 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == history_eager_lost_combined ]]; then
+  run_candidate rust_history history
+  for label in baseline rust_history; do
+    jq -e '.status == "passed" and
+      (.scenarios | map(.name)) == ["history_eager_lost", "history_eager_lost_swap", "history_eager_lost_cancel"] and
+      all(.scenarios[]; .status == "passed" and (.latencies_ms | length) == 1)' "$RESULTS/$label.json"
+  done
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel || ${EVALS_SCENARIO:-} == history_eager_cancel || ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending || ${EVALS_SCENARIO:-} == nexus_cancel_swap ]]; then
   run_candidate rust_history history
   for label in baseline rust_history; do

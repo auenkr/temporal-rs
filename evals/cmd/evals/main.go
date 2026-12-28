@@ -341,6 +341,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_lost" || focus == "history_eager_lost_swap" || focus == "history_eager_lost_cancel" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerLost(focus, impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_lost_combined" {
+		selected = []scenarios.Scenario{
+			scenarios.HistoryEagerLost("history_eager_lost", impl["history"]),
+			scenarios.HistoryEagerLost("history_eager_lost_swap", impl["history"]),
+			scenarios.HistoryEagerLost("history_eager_lost_cancel", impl["history"]),
+		}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
 	}
