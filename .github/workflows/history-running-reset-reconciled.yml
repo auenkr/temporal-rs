@@ -1,0 +1,12 @@
+name: History running reset reconciled
+on:
+  push:
+    branches: [t3/history-running-reset-reconciled]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      running_reset: true
