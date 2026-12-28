@@ -32,15 +32,20 @@ import (
 func HistoryEagerLost(name, initial string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		owner := initial
-		for _, attempts := range []int32{2, 1} {
+		cancelRetry := name == "history_eager_lost_cancel"
+		policies := []int32{2, 1}
+		if cancelRetry {
+			policies = []int32{2}
+		}
+		for _, attempts := range policies {
 			next := owner
-			if name == "history_eager_lost_swap" {
+			if name == "history_eager_lost_swap" || cancelRetry {
 				next = cluster.Rust
 				if owner == cluster.Rust {
 					next = cluster.Go
 				}
 			}
-			if err := lostEagerGrant(ctx, env, attempts, owner, next); err != nil {
+			if err := lostEagerGrant(ctx, env, attempts, owner, next, cancelRetry); err != nil {
 				return fmt.Errorf("lost eager grant %s->%s maximum=%d: %w", owner, next, attempts, err)
 			}
 			owner = next
@@ -49,12 +54,15 @@ func HistoryEagerLost(name, initial string) Scenario {
 	}}
 }
 
-func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement string) error {
+func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement string, cancelRetry bool) error {
 	timeout := 6 * time.Second
 	if owner != replacement {
 		timeout = 25 * time.Second
 	}
-	const delay = 3 * time.Second
+	delay := 3 * time.Second
+	if cancelRetry {
+		delay = 10 * time.Second
+	}
 	id := uuid.NewString()
 	workflow := resetWorkflow{env: env, id: id, queue: "lost-wf-" + id}
 	activityQueue := &queue.TaskQueue{Name: "lost-act-" + id, Kind: enums.TASK_QUEUE_KIND_NORMAL}
@@ -232,6 +240,35 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err := noBacklog(); err != nil {
 			return err
 		}
+	}
+	if cancelRetry {
+		if err := workflow.signal(ctx, run.GetRunID(), "cancel-retry"); err != nil {
+			return err
+		}
+		cancelTask, err := workflow.poll(ctx, run.GetRunID())
+		if err != nil || cancelTask.GetStartedEventId() != 8 {
+			return fmt.Errorf("cancel workflow task: %v", err)
+		}
+		response, err := api.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace, Identity: "cancel-worker", TaskToken: cancelTask.TaskToken,
+			Commands: []*command.Command{{
+				CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+				Attributes:  &command.Command_RequestCancelActivityTaskCommandAttributes{RequestCancelActivityTaskCommandAttributes: &command.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: 5}},
+			}},
+		})
+		if err != nil || response == nil || len(response.ActivityTasks) != 0 {
+			return fmt.Errorf("cancel retry grants=%d: %v", len(response.GetActivityTasks()), err)
+		}
+		if err := replay("canceled", 13, 0); err != nil {
+			return err
+		}
+		if err := noBacklog(); err != nil {
+			return err
+		}
+		if !time.Now().Before(retryAt) {
+			return fmt.Errorf("cancellation missed retry deadline %v", retryAt)
+		}
+	} else if attempts == 2 {
 		if err := wantStoredTask(ctx, activityQueue.Name); err != nil {
 			return err
 		}
@@ -253,8 +290,10 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("duplicate recovery: %v", err)
 		}
 	}
-	if err := replay("resolved", 9, 0); err != nil {
-		return err
+	if !cancelRetry {
+		if err := replay("resolved", 9, 0); err != nil {
+			return err
+		}
 	}
 	quiet, cancel := context.WithTimeout(ctx, timeout+24*time.Second)
 	timer := time.AfterFunc(timeout+time.Second, cancel)
@@ -267,10 +306,43 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	if info, err := read(); err != nil || info != nil {
 		return fmt.Errorf("pending after resolution attempt=%d: %v", info.GetAttempt(), err)
 	}
+	if cancelRetry {
+		if time.Now().Before(retryAt.Add(7 * time.Second)) {
+			return fmt.Errorf("negative poll ended too early for %v", retryAt)
+		}
+		if err := noBacklog(); err != nil {
+			return err
+		}
+		if err := replay("past-retry", 13, 0); err != nil {
+			return err
+		}
+	}
 	if err := workflow.completeTask(ctx, run.GetRunID(), true); err != nil {
 		return err
 	}
 	events, err := workflow.history(ctx, run.GetRunID())
+	if cancelRetry {
+		if err != nil || len(events) != 15 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != id || events[5].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "cancel-retry" || events[8].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 8 || events[11].GetWorkflowTaskScheduledEventAttributes() == nil || events[14].GetWorkflowExecutionCompletedEventAttributes() == nil {
+			return fmt.Errorf("unexpected canceled history length=%d: %v", len(events), err)
+		}
+		requested := &historypb.ActivityTaskCancelRequestedEventAttributes{ScheduledEventId: 5, WorkflowTaskCompletedEventId: 9}
+		canceled := &historypb.ActivityTaskCanceledEventAttributes{ScheduledEventId: 5, LatestCancelRequestedEventId: 10, Identity: "cancel-worker", Details: payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")}
+		if !proto.Equal(events[9].GetActivityTaskCancelRequestedEventAttributes(), requested) || !proto.Equal(events[10].GetActivityTaskCanceledEventAttributes(), canceled) || !events[10].EventTime.AsTime().Before(retryAt) {
+			return fmt.Errorf("unexpected cancellation %v %v", events[9], events[10])
+		}
+		for _, event := range events {
+			switch event.EventType {
+			case enums.EVENT_TYPE_ACTIVITY_TASK_STARTED, enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enums.EVENT_TYPE_ACTIVITY_TASK_FAILED, enums.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+				return fmt.Errorf("unexpected activity event %v", event)
+			case enums.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+				if event.EventId != 11 {
+					return fmt.Errorf("extra cancellation %v", event)
+				}
+			}
+		}
+		fmt.Printf("lost eager canceled run=%s %s->%s canceled=%s retry=%s events=15 Matching=0 quiet=%s\n", run.GetRunID(), owner, replacement, events[10].EventTime.AsTime(), retryAt, timeout+time.Second)
+		return nil
+	}
 	if err != nil || len(events) != 11 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != id || events[7].GetWorkflowTaskScheduledEventAttributes() == nil || events[10].GetWorkflowExecutionCompletedEventAttributes() == nil {
 		return fmt.Errorf("unexpected history length=%d: %v", len(events), err)
 	}

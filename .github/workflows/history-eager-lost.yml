@@ -5,6 +5,9 @@ on:
     paths: ['evals/**', 'rust/**', '.github/workflows/history-eager-lost.yml']
   workflow_dispatch:
     inputs:
+      cancel_before_retry:
+        type: boolean
+        default: false
       swap:
         type: boolean
         default: false
@@ -15,7 +18,7 @@ jobs:
   paired:
     uses: ./.github/workflows/evals.yml
     with:
-      scenario: ${{ inputs.swap && 'history_eager_lost_swap' || 'history_eager_lost' }}
+      scenario: ${{ inputs.cancel_before_retry && 'history_eager_lost_cancel' || inputs.swap && 'history_eager_lost_swap' || 'history_eager_lost' }}
       frontend: go
       history: rust
       matching: go
