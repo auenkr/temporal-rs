@@ -8,3 +8,7 @@ After replacing History, three public Describe calls used independent request co
 - Go→Rust, job `161317105266`: survivor 2 then 1 at 55.71 and 56.23 ms.
 
 Order is not contractual. These are single observations including mutation acknowledgment, not a performance comparison. This checks client-visible cancellation isolation, not internal subscriber counts, leak freedom or an RPC surviving owner replacement.
+
+## Integrated verification
+
+[Actions 52342008897](https://github.com/auenkr/temporal-rs/actions/runs/52342008897) passed at 1c230a06e. Both mixed-owner jobs (161887490089 and 161887490573) observed all three calls pending, only waiter 0 canceled, and both survivors pending a second later. One replay woke both with equal responses at count 8 and transition 2:7. The record moved from 7 to 8 with unchanged payload and child rows. The existing cancel_backoff selector runs this comparison.
