@@ -1,0 +1,7 @@
+# History HANDOFF integration patch
+
+On the published `wip/m2-retry-twenty` base `666fac346a32952c7aa26e4553443c2d8d32107a`, pick only `b308423c2ca82e6b7b78775f0fad9716b3b0dd5b` if the consolidated probes are absent. M2 owns integration. Skip the original `d8558c228` and its component patches. Native stream provenance and supplemental validators remain independent.
+
+Git comparison of the 19 evaluation and workflow paths against `d8558c228` found only the two child fixture additions from M2. `historyVerifyChild` delegates to `historyChildFixture`. HANDOFF retains its listener recorder. Other scenarios install their stdout encoder before the optional race, followed by the existing record-child retry path. Keep `recordChildCloseRace` as the scenario entry point. Preserve both validity fixtures, the health assertions, legacy DLQ isolation and Nexus checks. The strict checker and workflow match the frozen versions byte for byte.
+
+No CI was requested on this isolated patch. On the chosen integrated SHA check for existing successful runs first, verify the child-close race and paired HANDOFF, and join only same-revision HANDOFF, PEERS and SYNC inputs. Frozen checker run `52189118720` (artifact `18008016384`) on `04467fbd5` recorded 70 paired successes, two rejection-only methods and seven unobserved methods. Keep its eight unmatched PEERS rows and supplemental evidence separate. Those results do not establish coverage on the new revision.
