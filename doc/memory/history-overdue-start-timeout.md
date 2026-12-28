@@ -18,3 +18,18 @@ At least five seconds past deadline and before promotion, both cells still repor
 [Actions 52240645343](https://github.com/auenkr/temporal-rs/actions/runs/52240645343) passed all four comparisons at `1aa7ec274` atop `0ebb8cf3c`. The integration retained the existing reconnect and divergence SQL checks and included the database record version for overdue reads. The temporary matrix ran both timings before restoring the original overdue caller.
 
 Before-deadline promotion passed Go job 161549080280 and Rust job 161549080722. Overdue promotion passed Go job 161549080718 and Rust job 161549080699. All four logged failover version 2, transition count 2 and MaximumAttemptsReached. Both overdue jobs confirmed a single stable outcome after 12 seconds. The original owner was Go in all cases. The same single-attempt and bounded observation limits apply.
+
+## M2 queue for cold standby heartbeat renewals
+
+After passive heartbeat wake renewal `a719fb6f2` and the repeated-renewal
+fixture `0d8b67a3a` through `2bb913bf4`, queue `t3/history-cold-renewals`
+fixture `991b130e8` then evidence `1e80d8d59` once. This last range has no
+production changes. Reconcile the promotion fixture, namespace workflow and
+History isolation condition in global_restore.go with the validity swap
+selectors. Preserve the warm 30s control and separate cold 55s window.
+
+[Source Actions 52146191905](https://github.com/auenkr/temporal-rs/actions/runs/52146191905)
+passed Go and Rust warm controls and same-binary cold restarts. Checkpoint
+two survived both superseded deadlines. The final heartbeat timeout produced
+one outcome at version 2/count 4, stable for 12 seconds. This does not establish
+stale timer dequeue or cross-binary restart. Combined verification is pending.
