@@ -13,6 +13,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -86,14 +87,15 @@ func TestHistoryWorkerState(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	key := uuid.NewString()
-	beat := func(owner string) {
+	beat := func(owner, key string) {
 		t.Helper()
 		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		must(err)
 		defer conn.Close()
 		var target peer.Peer
 		reply, err := worker.NewWorkerServiceClient(conn).RecordHeartbeat(ctx, &worker.RecordHeartbeatRequest{
-			NamespaceId: id, WorkerGroupingKey: key, FrontendRequest: &wf.RecordWorkerHeartbeatRequest{Namespace: ns},
+			NamespaceId: id, WorkerGroupingKey: key,
+			FrontendRequest: &wf.RecordWorkerHeartbeatRequest{Namespace: ns, ResourceId: key, WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{WorkerInstanceKey: owner}}},
 		}, grpc.Peer(&target))
 		must(err)
 		if reply.GetFrontendResponse() == nil || target.Addr.String() != "127.0.0.1:7234" {
@@ -105,7 +107,7 @@ func TestHistoryWorkerState(t *testing.T) {
 		run string
 		due time.Time
 	}
-	read := func() lease {
+	read := func(key string) lease {
 		t.Helper()
 		query := fmt.Sprintf(`SELECT encode(c.run_id,'hex'), encode(n.metadata,'hex'), encode(n.data,'hex'), c.state, c.status
 FROM current_chasm_executions c JOIN chasm_node_maps n USING (shard_id,namespace_id,run_id)
@@ -145,30 +147,39 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 		}
 		return state
 	}
-	beat(first)
-	before := read()
+	beat(first, key)
+	before := read(key)
 	t.Logf("initial %+v", before)
 	if left := time.Until(before.due); left < 25*time.Second || left > 36*time.Second {
 		t.Fatal(left)
 	}
+	other := uuid.NewString()
+	beat(first, other)
+	independent := read(other)
+	if independent.run == before.run || independent.due.IsZero() {
+		t.Fatal("second group did not create a separate lease")
+	}
 	must(c.SwapHistory(ctx, second))
 	verify(second)
-	if read() != before {
+	if read(key) != before {
 		t.Fatal("lease changed across restart")
 	}
 	time.Sleep(4 * time.Second)
-	beat(second)
-	renewed := read()
+	beat(second, key)
+	renewed := read(key)
+	if read(other) != independent {
+		t.Fatal("renewal affected the other group")
+	}
 	t.Logf("renewed %+v", renewed)
 	if renewed.run != before.run || !renewed.due.After(before.due) || !time.Now().Before(before.due) {
 		t.Fatal("renewal did not replace the live deadline")
 	}
 	time.Sleep(time.Until(before.due.Add(2 * time.Second)))
-	if read() != renewed {
+	if read(key) != renewed {
 		t.Fatal("stale timer mutated renewed lease")
 	}
 	for {
-		current := read()
+		current := read(key)
 		if current.run != renewed.run || time.Now().After(renewed.due.Add(30*time.Second)) {
 			t.Fatal("lease did not expire in place")
 		}
@@ -181,8 +192,8 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 		must(ctx.Err())
 		time.Sleep(300 * time.Millisecond)
 	}
-	beat(second)
-	reused := read()
+	beat(second, key)
+	reused := read(key)
 	if reused.run == renewed.run || !reused.due.After(time.Now()) {
 		t.Fatal("closed run reused")
 	}

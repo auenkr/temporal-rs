@@ -110,7 +110,11 @@ impl WorkflowApi {
         let retention = if configured <= Duration::ZERO {
             ns.retention()
         } else if ns.is_global() {
-            configured.max(keys::NAMESPACE_MIN_RETENTION_GLOBAL.get(&self.dynamic).get())
+            configured.max(
+                keys::NAMESPACE_MIN_RETENTION_GLOBAL
+                    .get(&self.dynamic)
+                    .get(),
+            )
         } else {
             configured.max(keys::NAMESPACE_MIN_RETENTION_LOCAL.get(&self.dynamic).get())
         };
