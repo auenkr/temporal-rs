@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_timeout_blocker:
+        type: boolean
+        default: false
       scenario:
         type: string
       frontend:
@@ -18,6 +21,10 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      scheduler_timeout_blocker:
+        description: Exercise a natural run timeout in scheduler_to_workflow_drain
+        type: boolean
+        default: false
       history_trace:
         description: Trace stable Go peer calls in all with only History swapped
         type: boolean
@@ -180,6 +187,7 @@ jobs:
           --health-timeout 5s
           --health-retries 40
     env:
+      SCHEDULER_TIMEOUT_BLOCKER: ${{ inputs.scheduler_timeout_blocker }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1

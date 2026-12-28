@@ -43,7 +43,12 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 	var expected *schedulespb.StartScheduleArgs
 	var closed *schedulerpb.SchedulerState
 	if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
-		w, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: blocker, TaskQueue: blocker, WorkflowRunTimeout: time.Hour}, "waiting")
+		options := client.StartWorkflowOptions{ID: blocker, TaskQueue: blocker, WorkflowRunTimeout: time.Hour}
+		if outcome == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT {
+			options.WorkflowRunTimeout = drainRunTimeout
+			options.WorkflowExecutionTimeout = time.Hour
+		}
+		w, err := env.Client.ExecuteWorkflow(ctx, options, "waiting")
 		if err != nil {
 			return err
 		}

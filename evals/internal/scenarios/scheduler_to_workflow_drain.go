@@ -21,6 +21,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const drainRunTimeout = 60 * time.Second
+
 func SchedulerToWorkflowDrain(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_to_workflow_drain")
 }
@@ -90,6 +92,8 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}
 	blocker := resetWorkflow{env: env, id: block.WorkflowId, queue: block.WorkflowId}
 	var failure *failurepb.Failure
+	var deadline time.Time
+	deliveryWait := 30 * time.Second
 	switch outcome {
 	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
 		details, err := converter.GetDefaultDataConverter().ToPayloads("canceled blocker", block.RunId)
@@ -105,6 +109,20 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		}); err != nil {
 			return fmt.Errorf("cancel blocker: %w", err)
 		}
+	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
+		start, err := env.Client.GetWorkflowHistory(ctx, block.WorkflowId, block.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+		attrs := start.GetWorkflowExecutionStartedEventAttributes()
+		if err != nil || attrs.GetWorkflowRunTimeout().AsDuration() != drainRunTimeout || attrs.GetWorkflowExecutionTimeout().AsDuration() != time.Hour || attrs.GetRetryPolicy() != nil {
+			return fmt.Errorf("unexpected blocker timeout policy: %v", err)
+		}
+		deadline = start.GetEventTime().AsTime().Add(drainRunTimeout)
+		cb, err := drainCallback(ctx, ns, w)
+		if err != nil || cb.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY || cb.GetAttempt() != 0 || !time.Now().Before(deadline) {
+			return fmt.Errorf("replacement missed standby blocker before deadline: %v", err)
+		}
+		deliveryWait += time.Until(deadline)
+		failure = &failurepb.Failure{Message: "operation exceeded internal timeout", FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{}}}
+		fmt.Printf("reverse timeout standby run=%s deadline=%s\n", block.RunId, deadline.UTC().Format(time.RFC3339Nano))
 	case enumspb.WORKFLOW_EXECUTION_STATUS_FAILED:
 		failure = &failurepb.Failure{Message: "failed blocker " + block.RunId, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "DrainBlocker", NonRetryable: true}}}
 		if err := blocker.sendCommands(ctx, block.RunId, &commandpb.Command{
@@ -122,7 +140,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	default:
 		return fmt.Errorf("unexpected blocker outcome %s", outcome)
 	}
-	if err := eventually(ctx, 30*time.Second, func() error {
+	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)
 		if err != nil || cb.GetLastAttemptCompleteTime() == nil {
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
@@ -137,6 +155,11 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
 	}
 	switch outcome {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
+		timed := closeEvent.GetWorkflowExecutionTimedOutEventAttributes()
+		if timed == nil || timed.GetRetryState() != enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET || timed.GetNewExecutionRunId() != "" || closeEvent.EventTime.AsTime().Before(deadline.Add(-time.Millisecond)) {
+			return fmt.Errorf("unexpected blocker timeout: %v", closeEvent)
+		}
 	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED:
 		canceled := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
 		if canceled == nil || !proto.Equal(canceled.Details, failure.GetCanceledFailureInfo().Details) {
