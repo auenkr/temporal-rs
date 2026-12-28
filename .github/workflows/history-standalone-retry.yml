@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      cancel_return:
+        type: boolean
+        default: false
       timeout_started_return:
         type: boolean
         default: false
@@ -30,7 +33,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: ${{ fromJSON(inputs.timeout_retries && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON(inputs.timeout_retries && '["none"]' || '["cancel","exhaust"]') }}
+        outcome: ${{ fromJSON(inputs.timeout_retries && '["none"]' || inputs.cancel_return && '["cancel"]' || '["cancel","exhaust"]') }}
         kind: ${{ fromJSON(inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -56,6 +59,7 @@ jobs:
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       RETRY_RESTART: ${{ !inputs.timeout_retries && matrix.restart || '' }}
       RETRY_OUTCOME: ${{ !inputs.timeout_retries && matrix.outcome || '' }}
+      RETRY_CANCEL_RETURN: ${{ inputs.cancel_return }}
       TIMEOUT_KIND: ${{ matrix.kind }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
       TIMEOUT_ROUNDTRIP: ${{ inputs.timeout_roundtrip }}
@@ -110,6 +114,10 @@ jobs:
             exhaust) grep -Eq '^retry [0-9a-f-]+ started=.* stamp=2 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace ;;
             *) exit 1 ;;
           esac
+      - if: inputs.cancel_return
+        run: |
+          test "$RETRY_OUTCOME" = cancel
+          test "$(grep -Fxc "cancel-return=$RESTORE_RUST_PEERS->$RETRY_RESTART->$RESTORE_RUST_PEERS persisted=unchanged replay=stable delivery=0" results/retry.trace)" = 1
       - if: inputs.timeout_retries && !inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1

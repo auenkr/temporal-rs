@@ -1,0 +1,12 @@
+name: Standalone return after backoff cancellation
+on:
+  push:
+    branches: [t3/history-standalone-cancel-return]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      cancel_return: true
