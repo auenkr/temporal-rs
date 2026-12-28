@@ -61,7 +61,7 @@ pub fn register_with_drainage(
     settings: DrainageSettings,
 ) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
-        version::run(ctx, input, version, settings)
+        version::run(ctx, input, version, settings, false)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
         run(ctx, input, version, settings.signal_demotion)
@@ -377,4 +377,19 @@ fn workflow_version(ctx: &Context, get: fn() -> i64) -> i64 {
     } else {
         0
     }
+}
+
+/// Private registry for version histories, including the legacy parent-start activity.
+/// Replay and task comparison only. No activity handlers or polling are installed.
+pub fn version_replay_registry(version: fn() -> i64) -> Registry {
+    let mut registry = Registry::new();
+    let settings = DrainageSettings {
+        signal_demotion: false,
+        grace_ns: || 180_000_000_000,
+        refresh_ns: || 300_000_000_000,
+    };
+    registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
+        version::run(ctx, input, version, settings, true)
+    });
+    registry
 }

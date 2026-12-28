@@ -1,0 +1,56 @@
+name: Offline deployment version commands
+on:
+  push:
+    branches: [wip/m6-deployment-version]
+    paths-ignore: ['doc/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture Go commands against a mock WorkflowService and replay synthetic histories
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export DEPLOY_DIR="$RUNNER_TEMP/deployment"
+          mkdir "$DEPLOY_DIR"
+          echo "DEPLOY_DIR=$DEPLOY_DIR" >> "$GITHUB_ENV"
+          gofmt evals/scripts/deployment-version.go.inc > "$DEPLOY_DIR/deployment-version.go.inc"
+          cp "$DEPLOY_DIR/deployment-version.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestVersionCommands$' ./service/worker/workerdeployment
+      - name: Rust command comparison and cold replay
+        if: always()
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_version.rs crates/temporal-worker/src/deployment/workflow{,/version}.rs
+          git diff -- crates > "$DEPLOY_DIR/format.patch"
+          cp crates/temporal-worker/tests/{fixtures/,}deployment_version.rs
+          # Expose the real pre-send reservation step only inside this disposable checkout.
+          sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
+          sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
+          cargo test --locked -p temporal-worker --test deployment_version -- --ignored --nocapture --test-threads=1
+      - name: Workflow runtime regression tests and lint
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-workflow --lib
+          cargo clippy --locked -p temporal-worker --lib --test deployment_version -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: deployment-version-mock
+          path: ${{ runner.temp }}/deployment

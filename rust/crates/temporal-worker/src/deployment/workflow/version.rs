@@ -228,6 +228,7 @@ pub(super) async fn run(
     input: Option<Payloads>,
     get: fn() -> i64,
     settings: DrainageSettings,
+    legacy_start: bool,
 ) -> WorkflowResult {
     let mut args: WorkerDeploymentVersionWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
@@ -236,7 +237,8 @@ pub(super) async fn run(
     if data.version.is_none() {
         return Err(Error::application("version cannot be nil on start", "", false).into());
     }
-    if version < 2 && !data.started_deployment_workflow {
+    let needs_parent = version < 2 && !data.started_deployment_workflow;
+    if needs_parent && !legacy_start {
         return Err(unsupported("legacy deployment startup").into());
     }
     if version < 2 && (data.compute_config.is_some() || lifecycle::draining(&data)) {
@@ -259,6 +261,9 @@ pub(super) async fn run(
         lifecycle::refresh(&ctx, &handle, settings);
     }
     handlers(&ctx, &handle).await;
+    if needs_parent {
+        start_parent(&ctx, &handle).await?;
+    }
     compute::bootstrap(&ctx, &handle);
     let gate = ctx.get_version("wait-for-pending-propagations", -1, 1);
     let force = ctx.signal_channel("force-continue-as-new", decode::<ForceCanVersionSignalArgs>);
@@ -527,4 +532,19 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
         },
     )
     .await;
+}
+
+// Go records a random request ID once so retries and replay keep the same identity.
+async fn start_parent(ctx: &Context, handle: &Handle) -> Result<(), Error> {
+    use temporal_proto::temporal::server::api::deployment::v1::StartWorkerDeploymentRequest;
+
+    let recorded = ctx.side_effect(|| value::single(value::json(&uuid::Uuid::new_v4().to_string())));
+    let request_id = value::from_json(value::first(Some(&recorded)))
+        .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+    let deployment_name = state(handle).data.version.as_ref().unwrap().deployment_name.clone();
+    let request = StartWorkerDeploymentRequest { deployment_name, request_id };
+    ctx.execute_activity(creation::activity_options(5), "StartWorkerDeploymentWorkflow", [value::message(&request)])
+        .get().await?;
+    state(handle).data.started_deployment_workflow = true;
+    Ok(())
 }
