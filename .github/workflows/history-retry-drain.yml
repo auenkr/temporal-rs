@@ -1,7 +1,7 @@
 name: Reverse drain overdue callback recovery
 on:
   push:
-    branches: [wip/m2-scheduler-heartbeat-comparison]
+    branches: [wip/m5-scheduler-rust-matching]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-retry-drain.yml']
 permissions:
   contents: read
@@ -15,5 +15,6 @@ jobs:
       scheduler_backoff_handback: true
       scheduler_backoff_overdue: true
       scheduler_long_outage: true
+      scheduler_matching_pair: true
       scheduler_retry_blocker: true
       iterations: '1'
