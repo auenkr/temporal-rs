@@ -1,0 +1,12 @@
+name: Termination during pending standalone reset
+on:
+  push:
+    branches: [t3/history-running-reset-terminate]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      terminate_pending_reset: true
