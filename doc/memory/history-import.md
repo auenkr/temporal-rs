@@ -612,3 +612,35 @@ natural rollback checks from `52127892196`. Preserve both workflow steps,
 the natural disconnect marker and both cold node checks. Append both evidence
 sections when resolving the documentation conflict. The separate runs do not
 establish combined verification or simultaneous multi-host writes.
+
+## Two callers committing the same final token
+
+M2 delta on preserved `b601dc86d` is `f33043dae` (fixture and workflow)
+then `f7e1c24ea47820aa6a788b87b8dd4811559c3b27` (Rust ownership fix).
+[Baseline 52125803327](https://github.com/auenkr/temporal-rs/actions/runs/52125803327)
+passed both Go-first jobs at Go pin `6f1263af4e13f70502187053004d4680d582e043`.
+Go job 161180936622 returned one OK and one AlreadyExists with `duplicate
+task, completing it`. Both Rust-first jobs returned Unavailable with `import
+run already exists` to the loser. In `lock_import` the pre-lease lookup could
+see no owner, then the target lease wait allowed another caller to commit.
+Rust now checks current ownership again under that lease before classifying
+a duplicate. This adds one current lookup for commits initially seeing no
+owner or the target itself. A different owner appearing there yields a
+retryable current-run change rather than proceeding without its lease.
+
+[Verified 52127813281](https://github.com/auenkr/temporal-rs/actions/runs/52127813281)
+passed all four directions at `f7e1c24ea`, including the older import suites.
+`CONCURRENT_IMPORT=true` sends cloned final requests over independent direct
+History connections with retries disabled. A run-specific PostgreSQL trigger
+holds the insert open for two seconds. Both gRPC OutPayload notifications,
+the transaction marker, zero replies, zero visible executions/current owners
+and four unchanged physical rows must overlap. One empty successful response
+and one exact Go duplicate are required regardless of caller order. Warm and
+cold retries must return the same duplicate. One execution owns the workflow,
+record version 2, next ID 6 and write version 1. Execution hashes and staged
+node digest remain stable across replay, with exact cold blobs `[1 3 4 5]`.
+
+Both callers use one live History process. Only after both replies and warm
+replay does the fixture kill History and start the second implementation.
+This covers overlapping client RPCs, not simultaneous entry into the server
+critical section, multi-host writers, competing run IDs or lock takeover.
