@@ -77,4 +77,10 @@ the newer timer import and fixture wiring. Used ee8288075..246a0dccf
 once, keeping the termination operator and omitting source-branch push
 triggers. The manual workflows retain warm, cold, swap and retry-limit
 coverage. The six successful comparisons in 52283153232 cover the
-source revision 2dcb16214. Combined verification remains pending.
+source revision 2dcb16214. Combined verification follows below.
+
+At b36ed88a8, Actions 52288149510 passed eight renewal comparisons and
+52288144649 passed six retry comparisons including terminal expiry in
+both swap directions. The seven conditional bootstrap jobs were skipped
+and excluded from counts. These tests cover promoted activity execution,
+not Rust-origin pending reset.
