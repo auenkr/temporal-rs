@@ -277,6 +277,53 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 			if err := watch(target, run.String()); err != nil {
 				return err
 			}
+			// The clean export restarts the same implementation. After a
+			// migration crash, return from the recovery owner to the exporter.
+			if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "scheduler_to_workflow_active" {
+				return fmt.Errorf("drain crash requires the active Actions fixture")
+			}
+			boundary := func(stage string) error {
+				if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
+					return err
+				}
+				if current, err := legacyOwner(ctx, ns, target); err != nil || current != rid {
+					return fmt.Errorf("%s first target changed %s %v", stage, current, err)
+				}
+				if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+					return fmt.Errorf("%s V1 changed %s %v", stage, current, err)
+				}
+				if source, root, err := schedulerRoot(ctx, ns, id, true); err != nil || source != old || !proto.Equal(root, closed) {
+					return fmt.Errorf("%s closed source changed %s %v", stage, source, err)
+				}
+				fmt.Printf("drain boundary stage=%s exporter=%s crash=%t legacy=%s first=%s targets=1\n", stage, owner, crash, legacy, rid)
+				return nil
+			}
+			if err := boundary("before"); err != nil {
+				return err
+			}
+			peers := env.Cluster.PIDs()
+			if err := env.Cluster.CrashService("history"); err != nil {
+				return err
+			}
+			if err := boundary("down"); err != nil {
+				return err
+			}
+			if err := env.Cluster.RecoverHistory(ctx, owner); err != nil {
+				return err
+			}
+			after := env.Cluster.PIDs()
+			for _, service := range cluster.Services {
+				if after[service] == 0 || (after[service] != peers[service]) != (service == "history") {
+					return fmt.Errorf("unexpected drain takeover %v -> %v", peers, after)
+				}
+			}
+			fmt.Printf("drain takeover exporter=%s crash=%t history=%d->%d\n", owner, crash, peers["history"], after["history"])
+			if err := boundary("recovered"); err != nil {
+				return err
+			}
+			if err := watch(target, run.String()); err != nil {
+				return err
+			}
 		}
 		if err := schedulerTargetCount(ctx, ns, id, n+1); err != nil {
 			return err

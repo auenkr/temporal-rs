@@ -39,3 +39,16 @@ All earlier export, rollback, opposite-owner recovery, input, replay and zero-ta
 Initial run `52173026585` drained Go's clean case but the final prefix query also selected its expected target executions. Use schedulerRoot with exact lookup after drain and count targets independently. No production changes, application write retries or deadline extensions. This verifies successful no-result completions, without a periodic tick or a second crash during the drain.
 
 M2 runs this watcher check only for the active seed. The real callback cases already complete their targets in `drainReverse` and return before this check. The source run above covers the isolated active scenario.
+
+## Second History replacement while target one is open
+
+`wip/m5-scheduler-second-drain-crash` extends `f63788158`. Actions `52177029922`, job `161345390118`, artifact `evals` `18004120595` passed at `ef108b2a59804d6c90e3d604826117a987bdb23f`. One iteration per exporter on pinned Go `6f1263af4e13f70502187053004d4680d582e043` and Rust History. The earlier clean callback comparison used a graceful swap. This fixture kills History after the original V1 run schedules a long poll for the first target and before completing that target. The mixed paths also retain the earlier crash after the V1 commit. The log's crash flag describes the export phase only.
+
+| History path | History PIDs | First target retained across downtime | Second target |
+| --- | --- | --- | --- |
+| Go control | 29766 → 29897 | `01a2b98a53c57f308e0c9dbd376566e6` | `01a2b98a69dc708fb89426042c8df8c0` |
+| Go → Rust → Go | 30120 → 30249 → 30388 | `162c14fb853e4af0806e3f756b10e5c2` | `01a2b98aca4c75b7a008606ebc71c50a` |
+| Rust control | 31018 → 31128 | `71102e8ffdc04ac98458b9e2e732c6be` | `40efea9afb7d4ae9a3af603a2a7b7380` |
+| Rust → Go → Rust | 31359 → 31490 → 31613 | `01a2b98b8545724fa44ca71729c44cd2` | `552841d38ed646c285882818bb67d909` |
+
+Before the drain kill, while down and after recovery, PostgreSQL showed one target, the same running first target and V1 run, and an unchanged closed CHASM root. Only History changed PID and its recovered executable was verified. Re-reading the original watcher checked the same first execution ID. Both exact runs completed in enqueue order with descending nominal timestamps and exactly two target executions. No production changes, added write retries or deadline extensions. This checks durable executions through successful completion, without asserting uninterrupted RPCs, real callback delivery or behavior after later ticks. Temporary Actions caller removed.
