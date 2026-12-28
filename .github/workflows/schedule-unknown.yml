@@ -1,0 +1,78 @@
+name: Read-only schedule unknown-state scanner
+on:
+  workflow_call:
+  push:
+    branches: [wip/m5-unknown-state]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SCAN_ORACLE: ${{ github.workspace }}/oracle.txt
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture pinned scanner request and build isolated Rust tests
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir "$RUNNER_TEMP/proof"
+          gofmt evals/scripts/schedule-unknown.go.inc > go/service/worker/scanner/scheduleinvariants/oracle_test.go
+          cp go/service/worker/scanner/scheduleinvariants/oracle_test.go "$RUNNER_TEMP/proof/"
+          cd rust
+          rustup toolchain install --no-self-update
+          src=crates/temporal-server/src/services/worker
+          rustfmt --edition 2024 "$src/unknown_state.rs"
+          cp "$src/unknown_state.rs" "$src/unknown_state/tests.rs" "$RUNNER_TEMP/proof/"
+          (cd ../go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^(TestUnknownOracle|TestListAllNamespaces_FiltersInactiveAndDeleted)$' ./service/worker/scanner/scheduleinvariants) &
+          oracle=$!
+          cargo test --locked -p temporal-server --features worker-batch --lib services::worker::unknown_state -- --nocapture
+          wait "$oracle"
+      - name: Count on disposable read-only PostgreSQL
+        env:
+          PGPASSWORD: temporal
+          PGHOST: 127.0.0.1
+          PGUSER: temporal
+        run: |
+          cp oracle.txt "$RUNNER_TEMP/proof/"
+          division=$(head -1 oracle.txt)
+          [[ "$division" =~ ^[0-9]+$ ]]
+          db=temporal_scanner_visibility_eval
+          createdb "$db"
+          psql -X -v ON_ERROR_STOP=1 -d "$db" -f go/schema/postgresql/v12/visibility/schema.sql
+          psql -X -v ON_ERROR_STOP=1 -v division="$division" -d "$db" -f evals/scripts/schedule-unknown.sql
+          psql -X -v ON_ERROR_STOP=1 -d postgres -c "ALTER DATABASE $db SET default_transaction_read_only = on"
+          test "$(psql -XAt -d "$db" -c 'show transaction_read_only')" = on
+          cd rust
+          cargo test --locked -p temporal-server --features worker-batch --lib services::worker::unknown_state::tests::read_only_count -- --ignored --exact --nocapture
+          test "$(psql -XAt -d "$db" -c 'select count(*) from executions_visibility')" = 9
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: schedule-unknown
+          path: ${{ runner.temp }}/proof

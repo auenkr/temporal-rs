@@ -2,6 +2,8 @@
 
 #[cfg(feature = "worker-batch")]
 mod scanner_target;
+#[cfg(feature = "worker-batch")]
+mod unknown_state;
 
 use std::sync::Arc;
 
@@ -176,6 +178,7 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
     } else {
         global
     };
+    let global = unknown_state::bind(shared, global).await?;
     let hostname = format!("rust-global-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(global))
 }
