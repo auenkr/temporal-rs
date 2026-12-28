@@ -37,7 +37,10 @@ struct Params {
     disable_verification: bool,
     shard_no_progress: i64,
     idle_shard_cost: i64,
-    #[serde(rename = "PerBatchGenerateRPS", serialize_with = "super::user_data::rate")]
+    #[serde(
+        rename = "PerBatchGenerateRPS",
+        serialize_with = "super::user_data::rate"
+    )]
     per_batch_generate_rps: f64,
     start_page_token: Option<String>,
 }
