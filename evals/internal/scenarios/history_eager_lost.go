@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -11,6 +12,7 @@ import (
 	command "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	queue "go.temporal.io/api/taskqueue/v1"
@@ -32,15 +34,14 @@ import (
 func HistoryEagerLost(name, initial string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		owner := initial
-		cancelRetry := name == "history_eager_lost_cancel"
-		loseCompletion := name == "history_eager_completion_loss"
+		retryOnly := name == "history_eager_lost_cancel" || name == "history_eager_completion_loss" || name == "history_eager_failure_loss"
 		policies := []int32{2, 1}
-		if cancelRetry || loseCompletion {
+		if retryOnly {
 			policies = []int32{2}
 		}
 		for _, attempts := range policies {
 			next := owner
-			if name == "history_eager_lost_swap" || cancelRetry || loseCompletion {
+			if name == "history_eager_lost_swap" || retryOnly {
 				next = cluster.Rust
 				if owner == cluster.Rust {
 					next = cluster.Go
@@ -58,12 +59,13 @@ func HistoryEagerLost(name, initial string) Scenario {
 func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement, name string) error {
 	cancelRetry := name == "history_eager_lost_cancel"
 	loseCompletion := name == "history_eager_completion_loss"
+	loseFailure := name == "history_eager_failure_loss"
 	timeout := 6 * time.Second
 	if owner != replacement {
 		timeout = 25 * time.Second
 	}
 	delay := 3 * time.Second
-	if cancelRetry {
+	if cancelRetry || loseFailure {
 		delay = 23 * time.Second
 	}
 	id := uuid.NewString()
@@ -100,9 +102,21 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	input := payloads.EncodeString(id)
 	var due time.Time
 	var onCompleted func() error
+	var onFailed func() error
 	drop := func(call context.Context, method string, request, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if err := invoke(call, method, request, reply, conn, opts...); err != nil {
 			return err
+		}
+		if failed, ok := reply.(*wf.RespondActivityTaskFailedResponse); ok && onFailed != nil {
+			if !proto.Equal(failed, &wf.RespondActivityTaskFailedResponse{}) {
+				return fmt.Errorf("unexpected failure acknowledgement: %v", failed)
+			}
+			if err := onFailed(); err != nil {
+				return err
+			}
+			onFailed = nil
+			failed.Reset()
+			return status.Error(codes.Unavailable, "eval dropped committed activity failure")
 		}
 		if completed, ok := reply.(*wf.RespondActivityTaskCompletedResponse); ok && onCompleted != nil {
 			if err := onCompleted(); err != nil {
@@ -129,7 +143,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("grant not durable started=%d attempt=%d: %v", stored.GetStartedEventId(), stored.GetAttempt(), err)
 		}
 		due = stored.StartedTime.AsTime().Add(timeout)
-		if loseCompletion {
+		if loseCompletion || loseFailure {
 			return nil
 		}
 		response.Reset()
@@ -152,7 +166,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		}},
 	}
 	response, err := api.RespondWorkflowTaskCompleted(ctx, completion)
-	if loseCompletion {
+	if loseCompletion || loseFailure {
 		if err != nil || due.IsZero() || len(response.GetActivityTasks()) != 1 {
 			return fmt.Errorf("inline activity not delivered: %v", err)
 		}
@@ -192,7 +206,12 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err != nil || len(desc.GetPendingActivities()) != pending {
 			return fmt.Errorf("replacement pending=%d want=%d: %v", len(desc.GetPendingActivities()), pending, err)
 		}
-		if pending == 1 && (desc.PendingActivities[0].ActivityId != id || desc.PendingActivities[0].Attempt != 1 || desc.PendingActivities[0].State != enums.PENDING_ACTIVITY_STATE_STARTED) {
+		if loseFailure {
+			activity := desc.PendingActivities[0]
+			if activity.ActivityId != id || activity.Attempt != 2 || activity.State != enums.PENDING_ACTIVITY_STATE_SCHEDULED || !activity.NextAttemptScheduleTime.AsTime().Equal(deadline) {
+				return fmt.Errorf("replacement did not recover scheduled retry: %v", activity)
+			}
+		} else if pending == 1 && (desc.PendingActivities[0].ActivityId != id || desc.PendingActivities[0].Attempt != 1 || desc.PendingActivities[0].State != enums.PENDING_ACTIVITY_STATE_STARTED) {
 			return fmt.Errorf("replacement did not recover running grant")
 		}
 		if recovered, err := snapshot(next, pending); err != nil || recovered != baseline {
@@ -270,7 +289,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		fmt.Printf("lost completion run=%s %s->%s dropped=1 schedule=5 start=6 completion=7 events=11 quiet=26s\n", run.GetRunID(), owner, replacement)
 		return nil
 	}
-	if owner != replacement {
+	if owner != replacement && !loseFailure {
 		baseline, err := snapshot(6, 1)
 		if err != nil || baseline == "" {
 			return fmt.Errorf("missing committed grant: %v", err)
@@ -307,6 +326,52 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	}
 	want := failure.NewTimeoutFailure("activity StartToClose timeout", enums.TIMEOUT_TYPE_START_TO_CLOSE)
 	var retryAt time.Time
+	retryBase := due
+	var rejectFailure func(string, int, int) error
+	if loseFailure {
+		want = &failurepb.Failure{Message: "retry-" + id, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "RetryableEager", Details: input}}}
+		failed := &wf.RespondActivityTaskFailedRequest{Namespace: env.Namespace, Identity: "lost-worker", TaskToken: response.ActivityTasks[0].TaskToken, Failure: want}
+		var committed string
+		onFailed = func() error {
+			info, err := read()
+			if err != nil || info.GetAttempt() != 2 || info.GetStartedEventId() != 0 || !proto.Equal(info.GetRetryLastFailure(), want) {
+				return fmt.Errorf("retry not committed before response loss: %v failure=%v", err, info.GetRetryLastFailure())
+			}
+			retryAt = info.GetScheduledTime().AsTime()
+			committed, err = snapshot(6, 1)
+			if err != nil || committed == "" || retryAt.Before(retryBase.Add(delay)) || retryAt.After(time.Now().Add(delay)) {
+				return fmt.Errorf("invalid committed retry at %v: %v", retryAt, err)
+			}
+			return nil
+		}
+		retryBase = time.Now()
+		reply, err := api.RespondActivityTaskFailed(ctx, failed)
+		if reply != nil || onFailed != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed activity failure" {
+			return fmt.Errorf("activity failure loss not observed: %v", err)
+		}
+		if err := takeover(owner, replacement, 6, 1, committed, retryAt); err != nil {
+			return err
+		}
+		rejectFailure = func(stage string, next, pending int) error {
+			before, err := snapshot(next, pending)
+			if err != nil || before == "" || (stage == "backoff" && before != committed) {
+				return fmt.Errorf("%s missing retry baseline: %v", stage, err)
+			}
+			reply, err := api.RespondActivityTaskFailed(ctx, failed)
+			missing := serviceerror.NewNotFound("invalid activityID or activity already timed out or invoking workflow is completed")
+			if reply != nil || err == nil || terminalStatus(err, missing) != nil {
+				return fmt.Errorf("%s failure replay reply=%t status=%v", stage, reply != nil, status.Convert(err).Proto())
+			}
+			if after, err := snapshot(next, pending); err != nil || before != after {
+				return fmt.Errorf("%s failure replay changed SQL: %v", stage, err)
+			}
+			fmt.Printf("lost failure run=%s stage=%s NotFound=%q SQL unchanged next=%d pending=%d\n", run.GetRunID(), stage, missing.Error(), next, pending)
+			return nil
+		}
+		if err := rejectFailure("backoff", 6, 1); err != nil {
+			return err
+		}
+	}
 	if err := eventually(ctx, timeout+14*time.Second, func() error {
 		info, err := read()
 		if err != nil {
@@ -318,12 +383,15 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if attempts != 2 || info.GetAttempt() != 2 || info.GetStartedEventId() != 0 || !proto.Equal(info.GetRetryLastFailure(), want) {
 			return fmt.Errorf("pending attempt=%d started=%d failure=%v", info.GetAttempt(), info.GetStartedEventId(), info.GetRetryLastFailure())
 		}
+		if loseFailure && !retryAt.Equal(info.GetScheduledTime().AsTime()) {
+			return fmt.Errorf("retry deadline changed after replay")
+		}
 		retryAt = info.GetScheduledTime().AsTime()
 		return nil
 	}); err != nil {
 		return err
 	}
-	if time.Now().Before(due) {
+	if !loseFailure && time.Now().Before(due) {
 		return fmt.Errorf("early timeout before %v", due)
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: activityQueue, Identity: "recovery-worker"}
@@ -331,14 +399,27 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err := replay("backoff", 6, 1); err != nil {
 			return err
 		}
-		if retryAt.Before(due.Add(delay)) || !time.Now().Before(retryAt) {
-			return fmt.Errorf("retry outside backoff due=%v scheduled=%v", due, retryAt)
+		if retryAt.Before(retryBase.Add(delay)) || !time.Now().Before(retryAt) {
+			return fmt.Errorf("retry outside backoff base=%v scheduled=%v", retryBase, retryAt)
 		}
 		if err := noBacklog(); err != nil {
 			return err
 		}
 	}
 	var committedCancel string
+	storedDelivery := func() (string, error) {
+		return chainSQL(ctx, activityQueue.Name, `SELECT 'tasks:' || to_jsonb(t)::text FROM tasks t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0
+            UNION ALL SELECT 'tasks_v2:' || to_jsonb(t)::text FROM tasks_v2 t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0;`)
+	}
+	var delivery string
+	checkDelivery := func() error {
+		current, err := storedDelivery()
+		if err != nil || (current != "" && current != delivery) {
+			return fmt.Errorf("unexpected new Matching task after pickup: %v", err)
+		}
+		fmt.Printf("lost failure run=%s original Matching row retained=%t new=0\n", run.GetRunID(), current != "")
+		return nil
+	}
 	if cancelRetry {
 		if err := workflow.signal(ctx, run.GetRunID(), "cancel-retry"); err != nil {
 			return err
@@ -383,6 +464,12 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err := wantStoredTask(ctx, activityQueue.Name); err != nil {
 			return err
 		}
+		if loseFailure {
+			delivery, err = storedDelivery()
+			if err != nil || delivery == "" || strings.Contains(delivery, "\n") {
+				return fmt.Errorf("expected one durable Matching task before pickup: %v", err)
+			}
+		}
 		pickup, stop := context.WithTimeout(ctx, 15*time.Second)
 		retry, err := api.PollActivityTaskQueue(pickup, poll)
 		stop()
@@ -393,12 +480,29 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err != nil || stored.GetAttempt() != 2 || stored.GetStartedEventId() != common.TransientEventID || !proto.Equal(stored.GetRetryLastFailure(), want) {
 			return fmt.Errorf("recovery not persisted: %v", err)
 		}
+		if loseFailure {
+			token, err := tasktoken.NewSerializer().Deserialize(retry.TaskToken)
+			if err != nil || token.GetRunId() != run.GetRunID() || token.GetScheduledEventId() != 5 || token.GetAttempt() != 2 || token.GetClock() == nil || !proto.Equal(token.Clock, stored.StartedClock) {
+				return fmt.Errorf("retry token does not match durable start: %v", err)
+			}
+			if err := rejectFailure("started", 6, 1); err != nil {
+				return err
+			}
+		}
 		finish := &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: poll.Identity, TaskToken: retry.TaskToken, Result: input}
 		if _, err := api.RespondActivityTaskCompleted(ctx, finish); err != nil {
 			return err
 		}
 		if _, err := api.RespondActivityTaskCompleted(ctx, finish); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "invalid activityID or activity already timed out or invoking workflow is completed" {
 			return fmt.Errorf("duplicate recovery: %v", err)
+		}
+	}
+	if loseFailure {
+		if err := rejectFailure("resolved", 9, 0); err != nil {
+			return err
+		}
+		if err := checkDelivery(); err != nil {
+			return err
 		}
 	}
 	if !cancelRetry {
@@ -420,6 +524,11 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	}
 	if info, err := read(); err != nil || info != nil {
 		return fmt.Errorf("pending after resolution attempt=%d: %v", info.GetAttempt(), err)
+	}
+	if loseFailure {
+		if err := checkDelivery(); err != nil {
+			return err
+		}
 	}
 	if cancelRetry {
 		if time.Now().Before(retryAt.Add(7 * time.Second)) {
@@ -479,6 +588,10 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("unexpected terminal timeout %v", events[6])
 		}
 	}
-	fmt.Printf("lost eager run=%s grant=1 dropped due=%s retry=%s finalAttempt=%d terminal=%s events=11 quiet=%s\n", run.GetRunID(), due, retryAt, attempts, events[6].EventType, timeout+time.Second)
+	if loseFailure {
+		fmt.Printf("lost failure run=%s %s->%s sent=%s retry=%s deliveredAttempt=2 schedule=5 start=6 completion=7 events=11 quiet=26s\n", run.GetRunID(), owner, replacement, retryBase, retryAt)
+	} else {
+		fmt.Printf("lost eager run=%s grant=1 dropped due=%s retry=%s finalAttempt=%d terminal=%s events=11 quiet=%s\n", run.GetRunID(), due, retryAt, attempts, events[6].EventType, timeout+time.Second)
+	}
 	return nil
 }
