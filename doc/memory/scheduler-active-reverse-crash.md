@@ -52,3 +52,20 @@ M2 runs this watcher check only for the active seed. The real callback cases alr
 | Rust → Go → Rust | 31359 → 31490 → 31613 | `01a2b98b8545724fa44ca71729c44cd2` | `552841d38ed646c285882818bb67d909` |
 
 Before the drain kill, while down and after recovery, PostgreSQL showed one target, the same running first target and V1 run, and an unchanged closed CHASM root. Only History changed PID and its recovered executable was verified. Re-reading the original watcher checked the same first execution ID. Both exact runs completed in enqueue order with descending nominal timestamps and exactly two target executions. No production changes, added write retries or deadline extensions. This checks durable executions through successful completion, without asserting uninterrupted RPCs, real callback delivery or behavior after later ticks. Temporary Actions caller removed.
+
+## First periodic tick after draining both deferred targets
+
+`wip/m5-scheduler-resumed-tick` extends `b414afc36`. Actions `52179775846`, job `161354192614`, artifact `evals` `18005490435` passed at `004b729f1b64c3a5dd368370fe22cbb537639775`. Initial run `52179309821` caught a missing loop brace before execution. The temporary caller was removed. Only the active comparison and this note remain in the net delta.
+
+Keep the hourly interval and set its UTC phase to the whole second 55 seconds ahead of fixture initialization. Require the ordered drain and two-target SQL check to finish before that instant. Pinned Go `6f1263af4e13f70502187053004d4680d582e043` and mixed paths retained the prior watcher, crash and run checks. The first periodic execution had the expected timestamped ID, scheduler identity, task queue, TemporalScheduledById and TemporalScheduledStartTime, and started no earlier than nominal. Complete its exact run. Query the original V1 run for exactly one matching recent action with the same target and run, four actions including the seeded blocker, zero buffered and the next time one hour later. Require exactly three target rows, one unchanged current V1 run and unchanged closed source root.
+
+| History path | Nominal UTC on 2026-12-27 | Start after nominal | Periodic execution |
+| --- | --- | --- | --- |
+| Go control | 22:34:32 | 33.7 ms | `01a2b9a4-24e1-7b0f-87ce-d4593dc2c2ab` |
+| Go → Rust → Go | 22:35:27 | 28.5 ms | `01a2b9a4-fbb4-7708-b54f-0971aa5e60cb` |
+| Rust control | 22:36:29 | 41.7 ms | `415fa451-3d0a-4b72-b665-f04bdd175e76` |
+| Rust → Go → Rust | 22:37:24 | 34.7 ms | `956dc89d-2975-42bd-ba53-add51828771d` |
+
+One observation per path. The following hour was checked as a prediction only. No subsequent firing, real callback delivery or latency guarantee is established. No production change, deadline extension or write retry.
+
+M2 uses the 55-second first tick only for the active export scenario. The shared callback and timeout scenarios retain their 30-minute offset so an unrelated periodic target cannot enter their drain checks.

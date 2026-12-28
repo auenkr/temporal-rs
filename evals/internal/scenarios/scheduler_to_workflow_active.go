@@ -39,7 +39,13 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 	s.ConflictToken = 37
 	s.Schedule.State.Paused = false
 	s.Schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
-	s.Schedule.Spec.Interval[0].Phase = durationpb.New(time.Now().Add(30*time.Minute).Truncate(time.Second).Sub(time.Now().Truncate(time.Hour)) % time.Hour)
+	lead := 55 * time.Second
+	if drain {
+		// Keep periodic starts outside the longer callback and timeout checks.
+		lead = 30 * time.Minute
+	}
+	fire := time.Now().UTC().Add(lead).Truncate(time.Second)
+	s.Schedule.Spec.Interval[0].Phase = durationpb.New(fire.Sub(fire.Truncate(time.Hour)))
 	s.Info.ActionCount = 1
 	i := seed.State.InvokerState
 	var old, legacy, running string
@@ -339,5 +345,81 @@ func checkActiveExport(ctx context.Context, env *Env, owner string, run func(str
 	if rid, root, err := schedulerRoot(ctx, ns, id, true); err != nil || rid != old || !proto.Equal(root, closed) {
 		return fmt.Errorf("closed source changed after drain %s %v", rid, err)
 	}
-	return schedulerTargetCount(ctx, ns, id, 2)
+	if err := schedulerTargetCount(ctx, ns, id, 2); err != nil {
+		return err
+	}
+	if delay := time.Until(fire); delay <= 0 {
+		return fmt.Errorf("drain crossed first periodic tick %s", fire)
+	} else {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	target := id + "-target-" + fire.Format(time.RFC3339)
+	var tick uuid.UUID
+	if err := eventually(ctx, 30*time.Second, func() error {
+		rid, err := legacyOwner(ctx, ns, target)
+		if err != nil || rid == "" {
+			return fmt.Errorf("waiting for periodic target %s: %v", target, err)
+		}
+		tick, err = uuid.Parse(rid)
+		return err
+	}); err != nil {
+		return err
+	}
+	event, err := env.Client.GetWorkflowHistory(ctx, target, tick.String(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+	if err != nil {
+		return err
+	}
+	start := event.GetWorkflowExecutionStartedEventAttributes()
+	attrs := start.GetSearchAttributes().GetIndexedFields()
+	dc := converter.GetDefaultDataConverter()
+	var by string
+	var nominal time.Time
+	if event.GetEventTime().AsTime().Before(fire) || start.GetIdentity() != "temporal-scheduler-"+env.Namespace+"-"+id || start.GetTaskQueue().GetName() != "sentinel-test" || dc.FromPayload(attrs["TemporalScheduledById"], &by) != nil || by != id || dc.FromPayload(attrs["TemporalScheduledStartTime"], &nominal) != nil || !nominal.Equal(fire) {
+		return fmt.Errorf("unexpected periodic start for %s: %v", fire, event)
+	}
+	if err := complete(target, "sentinel-test", tick.String()); err != nil {
+		return err
+	}
+	// V1 records the start asynchronously from the target's own completion.
+	if err := eventually(ctx, 30*time.Second, func() error {
+		value, err := env.Client.QueryWorkflow(ctx, wid, legacyRun.String(), "describe")
+		if err != nil {
+			return err
+		}
+		var desc schedulespb.DescribeResponse
+		if err := value.Get(&desc); err != nil {
+			return err
+		}
+		info := desc.GetInfo()
+		if info.GetActionCount() != 4 || info.GetBufferSize() != 0 || len(info.GetFutureActionTimes()) == 0 || !info.FutureActionTimes[0].AsTime().Equal(fire.Add(time.Hour)) {
+			return fmt.Errorf("unexpected V1 state after periodic start: %v", info)
+		}
+		matches := 0
+		for _, action := range info.RecentActions {
+			if action.GetScheduleTime().AsTime().Equal(fire) {
+				matches++
+				if action.GetStartWorkflowResult().GetWorkflowId() != target || action.GetStartWorkflowResult().GetRunId() != tick.String() {
+					return fmt.Errorf("periodic action changed: %v", action)
+				}
+			}
+		}
+		return equal("periodic action count", matches, 1)
+	}); err != nil {
+		return err
+	}
+	if current, err := legacyOwner(ctx, ns, wid); err != nil || current != legacy {
+		return fmt.Errorf("legacy changed after tick %s %v", current, err)
+	}
+	if rid, root, err := schedulerRoot(ctx, ns, id, true); err != nil || rid != old || !proto.Equal(root, closed) {
+		return fmt.Errorf("closed source changed after tick %s %v", rid, err)
+	}
+	if err := schedulerTargetCount(ctx, ns, id, 3); err != nil {
+		return err
+	}
+	fmt.Printf("active periodic exporter=%s crash=%t legacy=%s nominal=%s started=%s run=%s actions=4 targets=3 buffered=0\n", owner, crash, legacy, fire.Format(time.RFC3339), event.EventTime.AsTime().Format(time.RFC3339Nano), tick)
+	return nil
 }
