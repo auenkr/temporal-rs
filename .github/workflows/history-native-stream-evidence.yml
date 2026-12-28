@@ -4,7 +4,7 @@ on:
     inputs:
       receiver:
         type: choice
-        options: [go, rust]
+        options: [go, rust, go-rust]
         default: go
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
   native:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: ${{ inputs.receiver == 'rust' && 'native-stream-receiver' || 'native-stream-evidence' }}
+      fixture: ${{ inputs.receiver == 'go-rust' && 'native-stream-go-rust' || inputs.receiver == 'rust' && 'native-stream-receiver' || 'native-stream-evidence' }}
       global_restore: true
       history_case: native_stream
   evidence:

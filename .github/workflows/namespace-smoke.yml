@@ -207,7 +207,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RESULTS: ${{ github.workspace }}/results
-      STREAM_PROOF: ${{ (inputs.fixture == 'native-stream-evidence' || inputs.fixture == 'native-stream-receiver') }}
+      STREAM_PROOF: ${{ (inputs.fixture == 'native-stream-go-rust' || inputs.fixture == 'native-stream-evidence' || inputs.fixture == 'native-stream-receiver') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -515,6 +515,7 @@ jobs:
           fi
           if [[ "$RESTORE_RUST_PEERS" == native-* ]]; then
             export NATIVE_STREAM=true
+            export NATIVE_RUST_TAKEOVER=${{ inputs.fixture == 'native-stream-go-rust' }}
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#native-}"
             cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
             if [[ "$RESTORE_RUST_PEERS" == go || "$RESTORE_RUST_PEERS" == history ]]; then
@@ -730,7 +731,7 @@ jobs:
             grep 'earlier epoch event mismatch' "$log"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.global_restore && (inputs.history_case == 'native_crash' || inputs.history_case == 'native_stream' && (inputs.fixture == 'native-stream-evidence' || inputs.fixture == 'native-stream-receiver'))
+        if: inputs.global_restore && (inputs.history_case == 'native_crash' || inputs.history_case == 'native_stream' && (inputs.fixture == 'native-stream-go-rust' || inputs.fixture == 'native-stream-evidence' || inputs.fixture == 'native-stream-receiver'))
         with:
           name: stream-evidence-${{ matrix.peers }}
           path: results/native-stream

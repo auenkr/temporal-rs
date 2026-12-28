@@ -177,11 +177,17 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
 	}
-	if err := standby.start(ctx, 1000); err != nil {
+	successor := os.Getenv("RESTORE_RUST_PEERS")
+	takeover := capture && os.Getenv("NATIVE_RUST_TAKEOVER") == "true"
+	if takeover {
+		successor = "receiver"
+	}
+	if err := standby.startWithPeers(ctx, 1000, successor); err != nil {
 		return err
 	}
 	cold := map[string]any{}
 	var restored, terminated proto.Message
+	var restartEpoch, restartNext int64
 	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
@@ -193,6 +199,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		}
 		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
 		restored = got
+		restartEpoch, restartNext = owner, ack
 		cold["epoch"], cold["checkpoint"], cold["events"] = owner, ack, len(got.Events)
 		return nil
 	}); err != nil {
@@ -210,6 +217,13 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
+		if takeover {
+			owner, ack, err := pollCheckpoint(ctx)
+			if err != nil || owner < restartEpoch || ack <= restartNext {
+				return fmt.Errorf("termination checkpoint epoch=%d next=%d prior=%d: %v", owner, ack, restartNext, err)
+			}
+			trace["closed_epoch"], trace["closed_next"] = owner, ack
+		}
 		terminated = got
 		cold["closedEvents"] = len(got.Events)
 		return nil
@@ -220,7 +234,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if mode == "receiver" || mode == "history" {
 		return streamProof(ctx, "cold", active, standby, cold)
 	}
-	trace["restart_epoch"], trace["restart_next"] = cold["epoch"], cold["checkpoint"]
+	trace["restart_epoch"], trace["restart_next"] = restartEpoch, restartNext
 	trace["closed_events"] = len(closed.Events)
 	for key, message := range map[string]proto.Message{"restored": restored, "closed": closed, "terminated": terminated} {
 		data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(message)

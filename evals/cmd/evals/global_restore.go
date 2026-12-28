@@ -130,6 +130,10 @@ func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, 
 }
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
+	return c.startWithPeers(ctx, offset, os.Getenv("RESTORE_RUST_PEERS"))
+}
+
+func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode string) error {
 	template, err := os.ReadFile("../rust/crates/temporal-config/src/config_template_embedded.yaml")
 	if err != nil {
 		return err
@@ -225,7 +229,6 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err := c.ready(ctx); err != nil {
 		return err
 	}
-	mode := os.Getenv("RESTORE_RUST_PEERS")
 	if os.Getenv("MATCHING_XDC") == "true" {
 		if mode == "go-rust" || mode == "rust-go" {
 			if (mode == "go-rust") == (offset != 0) {

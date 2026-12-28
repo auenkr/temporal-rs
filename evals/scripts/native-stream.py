@@ -66,7 +66,8 @@ def capture(phase):
         before.write_text(json.dumps(active))
         return
     require(phase in ('after', 'cold', 'restart') and json.loads(before.read_text()) == active, active)
-    standby = listener(sys.argv[3], 8234, modes[mode][1])
+    successor = 'rust' if phase == 'restart' and os.environ.get('NATIVE_RUST_TAKEOVER') == 'true' else modes[mode][1]
+    standby = listener(sys.argv[3], 8234, successor)
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
     if phase == 'after' and modes[mode][1] == 'go':
@@ -79,6 +80,8 @@ def capture(phase):
 
 
 def pair(receiver):
+    successor = 'rust' if receiver == 'go-rust' else receiver
+    receiver = 'go' if receiver == 'go-rust' else receiver
     reports = {}
     for mode, (implementation, destination) in modes.items():
         if destination != receiver:
@@ -87,7 +90,10 @@ def pair(receiver):
         trace = json.loads((folder / 'trace.json').read_text())
         require(trace['identity'] == identity and trace['mode'] == mode, trace)
         require(trace['active'] == json.loads((folder / 'before.json').read_text()), trace)
-        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, receiver)]:
+        owners = [('active', 7234, implementation), ('standby', 8234, successor)]
+        if receiver == 'go':
+            owners.append(('ack_standby', 8234, 'go'))
+        for role, port, impl in owners:
             owner = trace[role]
             binary = 'temporal-server-go' if impl == 'go' else 'temporal-server'
             require(owner['binary'] == binary and owner['port'] == port and owner['inode'] > 0, owner)
@@ -119,8 +125,9 @@ def pair(receiver):
                                                      'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
                                                      'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), trace)
             old, new = prior['standby'], trace['standby']
-            require(all(old[key] == new[key] for key in ('port', 'binary', 'services')) and
-                    all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
+            if successor == 'rust':
+                require(trace['closed_epoch'] >= trace['restart_epoch'] and trace['closed_next'] > trace['restart_next'], trace)
+            require(all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
             require(trace['restart_epoch'] > final and trace['restart_next'] >= ack, trace)
             require(trace['restored'] == trace['source'] and trace['closed_events'] == 3 and
                     re.fullmatch('[0-9a-f]{64}', trace['closed']) and trace['closed'] != trace['source'] and
