@@ -116,34 +116,40 @@ impl WorkflowService for Mock {
     }
 }
 
-fn remote_mocks(errors: i64, blocked: bool) -> Arc<Registry> {
+fn remote_mocks(errors: i64, block_first: bool) -> Arc<Registry> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let mut registry = Registry::new();
     for name in [executions::DELETE_PAGE, ENSURE] {
-        registry.activity(name, move |ctx, input| async move {
-            assert_eq!(ctx.info.namespace, EVAL_NAMESPACE);
-            assert_eq!(ctx.info.task_queue, ACTIVITIES);
-            assert!(!ctx.info.is_local);
-            let args: Vec<Value> = input
-                .unwrap()
-                .payloads
-                .iter()
-                .map(|p| value::from_json(Some(p)).unwrap())
-                .collect();
-            if name == executions::DELETE_PAGE {
-                assert_eq!(args[0]["NamespaceID"], "abcde123");
-                assert_eq!(args[0]["Namespace"], "fixture-deleted-abcde");
-                let counts = json!({"SuccessCount":5-errors,"ErrorCount":errors});
-                return Ok(Some(value::single(value::json(&counts))));
+        let pending = AtomicBool::new(block_first);
+        registry.activity(name, move |ctx, input| {
+            let blocked = name == ENSURE && pending.swap(false, Ordering::SeqCst);
+            async move {
+                assert_eq!(ctx.info.namespace, EVAL_NAMESPACE);
+                assert_eq!(ctx.info.task_queue, ACTIVITIES);
+                assert!(!ctx.info.is_local);
+                let args: Vec<Value> = input
+                    .unwrap()
+                    .payloads
+                    .iter()
+                    .map(|p| value::from_json(Some(p)).unwrap())
+                    .collect();
+                if name == executions::DELETE_PAGE {
+                    assert_eq!(args[0]["NamespaceID"], "abcde123");
+                    assert_eq!(args[0]["Namespace"], "fixture-deleted-abcde");
+                    let counts = json!({"SuccessCount":5-errors,"ErrorCount":errors});
+                    return Ok(Some(value::single(value::json(&counts))));
+                }
+                assert_eq!(
+                    json!(args),
+                    json!(["abcde123", "fixture-deleted-abcde", errors])
+                );
+                if blocked {
+                    return Err(Error::application("blocked", "NoProgress", true)
+                        .with_details(value::single(value::json(&errors))));
+                }
+                Ok(None)
             }
-            assert_eq!(
-                json!(args),
-                json!(["abcde123", "fixture-deleted-abcde", errors])
-            );
-            if blocked {
-                return Err(Error::application("blocked", "NoProgress", true)
-                    .with_details(value::single(value::json(&errors))));
-            }
-            Ok(None)
         });
     }
     Arc::new(registry)

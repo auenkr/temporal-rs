@@ -79,3 +79,4 @@ jobs:
           grep -F 'Go History verified mock-only local calls' "$RUNNER_TEMP/results.log"
           grep -F 'verified Go History parent and both child links' "$RUNNER_TEMP/results.log"
           grep -F 'verified retryable NoProgress without cleanup' "$RUNNER_TEMP/results.log"
+          grep -F 'verified attempt 2 recovery' "$RUNNER_TEMP/results.log"

@@ -75,9 +75,14 @@ async fn disposable_go_history() {
         "CountExecutionsAdvVisibilityActivity",
         executions::NEXT_PAGE,
     ]);
-    if !blocked {
-        expected.push("DeleteNamespaceActivity");
+    if blocked {
+        expected.extend([
+            "GetNamespaceCacheRefreshInterval",
+            "CountExecutionsAdvVisibilityActivity",
+            executions::NEXT_PAGE,
+        ]);
     }
+    expected.push("DeleteNamespaceActivity");
     assert_eq!(*calls.lock().unwrap(), expected);
     println!("Go History verified mock-only local calls {expected:?}");
 }

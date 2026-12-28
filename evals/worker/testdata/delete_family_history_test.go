@@ -122,7 +122,7 @@ func familyNoProgress(t *testing.T, f *failure.Failure, nonRetryable bool) {
 	require.JSONEq(t, "1", string(app.Details.Payloads[0].Data))
 }
 
-func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) []*history.HistoryEvent {
+func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) ([]*history.HistoryEvent, client.WorkflowRun) {
 	t.Helper()
 	// WorkflowRun.Get would follow retries. Inspect the first close during backoff.
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
@@ -148,7 +148,7 @@ func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.
 	require.Equal(t, run.GetRunID(), start.ContinuedExecutionRunId)
 	require.Equal(t, run.GetRunID(), start.FirstExecutionRunId)
 	require.Equal(t, time.Minute, start.FirstWorkflowTaskBackoff.AsDuration())
-	return firstRun
+	return firstRun, next
 }
 
 func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, blocked bool) {
@@ -156,11 +156,15 @@ func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, b
 	var scheduled, started, finished int64
 	var locals []string
 	for _, e := range events {
-		if m := e.GetMarkerRecordedEventAttributes(); blocked && m.GetMarkerName() == "LocalActivity" {
+		if m := e.GetMarkerRecordedEventAttributes(); m.GetMarkerName() == "LocalActivity" {
 			data := m.Details["data"].GetPayloads()
 			require.Len(t, data, 1)
 			var marker struct{ ActivityType string }
 			require.NoError(t, json.Unmarshal(data[0].Data, &marker))
+			if marker.ActivityType == "DeleteNamespaceActivity" {
+				require.False(t, blocked)
+				require.Positive(t, finished, "cleanup before visibility completion")
+			}
 			locals = append(locals, marker.ActivityType)
 		}
 		if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
@@ -210,7 +214,18 @@ func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, b
 		require.Equal(t, []string{"GetNamespaceCacheRefreshInterval", "CountExecutionsAdvVisibilityActivity"}, locals)
 		require.Equal(t, enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED, events[len(events)-1].EventType)
 		t.Log("verified retryable NoProgress without cleanup")
+	} else if name == "EnsureNoExecutionsAdvVisibilityActivity" {
+		require.Equal(t, []string{"GetNamespaceCacheRefreshInterval", "CountExecutionsAdvVisibilityActivity", "DeleteNamespaceActivity"}, locals)
+		require.Equal(t, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, events[len(events)-1].EventType)
 	}
+}
+
+func familySuccess(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) []*history.HistoryEvent {
+	t.Helper()
+	var outcome map[string]any
+	require.NoError(t, run.Get(ctx, &outcome))
+	require.Equal(t, map[string]any{"DeleteSuccessCount": float64(4), "DeleteErrorCount": float64(1), "NamespaceDeleted": true}, outcome)
+	return familyEvents(t, ctx, c, run)
 }
 
 func TestGuardedFamilyGoHistory(t *testing.T) {
@@ -279,13 +294,11 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	reclaim := familyChild(t, ctx, cli, parent, familyEvents(t, ctx, cli, parent), familyReclaim, false)
 	blocked := os.Getenv("FAMILY_BLOCKED") == "1"
 	var events []*history.HistoryEvent
+	var retry client.WorkflowRun
 	if blocked {
-		events = familyRetry(t, ctx, cli, reclaim)
+		events, retry = familyRetry(t, ctx, cli, reclaim)
 	} else {
-		var outcome map[string]any
-		require.NoError(t, reclaim.Get(ctx, &outcome))
-		require.Equal(t, map[string]any{"DeleteSuccessCount": float64(4), "DeleteErrorCount": float64(1), "NamespaceDeleted": true}, outcome)
-		events = familyEvents(t, ctx, cli, reclaim)
+		events = familySuccess(t, ctx, cli, reclaim)
 	}
 	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity", blocked)
 	executions := familyChild(t, ctx, cli, reclaim, events, familyExecutions, true)
@@ -293,6 +306,18 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	require.NoError(t, executions.Get(ctx, &counts))
 	require.Equal(t, map[string]int{"SuccessCount": 4, "ErrorCount": 1}, counts)
 	familyActivity(t, familyEvents(t, ctx, cli, executions), "DeleteExecutionsActivity", false)
+	if blocked {
+		recovered := familySuccess(t, ctx, cli, retry)
+		require.Greater(t, len(recovered), 1)
+		require.Equal(t, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, recovered[1].EventType)
+		elapsed := recovered[1].EventTime.AsTime().Sub(recovered[0].EventTime.AsTime())
+		require.GreaterOrEqual(t, elapsed, time.Minute)
+		familyActivity(t, recovered, "EnsureNoExecutionsAdvVisibilityActivity", false)
+		second := familyChild(t, ctx, cli, retry, recovered, familyExecutions, true)
+		require.NotEqual(t, executions.GetRunID(), second.GetRunID())
+		familyActivity(t, familyEvents(t, ctx, cli, second), "DeleteExecutionsActivity", false)
+		t.Logf("verified attempt 2 recovery after %s with one mock cleanup", elapsed)
+	}
 	require.NoError(t, os.WriteFile(stop, nil, 0600))
 	require.NoError(t, worker.Wait())
 	ns, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: familyNamespace})
