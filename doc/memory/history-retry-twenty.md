@@ -34,3 +34,18 @@ fields, outcome and execution/CHASM columns. Quiet polls are bounded.
    manual `history-retry-twenty.yml` caller. Skip `1127708ba` (push trigger
    only). Do not count the independent `555b80da9` or `550cdf740` extensions
    in this result or overwrite them if already integrated.
+
+## Integrated verification
+
+Actions `52189149529` passed 20/20 on `666fac346a32952c7aa26e4553443c2d8d32107a`.
+All four original and replacement owner pairs passed cancellation and exhaustion
+(8 jobs). Heartbeat and StartToClose passed on both owners for same-owner
+retry, takeover and insufficient budget (4 jobs each). The manual caller and
+three fixtures match `334345158`. The shared workflow keeps the additional
+branch triggers. The engine retains the newer validity logic and admits eager
+retryable heartbeat timers. Separate timeout cancellation and pre-expiry
+budget takeover remain outside these twenty jobs.
+
+Full CI `52189152412` passed on that same revision, including workspace checks,
+Go harness, protobuf comparison, default PostgreSQL swaps and isolated Worker
+controls. The optional timing audit and dedicated Matching jobs were skipped.
