@@ -30,13 +30,15 @@ The common base with wip/m2-seven-routes at ee8cbd1b6 is af0557a1a.
 Git tree entries for the import workflow (31aafee64), Go fixture
 (0a47135e1) and Rust import engine (d8a9e7cb9) match that base exactly.
 The new note is absent on the receiver. No overlapping paths at this tip.
-After verification, apply b9c41a747 then 46b949038 once. Keep the M2
+Apply b9c41a747 then 46b949038 once. Keep the M2
 route workflows, command package, HANDOFF and service edits unchanged.
 Do not also apply 77124d417, 9c6239683, d9cca715b or the overlap picks.
 The overlay compiles the receiver's evals command package, and the server
 includes changed handlers. A clean textual comparison does not establish
 runtime compatibility on that combined revision.
 
-Actions 52277557004 at 46b949038 is pending. Jobs are Rust → Rust
+Actions 52277557004 at 46b949038 passed all four jobs. Rust → Rust
 161669464626, Go → Go 161669464884, Rust → Go 161669464907 and
-Go → Rust 161669464975. Integration remains on hold.
+Go → Rust 161669464975 passed mixed continuation and fork checks alongside
+both overlap orderings and multi-host controls. Both mixed-owner jobs
+also checked recovery after switching languages following rejection.
