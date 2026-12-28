@@ -1,0 +1,14 @@
+[
+  ["empty","","",false],
+  ["both","abcde123","test",false],
+  ["system-name","abcde123","",false],
+  ["system-id","","test",false],
+  ["passive","","test",false],
+  ["resolver-denies","abcde123","",false],
+  ["protected","abcde123","",false],
+  ["nexus-first","","test",false],
+  ["nexus-second","abcde123","",false],
+  ["bypass","","test",true],
+  ["active","","test",true],
+  ["resolver-allows","abcde123","",true]
+]

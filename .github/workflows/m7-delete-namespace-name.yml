@@ -29,6 +29,10 @@ jobs:
           mkdir "$SEQUENCE_DIR"
           echo "SEQUENCE_DIR=$SEQUENCE_DIR" >> "$GITHUB_ENV"
           target=go/service/worker/deletenamespace
+          export VALIDATION_CASES="$PWD/evals/scripts/delete-namespace-validation.json"
+          export VALIDATION_TRACE="$SEQUENCE_DIR/validation.jsonl"
+          echo "VALIDATION_TRACE=$VALIDATION_TRACE" >> "$GITHUB_ENV"
+          gofmt evals/scripts/delete-namespace-validation.go.inc > "$target/validation_parity_test.go"
           {
             cat evals/scripts/delete-namespace-sequence.go.inc
             sed -n '/Step 2\. Mark namespace/,/Step 4\. Reclaim/{ /Step 4\. Reclaim/!p; }' "$target/workflow.go"
@@ -36,13 +40,17 @@ jobs:
             echo '}'
           } | gofmt > "$target/sequence_parity_test.go"
           cd go
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestSequence$' ./service/worker/deletenamespace
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^(TestSequence|TestParentValidation)$' ./service/worker/deletenamespace
+          test "$(wc -l < "$VALIDATION_TRACE")" = 12
+          cat "$VALIDATION_TRACE"
       - name: Run Rust sequence and replay its marker histories without activities
         working-directory: rust
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace/workflow,tests/delete_namespace_sequence}.rs
+          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/validation,tests/delete_namespace_sequence}.rs
+          git diff -- crates/temporal-worker
+          cargo test --locked -p temporal-worker --lib cluster_version_preserves_legacy_decision
           cargo test --locked -p temporal-worker --test delete_namespace_sequence -- --nocapture
       - name: Replay the same five marker histories with the pinned Go SDK
         working-directory: go
