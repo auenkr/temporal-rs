@@ -29,17 +29,31 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-var HistoryEagerLost = Scenario{Name: "history_eager_lost", Once: true, Run: func(ctx context.Context, env *Env) error {
-	for _, attempts := range []int32{2, 1} {
-		if err := lostEagerGrant(ctx, env, attempts); err != nil {
-			return fmt.Errorf("lost eager grant maximum=%d: %w", attempts, err)
+func HistoryEagerLost(name, initial string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
+		owner := initial
+		for _, attempts := range []int32{2, 1} {
+			next := owner
+			if name == "history_eager_lost_swap" {
+				next = cluster.Rust
+				if owner == cluster.Rust {
+					next = cluster.Go
+				}
+			}
+			if err := lostEagerGrant(ctx, env, attempts, owner, next); err != nil {
+				return fmt.Errorf("lost eager grant %s->%s maximum=%d: %w", owner, next, attempts, err)
+			}
+			owner = next
 		}
-	}
-	return nil
-}}
+		return nil
+	}}
+}
 
-func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
-	const timeout = 6 * time.Second
+func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement string) error {
+	timeout := 6 * time.Second
+	if owner != replacement {
+		timeout = 25 * time.Second
+	}
 	const delay = 3 * time.Second
 	id := uuid.NewString()
 	workflow := resetWorkflow{env: env, id: id, queue: "lost-wf-" + id}
@@ -118,17 +132,50 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 	if response != nil || due.IsZero() || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed eager response" {
 		return fmt.Errorf("response loss not observed: %v", err)
 	}
-	replay := func(stage string, next, pending int) error {
-		snapshot := func() (string, error) {
-			return repairRows(ctx, "", run, fmt.Sprintf(`SELECT to_jsonb(e), to_jsonb(c),
+	snapshot := func(next, pending int) (string, error) {
+		return repairRows(ctx, "", run, fmt.Sprintf(`SELECT to_jsonb(e), to_jsonb(c),
                 (SELECT jsonb_agg(to_jsonb(a) ORDER BY schedule_id) FROM activity_info_maps a WHERE a.run_id=e.run_id),
                 (SELECT jsonb_agg(to_jsonb(n) ORDER BY branch_id,node_id,txn_id) FROM history_node n WHERE n.tree_id=e.run_id)
                 FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
                 WHERE e.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid) AND e.next_event_id=%d
                 AND (SELECT count(*) FROM activity_info_maps a WHERE a.run_id=e.run_id)=%d
                 AND EXISTS (SELECT 1 FROM history_node n WHERE n.tree_id=e.run_id);`, next, pending))
+	}
+	if owner != replacement {
+		baseline, err := snapshot(6, 1)
+		if err != nil || baseline == "" {
+			return fmt.Errorf("missing committed grant: %v", err)
 		}
-		before, err := snapshot()
+		before := env.Cluster.PIDs()
+		if err := env.Cluster.CrashService("history"); err != nil {
+			return err
+		}
+		if stopped, err := snapshot(6, 1); err != nil || stopped != baseline {
+			return fmt.Errorf("grant changed while stopped: %v", err)
+		}
+		if err := env.Cluster.StartStoppedHistory(ctx, replacement); err != nil {
+			return err
+		}
+		after := env.Cluster.PIDs()
+		for _, peer := range []string{"frontend", "matching", "worker"} {
+			if before[peer] <= 0 || before[peer] != after[peer] {
+				return fmt.Errorf("changed peer %s", peer)
+			}
+		}
+		if before["history"] == after["history"] {
+			return fmt.Errorf("unchanged History PID")
+		}
+		desc, err := env.Client.DescribeWorkflowExecution(ctx, id, run.GetRunID())
+		if err != nil || len(desc.PendingActivities) != 1 || desc.PendingActivities[0].ActivityId != id || desc.PendingActivities[0].Attempt != 1 || desc.PendingActivities[0].State != enums.PENDING_ACTIVITY_STATE_STARTED {
+			return fmt.Errorf("replacement did not recover running grant: %v", err)
+		}
+		if recovered, err := snapshot(6, 1); err != nil || recovered != baseline {
+			return fmt.Errorf("grant changed on takeover: %v", err)
+		}
+		fmt.Printf("lost eager takeover run=%s %s:%d->%s:%d peers stable SQL unchanged remaining=%s\n", run.GetRunID(), owner, before["history"], replacement, after["history"], time.Until(due))
+	}
+	replay := func(stage string, next, pending int) error {
+		before, err := snapshot(next, pending)
 		if err != nil || before == "" {
 			return fmt.Errorf("%s missing replay baseline next=%d pending=%d: %v", stage, next, pending, err)
 		}
@@ -137,7 +184,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 		if reply != nil || err == nil || !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
 			return fmt.Errorf("%s replay response=%t grants=%d status=%v want=%v", stage, reply != nil, len(reply.GetActivityTasks()), status.Convert(err).Proto(), want.Proto())
 		}
-		after, err := snapshot()
+		after, err := snapshot(next, pending)
 		if err != nil || before != after {
 			return fmt.Errorf("%s replay changed persisted state: %v", stage, err)
 		}
@@ -155,7 +202,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 	}
 	want := failure.NewTimeoutFailure("activity StartToClose timeout", enums.TIMEOUT_TYPE_START_TO_CLOSE)
 	var retryAt time.Time
-	if err := eventually(ctx, 20*time.Second, func() error {
+	if err := eventually(ctx, timeout+14*time.Second, func() error {
 		info, err := read()
 		if err != nil {
 			return err
@@ -209,7 +256,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 	if err := replay("resolved", 9, 0); err != nil {
 		return err
 	}
-	quiet, cancel := context.WithTimeout(ctx, 30*time.Second)
+	quiet, cancel := context.WithTimeout(ctx, timeout+24*time.Second)
 	timer := time.AfterFunc(timeout+time.Second, cancel)
 	defer timer.Stop()
 	defer cancel()
@@ -242,6 +289,6 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 			return fmt.Errorf("unexpected terminal timeout %v", events[6])
 		}
 	}
-	fmt.Printf("lost eager run=%s grant=1 dropped due=%s retry=%s finalAttempt=%d terminal=%s events=11 quiet=7s\n", run.GetRunID(), due, retryAt, attempts, events[6].EventType)
+	fmt.Printf("lost eager run=%s grant=1 dropped due=%s retry=%s finalAttempt=%d terminal=%s events=11 quiet=%s\n", run.GetRunID(), due, retryAt, attempts, events[6].EventType, timeout+time.Second)
 	return nil
 }
