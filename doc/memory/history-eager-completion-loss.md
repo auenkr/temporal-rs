@@ -1,0 +1,9 @@
+# Lost eager activity completion reply across History replacement
+
+Actions `52192177289`, job `161394249566`, artifact `18009855784`, passed `history_eager_completion_loss` at `76d1d5bc0c344ea9416e722ba9e4224bf1f88918`. PostgreSQL, Go `6f1263af4`, fixed Go Frontend, Matching and Worker. After `0d3946d9f` take `168b22c4f` and this note only. Skip the temporary trigger and removal. The three earlier lost-grant selectors remain separate and were not rerun.
+
+Unlike the dropped workflow-task reply or acknowledged mixed completion, this worker received the inline token. Its clock matched the durable transient attempt-one start. A raw client with retries disabled observed successful `RespondActivityTaskCompleted`, captured the committed execution, current pointer, activity rows and ordered history nodes at next event 9 with zero pending, then discarded the reply and returned synthetic Unavailable. This models client-boundary loss, not a network interruption.
+
+History was killed before the first replay. Go → Rust recovered 14.18s before the original start-to-close deadline; Rust → Go recovered 14.53s before it. SQL matched while stopped, after replacement and after each replay. Describe showed no pending activity. Before timeout and after a 26s negative Matching poll spanning the original timeout and retry delay, identical completion replays returned nil response and the full status for `NotFound: invalid activityID or activity already timed out or invoking workflow is completed`. No backlog at checks and no delivery during the poll.
+
+Both final histories preserved the first eight events protobuf-equal, including schedule 5, attempt-one start 6, completion 7 linked to both with the submitted result and worker identity, and workflow task scheduled 8. Its start 9 and completion 10 led to workflow completion 11. No Rust fix needed. This does not test concurrent duplicates, replay after workflow closure or indefinite non-delivery.
