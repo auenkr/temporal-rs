@@ -35,6 +35,7 @@ type activityFork struct {
 	gap            bool
 	clock          atomic.Pointer[clockOverride]
 	firstStart     *rep.ReplicationTask
+	firstClose     *rep.ReplicationTask
 }
 
 func newActivityFork(version, count int64) *activityFork {
@@ -88,8 +89,9 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	}
 	if override := g.clock.Load(); override != nil && override.id == a.GetWorkflowId() {
 		if prior := override.prior; prior != nil {
-			// Replay the first start in place of its completion to leave a running replica.
-			if vt.GetTransitionCount() != 2 || prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() != a.GetRunId() {
+			// Replay the first start, then deliver its held close in the successor close slot.
+			sameRun := prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() == a.GetRunId()
+			if vt.GetTransitionCount() != 2 || sameRun != (prior.GetVersionedTransition().GetTransitionCount() == 1) {
 				return fmt.Errorf("unexpected clock completion slot")
 			}
 			task.Attributes, task.VersionedTransition = prior.Attributes, prior.VersionedTransition
@@ -118,8 +120,12 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 func (g *activityFork) next(ctx context.Context, run string, version, count int64, path string) (*pb.ChasmNode, error) {
 	select {
 	case task := <-g.frames:
-		if os.Getenv("CLOCK_BOUNDARY") == "running" && count == 1 {
-			g.firstStart = task
+		if runningClockCase(os.Getenv("CLOCK_BOUNDARY")) {
+			if count == 1 && g.firstStart == nil {
+				g.firstStart = task
+			} else if count == 2 && g.firstClose == nil {
+				g.firstClose = task
+			}
 		}
 		a := task.GetSyncVersionedTransitionTaskAttributes()
 		vt := task.GetVersionedTransition()
