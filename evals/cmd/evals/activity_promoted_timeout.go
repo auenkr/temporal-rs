@@ -503,7 +503,7 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	want := &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Identity: req.Identity, Details: &common.Payloads{Payloads: []*common.Payload{payload.EncodeString(req.Reason)}}}}}
 	var closed time.Time
 	replica := &workerCluster{restoreCluster: source}
-	var firstToken []byte
+	var firstToken, replayToken []byte
 	check := func(expected int64) (string, error) {
 		desc, err := client.DescribeActivityExecution(ctx, query)
 		info, outcome := desc.GetInfo(), desc.GetOutcome()
@@ -527,6 +527,9 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 		}
 		if firstToken == nil {
 			firstToken = desc.LongPollToken
+		}
+		if expected == 6 && replayToken == nil {
+			replayToken = desc.LongPollToken
 		}
 		if err := verifyCancelVersion(ctx, db, run, expected, info.StateTransitionCount); err != nil {
 			return "", err
@@ -595,8 +598,8 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	if err != nil || changed.GetInfo().GetStateTransitionCount() != 7 || changed.GetInfo().GetRunId() != query.RunId {
 		return fmt.Errorf("takeover did not expose replay to old token: %v %v", changed, err)
 	}
-	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
-		return fmt.Errorf("takeover replay: %w", err)
+	if err := pollCancelReplay(ctx, client, query, replayToken, req, changed); err != nil {
+		return err
 	}
 	final, err := check(7)
 	if err != nil {
@@ -608,6 +611,54 @@ func cancelPromotedRetry(ctx context.Context, db *workerCluster, source *restore
 	return awaitRestoreFor(ctx, 30*time.Second, "takeover cancellation replay replicated", func(ctx context.Context) error {
 		return verifyCancelVersion(ctx, replica, run, 7, 0)
 	})
+}
+
+func pollCancelReplay(ctx context.Context, client wf.WorkflowServiceClient, query *wf.DescribeActivityExecutionRequest, token []byte, req *wf.RequestCancelActivityExecutionRequest, before *wf.DescribeActivityExecutionResponse) error {
+	poll := proto.Clone(query).(*wf.DescribeActivityExecutionRequest)
+	poll.LongPollToken = token
+	expiry, cancel := context.WithTimeout(ctx, 4*time.Second)
+	start := time.Now()
+	empty, err := client.DescribeActivityExecution(expiry, poll)
+	elapsed := time.Since(start)
+	cancel()
+	if err != nil || !proto.Equal(empty, &wf.DescribeActivityExecutionResponse{}) || elapsed < 2500*time.Millisecond || elapsed >= 4*time.Second {
+		return fmt.Errorf("unchanged Describe expiry elapsed=%v response=%v error=%v", elapsed, empty, err)
+	}
+	fmt.Printf("unchanged Describe run=%s empty expiry=%v budget=4s\n", query.RunId, elapsed)
+	watch, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	type result struct {
+		response *wf.DescribeActivityExecutionResponse
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := client.DescribeActivityExecution(watch, poll)
+		done <- result{response, err}
+	}()
+	select {
+	case early := <-done:
+		return fmt.Errorf("unchanged Describe returned before replay: %v %v", early.response, early.err)
+	case <-time.After(time.Second):
+	case <-watch.Done():
+		return watch.Err()
+	}
+	sent := time.Now()
+	if _, err := client.RequestCancelActivityExecution(watch, req); err != nil {
+		return fmt.Errorf("takeover replay: %w", err)
+	}
+	select {
+	case woke := <-done:
+		desc := woke.response
+		var ref persistence.ChasmComponentRef
+		if woke.err != nil || desc.GetRunId() != query.RunId || desc.GetInfo().GetRunId() != query.RunId || desc.GetInfo().GetStateTransitionCount() != 8 || !proto.Equal(desc.GetOutcome(), before.GetOutcome()) || !proto.Equal(desc.GetInfo().GetCloseTime(), before.GetInfo().GetCloseTime()) || proto.Unmarshal(desc.GetLongPollToken(), &ref) != nil || ref.RunId != query.RunId || ref.ExecutionVersionedTransition.GetNamespaceFailoverVersion() != 2 || ref.ExecutionVersionedTransition.GetTransitionCount() != 7 || time.Since(sent) > 4*time.Second {
+			return fmt.Errorf("unexpected replay wake after %v: %v %v", time.Since(sent), desc, woke.err)
+		}
+		fmt.Printf("unchanged Describe run=%s blocked=1s replay wake=%v count=8 VT=2:7\n", query.RunId, time.Since(sent))
+		return nil
+	case <-watch.Done():
+		return watch.Err()
+	}
 }
 
 func verifyCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID, expected, count int64) error {
