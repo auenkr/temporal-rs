@@ -1,0 +1,12 @@
+name: Standalone activity deletion
+on:
+  push:
+    branches: [wip/m5-standalone-activity-delete]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-standalone-delete.yml']
+permissions:
+  contents: read
+jobs:
+  delete:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_delete

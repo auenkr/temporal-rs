@@ -99,6 +99,21 @@ macro_rules! activity_service {
                 let response = api.describe_standalone(&input.namespace_id, query).await.map_err(|e| self.status(e))?;
                 Ok(Response::new(svc::DescribeActivityExecutionResponse { frontend_response: Some(response) }))
             }
+            async fn delete_activity_execution(&self, request: Request<svc::DeleteActivityExecutionRequest>) -> Reply<svc::DeleteActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.unwrap_or_default();
+                self.remove_execution(DeleteExecutionRequest {
+                    namespace_id: input.namespace_id,
+                    execution: Some(temporal_proto::temporal::api::common::v1::WorkflowExecution {
+                        workflow_id: req.activity_id,
+                        run_id: req.run_id,
+                    }),
+                    archetype_id: crate::workflow::mutable_state::standalone::archetype(),
+                    reason: "Delete activity execution".into(),
+                    identity: String::new(),
+                }).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(Default::default()))
+            }
             $(async fn $method(&self, _: Request<svc::$req>) -> Reply<svc::$res> {
                 Err(Status::unimplemented(stringify!($method)))
             })*
@@ -108,7 +123,6 @@ macro_rules! activity_service {
 activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
-    delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
     pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
     unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
     reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,

@@ -29,6 +29,9 @@ impl MutableState {
                 "workflow root Terminate should not be called",
             ));
         }
+        if archetype == super::standalone::archetype() {
+            return self.terminate_standalone(reason, identity, String::new());
+        }
         if archetype == temporal_chasm::concurrency::archetype() {
             let limiter = self.limiter()?;
             self.store_limiter(&limiter, None)?;

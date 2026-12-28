@@ -565,19 +565,28 @@ impl MutableState {
     }
 
     pub(crate) fn terminate_standalone_conflict(&mut self, version: i64) -> Result<()> {
+        self.update_current_version(version, true)?;
+        self.terminate_standalone(
+            "Terminate Workflow Due To Version Conflict.".into(),
+            "history-service".into(),
+            uuid::Uuid::new_v4().to_string(),
+        )
+    }
+
+    pub(super) fn terminate_standalone(
+        &mut self,
+        message: String,
+        identity: String,
+        request_id: String,
+    ) -> Result<()> {
         use a::activity_outcome::{Failed, Variant};
         use temporal_proto::temporal::api::failure::v1::TerminatedFailureInfo;
-        self.update_current_version(version, true)?;
         let mut root: a::ActivityState = self.activity_data("")?;
         root.status = Phase::Terminated as i32;
-        root.terminate_state = Some(a::ActivityTerminateState {
-            request_id: uuid::Uuid::new_v4().to_string(),
-        });
+        root.terminate_state = Some(a::ActivityTerminateState { request_id });
         let failure = Failure {
-            message: "Terminate Workflow Due To Version Conflict.".into(),
-            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
-                identity: "history-service".into(),
-            })),
+            message,
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo { identity })),
             ..Default::default()
         };
         let outcome = a::ActivityOutcome {
