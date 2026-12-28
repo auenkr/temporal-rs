@@ -98,6 +98,7 @@ use temporal_proto::temporal::server::chasm::lib::{
     activity::proto::v1::activity_service_server::ActivityService,
     nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
     scheduler::proto::v1::scheduler_service_server::SchedulerService,
+    worker::proto::v1::worker_service_server::WorkerService,
 };
 
 /// Everything that a client of the history hosts can do.
@@ -106,6 +107,7 @@ pub trait HistoryClient:
     + ActivityService
     + NexusOperationService
     + SchedulerService
+    + WorkerService
     + ConcurrencyService
     + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
     + Close
@@ -117,6 +119,7 @@ impl<T> HistoryClient for T where
         + ActivityService
         + NexusOperationService
         + SchedulerService
+        + WorkerService
         + ConcurrencyService
         + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
         + Close

@@ -15,7 +15,7 @@ use prost_reflect::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The prefix of operation names in metrics, and the service.
-const SERVICES: [(&str, &str); 8] = [
+const SERVICES: [(&str, &str); 9] = [
     (
         "ActivityClient",
         "temporal.server.chasm.lib.activity.proto.v1.ActivityService",
@@ -27,6 +27,10 @@ const SERVICES: [(&str, &str); 8] = [
     (
         "SchedulerClient",
         "temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService",
+    ),
+    (
+        "WorkerClient",
+        "temporal.server.chasm.lib.worker.proto.v1.WorkerService",
     ),
     (
         "HistoryClient",
@@ -126,9 +130,8 @@ fn main() -> Result<()> {
             .map(|method| Method::new(method, prefix, &path))
             .collect();
         let client = match prefix {
-            "HistoryClient" | "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
-                "RoutedHistoryClient"
-            }
+            "HistoryClient" | "ActivityClient" | "NexusOperationClient" | "SchedulerClient"
+            | "WorkerClient" => "RoutedHistoryClient",
             "MatchingClient" => "RoutedMatchingClient",
             _ => "DirectClient",
         };
@@ -137,7 +140,7 @@ fn main() -> Result<()> {
                 return Ok(method.forward_stream());
             }
             Ok(match prefix {
-                "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
+                "ActivityClient" | "NexusOperationClient" | "SchedulerClient" | "WorkerClient" => {
                     chasm(method, &chasm_routing)
                         .map_err(|error| format!("{}: {error}", method.name))?
                 }
