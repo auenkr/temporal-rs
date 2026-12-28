@@ -22,20 +22,37 @@ def api(path):
 
 def fetch():
     run = json.loads(api(f'runs/{run_id}'))
+    inline = (family == 'import' and os.getenv('GITHUB_JOB') == 'verify-import'
+              and run_id == os.getenv('GITHUB_RUN_ID') and revision == os.getenv('GITHUB_SHA'))
     require(str(run['id']) == run_id and run['repository']['full_name'] == os.environ['GITHUB_REPOSITORY']
             and run['head_sha'] == revision and run['run_attempt'] == 1
             and run['path'] == '.github/workflows/' + workflows[family]
-            and run['conclusion'] == 'success', 'producer identity or attempt')
+            and (run['status'] == 'in_progress' if inline else run['conclusion'] == 'success'),
+            'producer identity or attempt')
     listing = json.loads(api(f'runs/{run_id}/attempts/1/jobs?per_page=100'))
     require(len(listing['jobs']) == listing['total_count'], 'incomplete job listing')
     jobs = [job for job in listing['jobs'] if not (
-        family == 'stream' and job['conclusion'] == 'skipped' and job['name'].endswith('bootstrap-pair'))]
+        family == 'stream' and job['conclusion'] == 'skipped' and job['name'] == 'native / bootstrap-pair')]
+    if family == 'import':
+        checks = [job for job in jobs if job['name'] == 'verify-import']
+        if inline or checks:
+            require(len(checks) == 1 and checks[0]['head_sha'] == revision and
+                    (checks[0]['status'] == 'in_progress' if inline else checks[0]['conclusion'] == 'success'),
+                    'import verifier')
+            jobs.remove(checks[0])
+            for paths in required.values():
+                paths.append('import.log')
+            require({job['name'] for job in jobs} == {f'import ({first}, {second})'
+                    for first in sides for second in sides}, 'import matrix')
     print('producer jobs', [(job['name'], job['conclusion']) for job in jobs])
     require(len(jobs) == {'stream': 3, 'nexus': 1, 'state': 1, 'reapply': 2}.get(family, 4)
             and all(job['conclusion'] == 'success' and job['head_sha'] == revision
                     and str(job['run_id']) == run_id for job in jobs), 'producer jobs')
     if family == 'nexus':
         require(jobs[0]['name'] == 'combined', 'Nexus producer')
+    if family == 'stream':
+        require({job['name'] for job in jobs} == {'evidence', 'native / namespace-smoke (native-go, default)',
+                                                 'native / namespace-smoke (native-sender, default)'}, 'stream jobs')
     if family == 'state':
         require(jobs[0]['name'] == 'paired', 'state producer')
     if family == 'reapply':
@@ -54,6 +71,14 @@ def fetch():
         provenance[name] = dict(id=item['id'], paths=sorted(required[name]))
         archive = api(f"artifacts/{item['id']}/zip")
         require(len(archive) <= 50_000_000, name)
+        if family == 'import':
+            require(item['workflow_run']['head_sha'] == revision and str(item['workflow_run']['id']) == run_id
+                    and item['digest'] == 'sha256:' + hashlib.sha256(archive).hexdigest(), 'import archive')
+            provenance[name]['digest'] = item['digest']
+        if family == 'stream':
+            provenance[name].update(revision=item['workflow_run']['head_sha'], run=str(item['workflow_run']['id']),
+                                    digest=item['digest'])
+            stream_origin(name, provenance[name], 'sha256:' + hashlib.sha256(archive).hexdigest())
         if family == 'reapply':
             provenance[name].update(revision=item['workflow_run']['head_sha'], run=str(item['workflow_run']['id']),
                                     digest=item['digest'])
@@ -170,10 +195,29 @@ def imports(files):
                 listener(proof, second, port, port == 8234)
                 rows = files[name, folder + 'calls.jsonl']
                 calls(rows, method, port, ['OK'] * count)
+                if port == 8234 and (name, 'import.log') in files:
+                    history = proof['services']['history']
+                    trace = (f'ReplicateEventsV2 OK standby={second} peer=127.0.0.1:8234 '
+                             f'pid={history["pid"]} binary={history["executable"]}')
+                    state = f'{first} retries -> {second} passive retained original events'
+                    records = [re.sub(r'^\s*import_test\.go:\d+: ', '', line)
+                               for line in files[name, 'import.log'].splitlines()
+                               if 'ReplicateEventsV2 OK standby=' in line or 'passive retained original events' in line
+                               or line.startswith(('--- PASS:', '--- FAIL:'))]
+                    require(records[:6] == [trace] * 5 + [state] and len(records) == 7
+                            and records[-1].startswith('--- PASS: TestHistoryImport ('), 'standby transcript')
+                    print('matched standby transcript', name, trace)
                 pair[second] = dict(proof=proof, calls=rows)
             require(pair['go']['calls'] == pair['rust']['calls'], 'fixed FIRST pair')
             evidence[method][first] = dict(second=pair, paired_ok_indices=list(range(count)))
     return evidence
+
+
+def stream_origin(name, origin, digest):
+    selector = 'artifact' if name == stream_key[0] else name.removeprefix('stream-evidence-native-')
+    require(origin.get('revision') == revision and origin.get('run') == run_id and origin.get('id', 0) > 0
+            and (selector not in target or str(origin['id']) == target[selector]), 'stream origin')
+    require(origin.get('digest') == digest, 'stream digest')
 
 
 def stream(files):
@@ -192,6 +236,7 @@ def stream(files):
             roles = ['worker', 'matching', 'history'] if impl == 'go' else ['history']
             require(owner['port'] == port and owner['binary'] == binaries[impl] and owner['pid'] > 0
                     and owner['inode'] > 0 and owner['services'] == roles, role)
+        require(all(trace['active'][key] != trace['standby'][key] for key in ('pid', 'inode')), 'stream owners')
         require(trace['method'] == prefix + method and trace['peer'] == '127.0.0.1:7234'
                 and trace['reader'] == 8589934593 and trace['events'] == 2
                 and all(trace[key] for key in ('namespace', 'workflow', 'run')), 'stream identity')
@@ -200,7 +245,9 @@ def stream(files):
         initial, replay, final = trace['epochs']
         start, unchanged, cursor = trace['checkpoints']
         first_bound, replay_bound = trace['bounds']
-        require(initial < replay <= final and 0 < start == unchanged <= trace['task'] < cursor
+        require(all(type(value) is int and value > 0 for value in
+                    (initial, replay, final, start, unchanged, cursor, trace['task'], first_bound, replay_bound))
+                and initial < replay <= final and start == unchanged <= trace['task'] < cursor
                 and trace['task'] < min(first_bound, replay_bound), 'stream progress')
     return {method: report}
 
@@ -433,6 +480,46 @@ elif family == 'replication':
     wrong[replication_key]['revision'] = other
 elif family == 'stream':
     wrong[stream_key]['rust']['identity']['GITHUB_SHA'] = other
+    for name, origin in artifacts.items():
+        for field, value, reason in [('id', 0, 'stream origin'), ('run', '0', 'stream origin'), ('revision', other, 'stream origin'),
+                                     ('digest', '', 'stream digest')]:
+            try:
+                stream_origin(name, {**origin, field: value}, origin['digest'])
+            except ValueError as error:
+                require(str(error) == reason, 'unexpected origin rejection')
+                print('rejected', family, name, field)
+            else:
+                raise RuntimeError('accepted wrong ' + field)
+    for side, mode in [('go', 'go'), ('rust', 'sender')]:
+        name = 'stream-evidence-native-' + mode
+        original = files[stream_key][side]
+        bad = copy.deepcopy(files)
+        bad[name, 'before.json']['inode'] = 0
+        reject(bad, 'stream capture')
+        bad = copy.deepcopy(files)
+        bad[name, 'trace.json']['events'] = 3
+        reject(bad, 'stream capture')
+        start, _, cursor = original['checkpoints']
+        task = original['task']
+        initial, replay, final = original['epochs']
+        for field, value, reason in [
+            ('identity', {**original['identity'], 'GITHUB_RUN_ATTEMPT': '2'}, 'revision'),
+            ('standby', {**original['standby'], 'pid': original['active']['pid']}, 'stream owners'),
+            ('active', {**original['active'], 'inode': 0}, 'active'),
+            ('standby', {**original['standby'], 'port': 7234}, 'standby'),
+            ('reader', 0, 'stream identity'), ('peer', '127.0.0.1:8234', 'stream identity'),
+            ('events', 3, 'stream identity'), ('replay', '0' * 64, 'first'), ('delivered', '0' * 64, 'source'),
+            ('epochs', [initial, initial, final], 'stream progress'),
+            ('epochs', [initial, replay, initial], 'stream progress'),
+            ('checkpoints', [start, start + 1, cursor], 'stream progress'),
+            ('checkpoints', [start, start, task], 'stream progress'),
+            ('bounds', [task, task + 1], 'stream progress'), ('bounds', [task + 1, task], 'stream progress')]:
+            bad = copy.deepcopy(files)
+            trace = bad[stream_key][side]
+            trace[field] = value
+            bad[name, 'trace.json'] = trace
+            bad[name, 'before.json'] = trace['active']
+            reject(bad, reason)
 else:
     wrong['history-import-go-rust', 'global-direct/ImportWorkflowExecution/target.json']['commit'] = other
     folder = 'global-direct/ReplicateEventsV2/'
@@ -452,6 +539,11 @@ else:
         bad = copy.deepcopy(files)
         bad[key]['services']['history']['executable'] = binaries['rust' if side == 'go' else 'go']
         reject(bad, 'history')
+        if (name, 'import.log') in files:
+            bad = files.copy()
+            bad[name, 'import.log'] = files[name, 'import.log'].replace('peer=127.0.0.1:8234 pid=',
+                                                                        'peer=127.0.0.1:8234 pid=0', 1)
+            reject(bad, 'standby transcript')
 if family != 'reapply':
     reject(wrong, 'revision')
 report = dict(family=family, revision=revision, pin=pin, run=run_id, attempt=1, workflow=workflows[family],
