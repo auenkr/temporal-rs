@@ -90,6 +90,8 @@ def fetch():
             provenance[name]['digest'] = item['digest']
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             for entry in bundle.infolist():
+                if family == 'stream' and entry.filename == 'ack.json':
+                    require('ack.json' in required[name], 'unexpected acknowledgement')
                 if entry.filename not in required[name]:
                     continue
                 key = (name, entry.filename)
@@ -220,6 +222,25 @@ def stream_origin(name, origin, digest):
     require(origin.get('digest') == digest, 'stream digest')
 
 
+def receiver_restart(trace, prior, cursor, final):
+    path = receiver_path if revision not in legacy_paths else None
+    require(trace.get('receiver_path') == prior.get('receiver_path') == path, 'receiver path')
+    require(prior['standby'] == trace['ack_standby'] and all(prior[key] == trace[key] for key in (
+        'identity', 'mode', 'active', 'method', 'peer', 'reader', 'namespace', 'workflow', 'run', 'events',
+        'task', 'epochs', 'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), 'ack capture')
+    require(all(trace['ack_standby'][key] not in (trace['active'][key], trace['standby'][key])
+                for key in ('pid', 'inode')), 'receiver owners')
+    require(all(type(trace[key]) is int for key in ('restart_epoch', 'restart_next'))
+            and trace['restart_epoch'] > final and trace['restart_next'] >= cursor, 'receiver restart')
+    if ack_impl != final_impl:
+        require(all(type(trace[key]) is int for key in ('closed_epoch', 'closed_next'))
+                and trace['closed_epoch'] >= trace['restart_epoch'] and trace['closed_next'] > trace['restart_next'],
+                'receiver progress')
+    require(trace['restored'] == trace['source'] and trace['closed_events'] == 3
+            and re.fullmatch('[0-9a-f]{64}', trace['closed']) and trace['closed'] != trace['source']
+            and trace['closed'] == trace['terminated'], 'receiver history')
+
+
 def stream(files):
     report = files[stream_key]
     method = 'StreamWorkflowReplicationMessages'
@@ -231,11 +252,17 @@ def stream(files):
         name = 'stream-evidence-native-' + mode
         require(trace == files[name, 'trace.json'] and trace['mode'] == mode
                 and trace['active'] == files[name, 'before.json'], 'stream capture')
-        for role, port, impl in [('active', 7234, side), ('standby', 8234, 'go')]:
+        owners = [('active', 7234, side), ('standby', 8234, final_impl)]
+        if receiver_path != 'baseline':
+            owners.append(('ack_standby', 8234, ack_impl))
+        else:
+            require(not {'receiver_path', 'ack_standby', 'restart_epoch', 'restart_next'} & trace.keys(),
+                    'receiver path')
+        for role, port, impl in owners:
             owner = trace[role]
             roles = ['worker', 'matching', 'history'] if impl == 'go' else ['history']
-            require(owner['port'] == port and owner['binary'] == binaries[impl] and owner['pid'] > 0
-                    and owner['inode'] > 0 and owner['services'] == roles, role)
+            require(owner['port'] == port and owner['binary'] == binaries[impl] and owner['services'] == roles
+                    and all(type(owner[key]) is int and owner[key] > 0 for key in ('pid', 'inode')), role)
         require(all(trace['active'][key] != trace['standby'][key] for key in ('pid', 'inode')), 'stream owners')
         require(trace['method'] == prefix + method and trace['peer'] == '127.0.0.1:7234'
                 and trace['reader'] == 8589934593 and trace['events'] == 2
@@ -249,6 +276,8 @@ def stream(files):
                     (initial, replay, final, start, unchanged, cursor, trace['task'], first_bound, replay_bound))
                 and initial < replay <= final and start == unchanged <= trace['task'] < cursor
                 and trace['task'] < min(first_bound, replay_bound), 'stream progress')
+        if receiver_path != 'baseline':
+            receiver_restart(trace, files[name, 'ack.json'], cursor, final)
     return {method: report}
 
 
@@ -367,6 +396,16 @@ expected_codes = {'ReplicateWorkflowState': ['Internal'] * 3 + ['InvalidArgument
 import_methods = {'ImportWorkflowExecution': (7234, 2), 'ReplicateEventsV2': (8234, 4)}
 replication_key = ('history-replication-evidence', 'isolated-replication/calls.json')
 stream_key = ('history-stream-evidence', 'stream-evidence.json')
+legacy_paths = {
+    '0b9d388a988b19f717ebe024e0de6ab2f1627ed7': 'go-go',
+    '7e02439f6a2245ac439999822dfbe6e4f4b335c7': 'go-rust',
+    '05117a84265c7d1444943589127f4b55ed43bf55': 'rust-go',
+}
+receiver_path = target.get('receiver_path', 'baseline')
+if family == 'stream':
+    require(receiver_path in ('baseline', 'go-go', 'go-rust', 'rust-go')
+            and legacy_paths.get(revision, receiver_path) == receiver_path, 'receiver path')
+ack_impl, final_impl = ('go', 'go') if receiver_path == 'baseline' else receiver_path.split('-')
 nexus_name = 'history-nexus-window'
 state_name = 'history-direct-state'
 state_target = 'state/history_replicate_state/history-baseline/{}/target.json'
@@ -387,6 +426,9 @@ required = {
                for method in import_methods for file in ('target.json', 'calls.jsonl')]
                for first in sides for second in sides},
 }[family]
+if family == 'stream' and receiver_path != 'baseline':
+    for mode in ('go', 'sender'):
+        required['stream-evidence-native-' + mode].append('ack.json')
 files, artifacts, jobs = fetch()
 result = validate(files)
 print('accepted', family, revision, run_id, sorted(result))
@@ -520,6 +562,42 @@ elif family == 'stream':
             bad[name, 'trace.json'] = trace
             bad[name, 'before.json'] = trace['active']
             reject(bad, reason)
+        bad = copy.deepcopy(files)
+        bad[stream_key][side]['receiver_path'] = 'invalid'
+        bad[name, 'trace.json'] = bad[stream_key][side]
+        reject(bad, 'receiver path')
+        bad = copy.deepcopy(files)
+        bad[stream_key][side]['standby']['binary'] = binaries['rust' if final_impl == 'go' else 'go']
+        bad[name, 'trace.json'] = bad[stream_key][side]
+        reject(bad, 'standby')
+        if receiver_path == 'baseline':
+            continue
+        bad = copy.deepcopy(files)
+        bad[name, 'ack.json']['receiver_path'] = 'invalid'
+        reject(bad, 'receiver path')
+        bad = copy.deepcopy(files)
+        bad[name, 'ack.json']['run'] = ''
+        reject(bad, 'ack capture')
+        for field, value, reason in [
+            ('binary', binaries['rust' if ack_impl == 'go' else 'go'], 'ack_standby'),
+            ('services', [], 'ack_standby'), ('port', 7234, 'ack_standby'),
+            ('pid', original['standby']['pid'], 'receiver owners'),
+            ('inode', original['standby']['inode'], 'receiver owners')]:
+            bad = copy.deepcopy(files)
+            trace = bad[stream_key][side]
+            trace['ack_standby'][field] = value
+            bad[name, 'trace.json'] = trace
+            bad[name, 'ack.json']['standby'] = trace['ack_standby']
+            reject(bad, reason)
+        mutations = [('restart_epoch', final, 'receiver restart'), ('restart_next', cursor - 1, 'receiver restart'),
+                     ('restored', '', 'receiver history'), ('terminated', '', 'receiver history')]
+        if ack_impl != final_impl:
+            mutations.append(('closed_next', original['restart_next'], 'receiver progress'))
+        for field, value, reason in mutations:
+            bad = copy.deepcopy(files)
+            bad[stream_key][side][field] = value
+            bad[name, 'trace.json'] = bad[stream_key][side]
+            reject(bad, reason)
 else:
     wrong['history-import-go-rust', 'global-direct/ImportWorkflowExecution/target.json']['commit'] = other
     folder = 'global-direct/ReplicateEventsV2/'
@@ -549,4 +627,6 @@ if family != 'reapply':
 report = dict(family=family, revision=revision, pin=pin, run=run_id, attempt=1, workflow=workflows[family],
               jobs=jobs, artifacts=artifacts, evidence=result,
               kind='native-delivery' if family == 'stream' else 'isolated-unary')
+if family == 'stream':
+    report['receiver_path'] = receiver_path
 Path('supplement.json').write_text(json.dumps(report, indent=2) + '\n')
