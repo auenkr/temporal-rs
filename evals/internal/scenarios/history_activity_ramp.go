@@ -7,7 +7,6 @@ import (
 
 	"github.com/dgryski/go-farm"
 	cmd "go.temporal.io/api/command/v1"
-	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
