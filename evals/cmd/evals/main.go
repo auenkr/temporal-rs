@@ -338,7 +338,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_standalone_initial" {
 		selected = []scenarios.Scenario{scenarios.HistoryStandaloneInitial}
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_lost" || focus == "history_eager_lost_swap" || focus == "history_eager_lost_cancel" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_lost" || focus == "history_eager_lost_swap" || focus == "history_eager_lost_cancel" || focus == "history_eager_completion_loss" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerLost(focus, impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_lost_combined" {

@@ -33,19 +33,20 @@ func HistoryEagerLost(name, initial string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		owner := initial
 		cancelRetry := name == "history_eager_lost_cancel"
+		loseCompletion := name == "history_eager_completion_loss"
 		policies := []int32{2, 1}
-		if cancelRetry {
+		if cancelRetry || loseCompletion {
 			policies = []int32{2}
 		}
 		for _, attempts := range policies {
 			next := owner
-			if name == "history_eager_lost_swap" || cancelRetry {
+			if name == "history_eager_lost_swap" || cancelRetry || loseCompletion {
 				next = cluster.Rust
 				if owner == cluster.Rust {
 					next = cluster.Go
 				}
 			}
-			if err := lostEagerGrant(ctx, env, attempts, owner, next, cancelRetry); err != nil {
+			if err := lostEagerGrant(ctx, env, attempts, owner, next, name); err != nil {
 				return fmt.Errorf("lost eager grant %s->%s maximum=%d: %w", owner, next, attempts, err)
 			}
 			owner = next
@@ -54,7 +55,9 @@ func HistoryEagerLost(name, initial string) Scenario {
 	}}
 }
 
-func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement string, cancelRetry bool) error {
+func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replacement, name string) error {
+	cancelRetry := name == "history_eager_lost_cancel"
+	loseCompletion := name == "history_eager_completion_loss"
 	timeout := 6 * time.Second
 	if owner != replacement {
 		timeout = 25 * time.Second
@@ -96,9 +99,18 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	}
 	input := payloads.EncodeString(id)
 	var due time.Time
+	var onCompleted func() error
 	drop := func(call context.Context, method string, request, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if err := invoke(call, method, request, reply, conn, opts...); err != nil {
 			return err
+		}
+		if completed, ok := reply.(*wf.RespondActivityTaskCompletedResponse); ok && onCompleted != nil {
+			if err := onCompleted(); err != nil {
+				return err
+			}
+			onCompleted = nil
+			completed.Reset()
+			return status.Error(codes.Unavailable, "eval dropped committed activity completion")
 		}
 		response, ok := reply.(*wf.RespondWorkflowTaskCompletedResponse)
 		if !ok || !due.IsZero() {
@@ -117,6 +129,9 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("grant not durable started=%d attempt=%d: %v", stored.GetStartedEventId(), stored.GetAttempt(), err)
 		}
 		due = stored.StartedTime.AsTime().Add(timeout)
+		if loseCompletion {
+			return nil
+		}
 		response.Reset()
 		return status.Error(codes.Unavailable, "eval dropped committed eager response")
 	}
@@ -137,7 +152,11 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		}},
 	}
 	response, err := api.RespondWorkflowTaskCompleted(ctx, completion)
-	if response != nil || due.IsZero() || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed eager response" {
+	if loseCompletion {
+		if err != nil || due.IsZero() || len(response.GetActivityTasks()) != 1 {
+			return fmt.Errorf("inline activity not delivered: %v", err)
+		}
+	} else if response != nil || due.IsZero() || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed eager response" {
 		return fmt.Errorf("response loss not observed: %v", err)
 	}
 	snapshot := func(next, pending int) (string, error) {
@@ -180,6 +199,75 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 			return fmt.Errorf("state changed on takeover next=%d: %v", next, err)
 		}
 		fmt.Printf("lost eager takeover run=%s %s:%d->%s:%d peers stable SQL unchanged next=%d pending=%d remaining=%s\n", run.GetRunID(), from, before["history"], to, after["history"], next, pending, time.Until(deadline))
+		return nil
+	}
+	if loseCompletion {
+		if err := noBacklog(); err != nil {
+			return err
+		}
+		finish := &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: "lost-worker", TaskToken: response.ActivityTasks[0].TaskToken, Result: payloads.EncodeString("done-" + id)}
+		var committed string
+		onCompleted = func() error {
+			rows, err := snapshot(9, 0)
+			if err != nil || rows == "" {
+				return fmt.Errorf("missing committed completion: %v", err)
+			}
+			committed = rows
+			return nil
+		}
+		reply, err := api.RespondActivityTaskCompleted(ctx, finish)
+		if reply != nil || committed == "" || onCompleted != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed activity completion" {
+			return fmt.Errorf("activity completion loss not observed: %v", err)
+		}
+		events, err := workflow.history(ctx, run.GetRunID())
+		if err != nil || len(events) != 8 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != id || events[7].GetWorkflowTaskScheduledEventAttributes() == nil {
+			return fmt.Errorf("unexpected committed history length=%d: %v", len(events), err)
+		}
+		started := events[5].GetActivityTaskStartedEventAttributes()
+		completed := events[6].GetActivityTaskCompletedEventAttributes()
+		if started.GetScheduledEventId() != 5 || started.GetAttempt() != 1 || started.LastFailure != nil || completed.GetScheduledEventId() != 5 || completed.GetStartedEventId() != 6 || completed.GetIdentity() != finish.Identity || !proto.Equal(completed.GetResult(), finish.Result) {
+			return fmt.Errorf("incorrect committed activity links %v %v", started, completed)
+		}
+		if err := takeover(owner, replacement, 9, 0, committed, due); err != nil {
+			return err
+		}
+		reject := func(stage string) error {
+			reply, err := api.RespondActivityTaskCompleted(ctx, finish)
+			want := serviceerror.NewNotFound("invalid activityID or activity already timed out or invoking workflow is completed")
+			if reply != nil || err == nil || terminalStatus(err, want) != nil {
+				return fmt.Errorf("%s completion replay reply=%t status=%v", stage, reply != nil, status.Convert(err).Proto())
+			}
+			if current, err := snapshot(9, 0); err != nil || current != committed {
+				return fmt.Errorf("%s replay changed SQL: %v", stage, err)
+			}
+			fmt.Printf("lost completion run=%s stage=%s NotFound=%q SQL unchanged next=9 pending=0\n", run.GetRunID(), stage, want.Error())
+			return noBacklog()
+		}
+		if err := reject("recovered"); err != nil {
+			return err
+		}
+		if !time.Now().Before(due) {
+			return fmt.Errorf("completion replay missed original deadline %v", due)
+		}
+		quiet, cancel := context.WithTimeout(ctx, timeout+24*time.Second)
+		timer := time.AfterFunc(timeout+time.Second, cancel)
+		defer timer.Stop()
+		defer cancel()
+		extra, err := api.PollActivityTaskQueue(quiet, &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: activityQueue, Identity: "negative-control"})
+		if ctx.Err() != nil || quiet.Err() != context.Canceled || status.Code(err) != codes.Canceled || extra != nil || time.Now().Before(due.Add(delay)) {
+			return fmt.Errorf("unexpected post-completion delivery or short poll: %v", err)
+		}
+		if err := reject("past-timeout"); err != nil {
+			return err
+		}
+		if err := workflow.completeTask(ctx, run.GetRunID(), true); err != nil {
+			return err
+		}
+		final, err := workflow.history(ctx, run.GetRunID())
+		if err != nil || len(final) != 11 || !proto.Equal(&historypb.History{Events: events}, &historypb.History{Events: final[:8]}) || final[8].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 8 || final[9].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 9 || final[10].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 10 {
+			return fmt.Errorf("unexpected final history length=%d: %v", len(final), err)
+		}
+		fmt.Printf("lost completion run=%s %s->%s dropped=1 schedule=5 start=6 completion=7 events=11 quiet=26s\n", run.GetRunID(), owner, replacement)
 		return nil
 	}
 	if owner != replacement {
