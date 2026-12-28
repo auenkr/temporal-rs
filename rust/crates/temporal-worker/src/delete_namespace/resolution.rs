@@ -23,7 +23,9 @@ impl NamespaceReader for MetadataManager {
         &self,
         request: &GetNamespaceRequest,
     ) -> Result<Option<NamespaceDetail>, ServiceError> {
-        Ok(Some(self.get_namespace(request).await?.detail.into_message()))
+        Ok(Some(
+            self.get_namespace(request).await?.detail.into_message(),
+        ))
     }
 }
 
@@ -59,13 +61,20 @@ pub async fn get_namespace_info(
         })?;
     let corrupt = || Error::application("namespace info is corrupted", "", false);
     let detail = detail.ok_or_else(corrupt)?;
-    let info = detail.info.filter(|info| !info.id.is_empty()).ok_or_else(corrupt)?;
+    let info = detail
+        .info
+        .filter(|info| !info.id.is_empty())
+        .ok_or_else(corrupt)?;
     // The Go factory infers global status from the detail, not the row's global flag.
     let replication = detail.replication_config;
-    let allowed = detail.failover_version == 0 || replication.as_ref().is_some_and(|config| {
-        config.active_cluster_name == current_cluster
-            || !config.clusters.iter().any(|cluster| cluster == current_cluster)
-    });
+    let allowed = detail.failover_version == 0
+        || replication.as_ref().is_some_and(|config| {
+            config.active_cluster_name == current_cluster
+                || !config
+                    .clusters
+                    .iter()
+                    .any(|cluster| cluster == current_cluster)
+        });
     let (active_cluster, clusters) = match replication {
         Some(config) => (config.active_cluster_name, Some(config.clusters)),
         None => (String::new(), None),
