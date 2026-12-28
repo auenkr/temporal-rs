@@ -172,7 +172,8 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		fmt.Printf("renewed run=%s count=%d original=%s recorded=%s due=%s\n", run, index+1, original, beat.AsTime(), due)
 	}
-	if cold {
+	receiver := os.Getenv("FAILBACK_REVERSE_RECEIVER")
+	if cold && receiver == "" {
 		if len(staleTimers) != 2 || len(standby.peers) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" {
 			return fmt.Errorf("cold renewal requires two replicated checkpoints and isolated standby History")
 		}
@@ -278,6 +279,11 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	promotion := time.Now()
 	if err := promote(); err != nil {
 		return err
+	}
+	if receiver != "" {
+		if err := restartHeartbeatReceiver(ctx, active, standby, receiver, query, details, recorded, original); err != nil {
+			return err
+		}
 	}
 	if !overdue && !time.Now().Before(original) {
 		return fmt.Errorf("promotion missed deadline %s", original)
@@ -577,4 +583,66 @@ func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query 
 		return nil
 	})
 	return replica, err
+}
+
+// The namespace has moved to the pinned Go sender. Only restart the old
+// owner's History, leaving both databases and every other process in place.
+func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluster, impl string, query *wf.DescribeActivityExecutionRequest, details *common.Payloads, recorded, original time.Time) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (impl != "go" && impl != "rust") || len(former.peers) != 2 || len(sender.peers) != 2 {
+		return fmt.Errorf("reverse receiver needs two isolated History processes")
+	}
+	old := former.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, "go"); err != nil {
+		return err
+	}
+	if _, err := verifiedExecutable(sender.peers[0].Process.Pid, "go"); err != nil {
+		return err
+	}
+	run := uuid.MustParse(query.RunId)
+	db := workerCluster{restoreCluster: former}
+	timers := func() (string, error) {
+		return db.sql(ctx, fmt.Sprintf(`SELECT shard_id,visibility_timestamp,task_id,data_encoding,encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0 ORDER BY shard_id,visibility_timestamp,task_id`, run))
+	}
+	before, err := standaloneRows(ctx, "global_"+former.name, run)
+	if err != nil {
+		return err
+	}
+	pending, err := timers()
+	if err != nil || pending == "" {
+		return fmt.Errorf("missing former owner timers: %v", err)
+	}
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	former.peers[0] = nil
+	if err := old.Wait(); err == nil || old.ProcessState.Success() {
+		return fmt.Errorf("former owner did not crash")
+	}
+	next, err := former.launch(ctx, os.Getenv(strings.ToUpper(impl)+"_SERVER"), "reverse-receiver-"+impl, "history")
+	if err != nil {
+		return err
+	}
+	former.peers[0] = next
+	if _, err := verifiedExecutable(next.Process.Pid, impl); err != nil || next.Process.Pid == old.Process.Pid {
+		return fmt.Errorf("invalid reverse receiver pid=%d: %v", next.Process.Pid, err)
+	}
+	if err := awaitRestoreFor(ctx, time.Until(original), "reverse receiver reloaded before first deadline", func(call context.Context) error {
+		desc, err := former.workflow.DescribeActivityExecution(call, query)
+		i := desc.GetInfo()
+		if err != nil || i.GetRunId() != query.RunId || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 2 ||
+			!i.GetLastHeartbeatTime().AsTime().Equal(recorded) || !proto.Equal(i.GetHeartbeatDetails(), details) || desc.GetOutcome() != nil || i.GetCloseTime() != nil {
+			return fmt.Errorf("former owner checkpoint: %v %v", desc, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if after, err := standaloneRows(ctx, "global_"+former.name, run); err != nil || after != before {
+		return fmt.Errorf("receiver restart changed activity rows: %v", err)
+	}
+	if after, err := timers(); err != nil || after != pending {
+		return fmt.Errorf("receiver restart changed physical timer rows: %v", err)
+	}
+	fmt.Printf("reverse receiver=%s pid=%d->%d sender=go pid=%d run=%s checkpoint=2 rows and timers unchanged\n", impl, old.Process.Pid, next.Process.Pid, sender.peers[0].Process.Pid, run)
+	return nil
 }

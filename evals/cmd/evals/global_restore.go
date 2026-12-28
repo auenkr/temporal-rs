@@ -246,7 +246,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
-	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
+	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true" || os.Getenv("FAILBACK_REVERSE_RECEIVER") != "")
 	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_timeout_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_schedule_to_start" {
 		isolateHistory = true
 	}

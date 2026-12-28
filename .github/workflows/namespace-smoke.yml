@@ -540,6 +540,10 @@ jobs:
                   export FAILBACK_COLD_RENEWALS=true FAILBACK_SWAP_RENEWALS=true
                   export FAILBACK_HEARTBEAT_LIMIT="${{ endsWith(inputs.fixture, 'limit-promoted-heartbeat-retry') }}"
                   export FAILBACK_HEARTBEAT_REVERSE="${{ startsWith(inputs.fixture, 'reverse-') }}"
+                  if [[ '${{ inputs.fixture }}' == reverse-receiver-* ]]; then
+                    export FAILBACK_REVERSE_RECEIVER="${{ matrix.peers == 'activity-receiver' && 'rust' || 'go' }}"
+                    export RESTORE_RUST_PEERS=go FAILBACK_SWAP_RENEWALS=false
+                  fi
                 elif [[ '${{ inputs.fixture }}' == cold-repeated-heartbeat || '${{ inputs.fixture }}' == swap-repeated-heartbeat ]]; then
                   export FAILBACK_COLD_RENEWALS=true FAILBACK_REPEATED_HEARTBEAT=true FAILBACK_RENEWED_HEARTBEAT=true
                   export FAILBACK_SWAP_RENEWALS="${{ inputs.fixture == 'swap-repeated-heartbeat' }}"
