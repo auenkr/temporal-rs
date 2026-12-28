@@ -142,7 +142,10 @@ async fn read_only_count() {
         .await
         .unwrap();
     let capture = Arc::new(temporal_common::metrics::Capture::default());
-    let mut scan = UnknownState {
+    let clock=temporal_common::clock::EventTimeSource::new();
+    clock.update("2026-08-21T12:00:00Z".parse().unwrap());
+    let frontend=Arc::new(Descriptions::default());
+    let mut scan = Invariants {clock:Arc::new(clock),frontend:frontend.clone(),
         config,
         namespaces,
         cluster: "active".into(),
@@ -151,7 +154,7 @@ async fn read_only_count() {
         limiter: DynamicRateLimiter::outgoing(|| 100.0),
     };
     let oracle = std::fs::read_to_string(std::env::var("SCAN_ORACLE").unwrap()).unwrap();
-    let count = scan.pass().await.unwrap().unwrap();
+    let count = scan.pass(Kind::Unknown).await.unwrap().unwrap();
     assert_eq!(count, 2);
     assert_eq!(
         oracle,
@@ -190,7 +193,7 @@ async fn read_only_count() {
         cancel.cancel();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(25), async {
-        tokio::join!(scan.run(ctx), stop)
+        tokio::join!(scan.run(Kind::Unknown,ctx), stop)
     })
     .await
     .unwrap();
@@ -203,9 +206,43 @@ async fn read_only_count() {
             .all(|r| r.value == temporal_common::metrics::RecordedValue::Counter(2))
     );
     assert!(capture.named(ERRORS.name()).is_empty());
+    assert_eq!(scan.pass(Kind::Stuck).await.unwrap(),Some(1));
+    assert_eq!(scan.pass(Kind::Overdue).await.unwrap(),Some(96));
+    let extra=std::fs::read_to_string(format!("{}.more",std::env::var("SCAN_ORACLE").unwrap())).unwrap();
+    let ids=frontend.0.lock().unwrap().join(",");
+    assert_eq!(extra,format!("{}\n{}\n{}",scan.query(Kind::Stuck),scan.query(Kind::Overdue),ids));
+    for (metric,total) in [(STUCK,1),(OVERDUE,96),(CAP,1),(STALE,3)]{
+        let sum:i64=capture.named(metric.name()).iter().map(|row|match row.value{temporal_common::metrics::RecordedValue::Counter(n)=>n,_=>panic!()}).sum();
+        assert_eq!(sum,total,"{}",metric.name());
+    }
     scan.cluster = "other".into();
-    assert_eq!(scan.pass().await.unwrap(), None);
+    assert_eq!(scan.pass(Kind::Unknown).await.unwrap(), None);
     scan.namespaces.stop();
     scan.visibility.close().await;
     println!("Go and Rust matched {oracle}");
+}
+
+#[derive(Default)]
+struct Descriptions(std::sync::Mutex<Vec<String>>);
+
+use temporal_proto::temporal::api::{schedule::v1::{Schedule,ScheduleState,ScheduleInfo},workflowservice::v1::DescribeScheduleResponse};
+#[tonic::async_trait]
+impl WorkflowService for Descriptions {
+    async fn describe_schedule(&self,r:tonic::Request<DescribeScheduleRequest>)->Result<tonic::Response<DescribeScheduleResponse>,tonic::Status>{
+        let req=r.into_inner();
+        assert_eq!(req.namespace,NAMESPACE);
+        self.0.lock().unwrap().push(req.schedule_id.clone());
+        let times=match req.schedule_id.as_str(){
+            "schedule-109"|"schedule-105"=>vec![],
+            "schedule-108"=>vec!["2026-08-21T13:00:00Z"],
+            "schedule-107"=>vec!["2026-08-21T11:50:00Z"],
+            "schedule-106"=>return Err(tonic::Status::unavailable("fixture")),
+            _=>vec!["2026-08-21T13:00:00Z","2026-08-21T10:00:00Z"],
+        };
+        Ok(tonic::Response::new(DescribeScheduleResponse{
+            schedule:Some(Schedule{state:Some(ScheduleState{paused:req.schedule_id=="schedule-109",..Default::default()}),..Default::default()}),
+            info:Some(ScheduleInfo{future_action_times:times.into_iter().map(|s|temporal_common::timestamp::to_proto_timestamp(s.parse().unwrap())).collect(),..Default::default()}),
+            ..Default::default()
+        }))
+    }
 }

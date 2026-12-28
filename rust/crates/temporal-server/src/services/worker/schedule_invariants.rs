@@ -105,7 +105,9 @@ async fn store(
         .map_err(|e| e.to_string())
 }
 
-struct UnknownState {
+struct Invariants {
+    clock:Arc<dyn TimeSource>,
+    frontend:Arc<dyn WorkflowService>,
     config: Arc<Collection>,
     namespaces: Arc<Registry>,
     cluster: String,
@@ -123,8 +125,8 @@ fn eligible(ns: &Namespace, cluster: &str) -> bool {
         && ns.is_active_in(cluster)
 }
 
-impl UnknownState {
-    async fn pass(&self) -> Result<Option<i64>, String> {
+impl Invariants {
+    async fn pass(&self, kind:Kind) -> Result<Option<i64>, String> {
         if !self
             .namespaces
             .all()
@@ -145,11 +147,13 @@ impl UnknownState {
         if !eligible(&ns, &self.cluster) {
             return Ok(None);
         }
+        let query=self.query(kind);
+        if let Kind::Overdue=kind {return self.overdue(ns.id(),query).await.map(Some)}
         let request = CountChasmExecutionsRequest {
             namespace: NAMESPACE.into(),
             namespace_id: ns.id().into(),
             archetype_id: scheduler_archetype_id(),
-            query: QUERY.into(),
+            query,
         };
         let response = self
             .visibility
@@ -157,12 +161,12 @@ impl UnknownState {
             .await
             .map_err(|e| e.to_string())?;
         if response.count > 0 {
-            COUNT.with(&self.metrics).record(response.count);
+            kind.counter().with(&self.metrics).record(response.count);
         }
         Ok(Some(response.count))
     }
 
-    async fn run(&self, ctx: ActivityContext) -> Result<(), Error> {
+    async fn run(&self, kind:Kind, ctx: ActivityContext) -> Result<(), Error> {
         let beats = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -183,11 +187,11 @@ impl UnknownState {
                         false,
                     ));
                 }
-                if let Err(error) = self.pass().await {
+                if let Err(error) = self.pass(kind).await {
                     tracing::warn!(namespace=NAMESPACE,%error,"schedule-invariants scan failed");
                     ERRORS
                         .with(&self.metrics)
-                        .record_with(1, &[Tag::new("sub_scanner", "unknown_state")]);
+                        .record_with(1, &[Tag::new("sub_scanner", kind.label())]);
                 }
                 tokio::time::sleep(opts.scan_interval.to_std()).await;
             }
@@ -203,17 +207,17 @@ impl UnknownState {
 
 pub(super) async fn bind(shared: &Shared, mut global: Global) -> Result<Global, String> {
     let opts = keys::SCHEDULE_INVARIANTS_SCANNER_OPTIONS.get(&shared.dynamic_config);
-    if std::env::var("TEMPORAL_WORKER_UNKNOWN_STATE_EVAL").as_deref() != Ok("1")
-        || !opts.get().unknown_state_enabled
-    {
-        return Ok(global);
+    let flags=opts.get();
+    let enabled=[(Kind::Unknown,"TEMPORAL_WORKER_UNKNOWN_STATE_EVAL",flags.unknown_state_enabled),(Kind::Stuck,"TEMPORAL_WORKER_STUCK_OPEN_EVAL",flags.stuck_open_enabled),(Kind::Overdue,"TEMPORAL_WORKER_OVERDUE_EVAL",flags.overdue_next_action_time_enabled)].into_iter().filter_map(|(kind,key,on)| (on && std::env::var(key).as_deref()==Ok("1")).then_some(kind)).collect::<Vec<_>>();
+    if enabled.is_empty(){return Ok(global);
     }
     let p = &shared.config.persistence;
     target(
         p,
         &std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?,
     )?;
-    let scan = Arc::new(UnknownState {
+    let scan = Arc::new(Invariants {
+        clock:Arc::new(RealTimeSource),frontend:shared.clients.frontend(),
         config: shared.dynamic_config.clone(),
         namespaces: shared.namespaces.clone(),
         cluster: shared.cluster.current_cluster_name().into(),
@@ -230,12 +234,85 @@ pub(super) async fn bind(shared: &Shared, mut global: Global) -> Result<Global, 
             Tag::new("namespace", NAMESPACE),
         ]),
     });
-    global.bind_scanner(Scanner::UnknownState, move |ctx, _| {
-        let scan = scan.clone();
-        async move { scan.run(ctx).await }
-    })?;
+    for kind in enabled {
+        let scan=scan.clone();
+        global.bind_scanner(kind.scanner(), move |ctx,_| {let scan=scan.clone();async move {scan.run(kind,ctx).await}})?;
+    }
     Ok(global)
 }
 
 #[cfg(test)]
 mod tests;
+
+use temporal_common::{clock::{TimeSource,RealTimeSource,add},go::Duration as GoDuration,timestamp::from_proto_timestamp};
+use temporal_proto::temporal::{api::workflowservice::v1::{workflow_service_server::WorkflowService,DescribeScheduleRequest},server::api::visibilityservice::v1::ListChasmExecutionsRequest};
+
+const STUCK:CounterDef=CounterDef::new("schedule_invariants_scanner_stuck_open","",Unit::None);
+const OVERDUE:CounterDef=CounterDef::new("schedule_invariants_scanner_overdue_next_action_time","",Unit::None);
+const STALE:CounterDef=CounterDef::new("schedule_invariants_scanner_overdue_next_action_time_stale_candidate","",Unit::None);
+const CAP:CounterDef=CounterDef::new("schedule_invariants_scanner_overdue_next_action_time_cap_hit","",Unit::None);
+
+#[derive(Clone,Copy)]
+enum Kind {Unknown,Stuck,Overdue}
+impl Kind {
+    fn scanner(self)->Scanner {match self{Self::Unknown=>Scanner::UnknownState,Self::Stuck=>Scanner::StuckOpen,Self::Overdue=>Scanner::OverdueNextAction}}
+    fn label(self)->&'static str{match self{Self::Unknown=>"unknown_state",Self::Stuck=>"stuck_open",Self::Overdue=>"overdue_next_action_time"}}
+    fn counter(self)->CounterDef{match self{Self::Unknown=>COUNT,Self::Stuck=>STUCK,Self::Overdue=>OVERDUE}}
+}
+
+impl Invariants {
+    fn query(&self,kind:Kind)->String {
+        let options=keys::SCHEDULE_INVARIANTS_SCANNER_OPTIONS.get(&self.config).get();
+        let (field,buffer)=match kind{
+            Kind::Unknown=>return QUERY.into(),
+            Kind::Stuck=>("ScheduleIdleCloseTime",GoDuration(GoDuration::from_hours(7*24).0.wrapping_mul(options.stuck_open_idle_time_buffer_multiplier))),
+            Kind::Overdue=>("ScheduleNextActionTime",options.overdue_next_action_time_tolerance),
+        };
+        let threshold=add(self.clock.now(),-buffer);
+        let date=threshold.format("%Y-%m-%dT%H:%M:%S");
+        let fraction=format!(".{:09}",threshold.timestamp_subsec_nanos());
+        let fraction=fraction.trim_end_matches('0').trim_end_matches('.');
+        format!(r#"{field} < "{date}{fraction}Z" AND TemporalSchedulePaused = false AND ExecutionStatus = "Running""#)
+    }
+
+    async fn overdue(&self,id:&str,query:String)->Result<i64,String>{
+        let options=keys::SCHEDULE_INVARIANTS_SCANNER_OPTIONS.get(&self.config);
+        let cap=options.get().overdue_next_action_time_max_checks_per_namespace;
+        let mut checked=0;
+        let mut anomalies=0;
+        let mut request=ListChasmExecutionsRequest{archetype_id:scheduler_archetype_id(),namespace:NAMESPACE.into(),namespace_id:id.into(),query,page_size:100,..Default::default()};
+        'pages:loop{
+            let page=self.visibility.list_chasm_executions(&request).await.map_err(|e|e.to_string())?;
+            for candidate in page.executions{
+                if checked>=cap{
+                    CAP.with(&self.metrics).record(1);
+                    break 'pages;
+                }
+                checked+=1;
+                let schedule_id=candidate.business_id;
+                let response=async {
+                    self.limiter.wait_n(1,None).await.map_err(|e|e.to_string())?;
+                    self.frontend.describe_schedule(tonic::Request::new(DescribeScheduleRequest{
+                        namespace:NAMESPACE.into(),schedule_id:schedule_id.clone(),..Default::default()
+                    })).await.map(|r|r.into_inner()).map_err(|e|e.to_string())
+                }.await;
+                match response{
+                    Ok(desc)=>{
+                        if desc.schedule.and_then(|s|s.state).is_some_and(|s|s.paused){continue}
+                        let threshold=add(self.clock.now(),-options.get().overdue_next_action_time_tolerance);
+                        let overdue=desc.info.is_some_and(|info|info.future_action_times.iter().any(|time|from_proto_timestamp(Some(time))<threshold));
+                        if !overdue {STALE.with(&self.metrics).record(1);continue}
+                    }
+                    Err(error)=>tracing::warn!(%schedule_id,%error,"DescribeSchedule failed"),
+                }
+                tracing::warn!(namespace=NAMESPACE,%schedule_id,"schedule expected to fire");
+                anomalies+=1;
+            }
+            if page.next_page_token.is_empty(){break}
+            request.next_page_token=page.next_page_token;
+            self.limiter.wait_n(1,None).await.map_err(|e|e.to_string())?;
+        }
+        if anomalies>0 {OVERDUE.with(&self.metrics).record(anomalies);}
+        Ok(anomalies)
+    }
+}
