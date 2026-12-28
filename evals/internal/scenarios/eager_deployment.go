@@ -22,8 +22,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func deploymentEager(ctx context.Context, e *Env, mode string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+func deploymentEager(ctx context.Context, e *Env, mode string, replace func(context.Context, string) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	svc := e.Client.WorkflowService()
 	ns, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
@@ -73,7 +73,8 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 			Namespace: e.Namespace, Identity: identity, TaskToken: poll.TaskToken, DeploymentOptions: options, VersioningBehavior: behavior, Commands: commands,
 		})
 	}
-	rollout := strings.HasSuffix(mode, "-rollout")
+	handoff := strings.HasSuffix(mode, "-replace")
+	rollout := handoff || strings.HasSuffix(mode, "-rollout")
 	if rollout {
 		identity = mode + "-initial"
 		if _, err := workflowTask(nil); err != nil {
@@ -99,6 +100,11 @@ func deploymentEager(ctx context.Context, e *Env, mode string) error {
 		}
 		if behavior == enums.VERSIONING_BEHAVIOR_AUTO_UPGRADE {
 			options.BuildId = "green"
+		}
+		if handoff {
+			if err := replace(ctx, mode); err != nil {
+				return fmt.Errorf("replace history: %w", err)
+			}
 		}
 		if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "after-change", nil); err != nil {
 			return err

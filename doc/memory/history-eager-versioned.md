@@ -102,3 +102,13 @@ The isolated Actions fixture completes a workflow task on blue, updates both que
 Only the expected build polls after the change. These cases verify successful routing and linked completions without testing competing build polls, deployment management workflows or a real deployment.
 
 With both rollout cases, M2 expects 26 scenarios per owner, 20 inline grants, 21 Matching starts, two pre-start cancellations, 41 completions and two legacy rejections. The source run did not verify this combined matrix.
+
+## History replacement after the simulated current change
+
+`wip/m5-eager-rollout-replace` extends `7644a765b` with four fixture cases. Actions PostgreSQL `history_eager_peers` run `52195287066` passed at `92815a0c1d9919d56ffd6202c6ff851a267715b8` (job `161404227111`, artifact `18010303743`). All 27 cases passed once on each side with 21 inline grants, 23 Matching starts, 44 completions and two legacy rejections. No runtime changes were needed.
+
+Each case starts a fresh workflow. After the blue workflow task completes and the disposable queue changes to green current and blue draining, the harness replaces History before signaling. Both pinned and auto-upgrade have an `out` case (Rust → Go in the candidate) and a `back` case (Go → Rust in the candidate). Each corresponding baseline replaces Go with a fresh pinned Go process. The harness closes the first trace window and verifies its listener before stopping History. The resumed window opens after a new listener is verified. The checker requires five distinct History PIDs per suite, unchanged Go peer PIDs, the same workflow run across both phases, and both activity deliveries after replacement.
+
+In both directions and Go controls, workflow completion events 4, 8 and 17 recorded blue → blue → blue for pinned and blue → green → green for auto-upgrade. The post-change workflow worker handled the inline activity (9 → 11 → 12). The separate `-poller` identity handled the queued opt-out (10 → 14 → 15). Polls were sequential and only the expected build polled. This verifies continuity across a graceful replacement before the signal. It does not exercise competing polls, abrupt loss or live deployment management.
+
+M2 adds these four replacement cases to the preceding 26. The 30 cases expect 24 inline grants, 25 Matching starts, 49 completions, two pre-start cancellations and two legacy rejections per side. The SQL comparison still covers the six original inline histories only.

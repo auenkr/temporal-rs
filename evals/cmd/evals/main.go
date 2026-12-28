@@ -272,7 +272,36 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		selected = append(selected, scenarios.EagerFallbacks()...)
 		selected = append(selected, scenarios.EagerMixed, scenarios.HistoryEagerCancel)
-		selected = append(selected, scenarios.VersionedEager()...)
+		initial := impl["history"]
+		replace := func(ctx context.Context, name string) error {
+			dir := os.Getenv("HISTORY_PEERS")
+			if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || dir == "" {
+				return errors.New("eager replacement requires isolated Actions storage and peer traces")
+			}
+			window := filepath.Join(dir, "window")
+			if err := os.Remove(window); err != nil {
+				return err
+			}
+			if err := historyPeerProof(ctx, dir, name, impl["history"], "after", c.PIDs()); err != nil {
+				return err
+			}
+			next := cluster.Go
+			if strings.HasSuffix(name, "-back-replace") {
+				next = initial
+			}
+			if err := c.SwapHistory(ctx, next); err != nil {
+				return err
+			}
+			resumed := name + "-resumed"
+			if err := historyPeerProof(ctx, dir, resumed, next, "before", c.PIDs()); err != nil {
+				return err
+			}
+			if err := os.WriteFile(window+".tmp", []byte(resumed), 0600); err != nil {
+				return err
+			}
+			return os.Rename(window+".tmp", window)
+		}
+		selected = append(selected, scenarios.VersionedEager(replace)...)
 	}
 	var writes scenarios.HistoryTimeWrites
 	var options scenarios.HistoryOptions
@@ -900,7 +929,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				return err
 			}
 			if historyDir != "" {
-				if err := historyPeerProof(ctx, dir, scenario.Name, impl["history"], "after", c.PIDs()); err != nil {
+				proofName := scenario.Name
+				if os.Getenv("EVALS_SCENARIO") == "history_eager_peers" && strings.HasSuffix(proofName, "-replace") {
+					proofName += "-resumed"
+				}
+				if err := historyPeerProof(ctx, dir, proofName, impl["history"], "after", c.PIDs()); err != nil {
 					return err
 				}
 			}
