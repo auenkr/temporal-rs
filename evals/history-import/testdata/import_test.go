@@ -38,6 +38,46 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+func importCapture(t *testing.T, ctx context.Context, side, method, address string, pids func() map[string]int) (historyservice.HistoryServiceClient, func()) {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("RESULTS"), "global-direct", method)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(dir, 0700))
+	proof := func(phase string) {
+		raw, err := json.Marshal(pids())
+		check(err)
+		script := filepath.Join(os.Getenv("GITHUB_WORKSPACE"), "evals/scripts/history-import-proof.py")
+		cmd := exec.CommandContext(ctx, "python3", script, phase, method, side, string(raw))
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		check(cmd.Run())
+	}
+	proof("before")
+	file, err := os.Create(filepath.Join(dir, "calls.jsonl"))
+	check(err)
+	t.Cleanup(func() { file.Close() })
+	trace := json.NewEncoder(file)
+	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithUnaryInterceptor(func(ctx context.Context, path string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		var remote peer.Peer
+		err := invoke(ctx, path, req, reply, cc, append(opts, grpc.Peer(&remote))...)
+		if remote.Addr == nil || remote.Addr.String() != address || path != "/temporal.server.api.historyservice.v1.HistoryService/"+method {
+			return fmt.Errorf("unexpected direct call %s peer %v", path, remote.Addr)
+		}
+		check(trace.Encode(map[string]string{"method": path, "peer": remote.Addr.String(), "code": status.Code(err).String(), "message": status.Convert(err).Message()}))
+		return err
+	}))
+	check(err)
+	t.Cleanup(func() { conn.Close() })
+	return historyservice.NewHistoryServiceClient(conn), func() {
+		check(file.Close())
+		proof("after")
+	}
+}
+
 func TestHistoryImport(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "history_import" || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
@@ -79,7 +119,15 @@ func TestHistoryImport(t *testing.T) {
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
-	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	successorCommit := os.Getenv("IMPORT_SUCCESSOR_COMMIT") == "true"
+	lostCommit := os.Getenv("LOST_IMPORT_COMMIT") == "true"
+	if lostCommit && (handlerCrash || lost || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true") {
+		t.Fatal("lost commit requires an isolated run")
+	}
+	if successorCommit && (first == second || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true") {
+		t.Fatal("successor commit requires an isolated cross-implementation run")
+	}
+	interrupted := handlerCrash || lost || lostCommit || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -174,7 +222,7 @@ func TestHistoryImport(t *testing.T) {
 			request.Token = resp.Token
 		}
 		stage(0, 2, true, 4, "0|2")
-		if handlerCrash || lost {
+		if handlerCrash || lost || lostCommit {
 			drop := func(rows string, applied bool) {
 				t.Helper()
 				old := bytes.Clone(request.Token)
@@ -330,21 +378,45 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				t.Logf("handler crash %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
 				return
 			}
-			request.HistoryBatches = raw.HistoryBatches[2:]
-			drop("0|4", true)
-			crash(second)
-			stage(2, 4, true, 6, "0|6")
-			request.HistoryBatches = nil
-			drop("1|6", false)
-			before := snapshot()
-			crash(first)
-			_, err := host.ImportWorkflowExecution(ctx, request)
-			if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
-				t.Fatalf("cold commit replay %v", err)
+			rows, physical := "1|6", "1,3,4,4,5,5"
+			if lostCommit {
+				rows, physical = "1|4", "1,3,4,5"
+			} else {
+				request.HistoryBatches = raw.HistoryBatches[2:]
+				drop("0|4", true)
 			}
 			crash(second)
+			if lostCommit {
+				stage(2, 4, true, 6, "0|4")
+			} else {
+				stage(2, 4, true, 6, "0|6")
+			}
+			request.HistoryBatches = nil
+			original := proto.Clone(request)
+			drop(rows, false)
+			before := snapshot()
+			replay := func() {
+				t.Helper()
+				if !proto.Equal(original, request) || snapshot() != before {
+					t.Fatal("commit request or persisted state changed before replay")
+				}
+				resp, err := host.ImportWorkflowExecution(ctx, request)
+				if resp != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
+					t.Fatalf("commit replay %v: %v", resp, err)
+				}
+				verify(rows)
+			}
+			crash(first)
+			replay()
+			if lostCommit {
+				replay()
+			}
+			crash(second)
+			if lostCommit {
+				replay()
+			}
 			got := read(target)
-			if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n1,3,4,4,5,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+			if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n"+physical+"|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 				t.Fatalf("unexpected durable state %s logical nodes %v", before, got.HistoryNodeIds)
 			}
 			for i, batch := range got.HistoryBatches {
@@ -352,11 +424,16 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 					t.Fatalf("cold batch %d changed", i)
 				}
 			}
-			verify("1|6")
+			verify(rows)
+			if lostCommit {
+				t.Logf("lost commit only %s -> %s run=%s three unchanged replays exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
+				return
+			}
 			t.Logf("lost responses %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
 			return
 		}
 		crash(second)
+		resumePID := servers.PIDs()["history"]
 		stage(1, 2, false, 4, "0|2")
 		request.HistoryBatches = raw.HistoryBatches[3:]
 		_, err := host.ImportWorkflowExecution(ctx, request)
@@ -370,8 +447,13 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 		}
 		verify("0|2")
 		stage(2, 4, true, 6, "0|4")
-		crash(first)
-		stage(2, 4, false, 6, "0|4")
+		coldReader := second
+		if successorCommit {
+			coldReader = first
+		} else {
+			crash(first)
+			stage(2, 4, false, 6, "0|4")
+		}
 		request.HistoryBatches = nil
 		commit, err := host.ImportWorkflowExecution(ctx, request)
 		check(err)
@@ -379,7 +461,14 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			t.Fatalf("invalid commit %v", commit)
 		}
 		verify("1|4")
-		crash(second)
+		if successorCommit {
+			if servers.PIDs()["history"] != resumePID {
+				t.Fatal("History changed between resume and commit")
+			}
+			_, err := verifiedExecutable(resumePID, second)
+			check(err)
+		}
+		crash(coldReader)
 		got := read(target)
 		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 			t.Fatalf("cold nodes %v", got.HistoryNodeIds)
@@ -390,13 +479,22 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			}
 		}
 		verify("1|4")
+		if successorCommit {
+			t.Logf("successor commit %s -> %s -> %s pid=%d cold=%d run=%s exact cold nodes %v", first, second, coldReader, resumePID, servers.PIDs()["history"], target.RunId, got.HistoryNodeIds)
+			return
+		}
 		t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
 		return
 	}
+	var finishImport func()
 	for index, batch := range raw.HistoryBatches {
 		if index == 1 {
+			prior := servers.PIDs()["history"]
 			check(servers.SwapHistory(ctx, second))
-			host = connect(second)
+			if prior == servers.PIDs()["history"] {
+				t.Fatal("import owner did not restart")
+			}
+			host, finishImport = importCapture(t, ctx, second, "ImportWorkflowExecution", "127.0.0.1:7234", servers.PIDs)
 		}
 		request.HistoryBatches = []*commonpb.DataBlob{batch}
 		response, err := host.ImportWorkflowExecution(ctx, request)
@@ -422,6 +520,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 		t.Fatalf("bad commit: %v", response)
 	}
 	verify("1|2")
+	finishImport()
 	check(servers.SwapHistory(ctx, first))
 	host = connect(first)
 	imported := read(target)
@@ -1261,11 +1360,33 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 	defer conn.Close()
 	host, ns = historyservice.NewHistoryServiceClient(conn), desc.NamespaceInfo.Id
 	database, target = "global_standby", tied
+	deliveryHost := host
+	standbyPID := standby.peers[0].Process.Pid
 	deliver := func(ctx context.Context, blob *commonpb.DataBlob) error {
-		_, err := host.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob})
-		return err
+		var remote peer.Peer
+		_, err := deliveryHost.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: tied, VersionHistoryItems: loser.VersionHistory.Items, Events: blob}, grpc.Peer(&remote))
+		if err != nil {
+			return err
+		}
+		if remote.Addr == nil || remote.Addr.String() != "127.0.0.1:8234" {
+			t.Fatalf("unexpected ReplicateEventsV2 peer %v", remote.Addr)
+		}
+		binary, err := verifiedExecutable(standbyPID, second)
+		check(err)
+		listeners, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :8234").CombinedOutput()
+		check(err)
+		if bytes.Count(listeners, []byte("pid=")) != 1 || !bytes.Contains(listeners, []byte(fmt.Sprintf("pid=%d,", standbyPID))) {
+			t.Fatalf("unexpected standby listener for pid=%d: %s", standbyPID, listeners)
+		}
+		t.Logf("ReplicateEventsV2 OK standby=%s peer=%s pid=%d binary=%s", second, remote.Addr, standbyPID, binary)
+		return nil
 	}
 	check(awaitRestore(ctx, "passive start", func(ctx context.Context) error { return deliver(ctx, loser.HistoryBatches[0]) }))
+	passive, finishReplication := importCapture(t, ctx, second, "ReplicateEventsV2", "127.0.0.1:8234", func() map[string]int {
+		group := standby.peers[len(standby.peers)-1].Process.Pid
+		return map[string]int{"frontend": standby.frontend.Process.Pid, "worker": group, "matching": group, "history": standby.peers[0].Process.Pid}
+	})
+	deliveryHost = passive
 	check(deliver(ctx, loser.HistoryBatches[1]))
 	var passiveRow string
 	var passiveBranch *historyspb.VersionHistory
@@ -1284,6 +1405,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			t.Fatalf("passive retry %d replaced original suppression batch", i)
 		}
 	}
+	finishReplication()
 	t.Logf("%s retries -> %s passive retained original events", first, second)
 }
 

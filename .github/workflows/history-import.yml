@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/history-import.yml
       - evals/history-import/testdata/import_test.go
+      - evals/scripts/history-import-proof.py
       - evals/internal/cluster/frontend_pair.go
       - rust/crates/temporal-history/src/engine/replication/import.rs
       - rust/crates/temporal-history/Cargo.toml
@@ -86,6 +87,10 @@ jobs:
           grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/interrupted.log"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/import.log"
           grep -F -- '--- PASS: TestHistoryImport' "$RUNNER_TEMP/import.log"
+          test "$(grep -Fc "ReplicateEventsV2 OK standby=$SECOND peer=127.0.0.1:8234 pid=" "$RUNNER_TEMP/import.log")" = 5
+          cp "$RUNNER_TEMP/import.log" "$RESULTS/import.log"
+          test "$(grep -Fc "global direct verified ImportWorkflowExecution $SECOND 127.0.0.1:7234 2" "$RUNNER_TEMP/import.log")" = 1
+          test "$(grep -Fc "global direct verified ReplicateEventsV2 $SECOND 127.0.0.1:8234 4" "$RUNNER_TEMP/import.log")" = 1
           test -z "$(gofmt -l "$source" internal/cluster/cluster.go internal/cluster/frontend_pair.go)"
       - if: always() && matrix.first == 'go' && matrix.second == 'go'
         working-directory: rust
@@ -98,3 +103,26 @@ jobs:
           name: history-import-${{ matrix.first }}-${{ matrix.second }}
           path: logs
           retention-days: 3
+  verify-import:
+    needs: import
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tested
+          submodules: true
+          persist-credentials: false
+      - run: python3 tested/evals/scripts/history-isolated-evidence.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: '{"family":"import","revision":"${{ github.sha }}","run":"${{ github.run_id }}"}'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-supplement-import-${{ github.run_id }}
+          path: supplement.json
+          if-no-files-found: error
