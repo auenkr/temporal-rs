@@ -3,6 +3,7 @@
 mod activity;
 mod cache;
 mod eager;
+mod heartbeat;
 mod rpc;
 
 pub use cache::WorkflowCache;
@@ -60,6 +61,8 @@ pub struct WorkerConfig {
     /// Who the server takes this worker for. Not part of the histories.
     pub client_name: &'static str,
     pub client_version: &'static str,
+    /// Publish this worker as a single-worker SDK client when the namespace supports it.
+    pub worker_heartbeats: bool,
     /// The workflow runs that stay in memory, possibly together with those of other workers.
     pub cache: Arc<WorkflowCache>,
     pub workflow_pollers: usize,
@@ -89,6 +92,7 @@ impl WorkerConfig {
             use_versioning: false,
             client_name: SDK_NAME,
             client_version: SDK_VERSION,
+            worker_heartbeats: false,
             cache: WorkflowCache::new(10_000),
             workflow_pollers: 2,
             activity_pollers: 2,
@@ -175,10 +179,12 @@ pub async fn run(
             c.describe_namespace(r).await
         }) => namespace?,
     };
-    let polls_end = namespace
+    let namespace_caps = namespace
         .namespace_info
         .and_then(|info| info.capabilities)
-        .is_some_and(|capabilities| capabilities.worker_poll_complete_on_shutdown);
+        .unwrap_or_default();
+    let polls_end = namespace_caps.worker_poll_complete_on_shutdown;
+    let heartbeats = config.worker_heartbeats && namespace_caps.worker_heartbeats;
 
     let instance_key = uuid::Uuid::new_v4().to_string();
     let sticky_queue = if config.cache.is_enabled() {
@@ -217,7 +223,17 @@ pub async fn run(
         end_activities: CancellationToken::new(),
     });
     // Of its own, because an error stops all pollers.
-    shared.run(stop.child_token(), polls_end, eager).await
+    let stop = stop.child_token();
+    let running = shared.clone().run(stop.clone(), polls_end, eager);
+    tokio::pin!(running);
+    if heartbeats {
+        tokio::select! {
+            result = &mut running => return result,
+            () = stop.cancelled() => {}
+            () = shared.heartbeats() => {}
+        }
+    }
+    running.await
 }
 
 impl Shared {

@@ -13,10 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go]
-        frontend: [go]
-        matching: [go]
-        worker: [go, rust]
+        include:
+          - {history: go, frontend: go, matching: go, worker: go}
+          - {history: go, frontend: go, matching: go, worker: rust}
+          - {history: rust, frontend: rust, matching: rust, worker: rust}
     services:
       postgres:
         image: postgres:17.5
@@ -68,7 +68,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt --all -- --check
+          cargo fmt --all -- --check > "$RUNNER_TEMP/format" || head -100 "$RUNNER_TEMP/format"
           features=()
           if [[ "$WORKER_IMPL" == rust ]]; then
             features=(--features worker-batch)
@@ -90,6 +90,11 @@ jobs:
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           ../bin/executor.test -test.v -test.timeout=8m -test.run '^TestAutomaticWorkerLease$' | tee "$RESULTS/executor.log"
           grep -F -- '--- PASS: TestAutomaticWorkerLease' "$RESULTS/executor.log"
+          if [[ "$WORKER_IMPL" == rust ]]; then
+            EVALS_SCENARIO=frontend_worker_lease ../bin/executor.test -test.v -test.timeout=8m -test.run '^TestFrontendWorkerLease$' | tee "$RESULTS/public.log"
+            grep -F -- '--- PASS: TestFrontendWorkerLease' "$RESULTS/public.log"
+          fi
+          test ! -s "$RUNNER_TEMP/format"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

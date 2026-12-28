@@ -200,7 +200,17 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "worker heartbeats must have the same grouping key" {
 			t.Fatalf("mixed grouping keys returned %v", err)
 		}
-		query := fmt.Sprintf("SELECT count(*) FROM current_chasm_executions WHERE namespace_id=uuid_send('%s'::uuid) AND archetype_id=%d", uuid.MustParse(id), farm.Fingerprint32([]byte("worker.group")))
+		// Only the independently verified System Worker may have created a lease.
+		list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
+		must(err)
+		allowed := ""
+		for _, info := range list.GetWorkersInfo() {
+			hb := info.GetWorkerHeartbeat()
+			if hb.GetWorkerIdentity() == want && hb.GetHostInfo().GetProcessId() == fmt.Sprint(initial["worker"]) && hb.GetTaskQueue() == "temporal-sys-per-ns-tq" {
+				allowed = uuid.MustParse(hb.HostInfo.WorkerGroupingKey).String()
+			}
+		}
+		query := fmt.Sprintf("SELECT count(*) FROM current_chasm_executions WHERE namespace_id=uuid_send('%s'::uuid) AND archetype_id=%d AND business_id IS DISTINCT FROM NULLIF('%s','')", uuid.MustParse(id), farm.Fingerprint32([]byte("worker.group")), allowed)
 		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-h", "127.0.0.1", "-U", "temporal", "-d", "temporal_lease", "-c", query)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 		raw, err := cmd.Output()
