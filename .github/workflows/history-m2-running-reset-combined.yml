@@ -1,0 +1,19 @@
+name: M2 running reset and replay
+on:
+  push:
+    branches: [t3/history-m2-running-reset-combined]
+permissions:
+  contents: read
+jobs:
+  running:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      running_reset: true
+  termination:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      terminate_pending_reset: true
+  retryable:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      retryable_reset_heartbeat: true
