@@ -1,0 +1,12 @@
+name: Concurrent standalone reuse after cancellation
+on:
+  push:
+    branches: [t3/history-canceled-reuse-race]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_canceled_race

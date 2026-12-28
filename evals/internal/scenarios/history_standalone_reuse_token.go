@@ -32,6 +32,10 @@ func HistoryStandaloneReuseCanceled(original string) Scenario {
 	return standaloneReuseScenario(original, "history_standalone_reuse_canceled", true)
 }
 
+func HistoryStandaloneCanceledRace(original string) Scenario {
+	return standaloneReuseScenario(original, "history_standalone_canceled_race", true)
+}
+
 func standaloneReuseScenario(original, name string, canceled bool) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
@@ -42,7 +46,7 @@ func standaloneReuseScenario(original, name string, canceled bool) Scenario {
 		api := wf.NewWorkflowServiceClient(conn)
 		from := original
 		for _, to := range []string{original, cluster.Go, original} {
-			if err := reuseTokenCase(ctx, env, api, to, canceled); err != nil {
+			if err := reuseTokenCase(ctx, env, api, to, canceled, name == "history_standalone_canceled_race"); err != nil {
 				return fmt.Errorf("reuse token %s -> %s: %w", from, to, err)
 			}
 			from = to
@@ -51,15 +55,21 @@ func standaloneReuseScenario(original, name string, canceled bool) Scenario {
 	}}
 }
 
-func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, to string, canceled bool) error {
+func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, to string, canceled, race bool) error {
 	id := "token-reuse-" + uuid.NewString()
 	request := &wf.StartActivityExecutionRequest{
 		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "reuse-worker", RequestEagerExecution: true,
 		TaskQueue: &tq.TaskQueue{Name: id}, ActivityType: &common.ActivityType{Name: "reuse"}, StartToCloseTimeout: durationpb.New(time.Minute),
 		IdReusePolicy: enums.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE, RetryPolicy: &common.RetryPolicy{MaximumAttempts: 1},
 	}
-	start := func() (*wf.PollActivityTaskQueueResponse, error) {
-		response, err := api.StartActivityExecution(ctx, request)
+	start := func(concurrent bool) (*wf.PollActivityTaskQueueResponse, error) {
+		var response *wf.StartActivityExecutionResponse
+		var err error
+		if concurrent {
+			response, err = raceClosedActivity(ctx, api, request)
+		} else {
+			response, err = api.StartActivityExecution(ctx, request)
+		}
 		task := response.GetEagerActivityTask()
 		var token tokenpb.Task
 		var ref persistence.ChasmComponentRef
@@ -99,7 +109,7 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 		}
 		return nil
 	}
-	old, err := start()
+	old, err := start(false)
 	if err != nil {
 		return err
 	}
@@ -139,8 +149,22 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 		return fmt.Errorf("replay changed old execution or pointer: %v", err)
 	}
 	fmt.Printf("reuse-token old=%s replay-started=false pointer=unchanged\n", old.ActivityRunId)
+	retired := func() (string, error) {
+		return executionRows(ctx, "", id, old.ActivityRunId, `SELECT jsonb_build_object(
+ 'execution',to_jsonb(e),
+ 'nodes',(SELECT jsonb_agg(to_jsonb(n) ORDER BY chasm_path) FROM chasm_node_maps n WHERE n.workflow_id=:'wid' AND n.run_id=e.run_id))
+ FROM executions e WHERE e.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid)
+ AND EXISTS (SELECT 1 FROM chasm_node_maps n WHERE n.run_id=e.run_id AND n.chasm_path=convert_to('Outcome','UTF8'));`)
+	}
+	var previous string
+	if race {
+		previous, err = retired()
+		if err != nil || previous == "" {
+			return fmt.Errorf("missing canceled predecessor rows: %v", err)
+		}
+	}
 	request.RequestId = uuid.NewString()
-	fresh, err := start()
+	fresh, err := start(race)
 	if err != nil || fresh.GetActivityRunId() == old.ActivityRunId {
 		return fmt.Errorf("distinct ALLOW_DUPLICATE: %v", err)
 	}
@@ -178,6 +202,11 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 			}
 		}
 		fmt.Printf("reuse-token old=%s new=%s completed=%t stale=NotFound pointer=unchanged\n", old.ActivityRunId, fresh.ActivityRunId, result != "")
+		if race {
+			if after, err := retired(); err != nil || after != previous {
+				return fmt.Errorf("canceled predecessor changed across replacement: %v", err)
+			}
+		}
 	}
 	return nil
 }
