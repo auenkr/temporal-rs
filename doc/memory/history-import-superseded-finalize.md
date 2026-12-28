@@ -22,3 +22,7 @@ and all four logical histories and both physical event-5 forks were intact.
 Pick `f4098f760` after `f4dc055d7` or equivalent stale-third coverage.
 Retain both marker checks on the same stale-third log, separate from the
 sibling lease race. No production change or additional suite is required.
+
+## M2 integrated verification
+
+[Actions 52345671136](https://github.com/auenkr/temporal-rs/actions/runs/52345671136) passed at 414e2732f for Rust→Go (161900008899), Rust→Rust (161900009130), Go→Go (161900009235) and Go→Rust (161900009250). Each stale-third invocation required both the cold branch check and the superseded AlreadyExists check. The seven-node sibling race and eight-node ordinary publication remained independent. Superseded finalization was sequential after publication.
