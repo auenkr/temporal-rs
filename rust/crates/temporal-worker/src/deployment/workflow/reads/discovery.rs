@@ -1,3 +1,4 @@
+mod backlog;
 use std::sync::Arc;
 
 use temporal_common::{
@@ -28,6 +29,11 @@ pub struct VersionDiscovery {
     config: Arc<Collection>,
 }
 
+struct DiscoveredVersion {
+    version: Option<temporal_worker_versioning::Version>,
+    queues: Vec<VersionTaskQueueInfo>,
+}
+
 impl VersionDiscovery {
     pub(crate) fn new(
         history: Arc<dyn HistoryService>,
@@ -56,11 +62,11 @@ impl VersionDiscovery {
         }
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::canceled(None)),
-            result = self.query(raw) => result.map_err(|error| crate::service_error(&error)),
+            result = self.query(raw) => result.map(|info| info.queues).map_err(|error| crate::service_error(&error)),
         }
     }
 
-    async fn query(&self, raw: &str) -> Result<Vec<VersionTaskQueueInfo>, ServiceError> {
+    async fn query(&self, raw: &str) -> Result<DiscoveredVersion, ServiceError> {
         let parsed = version::from_string_v31(raw)
             .map_err(|_| {
                 ServiceError::invalid_argument(format!(
@@ -135,6 +141,9 @@ impl VersionDiscovery {
                 });
             }
         }
-        Ok(queues)
+        Ok(DiscoveredVersion {
+            version: state.version,
+            queues,
+        })
     }
 }
