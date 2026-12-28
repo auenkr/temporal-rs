@@ -602,7 +602,9 @@ impl MutableState {
         root.terminate_state = Some(a::ActivityTerminateState { request_id });
         let failure = Failure {
             message,
-            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo { identity })),
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
+                identity,
+            })),
             ..Default::default()
         };
         let outcome = a::ActivityOutcome {
