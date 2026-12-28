@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from eager_deployment_trace import negative_controls, verify_traces
 
 results = Path(sys.argv[1])
 expected = Counter(workflow_activity=1, child_workflow=1, cancellation=1, visibility_list=3)
@@ -74,7 +75,10 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     followups = {}
     workflow_counts = Counter()
     replacement_runs = {}
-    for line in (folder / 'calls.jsonl').read_text().splitlines():
+    lines = (folder / 'calls.jsonl').read_text().splitlines()
+    for name, rows in verify_traces(lines, deployments).items():
+        negative_controls(name, rows)
+    for line in lines:
         row = json.loads(line)
         name = row['scenario'].removesuffix('-resumed')
         resumed = name != row['scenario']
