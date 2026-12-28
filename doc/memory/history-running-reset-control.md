@@ -14,3 +14,12 @@ data stayed identical. Distinct-ID rejection, stale completion and the
 final poll retained 7. Compare replay metadata separately before using
 the post-replay snapshot for subsequent no-write checks. This Go control
 alone establishes no Rust divergence. Hold the termination fixture.
+
+## Follow-up on 2debe145455b0309fc8add3e65c12b8eae8372c9
+
+Actions 52286280702 supersedes the diagnostic hold for this source
+revision. All eight clear and retain cases passed across all four owner
+pairs. Replay advances only root metadata, from 3 to 4 for pending reset
+and 6 to 7 for termination. Data and children remain unchanged. This
+result covers the isolated branch and does not verify a combined pick
+or two-attempt Rust-origin heartbeat starts.
