@@ -45,7 +45,11 @@ fn registry(mock: bool, calls: Calls) -> Arc<Registry> {
                     async move {
                         assert!(ctx.info.is_local);
                         assert_eq!(ctx.info.attempt, 1);
-                        trace.lock().unwrap().push((ctx.info.activity_id.clone(), kind, input.unwrap()));
+                        trace.lock().unwrap().push((
+                            ctx.info.activity_id.clone(),
+                            kind,
+                            input.unwrap(),
+                        ));
                         if kind == "verify" {
                             return Ok(Some(value::single(value::json(
                                 &serde_json::json!({"VerifiedWorkflowCount":1}),
@@ -112,45 +116,64 @@ fn load<T: Message + Default>(path: &Path, name: &str) -> T {
 // The verification marker is the workflow clock for this continuation.
 // Validate both clocks and rates before comparing the remaining fields.
 fn check_clock(commands: &mut [temporal_proto::temporal::api::command::v1::Command]) {
-    let time = commands.iter().find_map(|cmd| {
-        let Command::RecordMarkerCommandAttributes(m) = cmd.attributes.as_ref()? else {return None};
-        let data=json(m.details.get("data"));
-        (data["ActivityType"]=="VerifyReplicationTasks").then(||data["ReplayTime"].as_str().unwrap().to_owned())
-    }).unwrap();
-    let Command::ContinueAsNewWorkflowExecutionCommandAttributes(next)=commands.last_mut().unwrap().attributes.as_mut().unwrap() else{panic!("missing V2 continuation")};
-    let mut input=json(next.input.as_ref());
-    let samples=input["QPSQueue"]["Data"].as_array().unwrap();
-    assert_eq!(samples.len(),2);
-    assert_eq!(samples[0]["Count"],7);
-    assert_eq!(samples[1]["Count"],8);
-    let parse=|s:&str|chrono::DateTime::parse_from_rfc3339(s).unwrap();
-    let timestamp=parse(samples[1]["Timestamp"].as_str().unwrap());
-    assert_eq!(timestamp,parse(&time));
-    let interval=timestamp-parse(samples[0]["Timestamp"].as_str().unwrap());
-    let seconds=interval.num_nanoseconds().unwrap() as f64 / 1e9;
-    assert!(seconds>=2.0);
-    let rate=input["ReplicatedWorkflowCountPerSecond"].as_f64().unwrap();
-    assert!((rate-1.0/seconds).abs()<1e-12);
-    input["QPSQueue"]["Data"][1]["Timestamp"]=Value::Null;
-    input["ReplicatedWorkflowCountPerSecond"]=Value::Null;
-    next.input.as_mut().unwrap().payloads[0].data=serde_json::to_vec(&input).unwrap().into();
+    let time = commands
+        .iter()
+        .find_map(|cmd| {
+            let Command::RecordMarkerCommandAttributes(m) = cmd.attributes.as_ref()? else {
+                return None;
+            };
+            let data = json(m.details.get("data"));
+            (data["ActivityType"] == "VerifyReplicationTasks")
+                .then(|| data["ReplayTime"].as_str().unwrap().to_owned())
+        })
+        .unwrap();
+    let Command::ContinueAsNewWorkflowExecutionCommandAttributes(next) =
+        commands.last_mut().unwrap().attributes.as_mut().unwrap()
+    else {
+        panic!("missing V2 continuation")
+    };
+    let mut input = json(next.input.as_ref());
+    let samples = input["QPSQueue"]["Data"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["Count"], 7);
+    assert_eq!(samples[1]["Count"], 8);
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+    let timestamp = parse(samples[1]["Timestamp"].as_str().unwrap());
+    assert_eq!(timestamp, parse(&time));
+    let interval = timestamp - parse(samples[0]["Timestamp"].as_str().unwrap());
+    let seconds = interval.num_nanoseconds().unwrap() as f64 / 1e9;
+    assert!(seconds >= 2.0);
+    let rate = input["ReplicatedWorkflowCountPerSecond"].as_f64().unwrap();
+    assert!((rate - 1.0 / seconds).abs() < 1e-12);
+    input["QPSQueue"]["Data"][1]["Timestamp"] = Value::Null;
+    input["ReplicatedWorkflowCountPerSecond"] = Value::Null;
+    next.input.as_mut().unwrap().payloads[0].data = serde_json::to_vec(&input).unwrap().into();
 }
 
 // The second list result unblocks generation of page two and verification
 // of page one. Their completion markers can interleave within this task.
-fn concurrent_markers(commands:&mut [temporal_proto::temporal::api::command::v1::Command]) {
-    assert_eq!(commands.len(),4);
-    assert!(matches!(commands[3].attributes,Some(Command::ScheduleActivityTaskCommandAttributes(_))));
-    let id=|cmd:&temporal_proto::temporal::api::command::v1::Command|{
-        let Some(Command::RecordMarkerCommandAttributes(m))=&cmd.attributes else{panic!("expected marker")};
-        assert_eq!(m.marker_name,"LocalActivity");
-        json(m.details.get("data"))["ActivityID"].as_str().unwrap().parse::<usize>().unwrap()
+fn concurrent_markers(commands: &mut [temporal_proto::temporal::api::command::v1::Command]) {
+    assert_eq!(commands.len(), 4);
+    assert!(matches!(
+        commands[3].attributes,
+        Some(Command::ScheduleActivityTaskCommandAttributes(_))
+    ));
+    let id = |cmd: &temporal_proto::temporal::api::command::v1::Command| {
+        let Some(Command::RecordMarkerCommandAttributes(m)) = &cmd.attributes else {
+            panic!("expected marker")
+        };
+        assert_eq!(m.marker_name, "LocalActivity");
+        json(m.details.get("data"))["ActivityID"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
     };
-    let ids:Vec<_>=commands[..3].iter().map(id).collect();
+    let ids: Vec<_> = commands[..3].iter().map(id).collect();
     println!("concurrent marker order {ids:?}");
-    assert!(ids.iter().position(|v|*v==3).unwrap()<ids.iter().position(|v|*v==5).unwrap());
+    assert!(ids.iter().position(|v| *v == 3).unwrap() < ids.iter().position(|v| *v == 5).unwrap());
     commands[..3].sort_by_key(id);
-    assert_eq!(commands[..3].iter().map(id).collect::<Vec<_>>(),[3,4,5]);
+    assert_eq!(commands[..3].iter().map(id).collect::<Vec<_>>(), [3, 4, 5]);
 }
 
 fn compare(actual: Command, expected: Command) {
@@ -278,7 +301,8 @@ async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
         options.supports_sdk_metadata = true;
         options.namespace = "fixture".into();
         let mut run = Run::new(registry(true, calls.clone()), Arc::new(options));
-        let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap() else {
+        let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
+        else {
             panic!("no completion")
         };
         println!("{key}: {} commands", reply.commands.len());
@@ -289,11 +313,11 @@ async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
             assert_eq!(actual, want);
         }
         assert_eq!(reply.commands.len(), expected.commands.len());
-        if v2() && key=="continue-1" {
+        if v2() && key == "continue-1" {
             check_clock(&mut reply.commands);
             check_clock(&mut expected.commands);
         }
-        if v2() && key=="pages-2" {
+        if v2() && key == "pages-2" {
             concurrent_markers(&mut reply.commands);
             concurrent_markers(&mut expected.commands);
         }
@@ -313,7 +337,7 @@ async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
             _ => 2,
         };
         assert_eq!(calls.len(), count);
-        let mut seen=std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for (i, kind, actual) in calls.iter() {
             assert!(seen.insert(i));
             let expected = load(dir, &format!("{case}-local-{i}-{kind}.args"));
