@@ -235,3 +235,7 @@ and two total target executions survived the unused workflow deadline.
 UTC December 27, 2026. This tests Go resuming a pending retry after a
 pre-send fault. Rust takeover during backoff and response loss after
 receiver commit remain separate cases. No production changes.
+
+### M2 combined verification
+
+[Actions 52323118478](https://github.com/auenkr/temporal-rs/actions/runs/52323118478) job 161822637226 passed at 0bc4136d8 on PostgreSQL, one iteration per lane. Use scheduler_to_workflow_drain with scheduler_retry_blocker, scheduler_callback_fault and scheduler_backoff_handback enabled, scheduler_timeout_blocker disabled and only History swapped. Go→Go preserved the retry due at 15:22:38.835 UTC across replacement at 15:22:20.110. Rust→Go preserved 15:24:56.753 across replacement at 15:24:40.731. Both retained the held first target and passed the second-attempt delivery and ordered start checks. This run covers a pre-send failure with Go taking ownership.
