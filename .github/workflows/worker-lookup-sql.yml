@@ -1,0 +1,68 @@
+name: Worker SQL namespace lookup
+on:
+  workflow_call:
+  push:
+    branches: [t3/system-worker-lookup-sql]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      LOOKUP_TRACE: ${{ github.workspace }}/lookup.json
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture pinned Go activity outcomes on PostgreSQL
+        working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh worker_lookup worker_lookup_visibility
+          gofmt ../evals/scripts/worker-lookup-sql.go.inc > service/worker/deletenamespace/lookup_sql_test.go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestWorkerLookupSQL$' ./service/worker/deletenamespace
+          test -s "$LOOKUP_TRACE"
+          export PGPASSWORD="$SQL_PASSWORD"
+          psql -h "$SQL_HOST" -U "$SQL_USER" -d postgres -v ON_ERROR_STOP=1 -c 'ALTER DATABASE worker_lookup SET default_transaction_read_only = on'
+          test "$(psql -h "$SQL_HOST" -U "$SQL_USER" -d worker_lookup -Atc 'SHOW transaction_read_only')" = on
+      - name: Compare registered Rust local activity markers without a parent
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence sql_lookup::postgres_lookup -- --ignored --exact --nocapture | tee ../lookup.log
+          test "$(grep -c '^verified ' ../lookup.log)" = 10
+          rustfmt --edition 2024 --check crates/temporal-worker/src/global.rs crates/temporal-worker/tests/delete_namespace_sequence/sql_lookup.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-sql-lookup
+          path: |
+            lookup.json
+            lookup.log

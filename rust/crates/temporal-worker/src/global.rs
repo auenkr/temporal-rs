@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+pub use deletion::register_namespace_lookup;
 
 struct HistoryScan {
     branches: Arc<dyn scanner::history::Branches>,

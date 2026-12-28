@@ -43,15 +43,17 @@ async fn lookup_info(
     Ok(Some(value::single(value::json(&info))))
 }
 
-pub(super) fn register(registry: &mut Registry, activities: &Activities) {
-    let metadata = activities.metadata.clone();
-    let reader = metadata.clone();
-    let cluster = activities.current_cluster.clone();
+pub fn register_namespace_lookup(registry: &mut Registry, reader: MetadataManager, cluster: String) {
     registry.activity(GET_INFO, move |context, input| {
         let reader = reader.clone();
         let cluster = cluster.clone();
         async move { lookup_info(&reader, &cluster, context.info.is_local, input).await }
     });
+}
+
+pub(super) fn register(registry: &mut Registry, activities: &Activities) {
+    let metadata = activities.metadata.clone();
+    register_namespace_lookup(registry, metadata.clone(), activities.current_cluster.clone());
     let mark = metadata.clone();
     registry.activity(MARK_NAMESPACE_DELETED, move |context, input| {
         let mark = mark.clone();
