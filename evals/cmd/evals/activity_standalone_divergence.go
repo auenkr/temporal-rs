@@ -89,6 +89,9 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 			task.Attributes, task.VersionedTransition = prior.Attributes, prior.VersionedTransition
 		} else {
 			info := art.GetSyncWorkflowStateSnapshotAttributes().GetState().GetExecutionInfo()
+			if info == nil {
+				info = art.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetExecutionInfo()
+			}
 			if info == nil || vt.GetTransitionCount() != 1 || info.LastRunningClock <= override.(int64) {
 				return fmt.Errorf("expected fresh clock snapshot")
 			}

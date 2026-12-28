@@ -370,6 +370,15 @@ func activityRunClock(ctx context.Context, source, target *restoreCluster, name,
 			}
 			clockOverrides.Delete(id)
 			if round == 2 && (boundary == "equal" || boundary == "older" || boundary == "running") {
+				if boundary != "running" {
+					want := previousClock
+					if boundary == "older" {
+						want--
+					}
+					if got, err := clock(target, run); err != nil || got != want {
+						return fmt.Errorf("injected clock got %d want %d: %v", got, want, err)
+					}
+				}
 				return clockDecision(ctx, target, ns, id, first, run, previous[target], boundary)
 			}
 			for _, cell := range cells {
