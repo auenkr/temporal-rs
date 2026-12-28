@@ -362,3 +362,6 @@ async fn isolated_service_dispatch() {
         .expect("mock service dispatch timeout");
     }
 }
+
+#[cfg(test)]
+mod go_history;
