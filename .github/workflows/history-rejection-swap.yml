@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [t3/history-rejection-swap]
+    tags: [verify/m2-history-rejection-p0]
     paths: ['evals/**', '.github/workflows/history-rejection-swap.yml', '.github/workflows/history-delete.yml']
 permissions:
   contents: read
