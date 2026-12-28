@@ -1,4 +1,4 @@
-//! Isolated service probe. Only namespace and cluster metadata can use a real reader.
+//! Isolated read-only migration probes. Lag fixtures can only use a loopback endpoint.
 use async_trait::async_trait;
 use std::sync::Arc;
 use temporal_common::primitives::{
@@ -7,7 +7,7 @@ use temporal_common::primitives::{
 use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_worker::global::{
     Global,
-    migration::{Activities, Metadata, TargetCluster},
+    migration::{Activities, Catchup, Metadata, TargetCluster},
 };
 use temporal_workflow::{ActivityContext, Error, value};
 
@@ -16,17 +16,23 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
         shared.namespaces.clone(),
         shared.config.persistence.num_history_shards,
     )?);
+    let lag = std::env::var("TEMPORAL_WORKER_MIGRATION_STATUS_PORT").ok().map(|raw| {
+        let port = raw.parse::<std::num::NonZeroU16>().map_err(|e|e.to_string())?;
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+        Ok::<_,String>(Catchup {frontend: shared.clients.frontend(),history: Arc::new(StatusReader(HistoryServiceClient::new(endpoint.connect_lazy())))})
+    }).transpose()?;
     global.with_migration(
-        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone(), None)),
+        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone(), None, lag)),
         Arc::new(Probe(
             MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
             metadata,
             Some(TargetCluster(shared.cluster.clone())),
+            None,
         )),
     )
 }
 
-struct Probe(&'static str, Arc<Metadata>, Option<TargetCluster>);
+struct Probe(&'static str, Arc<Metadata>, Option<TargetCluster>, Option<Catchup>);
 
 #[async_trait]
 impl Activities for Probe {
@@ -77,6 +83,13 @@ impl Activities for Probe {
                 "NamespaceID": self.0, "ShardCount": shards
             })))));
         }
+        if !info.is_local && info.workflow_type == "catchup" && info.task_queue == DEFAULT_WORKER_TASK_QUEUE && body["Namespace"].as_str().is_some_and(|s|s.starts_with("evals-migration-")) {
+            return match name {
+                "EmitNamespaceMigrationWorkflowLifecycle" => Ok(None),
+                "WaitCatchup" => self.3.as_ref().ok_or_else(invalid)?.execute(name,ctx,input).await,
+                _ => Err(invalid()),
+            };
+        }
         if info.is_local
             || info.workflow_type != "catchup"
             || info.task_queue != DEFAULT_WORKER_TASK_QUEUE
@@ -95,5 +108,22 @@ impl Activities for Probe {
             }
             _ => Err(invalid()),
         }
+    }
+}
+
+use temporal_proto::temporal::server::api::historyservice::v1::{
+    GetReplicationStatusRequest, GetReplicationStatusResponse,
+    history_service_client::HistoryServiceClient, history_service_server::HistoryService,
+};
+
+struct StatusReader(HistoryServiceClient<tonic::transport::Channel>);
+
+#[tonic::async_trait]
+impl HistoryService for StatusReader {
+    async fn get_replication_status(
+        &self,
+        request: tonic::Request<GetReplicationStatusRequest>,
+    ) -> Result<tonic::Response<GetReplicationStatusResponse>, tonic::Status> {
+        self.0.clone().get_replication_status(request).await
     }
 }

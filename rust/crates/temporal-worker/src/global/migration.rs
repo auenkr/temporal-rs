@@ -1,4 +1,6 @@
 //! Opt-in migration queues for a dedicated test namespace.
+mod catchup;
+pub use catchup::Catchup;
 mod metadata;
 pub use metadata::{Metadata, TargetCluster};
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};

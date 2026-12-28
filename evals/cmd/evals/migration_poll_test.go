@@ -55,6 +55,8 @@ func TestMigrationPoll(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_MOCK=1")
+	lag, statusClient, port := startLagReader(t)
+	env = append(env, "TEMPORAL_WORKER_MIGRATION_STATUS_PORT="+port)
 	impl := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Rust}
 	seedTargetClusters(t, ctx)
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
@@ -91,6 +93,9 @@ func TestMigrationPoll(t *testing.T) {
 			w.RegisterWorkflowWithOptions(migration.CatchupWorkflow, workflow.RegisterOptions{Name: "catchup"})
 			w.RegisterActivityWithOptions(func(context.Context, map[string]any) error { return nil }, activity.RegisterOptions{Name: migrationEmit})
 			w.RegisterActivityWithOptions(func(ctx context.Context, p migration.CatchUpParams) error {
+				if p.Namespace == name {
+					return migration.EvalWaitCatchup(ctx, cli.WorkflowService(), statusClient, p)
+				}
 				if p.TargetCluster == "retry" && activity.GetInfo(ctx).Attempt == 1 {
 					return temporal.NewApplicationError("retry once", "RetryOnce")
 				}
@@ -132,6 +137,7 @@ func TestMigrationPoll(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		checkLagReads(t,ctx,cli,kind,owner,dir,name,lag)
 		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir, target, targetID)
 		probes = append(probes, targetProbe{cli, kind, owner, dir, primitives.MigrationShardedActivityTQ})
 		queues := []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ}
@@ -183,6 +189,7 @@ func checkCatchup(t *testing.T, h *history.History, owner string, run client.Wor
 				phase, status := "namespace_catchup_started", ""
 				if completed == 2 {
 					phase, status = "namespace_catchup_finished", "succeeded"
+					if p.CatchupCluster == "lag-missing" {status = "failed"}
 				}
 				if json.Unmarshal(raw, &in) != nil || in.Phase != phase || in.Status != status || in.Namespace != p.Namespace || in.WorkflowID != run.GetID() || in.RunID != run.GetRunID() || in.FirstRunID != run.GetRunID() || in.WorkflowType != "catchup" || in.Input["catchup_cluster"] != p.CatchupCluster || in.Input["target_cluster"] != p.TargetCluster || a.StartToCloseTimeout.AsDuration() != 10*time.Second || a.RetryPolicy.MaximumAttempts != 1 {
 					t.Fatalf("wrong lifecycle %s %v", raw, a)
@@ -197,6 +204,11 @@ func checkCatchup(t *testing.T, h *history.History, owner string, run client.Wor
 					t.Fatalf("missing retry failure %v", a)
 				}
 			}
+			if completed == 1 && p.CatchupCluster == "lag-disabled" {
+				attempt=2
+				f:=a.GetLastFailure()
+				if f.GetApplicationFailureInfo().GetType()!="Unavailable" || f.GetApplicationFailureInfo().GetNonRetryable() || f.GetMessage()!=disabledMessage {t.Fatalf("wrong disabled retry %v",a)}
+			}
 			if scheduled == 0 || started != 0 || a.ScheduledEventId != scheduled || a.Identity != owner || a.Attempt != attempt {
 				t.Fatalf("wrong start %v", a)
 			}
@@ -210,7 +222,14 @@ func checkCatchup(t *testing.T, h *history.History, owner string, run client.Wor
 			scheduled = 0
 			started = 0
 		}
+		if a:=e.GetActivityTaskFailedEventAttributes();a!=nil{
+			f:=a.Failure
+			if p.CatchupCluster!="lag-missing"||completed!=1||scheduled==0||started==0||a.ScheduledEventId!=scheduled||a.StartedEventId!=started||a.Identity!=owner||f.GetMessage()!=missingMessage||!f.GetApplicationFailureInfo().GetNonRetryable()||f.GetApplicationFailureInfo().GetType()!=""{t.Fatalf("unexpected failure %v",a)}
+			completed++;scheduled=0;started=0
+		}
+		if e.GetWorkflowExecutionFailedEventAttributes()!=nil {if p.CatchupCluster!="lag-missing"{t.Fatal("unexpected workflow failure")};closed++}
 		if e.GetWorkflowExecutionCompletedEventAttributes() != nil {
+			if p.CatchupCluster=="lag-missing"{t.Fatal("missing progress succeeded")}
 			closed++
 		}
 		if e.GetWorkflowTaskFailedEventAttributes() != nil || e.GetWorkflowTaskTimedOutEventAttributes() != nil {
