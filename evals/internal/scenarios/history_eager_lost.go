@@ -12,6 +12,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	queue "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -78,10 +79,10 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 			return err
 		}
 		response, ok := reply.(*wf.RespondWorkflowTaskCompletedResponse)
-		if !ok {
+		if !ok || !due.IsZero() {
 			return nil
 		}
-		if !due.IsZero() || len(response.ActivityTasks) != 1 {
+		if len(response.ActivityTasks) != 1 {
 			return fmt.Errorf("unexpected grant count %d", len(response.ActivityTasks))
 		}
 		grant := response.ActivityTasks[0]
@@ -108,13 +109,46 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 		StartToCloseTimeout: durationpb.New(timeout), ScheduleToCloseTimeout: durationpb.New(time.Minute),
 		RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(delay), MaximumAttempts: attempts},
 	}
-	response, err := api.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+	completion := &wf.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace, Identity: "lost-worker", TaskToken: task.TaskToken, Commands: []*command.Command{{
 			CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: schedule},
 		}},
-	})
+	}
+	response, err := api.RespondWorkflowTaskCompleted(ctx, completion)
 	if response != nil || due.IsZero() || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "eval dropped committed eager response" {
 		return fmt.Errorf("response loss not observed: %v", err)
+	}
+	replay := func(stage string, next, pending int) error {
+		snapshot := func() (string, error) {
+			return repairRows(ctx, "", run, fmt.Sprintf(`SELECT to_jsonb(e), to_jsonb(c),
+                (SELECT jsonb_agg(to_jsonb(a) ORDER BY schedule_id) FROM activity_info_maps a WHERE a.run_id=e.run_id),
+                (SELECT jsonb_agg(to_jsonb(n) ORDER BY branch_id,node_id,txn_id) FROM history_node n WHERE n.tree_id=e.run_id)
+                FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
+                WHERE e.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid) AND e.next_event_id=%d
+                AND (SELECT count(*) FROM activity_info_maps a WHERE a.run_id=e.run_id)=%d
+                AND EXISTS (SELECT 1 FROM history_node n WHERE n.tree_id=e.run_id);`, next, pending))
+		}
+		before, err := snapshot()
+		if err != nil || before == "" {
+			return fmt.Errorf("%s missing replay baseline next=%d pending=%d: %v", stage, next, pending, err)
+		}
+		reply, err := api.RespondWorkflowTaskCompleted(ctx, completion)
+		want := serviceerror.ToStatus(serviceerror.NewNotFound("Workflow task not found."))
+		if reply != nil || err == nil || !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
+			return fmt.Errorf("%s replay response=%t grants=%d status=%v want=%v", stage, reply != nil, len(reply.GetActivityTasks()), status.Convert(err).Proto(), want.Proto())
+		}
+		after, err := snapshot()
+		if err != nil || before != after {
+			return fmt.Errorf("%s replay changed persisted state: %v", stage, err)
+		}
+		fmt.Printf("lost eager replay run=%s stage=%s NotFound=%q grants=0 next=%d pending=%d SQL unchanged\n", run.GetRunID(), stage, want.Message(), next, pending)
+		return nil
+	}
+	if err := replay("granted", 6, 1); err != nil {
+		return err
+	}
+	if !time.Now().Before(due) {
+		return fmt.Errorf("grant replay missed deadline %v", due)
 	}
 	if err := noBacklog(); err != nil {
 		return err
@@ -142,6 +176,9 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: activityQueue, Identity: "recovery-worker"}
 	if attempts == 2 {
+		if err := replay("backoff", 6, 1); err != nil {
+			return err
+		}
 		if retryAt.Before(due.Add(delay)) || !time.Now().Before(retryAt) {
 			return fmt.Errorf("retry outside backoff due=%v scheduled=%v", due, retryAt)
 		}
@@ -168,6 +205,9 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32) error {
 		if _, err := api.RespondActivityTaskCompleted(ctx, finish); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "invalid activityID or activity already timed out or invoking workflow is completed" {
 			return fmt.Errorf("duplicate recovery: %v", err)
 		}
+	}
+	if err := replay("resolved", 9, 0); err != nil {
+		return err
 	}
 	quiet, cancel := context.WithTimeout(ctx, 30*time.Second)
 	timer := time.AfterFunc(timeout+time.Second, cancel)
