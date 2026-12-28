@@ -394,3 +394,5 @@ Candidate target ages differed from paired Go by +8.139ms, −18.782ms and
 reached target two slightly earlier in heartbeat time than their controls.
 All six recovered in order. One observation per lane cannot establish
 latency equivalence or rule out differences in first-target completion.
+
+The [watcher timing audit](scheduler-long-outage-budget.md) compares the 30-second cutoff with the persisted retry and second target start in each lane. Both cross-language misses occurred before the retry started.
