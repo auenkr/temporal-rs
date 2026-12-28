@@ -328,6 +328,52 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 					t.Fatalf("unexpected heartbeat recurrence %v", gap)
 				}
 				verify(first)
+				stopping := time.Now()
+				must(c.StopService("worker"))
+				stopped := time.Now()
+				checkPeers := func() {
+					t.Helper()
+					pids := c.PIDs()
+					if len(pids) != 3 || pids["worker"] != 0 {
+						t.Fatalf("unexpected services after stop %v", pids)
+					}
+					for service, pid := range pids {
+						if initial[service] != pid {
+							t.Fatalf("%s changed during Worker shutdown", service)
+						}
+					}
+				}
+				checkPeers()
+				final, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: hb.WorkerInstanceKey})
+				must(err)
+				last := final.GetWorkerInfo().GetWorkerHeartbeat()
+				at := last.GetHeartbeatTime().AsTime()
+				persisted := read(group)
+				t.Logf("shutdown status=%s stop=%v final delta=%v unchanged lease=%t", last.GetStatus(), stopped.Sub(stopping), at.Sub(stopping), persisted == state)
+				if last.GetStatus() != enums.WORKER_STATUS_SHUTTING_DOWN || at.Before(stopping) || at.After(stopped) ||
+					last.GetWorkerInstanceKey() != hb.WorkerInstanceKey || last.GetWorkerIdentity() != want || last.GetTaskQueue() != hb.TaskQueue ||
+					last.GetHostInfo().GetProcessId() != hb.HostInfo.ProcessId || last.GetHostInfo().GetWorkerGroupingKey() != group || !proto.Equal(last.GetStartTime(), hb.GetStartTime()) {
+					t.Fatal("missing or mismatched final Worker heartbeat")
+				}
+				if persisted != state || !stopped.Before(state.due) {
+					t.Fatal("shutdown changed the active durable lease")
+				}
+				time.Sleep(time.Until(state.due))
+				for {
+					current := read(group)
+					if current.run != state.run || time.Now().After(state.due.Add(30*time.Second)) {
+						t.Fatal("lease did not expire in place after shutdown")
+					}
+					if current.due.IsZero() {
+						break
+					}
+					if current != state {
+						t.Fatal("lease was renewed after shutdown")
+					}
+					time.Sleep(300 * time.Millisecond)
+				}
+				checkPeers()
+				t.Logf("shutdown expired in place run=%s", state.run)
 				return
 			}
 			time.Sleep(time.Second)
