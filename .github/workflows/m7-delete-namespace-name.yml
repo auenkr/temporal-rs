@@ -29,10 +29,15 @@ jobs:
           export NAME_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
           export RENAME_CASES="$PWD/evals/scripts/delete-namespace-rename.json"
           export RENAME_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
+          export MARK_CASES="$PWD/evals/scripts/delete-namespace-mark.json"
+          export MARK_TRACE="$RUNNER_TEMP/deleted-mark.jsonl"
+          gofmt evals/scripts/delete-namespace-mark.go.inc > go/service/worker/deletenamespace/mark_parity_test.go
           gofmt evals/scripts/delete-namespace-rename.go.inc > go/service/worker/deletenamespace/rename_parity_test.go
           gofmt evals/scripts/delete-namespace-name.go.inc > go/service/worker/deletenamespace/name_parity_test.go
           cd go
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeleted(Name|Rename)Parity$' ./service/worker/deletenamespace
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeleted(Name|Rename|Mark)Parity$' ./service/worker/deletenamespace
+          test "$(wc -l < "$MARK_TRACE")" = 7
+          cat "$MARK_TRACE"
           test "$(wc -l < "$RENAME_TRACE")" = 8
           cat "$RENAME_TRACE"
           test "$(wc -l < "$NAME_TRACE")" = 11
@@ -44,5 +49,6 @@ jobs:
           rustup toolchain install --no-self-update
           export DELETED_NAME_GO_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
           export DELETED_RENAME_GO_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
-          cargo test --locked -p temporal-worker --test delete_namespace_name --test delete_namespace_rename
-          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_name,tests/delete_namespace_rename}.rs
+          export DELETED_MARK_GO_TRACE="$RUNNER_TEMP/deleted-mark.jsonl"
+          cargo test --locked -p temporal-worker --test delete_namespace_name --test delete_namespace_rename --test delete_namespace_mark
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace.rs crates/temporal-worker/tests/delete_namespace_{name,rename,mark}.rs
