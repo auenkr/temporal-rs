@@ -1147,10 +1147,12 @@ impl MutableState {
             .get_mut("")
             .and_then(|node| node.metadata.attributes.as_mut())
         {
+            let deadline = temporal_chasm::type_id::generate_type_id("activity.scheduleToCloseTimer");
             attrs.pure_tasks.retain(|task| {
                 task.type_id != start_timer()
                     && task.type_id != heartbeat_timer()
                     && task.type_id != pickup_timer()
+                    && task.type_id != deadline
             });
             let dispatch = temporal_chasm::type_id::generate_type_id("activity.dispatch");
             attrs

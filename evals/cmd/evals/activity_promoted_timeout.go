@@ -626,6 +626,10 @@ func verifyCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID
 		}
 	}
 	fmt.Printf("cancel database=%s status=%v count=%d history=%v rootInitial=%v rootLast=%v\n", cell.name, root.Status, info.StateTransitionCount, info.TransitionHistory, meta.InitialVersionedTransition, meta.LastUpdateVersionedTransition)
+	attrs := meta.GetComponentAttributes()
+	if attrs == nil || len(attrs.PureTasks) != 0 || len(attrs.SideEffectTasks) != 0 {
+		return fmt.Errorf("%s canceled root retained tasks: %v", cell.name, attrs)
+	}
 	want := &persistence.VersionedTransition{NamespaceFailoverVersion: 2, TransitionCount: expected}
 	if root.Status != activitypb.ACTIVITY_EXECUTION_STATUS_CANCELED || (count != 0 && info.StateTransitionCount != count) || len(info.TransitionHistory) != 2 || !proto.Equal(info.TransitionHistory[1], want) || !proto.Equal(meta.LastUpdateVersionedTransition, want) {
 		return fmt.Errorf("%s expected canceled root and execution transition %v", cell.name, want)
@@ -702,7 +706,7 @@ func compareCanceledNodes(stage, before, after string) error {
 		roots[i].LastUpdateVersionedTransition = nil
 	}
 	if !proto.Equal(&roots[0], &roots[1]) {
-		return fmt.Errorf("cancel %s changed other root metadata", stage)
+		return fmt.Errorf("cancel %s changed other root metadata: %v -> %v", stage, &roots[0], &roots[1])
 	}
 	fmt.Printf("cancel %s record=%d->%d root transition=2:%d->2:%d data and children unchanged\n", stage, previous, version, previous-1, version-1)
 	return nil
