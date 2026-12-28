@@ -1,13 +1,14 @@
 name: Workflow eager activity owner replacement
 on:
-  push:
-    branches: [t3/history-workflow-eager-owner]
-    paths: ['evals/**', '.github/workflows/history-eager-owner.yml', '.github/workflows/history-delete.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [history_eager_owner, history_eager_heartbeat_cancel, history_eager_heartbeat_retry]
     uses: ./.github/workflows/history-delete.yml
     with:
-      scenario: history_eager_owner
+      scenario: ${{ matrix.scenario }}
