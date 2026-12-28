@@ -590,21 +590,14 @@ impl MutableState {
     ) -> Result<WriteResult> {
         let info = self.standalone_info(false)?;
         let mut root: a::ActivityState = self.activity_data("")?;
-        if let Update::Terminate(req) = &update {
-            if !req.request_id.is_empty()
-                && root
-                    .terminate_state
-                    .as_ref()
-                    .is_some_and(|previous| previous.request_id == req.request_id)
-            {
-                return Ok(WriteResult::Duplicate);
-            }
-            if !self.is_running() {
-                return Err(Error::not_found(format!(
-                    "no running activity execution: it closed with status {:?}",
-                    root.status()
-                )));
-            }
+        if let Update::Terminate(req) = &update
+            && !req.request_id.is_empty()
+            && root
+                .terminate_state
+                .as_ref()
+                .is_some_and(|previous| previous.request_id == req.request_id)
+        {
+            return Ok(WriteResult::Duplicate);
         }
         if let Update::RequestCancel(req) = &update
             && let Some(previous) = &root.cancel_state

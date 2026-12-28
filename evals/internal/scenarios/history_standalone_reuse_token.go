@@ -163,9 +163,13 @@ func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient,
 		}
 		other := proto.Clone(termination).(*wf.TerminateActivityExecutionRequest)
 		other.RequestId = uuid.NewString()
-		if _, err := api.TerminateActivityExecution(ctx, other); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "no running activity execution: it closed with status Terminated" {
+		if _, err := api.TerminateActivityExecution(ctx, other); status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+id {
 			return fmt.Errorf("different termination request: %v", err)
 		}
+		if err := verify(old.ActivityRunId, old.ActivityRunId, "old"); err != nil {
+			return err
+		}
+		fmt.Printf("termination replay=accepted distinct=NotFound preserved=true run=%s\n", old.ActivityRunId)
 	}
 	before, err := reuseSnapshot(ctx, id, old.ActivityRunId, 1)
 	if err != nil {
