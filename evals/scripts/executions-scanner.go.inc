@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/activity"
-    "go.temporal.io/sdk/interceptor"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
@@ -114,7 +114,7 @@ func TestExecutionsOffline(t *testing.T) {
 					require.Equal(t, opts.RetryPolicy.MaximumAttempts, a.RetryPolicy.MaximumAttempts)
 				}
 				r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{Interceptors: []interceptor.WorkerInterceptor{&scannerAliases{}}})
-                require.NoError(t,err)
+				require.NoError(t, err)
 				r.RegisterWorkflowWithOptions(tc.fn, workflow.RegisterOptions{Name: tc.wf})
 				require.NoError(t, r.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), &h))
 			})
@@ -124,24 +124,30 @@ func TestExecutionsOffline(t *testing.T) {
 
 // The SDK replayer exposes no RegisterActivityWithOptions. Restore only the
 // three method aliases from scanner.go. Leave unknown commands untouched.
-type scannerAliases struct { interceptor.WorkerInterceptorBase }
-type aliasInbound struct { interceptor.WorkflowInboundInterceptorBase }
-type aliasOutbound struct { interceptor.WorkflowOutboundInterceptorBase }
+type scannerAliases struct {
+	interceptor.WorkerInterceptorBase
+}
+type aliasInbound struct {
+	interceptor.WorkflowInboundInterceptorBase
+}
+type aliasOutbound struct {
+	interceptor.WorkflowOutboundInterceptorBase
+}
 
 func (*scannerAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
-    return &aliasInbound{interceptor.WorkflowInboundInterceptorBase{Next:next}}
+	return &aliasInbound{interceptor.WorkflowInboundInterceptorBase{Next: next}}
 }
 func (i *aliasInbound) Init(next interceptor.WorkflowOutboundInterceptor) error {
-    return i.Next.Init(&aliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next:next}})
+	return i.Next.Init(&aliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next: next}})
 }
 func (o *aliasOutbound) ExecuteActivity(ctx workflow.Context, name string, args ...any) workflow.Future {
-    switch name {
-    case "ScanOverdueNextActionTime":
-        name=si.OverdueNextActionTimeActivityName
-    case "ScanStuckOpen":
-        name=si.StuckOpenActivityName
-    case "ScanUnknownState":
-        name=si.UnknownStateActivityName
-    }
-    return o.Next.ExecuteActivity(ctx,name,args...)
+	switch name {
+	case "ScanOverdueNextActionTime":
+		name = si.OverdueNextActionTimeActivityName
+	case "ScanStuckOpen":
+		name = si.StuckOpenActivityName
+	case "ScanUnknownState":
+		name = si.UnknownStateActivityName
+	}
+	return o.Next.ExecuteActivity(ctx, name, args...)
 }
