@@ -121,3 +121,27 @@ phases passed. Deletion 161514766411 passed the 23 mock comparisons, five
 sequence replays and 26 individual cases. These are mock metadata and handler
 checks, not an end-to-end invocation from a live parent. The deletion workflow
 remains unregistered; no real namespace was marked or renamed.
+
+## PostgreSQL lookup through the registered local activity
+
+[Run 52232375362](https://github.com/auenkr/temporal-rs/actions/runs/52232375362)
+passed job 161522895963 at `39f3e715b5bd7650f1da457dd49ec810ef97070f`,
+artifact 18024771947 (Go JSON and Rust log). Run 52231738589 had matched
+all ten cases but failed the formatting gate. Only formatting changed.
+
+Pinned Go created two disposable rows on PostgreSQL 17.5 using its metadata
+manager and called GetNamespaceInfoActivity directly. The runner then set
+the database read-only by default and verified a new connection. Rust used
+the real SQL manager and the same lookup registration as the scoped Worker.
+Each synthetic workflow task had only GET_INFO available and produced one
+local marker followed by completion or failure. No mark or parent was bound.
+
+Both ID and name resolved the global row on west (active, allowed), east
+(passive, denied) and removed (not a member, allowed). Both selectors
+resolved the local row on east as allowed despite west being listed active.
+The two absent selectors on east preserved the exact non-retryable
+InvalidArgument message and NamespaceNotFound cause text. All successful
+JSON fields matched. The Go cluster provider was configured by the test;
+this does not exercise membership discovery, live parent dispatch, MySQL,
+or any namespace mutation beyond seeding. The earlier 12-job run was on
+the preceding revision, not this isolated lookup change.
