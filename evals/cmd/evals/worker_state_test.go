@@ -31,7 +31,7 @@ func TestHistoryWorkerState(t *testing.T) {
 	if os.Getenv("EVALS_SCENARIO") != "history_worker_state" {
 		t.Skip("isolated History lease comparison")
 	}
-	testWorkerLease(t, "go", false)
+	testWorkerLease(t, "go", "go", false)
 }
 
 func TestFrontendWorkerLease(t *testing.T) {
@@ -42,10 +42,17 @@ func TestFrontendWorkerLease(t *testing.T) {
 	if frontend != "go" && frontend != "rust" {
 		t.Fatal(frontend)
 	}
-	testWorkerLease(t, frontend, true)
+	matching := os.Getenv("MATCHING_IMPL")
+	if matching == "" {
+		matching = "go"
+	}
+	if matching != "go" && matching != "rust" {
+		t.Fatal(matching)
+	}
+	testWorkerLease(t, frontend, matching, true)
 }
 
-func testWorkerLease(t *testing.T, frontend string, public bool) {
+func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 	t.Helper()
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_lease" {
 		t.Fatal("requires disposable Actions PostgreSQL")
@@ -66,7 +73,7 @@ func testWorkerLease(t *testing.T, frontend string, public bool) {
 	env, err := serverEnvironment()
 	must(err)
 	c, err := cluster.Start(ctx, cluster.Config{
-		Impl:     map[string]string{"frontend": frontend, "history": first, "matching": "go", "worker": "go"},
+		Impl:     map[string]string{"frontend": frontend, "history": first, "matching": matching, "worker": "go"},
 		Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")},
 		Env:      env, LogDir: os.Getenv("RESULTS"),
 	})
@@ -80,6 +87,8 @@ func testWorkerLease(t *testing.T, frontend string, public bool) {
 				kind = owner
 			} else if service == "frontend" {
 				kind = frontend
+			} else if service == "matching" {
+				kind = matching
 			}
 			path, err := verifiedExecutable(pid, kind)
 			must(err)
@@ -125,7 +134,7 @@ func testWorkerLease(t *testing.T, frontend string, public bool) {
 				t.Fatal("Matching heartbeat mismatch")
 			}
 		}
-		t.Logf("frontend=%s peer=%s matching=%d status=%s", frontend, target.Addr, len(beats), status.Code(err))
+		t.Logf("frontend=%s matching=%s peer=%s entries=%d status=%s", frontend, matching, target.Addr, len(beats), status.Code(err))
 		return err
 	}
 	if public {
