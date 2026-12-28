@@ -40,3 +40,14 @@ after the owner had committed. The cold survivor returned nodes
 AlreadyExists and preserved the same nodes and single commit. Verify
 durable state before distinguishing this case from rollback. Rust callers
 and arbitrary transport failures remain outside the comparison.
+
+## Overlapping History and Frontend duplicate replay
+
+After e68e67d4d, queue 771728074 and evidence 085a550b0. Actions
+52159485303 passed at 771728074 on all four owner pairs. The Go
+clients held outbound payloads until both requests were observed with
+neither result delivered. Both received AlreadyExists and the snapshot
+and raw nodes [1 3 4 5] remained unchanged. This establishes client
+overlap only. Keep the sequential controls after this check. The marker
+is absent at 39f6670ad and e1edf6ac6. Coordinate with the bounded import
+owner before the next combined verification.
