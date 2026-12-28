@@ -79,7 +79,8 @@ async fn pinned_commands() {
                 panic!("no completion")
             };
             // Match the Go workflow-only worker at the outbound RPC boundary.
-            let slots = temporal_workflow::worker::eager::reserve(&mut reply.commands, "fixture", None);
+            let slots =
+                temporal_workflow::worker::eager::reserve(&mut reply.commands, "fixture", None);
             assert!(slots.is_empty());
             println!("{key}: {} commands", reply.commands.len());
             std::fs::write(dir.join(format!("{key}.rust")), reply.encode_to_vec()).unwrap();

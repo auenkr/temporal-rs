@@ -29,22 +29,21 @@ jobs:
           mkdir "$RESTORE_DIR"
           echo "RESTORE_DIR=$RESTORE_DIR" >> "$GITHUB_ENV"
           gofmt evals/scripts/restore-commands.go.inc > "$RESTORE_DIR/restore-commands.go.inc"
+          cmp evals/scripts/restore-commands.go.inc "$RESTORE_DIR/restore-commands.go.inc"
           cp "$RESTORE_DIR/restore-commands.go.inc" go/service/worker/restorenamespace/restore_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestRestoreCommands$' ./service/worker/restorenamespace
       - name: Rust command comparison and cold replay
-        if: always()
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/tests/restore_commands.rs
-          git diff > "$RESTORE_DIR/format.patch"
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/fixtures/restore_commands.rs
+          cp crates/temporal-worker/tests/{fixtures/,}restore_commands.rs
           # Expose the real pre-send reservation step only inside this disposable checkout.
           sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
           sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
           cargo test --locked -p temporal-worker --test restore_commands -- --ignored --nocapture --test-threads=1
       - name: Workflow runtime regression tests and lint
-        if: always()
         working-directory: rust
         run: |
           cargo test --locked -p temporal-workflow --lib
