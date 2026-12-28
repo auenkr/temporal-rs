@@ -36,3 +36,16 @@ The physical ID is correlated by queue, reader outcome and the sole acknowledgem
 M2 exposes this diagnostic through the manual `history-standalone-ack-order.yml`
 workflow. The existing replacement workflow remains separate. The results
 above apply to the source revision.
+
+## Deterministic ID 2 first comparison
+
+[Actions 52193256878, job 161397711208](https://github.com/auenkr/temporal-rs/actions/runs/52193256878/job/161397711208) passed at `2b8ca3f8a460656b995a930d53b00a1582d78e2e` against Go `6f1263af4e13f70502187053004d4680d582e043`. The disposable unit tests load synthetic IDs 1 and 2 into a fresh priority reader with watermark zero. Go backdates the last GC timestamp by 16 seconds. Rust advances paused Tokio time by 16 seconds. Both use the existing default deletion threshold and real reader acknowledgement and deletion methods with the matching package's in-memory test store. The workflow requires four identical trace lines after each implementation checks its own expected values.
+
+| Acknowledgement | IDs passed | Watermark | Unacknowledged | Deletion started | Rows after deletion settles |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 0 | 0 | 1 | No | 2 |
+| 2 again | 0 | 0 | 1 | No | 2 |
+| 1 | 2 | 2 | 0 | Yes | 0 |
+| 2 after removal | 0 | 2 | 0 | No | 0 |
+
+ID 2 first is sufficient to retain both rows on both readers even when the interval has elapsed. Repeating that acknowledgement cannot close the gap. Acknowledging ID 1 advances the entire prefix and allows a single deletion. A later duplicate does not launch a second deletion. This comparison covers reader state and in-memory persistence only. It bypasses worker delivery, routing, forwarding, SQL and the rest of the completion path. It does not establish that ID 2 was first in job `161381656621`. No production code or configuration changed.
