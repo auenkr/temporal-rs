@@ -1,0 +1,87 @@
+name: Worker persisted lookup replay
+on:
+  workflow_call:
+  push:
+    branches: [t3/system-worker-lookup-replay]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: worker_replay
+      VISIBILITY_DBNAME: worker_replay_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned Go cluster and install disposable schemas
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Persist multi-task lookup histories and replay twice with pinned Go
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          mkdir -p "$RESULTS"
+          gofmt worker/testdata/lookup_replay.go > "$RUNNER_TEMP/probe.go"
+          gofmt worker/testdata/lookup_replay_test.go > "$RUNNER_TEMP/probe_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$GITHUB_WORKSPACE/go/service/worker/deletenamespace/eval_lookup.go" "$RUNNER_TEMP/probe.go" \
+            "$PWD/cmd/evals/lookup_replay_test.go" "$RUNNER_TEMP/probe_test.go" > "$RUNNER_TEMP/overlay.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/overlay.json" -v -count=1 -timeout 5m -run '^TestLookupReplay$' ./cmd/evals 2>&1 | tee "$RESULTS/go.log"
+          test "$(grep -c 'verified .* run=.* tasks=' "$RESULTS/go.log")" = 3
+      - name: Replay the same histories twice without Rust activities
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test lookup_replay -- --ignored --nocapture 2>&1 | tee "$RESULTS/rust.log"
+          test "$(grep -c '^verified cold replay ' "$RESULTS/rust.log")" = 3
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/lookup_replay.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lookup-replay
+          path: results
