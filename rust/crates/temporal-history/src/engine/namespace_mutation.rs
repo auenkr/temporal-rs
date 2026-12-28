@@ -392,7 +392,12 @@ impl WorkflowApi {
         }
         state.store_namespace_mutation(archetype, &component, None)?;
         for (index, retry) in ready.iter().enumerate() {
-            state.store_namespace_peer(&retry.target_cell, retry.attempt, ZERO, index as i64 + 1)?;
+            state.store_namespace_peer(
+                &retry.target_cell,
+                retry.attempt,
+                ZERO,
+                index as i64 + 1,
+            )?;
         }
         self.persist_update(&shard, lease).await
     }
