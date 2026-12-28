@@ -36,9 +36,9 @@ type routeInput struct {
 
 func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataResponse, error) {
 	if in.Activity == shardedWait {
-		ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: time.Minute, HeartbeatTimeout: 5*time.Second, WaitForCancellation: true, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts:2,InitialInterval:time.Second}})
-		p := migration.CatchUpParams{Namespace:in.Namespace, TargetCluster:"lag-source",CatchupCluster:in.Mode}
-		return migration.MetadataResponse{}, workflow.ExecuteActivity(ctx, shardedWait, p).Get(ctx,nil)
+		ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: time.Minute, HeartbeatTimeout: 5 * time.Second, WaitForCancellation: true, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Second}})
+		p := migration.CatchUpParams{Namespace: in.Namespace, TargetCluster: "lag-source", CatchupCluster: in.Mode}
+		return migration.MetadataResponse{}, workflow.ExecuteActivity(ctx, shardedWait, p).Get(ctx, nil)
 	}
 	attempts := int32(1)
 	if in.Mode == "retry" {
@@ -104,7 +104,7 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
 			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards, metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
 			if r.queue == sharded {
-				registerShardedWait(w,cli,statusClient)
+				registerShardedWait(w, cli, statusClient)
 				*stop = sync.OnceFunc(w.Stop)
 				cache := startTargetCache(t)
 				w.RegisterActivityWithOptions(func(ctx context.Context, in migration.DescribeTargetClusterRequest) (*migration.DescribeTargetClusterResponse, error) {
@@ -113,7 +113,11 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 			}
 			must(w.Start())
 			// The caller checks live poller identities after these cases.
-			if r.queue == sharded {t.Cleanup(*stop)} else {t.Cleanup(w.Stop)}
+			if r.queue == sharded {
+				t.Cleanup(*stop)
+			} else {
+				t.Cleanup(w.Stop)
+			}
 		}
 	}
 	checkTargetCluster(t, ctx, cli, kind, owner, dir, sharded)

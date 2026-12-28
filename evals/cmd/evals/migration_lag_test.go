@@ -76,7 +76,9 @@ func (l *lagReader) GetReplicationStatus(ctx context.Context, r *hs.GetReplicati
 	// Shard 1 reaches its frozen target despite local lag. Shard 2 is
 	// caught up to the local maximum. Shard 3 has no target acknowledgement.
 	a, b := shard(1, 120, 80), shard(2, 60, 60)
-	if l.mode=="hold" || (l.mode=="sharded-ready" && len(l.calls)<8) {a.RemoteClusters[key].AckedTaskId=79}
+	if l.mode == "hold" || (l.mode == "sharded-ready" && len(l.calls) < 8) {
+		a.RemoteClusters[key].AckedTaskId = 79
+	}
 	if l.mode == "heartbeat" && len(l.calls) < 13 {
 		a.RemoteClusters[key].AckedTaskId = 79
 	}

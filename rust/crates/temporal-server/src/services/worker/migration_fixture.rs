@@ -72,8 +72,17 @@ impl Activities for Probe {
             && !info.is_local
             && info.task_queue == self.0
         {
-            if name == "ShardedWaitCatchup" && self.0 == MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE && body["Namespace"] == info.namespace && info.namespace.starts_with("evals-migration-") {
-                return self.3.as_ref().ok_or_else(invalid)?.execute(name,ctx,input).await;
+            if name == "ShardedWaitCatchup"
+                && self.0 == MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE
+                && body["Namespace"] == info.namespace
+                && info.namespace.starts_with("evals-migration-")
+            {
+                return self
+                    .3
+                    .as_ref()
+                    .ok_or_else(invalid)?
+                    .execute(name, ctx, input)
+                    .await;
             }
             if name == "ShardedDescribeTargetCluster"
                 && body["TargetClusterName"]

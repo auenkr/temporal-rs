@@ -6,7 +6,6 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporal_common::{
     error::ServiceError,
     headers::{CallerInfo, caller_type},
-    payload,
 };
 use temporal_proto::temporal::{
     api::{
@@ -102,7 +101,7 @@ impl Catchup {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            ctx.heartbeat(Some(value::single(payload::nil())));
+            ctx.heartbeat(None);
         }
     }
 }
@@ -126,7 +125,8 @@ impl Activities for Catchup {
             .map_err(|err| Error::application(err.to_string(), "", false))?;
         tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => Err(Error::canceled(None)),
+            // Go surfaces the canceled History call through the service error converter.
+            () = ctx.cancel.cancelled() => Err(rpc(tonic::Status::cancelled("context canceled"))),
             result = self.wait(&ctx,params) => result.map(|()| None),
         }
     }
