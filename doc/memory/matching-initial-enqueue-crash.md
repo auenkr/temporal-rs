@@ -20,3 +20,7 @@ Disposable runner instrumentation holds the original Matching handler after succ
 Each real public poll pair delivered once. The first token matched the stored reference and attempt 1. The second poll returned empty OK while the first attempt was running. Durable versions progressed from 2 scheduled to 3 started to 4 completed with one outcome. Identical and conflicting completion retries returned typed NotFound and left storage unchanged.
 
 Scope is a single partition, non-eager standalone initial dispatch, fixed Go History, sequential polls and a bounded duplicate check. Two physical queue copies are expected here. This does not establish eventual row cleanup or concurrent delivery behavior.
+
+## Integrated verification
+
+At a1f7b1eda, [Matching crash recovery](https://github.com/auenkr/temporal-rs/actions/runs/52350969764) passed all four Matching owner pairs with fixed Go History. [Matching Describe parity](https://github.com/auenkr/temporal-rs/actions/runs/52350949140) also passed. Select matching_crash in history-validity-delivery.yml to run this matrix. It overrides the History replacement options. The check covers duplicate enqueue followed by sequential worker polls on a single partition.
