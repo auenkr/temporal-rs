@@ -27,3 +27,31 @@ Both original traces passed all three phases. Each rejected 118 mutations:
 markers and one cross-phase move preserving aggregate counts. All 256
 mutations were rejected. These are replay checks, not new RPC observations.
 No services ran and neither the frozen checker nor production code changed.
+
+## Portable replay
+
+The original script hardcoded two run/artifact pairs and did not check the
+strict producer head or either workflow path. Leave all inputs blank to use
+the historical pair above. Only that default allows different revisions.
+For a new consolidated comparison supply all five workflow dispatch strings:
+`revision` (full lowercase commit SHA), `strict_run`, `strict_artifact`,
+`swap_run`, `swap_artifact`. Use distinct successful runs and artifact IDs
+from the same repository. Both workflow heads and the strict report's tested
+revision must equal `revision`. No discovery or fallback on partial inputs.
+
+Expected producers are `history-rpc-evidence.yml` (`history-rpc-evidence`,
+root `evidence.json` and `methods.tsv`) and `history-rejection-swap.yml`
+(`history_rejection_swap`, root `go.trace` and `rust.trace`). Preserve the
+Go gitlink, all four inventory labels including legacy DLQ, and phase schema.
+The replay verifies artifact ownership and retention, not the underlying
+raw inventory runs independently. The strict checker remains responsible
+for those. Dispatch requires the replay workflow on the default branch;
+this does not make a producer dispatchable or launch a producer.
+
+Actions `52197974649`, job `161412878791`, passed at
+`4305b21ff471bebdf1312b23fae1015c00b8237a` using the pinned defaults.
+It rejected eight invalid input sets and 12 altered provenance records.
+The original classification and all three phases per trace remained intact:
+10 mutations rejected per RPC and 118 per Go and Rust trace, for 276
+negative checks including input and provenance controls. Explicit input
+parsing used synthetic IDs; no new same-revision producer pair was tested.

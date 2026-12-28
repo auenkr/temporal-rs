@@ -1,6 +1,22 @@
 name: Replay retained History rejection evidence
 on:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Full consolidated SHA (leave all five fields blank for frozen inputs)
+        type: string
+      strict_run:
+        description: History RPC evidence run ID
+        type: string
+      strict_artifact:
+        description: history-rpc-evidence artifact ID
+        type: string
+      swap_run:
+        description: History rejection swap run ID
+        type: string
+      swap_artifact:
+        description: history_rejection_swap artifact ID
+        type: string
 permissions:
   actions: read
   contents: read
@@ -15,4 +31,9 @@ jobs:
       - name: Check originals and reject altered copies without starting services
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLAY_REVISION: ${{ inputs.revision }}
+          STRICT_RUN: ${{ inputs.strict_run }}
+          STRICT_ARTIFACT: ${{ inputs.strict_artifact }}
+          SWAP_RUN: ${{ inputs.swap_run }}
+          SWAP_ARTIFACT: ${{ inputs.swap_artifact }}
         run: python3 evals/scripts/history-rejection-replay.py
