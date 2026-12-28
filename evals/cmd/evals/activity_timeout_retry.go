@@ -59,6 +59,13 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	budget := os.Getenv("TIMEOUT_BUDGET") == "true"
 	delay := 10 * time.Second
 	roundtrip := os.Getenv("TIMEOUT_ROUNDTRIP") == "true"
+	startedReturn := os.Getenv("TIMEOUT_STARTED_RETURN") == "true"
+	if startedReturn {
+		if owner == "" || roundtrip || budget || os.Getenv("TIMEOUT_CANCEL") == "true" || os.Getenv("NON_EAGER_HEARTBEAT") == "true" {
+			return fmt.Errorf("started return requires one backoff takeover")
+		}
+		window = 40 * time.Second
+	}
 	if roundtrip {
 		if owner == "" || budget || os.Getenv("TIMEOUT_CANCEL") == "true" || os.Getenv("NON_EAGER_HEARTBEAT") == "true" {
 			return fmt.Errorf("round trip requires takeover during retry backoff")
@@ -87,7 +94,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 		req.HeartbeatTimeout = durationpb.New(window)
 	}
-	if roundtrip || kind == enums.TIMEOUT_TYPE_HEARTBEAT {
+	if startedReturn || roundtrip || kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
 	if budget {
@@ -333,6 +340,23 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 		fmt.Printf("worker-delay=%s policy=%s source=WorkerOverride due=%s pickup=%s\n", delay, policyDelay, due, second.StartedTime.AsTime())
 	}
+	if startedReturn {
+		deadline := second.StartedTime.AsTime().Add(window)
+		if err := returnStartedRetry(ctx, cell, owner, desc, second, prior, checkpoint, due, deadline); err != nil {
+			return err
+		}
+		if err := stale(first.TaskToken); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("missed live stale completion window")
+		}
+		middle := "history"
+		if owner == "history" {
+			middle = "go"
+		}
+		fmt.Printf("timeout-started-return=%s owner=%s->%s stamp=2 checkpoint=preserved stale=NotFound\n", kind, middle, owner)
+	}
 	want := proto.Clone(prior).(*failure.Failure)
 	want.Cause = prior
 	secondBase := second.StartedTime.AsTime()
@@ -456,6 +480,47 @@ func observeRetryQueue(ctx context.Context, cell *restoreCluster, poll *wf.PollA
 	}
 	if ctx.Err() != nil || quiet.Err() != context.Canceled {
 		return fmt.Errorf("duplicate observation interrupted")
+	}
+	return nil
+}
+
+func returnStartedRetry(ctx context.Context, cell *restoreCluster, owner string, desc *wf.DescribeActivityExecutionRequest, second *wf.PollActivityTaskQueueResponse, prior *failure.Failure, checkpoint *common.Payloads, due, deadline time.Time) error {
+	run := uuid.MustParse(desc.RunId)
+	before, err := standaloneRows(ctx, "global_active", run)
+	if err != nil {
+		return err
+	}
+	if err := stopRestoreServer(cell.peers[0]); err != nil {
+		return err
+	}
+	cell.peers[0] = nil
+	if err := retryStamp(ctx, &workerCluster{restoreCluster: cell}, run, due, 2, 2); err != nil {
+		return err
+	}
+	binary := os.Getenv("GO_SERVER")
+	if owner == "history" {
+		binary = os.Getenv("RUST_SERVER")
+	}
+	cell.peers[0], err = cell.launch(ctx, binary, "timeout-started-return-"+owner, "history")
+	if err != nil {
+		return err
+	}
+	if err := awaitRestoreFor(ctx, time.Until(deadline), "returned History saw started retry", func(call context.Context) error {
+		resp, err := cell.workflow.DescribeActivityExecution(call, desc)
+		info := resp.GetInfo()
+		if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetAttempt() != 2 || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetLastFailure(), prior) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || resp.GetOutcome() != nil {
+			return fmt.Errorf("lost started retry %v: %v", resp, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := checkHistoryBinary(cell, binary); err != nil {
+		return err
+	}
+	after, err := standaloneRows(ctx, "global_active", run)
+	if err != nil || after != before || !time.Now().Before(deadline) {
+		return fmt.Errorf("started retry changed or deadline missed: %v", err)
 	}
 	return nil
 }

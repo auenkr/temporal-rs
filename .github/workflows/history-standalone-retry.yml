@@ -44,6 +44,9 @@ on:
       timeout_cancel:
         type: boolean
         default: false
+      timeout_started_return:
+        type: boolean
+        default: false
       timeout_roundtrip:
         type: boolean
         default: false
@@ -106,6 +109,7 @@ jobs:
       WORKER_DELAY: ${{ inputs.worker_delay }}
       WORKER_BUDGET: ${{ inputs.worker_budget }}
       TIMEOUT_ROUNDTRIP: ${{ inputs.timeout_roundtrip }}
+      TIMEOUT_STARTED_RETURN: ${{ inputs.timeout_started_return }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       TIMEOUT_CANCEL: ${{ inputs.timeout_cancel }}
       RESULTS: ${{ github.workspace }}/results
@@ -265,6 +269,12 @@ jobs:
       - if: inputs.schedule_to_start
         run: |
           test "$(grep -Fxc 'schedule-to-start attempt=1 started=0 retry=Timeout late=0 fresh=completed' results/retry.trace)" = 1
+      - if: inputs.timeout_started_return
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "timeout-started-return=$TIMEOUT_KIND owner=$to->$from stamp=2 checkpoint=preserved stale=NotFound" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-started-return=' results/retry.trace)" = 1
       - if: inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
