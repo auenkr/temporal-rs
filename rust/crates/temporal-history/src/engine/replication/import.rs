@@ -9,6 +9,7 @@ use temporal_persistence::manager::history::AppendHistoryNodesRequest;
 use temporal_persistence::manager::history_branch::parse_history_branch;
 use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
 use temporal_proto::temporal::api::enums::v1::{WorkflowExecutionStatus, WorkflowTaskFailedCause};
+use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
 #[derive(Deserialize, Serialize)]
@@ -479,13 +480,26 @@ impl WorkflowApi {
         // first execution row exists. Validate the batch before treating its
         // first event as a duplicate or reporting a gap.
         let first = &batches[0][0];
-        for (next, event) in (first.event_id..=i64::MAX).zip(batches.iter().flatten()) {
-            if event.event_id != next || next == i64::MAX {
-                return Err(Error::invalid_argument("event ID mismatch"));
+        let mut expected = first.event_id;
+        for batch in &batches {
+            let start = &batch[0];
+            let mut next = start.event_id;
+            for event in batch {
+                if event.event_id != next || next == i64::MAX {
+                    return Err(Error::invalid_argument("event ID mismatch"));
+                }
+                if event.version != start.version {
+                    return Err(Error::invalid_argument("event version mismatch"));
+                }
+                next += 1;
             }
-            if event.version != first.version {
+            if start.version != first.version {
                 return Err(Error::invalid_argument("event version mismatch"));
             }
+            if start.event_id != expected {
+                return Err(Error::invalid_argument("event slices are not consecutive"));
+            }
+            expected = next;
         }
         if token.exists || !request.token.is_empty() {
             let histories = state
@@ -501,6 +515,30 @@ impl WorkflowApi {
                 &history.items,
             )?;
             if first.event_id <= ancestor.event_id {
+                // Go scans batch starts on resume, then replays the whole request
+                // if any batch is new. The first repeated batch fails the same
+                // version-history check as a rebuild, before any durable write.
+                if !request.token.is_empty()
+                    && let Some(batch) = batches.iter().find(|b| b[0].event_id > ancestor.event_id)
+                {
+                    if batch[0].event_id != ancestor.event_id + 1 {
+                        return Err(backfill::gap(
+                            &key,
+                            ancestor.event_id,
+                            ancestor.version,
+                            &batch[0],
+                        ));
+                    }
+                    let mut branch = histories.histories[index as usize].clone();
+                    let last = batches[0].last().ok_or_else(invalid_token)?;
+                    version_history::add_or_update_item(
+                        &mut branch,
+                        &VersionHistoryItem {
+                            event_id: last.event_id,
+                            version: last.version,
+                        },
+                    )?;
+                }
                 return staged(&state, token, false);
             }
             if first.event_id != ancestor.event_id + 1 {

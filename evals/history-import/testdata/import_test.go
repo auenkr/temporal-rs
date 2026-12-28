@@ -674,9 +674,49 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			return
 		}
 		crash(second)
+		stagedDigest := func() string {
+			t.Helper()
+			verify("0|2")
+			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM current_executions WHERE workflow_id=:'wid'),string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`)
+			out, err := cmd.CombinedOutput()
+			check(err)
+			if !strings.HasPrefix(string(out), "0|1,3|") {
+				t.Fatalf("unexpected staged rows %s", out)
+			}
+			return string(out)
+		}
+		before := stagedDigest()
 		stage(1, 2, false, 4, "0|2")
+		reject := func(code codes.Code, message string, batches ...*commonpb.DataBlob) {
+			t.Helper()
+			request.HistoryBatches = batches
+			_, err := host.ImportWorkflowExecution(ctx, request)
+			st := status.Convert(err)
+			if st.Code() != code || st.Message() != message || len(st.Details()) != 0 {
+				t.Fatalf("expected %v %q, got %v", code, message, err)
+			}
+			if stagedDigest() != before {
+				t.Fatal("rejection changed staged history")
+			}
+		}
+		three, four, five := raw.HistoryBatches[1], raw.HistoryBatches[2], raw.HistoryBatches[3]
+		reject(codes.Internal, "cannot add version history with a lower event id 3. Last event id: 3", three, four, five)
+		const discontinuity = "event slices are not consecutive"
+		reject(codes.InvalidArgument, discontinuity, four, four)
+		reject(codes.InvalidArgument, discontinuity, five, four)
+		reject(codes.InvalidArgument, discontinuity, three, five)
+		reject(codes.InvalidArgument, discontinuity, four, five, four)
+		// The same repeated ID inside a single blob has a different error.
+		invalid := &historypb.History{}
+		check(proto.Unmarshal(four.Data, invalid))
+		invalid.Events = append(invalid.Events, invalid.Events[0])
+		data, err := proto.Marshal(invalid)
+		check(err)
+		reject(codes.InvalidArgument, "event ID mismatch", &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data})
 		request.HistoryBatches = raw.HistoryBatches[3:]
-		_, err := host.ImportWorkflowExecution(ctx, request)
+		_, err = host.ImportWorkflowExecution(ctx, request)
 		st := status.Convert(err)
 		if st.Code() != codes.Aborted || st.Message() != "Resend events due to out of order delivery" || len(st.Details()) != 1 {
 			t.Fatalf("unexpected gap: %v", err)
@@ -685,7 +725,10 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 		if !ok || gap.NamespaceId != ns || gap.WorkflowId != target.WorkflowId || gap.RunId != target.RunId || gap.StartEventId != 3 || gap.EndEventId != 5 || gap.StartEventVersion != 1 || gap.EndEventVersion != 1 {
 			t.Fatalf("wrong retry range %v", st.Details())
 		}
-		verify("0|2")
+		if stagedDigest() != before {
+			t.Fatal("gap changed staged history")
+		}
+		t.Logf("overlap and rejected batches preserved %s", before)
 		stage(2, 4, true, 6, "0|4")
 		crash(first)
 		stage(2, 4, false, 6, "0|4")

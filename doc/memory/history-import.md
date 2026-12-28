@@ -750,3 +750,42 @@ passed all four pairs at `81c79fe8c`. One owner received the valid suffix
 first and rejected the same-version overlap. Go and Rust differed in
 response timing. Preserve the exact error and durable checks without
 requiring reply order. Combined verification remains pending.
+
+## Overlap and ordering on a staged continuation
+
+Branch `wip/m2-import-batch-order` builds on `8887e78b2`. The interrupted
+fixture already covered a duplicate and a single gap separately. With nodes
+1 and 3 staged, the new cases send multiple batches in one continuation.
+
+[Baseline 52132505010](https://github.com/auenkr/temporal-rs/actions/runs/52132505010)
+at `149040cdf` showed both Go receivers rejecting `[3,4,5]` with Internal
+`cannot add version history with a lower event id 3. Last event id: 3`.
+Both Rust receivers skipped the whole request as a duplicate and returned
+`event ID mismatch` for nonconsecutive batches. The initial fixture assumed
+a duplicate response for the overlap. [Trial 52132589565](https://github.com/auenkr/temporal-rs/actions/runs/52132589565)
+at `6f1aa75f9` fixed validation and passed both Rust receivers while both
+Go receivers still rejected that assumption.
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` validates each blob
+before checking its boundary with the preceding blob in `replication_task.go`.
+`GetOrCreateHistoryBranch` scans batch starts. When a new batch follows a
+duplicate, `history_importer.go` applies the full request without trimming
+the prefix. The rebuilder rejects the first repeated batch's last ID.
+Rust now checks that boundary using the existing version-history helper on
+a copy. A pure duplicate still succeeds with `events_applied=false`.
+
+[Final 52133975338](https://github.com/auenkr/temporal-rs/actions/runs/52133975338)
+at `dc789c78840c0c12c9f7c7a374d9a665bf8625af` passed Go→Go 161207160281,
+Go→Rust 161207160120, Rust→Go 161207159816 and Rust→Rust 161207160229,
+including the full import suite. `[4,4]`, `[5,4]`, `[3,5]` and `[4,5,4]`
+return InvalidArgument `event slices are not consecutive`. Repeating event
+4 inside one blob returns InvalidArgument `event ID mismatch`. Node 5 alone
+still returns Aborted with the typed retry range. After each rejection SQL
+shows zero execution and current rows and the same ordered digest of both
+physical nodes. Reuse the duplicate response token to apply `[4,5]`, restart,
+replay, commit and restart again. All four cold blobs match exactly at nodes
+`[1,3,4,5]` with one execution and four physical nodes.
+
+These cases use a single version and a fresh staged branch on disposable
+PostgreSQL. They leave divergent branches, mixed versions and concurrent
+writers during rejection untested.
