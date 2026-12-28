@@ -50,7 +50,7 @@ func TestMigrationPoll(t *testing.T) {
 	var targetID string
 	dir := os.Getenv("RESULTS")
 	cfg := filepath.Join(dir, "non-eager.yaml")
-	must(os.WriteFile(cfg, []byte("system.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.enableActivityEagerExecution:\n  - value: false\n"), 0600))
+	must(os.WriteFile(cfg, []byte("worker.minHeartbeatTimeout:\n  - value: 120s\nworker.enableDurableWorkerHeartbeats:\n  - value: true\nhistory.enableTransitionHistory:\n  - value: true\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.enableActivityEagerExecution:\n  - value: false\n"), 0600))
 	t.Setenv("DYNAMIC_CONFIG", cfg)
 	env, err := serverEnvironment()
 	must(err)

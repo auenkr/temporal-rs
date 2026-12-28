@@ -44,6 +44,8 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 	}
 	calls := func() []string { l.mu.Lock(); defer l.mu.Unlock(); return slices.Clone(l.calls) }
 	var killGo func()
+	var verifyShutdown func()
+	if p.kind==cluster.Rust { verifyShutdown=checkMigrationLeases(t,ctx,p,ns,c.PIDs()["worker"]) }
 	modes := []string{"sharded-ready", "default-cancel", "sharded-cancel", "stop", "crash"}
 	// The Rust fixture namespace has a persistent workflow driver. After the
 	// same-language control, let each replacement become the next victim.
@@ -116,6 +118,7 @@ func checkLagStop(t *testing.T, ctx context.Context, p targetProbe, ns string, l
 				stopGo()
 			} else {
 				must(c.StopService("worker"))
+				verifyShutdown()
 			}
 			if mode == "stop" {
 				// The Go SDK can return before the canceled attempt leaves its sleep.
