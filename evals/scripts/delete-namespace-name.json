@@ -1,0 +1,13 @@
+[
+  ["abcde123", "test", "missing"],
+  ["abcde123", "test-deleted-abcde", ""],
+  ["abcde123", "test", "taken,taken,missing"],
+  ["abcde123", "test-deleted-abcde1", "taken"],
+  ["abcde123", "test-deleted-abcde1", "missing"],
+  ["abcde123", "test", "taken,taken,taken"],
+  ["abcde", "test", ""],
+  ["abcde1", "test", "taken"],
+  ["abcde123", "test", "taken,unavailable"],
+  ["abcde123", "test", "generic"],
+  ["12345678-90ab-cdef-1234-567890abcdef", "test", "taken,taken,taken,taken,missing"]
+]

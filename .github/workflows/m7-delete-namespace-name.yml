@@ -1,0 +1,42 @@
+name: Worker deleted namespace name parity
+on:
+  push:
+    branches: [wip/m7-delete-namespace-name]
+    paths-ignore: ["doc/**"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture Go local activity with mock metadata
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export NAME_CASES="$PWD/evals/scripts/delete-namespace-name.json"
+          export NAME_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
+          gofmt evals/scripts/delete-namespace-name.go.inc > go/service/worker/deletenamespace/name_parity_test.go
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeletedNameParity$' ./service/worker/deletenamespace
+          test "$(wc -l < "$NAME_TRACE")" = 11
+          cat "$NAME_TRACE"
+      - name: Compare Rust mock lookups, results and errors with Go
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          export DELETED_NAME_GO_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
+          cargo test --locked -p temporal-worker --test delete_namespace_name
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_name}.rs

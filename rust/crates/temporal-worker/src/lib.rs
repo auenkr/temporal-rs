@@ -4,6 +4,7 @@
 mod batch;
 pub mod batcher;
 pub mod components;
+pub mod delete_namespace;
 pub mod deployment;
 pub mod dlq;
 pub mod dummy;
