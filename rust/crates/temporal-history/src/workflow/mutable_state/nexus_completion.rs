@@ -375,6 +375,26 @@ impl MutableState {
         Ok(true)
     }
 
+    pub(crate) fn terminate_operation(
+        &mut self,
+        request: temporal_chasm::component::TerminateRequest,
+        metrics: &Handler,
+    ) -> Result<()> {
+        use temporal_chasm::component::Component;
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| nexus_operation::Operation::terminate(ctx, root, &request),
+        )?;
+        if backend.state.is_running() {
+            Self::commit_tree(tree, &mut backend)?;
+            self.finish_operation_close()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn request_operation_cancel(
         &mut self,
         cancel: temporal_proto::temporal::api::workflowservice::v1::RequestCancelNexusOperationExecutionRequest,

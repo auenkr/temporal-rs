@@ -6,6 +6,8 @@ use temporal_proto::temporal::server::api::historyservice::v1::complete_nexus_op
 use super::*;
 use crate::engine::machines::{NexusCompletion, Unsuccessful};
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
+    DeleteNexusOperationRequest, DeleteNexusOperationResponse,
+    TerminateNexusOperationRequest, TerminateNexusOperationResponse,
     DescribeNexusOperationRequest, DescribeNexusOperationResponse, PollNexusOperationRequest,
     PollNexusOperationResponse, RequestCancelNexusOperationRequest,
     RequestCancelNexusOperationResponse, StartNexusOperationRequest, StartNexusOperationResponse,
@@ -14,6 +16,51 @@ use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
 
 #[tonic::async_trait]
 impl NexusOperationService for HistoryHandler {
+    async fn terminate_nexus_operation(
+        &self,
+        request: Request<TerminateNexusOperationRequest>,
+    ) -> std::result::Result<Response<TerminateNexusOperationResponse>, Status> {
+        let input = request.into_inner();
+        let terminate = input
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing terminate request"))?;
+        let engine = self
+            .engine(&input.namespace_id, &terminate.operation_id)
+            .await
+            .map_err(|error| self.status(error))?;
+        engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?
+            .terminate_operation(&input.namespace_id, terminate)
+            .await
+            .map_err(|error| self.status(error))?;
+        Ok(Response::new(TerminateNexusOperationResponse {}))
+    }
+
+    async fn delete_nexus_operation(
+        &self,
+        request: Request<DeleteNexusOperationRequest>,
+    ) -> std::result::Result<Response<DeleteNexusOperationResponse>, Status> {
+        use temporal_proto::temporal::api::common::v1::WorkflowExecution;
+        let input = request.into_inner();
+        let delete = input
+            .frontend_request
+            .ok_or_else(|| Status::invalid_argument("missing delete request"))?;
+        self.remove_execution(DeleteExecutionRequest {
+            namespace_id: input.namespace_id,
+            execution: Some(WorkflowExecution {
+                workflow_id: delete.operation_id,
+                run_id: delete.run_id,
+            }),
+            archetype_id: temporal_chasm::type_id::generate_type_id("nexusoperation.operation"),
+            reason: "Delete nexus operation execution".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| self.status(error))?;
+        Ok(Response::new(DeleteNexusOperationResponse {}))
+    }
+
     async fn describe_nexus_operation(
         &self,
         request: Request<DescribeNexusOperationRequest>,
