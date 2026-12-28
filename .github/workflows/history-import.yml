@@ -88,6 +88,26 @@ jobs:
           grep -F -- "divergent cold" "$RUNNER_TEMP/divergent.log"
           MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/mixed" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/mixed.log"
           grep -F -- "mixed cold versions" "$RUNNER_TEMP/mixed.log"
+          for mode in mixed divergent nested sibling; do
+            trace="$RUNNER_TEMP/$mode.log"
+            version=11
+            if [[ $mode == nested || $mode == sibling ]]; then
+              version=21
+              test "$(grep -Fc "$mode cold middle=" "$trace")" = 1
+            fi
+            if [[ $mode != mixed ]]; then
+              test "$(grep -Fc 'divergent cold current=' "$trace")" = 1
+            fi
+            test "$(grep -Fc 'mixed rejections preserved' "$trace")" = 1
+            grep -F 'mixed cold versions' "$trace" | grep -F "rows 6|$version|$version"
+            test "$(grep -Fc 'exact cold nodes [1 3 4 5]' "$trace")" = 1
+          done
+          DEFAULT_IMPORT=true RESULTS="$RESULTS/default" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/default.log"
+          grep -F -- "default exhaustion then explicit retry single commit" "$RUNNER_TEMP/default.log"
+          grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/default.log"
+          AUTO_IMPORT=true RESULTS="$RESULTS/automatic" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/automatic.log"
+          grep -F -- "automatic recovery single commit" "$RUNNER_TEMP/automatic.log"
+          grep -F -- "exact cold nodes [1 3 4 5]" "$RUNNER_TEMP/automatic.log"
           TRANSFER_IMPORT=true RESULTS="$RESULTS/transfer" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/transfer.log"
           grep -F -- "both retries outstanding on survivor" "$RUNNER_TEMP/transfer.log"
           MULTI_IMPORT=true RESULTS="$RESULTS/multi" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/multi.log"
