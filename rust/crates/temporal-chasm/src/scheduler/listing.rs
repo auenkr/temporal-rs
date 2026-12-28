@@ -182,11 +182,14 @@ pub fn describe_hourly(
     let isolated = cfg!(feature = "eval-scheduler-chain")
         && s.schedule_id.starts_with("eval-paused-")
         && isolated_hourly(&schedule);
-    if (period.is_none() && !isolated)
+    let updated = s.info.as_ref().and_then(|i| i.update_time).is_some()
+        && schedule.state.as_ref().is_some_and(|v| v.paused)
+        && invoker.buffered_starts.is_empty();
+    if (period.is_none() && !isolated && !updated)
         || s.closed
         || s.sentinel
         || s.workflow_migration.is_some()
-        || (isolated && (s.conflict_token != 1 || !invoker.buffered_starts.is_empty()))
+        || (isolated && !updated && (s.conflict_token != 1 || !invoker.buffered_starts.is_empty()))
     {
         return Err(ServiceError::failed_precondition(
             "unsupported scheduler state",
@@ -212,6 +215,25 @@ pub fn describe_hourly(
         if fresh && info.future_action_times.is_empty() {
             info.future_action_times = active::upcoming(s, period, ctx.now())?;
         }
+    } else if updated && info.future_action_times.is_empty() {
+        let state = schedule.state.as_ref().unwrap();
+        let count = if state.limited_actions {
+            state.remaining_actions.clamp(0, 10) as usize
+        } else {
+            10
+        };
+        info.future_action_times = operator::matches(
+            s,
+            &temporal_proto::temporal::api::workflowservice::v1::ListScheduleMatchingTimesRequest {
+                start_time: Some(to_proto_timestamp(ctx.now())),
+                end_time: Some(prost_types::Timestamp {
+                    seconds: 253402300799,
+                    nanos: 999999999,
+                }),
+                ..Default::default()
+            },
+            count,
+        )?;
     } else if info.future_action_times.is_empty() {
         let hour = ctx.now().timestamp().div_euclid(3600);
         for i in 1..=10 {
@@ -221,13 +243,24 @@ pub fn describe_hourly(
             info.future_action_times.push(time);
         }
     }
+    let vis = ctx
+        .component(
+            root,
+            ComponentField::<crate::visibility::Visibility>::new("Visibility"),
+        )?
+        .ok_or_else(|| ServiceError::internal("missing visibility"))?;
+    let mut fields = crate::visibility::memo(ctx, vis)?;
+    fields.remove("ScheduleInfo");
+    let indexed_fields = crate::visibility::search_attributes(ctx, vis)?;
     Ok(
         temporal_proto::temporal::api::workflowservice::v1::DescribeScheduleResponse {
             schedule: Some(schedule),
             info: Some(info),
             conflict_token: s.conflict_token.to_le_bytes().to_vec().into(),
-            memo: Some(Default::default()),
-            search_attributes: Some(Default::default()),
+            memo: Some(temporal_proto::temporal::api::common::v1::Memo { fields }),
+            search_attributes: Some(
+                temporal_proto::temporal::api::common::v1::SearchAttributes { indexed_fields },
+            ),
         },
     )
 }

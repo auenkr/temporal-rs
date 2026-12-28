@@ -335,6 +335,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_update_close" {
 		selected = []scenarios.Scenario{scenarios.UpdateClose}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_namespace_mutation" {
+		selected = []scenarios.Scenario{scenarios.HistoryNamespaceMutation}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_terminate_direct" {
 		selected = []scenarios.Scenario{scenarios.HistoryTerminateDirect()}
 	}
@@ -648,6 +651,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_to_workflow" {
 		selected = []scenarios.Scenario{scenarios.SchedulerToWorkflow(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_handoff" {
+		selected = []scenarios.Scenario{scenarios.SchedulerUpdateHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_times" {
+		selected = []scenarios.Scenario{scenarios.SchedulerUpdateTimes(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_id_reuse" {
 		selected = []scenarios.Scenario{scenarios.SchedulerIDReuse(impl["history"])}
 	}
@@ -714,6 +723,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_handoff" || focus == "history_sync" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_operation_close" {
+		selected = []scenarios.Scenario{scenarios.NexusOperationClose(impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_cancel_swap" {
 		selected = []scenarios.Scenario{scenarios.NexusCancelSwap(impl["history"])}

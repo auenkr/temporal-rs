@@ -60,6 +60,13 @@ impl Transfer {
                 .await
                 .map_err(TaskError::from);
         }
+        if temporal_history::engine::WorkflowApi::is_namespace_apply(task) {
+            let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+            let engine = shard.engine().await?;
+            let api = engine.workflows().ok_or(TaskError::Retry)?;
+            api.process_namespace_apply(task).await?;
+            return Ok(());
+        }
         if temporal_history::engine::WorkflowApi::is_standalone_dispatch(task) {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
             let engine = shard.engine().await?;

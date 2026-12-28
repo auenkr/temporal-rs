@@ -47,6 +47,29 @@ fn outbound(task: &Task) -> Result<&Chasm> {
 }
 
 impl WorkflowApi {
+    pub(crate) async fn terminate_operation(
+        &self,
+        namespace_id: &str,
+        input: temporal_proto::temporal::api::workflowservice::v1::TerminateNexusOperationExecutionRequest,
+    ) -> Result<()> {
+        let shard = self.shard()?;
+        let key = WorkflowKey::new(namespace_id, &input.operation_id, &input.run_id);
+        let archetype = generate_type_id("nexusoperation.operation");
+        let mut lease = self.any_run(&shard, &key, archetype).await?;
+        let state = lease.state().expect("loaded");
+        super::child::require_active(state, shard.as_ref())?;
+        state.terminate_operation(
+            temporal_chasm::component::TerminateRequest {
+                request_id: input.request_id,
+                identity: input.identity,
+                reason: input.reason,
+                details: None,
+            },
+            &shard.services().metrics,
+        )?;
+        persist_cancel(lease, shard.as_ref()).await
+    }
+
     pub(crate) async fn request_operation_cancel(
         &self,
         namespace_id: &str,

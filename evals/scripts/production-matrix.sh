@@ -103,7 +103,7 @@ if [[ ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == hi
   done
   exit 0
 fi
-if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == scheduler_id_reuse || ${EVALS_SCENARIO:-} == scheduler_to_workflow || ${EVALS_SCENARIO:-} == scheduler_to_workflow_cross || ${EVALS_SCENARIO:-} == scheduler_to_workflow_active || ${EVALS_SCENARIO:-} == scheduler_to_workflow_drain ]]; then
+if [[ ${EVALS_SCENARIO:-} == scheduler_update_handoff || ${EVALS_SCENARIO:-} == scheduler_update_times || ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == scheduler_id_reuse || ${EVALS_SCENARIO:-} == scheduler_to_workflow || ${EVALS_SCENARIO:-} == scheduler_to_workflow_cross || ${EVALS_SCENARIO:-} == scheduler_to_workflow_active || ${EVALS_SCENARIO:-} == scheduler_to_workflow_drain ]]; then
   run_candidate rust_history history
   exit 0
 fi

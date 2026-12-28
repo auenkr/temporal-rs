@@ -195,6 +195,11 @@ impl Background {
                     api.save_operation_delivery(task, outcome).await?;
                 }
             }
+            TaskKind::Chasm(chasm)
+                if chasm.category == Category::TIMER && WorkflowApi::is_namespace_apply(task) =>
+            {
+                api.process_namespace_apply(task).await?
+            }
             TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {
                 self.deliver_callback(shard.as_ref(), api, task).await?;
             }

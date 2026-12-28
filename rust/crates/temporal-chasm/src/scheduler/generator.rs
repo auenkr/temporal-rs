@@ -90,7 +90,7 @@ impl PureTaskHandler for Generate {
             .max(from_proto_timestamp(g.last_processed_time.as_ref()));
         let mark = end.max(watermark(g));
         let seed = format!("{}-{}", s.namespace_id, s.schedule_id);
-        let spec = SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 0)
+        let spec = SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 14 * 86400)
             .compile(
                 schedule
                     .spec

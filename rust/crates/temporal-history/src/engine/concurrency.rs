@@ -18,6 +18,17 @@ impl WorkflowApi {
         key: &str,
         create: bool,
     ) -> Result<(Lease, Lease, Write)> {
+        self.lock_component(namespace, key, create, archetype())
+            .await
+    }
+
+    pub(super) async fn lock_component(
+        &self,
+        namespace: &str,
+        key: &str,
+        create: bool,
+        archetype_id: u32,
+    ) -> Result<(Lease, Lease, Write)> {
         validate_namespace(namespace)?;
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(namespace).await?;
@@ -33,13 +44,13 @@ impl WorkflowApi {
         let current = WorkflowKey::new(namespace, key, "");
         let pointer = self
             .cache
-            .acquire(current, archetype(), Priority::High)
+            .acquire(current, archetype_id, Priority::High)
             .await?;
         let request = WorkflowKeyRequest {
             namespace_id: namespace.to_owned(),
             workflow_id: key.to_owned(),
             run_id: String::new(),
-            archetype_id: archetype(),
+            archetype_id,
             shard_id: shard.shard_id(),
         };
         let settings = (self.settings)(namespace);
@@ -48,7 +59,7 @@ impl WorkflowApi {
                 let key = WorkflowKey::new(namespace, key, &current.run_id);
                 let lease = self
                     .cache
-                    .acquire(key, archetype(), Priority::High)
+                    .acquire(key, archetype_id, Priority::High)
                     .await?
                     .load_ready(shard, settings)
                     .await?;
@@ -63,7 +74,7 @@ impl WorkflowApi {
                 let state = MutableState::new(shard.clone(), settings, ns, key, &run, shard.now());
                 let mut lease = self
                     .cache
-                    .acquire(state.workflow_key(), archetype(), Priority::High)
+                    .acquire(state.workflow_key(), archetype_id, Priority::High)
                     .await?;
                 lease.install(state)?;
                 Ok((
@@ -154,6 +165,10 @@ impl WorkflowApi {
     }
 
     pub async fn process_chasm_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+        if matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == crate::workflow::mutable_state::worker_group::archetype())
+        {
+            return self.expire_worker_group(task).await;
+        }
         if matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == crate::workflow::mutable_state::standalone::archetype())
         {
             return self.process_standalone_timer(task).await;

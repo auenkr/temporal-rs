@@ -17,6 +17,7 @@ pub mod external;
 mod history;
 mod history_reverse;
 pub mod machines;
+mod namespace_mutation;
 pub mod nexus_cancel;
 mod nexus_completion;
 mod nexus_start;
@@ -40,6 +41,7 @@ mod time_skipping;
 mod timers;
 mod updates;
 mod verify;
+mod worker_group;
 mod workflow_options;
 mod workflow_task_completion;
 
@@ -62,6 +64,7 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    namespace_metadata: Option<temporal_persistence::manager::MetadataManager>,
     history_provider: Option<temporal_persistence::archival::HistoryProvider>,
     visibility_provider: Option<temporal_persistence::archival::VisibilityProvider>,
     search: Option<Arc<HistorySearchAttributes>>,
@@ -144,6 +147,7 @@ impl WorkflowApi {
             visibility_provider: None,
             search: None,
             replication_clients: None,
+            namespace_metadata: None,
             reset_versions: None,
             limiter_waiters: Default::default(),
             cache,

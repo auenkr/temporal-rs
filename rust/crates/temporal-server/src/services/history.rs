@@ -198,6 +198,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         ),
     );
     let replication_clients = shared.clients.clone();
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
     let factory = WorkflowEngineFactory {
         queues: engines,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -269,6 +273,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             .with_search_attributes(search.clone())
             .with_reset_versions(reset_versions.clone())
             .with_replication_clients(replication_clients.clone())
+            .with_namespace_metadata(metadata.clone())
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
@@ -321,7 +326,16 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
     use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationServiceServer;
     use temporal_proto::temporal::server::chasm::lib::activity::proto::v1::activity_service_server::ActivityServiceServer;
+    use temporal_proto::temporal::server::chasm::lib::worker::proto::v1::worker_service_server::WorkerServiceServer;
     let routes = Routes::new(reporter)
+        .add_service(
+            WorkerServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
+        .add_service(
+            temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
         .add_service(
             ActivityServiceServer::from_arc(handler.clone())
                 .accept_compressed(tonic::codec::CompressionEncoding::Gzip),

@@ -5,6 +5,7 @@ mod deletion;
 pub(crate) mod dlq;
 pub mod health;
 mod legacy_dlq;
+mod namespace_mutation;
 mod nexus;
 mod replication;
 mod replication_poll;
@@ -13,6 +14,7 @@ mod scheduler;
 mod standalone;
 mod system_nexus;
 mod task_admin;
+mod worker_group;
 use std::sync::Arc;
 
 use async_trait::async_trait;
