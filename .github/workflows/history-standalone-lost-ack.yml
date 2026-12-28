@@ -1,11 +1,25 @@
 name: Lost standalone Matching acknowledgement across History replacement
 on:
+  workflow_dispatch:
   push:
     branches: [t3/history-standalone-lost-ack, wip/m2-lost-ack]
 permissions:
   contents: read
 jobs:
   replay:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_standalone_lost_ack
+  replacement:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        receiver: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_lost_ack
+      matching_drain: spaced-default
+      matching_cross_only: true
+      matching_receiver: ${{ matrix.receiver }}

@@ -183,6 +183,10 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		}
 	}
 	mode := os.Getenv("MATCHING_DRAIN")
+	receiver := os.Getenv("MATCHING_RECEIVER")
+	if receiver != "" && (mode != "spaced" || os.Getenv("MATCHING_CROSS_ONLY") != "true" || (receiver != cluster.Go && receiver != cluster.Rust)) {
+		return fmt.Errorf("invalid Matching replacement %q", receiver)
+	}
 	var deliveries []matchingDelivery
 	if mode != "" {
 		if scenario != "history_standalone_lost_ack" || (mode != "observe" && mode != "spaced") {
@@ -219,6 +223,25 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		}
 		if n, err := physicalSnapshot(ctx, query, deliveries, "started"); err != nil || n != 1 {
 			return fmt.Errorf("expected one row before second poll, got %d: %v", n, err)
+		}
+		if receiver != "" {
+			remaining, err := lostAckRows(ctx, id)
+			if err != nil || len(remaining) != 1 || (remaining[0] != deliveries[0] && remaining[0] != deliveries[1]) {
+				return fmt.Errorf("unexpected backlog before Matching replacement: %v", err)
+			}
+			deliveries = remaining
+			if err := env.Cluster.SwapMatching(ctx, receiver); err != nil {
+				return err
+			}
+			next := env.Cluster.PIDs()
+			for _, service := range []string{"history", "frontend", "worker"} {
+				if next[service] != current[service] {
+					return fmt.Errorf("unexpected peer replacement %v -> %v", current, next)
+				}
+			}
+			if n, err := physicalSnapshot(ctx, query, deliveries, "replaced"); err != nil || n != 1 {
+				return fmt.Errorf("expected surviving row after Matching replacement, got %d: %v", n, err)
+			}
 		}
 	}
 	duplicateCtx, stop := context.WithTimeout(ctx, 3*time.Second)
@@ -298,7 +321,7 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			if err := drainInterval(ctx); err != nil {
 				return err
 			}
-		} else if n != 0 {
+		} else if receiver == "" && n != 0 {
 			return fmt.Errorf("%d rows remain after spaced polls", n)
 		}
 		left, err := physicalSnapshot(ctx, query, deliveries, "final")

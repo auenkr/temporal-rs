@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      matching_receiver:
+        type: string
+        default: ''
       matching_cross_only:
         type: boolean
         default: false
@@ -63,6 +66,7 @@ jobs:
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
+      MATCHING_RECEIVER: ${{ inputs.matching_receiver }}
       MATCHING_CROSS_ONLY: ${{ inputs.matching_cross_only }}
       # Both spaced fixtures use identical polls and SQL assertions.
       MATCHING_DRAIN: ${{ inputs.matching_drain == 'spaced-default' && 'spaced' || inputs.matching_drain }}
@@ -245,7 +249,7 @@ jobs:
             test "$(grep -Fxc "Nexus terminate ${pair%:*}->${pair#*:} $expected" "$trace")" = 1
             test "$(grep -Fxc "Nexus delete ${pair%:*}->${pair#*:} closed=removed running=removed repeat=NotFound" "$trace")" = 1
           done
-      - name: Verify only the two missing default-spaced directions ran
+      - name: Verify sequential delivery across both History directions
         if: inputs.matching_cross_only
         run: |
           test "$EVALS_SCENARIO" = history_standalone_lost_ack
@@ -256,7 +260,17 @@ jobs:
             trace="results/$side.trace"
             test "$(grep -c '^pending ' "$trace")" = 1
             grep -E "^pending $side->$to run=.* starts=1 completions=1 duplicate=false result=verified$" "$trace"
+            if [[ -n "$MATCHING_RECEIVER" ]]; then
+              grep -E "^matching takeover impl=$MATCHING_RECEIVER pid=[0-9]+ previous=[0-9]+$" "$trace"
+              grep -E '^physical .* phase=replaced rows=1$' "$trace"
+            fi
+          done
+      - name: Verify physical cleanup separately from public delivery
+        if: inputs.matching_cross_only
+        run: |
+          for trace in results/{go,rust}.trace; do
             grep -E '^physical .* phase=started rows=1$' "$trace"
+            grep -E '^physical .* phase=completed rows=0$' "$trace"
             grep -E '^physical .* phase=final rows=0$' "$trace"
           done
       - name: Verify eager heartbeat takeover directions
@@ -406,7 +420,7 @@ jobs:
       - if: always() && inputs.scenario != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.matching_drain && format('matching-drain-{0}', inputs.matching_drain) || inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario == 'history_heartbeat_capability' && 'history-heartbeat-capability' || inputs.scenario }}
+          name: ${{ inputs.matching_receiver && format('matching-replacement-{0}', inputs.matching_receiver) || inputs.matching_drain && format('matching-drain-{0}', inputs.matching_drain) || inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario == 'history_heartbeat_capability' && 'history-heartbeat-capability' || inputs.scenario }}
           path: |
             results/*.json
             results/*.trace
