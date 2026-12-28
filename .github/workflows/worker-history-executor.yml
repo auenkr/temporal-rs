@@ -22,7 +22,7 @@ jobs:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
         ports: ['5432:5432']
-        options: --health-cmd 'pg_isready -U temporal' --health-interval 2s --health-timeout 5s --health-retries 30
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
