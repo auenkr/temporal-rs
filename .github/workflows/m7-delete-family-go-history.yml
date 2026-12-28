@@ -51,9 +51,8 @@ jobs:
           set -euo pipefail
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/src/delete_namespace/guarded/service/go_history.rs
-          gofmt -w ../evals/worker/testdata/delete_family_history_test.go
-          git diff
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/guarded/service.rs
+          test -z "$(gofmt -l ../evals/worker/testdata/delete_family_history_test.go)"
           cargo test --locked -p temporal-worker --lib --features delete-namespace-eval --no-run --message-format=json > "$RUNNER_TEMP/build.json"
           binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_worker" and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
           test -x "$binary"

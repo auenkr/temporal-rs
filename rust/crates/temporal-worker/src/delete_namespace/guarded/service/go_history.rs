@@ -6,18 +6,18 @@ use std::time::Duration;
 #[ignore = "requires a fresh Actions-only Go History fixture"]
 async fn disposable_go_history() {
     assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
-    assert_eq!(std::env::var("DBNAME").unwrap(), "temporal_delete_family_eval");
+    assert_eq!(
+        std::env::var("DBNAME").unwrap(),
+        "temporal_delete_family_eval"
+    );
     let id = std::env::var("FAMILY_NAMESPACE_ID").unwrap();
     uuid::Uuid::parse_str(&id).unwrap();
     let nonce = std::env::var("FAMILY_NONCE").unwrap();
     uuid::Uuid::parse_str(&nonce).unwrap();
     let stop_file = std::path::PathBuf::from(std::env::var_os("FAMILY_STOP").unwrap());
     assert!(!stop_file.exists());
-    let connection = Connection::new(
-        Target::Host("127.0.0.1:7233".into()),
-        Default::default(),
-    )
-    .unwrap();
+    let connection =
+        Connection::new(Target::Host("127.0.0.1:7233".into()), Default::default()).unwrap();
     let mut frontend = Frontend::new(connection.clone());
     let info = frontend
         .describe_namespace(DescribeNamespaceRequest {
@@ -48,7 +48,12 @@ async fn disposable_go_history() {
         let mut config = WorkerConfig::new(EVAL_NAMESPACE, queue, "family-eval");
         config.workflow_pollers = if queue == QUEUE { 2 } else { 0 };
         config.activity_pollers = usize::from(queue == ACTIVITIES);
-        workers.spawn(worker::run(frontend.clone(), config, registry, stop.clone()));
+        workers.spawn(worker::run(
+            frontend.clone(),
+            config,
+            registry,
+            stop.clone(),
+        ));
     }
     tokio::select! {
         ended = workers.join_next() => panic!("worker stopped early: {ended:?}"),
