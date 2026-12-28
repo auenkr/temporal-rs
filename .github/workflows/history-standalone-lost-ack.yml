@@ -1,6 +1,11 @@
 name: Lost standalone Matching acknowledgement across History replacement
 on:
   workflow_dispatch:
+    inputs:
+      rust_matching_origin:
+        description: Start Matching in Rust before replacing it between polls
+        type: boolean
+        default: false
   push:
     branches: [t3/history-standalone-lost-ack, wip/m2-lost-ack]
 permissions:
@@ -23,3 +28,4 @@ jobs:
       matching_drain: spaced-default
       matching_cross_only: true
       matching_receiver: ${{ matrix.receiver }}
+      rust_matching_origin: ${{ inputs.rust_matching_origin }}

@@ -109,3 +109,20 @@ After the first public pickup and the existing 16-second interval, each case gra
 The independent SQL gate passed in all four cases. Two durable deliveries preceded pickup. One remained before replacement and the identical key and bytes survived replacement. Both completion and immediate recheck showed zero rows across `tasks` and `tasks_v2`. No extra drain poll was issued.
 
 This samples one default routing draw per combination. It covers sequential polls with a Go sender and graceful replacement only. It does not establish crash behavior, concurrent polling, Rust-origin acknowledgement loss or every partition placement. No service change was indicated.
+
+## Rust-origin lost acknowledgement under default routing
+
+`30767cf692e3bb78eec983874ee47f42e77cd7a0` adds a disposable Rust Matching handler hook. It serializes original non-forwarded fixture adds, records the encoded request after engine success and returns Unavailable. The existing retry, stopped, replacement and release barriers remain in force. Go builds without the fault overlay. [52187376560](https://github.com/auenkr/temporal-rs/actions/runs/52187376560) failed twice before `.original`. Go History repeatedly logged `InvalidArgument` with `missing execution`. The pinned standalone sender supplies a component reference and omits execution. Rust rejected it before enqueue. The marker timeout alone would not identify that error.
+
+Reused `d804f1980` as `69422dd88ce423031796bdd31dae639d9530d875`. Skip this pick if the component-only handler change is already integrated. [52188256641](https://github.com/auenkr/temporal-rs/actions/runs/52188256641) job `161381656894` passed Rust Matching restart with Go to Rust History (partition 0 twice) and Rust to Go History (3 then 2). Automatic Matching describe run `52188256603` passed separately.
+
+Job `161381656621` failed before Go takeover. Go to Rust History had two priority rows on partition 3, IDs 1 and 2, still present 16 seconds after verified pickup. No second poll or completion ran there. Rust FIFO `ack_in_memory` advances only through an acknowledged prefix and `maybe_delete` checks the interval at acknowledgement. The trace lacks ack order and deletion state, so the cause of this count remains unresolved. This observation predates receiver startup and supplies no evidence of duplicate public delivery.
+
+`3a39e432c3b363a374a378fb9d477b49fc4cccfa` moves the exact started and replaced count checks to the independent SQL step for replacement cases. Each snapshot still rejects new keys or changed bytes. [52189528635](https://github.com/auenkr/temporal-rs/actions/runs/52189528635) job `161385706784` ran only Rust to Go Matching. Go to Rust History drew partitions 3 then 2 and Rust to Go History drew 2 then 3. Both passed. The caller now selects Go as receiver. Select `matching_receiver: rust` for restart.
+
+Across the four completed cases, two accepted rows became one before replacement, the same row survived replacement and zero remained at completion and recheck. Sequential public polls produced one attempt-one start, no duplicate token and one audited completion with the exact result. The three-second second poll, 16-second intervals and default routing were unchanged. The passing draws do not resolve partition 3 retention. M2 run `52188974243` independently passed bounded partition probes on its integrated base. Those probes do not measure Rust-origin physical cleanup.
+
+The M2 manual caller retains both receiver jobs. Set `rust_matching_origin`
+to true for Rust-origin acknowledgement loss. Its default remains Go.
+The component-only dispatch handler already matched the source branch.
+The four completed Rust-origin cases above come from separate source runs.

@@ -221,14 +221,12 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		if err := drainInterval(ctx); err != nil {
 			return err
 		}
-		if n, err := physicalSnapshot(ctx, query, deliveries, "started"); err != nil || n != 1 {
-			return fmt.Errorf("expected one row before second poll, got %d: %v", n, err)
+		remaining, err := physicalRows(ctx, query, deliveries, "started")
+		if err != nil || (receiver == "" && len(remaining) != 1) {
+			return fmt.Errorf("expected one row before second poll, got %d: %v", len(remaining), err)
 		}
 		if receiver != "" {
-			remaining, err := lostAckRows(ctx, id)
-			if err != nil || len(remaining) != 1 || (remaining[0] != deliveries[0] && remaining[0] != deliveries[1]) {
-				return fmt.Errorf("unexpected backlog before Matching replacement: %v", err)
-			}
+			// Actions checks exact counts independently after both public delivery cases.
 			deliveries = remaining
 			if err := env.Cluster.SwapMatching(ctx, receiver); err != nil {
 				return err
@@ -239,8 +237,9 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 					return fmt.Errorf("unexpected peer replacement %v -> %v", current, next)
 				}
 			}
-			if n, err := physicalSnapshot(ctx, query, deliveries, "replaced"); err != nil || n != 1 {
-				return fmt.Errorf("expected surviving row after Matching replacement, got %d: %v", n, err)
+			deliveries, err = physicalRows(ctx, query, deliveries, "replaced")
+			if err != nil {
+				return err
 			}
 		}
 	}

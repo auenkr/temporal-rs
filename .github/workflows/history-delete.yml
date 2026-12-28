@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      rust_matching_origin:
+        type: boolean
+        default: false
       matching_receiver:
         type: string
         default: ''
@@ -65,7 +68,7 @@ jobs:
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
-      MATCHING_IMPL: go
+      MATCHING_IMPL: ${{ inputs.rust_matching_origin && 'rust' || 'go' }}
       MATCHING_RECEIVER: ${{ inputs.matching_receiver }}
       MATCHING_CROSS_ONLY: ${{ inputs.matching_cross_only }}
       # Both spaced fixtures use identical polls and SQL assertions.
@@ -102,6 +105,20 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir "$RUNNER_TEMP/unsent"
           echo "UNSENT_GATE=$RUNNER_TEMP/unsent" >> "$GITHUB_ENV"
+          if [[ "$MATCHING_IMPL" == rust ]]; then
+            test "$EVALS_SCENARIO" = history_standalone_lost_ack
+            test "$MATCHING_CROSS_ONLY" = true
+            test -n "$MATCHING_RECEIVER"
+            src=rust/crates/temporal-matching/src
+            cp rust/fixtures/standalone_lost_ack.rs "$src/handler/lost_ack.rs"
+            sed -i -e '/^mod telemetry;/a mod lost_ack;' \
+              -e '/async fn add_activity_task(/,/^    }$/ { /let r = request.get_ref();/a\        let gate = lost_ack::Gate::enter(request.get_ref()).await?;
+              /Ok(Response::new(AddActivityTaskResponse/i\            if let Some(gate) = gate { gate.accepted()?; }
+              }' "$src/handler.rs"
+            test "$(grep -c 'gate.accepted()' "$src/handler.rs")" = 1
+            test "$(grep -c 'lost_ack::Gate::enter' "$src/handler.rs")" = 1
+            exit 0
+          fi
           sed -e '/^import (/a\ "os"; "path/filepath"; "strings"; "google.golang.org/grpc/codes"; "google.golang.org/grpc/status"' \
               -e '/assignedBuildId, syncMatch, err := h.engine.AddActivityTask(ctx, request)/i\ if err := rejectUnsent(request); err != nil { return nil, err }' \
               go/service/matching/handler.go > "$RUNNER_TEMP/unsent-handler.go"
@@ -156,7 +173,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ]]; then
+          if [[ "$MATCHING_IMPL" == go && ( "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ) ]]; then
             go build -overlay "$RUNNER_TEMP/unsent.json" -o "$GO_SERVER" ./cmd/server
           elif [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
             go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
@@ -190,6 +207,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
       - name: Go History
         if: env.RETEST != 'true' && !inputs.eager_rust_restart_only
@@ -233,7 +251,7 @@ jobs:
               .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
               (.services | keys) == ["frontend","history","matching","worker"] and
               ([.services[].pid] | unique | length) == 4 and
-              (.services | to_entries | all(.[]; (if .key == "history" then $side else "go" end) as $impl |
+              (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
@@ -262,7 +280,6 @@ jobs:
             grep -E "^pending $side->$to run=.* starts=1 completions=1 duplicate=false result=verified$" "$trace"
             if [[ -n "$MATCHING_RECEIVER" ]]; then
               grep -E "^matching takeover impl=$MATCHING_RECEIVER pid=[0-9]+ previous=[0-9]+$" "$trace"
-              grep -E '^physical .* phase=replaced rows=1$' "$trace"
             fi
           done
       - name: Verify physical cleanup separately from public delivery
@@ -270,6 +287,9 @@ jobs:
         run: |
           for trace in results/{go,rust}.trace; do
             grep -E '^physical .* phase=started rows=1$' "$trace"
+            if [[ -n "$MATCHING_RECEIVER" ]]; then
+              grep -E '^physical .* phase=replaced rows=1$' "$trace"
+            fi
             grep -E '^physical .* phase=completed rows=0$' "$trace"
             grep -E '^physical .* phase=final rows=0$' "$trace"
           done
