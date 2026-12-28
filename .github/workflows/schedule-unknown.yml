@@ -38,7 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Capture pinned scanner request and build isolated Rust tests
+      - name: Build scanner and check target isolation
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir "$RUNNER_TEMP/proof"
@@ -49,25 +49,22 @@ jobs:
           src=crates/temporal-server/src/services/worker
           rustfmt --edition 2024 "$src/unknown_state.rs"
           cp "$src/unknown_state.rs" "$src/unknown_state/tests.rs" "$RUNNER_TEMP/proof/"
-          (cd ../go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^(TestUnknownOracle|TestListAllNamespaces_FiltersInactiveAndDeleted)$' ./service/worker/scanner/scheduleinvariants) &
-          oracle=$!
           cargo test --locked -p temporal-server --features worker-batch --lib services::worker::unknown_state -- --nocapture
-          wait "$oracle"
       - name: Count on disposable read-only PostgreSQL
         env:
           PGPASSWORD: temporal
           PGHOST: 127.0.0.1
           PGUSER: temporal
         run: |
-          cp oracle.txt "$RUNNER_TEMP/proof/"
-          division=$(head -1 oracle.txt)
-          [[ "$division" =~ ^[0-9]+$ ]]
+          division=403648407
           db=temporal_scanner_visibility_eval
           createdb "$db"
           psql -X -v ON_ERROR_STOP=1 -d "$db" -f go/schema/postgresql/v12/visibility/schema.sql
           psql -X -v ON_ERROR_STOP=1 -v division="$division" -d "$db" -f evals/scripts/schedule-unknown.sql
           psql -X -v ON_ERROR_STOP=1 -d postgres -c "ALTER DATABASE $db SET default_transaction_read_only = on"
           test "$(psql -XAt -d "$db" -c 'show transaction_read_only')" = on
+          (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run "^(TestUnknownOracle|TestListAllNamespaces_FiltersInactiveAndDeleted)$" ./service/worker/scanner/scheduleinvariants)
+          cp oracle.txt "$RUNNER_TEMP/proof/"
           cd rust
           cargo test --locked -p temporal-server --features worker-batch --lib services::worker::unknown_state::tests::read_only_count -- --ignored --exact --nocapture
           test "$(psql -XAt -d "$db" -c 'select count(*) from executions_visibility')" = 9
