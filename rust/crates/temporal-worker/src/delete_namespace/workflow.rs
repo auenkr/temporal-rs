@@ -14,7 +14,7 @@ pub struct DeleteNamespaceResult {
     pub deleted_namespace: String,
 }
 
-fn options() -> LocalActivityOptions {
+pub(super) fn options() -> LocalActivityOptions {
     LocalActivityOptions {
         start_to_close: Duration::from_secs(30),
         schedule_to_close: Duration::from_secs(300),

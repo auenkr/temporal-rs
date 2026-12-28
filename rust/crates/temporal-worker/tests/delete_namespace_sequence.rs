@@ -170,14 +170,7 @@ fn append(history: &mut History, kind: EventType, attributes: Event) {
     });
 }
 
-#[tokio::test]
-async fn compare_and_replay() {
-    let directory = std::env::var_os("SEQUENCE_DIR").map(std::path::PathBuf::from);
-    for case in ["ok", "collision", "mark", "name", "rename"] {
-        let fixture = Arc::new(Fixture {
-            case,
-            trace: Mutex::default(),
-        });
+fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
         let workflow_type = WorkflowType {
             name: "ValidatedSequence".into(),
         };
@@ -218,7 +211,7 @@ async fn compare_and_replay() {
                 ..Default::default()
             }),
         );
-        let mut task = WorkflowTask {
+        let task = WorkflowTask {
             response: PollWorkflowTaskQueueResponse {
                 workflow_type: Some(workflow_type),
                 workflow_execution: Some(execution.clone()),
@@ -229,6 +222,18 @@ async fn compare_and_replay() {
             },
             pages: Box::new(Offline),
         };
+        (task, history, execution)
+}
+
+#[tokio::test]
+async fn compare_and_replay() {
+    let directory = std::env::var_os("SEQUENCE_DIR").map(std::path::PathBuf::from);
+    for case in ["ok", "collision", "mark", "name", "rename"] {
+        let fixture = Arc::new(Fixture {
+            case,
+            trace: Mutex::default(),
+        });
+        let (mut task, mut history, execution) = first_task();
         let mut run = Run::new(registry(Some(fixture.clone())), Default::default());
         let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
         else {
@@ -333,3 +338,6 @@ async fn compare_and_replay() {
             .unwrap();
     }
 }
+
+#[path = "delete_namespace_sequence/validation.rs"]
+mod validation_cases;
