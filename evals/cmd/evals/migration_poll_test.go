@@ -118,10 +118,8 @@ func TestMigrationPoll(t *testing.T) {
 			checkCatchup(t, hist, owner, run, params)
 			t.Logf("verified owner=%s mode=%s run=%s", owner, mode, run.GetRunID())
 		}
-		queues := []string{primitives.DefaultWorkerTaskQueue}
-		if kind == cluster.Rust {
-			queues = append(queues, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ)
-		}
+		checkDedicatedRoutes(t, ctx, cli, kind, owner, dir)
+		queues := []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ}
 		for _, q := range queues {
 			resp, err := cli.WorkflowService().DescribeTaskQueue(ctx, &ws.DescribeTaskQueueRequest{Namespace: name, TaskQueue: &tq.TaskQueue{Name: q}, TaskQueueType: enums.TASK_QUEUE_TYPE_ACTIVITY})
 			must(err)
