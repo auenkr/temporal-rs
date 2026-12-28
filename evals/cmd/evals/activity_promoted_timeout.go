@@ -544,11 +544,13 @@ func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query 
 			nodes[key] = &persistence.ChasmNode{Metadata: &metadata, Data: &common.DataBlob{Data: data}}
 		}
 	}
-	version := nodes[paths[0]].GetMetadata().GetLastUpdateVersionedTransition()
+	// Dispatch alone must not rewrite the scheduled activity between backoff and pickup.
+	count := map[string]int64{"backoff": 4, "pickup": 5, "closed": 6}[phase]
+	version := nodes["LastAttempt"].GetMetadata().GetLastUpdateVersionedTransition()
 	if phase == "closed" {
 		version = nodes["Outcome"].GetMetadata().GetLastUpdateVersionedTransition()
 	}
-	if len(nodes) != len(paths) || version.GetNamespaceFailoverVersion() != 2 || version.GetTransitionCount() <= 3 {
+	if len(nodes) != len(paths) || version.GetNamespaceFailoverVersion() != 2 || version.GetTransitionCount() != count {
 		return "", fmt.Errorf("invalid reverse %s source nodes=%d transition=%v", phase, len(nodes), version)
 	}
 	var replica string
