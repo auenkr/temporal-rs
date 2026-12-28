@@ -51,3 +51,15 @@ and raw nodes [1 3 4 5] remained unchanged. This establishes client
 overlap only. Keep the sequential controls after this check. The marker
 is absent at 39f6670ad and e1edf6ac6. Coordinate with the bounded import
 owner before the next combined verification.
+
+## Rebase of the historical pick map
+
+The map at 6c58251b4 audits 8c47d4de2. At 76c32f24d the first four
+rows are already represented. The Rust patch from dde761298..085a550b0
+reverse-applies cleanly, confirming the target lease recheck is present.
+The peer helper matches d79274d96 and RecoverHistory remains in cluster.go.
+The workflow already selects lost reply, handler crash, concurrent commit,
+multi-host and in-flight transfer. Keep the mixed and staged fork cases
+added in 5f4a544ca. Use d79274d96..085a550b0 as the reference for rows
+5–8 when reviewing the bounded import owner's reconciliation. Do not
+reapply the full historical range to this branch.
