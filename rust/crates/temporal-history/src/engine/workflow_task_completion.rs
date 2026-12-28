@@ -147,6 +147,15 @@ impl WorkflowApi {
         token: Token,
         req: api::RespondWorkflowTaskCompletedRequest,
     ) -> Result<api::RespondWorkflowTaskCompletedResponse> {
+        self.complete_with_matching(token, req, None).await
+    }
+
+    pub(crate) async fn complete_with_matching(
+        &self,
+        token: Token,
+        req: api::RespondWorkflowTaskCompletedRequest,
+        matching: Option<&dyn super::eager::MatchingService>,
+    ) -> Result<api::RespondWorkflowTaskCompletedResponse> {
         let mut request = req
             .complete_request
             .ok_or_else(|| Error::invalid_argument("Missing completion request."))?;
@@ -247,6 +256,7 @@ impl WorkflowApi {
 
         let mut buffered = state.has_buffered_events();
         let mut activity_canceled = false;
+        let mut activity_tasks = Vec::new();
         let mut next = None;
         let mut effects = WriteEffects::default();
         let mut failure = unacceptable(state, &request, timed_out);
@@ -269,8 +279,26 @@ impl WorkflowApi {
                 next: None,
                 children: HashSet::new(),
                 worker_commands: Default::default(),
+                eager_enabled: keys::ENABLE_ACTIVITY_EAGER_EXECUTION
+                    .get(&self.dynamic)
+                    .value(&namespace),
+                eager: Vec::new(),
             };
             let result = Box::pin(commands.run(&request.commands)).await;
+            if result.is_ok() && !commands.eager.is_empty() && commands.state.is_running() {
+                let check = keys::ENABLE_ACTIVITY_EAGER_DISPATCH_CHECK
+                    .get(&self.dynamic)
+                    .value(&namespace);
+                activity_tasks = Box::pin(super::eager::dispatch(
+                    commands.state,
+                    shard.as_ref(),
+                    &request,
+                    std::mem::take(&mut commands.eager),
+                    check,
+                    matching,
+                ))
+                .await?;
+            }
             buffered = commands.buffered;
             activity_canceled = commands.activity_canceled;
             next = commands.next.take();
@@ -432,6 +460,7 @@ impl WorkflowApi {
             return Err(Error::invalid_argument(failure.message()));
         }
         let mut response = api::RespondWorkflowTaskCompletedResponse::default();
+        response.activity_tasks = activity_tasks;
         if completed.is_none() {
             // The events of a speculative task are gone, so the worker has to forget them.
             response.reset_history_event_id = state
