@@ -408,8 +408,18 @@ impl Run {
                     });
                     continue;
                 }
-                // Too long to wait in this workflow task. The workflow starts a timer.
-                backoff.unwrap_or(Duration::ZERO)
+                // Go records -1 ns for a non-retryable application failure under a retry
+                // policy. Only positive marker backoffs schedule a workflow timer.
+                let permanent = result
+                    .as_ref()
+                    .err()
+                    .and_then(Error::application_info)
+                    .is_some_and(|info| info.non_retryable);
+                match backoff {
+                    Some(delay) => delay,
+                    None if permanent && task.options.retry_policy.is_some() => Duration(-1),
+                    None => Duration::ZERO,
+                }
             };
             execution.finish_local_activity(&id, result, backoff)?;
             if let Some(End::Broken(error)) = &execution.ended {

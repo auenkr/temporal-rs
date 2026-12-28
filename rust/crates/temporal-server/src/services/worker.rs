@@ -1,5 +1,4 @@
-//! Worker startup and shutdown for an injected per-namespace runtime. The
-//! CLI must wait for all shared-queue components and the global worker.
+//! Worker startup and shutdown for scoped global and per-namespace runtimes.
 
 #[cfg(feature = "worker-batch")]
 mod scanner_target;
@@ -76,22 +75,22 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
-    let manager = if is_set(GLOBAL_NAMESPACE) {
-        if std::env::var_os(BATCH_NAMESPACE).is_some() {
-            return Err("select either global eval or batch worker".into());
+    let mut managers = Vec::new();
+    if is_set(GLOBAL_NAMESPACE) {
+        if std::env::var_os(BATCH_NAMESPACE) == std::env::var_os(GLOBAL_NAMESPACE) {
+            return Err("global eval and batch workers require distinct namespaces".into());
         }
-        Some(build_global(shared).await?)
-    } else if is_set(BATCH_NAMESPACE) {
-        Some(build_batch(shared)?)
-    } else {
-        None
-    };
+        managers.push(build_global(shared).await?);
+    }
+    if is_set(BATCH_NAMESPACE) {
+        managers.push(build_batch(shared)?);
+    }
     let replicator = if std::env::var(REPLICATION).is_ok_and(|value| value == "true") {
         Some(build_replicator(shared).await?)
     } else {
         None
     };
-    service(shared, manager, replicator).await
+    service(shared, managers, replicator).await
 }
 
 /// The consumer of the namespace replication queues of other clusters. The owner of a source cluster
@@ -150,6 +149,11 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         Arc::new(dlq),
         forwarding,
     )?;
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let global = global.with_deletion_metadata(metadata);
     let global = if scanner_target::enabled(
         &shared.config.persistence,
         std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1"),
@@ -217,7 +221,7 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
 
 struct Worker {
     shared: Shared,
-    manager: Option<Arc<NamespaceManager>>,
+    managers: Vec<Arc<NamespaceManager>>,
     /// Until the start.
     replicator: Mutex<Option<replicator::Dependencies>>,
     routes: Routes,
@@ -252,12 +256,12 @@ pub async fn namespace_service(
     runtime: Arc<dyn NamespaceRuntime>,
 ) -> Result<Box<dyn Service>, String> {
     let manager = namespace_manager(shared, hostname, runtime)?;
-    service(shared, Some(manager), None).await
+    service(shared, vec![manager], None).await
 }
 
 async fn service(
     shared: &Shared,
-    manager: Option<NamespaceManager>,
+    managers: Vec<NamespaceManager>,
     replicator: Option<replicator::Dependencies>,
 ) -> Result<Box<dyn Service>, String> {
     if shared.name != ServiceName::Worker {
@@ -266,7 +270,7 @@ async fn service(
     let (health, reporter) = health_reporter();
     let service = Worker {
         shared: shared.clone(),
-        manager: manager.map(Arc::new),
+        managers: managers.into_iter().map(Arc::new).collect(),
         replicator: Mutex::new(replicator),
         routes: Routes::new(reporter),
         health,
@@ -278,6 +282,14 @@ async fn service(
 }
 
 impl Worker {
+    async fn join(tasks: &mut Vec<JoinHandle<Result<(), String>>>) {
+        for task in tasks.drain(..) {
+            if let Err(error) = task.await.map_err(|e| e.to_string()).and_then(|out| out) {
+                tracing::error!(%error, "a part of the worker failed");
+            }
+        }
+    }
+
     async fn status(&self, status: ServingStatus) {
         for name in ["", HEALTH_SERVICE] {
             self.health.set_service_status(name, status).await;
@@ -306,7 +318,8 @@ impl Service for Worker {
         if !tasks.is_empty() || self.stop.is_cancelled() {
             return Err("worker already started or stopped".into());
         }
-        if let Some(manager) = self.manager.clone() {
+        for manager in &self.managers {
+            let manager = manager.clone();
             let stop = self.stop.clone();
             let (ready, started) = oneshot::channel();
             let handle = tokio::spawn(async move {
@@ -318,6 +331,8 @@ impl Service for Worker {
                     .map_err(|e| e.to_string())
             });
             if started.await.is_err() {
+                self.stop.cancel();
+                Self::join(&mut tasks).await;
                 handle.await.map_err(|e| e.to_string())??;
                 return Err("worker stopped before registration".into());
             }
@@ -344,11 +359,8 @@ impl Service for Worker {
 
     async fn stop(&self) {
         self.stop.cancel();
-        for task in std::mem::take(&mut *self.tasks.lock().await) {
-            if let Err(error) = task.await.map_err(|e| e.to_string()).and_then(|out| out) {
-                tracing::error!(%error, "a part of the worker failed");
-            }
-        }
+        let mut tasks = self.tasks.lock().await;
+        Self::join(&mut tasks).await;
     }
 }
 

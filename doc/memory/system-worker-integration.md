@@ -1,0 +1,79 @@
+# System Worker lifecycle
+
+Base `b11f702fdb7b13d6c0fc5026501e63dc62bc3b9d`, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Go starts global and per-namespace
+workers together. Rust previously rejected both settings together. With
+`worker-batch`, set `TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE` to a dedicated
+`evals-` namespace and `TEMPORAL_WORKER_BATCH_NAMESPACE` to a different
+tenant. Both managers must register before health becomes serving. A later
+registration failure cancels and joins earlier managers. Shutdown joins both.
+
+The lifecycle comparison keeps Go Frontend, History and Matching PIDs stable
+on disposable PostgreSQL, replacing only Worker with the same implementation.
+Each phase submits one public batch termination and one empty parent-close
+signal. The Go global queue is in temporal-system; Rust uses an isolated
+namespace, not production system queues. The test inspects executable paths,
+process arguments, activity attempts, task identities and target termination.
+It does not interrupt in-flight work or test a multi-member ring.
+
+Run 52219899714 failed container readiness quoting. In 52219993804 both
+Frontends rejected direct starts on temporal-sys-per-ns-tq. Use the public
+batch operation rather than bypassing that restriction. Run 52221027744 was
+superseded by the combined revision.
+
+Run [52221317140](https://github.com/auenkr/temporal-rs/actions/runs/52221317140)
+passed at `44f7595409aab44bce59d21fc45cca93ff5cc92f`. Go job 161487665386
+and Rust job 161487665107 each recorded one parent-close activity and one
+termination in each phase. Rust tenant identities changed from rust-worker-34152
+to rust-worker-34285. The local argument test and server startup/drain test
+both ran. This revision included name selection and rename but not mark.
+
+Run [52222956981](https://github.com/auenkr/temporal-rs/actions/runs/52222956981)
+passed the same gates at `0ff1a3acc7db50984123bc263dc52b301f12094b` including
+the mark binding (Go 161492926132, Rust 161492926643). Later picks through
+`4226caebb` add the isolated deletion sequence and sequential namespace
+ownership comparison. Their evidence is separate: 52222790163 (five mock
+sequences and replay plus 26 activity cases) and 52220973862 (both takeover
+directions and cleanup). Neither is a lifecycle run at the combined tip.
+
+Mark, name generation and rename are registered only on the scoped default registry
+and reject non-local calls. They take one, two and three ordered strings respectively.
+No rename event sink, deletion workflow or live namespace mutation is enabled
+by this comparison. See worker-delete-namespace-name.md for mock parity.
+Batch checkpoint, scheduler errors, replication cleanup and mixed executor
+results in the other Worker notes are separate runs, not integrated coverage.
+
+## Combined lifecycle, ownership and sequence
+
+[Run 52224222119](https://github.com/auenkr/temporal-rs/actions/runs/52224222119)
+passed all five jobs at `c1afbc777249ffbcbd7c3662757daf773a5d8ef7`, a
+workflow-only change from `4260f88116eb0af2c8a35fa98042ae4cb8cdd4f4`.
+Go lifecycle 161496992666 and Rust lifecycle 161496992398 passed both phases.
+Ownership 161496992591 (Go cleanup) and 161496992737 (Rust cleanup) checked
+both sequential standby orders, durable ACK 0 to 1 and source cleanup preserving
+the boundary and pending row. Deletion 161496992731 compared five isolated
+sequences, replayed their Rust markers in both runtimes and checked 26 mock
+activity cases. No live parent, validation, concurrent election or mixed
+global executor matrix is claimed for this revision.
+
+## Combined parent validation and global executor
+
+[Run 52225694813](https://github.com/auenkr/temporal-rs/actions/runs/52225694813)
+passed 9/9 on attempt 1 at `9614e4f07aa86f0a9bef312622fe932caa5b5139`.
+The Go pin is unchanged. All checks below ran on that revision:
+
+- Lifecycle Go 161501670712 and Rust 161501670977: two phases around Worker
+  restart, concurrent scoped global and tenant work, unchanged Go peers.
+- Ownership Go 161501671056 and Rust 161501671052: sequential handoff with
+  durable ACK and actual source cleanup. Not a simultaneous election.
+- Deletion 161501671154: 12 mock validation cases (nine pre-mark rejections,
+  three mark sentinels), five isolated post-validation sequences replayed in
+  Rust and Go, and 26 individual mock cases. The live parent stays disabled.
+- Initial Worker/History Go/Go 161501671222, Go/Rust 161501671204,
+  Rust/Go 161501671270 and Rust/Rust 161501671081: opposite replacements
+  with queued global tasks. Go uses temporal-system and Rust an isolated
+  evals-global namespace. This is not shared production queue coverage.
+
+The included batch first-writer fixture was not rerun. Its dedicated evidence
+is 52222810935 job 161492463577, limited to the held final target. No claim
+about first writer for the other targets follows from their final counts.

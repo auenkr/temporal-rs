@@ -26,6 +26,8 @@ use temporal_workflow::{
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+mod deletion;
+
 struct HistoryScan {
     branches: Arc<dyn scanner::history::Branches>,
     shards: std::num::NonZeroU32,
@@ -39,6 +41,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    deletion_metadata: Option<temporal_persistence::manager::MetadataManager>,
     history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
@@ -67,9 +70,18 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            deletion_metadata: None,
             scanner: None,
             history_scan: None,
         })
+    }
+
+    pub fn with_deletion_metadata(
+        mut self,
+        metadata: temporal_persistence::manager::MetadataManager,
+    ) -> Self {
+        self.deletion_metadata = Some(metadata);
+        self
     }
 
     pub fn with_scanner(mut self, tasks: TaskManager, client: Arc<dyn WorkflowService>) -> Self {
@@ -95,6 +107,9 @@ impl Global {
         let mut default = Registry::new();
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
+        if let Some(metadata) = &self.deletion_metadata {
+            deletion::register(&mut default, metadata.clone());
+        }
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
         let mut activities = Registry::new();
         dlq::register_activities(&mut activities, self.dlq.clone());
