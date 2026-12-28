@@ -62,3 +62,20 @@ and transition 2. Pickup advanced to version 4. Attempt 3 started after
 its two-second retry deadline in every case, 17.005–17.009 seconds after
 the prior start. Use queued_rust_origin=true for this matrix. It takes
 precedence over queued=true, which retains the earlier Go-origin cases.
+
+## Two competing worker polls after replay
+
+Actions `52162477307` passed all four jobs at `0b6fc31922df8ae37c5ee8f2407168d55ec8759b` on `wip/m5-queued-poll-race`. This fixture-only delta from `3bbba2617` uses pinned Go Frontend and Matching, one partition and independent disposable databases. The `-race` selectors replace History once before polling. They omit the separate response-loss injection to isolate competing delivery of stamp 2.
+
+| History change | Job | Token recipient | Empty poll |
+| --- | --- | --- | --- |
+| Go → Go | 161298397378 | race-a | race-b |
+| Go → Rust | 161298397239 | race-b | race-a |
+| Rust → Go | 161298397557 | race-a | race-b |
+| Rust → Rust | 161298397356 | race-b | race-a |
+
+Each job saw one stamp-2 row before replacement and two with the original reference afterward. Scheduled CHASM rows, dispatch timestamp, root transition 2 and execution version 3 stayed unchanged. Two concurrent public polls used distinct worker identities. The disposable client overlay held both requests before History invocation until the harness observed distinct request IDs, then released them together. Each winning token, worker, Matching PID, request ID, reference and start timestamp matched the durable start at version 4. The competing History request returned typed ObsoleteMatchingTask with `invalid transition from Started`.
+
+The winner used the original worker token to persist one successful Outcome at version 5. Identical and conflicting completions both returned typed NotFound with unchanged storage. The second public poll remained open through completion and returned empty OK around 29 seconds after launch, with no additional write. The observed worker identities are incidental. This bounded check does not establish fairness or behavior after the second poll returns.
+
+On wip/m2-seven-routes select queued_race in history-validity-delivery.yml. It takes precedence over the other queued options. Both fixture files match 0b6fc3192. The four results above cover the source revision.
