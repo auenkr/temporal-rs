@@ -8,35 +8,43 @@ use temporal_workflow::{ActivityContext, Error, value};
 /// Both start directions are mandatory. Providers must simulate the calls without creating deployments.
 #[async_trait]
 pub trait MockDeploymentStarts: Send + Sync {
-    async fn parent(&self, ctx: ActivityContext, request: StartWorkerDeploymentRequest) -> Result<(), Error>;
-    async fn version(&self, ctx: ActivityContext, request: StartWorkerDeploymentVersionRequest) -> Result<(), Error>;
+    async fn parent(
+        &self,
+        ctx: ActivityContext,
+        request: StartWorkerDeploymentRequest,
+    ) -> Result<(), Error>;
+    async fn version(
+        &self,
+        ctx: ActivityContext,
+        request: StartWorkerDeploymentVersionRequest,
+    ) -> Result<(), Error>;
 }
 
 pub(super) fn validate(name: &str) -> Result<(), String> {
     match name.strip_prefix("evals-deployment-") {
-        Some(suffix) if !suffix.is_empty() && name.trim()==name => Ok(()),
+        Some(suffix) if !suffix.is_empty() && name.trim() == name => Ok(()),
         _ => Err("deployment probes require a dedicated evals-deployment- namespace".into()),
     }
 }
 
-pub(super) fn register(registry:&mut Registry, providers:Arc<dyn MockDeploymentStarts>) {
+pub(super) fn register(registry: &mut Registry, providers: Arc<dyn MockDeploymentStarts>) {
     crate::deployment::workflow::register_startup_probe(registry);
-    let parent=providers.clone();
-    registry.activity("StartWorkerDeploymentWorkflow",move |ctx,input|{
-        let provider=parent.clone();
-        async move{
-            let request=value::to_message(value::first(input.as_ref()))
-                .map_err(|e|Error::application(e.to_string(),"InvalidArgument",true))?;
-            provider.parent(ctx,request).await?;
+    let parent = providers.clone();
+    registry.activity("StartWorkerDeploymentWorkflow", move |ctx, input| {
+        let provider = parent.clone();
+        async move {
+            let request = value::to_message(value::first(input.as_ref()))
+                .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+            provider.parent(ctx, request).await?;
             Ok(None)
         }
     });
-    registry.activity("StartWorkerDeploymentVersionWorkflow",move |ctx,input|{
-        let provider=providers.clone();
-        async move{
-            let request=value::to_message(value::first(input.as_ref()))
-                .map_err(|e|Error::application(e.to_string(),"InvalidArgument",true))?;
-            provider.version(ctx,request).await?;
+    registry.activity("StartWorkerDeploymentVersionWorkflow", move |ctx, input| {
+        let provider = providers.clone();
+        async move {
+            let request = value::to_message(value::first(input.as_ref()))
+                .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+            provider.version(ctx, request).await?;
             Ok(None)
         }
     });
@@ -45,8 +53,14 @@ pub(super) fn register(registry:&mut Registry, providers:Arc<dyn MockDeploymentS
 #[cfg(test)]
 mod tests {
     #[test]
-    fn dedicated_scope_only(){
-        for name in ["default","temporal-system","evals-other","evals-deployment-","evals-deployment-a "]{
+    fn dedicated_scope_only() {
+        for name in [
+            "default",
+            "temporal-system",
+            "evals-other",
+            "evals-deployment-",
+            "evals-deployment-a ",
+        ] {
             assert!(super::validate(name).is_err());
         }
         assert!(super::validate("evals-deployment-test").is_ok());

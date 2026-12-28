@@ -90,7 +90,10 @@ impl Components {
     }
 
     /// Opt into the two startup workflows only on an isolated namespace.
-    pub fn with_mock_deployment_starts(mut self, providers: Arc<dyn MockDeploymentStarts>) -> Result<Self,String> {
+    pub fn with_mock_deployment_starts(
+        mut self,
+        providers: Arc<dyn MockDeploymentStarts>,
+    ) -> Result<Self, String> {
         deployment::validate(&self.dependencies.namespace)?;
         self.deployment = Some(providers);
         Ok(self)
@@ -216,7 +219,9 @@ impl NamespaceRuntime for Components {
         if keys::ENABLE_BATCHER_NAMESPACE.get(config).value(name) {
             components.push(BATCHER);
         }
-        if self.deployment.is_some() { components.push(DEPLOYMENT); }
+        if self.deployment.is_some() {
+            components.push(DEPLOYMENT);
+        }
         components.push(DUMMY);
         components
     }
@@ -241,10 +246,18 @@ impl NamespaceRuntime for Components {
                 )),
                 BATCHER => self.register_batcher(&mut registry, &namespace),
                 DEPLOYMENT => {
-                    if namespace.name() != self.dependencies.namespace || plan.namespace != namespace.name() || plan.task_queue != temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE {
-                        return Err(RuntimeError::Fatal("deployment worker scope mismatch".into()));
+                    if namespace.name() != self.dependencies.namespace
+                        || plan.namespace != namespace.name()
+                        || plan.task_queue != temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE
+                    {
+                        return Err(RuntimeError::Fatal(
+                            "deployment worker scope mismatch".into(),
+                        ));
                     }
-                    let provider = self.deployment.clone().ok_or_else(||RuntimeError::Fatal("missing deployment mocks".into()))?;
+                    let provider = self
+                        .deployment
+                        .clone()
+                        .ok_or_else(|| RuntimeError::Fatal("missing deployment mocks".into()))?;
                     deployment::register(&mut registry, provider);
                 }
                 DUMMY => dummy::register(&mut registry),

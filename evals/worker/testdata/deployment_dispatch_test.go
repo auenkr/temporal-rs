@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+    common "go.temporal.io/api/common/v1"
+    tq "go.temporal.io/api/taskqueue/v1"
+    history "go.temporal.io/server/api/historyservice/v1"
+    "google.golang.org/grpc"
+    "google.golang.org/grpc/credentials/insecure"
 	"fmt"
 	"os"
 	"strings"
@@ -15,7 +20,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	deploy "go.temporal.io/server/api/deployment/v1"
-    "go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -50,7 +55,7 @@ func TestDeploymentDispatch(t *testing.T) {
 	defer servers.Kill()
 	initial := servers.PIDs()
 	dial := func(namespace string) client.Client {
-		connection, err := client.DialContext(ctx, client.Options{DataConverter:sdk.PreferProtoDataConverter,HostPort: cluster.FrontendAddress, Namespace: namespace})
+		connection, err := client.DialContext(ctx, client.Options{DataConverter: sdk.PreferProtoDataConverter, HostPort: cluster.FrontendAddress, Namespace: namespace})
 		must(err)
 		if namespace != "temporal-system" {
 			_, err = connection.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
@@ -68,15 +73,27 @@ func TestDeploymentDispatch(t *testing.T) {
 	}
 	selected := dial(target)
 	defer selected.Close()
-    other:="evals-deployment-"+uuid.NewString()
-    control:=dial(other);defer control.Close()
-    const queue="temporal-sys-per-ns-tq"
-    start:=func(c client.Client,ns,kind,id string)client.WorkflowRun{
-    desc,err:=c.WorkflowService().DescribeNamespace(ctx,&workflowservice.DescribeNamespaceRequest{Namespace:ns});must(err)
-    var input any=&deploy.WorkerDeploymentWorkflowArgs{NamespaceName:ns,NamespaceId:desc.NamespaceInfo.Id,DeploymentName:"probe"}
-    if kind==wd.WorkerDeploymentVersionWorkflowType {input=&deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName:ns,NamespaceId:desc.NamespaceInfo.Id,VersionState:&deploy.VersionLocalState{Version:&deploy.WorkerDeploymentVersion{DeploymentName:"probe",BuildId:"build"}}}}
-    r,err:=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:queue,WorkflowExecutionTimeout:4*time.Minute},kind,input);must(err);return r
-    }
+	other := "evals-deployment-" + uuid.NewString()
+	control := dial(other)
+	defer control.Close()
+	const queue = "temporal-sys-per-ns-tq"
+    conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()));must(err);defer conn.Close()
+    service:=history.NewHistoryServiceClient(conn)
+	start := func(c client.Client, ns, kind, id string) client.WorkflowRun {
+		desc, err := c.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+		must(err)
+		var input any = &deploy.WorkerDeploymentWorkflowArgs{NamespaceName: ns, NamespaceId: desc.NamespaceInfo.Id, DeploymentName: "probe"}
+		if kind == wd.WorkerDeploymentVersionWorkflowType {
+			input = &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName: ns, NamespaceId: desc.NamespaceInfo.Id, VersionState: &deploy.VersionLocalState{Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: "build"}}}
+		}
+        // Public callers cannot start directly on a per-namespace queue. Use the same History path as the system client.
+        _,err=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:queue,WorkflowExecutionTimeout:4*time.Minute},kind,input)
+        require.ErrorContains(t,err,"cannot use internal per-namespace task queue")
+        payloads,err:=sdk.PreferProtoDataConverter.ToPayloads(input);must(err)
+        request:=&workflowservice.StartWorkflowExecutionRequest{Namespace:ns,WorkflowId:id,WorkflowType:&common.WorkflowType{Name:kind},TaskQueue:&tq.TaskQueue{Name:queue,Kind:enums.TASK_QUEUE_KIND_NORMAL},Input:payloads,RequestId:uuid.NewString(),Identity:"fixture",WorkflowTaskTimeout:durationpb.New(10*time.Second),WorkflowExecutionTimeout:durationpb.New(4*time.Minute),WorkflowRunTimeout:durationpb.New(4*time.Minute)}
+        started,err:=service.StartWorkflowExecution(ctx,&history.StartWorkflowExecutionRequest{NamespaceId:desc.NamespaceInfo.Id,StartRequest:request});must(err)
+        return c.GetWorkflow(ctx,id,started.RunId)
+	}
 	for phase := range 2 {
 		if phase == 1 {
 			must(servers.StopService("worker"))
@@ -95,56 +112,90 @@ func TestDeploymentDispatch(t *testing.T) {
 			t.Logf("%s pid=%d exe=%s", service, pid, path)
 		}
 		identity := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pids["worker"], target)
- for _,kind:=range []string{wd.WorkerDeploymentWorkflowType,wd.WorkerDeploymentVersionWorkflowType}{
- id:="mock-"+uuid.NewString()
- pending:=start(control,other,kind,id)
- run:=start(selected,target,kind,id)
- first:=run.GetRunID()
- activity:="StartWorkerDeploymentWorkflow"
- if kind==wd.WorkerDeploymentWorkflowType{
- activity="StartWorkerDeploymentVersionWorkflow"
- handle,err:=selected.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:id,RunID:first,UpdateName:wd.CreateWorkerDeploymentVersion,Args:[]any{&deploy.CreateWorkerDeploymentVersionArgs{Version:"probe.build",RequestId:"request-1",Identity:"fixture"}},WaitForStage:client.WorkflowUpdateStageCompleted});must(err)
- var result deploy.CreateWorkerDeploymentVersionResponse;must(handle.Get(ctx,&result))
- }else{
- must(selected.SignalWorkflow(ctx,id,first,wd.ForceCANSignalName,&deploy.ForceCANVersionSignalArgs{}))
- }
- hist:=selected.GetWorkflowHistory(ctx,id,first,true,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- var events []string
- var next string
- for hist.HasNext(){
- e,err:=hist.Next();must(err)
- if a:=e.GetWorkflowTaskCompletedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity)}
- if a:=e.GetActivityTaskScheduledEventAttributes();a!=nil{require.Equal(t,queue,a.TaskQueue.Name);events=append(events,a.ActivityType.Name)}
- if a:=e.GetActivityTaskStartedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity);require.Equal(t,int32(1),a.Attempt);events=append(events,"started")}
- if e.GetActivityTaskCompletedEventAttributes()!=nil{events=append(events,"done")}
- require.Nil(t,e.GetActivityTaskFailedEventAttributes());require.Nil(t,e.GetWorkflowTaskFailedEventAttributes());require.Nil(t,e.GetWorkflowTaskTimedOutEventAttributes())
- if a:=e.GetWorkflowExecutionContinuedAsNewEventAttributes();a!=nil{
- next=a.NewExecutionRunId
- if kind==wd.WorkerDeploymentWorkflowType{
- var args deploy.WorkerDeploymentWorkflowArgs;must(sdk.PreferProtoDataConverter.FromPayloads(a.Input,&args));require.Equal(t,"request-1",args.State.Versions["probe.build"].CreateRequestId)
- }else{
- var args deploy.WorkerDeploymentVersionWorkflowArgs;must(sdk.PreferProtoDataConverter.FromPayloads(a.Input,&args));require.True(t,args.VersionState.StartedDeploymentWorkflow)
- }
- break
- }
- }
- require.Equal(t,[]string{activity,"started","done"},events);require.NotEmpty(t,next)
- // Wait for the new run to process its start. It must not dispatch a second activity.
- resumed:=selected.GetWorkflowHistory(ctx,id,next,true,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- ready:=false
- for resumed.HasNext(){
- e,err:=resumed.Next();must(err)
- require.Nil(t,e.GetWorkflowTaskFailedEventAttributes())
- if a:=e.GetWorkflowTaskCompletedEventAttributes();a!=nil{require.Equal(t,identity,a.Identity);ready=true;break}
- }
- require.True(t,ready)
- check:=selected.GetWorkflowHistory(ctx,id,next,false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- for check.HasNext(){e,err:=check.Next();must(err);require.Nil(t,e.GetActivityTaskScheduledEventAttributes())}
- outside:=control.GetWorkflowHistory(ctx,id,pending.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- var types []enums.EventType
- for outside.HasNext(){e,err:=outside.Next();must(err);types=append(types,e.EventType)}
- require.Equal(t,[]enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED},types)
- t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s",phase,kind,identity,first,next,pending.GetRunID(),activity)
- }
- }
+		for _, kind := range []string{wd.WorkerDeploymentWorkflowType, wd.WorkerDeploymentVersionWorkflowType} {
+			id := "mock-" + uuid.NewString()
+			pending := start(control, other, kind, id)
+			run := start(selected, target, kind, id)
+			first := run.GetRunID()
+			activity := "StartWorkerDeploymentWorkflow"
+			if kind == wd.WorkerDeploymentWorkflowType {
+				activity = "StartWorkerDeploymentVersionWorkflow"
+				handle, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: id, RunID: first, UpdateName: wd.CreateWorkerDeploymentVersion, Args: []any{&deploy.CreateWorkerDeploymentVersionArgs{Version: "probe.build", RequestId: "request-1", Identity: "fixture"}}, WaitForStage: client.WorkflowUpdateStageCompleted})
+				must(err)
+				var result deploy.CreateWorkerDeploymentVersionResponse
+				must(handle.Get(ctx, &result))
+			} else {
+				must(selected.SignalWorkflow(ctx, id, first, wd.ForceCANSignalName, &deploy.ForceCANVersionSignalArgs{}))
+			}
+			hist := selected.GetWorkflowHistory(ctx, id, first, true, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var events []string
+			var next string
+			for hist.HasNext() {
+				e, err := hist.Next()
+				must(err)
+				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+					require.Equal(t, identity, a.Identity)
+				}
+				if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+					require.Equal(t, queue, a.TaskQueue.Name)
+					events = append(events, a.ActivityType.Name)
+				}
+				if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+					require.Equal(t, identity, a.Identity)
+					require.Equal(t, int32(1), a.Attempt)
+					events = append(events, "started")
+				}
+				if e.GetActivityTaskCompletedEventAttributes() != nil {
+					events = append(events, "done")
+				}
+				require.Nil(t, e.GetActivityTaskFailedEventAttributes())
+				require.Nil(t, e.GetWorkflowTaskFailedEventAttributes())
+				require.Nil(t, e.GetWorkflowTaskTimedOutEventAttributes())
+				if a := e.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+					next = a.NewExecutionRunId
+					if kind == wd.WorkerDeploymentWorkflowType {
+						var args deploy.WorkerDeploymentWorkflowArgs
+						must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &args))
+						require.Equal(t, "request-1", args.State.Versions["probe.build"].CreateRequestId)
+					} else {
+						var args deploy.WorkerDeploymentVersionWorkflowArgs
+						must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &args))
+						require.True(t, args.VersionState.StartedDeploymentWorkflow)
+					}
+					break
+				}
+			}
+			require.Equal(t, []string{activity, "started", "done"}, events)
+			require.NotEmpty(t, next)
+			// Wait for the new run to process its start. It must not dispatch a second activity.
+			resumed := selected.GetWorkflowHistory(ctx, id, next, true, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			ready := false
+			for resumed.HasNext() {
+				e, err := resumed.Next()
+				must(err)
+				require.Nil(t, e.GetWorkflowTaskFailedEventAttributes())
+				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+					require.Equal(t, identity, a.Identity)
+					ready = true
+					break
+				}
+			}
+			require.True(t, ready)
+			check := selected.GetWorkflowHistory(ctx, id, next, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for check.HasNext() {
+				e, err := check.Next()
+				must(err)
+				require.Nil(t, e.GetActivityTaskScheduledEventAttributes())
+			}
+			outside := control.GetWorkflowHistory(ctx, id, pending.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var types []enums.EventType
+			for outside.HasNext() {
+				e, err := outside.Next()
+				must(err)
+				types = append(types, e.EventType)
+			}
+			require.Equal(t, []enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED}, types)
+			t.Logf("verified deployment phase=%d kind=%s owner=%s first=%s next=%s control=%s activity=%s", phase, kind, identity, first, next, pending.GetRunID(), activity)
+		}
+	}
 }
