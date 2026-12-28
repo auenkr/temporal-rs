@@ -229,3 +229,27 @@ attributes digest. After ACK release next reached `2097152`. Exactly two
 events matched before termination and three afterward with one SQL row at
 next_event_id 4. This isolates source History loss, not node or database
 failure. No production change or unary coverage adjustment was required.
+
+## Source SIGKILL with a live Go receiver
+
+`t3/history-native-source-loss-go` from `f66ed14be` separates receiver
+selection from the source kill. Use `history-native-source-swap.yml`
+`scenario=abrupt-go`; `abrupt` still selects Rust and `graceful` remains
+the original Go receiver case. Actions `52181521435` attempt 1 passed at
+`821f5c2407f7a2bc9b8737f884213830f9e979f9`, Go pin
+`6f1263af4e13f70502187053004d4680d582e043`. Comparison job `161362840370`,
+artifact `history-native-source-swap` `18004188174`.
+
+| Source | Job | Task | Killed → replacement PID | Unchanged Go receiver PID / inode |
+| --- | --- | --- | --- | --- |
+| Go → Go | 161359903273 | 1048582 | 23741 → 23943 | 23826 / 54339 |
+| Go → Rust | 161359903627 | 1048582 | 22677 → 22866 | 22755 / 47589 |
+| Rust → Go | 161359903632 | 1048581 | 23157 → 23350 | 23239 / 50823 |
+
+All three jobs withheld ACK `1048584` after receiver commit. PostgreSQL
+next stayed `1048576` before SIGKILL, while source History was down and
+after epoch 1 → 2 replay with ACK `2097152` withheld. Each replacement
+replayed the same task ID, run and deterministic History attributes digest.
+Only after release did next reach `2097152`. Local histories matched at
+two events before termination and three after, with one execution at
+next_event_id 4. Only source History died; no receiver or database restart.

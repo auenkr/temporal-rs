@@ -244,7 +244,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if mode == "sender-rust" {
 		mode = "history"
 	}
-	if offset != 0 && os.Getenv("NATIVE_SOURCE_LOSS") == "true" {
+	if offset != 0 && os.Getenv("NATIVE_RUST_RECEIVER") == "true" {
 		mode = "history"
 	}
 	if mode == "sender" || mode == "receiver" || mode == "receiver-reverse" {

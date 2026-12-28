@@ -13,6 +13,8 @@ on:
         type: boolean
       source_loss:
         type: boolean
+      source_go_receiver:
+        type: boolean
       remote_namespace:
         type: boolean
       frontend_bootstrap:
@@ -490,6 +492,7 @@ jobs:
             if [[ '${{ inputs.fixture }}' == native-source-swap ]]; then
               export NATIVE_SOURCE_SWAP="$RESTORE_RUST_PEERS"
               export NATIVE_SOURCE_LOSS="${{ inputs.source_loss }}"
+              export NATIVE_RUST_RECEIVER="${{ inputs.source_loss && !inputs.source_go_receiver }}"
               if [[ "$RESTORE_RUST_PEERS" == control ]]; then export RESTORE_RUST_PEERS=go; fi
             fi
             export NATIVE_CRASH="$RUNNER_TEMP/native-cut"
