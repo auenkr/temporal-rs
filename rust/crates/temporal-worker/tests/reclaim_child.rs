@@ -143,6 +143,12 @@ fn first_task(input: &Value) -> (WorkflowTask, History, WorkflowExecution) {
     (task, history, execution)
 }
 
+macro_rules! full_event {
+    ($history:expr, $kind:ident, $attr:ident, $($field:ident: $v:expr),* $(,)?) => {
+        append($history, EventType::$kind, Event::$attr($attr { $($field: $v,)* }))
+    };
+}
+
 macro_rules! event {
     ($history:expr, $kind:ident, $attr:ident, $($field:ident: $v:expr),* $(,)?) => {
         append($history, EventType::$kind, Event::$attr($attr {
@@ -218,7 +224,7 @@ async fn compare_and_replay() {
                     }
                     Command::UpsertWorkflowSearchAttributesCommandAttributes(a) => {
                         trace.push("upsert".into());
-                        event!(
+                        full_event!(
                             &mut history,
                             UpsertWorkflowSearchAttributes,
                             UpsertWorkflowSearchAttributesEventAttributes,
@@ -229,7 +235,7 @@ async fn compare_and_replay() {
                     Command::StartTimerCommandAttributes(a) => {
                         let seconds = a.start_to_fire_timeout.as_ref().unwrap().seconds;
                         trace.push(format!("timer:{seconds}"));
-                        event!(
+                        full_event!(
                             &mut history,
                             TimerStarted,
                             TimerStartedEventAttributes,
@@ -259,7 +265,7 @@ async fn compare_and_replay() {
                             });
                             continue;
                         }
-                        event!(
+                        full_event!(
                             &mut history,
                             TimerFired,
                             TimerFiredEventAttributes,
@@ -287,7 +293,7 @@ async fn compare_and_replay() {
                             let accept: Acceptance = body.to_msg().unwrap();
                             accepted_id = id;
                             trace.push("accept".into());
-                            event!(
+                            full_event!(
                                 &mut history,
                                 WorkflowExecutionUpdateAccepted,
                                 WorkflowExecutionUpdateAcceptedEventAttributes,
@@ -313,7 +319,7 @@ async fn compare_and_replay() {
                                 assert_eq!(reply, o["reply"]);
                             }
                             trace.push("complete".into());
-                            event!(
+                            full_event!(
                                 &mut history,
                                 WorkflowExecutionUpdateCompleted,
                                 WorkflowExecutionUpdateCompletedEventAttributes,
