@@ -207,6 +207,25 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 			return err
 		}
 		lagErr := check(1, "held", codes.Unavailable, false, "stale state, please retry")
+		var pickup *hs.RecordActivityTaskStartedRequest
+		var heldErr error
+		if os.Getenv("VALIDITY_PROMOTION") == "true" {
+			if err := promoteValidity(ctx, active, standby, clients, name, ns, id); err != nil {
+				return err
+			}
+			if err := check(1, "promoted-held", codes.Unavailable, false, "stale state, please retry"); err != nil {
+				return err
+			}
+			pickup = &hs.RecordActivityTaskStartedRequest{NamespaceId: ns, ComponentRef: queued.ComponentRef, Stamp: queued.Stamp, RequestId: uuid.NewString(), PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: q, Identity: "promoted-worker"}}
+			if err := rejectFormerPickup(ctx, clients[0], pickup, run); err != nil {
+				return err
+			}
+			resp, err := clients[1].RecordActivityTaskStarted(ctx, pickup)
+			fmt.Printf("promoted held pickup err=%v\n", err)
+			if resp != nil || status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "stale state, please retry" {
+				heldErr = fmt.Errorf("unexpected held pickup: %v", err)
+			}
+		}
 		if now, err := standaloneRows(ctx, "global_standby", run); err != nil || now != before {
 			return fmt.Errorf("standby changed before release: %v", err)
 		}
@@ -237,6 +256,18 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		}
 		if lagErr != nil || caughtErr != nil {
 			return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
+		}
+		if pickup != nil {
+			if err := promotedPickup(ctx, clients[1], pickup, run); err != nil {
+				return err
+			}
+			if _, err := read(attempt, enums.PENDING_ACTIVITY_STATE_STARTED); err != nil {
+				return err
+			}
+			if err := check(1, "promoted-picked-up", codes.OK, false, ""); err != nil {
+				return err
+			}
+			return heldErr
 		}
 		pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()

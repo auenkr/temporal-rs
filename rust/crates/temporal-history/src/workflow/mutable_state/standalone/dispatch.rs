@@ -81,6 +81,13 @@ impl MutableState {
                 )
                 .into());
             }
+            if root.status() == Phase::Started {
+                return Err(ServiceError::new(
+                    ErrorKind::ObsoleteMatchingTask,
+                    "invalid transition from Started",
+                )
+                .into());
+            }
             if !self.is_running() || root.status() != Phase::Scheduled {
                 return Err(ServiceError::new(
                     ErrorKind::ObsoleteMatchingTask,

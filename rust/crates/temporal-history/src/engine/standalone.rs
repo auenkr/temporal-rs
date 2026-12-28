@@ -64,14 +64,8 @@ impl WorkflowApi {
         let key = &reference.key;
         validate_namespace(&key.namespace_id)?;
         let workflow = WorkflowKey::new(&key.namespace_id, &key.business_id, &key.run_id);
-        self.any_run(&shard, &workflow, archetype()).await
-    }
-
-    pub(super) async fn standalone_validity(&self, data: &[u8], stamp: i32) -> Result<bool> {
         use temporal_chasm::transition_history::{StalenessError, check_staleness};
-
-        let reference = ComponentRef::deserialize(data)?;
-        let mut lease = self.load_standalone(&reference).await?;
+        let mut lease = self.any_run(&shard, &workflow, archetype()).await?;
         // Like Go getExecutionLeaseInShard, resolve execution consistency before
         // looking up the child. Only a potentially stale cache warrants a reload.
         if let Some(transition) = &reference.execution_last_update {
@@ -101,6 +95,12 @@ impl WorkflowApi {
                 });
             }
         }
+        Ok(lease)
+    }
+
+    pub(super) async fn standalone_validity(&self, data: &[u8], stamp: i32) -> Result<bool> {
+        let reference = ComponentRef::deserialize(data)?;
+        let mut lease = self.load_standalone(&reference).await?;
         let result = lease
             .state()
             .expect("loaded")
@@ -436,8 +436,20 @@ impl WorkflowApi {
                         .and_then(|node| node.metadata.as_ref())
                         .and_then(|meta| meta.last_update_versioned_transition)
                         == Some(transition);
-                if ns.active_cluster_name() != source
-                    || ns.failover_version() != transition.namespace_failover_version
+                // Promotion may precede the previous owner’s last mutation. Only
+                // accept the direct successor of the untouched former-owner tip.
+                let current_owner = ns.active_cluster_name() == source
+                    && ns.failover_version() == transition.namespace_failover_version;
+                let delayed = ns.active_cluster_name() == local
+                    && ns.failover_version() > transition.namespace_failover_version
+                    && incremental == Some(*local_tip)
+                    && local_tip.namespace_failover_version == transition.namespace_failover_version
+                    && local_tip.transition_count.checked_add(1) == Some(transition.transition_count)
+                    && !ns.replication_config().failover_history.iter().any(|entry| {
+                        entry.failover_version > local_tip.namespace_failover_version
+                            && entry.failover_version < ns.failover_version()
+                    });
+                if !(current_owner || delayed)
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || (fork && !replace_fork)
                     || (!state.is_running() && !replace_closed)

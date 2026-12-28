@@ -1,0 +1,14 @@
+name: Promoted History activity retry lag
+on:
+  push:
+    branches: [wip/m5-validity-promotion, wip/m2-validity-promotion]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lag:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-promotion
