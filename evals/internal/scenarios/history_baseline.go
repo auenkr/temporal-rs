@@ -129,6 +129,35 @@ func historyBaseline(ctx context.Context, env *Env, impl, ns string, run client.
 		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		if os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+			if err := signalWithStartProbe(ctx, env, true); err != nil {
+				return fmt.Errorf("%s direct signals: %w", impl, err)
+			}
+			if err := directSystemNexus(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct system Nexus: %w", impl, err)
+			}
+			if err := sessionProbe(ctx, env, impl, true); err != nil {
+				return fmt.Errorf("%s direct session: %w", impl, err)
+			}
+			if err := baselineWorkflowTasks(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct workflow tasks: %w", impl, err)
+			}
+			if err := baselineActivityValidity(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct activity validity: %w", impl, err)
+			}
+			if err := baselineActivities(ctx, env, ns, h); err != nil {
+				return fmt.Errorf("%s direct activities: %w", impl, err)
+			}
+			if err := historyVerifyChild(ctx, env); err != nil {
+				return fmt.Errorf("%s direct child completion: %w", impl, err)
+			}
+			if err := baselineWorkflowControls(ctx, env, ns); err != nil {
+				return fmt.Errorf("%s direct workflow controls: %w", impl, err)
+			}
+			if err := historyDeleteProbe(ctx, env, true); err != nil {
+				return fmt.Errorf("%s direct deletion: %w", impl, err)
+			}
+		}
 		if err := legacyDLQ(ctx, h, before.shard, env.Namespace, ns, execution); err != nil {
 			return err
 		}
