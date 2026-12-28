@@ -14,8 +14,6 @@ import (
 	"go.temporal.io/sdk/client"
 	history "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/service/history/consts"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -24,27 +22,31 @@ import (
 
 func HistoryUnbindSession(original string) Scenario {
 	return Scenario{Name: "history_unbind_session", Once: true, Run: func(ctx context.Context, env *Env) error {
-		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: env.Namespace})
-		if err != nil {
-			return err
-		}
-		workflow := resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: uuid.NewString(), queue: "session-" + uuid.NewString()}
-		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID: workflow.id, TaskQueue: workflow.queue, WorkflowTaskTimeout: time.Minute,
-		}, "unbind-session")
-		if err != nil {
-			return err
-		}
-		probe := pausedWorkflow{resetWorkflow: workflow, runID: run.GetRunID()}
-		return probe.unbindSession(ctx, original)
+		return sessionProbe(ctx, env, original, false)
 	}}
 }
 
-func (w pausedWorkflow) unbindSession(ctx context.Context, original string) error {
+func sessionProbe(ctx context.Context, env *Env, original string, baseline bool) error {
+	ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		return err
+	}
+	workflow := resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: uuid.NewString(), queue: "session-" + uuid.NewString()}
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: workflow.id, TaskQueue: workflow.queue, WorkflowTaskTimeout: time.Minute,
+	}, "unbind-session")
+	if err != nil {
+		return err
+	}
+	probe := pausedWorkflow{resetWorkflow: workflow, runID: run.GetRunID()}
+	return probe.unbindSession(ctx, original, baseline)
+}
+
+func (w pausedWorkflow) unbindSession(ctx context.Context, original string, baseline bool) error {
 	worker := "session-worker-" + uuid.NewString()
 	requestID := uuid.NewString()
 	call := func(stage, namespaceID, runID, queue string, want error) error {
-		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := historyConn(ctx)
 		if err != nil {
 			return err
 		}
@@ -63,7 +65,7 @@ func (w pausedWorkflow) unbindSession(ctx context.Context, original string) erro
 		return nil
 	}
 	check := func(stage string, bound bool) error {
-		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := historyConn(ctx)
 		if err != nil {
 			return err
 		}
@@ -106,7 +108,7 @@ func (w pausedWorkflow) unbindSession(ctx context.Context, original string) erro
 	if err := call("already-unbound", w.namespaceID, w.runID, "", nil); err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -134,6 +136,9 @@ func (w pausedWorkflow) unbindSession(ctx context.Context, original string) erro
 		return err
 	}
 	for index, owner := range []string{cluster.Go, original} {
+		if baseline {
+			break
+		}
 		if err := w.swapHistory(ctx, owner); err != nil {
 			return err
 		}
@@ -149,6 +154,12 @@ func (w pausedWorkflow) unbindSession(ctx context.Context, original string) erro
 	}
 	if err := call("replay", w.namespaceID, "", worker, nil); err != nil {
 		return err
+	}
+	if baseline {
+		if err := check("replay", false); err != nil {
+			return err
+		}
+		return w.env.Client.TerminateWorkflow(ctx, w.id, w.runID, "session probe")
 	}
 	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
