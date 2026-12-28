@@ -507,6 +507,21 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 	if got != want {
 		return fmt.Errorf("reread result %q, want %q", got, want)
 	}
+	// Attribute only the original owner inside the direct baseline window.
+	if ctx.Value(historyWindow{}) != nil && os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("LEGACY_DLQ_CONFIG") == "" {
+		reverse, err := h.GetWorkflowExecutionHistoryReverse(ctx, &historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: ns, Request: &workflowservice.GetWorkflowExecutionHistoryReverseRequest{Namespace: namespace, Execution: request.Execution, MaximumPageSize: 100},
+		})
+		page := reverse.GetResponse()
+		if err != nil || len(page.GetHistory().GetEvents()) != len(events) || len(page.GetNextPageToken()) != 0 {
+			return fmt.Errorf("%s unexpected reverse history page: %v", impl, err)
+		}
+		for i, event := range page.History.Events {
+			if !proto.Equal(event, events[len(events)-1-i]) {
+				return fmt.Errorf("%s reverse history differs at offset %d", impl, i)
+			}
+		}
+	}
 	fmt.Printf("direct %s history reread verified five ordered events and payload for %s\n", impl, run.GetRunID())
 	return nil
 }

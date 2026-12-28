@@ -26,6 +26,10 @@ import (
 var HistoryDelete = Scenario{Name: "history_delete", Once: true, Run: historyDelete}
 
 func historyDelete(ctx context.Context, env *Env) error {
+	return historyDeleteProbe(ctx, env, false)
+}
+
+func historyDeleteProbe(ctx context.Context, env *Env, direct bool) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions postgres")
 	}
@@ -34,7 +38,9 @@ func historyDelete(ctx context.Context, env *Env) error {
 		return err
 	}
 	ns := description.NamespaceInfo.Id
-	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+	if !direct {
+		ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
+	}
 	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
@@ -73,9 +79,12 @@ func historyDelete(ctx context.Context, env *Env) error {
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
 		return execution, eventually(ctx, 30*time.Second, func() error { return rows(execution, "1|1", "1") })
 	}
-	keep, err := start(false)
-	if err != nil {
-		return err
+	var keep *commonpb.WorkflowExecution
+	if !direct {
+		keep, err = start(false)
+		if err != nil {
+			return err
+		}
 	}
 	target, err := start(true)
 	if err != nil {
@@ -104,6 +113,32 @@ func historyDelete(ctx context.Context, env *Env) error {
 		return err
 	}
 	arch := chasm.WorkflowArchetypeID
+	if direct {
+		victim, err := start(true)
+		if err != nil {
+			return err
+		}
+		if err := remove("", victim, arch); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "Missing namespace UUID." {
+			return fmt.Errorf("delete validation: %v", err)
+		}
+		if err := rows(victim, "1|1", "1"); err != nil {
+			return err
+		}
+		if err := remove(ns, victim, arch); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 75*time.Second, func() error { return rows(victim, "0|0", "0") }); err != nil {
+			return err
+		}
+		if err := rows(target, "1|1", "0"); err != nil {
+			return err
+		}
+		response, err := history.ForceDeleteWorkflowExecution(ctx, &historyservice.ForceDeleteWorkflowExecutionRequest{NamespaceId: ns, Request: &adminservice.DeleteWorkflowExecutionRequest{Execution: target}})
+		if err != nil || response.GetResponse() == nil || len(response.Response.Warnings) != 0 {
+			return fmt.Errorf("force closed execution: %v %v", response, err)
+		}
+		return rows(target, "0|0", "0")
+	}
 	for _, test := range []struct {
 		namespace string
 		execution *commonpb.WorkflowExecution

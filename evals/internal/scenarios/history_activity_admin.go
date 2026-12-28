@@ -9,9 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -48,7 +46,7 @@ func (w pausedWorkflow) directActivityAdmin(ctx context.Context, original string
 }
 
 func (w pausedWorkflow) adminRound(ctx context.Context) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -127,7 +125,7 @@ func (w pausedWorkflow) directUnpause(ctx context.Context, service history.Histo
 }
 
 func (w pausedWorkflow) resumeAndFail(ctx context.Context) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := historyConn(ctx)
 	if err != nil {
 		return err
 	}
