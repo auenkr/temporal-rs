@@ -19,3 +19,17 @@ Branch `wip/m5-scanner-family` extends `f3dadb295`. Register build ID via `scann
 * Six invariant cases covered overdue next action, stuck open and unknown state. Each scheduled one no-argument activity with a 365-day timeout, 30-second heartbeat and ten attempts at fixed five-minute intervals. Each continued as new on the original workflow type and queue after success and after nonretryable failure. This tests retry options, not ten elapsed attempts or a running successor.
 
 Run 52251299202 initially failed only the six Go invariant replays. Go's standalone WorkflowReplayer has no activity registration API. It emitted method names such as ScanStuckOpen instead of the aliases registered by service/worker/scanner/scanner.go. A replay-only outbound interceptor maps exactly those three names to the pinned activity constants. It leaves other names alone. Independent Go test environments register the real method aliases with mock responses and require one call. The recorded histories and Rust runtime were unchanged by this correction. Synthetic schedule events compare selected fields, not every SDK header or eager-dispatch flag.
+
+## Scoped Global queue bindings
+
+On `wip/m5-scanner-bindings` after `ea05fec1c`, `Global::bind_scanner` takes a closed Scanner variant and a mandatory activity callback. The isolated Global worker retains its dedicated evals- namespace check. Each binding adds one queue registry with that workflow and activity, the scanner caller and scanner worker settings. Duplicate binds fail without replacing the callback. Build ID accepts a single decoded input. Other scans require zero arguments. There are no automatic starters for these five queues.
+
+[Actions 52253351226](https://github.com/auenkr/temporal-rs/actions/runs/52253351226/job/161589572072) passed at `dd384fe14`. [Artifact 18032687960](https://github.com/auenkr/temporal-rs/actions/runs/52253351226/artifacts/18032687960) contains runner-formatted sources and histories. The follow-up retains runner formatting and removes an unused Registry test import. The global unit test checked the service queue list after each addition and the one-second heartbeat throttle. The two baseline entries in this fixture are default and DLQ, neither a scanner. The binding test rejected temporal-system, checked duplicate rejection, invoked each mock once through local activity dispatch and rejected each wrong argument count before invoking the callback. The 12 remote-command histories used the bound registries and passed both replayers. This did not exercise network polling, live activity heartbeats or actual repair.
+
+| Scope | Count out of seven pinned scanner workflows |
+| --- | --- |
+| Guarded task queue and history implementations supplied by server configuration | 2 |
+| Additional Global registrations exercised with injected mocks only | 5 |
+| Additional scanner queues enabled by default or started by this change | 0 |
+
+All seven have a registration path across the two scopes. The server still supplies only the original two guarded activity implementations. Leave the five new queues unbound until executions has shard iteration, heartbeat recovery and safe repair policy, build ID has namespace and task queue paging, retention, visibility and Matching safeguards, and the three invariants have schedule queries, thresholds, tickers and cancellation. Verify start policy, restart, rate limits and target isolation separately before enabling them. The existing disposable-store checks remain unchanged.

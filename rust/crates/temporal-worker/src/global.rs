@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 mod deletion;
 mod scanners;
-pub use scanners::Scanner;
 pub use deletion::register_namespace_lookup;
+pub use scanners::Scanner;
 
 struct HistoryScan {
     branches: Arc<dyn scanner::history::Branches>,
@@ -167,7 +167,10 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
-        let mut options = if queue == scanner::TASK_QUEUE || queue == scanner::history::TASK_QUEUE || self.bound_scanners.contains_key(queue) {
+        let mut options = if queue == scanner::TASK_QUEUE
+            || queue == scanner::history::TASK_QUEUE
+            || self.bound_scanners.contains_key(queue)
+        {
             let mut options = scanner::worker_config(&self.namespace, identity, &self.config);
             options.task_queue = queue.to_owned();
             options
