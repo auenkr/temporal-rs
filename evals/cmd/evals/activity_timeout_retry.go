@@ -256,7 +256,7 @@ func returnStartedRetry(ctx context.Context, cell *restoreCluster, owner string,
 		return err
 	}
 	cell.peers[0] = nil
-	if err := retryStamp(ctx, &workerCluster{restoreCluster: cell}, run, due, 2); err != nil {
+	if err := retryStamp(ctx, &workerCluster{restoreCluster: cell}, run, due, 2, 2); err != nil {
 		return err
 	}
 	binary := os.Getenv("GO_SERVER")
