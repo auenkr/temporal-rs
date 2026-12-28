@@ -1,4 +1,5 @@
 //! Local activities from service/worker/deletenamespace/activities.go.
+pub mod resolution;
 pub mod validation;
 pub mod workflow;
 

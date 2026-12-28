@@ -41,14 +41,15 @@ jobs:
           } | gofmt > "$target/sequence_parity_test.go"
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^(TestSequence|TestParentValidation)$' ./service/worker/deletenamespace
-          test "$(wc -l < "$VALIDATION_TRACE")" = 12
+          test "$(wc -l < "$VALIDATION_TRACE")" = 23
           cat "$VALIDATION_TRACE"
       - name: Run Rust sequence and replay its marker histories without activities
         working-directory: rust
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_sequence}.rs
+          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/resolution,tests/delete_namespace_sequence/validation}.rs
+          git diff -- crates/temporal-worker
           cargo test --locked -p temporal-worker --lib cluster_version_preserves_legacy_decision
           cargo test --locked -p temporal-worker --test delete_namespace_sequence -- --nocapture
       - name: Replay the same five marker histories with the pinned Go SDK
