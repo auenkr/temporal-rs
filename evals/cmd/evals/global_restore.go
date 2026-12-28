@@ -253,7 +253,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill") {
+	if offset != 0 && (os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
