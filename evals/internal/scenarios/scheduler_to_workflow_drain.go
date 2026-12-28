@@ -238,6 +238,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	var backoff *callbackpb.CallbackState
 	handback := os.Getenv("SCHEDULER_BACKOFF_HANDBACK") == "true"
 	var heldRun string
+	var recoveryStart time.Time
 	if os.Getenv("SCHEDULER_CALLBACK_FAULT") == "true" {
 		if success == nil {
 			return fmt.Errorf("callback fault requires a successful retry")
@@ -273,30 +274,61 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err != nil || heldRun == "" {
 			return fmt.Errorf("missing first target before handback: %v", err)
 		}
-		checkPending := func() error {
-			cb, err := drainCallback(swapCtx, ns, w)
+		checkPending := func(readCtx context.Context) error {
+			cb, err := drainCallback(readCtx, ns, w)
 			if err != nil || !proto.Equal(cb, backoff) {
 				return fmt.Errorf("backoff changed across replacement: %v", err)
 			}
-			if err := verifyInvoker(swapCtx, ns, id, i); err != nil {
+			if err := verifyInvoker(readCtx, ns, id, i); err != nil {
 				return err
 			}
-			return schedulerTargetCount(swapCtx, ns, id, 1)
+			return schedulerTargetCount(readCtx, ns, id, 1)
 		}
-		if err := checkPending(); err != nil {
+		if err := checkPending(swapCtx); err != nil {
 			return err
 		}
 		fmt.Printf("backoff before replacement run=%s target=%s now=%s due=%s\n", terminal, heldRun, time.Now().UTC(), due)
-		if err := env.Cluster.SwapHistory(swapCtx, replacement); err != nil {
-			return err
+		if os.Getenv("SCHEDULER_BACKOFF_OVERDUE") == "true" {
+			// Straddle the persisted deadline without a long outage for V1's
+			// independent WatchWorkflow activity and its heartbeat RPCs.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(due.Add(-3 * time.Second))):
+			}
+			if err := env.Cluster.StopService("history"); err != nil {
+				return err
+			}
+			stopped := time.Now().UTC()
+			if !stopped.Before(due) {
+				return fmt.Errorf("History still running at callback deadline %s", due)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(due.Add(time.Second))):
+			}
+			// Inspect PostgreSQL before a new owner can consume the overdue timer.
+			if err := checkPending(ctx); err != nil {
+				return err
+			}
+			recoveryStart = time.Now().UTC()
+			fmt.Printf("overdue callback stopped=%s due=%s launch=%s owner=%s\n", stopped, due, recoveryStart, replacement)
+			if err := env.Cluster.RecoverHistory(ctx, replacement); err != nil {
+				return err
+			}
+		} else {
+			if err := env.Cluster.SwapHistory(swapCtx, replacement); err != nil {
+				return err
+			}
+			if err := checkPending(swapCtx); err != nil {
+				return err
+			}
+			if !time.Now().Before(due) {
+				return fmt.Errorf("replacement missed callback deadline %s", due)
+			}
+			fmt.Printf("backoff preserved under %s now=%s due=%s\n", replacement, time.Now().UTC(), due)
 		}
-		if err := checkPending(); err != nil {
-			return err
-		}
-		if !time.Now().Before(due) {
-			return fmt.Errorf("replacement missed callback deadline %s", due)
-		}
-		fmt.Printf("backoff preserved under %s now=%s due=%s\n", replacement, time.Now().UTC(), due)
 	}
 	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)
@@ -357,6 +389,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				backoff.LastAttemptCompleteTime.AsTime().Before(closeEvent.EventTime.AsTime()) ||
 				!backoff.NextAttemptScheduleTime.AsTime().After(backoff.LastAttemptCompleteTime.AsTime()) ||
 				delivered.LastAttemptCompleteTime.AsTime().Before(backoff.NextAttemptScheduleTime.AsTime()) ||
+				delivered.LastAttemptCompleteTime.AsTime().Before(recoveryStart) ||
 				backoff.RequestId != delivered.RequestId || !proto.Equal(backoff.Callback, delivered.Callback) {
 				return fmt.Errorf("invalid callback recovery for %s, first attempt %d", terminal, backoff.GetAttempt())
 			}

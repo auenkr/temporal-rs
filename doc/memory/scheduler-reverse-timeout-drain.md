@@ -272,3 +272,40 @@ after receiver commit or a replacement that starts with an overdue timer.
 ### M2 integrated Rust takeover
 
 [Actions 52337160958](https://github.com/auenkr/temporal-rs/actions/runs/52337160958) passed at 938bcf788 with scheduler_backoff_rust enabled alongside scheduler_backoff_handback, scheduler_callback_fault and scheduler_retry_blocker. Timeout was disabled. Go→Rust job 161870868701 verified the pending callback at 16:45:23.422 UTC before its original due time of 16:45:40.751. Rust→Rust job 161870869081 verified it at 16:45:47.823 before 16:46:00.576. Both paired Go→Go controls passed. Attempt two preserved the expected result and the two ordered starts. Overdue startup and loss after receiver commit remain outside this comparison.
+
+## Callback becomes overdue with History stopped
+
+`wip/m2-scheduler-overdue` extends `6c32eaa7c`. Take the drain scenario
+and reusable `evals.yml` delta through `c7feb2cbda50cd3000ec53569dabea5f11f7a893`
+(includes `b6eabf960`). Omit the branch caller. Enable `scheduler_backoff_overdue`
+with handback, callback fault and retry blocker true. Leave timeout blocker
+and backoff Rust false. The overdue matrix includes both Rust receiver
+fixtures plus the default Rust-to-Go case. Each has its own Go control.
+
+[Actions 52170656405](https://github.com/auenkr/temporal-rs/actions/runs/52170656405)
+passed six PostgreSQL executions with pinned Go `6f1263af4`. Stop History
+three seconds before the persisted due time and require process exit before
+that time. At least one second past due, read PostgreSQL while still offline.
+Require the same failed callback including original deadline, unchanged
+invoker and one target. RecoverHistory verifies the new binary. Attempt two
+must succeed after launch. All six retained the exact result, same first
+run and exactly two ordered targets past the unused workflow deadline.
+
+| Job | History | Exited | Due | Launch | Delivered |
+| --- | --- | --- | --- | --- | --- |
+| 161324798735 | Go → Go | 21:14:17.544 | 21:14:20.512 | 21:14:21.586 | 21:14:21.687 |
+| 161324798735 | Go → Rust | 21:16:37.214 | 21:16:40.136 | 21:16:41.207 | 21:16:41.298 |
+| 161324798898 | Go → Go | 21:16:21.335 | 21:16:24.313 | 21:16:25.401 | 21:16:25.538 |
+| 161324798898 | Rust → Rust | 21:18:39.451 | 21:18:42.145 | 21:18:43.237 | 21:18:43.362 |
+| 161324798935 | Go → Go | 21:15:21.047 | 21:15:24.031 | 21:15:25.106 | 21:15:25.221 |
+| 161324798935 | Rust → Go | 21:17:44.181 | 21:17:45.163 | 21:17:46.238 | 21:17:46.343 |
+
+UTC December 27, 2026. Earlier [run 52168288410](https://github.com/auenkr/temporal-rs/actions/runs/52168288410)
+at `b6eabf960` stopped immediately and launched five seconds past due.
+Two Go controls recovered the callback but missed the second target within
+30s. Job 161317121539 logged WatchWorkflow losing its History host and a
+heartbeat deadline exceeded. Pinned V1 uses a 65s heartbeat timeout. The
+third control drained after about 29s between completions, then its mixed
+step was canceled by the next push. This suggests independent watcher timing
+sensitivity. Long outages remain unresolved. The passing run narrowed only
+the outage, retaining the 25s initial retry interval and all assertions.
