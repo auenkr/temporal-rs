@@ -1119,6 +1119,7 @@ impl MutableState {
                 (Phase::Canceled, identity)
             }
         };
+        let canceled_before_pickup = root.status() == Phase::Scheduled && phase == Phase::Canceled;
         root.status = phase as i32;
         attempt.last_worker_identity = identity;
         self.activity_node("", Some(archetype()), &root);
@@ -1137,7 +1138,9 @@ impl MutableState {
                 .side_effect_tasks
                 .retain(|task| task.type_id != dispatch);
         }
-        self.activity_node("LastAttempt", None, &attempt);
+        if !canceled_before_pickup {
+            self.activity_node("LastAttempt", None, &attempt);
+        }
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
             State::Completed,

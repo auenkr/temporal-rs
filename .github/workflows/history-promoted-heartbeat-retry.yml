@@ -1,6 +1,11 @@
 name: Retry promoted heartbeat expiry
 on:
   workflow_dispatch:
+    inputs:
+      cancel_backoff:
+        description: Cancel the scheduled retry before pickup on both standby swaps
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -9,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [promoted-heartbeat-retry, swap-promoted-heartbeat-retry, limit-promoted-heartbeat-retry]
+        fixture: ${{ fromJSON(inputs.cancel_backoff && '["cancel-promoted-heartbeat-retry"]' || '["promoted-heartbeat-retry","swap-promoted-heartbeat-retry","limit-promoted-heartbeat-retry"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}

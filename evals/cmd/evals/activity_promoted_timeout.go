@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	tokens "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm/lib/activity"
+	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common/payload"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -384,6 +387,9 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("FAILBACK_HEARTBEAT_CANCEL") == "true" {
+		return cancelPromotedRetry(ctx, db, query, poll, dispatch, details, want)
+	}
 	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var second *wf.PollActivityTaskQueueResponse
@@ -452,24 +458,161 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, query *wf.De
 	if err != nil {
 		return err
 	}
-	quiet, stop := context.WithTimeout(ctx, 30*time.Second)
-	defer stop()
-	window := time.AfterFunc(12*time.Second, stop)
-	defer window.Stop()
-	for quiet.Err() == nil {
-		extra, err := client.PollActivityTaskQueue(quiet, poll)
-		if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
-			return fmt.Errorf("duplicate replacement: %v %v", extra, err)
-		}
+	if err := noPromotedDelivery(ctx, client, poll, 12*time.Second); err != nil {
+		return err
 	}
 	after, err := check(ctx)
-	if ctx.Err() != nil || quiet.Err() != context.Canceled || err != nil || after != before {
+	if err != nil || after != before {
 		return fmt.Errorf("unstable replacement outcome: %v %v", ctx.Err(), err)
 	}
 	if limit {
 		fmt.Printf("promoted heartbeat limit run=%s started=%s due=%s closed=%s stamp=2 checkpoint=2 MaximumAttemptsReached exact cause no extra token for 12s\n", run, second.StartedTime.AsTime(), due, closed)
 	} else {
 		fmt.Printf("promoted heartbeat retry run=%s due=%s dispatch=%s started=%s stamp=2 checkpoint=2 success no extra token for 12s\n", run, due, dispatch, second.StartedTime.AsTime())
+	}
+	return nil
+}
+
+func noPromotedDelivery(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
+	quiet, stop := context.WithTimeout(ctx, duration+30*time.Second)
+	defer stop()
+	window := time.AfterFunc(duration, stop)
+	defer window.Stop()
+	for quiet.Err() == nil {
+		extra, err := client.PollActivityTaskQueue(quiet, poll)
+		if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
+			return fmt.Errorf("unexpected replacement: %v %v", extra, err)
+		}
+	}
+	if ctx.Err() != nil || quiet.Err() != context.Canceled {
+		return fmt.Errorf("delivery observation interrupted: %v", quiet.Err())
+	}
+	return nil
+}
+
+func cancelPromotedRetry(ctx context.Context, db *workerCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, dispatch time.Time, checkpoint *common.Payloads, prior *failure.Failure) error {
+	client := db.restoreCluster.workflow
+	run := uuid.MustParse(query.RunId)
+	req := &wf.RequestCancelActivityExecutionRequest{Namespace: query.Namespace, ActivityId: query.ActivityId, RunId: query.RunId, Identity: "backoff-requester", RequestId: uuid.NewString(), Reason: "cancel before retry"}
+	want := &failure.Failure{Message: "Activity canceled", FailureInfo: &failure.Failure_CanceledFailureInfo{CanceledFailureInfo: &failure.CanceledFailureInfo{Identity: req.Identity, Details: &common.Payloads{Payloads: []*common.Payload{payload.EncodeString(req.Reason)}}}}}
+	var closed time.Time
+	check := func() (string, error) {
+		desc, err := client.DescribeActivityExecution(ctx, query)
+		info, outcome := desc.GetInfo(), desc.GetOutcome()
+		if err != nil || info.GetRunId() != query.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetAttempt() != 2 || info.GetCloseTime() == nil || !info.CloseTime.AsTime().Before(dispatch) || info.GetNextAttemptScheduleTime() != nil || info.GetCurrentRetryInterval() != nil || !proto.Equal(info.GetLastFailure(), prior) || info.GetTotalHeartbeatCount() != 2 || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) || outcome.GetRetryState() != enums.RETRY_STATE_UNSPECIFIED || !proto.Equal(outcome.GetFailure(), want) {
+			return "", fmt.Errorf("canceled backoff mismatch %v: %v", desc, err)
+		}
+		if !closed.IsZero() && !closed.Equal(info.CloseTime.AsTime()) {
+			return "", fmt.Errorf("cancellation close changed")
+		}
+		closed = info.CloseTime.AsTime()
+		if err := retryStamp(ctx, db, run, dispatch, 2, 1); err != nil {
+			return "", err
+		}
+		return standaloneRows(ctx, "global_"+db.restoreCluster.name, run)
+	}
+	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
+		return err
+	}
+	before, err := check()
+	if err != nil {
+		return err
+	}
+	if _, err := client.RequestCancelActivityExecution(ctx, req); err != nil {
+		return fmt.Errorf("cancel replay: %w", err)
+	}
+	replayed, err := check()
+	if err != nil {
+		return err
+	}
+	if err := compareCanceledNodes("replay", before, replayed); err != nil {
+		return err
+	}
+	if !time.Now().Before(dispatch) {
+		return fmt.Errorf("missed backoff window %s", dispatch)
+	}
+	if err := noPromotedDelivery(ctx, client, poll, time.Until(dispatch.Add(12*time.Second))); err != nil {
+		return err
+	}
+	after, err := check()
+	if err != nil {
+		return err
+	}
+	if err := compareCanceledNodes("timer", replayed, after); err != nil {
+		return err
+	}
+	fmt.Printf("promoted cancel run=%s closed=%s dispatch=%s checkpoint=2 startedStamp=1 replay stable no delivery through %s\n", run, closed, dispatch, time.Now().UTC())
+	return nil
+}
+
+func compareCanceledNodes(stage, before, after string) error {
+	split := func(rows string) (string, int64, error) {
+		rows = strings.TrimSpace(rows)
+		index := strings.LastIndexByte(rows, '\n')
+		if index < 0 {
+			return "", 0, fmt.Errorf("missing execution record version")
+		}
+		version, err := strconv.ParseInt(rows[index+1:], 10, 64)
+		return rows[:index], version, err
+	}
+	before, previous, err := split(before)
+	if err != nil {
+		return err
+	}
+	after, version, err := split(after)
+	if err != nil || previous <= 0 || version < previous || version > previous+1 || (stage == "timer" && previous != version) {
+		return fmt.Errorf("cancel %s record %d -> %d: %v", stage, previous, version, err)
+	}
+	fmt.Printf("cancel %s record=%d->%d raw nodes unchanged=%t\n", stage, previous, version, before == after)
+	if before == after {
+		return nil
+	}
+	decode := func(rows string) (map[string][]string, error) {
+		nodes := make(map[string][]string)
+		for _, row := range strings.Split(strings.TrimSpace(rows), "\n") {
+			parts := strings.Split(row, "|")
+			path, err := hex.DecodeString(parts[0])
+			if err != nil || len(parts) != 3 || nodes[string(path)] != nil {
+				return nil, fmt.Errorf("invalid CHASM row for %q", path)
+			}
+			nodes[string(path)] = parts
+		}
+		return nodes, nil
+	}
+	old, err := decode(before)
+	if err != nil {
+		return err
+	}
+	next, err := decode(after)
+	if err != nil {
+		return err
+	}
+	for path, parts := range old {
+		if current := next[path]; current == nil {
+			fmt.Printf("cancel %s removed path=%q\n", stage, path)
+		} else if parts[1] != current[1] || parts[2] != current[2] {
+			fmt.Printf("cancel %s changed path=%q metadata=%t data=%t\n", stage, path, parts[1] != current[1], parts[2] != current[2])
+		}
+	}
+	for path := range next {
+		if old[path] == nil {
+			fmt.Printf("cancel %s added path=%q\n", stage, path)
+		}
+	}
+	for path, original := range map[string]proto.Message{"": &activitypb.ActivityState{}, "LastAttempt": &activitypb.ActivityAttemptState{}, "LastHeartbeat": &activitypb.ActivityHeartbeatState{}, "Outcome": &activitypb.ActivityOutcome{}} {
+		if old[path] == nil || next[path] == nil {
+			return fmt.Errorf("missing canceled node %q", path)
+		}
+		current := proto.Clone(original)
+		for message, encoded := range map[proto.Message]string{original: old[path][2], current: next[path][2]} {
+			data, err := hex.DecodeString(encoded)
+			if err != nil || len(data) == 0 || proto.Unmarshal(data, message) != nil {
+				return fmt.Errorf("invalid canceled node %q", path)
+			}
+		}
+		if !proto.Equal(original, current) {
+			return fmt.Errorf("cancel %s changed durable node %q", stage, path)
+		}
 	}
 	return nil
 }
