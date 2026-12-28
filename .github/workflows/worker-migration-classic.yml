@@ -38,7 +38,9 @@ jobs:
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestClassicOffline$' ./service/worker/migration | tee "$RESULTS/go.log"
           test "$(grep -c 'Go replay ' "$RESULTS/go.log")" = 7
           mkdir -p "$RESULTS/v2"
-          RESULTS="$RESULTS/v2" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestClassicV2Offline with isolated Rust registry
+          RESULTS="$RESULTS/v2" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestClassicV2Offline$' ./service/worker/migration | tee "$RESULTS/v2/go.log"
+          test "$(grep -c 'Go replay ' "$RESULTS/v2/go.log")" = 7
+      - name: Replay identical histories with isolated Rust registry
         working-directory: rust
         run: |
           set -o pipefail
@@ -51,24 +53,6 @@ jobs:
           MIGRATION_VERSION=v2 RESULTS="$RESULTS/v2" cargo test --locked -p temporal-worker --test migration_classic -- --ignored --nocapture --test-threads=1 | tee "$RESULTS/v2/rust.log"
           test "$(grep -c 'Rust replay ' "$RESULTS/v2/rust.log")" = 7
           test "$(grep -c 'paired local ' "$RESULTS/v2/rust.log")" = 10
-          cargo clippy --locked -p temporal-worker --test migration_classic -- -D warnings
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: classic-replays
-          path: classic
- ./service/worker/migration | tee "$RESULTS/v2/go.log"
-          test "$(grep -c 'Go replay ' "$RESULTS/v2/go.log")" = 7
-      - name: Replay identical histories with isolated Rust registry
-        working-directory: rust
-        run: |
-          set -o pipefail
-          rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/{src/migration/{classic,progress,sharded/parent},tests/migration_classic}.rs
-          git diff > "$RESULTS/format.patch"
-          cargo test --locked -p temporal-worker --test migration_classic -- --ignored --nocapture --test-threads=1 | tee "$RESULTS/rust.log"
-          test "$(grep -c 'Rust replay ' "$RESULTS/rust.log")" = 7
-          test "$(grep -c 'paired command ' "$RESULTS/rust.log")" = 51
           cargo clippy --locked -p temporal-worker --test migration_classic -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

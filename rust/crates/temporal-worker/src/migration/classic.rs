@@ -340,8 +340,6 @@ async fn list(ctx: &Context, state: &Shared, buffer: &Mutex<Buffer>) -> Result<(
     Ok(())
 }
 
-// The producer can list the entire run while generation and verification
-// are backpressured. Only select a completed task at the Go yield points.
 fn local_task(ctx: &Context, name: &str, input: Payload) -> Future {
     let options = LocalActivityOptions {
         start_to_close: Duration::from_secs(3600),
@@ -356,6 +354,8 @@ enum Stage {
     Verify,
 }
 
+// The producer can list the entire run while generation and verification
+// are backpressured. Only select a completed task at the Go yield points.
 async fn pipeline(ctx: &Context, state: &Shared, namespace_id: &str, local: bool) -> Result<(), Error> {
     let buffer = Arc::new(Mutex::new(Buffer::default()));
     let (producer, params, queue) = (ctx.clone(), state.clone(), buffer.clone());
