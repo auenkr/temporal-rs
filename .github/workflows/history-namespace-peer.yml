@@ -1,7 +1,5 @@
 name: History namespace peer
 on:
-  push:
-    branches: [wip/m2-namespace-dual-backoff]
   workflow_dispatch:
     inputs:
       dual_backoff:
@@ -39,7 +37,7 @@ jobs:
       EVALS_SCENARIO: namespace_peer
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
-      NAMESPACE_DUAL_BACKOFF: ${{ github.event_name == 'push' || inputs.dual_backoff }}
+      NAMESPACE_DUAL_BACKOFF: ${{ inputs.dual_backoff }}
       NAMESPACE_PEER_COLD: 'true'
       ACTIVE_REAPPLY_RESTART: 'true'
     steps:
