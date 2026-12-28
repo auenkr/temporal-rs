@@ -958,7 +958,9 @@ impl WorkflowApi {
         request: wf::UpdateActivityExecutionOptionsRequest,
     ) -> Result<wf::UpdateActivityExecutionOptionsResponse> {
         if !request.workflow_id.is_empty() {
-            return Err(Error::NotPorted("workflow-bound activity option forwarding"));
+            return Err(Error::NotPorted(
+                "workflow-bound activity option forwarding",
+            ));
         }
         self.mutate_standalone(&token, |state| {
             state.update_paused_options(&request, |options| {

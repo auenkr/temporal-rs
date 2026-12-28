@@ -632,7 +632,9 @@ impl MutableState {
                 .into());
             }
             if root.status() != Phase::Paused || request.restore_original {
-                return Err(Error::NotPorted("expected paused standalone options update"));
+                return Err(Error::NotPorted(
+                    "expected paused standalone options update",
+                ));
             }
             merge(&mut options)?;
             let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
@@ -643,7 +645,8 @@ impl MutableState {
             root.task_queue.clone_from(&options.task_queue);
             root.priority.clone_from(&options.priority);
             if !request.request_id.is_empty() {
-                root.last_update_options_request_id.clone_from(&request.request_id);
+                root.last_update_options_request_id
+                    .clone_from(&request.request_id);
             }
             self.activity_node("", Some(archetype()), &root);
             self.activity_node("LastAttempt", None, &attempt);
