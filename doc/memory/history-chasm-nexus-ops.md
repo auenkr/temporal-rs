@@ -13,4 +13,9 @@ and close, SQL transitions and full terminal response against cold Go.
 Live approximate sizes can vary with cache state. This is CHASM
 NexusOperationService, not HistoryService.CancelNexusOperation.
 
-Describe verification pending. Terminate and Delete are not covered here.
+Run 52225073568 job 161499700330 failed during Go fixture compilation
+at nexus_cancel_swap.go:126 before either owner ran. ac395bf4c extracts
+the existing replay assertions in nexus_direct.go exactly as in e95097142.
+It preserves the original direct scenario and shares the checks with the
+swap scenario. Skip 303d7a77c if this extraction is already included.
+Corrected Describe verification pending. Terminate and Delete are separate.
