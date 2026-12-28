@@ -175,9 +175,12 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	successor := os.Getenv("RESTORE_RUST_PEERS")
-	takeover := !defaults && os.Getenv("NATIVE_RUST_TAKEOVER") == "true"
-	if takeover {
+	rustTakeover := !defaults && os.Getenv("NATIVE_RUST_TAKEOVER") == "true"
+	goTakeover := !defaults && os.Getenv("NATIVE_GO_TAKEOVER") == "true"
+	if rustTakeover {
 		successor = "receiver"
+	} else if goTakeover {
+		successor = "go"
 	}
 	if err := standby.startWithPeers(ctx, 1000, successor); err != nil {
 		return err
@@ -211,7 +214,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
-		if takeover {
+		if rustTakeover || goTakeover {
 			owner, ack, err := pollCheckpoint(ctx)
 			if err != nil || owner < restartEpoch || ack <= restartNext {
 				return fmt.Errorf("termination checkpoint epoch=%d next=%d prior=%d: %v", owner, ack, restartNext, err)
