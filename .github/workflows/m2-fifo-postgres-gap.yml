@@ -6,6 +6,10 @@ on:
         description: Kill the isolated first owner after it finishes ID 2
         type: boolean
         default: false
+      confirmed_prefix:
+        description: Kill after durable acknowledgement 1 with ID 2 pending (overrides crash)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -52,9 +56,18 @@ jobs:
         run: |
           set -euo pipefail
           selector=TestPostgresFIFOGap
-          if [[ "${{ inputs.crash }}" == true ]]; then selector=TestPostgresFIFOCrashGap; fi
+          pairs=(go-rust rust-go)
+          if [[ "${{ inputs.confirmed_prefix }}" == true ]]; then
+            selector=TestPostgresFIFOConfirmedPrefix
+            pairs+=(go-go rust-rust)
+          fi
+          if [[ "${{ inputs.crash }}" == true && "${{ inputs.confirmed_prefix }}" != true ]]; then selector=TestPostgresFIFOCrashGap; fi
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 10m -v -overlay "$RUNNER_TEMP/overlay.json" -run "^${selector}$" ./service/matching | tee "$RUNNER_TEMP/gap.log"
-          for pair in go-rust rust-go; do
+          for pair in "${pairs[@]}"; do
+            if [[ $selector == TestPostgresFIFOConfirmedPrefix ]]; then
+              grep -Fq "SIGKILL confirmed $pair" "$RUNNER_TEMP/gap.log"
+              grep -Fq "REPLAY $pair id=2 payload=equal" "$RUNNER_TEMP/gap.log"
+            fi
             if [[ $selector == TestPostgresFIFOCrashGap ]]; then
               grep -Fq "SIGKILL confirmed $pair" "$RUNNER_TEMP/gap.log"
               grep -Fq "GAP $pair phase=killed-after-2" "$RUNNER_TEMP/gap.log"
@@ -62,4 +75,6 @@ jobs:
             grep -E "GAP $pair phase=" "$RUNNER_TEMP/gap.log" | sed 's/.* phase=/phase=/' > "$RUNNER_TEMP/$pair.trace"
             test "$(wc -l < "$RUNNER_TEMP/$pair.trace")" = 6
           done
-          diff -u "$RUNNER_TEMP/go-rust.trace" "$RUNNER_TEMP/rust-go.trace"
+          for pair in "${pairs[@]:1}"; do
+            diff -u "$RUNNER_TEMP/go-rust.trace" "$RUNNER_TEMP/$pair.trace"
+          done

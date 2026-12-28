@@ -113,3 +113,13 @@ Go → Rust and Rust → Go matched at all six checkpoints above, replacing the 
 This covers one controlled crash point per direction on the synthetic classic workflow backlog. PostgreSQL and the test parent stayed alive. No public polling, service process termination, production changes or inference about the partition 3 incident.
 
 On M2 the manual PostgreSQL FIFO gap workflow defaults to graceful handoff. Enable `crash` for the isolated SIGKILL cases only. The cited runs cover the source branches.
+
+### Abrupt handoff after PostgreSQL persists acknowledgement 1
+
+[Actions 52198276389, job 161413861149](https://github.com/auenkr/temporal-rs/actions/runs/52198276389/job/161413861149) passed `TestPostgresFIFOConfirmedPrefix` on `ae39df6e74aee79bebbcd3f2fd74f02c9a09d581` with Go pinned to `6f1263af4e13f70502187053004d4680d582e043`. Go → Rust and Rust → Go matched Go → Go and Rust → Rust at all six SQL checkpoints. Each case used a fresh synthetic classic workflow queue.
+
+The first owner loaded IDs 1 and 2, finished only 1 and held 2. The parent observed both queue and subqueue watermarks advance from 0 to 1 under lease 1 with both original rows intact before sending SIGKILL. OS wait status confirmed each exit. A separate read after death still showed watermark 1 and both rows. The replacement took lease 2 and scanned through 100000 with exactly `[2]` pending. Its returned ID 2 protobuf matched the original. Finishing it advanced both watermarks to 100000 and removed both rows before Stop. The final read agreed.
+
+Two retained SQL rows can therefore coexist with one pending task at this boundary. This single run per pair covers isolated backlog owners with PostgreSQL still running. It does not establish public poll behavior or explain the partition 3 incident.
+
+On M2, select `confirmed_prefix` for the four persisted acknowledgement cases. It takes precedence over `crash`. The original defaults are unchanged.
