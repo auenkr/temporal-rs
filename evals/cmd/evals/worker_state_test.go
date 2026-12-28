@@ -1,0 +1,190 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	pb "go.temporal.io/server/api/persistence/v1"
+	worker "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func TestHistoryWorkerState(t *testing.T) {
+	if os.Getenv("EVALS_SCENARIO") != "history_worker_state" {
+		t.Skip("isolated History lease comparison")
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_lease" {
+		t.Fatal("requires disposable Actions PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := os.Getenv("INITIAL_HISTORY")
+	second := map[string]string{"go": "rust", "rust": "go"}[first]
+	if second == "" {
+		t.Fatal(first)
+	}
+	env, err := serverEnvironment()
+	must(err)
+	c, err := cluster.Start(ctx, cluster.Config{
+		Impl:     map[string]string{"frontend": "go", "history": first, "matching": "go", "worker": "go"},
+		Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")},
+		Env:      env, LogDir: os.Getenv("RESULTS"),
+	})
+	must(err)
+	defer c.Kill()
+	initial := c.PIDs()
+	verify := func(owner string) {
+		for service, pid := range c.PIDs() {
+			kind := "go"
+			if service == "history" {
+				kind = owner
+			}
+			path, err := verifiedExecutable(pid, kind)
+			must(err)
+			if (pid != initial[service]) != (service == "history" && owner == second) {
+				t.Fatalf("unexpected replacement %s %d", service, pid)
+			}
+			t.Logf("%s pid=%d exe=%s", service, pid, path)
+		}
+	}
+	verify(first)
+	ns := "lease-" + uuid.NewString()
+	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+	must(err)
+	defer cli.Close()
+	svc := cli.WorkflowService()
+	_, err = svc.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	must(err)
+	var id string
+	for id == "" {
+		res, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		if err == nil {
+			id = res.GetNamespaceInfo().GetId()
+		}
+		must(ctx.Err())
+		time.Sleep(200 * time.Millisecond)
+	}
+	key := uuid.NewString()
+	beat := func(owner string) {
+		t.Helper()
+		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		must(err)
+		defer conn.Close()
+		var target peer.Peer
+		reply, err := worker.NewWorkerServiceClient(conn).RecordHeartbeat(ctx, &worker.RecordHeartbeatRequest{
+			NamespaceId: id, WorkerGroupingKey: key, FrontendRequest: &wf.RecordWorkerHeartbeatRequest{Namespace: ns},
+		}, grpc.Peer(&target))
+		must(err)
+		if reply.GetFrontendResponse() == nil || target.Addr.String() != "127.0.0.1:7234" {
+			t.Fatalf("unexpected heartbeat response %v", reply)
+		}
+		t.Logf("heartbeat owner=%s peer=%s", owner, target.Addr)
+	}
+	type lease struct {
+		run string
+		due time.Time
+	}
+	read := func() lease {
+		t.Helper()
+		query := fmt.Sprintf(`SELECT encode(c.run_id,'hex'), encode(n.metadata,'hex'), encode(n.data,'hex'), c.state, c.status
+FROM current_chasm_executions c JOIN chasm_node_maps n USING (shard_id,namespace_id,run_id)
+WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetype_id=%d AND n.workflow_id=c.business_id`, uuid.MustParse(id), key, farm.Fingerprint32([]byte("worker.group")))
+		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-h", "127.0.0.1", "-U", "temporal", "-d", "temporal_lease", "-c", query)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		raw, err := cmd.Output()
+		must(err)
+		fields := strings.Split(strings.TrimSpace(string(raw)), "|")
+		if len(fields) != 5 {
+			t.Fatalf("expected one worker root, got %q", raw)
+		}
+		var meta pb.ChasmNodeMetadata
+		var group worker.WorkerGroupState
+		for i, msg := range []proto.Message{&meta, &group} {
+			data, err := hex.DecodeString(fields[i+1])
+			must(err)
+			must(proto.Unmarshal(data, msg))
+		}
+		a := meta.GetComponentAttributes()
+		if a.GetTypeId() != farm.Fingerprint32([]byte("worker.group")) {
+			t.Fatal("wrong archetype")
+		}
+		state := lease{run: fields[0]}
+		switch group.Status {
+		case worker.WORKER_GROUP_STATUS_ACTIVE:
+			if len(a.PureTasks) != 1 || a.PureTasks[0].TypeId != farm.Fingerprint32([]byte("worker.expiry")) || fields[3] != "2" || fields[4] != "1" {
+				t.Fatalf("invalid active group %v %v", fields[3:], a)
+			}
+			state.due = a.PureTasks[0].ScheduledTime.AsTime()
+		case worker.WORKER_GROUP_STATUS_INACTIVE:
+			if len(a.PureTasks) != 0 || fields[3] != "3" || fields[4] != "2" {
+				t.Fatalf("invalid inactive group %v %v", fields[3:], a)
+			}
+		default:
+			t.Fatal(group.Status)
+		}
+		return state
+	}
+	beat(first)
+	before := read()
+	t.Logf("initial %+v", before)
+	if left := time.Until(before.due); left < 25*time.Second || left > 36*time.Second {
+		t.Fatal(left)
+	}
+	must(c.SwapHistory(ctx, second))
+	verify(second)
+	if read() != before {
+		t.Fatal("lease changed across restart")
+	}
+	time.Sleep(4 * time.Second)
+	beat(second)
+	renewed := read()
+	t.Logf("renewed %+v", renewed)
+	if renewed.run != before.run || !renewed.due.After(before.due) || !time.Now().Before(before.due) {
+		t.Fatal("renewal did not replace the live deadline")
+	}
+	time.Sleep(time.Until(before.due.Add(2 * time.Second)))
+	if read() != renewed {
+		t.Fatal("stale timer mutated renewed lease")
+	}
+	for {
+		current := read()
+		if current.run != renewed.run || time.Now().After(renewed.due.Add(30*time.Second)) {
+			t.Fatal("lease did not expire in place")
+		}
+		if current.due.IsZero() {
+			if time.Now().Before(renewed.due) {
+				t.Fatal("early expiry")
+			}
+			break
+		}
+		must(ctx.Err())
+		time.Sleep(300 * time.Millisecond)
+	}
+	beat(second)
+	reused := read()
+	if reused.run == renewed.run || !reused.due.After(time.Now()) {
+		t.Fatal("closed run reused")
+	}
+	t.Logf("expired=%s new=%s", renewed.run, reused.run)
+}

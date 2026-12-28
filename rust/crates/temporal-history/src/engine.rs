@@ -40,6 +40,7 @@ mod time_skipping;
 mod timers;
 mod updates;
 mod verify;
+mod worker_group;
 mod workflow_options;
 mod workflow_task_completion;
 

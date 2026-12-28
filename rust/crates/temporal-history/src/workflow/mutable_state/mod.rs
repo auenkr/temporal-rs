@@ -33,6 +33,7 @@ mod timers;
 mod transaction;
 mod updates;
 mod versioning;
+pub(crate) mod worker_group;
 mod workflow_task;
 
 use std::collections::{BTreeMap, BTreeSet};

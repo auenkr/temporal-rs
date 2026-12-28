@@ -13,6 +13,7 @@ mod scheduler;
 mod standalone;
 mod system_nexus;
 mod task_admin;
+mod worker_group;
 use std::sync::Arc;
 
 use async_trait::async_trait;
