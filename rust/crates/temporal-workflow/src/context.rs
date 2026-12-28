@@ -797,7 +797,10 @@ impl Context {
     pub fn set_timed_query_handler(
         &self,
         query_type: &str,
-        handler: impl Fn(Option<&Payloads>, DateTime<Utc>) -> Result<Payloads, String> + Send + Sync + 'static,
+        handler: impl Fn(Option<&Payloads>, DateTime<Utc>) -> Result<Payloads, String>
+        + Send
+        + Sync
+        + 'static,
     ) {
         lock(&self.env)
             .queries
