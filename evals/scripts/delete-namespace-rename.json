@@ -1,0 +1,10 @@
+[
+  ["test", "test-deleted-abcde", "on", "ok"],
+  ["test-deleted-abcde", "test-deleted-abcde", "on", "noop"],
+  ["test", "test-deleted-abcde", "off", "ok"],
+  ["test", "test-deleted-abcde", "unset", "ok"],
+  ["test", "test-deleted-abcde", "on", "unavailable"],
+  ["test", "test-deleted-abcde", "on", "ok"],
+  ["test", "test-deleted-abcde", "on", "missing"],
+  ["test-deleted-abcde", "test-deleted-abcde", "on", "noop"]
+]
