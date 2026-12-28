@@ -64,3 +64,13 @@ neither token can complete again (NotFound), and the CHASM rows stay identical.
 Final mixed observations were 5.22s after due for Go→Rust and 5.16s for Rust→Go.
 This checks visible effects, not whether a physical timer callback ran or was
 removed. The History restart is during backoff, not after completion.
+
+## M2 successful retry
+
+Actions 52309138533 at 5543ca0fd passed all four owner pairs with
+retry_success=true. This option selects replacement during backoff even
+if renewal_swap is set. The manual default still checks exhaustion.
+Each job preserved the exact result, second checkpoint, prior failure
+and CHASM rows at least five seconds past the renewed deadline. Both
+stale worker tokens returned NotFound and the poll observed no duplicate.
+The observation window does not establish whether the timer executed.
