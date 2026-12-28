@@ -39,4 +39,31 @@ func (c blockerConn) Invoke(ctx context.Context, method string, args, reply any,
 '''
 dest = out / 'blocker-grpc.go'
 dest.write_text(text + trace)
-(out / 'blocker.json').write_text(json.dumps({'Replace': {str(source): str(dest)}}))
+
+# The same Go Matching process serves both History implementations. Observe
+# existing calls without issuing a probe or changing any request or response.
+matching = Path('service/matching/matching_engine.go').resolve()
+engine = matching.read_text()
+add = 'partition, err := tqid.PartitionFromProto(addRequest.TaskQueue, addRequest.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)'
+record = 'return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)'
+assert engine.count(add) == engine.count(record) == 1
+engine = engine.replace(add, r'''received := time.Now().UnixNano()
+    defer func() {
+        fmt.Printf("watcher-add run=%s event=%d received=%d sync=%t err=%v\n",
+            addRequest.GetExecution().GetRunId(), addRequest.GetScheduledEventId(), received, syncMatch, err)
+    }()
+    ''' + add).replace(record, r'''pickup := time.Now().UnixNano()
+    response, recordErr := e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
+    if response.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetActivityType().GetName() == "WatchWorkflow" {
+        policy := response.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetRetryPolicy()
+        fmt.Printf("watcher-pickup run=%s event=%d attempt=%d initial=%v scheduled=%d pickup=%d started=%d err=%v\n",
+            recordStartedRequest.GetWorkflowExecution().GetRunId(), recordStartedRequest.GetScheduledEventId(),
+            response.GetAttempt(), policy.GetInitialInterval().AsDuration(), response.GetCurrentAttemptScheduledTime().AsTime().UnixNano(),
+            pickup, response.GetStartedTime().AsTime().UnixNano(), recordErr)
+    }
+    return response, recordErr''')
+engine_path = out / 'watcher-matching.go'
+engine_path.write_text(engine)
+(out / 'blocker.json').write_text(json.dumps({'Replace': {
+    str(source): str(dest), str(matching): str(engine_path),
+}}))
