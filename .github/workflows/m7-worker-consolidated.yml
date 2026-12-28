@@ -2,7 +2,7 @@ name: Consolidated guarded Worker
 on:
   push:
     branches: [wip/m7-worker-consolidated]
-    paths-ignore: ['doc/**']
+    paths-ignore: ['doc/**', '.github/workflows/m7-worker-scanners.yml']
 permissions:
   contents: read
 jobs:
