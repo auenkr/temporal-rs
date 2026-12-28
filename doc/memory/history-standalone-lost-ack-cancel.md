@@ -15,3 +15,11 @@ The follow-up logs both raw estimates and their signed delta at each observation
 Actions 52128470080 job 161189468169 passed both columns at 50acaee7b418499b766a25a64705573f6e792af4. Three Go restarts plus Rust restart, Rust to Go and Go to Rust each closed before pickup with no observed stale delivery or committed start. Logs include estimates 993 to 1024 and 0 to 0 with unchanged SQL and version 3. This establishes neither estimate equality across owners nor a fixed delta.
 
 M2: use the lost-ack base and M7 scheduled cancellation first. Take fixture changes from bdf71b39c, 3aa0df128 and 50acaee7b excluding intermediate notes, then take this final note. Skip merge e95ee7539. Preserve the partition selector when combining the workflow, cluster gate and pending-swap dispatch. ID reuse is not part of this result.
+
+## Integrated verification
+
+Actions `52199088870` passed on `a62aae207` with both partition and cancellation
+selectors retained. Cancellation observations kept SQL at version 3 with no
+committed start. Size estimates included 993 to 1024 and 0 to 0. This is
+bounded delivery evidence and establishes neither size equality nor physical
+queue cleanup. Full CI `52199088134` passed on the same revision.
