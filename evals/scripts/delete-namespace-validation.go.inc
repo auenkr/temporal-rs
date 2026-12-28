@@ -4,10 +4,14 @@ import (
     "context"
     "encoding/json"
     "os"
+    "strconv"
     "testing"
 
     "github.com/stretchr/testify/mock"
     "github.com/stretchr/testify/require"
+    "go.temporal.io/api/serviceerror"
+    "go.temporal.io/server/common/cluster"
+    "go.temporal.io/server/common/headers"
     "go.temporal.io/sdk/temporal"
     "go.temporal.io/sdk/testsuite"
     p "go.temporal.io/server/api/persistence/v1"
@@ -33,15 +37,34 @@ func TestParentValidation(t *testing.T) {
             env := suite.NewTestWorkflowEnvironment()
             trace := [][]string{}
             record := func(args ...string) { trace = append(trace,args) }
-            info := getNamespaceInfoResult{NamespaceID:"abcde123", Namespace:"test", CurrentCluster:"west", ActiveCluster:"west", Clusters:[]string{"west","east"}, CanDeleteFromCurrentCluster:true}
-            switch scenario {
-            case "system-name": info.Namespace = primitives.SystemLocalNamespace
-            case "system-id": info.NamespaceID = primitives.SystemNamespaceID
-            case "passive": info.ActiveCluster = "east"; info.CanDeleteFromCurrentCluster = false
-            case "resolver-denies": info.CanDeleteFromCurrentCluster = false
-            case "resolver-allows": info.ActiveCluster = "east"
-            }
             ctrl := gomock.NewController(t)
+            store := persistence.NewMockMetadataManager(ctrl)
+            clusters := cluster.NewMockMetadata(ctrl)
+            clusters.EXPECT().GetCurrentClusterName().Return("west").AnyTimes()
+            if scenario!="empty" && scenario!="both" {
+                store.EXPECT().GetNamespace(gomock.Any(),gomock.Any()).DoAndReturn(func(ctx context.Context,req *persistence.GetNamespaceRequest)(*persistence.GetNamespaceResponse,error){
+                    record("read",headers.GetCallerInfo(ctx).CallerName,req.ID,req.Name)
+                    d := &p.NamespaceDetail{Info:&p.NamespaceInfo{Id:"abcde123",Name:"test"}, FailoverVersion:1, ReplicationConfig:&p.NamespaceReplicationConfig{ActiveClusterName:"west",Clusters:[]string{"west","east"}}}
+                    switch scenario {
+                    case "system-name": d.Info.Name=string(primitives.SystemLocalNamespace)
+                    case "system-id": d.Info.Id=string(primitives.SystemNamespaceID)
+                    case "passive": d.ReplicationConfig.ActiveClusterName="east"
+                    case "resolver-allows": d.ReplicationConfig.ActiveClusterName="east"; d.FailoverVersion=0
+                    case "removed": d.ReplicationConfig.ActiveClusterName="east"; d.ReplicationConfig.Clusters=[]string{"east"}
+                    case "renamed": d.Info.Name="renamed"
+                    case "local-no-config": d.FailoverVersion=0; d.ReplicationConfig=nil
+                    case "global-no-config": d.ReplicationConfig=nil
+                    case "lookup-missing-name": return nil,serviceerror.NewNamespaceNotFound(req.Name)
+                    case "lookup-missing-id": return nil,serviceerror.NewNamespaceNotFound(req.ID)
+                    case "lookup-generic": return nil,serviceerror.NewNotFound("generic")
+                    case "lookup-unavailable": return nil,serviceerror.NewUnavailable("offline")
+                    case "lookup-nil-detail": d=nil
+                    case "lookup-nil-info": d.Info=nil
+                    case "lookup-empty-id": d.Info.Id=""
+                    }
+                    return &persistence.GetNamespaceResponse{Namespace:d,IsGlobalNamespace:scenario=="resolver-allows"},nil
+                })
+            }
             endpoints := persistence.NewMockNexusEndpointManager(ctrl)
             endpoints.EXPECT().ListNexusEndpoints(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *persistence.ListNexusEndpointsRequest) (*persistence.ListNexusEndpointsResponse,error) {
                 record("page",string(req.NextPageToken))
@@ -53,14 +76,33 @@ func TestParentValidation(t *testing.T) {
                 return &persistence.ListNexusEndpointsResponse{Entries:[]*p.NexusEndpointEntry{{Endpoint:&p.NexusEndpoint{Spec:spec}}},NextPageToken:next},nil
             }).AnyTimes()
             a := &localActivities{
-                metadataManager:persistence.NewMockMetadataManager(ctrl),
+                metadataManager:store, clusterMetadata:clusters, replicationResolverFactory:namespace.NewDefaultReplicationResolverFactory(),
                 nexusEndpointManager:endpoints, logger:log.NewNoopLogger(),
                 protectedNamespaces:func() []string { if scenario=="protected" { return []string{"test"} }; return nil },
                 allowDeleteNamespaceIfNexusEndpointTarget:func() bool { return scenario=="bypass" },
                 nexusEndpointListDefaultPageSize:func() int { return 1 },
             }
-            env.OnActivity(a.GetNamespaceInfoActivity,mock.Anything,mock.Anything,mock.Anything).Return(func(_ context.Context,id namespace.ID,n namespace.Name)(getNamespaceInfoResult,error){
-                record("info",string(id),string(n)); return info,nil
+            env.OnActivity(a.GetNamespaceInfoActivity,mock.Anything,mock.Anything,mock.Anything).Return(func(ctx context.Context,id namespace.ID,n namespace.Name)(getNamespaceInfoResult,error){
+                record("info",string(id),string(n))
+                info,err:=a.GetNamespaceInfoActivity(headers.SetCallerName(ctx,"inherited"),id,n)
+                if err!=nil {
+                    // Capture the original classification before bounding retryable fixture failures.
+                    kind:=""
+                    switch e:=err.(type) {
+                    case *temporal.ApplicationError:
+                        record("lookup-error",e.Type(),e.Message(),strconv.FormatBool(e.NonRetryable()),e.Unwrap().Error())
+                        return info,err
+                    case *serviceerror.Unavailable: kind="Unavailable"
+                    case *serviceerror.NotFound: kind="NotFound"
+                    }
+                    record("lookup-error",kind,err.Error(),"false","")
+                    return info,temporal.NewNonRetryableApplicationError("stop","LookupStop",nil)
+                }
+                data,_:=json.Marshal(info.Clusters)
+                record("resolved",string(info.NamespaceID),string(info.Namespace),string(data),info.CurrentCluster,info.ActiveCluster,strconv.FormatBool(info.CanDeleteFromCurrentCluster))
+                // Retain the prior custom resolver disagreement test after recording the default.
+                if scenario=="resolver-denies" {info.CanDeleteFromCurrentCluster=false}
+                return info,nil
             })
             env.OnActivity(a.ValidateProtectedNamespacesActivity,mock.Anything,mock.Anything).Return(func(ctx context.Context,n namespace.Name)error{
                 record("protected",string(n)); return a.ValidateProtectedNamespacesActivity(ctx,n)

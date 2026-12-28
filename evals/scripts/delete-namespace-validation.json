@@ -10,5 +10,16 @@
   ["nexus-second","abcde123","",false],
   ["bypass","","test",true],
   ["active","","test",true],
-  ["resolver-allows","abcde123","",true]
+  ["resolver-allows","abcde123","",true],
+  ["removed","","test",true],
+  ["renamed","abcde123","",true],
+  ["local-no-config","","test",true],
+  ["global-no-config","","test",false],
+  ["lookup-missing-name","","absent",false],
+  ["lookup-missing-id","unknown","",false],
+  ["lookup-generic","","test",false],
+  ["lookup-unavailable","","test",false],
+  ["lookup-nil-detail","","test",false],
+  ["lookup-nil-info","","test",false],
+  ["lookup-empty-id","","test",false]
 ]
