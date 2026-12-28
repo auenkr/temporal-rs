@@ -1,5 +1,5 @@
 use super::*;
-use crate::workflow::mutable_state::standalone::{Import, archetype};
+use crate::workflow::mutable_state::standalone::{Import, WriteResult, archetype};
 use temporal_chasm::component_ref::ComponentRef;
 use temporal_persistence::{
     PersistenceError,
@@ -1059,14 +1059,10 @@ impl WorkflowApi {
         &self,
         token: Task,
         update: crate::workflow::mutable_state::standalone::Update,
-    ) -> Result<bool> {
-        use crate::workflow::mutable_state::standalone::WriteResult;
+    ) -> Result<WriteResult> {
         self.mutate_standalone(&token, |state| {
             let result = state.apply_standalone(&token, update)?;
-            Ok((
-                !matches!(result, WriteResult::Duplicate),
-                matches!(result, WriteResult::CancelRequested),
-            ))
+            Ok((!matches!(result, WriteResult::Duplicate), result))
         })
         .await
     }
