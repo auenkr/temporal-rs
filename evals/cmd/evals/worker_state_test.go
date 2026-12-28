@@ -291,7 +291,7 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 					continue
 				}
 				group := hb.GetHostInfo().GetWorkerGroupingKey()
-				if _, err := uuid.Parse(group); err != nil || hb.GetWorkerInstanceKey() == "" || int(hb.GetHostInfo().GetProcessId()) != initial["worker"] || hb.GetTaskQueue() != "temporal-sys-per-ns-tq" || hb.GetStatus() != enums.WORKER_STATUS_RUNNING || hb.GetHeartbeatTime() == nil {
+				if _, err := uuid.Parse(group); err != nil || hb.GetWorkerInstanceKey() == "" || hb.GetHostInfo().GetProcessId() != fmt.Sprint(initial["worker"]) || hb.GetTaskQueue() != "temporal-sys-per-ns-tq" || hb.GetStatus() != enums.WORKER_STATUS_RUNNING || hb.GetHeartbeatTime() == nil {
 					t.Fatalf("invalid heartbeat for %s", want)
 				}
 				if previous != nil && proto.Equal(previous.GetHeartbeatTime(), hb.GetHeartbeatTime()) {
