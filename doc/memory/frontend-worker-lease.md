@@ -27,3 +27,18 @@ After 9c3b14e51, evaluation-only pick b849efdbb6246ad4acf21cec2abb1c5bb5b7752a p
 | Rust | Rust → Go | 29637 | 161524328239 | 18024663976 |
 
 All lanes checked the Rust executable and stable Matching PID, exact public DescribeWorker readback for all 11 entries per lane including both mixed-key entries, the same rejection and no durable writes for controls, and the full lease lifecycle above. The workflow also passed 12 Frontend worker and 54 client tests. No production divergence surfaced. Only History restarted. This leaves Matching restart, Rust Worker, concurrent failures and cross-cluster behavior outside the comparison.
+
+## Rust System Worker with Rust Matching
+
+On isolated wip/m6-system-lease, d90fd293c combines 65032ccab with M7's verified 76492f06f Worker runtime. Pick only 2564918c4 for the evaluation on a base containing both prerequisites. Actions 52234980133 passed all four lanes on 2564918c4520646e8977c8740cf9de7cd273d14d on attempt one, including 12 Frontend worker and 54 client tests. Set worker=rust and matching=rust on frontend-worker-lease.yml. Artifact labels now give Worker, Matching, Frontend and initial History.
+
+| Frontend | History | Worker PID | Job | Artifact |
+| --- | --- | --- | --- | --- |
+| Go | Go → Rust | 27237 | 161531120747 | 18024469533 |
+| Go | Rust → Go | 28816 | 161531120510 | 18025063592 |
+| Rust | Go → Rust | 28514 | 161531120851 | 18024879507 |
+| Rust | Rust → Go | 29144 | 161531120908 | 18026446137 |
+
+The worker-batch build uses TEMPORAL_WORKER_BATCH_NAMESPACE for the disposable namespace. Before sending heartbeats the public DescribeTaskQueue response must show exactly one workflow poller on temporal-sys-per-ns-tq with identity temporal-system@rust-worker-<PID>@<namespace>. All four process executable inodes and service arguments are checked before replacement, after History changes and after lease reuse. Only History changes PID. The same public readback, rejection, independent group and SQL timer assertions passed.
+
+The probe sends the heartbeat itself while the scoped Rust System Worker is present. This verifies coexistence during History swaps. It does not establish automatic heartbeat generation by the Worker, execution of a batch, Worker or Matching restart, or coverage of every system component. No runtime fix was required.
