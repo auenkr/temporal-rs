@@ -1,0 +1,16 @@
+name: Replicated standalone StartToClose promotion
+on:
+  push:
+    branches: [t3/history-promoted-start-timeout, wip/m2-promoted-start-timeout]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-promoted-timeout.yml', '.github/workflows/namespace-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: promoted-start-timeout
+      global_restore: true
+      history_case: activity_failback_promoted_timeout

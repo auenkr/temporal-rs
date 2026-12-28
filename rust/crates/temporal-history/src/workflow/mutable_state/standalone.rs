@@ -153,6 +153,35 @@ impl MutableState {
         }
         if !self.is_running() {
             self.standalone_outcome()?;
+        } else if matches!(mode, Import::Create)
+            && info
+                .retry_policy
+                .as_ref()
+                .is_some_and(|policy| policy.maximum_attempts == 1)
+        {
+            let root = self
+                .chasm_nodes
+                .get_mut("")
+                .ok_or_else(|| Error::internal("missing activity root"))?;
+            let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+                return Err(Error::internal("invalid activity component"));
+            };
+            if let Some(timer) = attrs.pure_tasks.first_mut()
+                && timer.type_id == start_timer()
+            {
+                let due = timer
+                    .scheduled_time
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_argument("missing StartToClose deadline"))?;
+                let due = time_value(Some(due));
+                timer.physical_task_status = 1;
+                self.add_task(self.new_task(
+                    due,
+                    crate::tasks::TaskKind::ChasmPure {
+                        archetype_id: archetype(),
+                    },
+                ));
+            }
         }
         Ok(())
     }

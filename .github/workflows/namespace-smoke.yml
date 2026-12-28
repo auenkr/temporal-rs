@@ -519,6 +519,12 @@ jobs:
                 export FAILBACK_MISSING_INITIAL="${{ inputs.history_case == 'activity_failback_missing_initial' }}"
               fi
               export FAILBACK_INCREMENTAL="${{ inputs.history_case == 'activity_failback_incremental' }}"
+              if [[ '${{ inputs.history_case }}' == activity_failback_promoted_timeout ]]; then
+                export FAILBACK_TERMINAL=true FAILBACK_PROMOTED_TIMEOUT=true
+                gofmt -d cmd/evals/activity_promoted_timeout.go
+                test -z "$(gofmt -l cmd/evals/activity_promoted_timeout.go)"
+                rustfmt --edition 2024 --check --config skip_children=true ../rust/crates/temporal-history/src/workflow/mutable_state/standalone.rs
+              fi
               if [[ '${{ inputs.history_case }}' == activity_failback_closed_fork ]]; then
                 export FAILBACK_CLOSED_FORK=true
               fi
