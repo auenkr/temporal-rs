@@ -45,51 +45,71 @@ fn registry() -> Arc<Registry> {
 async fn paired() {
     let dir = PathBuf::from(std::env::var_os("RESULTS").unwrap());
 
-for (key,count) in [("empty",2),("list-failed",2),("batch-failed",3),("pages",5),("checkpoint",4),("release",6),("progress",6),("parallel",3)] {
-let mut execution=None;
-for stage in 0..count {
-let name = format!("{key}-{stage}");
-                let read = |ext: &str| fs::read(dir.join(format!("{name}.{ext}"))).unwrap();
-                let response =
-                    PollWorkflowTaskQueueResponse::decode(read("task").as_slice()).unwrap();
-                execution = response.workflow_execution.clone();
-                let mut task = WorkflowTask {
-                    response,
-                    pages: Box::new(Offline),
-                };
-                let mut options = WorkerOptions::default();
-                options.namespace = "fixture".into();
-                options.supports_sdk_metadata = true;
-                let mut run = Run::new(registry(), Arc::new(options));
-                let Some(Completion::Task(actual)) =
-                    run.process(&mut task, &Offline).await.unwrap()
-                else {
-                    panic!("missing completion {name}");
-                };
-                fs::write(dir.join(format!("{name}.rust")), actual.encode_to_vec()).unwrap();
-                let expected =
-                    RespondWorkflowTaskCompletedRequest::decode(read("go").as_slice()).unwrap();
-                
-assert_eq!(actual.commands.len(),expected.commands.len(),"{name}: {:?}",actual.commands);
-for (left,right) in expected.commands.iter().zip(&actual.commands){
-let go=left.attributes.as_ref().unwrap();
-let rust=right.attributes.as_ref().unwrap();
-match (go, rust) {
-(Command::StartTimerCommandAttributes(a),Command::StartTimerCommandAttributes(b))=>assert_eq!(a,b),
+    for (key, count) in [
+        ("empty", 2),
+        ("list-failed", 2),
+        ("batch-failed", 3),
+        ("pages", 5),
+        ("checkpoint", 4),
+        ("release", 6),
+        ("progress", 6),
+        ("parallel", 3),
+    ] {
+        let mut execution = None;
+        for stage in 0..count {
+            let name = format!("{key}-{stage}");
+            let read = |ext: &str| fs::read(dir.join(format!("{name}.{ext}"))).unwrap();
+            let response = PollWorkflowTaskQueueResponse::decode(read("task").as_slice()).unwrap();
+            execution = response.workflow_execution.clone();
+            let mut task = WorkflowTask {
+                response,
+                pages: Box::new(Offline),
+            };
+            let mut options = WorkerOptions::default();
+            options.namespace = "fixture".into();
+            options.supports_sdk_metadata = true;
+            let mut run = Run::new(registry(), Arc::new(options));
+            let Some(Completion::Task(actual)) = run.process(&mut task, &Offline).await.unwrap()
+            else {
+                panic!("missing completion {name}");
+            };
+            fs::write(dir.join(format!("{name}.rust")), actual.encode_to_vec()).unwrap();
+            let expected =
+                RespondWorkflowTaskCompletedRequest::decode(read("go").as_slice()).unwrap();
+
+            assert_eq!(
+                actual.commands.len(),
+                expected.commands.len(),
+                "{name}: {:?}",
+                actual.commands
+            );
+            for (left, right) in expected.commands.iter().zip(&actual.commands) {
+                let go = left.attributes.as_ref().unwrap();
+                let rust = right.attributes.as_ref().unwrap();
+                match (go, rust) {
+                    (
+                        Command::StartTimerCommandAttributes(a),
+                        Command::StartTimerCommandAttributes(b),
+                    ) => assert_eq!(a, b),
                     (
                         Command::ScheduleActivityTaskCommandAttributes(a),
                         Command::ScheduleActivityTaskCommandAttributes(b),
                     ) => {
-                        
                         assert_eq!(a.activity_type, b.activity_type);
                         assert_eq!(a.activity_id, b.activity_id);
                         let go = a.input.as_ref().unwrap();
-let rust = b.input.as_ref().unwrap();
-assert_eq!(go.payloads.len(),1);
-assert_eq!(rust.payloads.len(),1);
-assert_eq!(go.payloads[0].metadata,rust.payloads[0].metadata);
-let json=|bytes:&[u8]|serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
-assert_eq!(json(&go.payloads[0].data),json(&rust.payloads[0].data),"{name}");
+                        let rust = b.input.as_ref().unwrap();
+                        assert_eq!(go.payloads.len(), 1);
+                        assert_eq!(rust.payloads.len(), 1);
+                        assert_eq!(go.payloads[0].metadata, rust.payloads[0].metadata);
+                        let json = |bytes: &[u8]| {
+                            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
+                        };
+                        assert_eq!(
+                            json(&go.payloads[0].data),
+                            json(&rust.payloads[0].data),
+                            "{name}"
+                        );
                         assert_eq!(a.task_queue, b.task_queue);
                         assert_eq!(a.start_to_close_timeout, b.start_to_close_timeout);
                         assert_eq!(a.schedule_to_start_timeout, b.schedule_to_start_timeout);
@@ -101,7 +121,6 @@ assert_eq!(json(&go.payloads[0].data),json(&rust.payloads[0].data),"{name}");
                         Command::SignalExternalWorkflowExecutionCommandAttributes(a),
                         Command::SignalExternalWorkflowExecutionCommandAttributes(b),
                     ) => {
-                        
                         // The pinned SDK still sends the deprecated namespace.
                         #[allow(deprecated)]
                         {
@@ -115,9 +134,11 @@ assert_eq!(json(&go.payloads[0].data),json(&rust.payloads[0].data),"{name}");
                         Command::FailWorkflowExecutionCommandAttributes(a),
                         Command::FailWorkflowExecutionCommandAttributes(b),
                     ) => {
-                        
-                        assert_eq!(a.failure.as_ref().unwrap().cause.as_ref().unwrap().message,b.failure.as_ref().unwrap().cause.as_ref().unwrap().message);
-assert_eq!(
+                        assert_eq!(
+                            a.failure.as_ref().unwrap().cause.as_ref().unwrap().message,
+                            b.failure.as_ref().unwrap().cause.as_ref().unwrap().message
+                        );
+                        assert_eq!(
                             a.failure.as_ref().unwrap().message,
                             b.failure.as_ref().unwrap().message
                         );
@@ -126,17 +147,19 @@ assert_eq!(
                         Command::CompleteWorkflowExecutionCommandAttributes(a),
                         Command::CompleteWorkflowExecutionCommandAttributes(b),
                     ) => {
-                        
                         assert_eq!(a.result, b.result);
                     }
                     _ => panic!("command mismatch {name}: {go:?} {rust:?}"),
                 }
-                
-println!("paired command {name}");
-}
-}
-let history=History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice()).unwrap();
-replay(registry(),"fixture",execution.unwrap(),history).await.unwrap();
-println!("Rust replay {key}");
-}
+
+                println!("paired command {name}");
+            }
+        }
+        let history =
+            History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice()).unwrap();
+        replay(registry(), "fixture", execution.unwrap(), history)
+            .await
+            .unwrap();
+        println!("Rust replay {key}");
+    }
 }
