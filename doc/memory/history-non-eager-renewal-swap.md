@@ -74,3 +74,21 @@ Each job preserved the exact result, second checkpoint, prior failure
 and CHASM rows at least five seconds past the renewed deadline. Both
 stale worker tokens returned NotFound and the poll observed no duplicate.
 The observation window does not establish whether the timer executed.
+
+## Explicit non-retryable failure after replacement renewal
+
+`t3/history-non-eager-failure` from `ac7e058a0` uses the same backoff and
+terminal observation path with `retry_failure: true`. Actions `52162414291`
+passed 4/4 at `88fec623d8ec4b9b68ea2c90d6f1e6bf09148283`: Go→Go `161298197032`,
+Go→Rust `161298196794`, Rust→Go `161298197021`, Rust→Rust `161298197091`.
+No Rust change required. After the second Matching pickup and renewal, the
+worker reports a non-retryable Permanent failure with nested Validation cause.
+Pinned Go and Rust both return NonRetryableFailure rather than MaximumAttemptsReached
+even though attempt two is the last allowed. LastFailure and Outcome preserve
+the worker chain exactly, replacing rather than nesting the prior timeout.
+Checkpoint two remains separate. Both mixed owners retained identical CHASM
+rows through about 5.15s past renewed expiry, rejected late completions with
+both tokens as NotFound, and delivered no extra task. This bounds observable
+timer effects; it does not establish that a stale callback actually executed.
+
+On wip/m2-seven-routes the manual retry_failure input takes precedence over retry_success and renewal_swap. All three default to false. The Go fixture matches 88fec623d. The four results above cover that source revision.
