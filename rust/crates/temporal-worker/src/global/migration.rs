@@ -1,6 +1,6 @@
 //! Opt-in migration queues for a dedicated test namespace.
 mod metadata;
-pub use metadata::Metadata;
+pub use metadata::{Metadata, TargetCluster};
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};
 use async_trait::async_trait;
 use std::sync::Arc;

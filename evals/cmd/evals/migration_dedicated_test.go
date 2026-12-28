@@ -38,6 +38,11 @@ func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataRes
 		attempts = 2
 	}
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: 10 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: attempts, InitialInterval: time.Second, MaximumInterval: time.Second, BackoffCoefficient: 1}})
+	if in.Activity == targetMethod {
+		var target migration.DescribeTargetClusterResponse
+		err := workflow.ExecuteActivity(ctx, in.Activity, migration.DescribeTargetClusterRequest{TargetClusterName: in.Namespace}).Get(ctx, &target)
+		return migration.MetadataResponse{ShardCount: target.ShardCount}, err
+	}
 	var out migration.MetadataResponse
 	err := workflow.ExecuteActivity(ctx, in.Activity, migration.MetadataRequest{Namespace: in.Namespace}).Get(ctx, &out)
 	return out, err
@@ -91,11 +96,17 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 		for _, r := range routes {
 			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
 			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards, metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
+			if r.queue == sharded {
+				w.RegisterActivityWithOptions(func(ctx context.Context, in migration.DescribeTargetClusterRequest) (*migration.DescribeTargetClusterResponse, error) {
+					return migration.EvalDescribeTarget(ctx, targetCounts, in)
+				}, activity.RegisterOptions{Name: targetMethod})
+			}
 			must(w.Start())
 			// The caller checks live poller identities after these cases.
 			t.Cleanup(w.Stop)
 		}
 	}
+	checkTargetCluster(t, ctx, cli, kind, owner, dir, sharded)
 	for i, r := range routes {
 		checkMetadata(t, ctx, cli, kind, owner, dir, target, targetID, r.queue, r.prefix+"GetMetadata")
 		for _, mode := range []string{"success", "retry", "cross"} {

@@ -56,6 +56,7 @@ func TestMigrationPoll(t *testing.T) {
 	must(err)
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_MOCK=1")
 	impl := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Rust}
+	seedTargetClusters(t, ctx)
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
 	t.Cleanup(c.Kill)

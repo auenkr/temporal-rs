@@ -66,3 +66,47 @@ impl Activities for Metadata {
         }))))
     }
 }
+
+/// The remote registration is read from the service cache. No remote client is needed.
+pub struct TargetCluster(pub Arc<temporal_namespace::Metadata>);
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct TargetRequest {
+    target_cluster_name: String,
+}
+
+#[async_trait]
+impl Activities for TargetCluster {
+    async fn execute(
+        &self,
+        name: &str,
+        _: ActivityContext,
+        input: Option<Payloads>,
+    ) -> Result<Option<Payloads>, Error> {
+        if name != "ShardedDescribeTargetCluster" {
+            return Err(Error::application("unsupported target operation", "InvalidArgument", true));
+        }
+        let request: TargetRequest = value::from_json(value::first(input.as_ref()))
+            .map_err(|err| Error::application(err.to_string(), "", false))?;
+        let target = request.target_cluster_name;
+        let quoted = temporal_common::go::strconv::quote(&target);
+        let clusters = self.0.all_cluster_info();
+        let info = clusters.get(&target).ok_or_else(|| {
+            Error::application(
+                format!("target cluster {quoted} not registered in cluster metadata"),
+                "TargetClusterNotRegistered",
+                true,
+            )
+        })?;
+        let count = info.shard_count;
+        if count <= 0 {
+            return Err(Error::application(
+                format!("target cluster {quoted} has non-positive ShardCount ({count}) in cluster metadata"),
+                "InvalidTargetShardCount",
+                true,
+            ));
+        }
+        Ok(Some(value::single(value::json(&serde_json::json!({"ShardCount": count})))))
+    }
+}

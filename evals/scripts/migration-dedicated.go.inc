@@ -4,6 +4,7 @@ package migration
 
 import (
 	"context"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/namespace"
 )
 
@@ -20,4 +21,22 @@ func EvalMigrationRoutes() (string, string, string) {
 	return (&replicationWorkerComponent{}).DedicatedActivityWorkerOptions().TaskQueue,
 		(&shardedWorkerComponent{}).DedicatedActivityWorkerOptions().TaskQueue,
 		shardedActivityPrefix
+}
+
+type evalClusters struct {
+	cluster.Metadata
+	entries map[string]cluster.ClusterInformation
+}
+
+func (c evalClusters) GetAllClusterInfo() map[string]cluster.ClusterInformation {
+	return c.entries
+}
+
+func EvalDescribeTarget(ctx context.Context, counts map[string]int32, in DescribeTargetClusterRequest) (*DescribeTargetClusterResponse, error) {
+	entries := make(map[string]cluster.ClusterInformation)
+	for name, count := range counts {
+		entries[name] = cluster.ClusterInformation{ShardCount: count}
+	}
+	a := &activities{clusterMetadata: evalClusters{entries: entries}}
+	return (&shardedActivities{activities: a}).DescribeTargetCluster(ctx, in)
 }

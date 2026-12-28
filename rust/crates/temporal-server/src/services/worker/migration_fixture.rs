@@ -1,4 +1,4 @@
-//! Isolated service probe. Only namespace metadata can use a real reader.
+//! Isolated service probe. Only namespace and cluster metadata can use a real reader.
 use async_trait::async_trait;
 use std::sync::Arc;
 use temporal_common::primitives::{
@@ -7,7 +7,7 @@ use temporal_common::primitives::{
 use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_worker::global::{
     Global,
-    migration::{Activities, Metadata},
+    migration::{Activities, Metadata, TargetCluster},
 };
 use temporal_workflow::{ActivityContext, Error, value};
 
@@ -17,12 +17,12 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
         shared.config.persistence.num_history_shards,
     )?);
     global.with_migration(
-        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone())),
-        Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, metadata)),
+        Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone(), None)),
+        Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, metadata, Some(TargetCluster(shared.cluster.clone())))),
     )
 }
 
-struct Probe(&'static str, Arc<Metadata>);
+struct Probe(&'static str, Arc<Metadata>, Option<TargetCluster>);
 
 #[async_trait]
 impl Activities for Probe {
@@ -40,6 +40,9 @@ impl Activities for Probe {
             && !info.is_local
             && info.task_queue == self.0
         {
+            if name == "ShardedDescribeTargetCluster" && body["TargetClusterName"].as_str().is_some_and(|s| s.is_empty() || s.starts_with("evals-migration-")) {
+                return self.2.as_ref().ok_or_else(invalid)?.execute(name, ctx, input).await;
+            }
             if let Some(ns) = body["Namespace"].as_str()
                 && (ns.is_empty() || ns.starts_with("evals-migration-data-"))
             {
