@@ -13,4 +13,8 @@ explicit closed deletion and current running deletion, removal of the pointer,
 execution and nodes, and repeat deletion status. No public Frontend routing,
 passive namespace, visibility index or external endpoint claim.
 
+The original b4047ff2e (52225604897) shares the missing Go helper in
+Describe run 52225073568. Go compiles all scenarios before selection.
+303d7a77c restores the four-line extraction from e95097142. It is equivalent
+to ac395bf4c on the Describe branch. Include only one copy. Corrected
 Actions verification pending.
