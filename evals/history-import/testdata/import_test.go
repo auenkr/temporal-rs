@@ -140,7 +140,11 @@ func TestHistoryImport(t *testing.T) {
 	if successorCommit && (first == second || concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true" || os.Getenv("MIXED_IMPORT") == "true") {
 		t.Fatal("successor commit requires an isolated cross-implementation run")
 	}
-	interrupted := concurrent || handlerCrash || lost || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	lostCommit := os.Getenv("LOST_IMPORT_COMMIT") == "true"
+	if lostCommit && (concurrent || os.Getenv("MIXED_IMPORT") == "true" || handlerCrash || lost || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true") {
+		t.Fatal("lost commit requires an isolated run")
+	}
+	interrupted := concurrent || handlerCrash || lost || lostCommit || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -314,7 +318,7 @@ func TestHistoryImport(t *testing.T) {
 			return acceptStage(lo, hi, applied, next, rows, resp)
 		}
 		stage(0, 2, true, 4, "0|2")
-		if concurrent || handlerCrash || lost {
+		if concurrent || handlerCrash || lost || lostCommit {
 			drop := func(rows string, applied bool) {
 				t.Helper()
 				old := bytes.Clone(request.Token)
@@ -780,21 +784,45 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				t.Logf("handler crash %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
 				return
 			}
-			request.HistoryBatches = raw.HistoryBatches[2:]
-			drop("0|4", true)
-			crash(second)
-			stage(2, 4, true, 6, "0|6")
-			request.HistoryBatches = nil
-			drop("1|6", false)
-			before := snapshot()
-			crash(first)
-			_, err := host.ImportWorkflowExecution(ctx, request)
-			if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
-				t.Fatalf("cold commit replay %v", err)
+			rows, physical := "1|6", "1,3,4,4,5,5"
+			if lostCommit {
+				rows, physical = "1|4", "1,3,4,5"
+			} else {
+				request.HistoryBatches = raw.HistoryBatches[2:]
+				drop("0|4", true)
 			}
 			crash(second)
+			if lostCommit {
+				stage(2, 4, true, 6, "0|4")
+			} else {
+				stage(2, 4, true, 6, "0|6")
+			}
+			request.HistoryBatches = nil
+			original := proto.Clone(request)
+			drop(rows, false)
+			before := snapshot()
+			replay := func() {
+				t.Helper()
+				if !proto.Equal(original, request) || snapshot() != before {
+					t.Fatal("commit request or persisted state changed before replay")
+				}
+				resp, err := host.ImportWorkflowExecution(ctx, request)
+				if resp != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || snapshot() != before {
+					t.Fatalf("commit replay %v: %v", resp, err)
+				}
+				verify(rows)
+			}
+			crash(first)
+			replay()
+			if lostCommit {
+				replay()
+			}
+			crash(second)
+			if lostCommit {
+				replay()
+			}
 			got := read(target)
-			if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n1,3,4,4,5,5|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+			if !strings.HasPrefix(before, "2|6|1|") || !strings.Contains(before, "\n"+physical+"|") || snapshot() != before || len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 				t.Fatalf("unexpected durable state %s logical nodes %v", before, got.HistoryNodeIds)
 			}
 			for i, batch := range got.HistoryBatches {
@@ -802,7 +830,11 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 					t.Fatalf("cold batch %d changed", i)
 				}
 			}
-			verify("1|6")
+			verify(rows)
+			if lostCommit {
+				t.Logf("lost commit only %s -> %s run=%s three unchanged replays exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
+				return
+			}
 			t.Logf("lost responses %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
 			return
 		}
