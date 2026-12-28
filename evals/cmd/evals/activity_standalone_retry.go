@@ -475,7 +475,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 			if time.Now().Before(due.Add(7 * time.Second)) {
 				return fmt.Errorf("short canceled retry observation")
 			}
-			fmt.Printf("cancel-return=%s->%s->%s persisted=unchanged replay=stable delivery=0\n", initial, restart, initial)
+			fmt.Printf("cancel-return=%s->%s->%s persisted=unchanged replay=stable delivery=0\n", initial, os.Getenv("RETRY_RESTART"), initial)
 		}
 		fmt.Printf("retry %s canceled before %s; both timers fenced through %s\n", run, due, time.Now())
 		return nil

@@ -23,3 +23,5 @@ M2: apply `77427860b` after `ad3e65170` or equivalent. Keep the caller
 manual-only by removing the verification push trigger. Only `cancel_return`
 selects the four cancellation jobs; retain the default cancel/exhaust matrix
 and both timeout round-trip gates. No Rust change was needed.
+
+M2 Actions 52377585645 stopped at harness compilation before eager comparison. The integrated restart helper scopes its owner locally. Both return traces read the explicit RETRY_RESTART matrix value directly. The manual callers already supply it for all four combinations.
