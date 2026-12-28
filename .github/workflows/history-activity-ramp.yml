@@ -1,0 +1,19 @@
+name: History activity pickup after ramp transition
+on:
+  push:
+    branches: [wip/m5-activity-ramp]
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_activity_ramp
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: gofmt -w evals/internal/scenarios/history_activity_ramp.go evals/internal/scenarios/history_activity_routing.go evals/cmd/evals/main.go
+      - run: git diff --exit-code

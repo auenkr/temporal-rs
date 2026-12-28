@@ -466,6 +466,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_heartbeat_dispatch" {
 		selected = []scenarios.Scenario{scenarios.HistoryHeartbeatDispatch}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_ramp" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityRamp}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_routing" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityRouting}
 	}

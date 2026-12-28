@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -52,10 +53,17 @@ func historyActivityRouting(ctx context.Context, env *Env) error {
 		return err
 	}
 	defer mc.Close()
-	for _, mode := range []string{"modern", "legacy", "equal", "ahead", "current"} {
+	modes := []string{"modern", "legacy", "equal", "ahead", "current"}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_ramp" {
+		modes = []string{"ramp-zero", "ramp-half-green", "ramp-half-blue", "ramp-full"}
+	}
+	for _, mode := range modes {
 		if err := activityRoutingRound(ctx, env, ns, mode, hs.NewHistoryServiceClient(conn), matching.NewMatchingServiceClient(mc)); err != nil {
 			return fmt.Errorf("%s: %w", mode, err)
 		}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_ramp" {
+		return nil
 	}
 	for _, mode := range []string{"eager-pinned-rollout", "eager-auto-rollout"} {
 		if err := deploymentEager(ctx, env, mode, nil); err != nil {
@@ -67,12 +75,19 @@ func historyActivityRouting(ctx context.Context, env *Env) error {
 
 func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.HistoryServiceClient, m matching.MatchingServiceClient) error {
 	id := uuid.NewString()
+	ramp := strings.HasPrefix(mode, "ramp-")
+	if ramp {
+		id = activityRampID(mode)
+	}
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: id, WorkflowTaskTimeout: time.Minute}, waitWorkflow)
 	if err != nil {
 		return err
 	}
 	w := resetWorkflow{env: env, namespaceID: ns, id: id, queue: id}
 	q := &tq.TaskQueue{Name: "activity-" + id, Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	if ramp {
+		q.Name = id
+	}
 	attr := &cmd.ScheduleActivityTaskCommandAttributes{
 		ActivityId: "a", ActivityType: &common.ActivityType{Name: "routing"}, TaskQueue: q,
 		StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &common.RetryPolicy{MaximumAttempts: 1},
@@ -98,6 +113,9 @@ func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.H
 		return fmt.Errorf("bad initial state: %v", err)
 	}
 	opts := &deployment.WorkerDeploymentOptions{DeploymentName: "routing", BuildId: "blue", WorkerVersioningMode: enums.WORKER_VERSIONING_MODE_VERSIONED}
+	if mode == "ramp-zero" || mode == "ramp-half-green" {
+		opts.BuildId = "green"
+	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: q, Identity: mode, DeploymentOptions: opts}
 	req := &hs.RecordActivityTaskStartedRequest{
 		NamespaceId: ns, WorkflowExecution: ex, ScheduledEventId: 5, RequestId: uuid.NewString(), Stamp: initial.Stamp, PollRequest: poll, TaskDispatchRevisionNumber: 7,
@@ -126,7 +144,7 @@ func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.H
 		if changed {
 			v := row.info.GetVersioningInfo()
 			target := v.GetVersionTransition().GetDeploymentVersion()
-			if row.version != before.version+1 || row.next != 7 || row.info.WorkflowTaskScheduledEventId != 6 || target.GetDeploymentName() != "routing" || target.GetBuildId() != "blue" || v.GetRevisionNumber() != req.TaskDispatchRevisionNumber {
+			if row.version != before.version+1 || row.next != 7 || row.info.WorkflowTaskScheduledEventId != 6 || target.GetDeploymentName() != "routing" || target.GetBuildId() != opts.BuildId || v.GetRevisionNumber() != req.TaskDispatchRevisionNumber {
 				return fmt.Errorf("transition next=%d version=%d routing=%v", row.next, row.version, v)
 			}
 			before = row
@@ -170,10 +188,26 @@ func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.H
 		now := timestamppb.Now()
 		version := &deployment.WorkerDeploymentVersion{DeploymentName: "routing", BuildId: build}
 		data := &dep.WorkerDeploymentVersionData{RevisionNumber: 7, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now}
+		routing := &deployment.RoutingConfig{RevisionNumber: 7, CurrentDeploymentVersion: version, CurrentVersionChangedTime: now}
+		versions := map[string]*dep.WorkerDeploymentVersionData{build: data}
+		types := []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW}
+		if ramp {
+			routing.RampingDeploymentVersion = &deployment.WorkerDeploymentVersion{DeploymentName: "routing", BuildId: "blue"}
+			routing.RampingVersionChangedTime = now
+			routing.RampingVersionPercentageChangedTime = now
+			routing.RampingVersionPercentage = 50
+			if mode == "ramp-zero" {
+				routing.RampingVersionPercentage = 0
+			} else if mode == "ramp-full" {
+				routing.RampingVersionPercentage = 100
+			}
+			versions["blue"] = &dep.WorkerDeploymentVersionData{RevisionNumber: 7, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, UpdateTime: now}
+			types = append(types, enums.TASK_QUEUE_TYPE_ACTIVITY)
+		}
 		synced, err := m.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
-			NamespaceId: ns, TaskQueue: id, DeploymentName: "routing", TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW},
-			UpdateRoutingConfig: &deployment.RoutingConfig{RevisionNumber: 7, CurrentDeploymentVersion: version, CurrentVersionChangedTime: now},
-			UpsertVersionsData:  map[string]*dep.WorkerDeploymentVersionData{build: data},
+			NamespaceId: ns, TaskQueue: id, DeploymentName: "routing", TaskQueueTypes: types,
+			UpdateRoutingConfig: routing,
+			UpsertVersionsData:  versions,
 		})
 		if err != nil || synced.GetVersion() <= 0 {
 			return fmt.Errorf("workflow queue data: %v", err)
@@ -185,9 +219,12 @@ func activityRoutingRound(ctx context.Context, env *Env, ns, mode string, h hs.H
 			if err := reject(codes.FailedPrecondition, transition, true); err != nil {
 				return err
 			}
-			req.ScheduledDeployment = &deployment.Deployment{SeriesName: "routing", BuildId: "blue"}
+			req.ScheduledDeployment = &deployment.Deployment{SeriesName: "routing", BuildId: opts.BuildId}
 			if err := reject(codes.FailedPrecondition, transition, false); err != nil {
 				return err
+			}
+			if ramp {
+				return finishActivityRamp(ctx, env, run, h, req)
 			}
 			fmt.Printf("activity routing=%s transition=blue revision=%d pending=6 replay=unchanged\n", mode, req.TaskDispatchRevisionNumber)
 			return nil

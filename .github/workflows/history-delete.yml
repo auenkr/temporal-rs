@@ -50,7 +50,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
-      DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing') && 'config/history-eager.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp') && 'config/history-eager.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
     steps:
@@ -65,7 +65,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover'
+        if: inputs.scenario == 'history_activity_ramp' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Gate standalone transfers at Matching
         if: inputs.scenario == 'history_standalone_unsent_swap' || inputs.scenario == 'history_standalone_lost_ack' || inputs.scenario == 'history_standalone_lost_ack_partitions'
