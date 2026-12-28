@@ -36,6 +36,10 @@ func HistoryStandaloneLostAckPartitions(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_lost_ack_partitions")
 }
 
+func HistoryStandaloneLostAckCancel(original string) Scenario {
+	return standaloneReplacement(original, "history_standalone_lost_ack_cancel")
+}
+
 func HistoryStandaloneLostAck(original string) Scenario {
 	return standaloneReplacement(original, "history_standalone_lost_ack")
 }
@@ -99,7 +103,7 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	var partitions []pollProbe
 	partitionCheck := scenario == "history_standalone_lost_ack_partitions"
 	if gated {
-		if err := replaceGated(ctx, env, query, to, scenario == "history_standalone_lost_ack" || partitionCheck); err != nil {
+		if err := replaceGated(ctx, env, query, to, scenario == "history_standalone_lost_ack" || partitionCheck || scenario == "history_standalone_lost_ack_cancel"); err != nil {
 			return err
 		}
 		if partitionCheck {
@@ -134,6 +138,9 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		return fmt.Errorf("scheduled state changed %v -> %v", before, after)
 	}
 	fmt.Printf("%s %s->%s run=%s history=%d->%d scheduled=true\n", scenario, from, to, query.RunId, previous["history"], current["history"])
+	if scenario == "history_standalone_lost_ack_cancel" {
+		return cancelBeforePickup(ctx, api, query)
+	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: env.Namespace, TaskQueue: queue, Identity: "pending-worker"}
 	pollCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	task, err := api.PollActivityTaskQueue(pollCtx, poll)

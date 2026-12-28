@@ -1,0 +1,153 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	tokenpb "go.temporal.io/server/api/token/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+func HistoryStandaloneReuseToken(original string) Scenario {
+	return Scenario{Name: "history_standalone_reuse_token", Once: true, Run: func(ctx context.Context, env *Env) error {
+		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		api := wf.NewWorkflowServiceClient(conn)
+		from := original
+		for _, to := range []string{original, cluster.Go, original} {
+			if err := reuseTokenCase(ctx, env, api, to); err != nil {
+				return fmt.Errorf("reuse token %s -> %s: %w", from, to, err)
+			}
+			from = to
+		}
+		return nil
+	}}
+}
+
+func reuseTokenCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, to string) error {
+	id := "token-reuse-" + uuid.NewString()
+	request := &wf.StartActivityExecutionRequest{
+		Namespace: env.Namespace, ActivityId: id, RequestId: uuid.NewString(), Identity: "reuse-worker", RequestEagerExecution: true,
+		TaskQueue: &tq.TaskQueue{Name: id}, ActivityType: &common.ActivityType{Name: "reuse"}, StartToCloseTimeout: durationpb.New(time.Minute),
+		IdReusePolicy: enums.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE, RetryPolicy: &common.RetryPolicy{MaximumAttempts: 1},
+	}
+	start := func() (*wf.PollActivityTaskQueueResponse, error) {
+		response, err := api.StartActivityExecution(ctx, request)
+		task := response.GetEagerActivityTask()
+		var token tokenpb.Task
+		var ref persistence.ChasmComponentRef
+		if err != nil || !response.GetStarted() || response.GetRunId() == "" || task.GetActivityRunId() != response.GetRunId() || task.GetAttempt() != 1 ||
+			proto.Unmarshal(task.GetTaskToken(), &token) != nil || proto.Unmarshal(token.GetComponentRef(), &ref) != nil ||
+			ref.GetBusinessId() != id || ref.GetRunId() != response.GetRunId() || ref.GetNamespaceId() == "" || token.GetActivityAttemptStamp() != 1 {
+			return nil, fmt.Errorf("start request=%s run=%s ref=%v: %v", request.RequestId, response.GetRunId(), &ref, err)
+		}
+		return task, nil
+	}
+	complete := func(task *wf.PollActivityTaskQueueResponse, value string) error {
+		_, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: env.Namespace, Identity: request.Identity,
+			TaskToken: task.TaskToken, Result: &common.Payloads{Payloads: []*common.Payload{{Data: []byte(value)}}}})
+		return err
+	}
+	verify := func(run, want, result string) error {
+		response, err := api.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: run, IncludeOutcome: true})
+		if err != nil || response.GetInfo().GetRunId() != want || response.GetInfo().GetActivityId() != id || response.GetInfo().GetAttempt() != 1 {
+			return fmt.Errorf("describe run=%s want=%s: %v err=%v", run, want, response, err)
+		}
+		if result == "" {
+			if response.Info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || response.Outcome != nil {
+				return fmt.Errorf("new run not started: %v", response)
+			}
+		} else if response.Info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || !proto.Equal(response.GetOutcome().GetResult(), &common.Payloads{Payloads: []*common.Payload{{Data: []byte(result)}}}) {
+			return fmt.Errorf("wrong closed result for %s: %v", want, response)
+		}
+		return nil
+	}
+	old, err := start()
+	if err != nil {
+		return err
+	}
+	if err := complete(old, "old"); err != nil {
+		return err
+	}
+	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+		return err
+	}
+	if err := eventually(ctx, 15*time.Second, func() error { return verify(old.ActivityRunId, old.ActivityRunId, "old") }); err != nil {
+		return err
+	}
+	before, err := reuseSnapshot(ctx, id, old.ActivityRunId, 1)
+	if err != nil {
+		return err
+	}
+	replay, err := api.StartActivityExecution(ctx, request)
+	if err != nil || replay.GetStarted() || replay.GetRunId() != old.ActivityRunId || replay.GetEagerActivityTask() != nil {
+		return fmt.Errorf("identical closed replay %v: %v", replay, err)
+	}
+	if after, err := reuseSnapshot(ctx, id, old.ActivityRunId, 1); err != nil || after != before {
+		return fmt.Errorf("replay changed old execution or pointer: %v", err)
+	}
+	fmt.Printf("reuse-token old=%s replay-started=false pointer=unchanged\n", old.ActivityRunId)
+	request.RequestId = uuid.NewString()
+	fresh, err := start()
+	if err != nil || fresh.GetActivityRunId() == old.ActivityRunId {
+		return fmt.Errorf("distinct ALLOW_DUPLICATE: %v", err)
+	}
+	for _, result := range []string{"", "new"} {
+		if result != "" {
+			if err := complete(fresh, result); err != nil {
+				return err
+			}
+		}
+		before, err := reuseSnapshot(ctx, id, fresh.ActivityRunId, 2)
+		if err != nil {
+			return err
+		}
+		err = complete(old, "stale")
+		if status.Code(err) != codes.NotFound || status.Convert(err).Message() != "activity not found for ID: "+id {
+			return fmt.Errorf("stale old completion: %v", err)
+		}
+		if after, err := reuseSnapshot(ctx, id, fresh.ActivityRunId, 2); err != nil || after != before {
+			return fmt.Errorf("stale token changed execution or pointer: %v", err)
+		}
+		if err := verify(old.ActivityRunId, old.ActivityRunId, "old"); err != nil {
+			return err
+		}
+		for _, run := range []string{"", fresh.ActivityRunId} {
+			if err := verify(run, fresh.ActivityRunId, result); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("reuse-token old=%s new=%s completed=%t stale=NotFound pointer=unchanged\n", old.ActivityRunId, fresh.ActivityRunId, result != "")
+	}
+	return nil
+}
+
+func reuseSnapshot(ctx context.Context, id, current string, count int) (string, error) {
+	rows, err := executionRows(ctx, "", id, current, `SELECT jsonb_build_object(
+ 'pointer',(SELECT to_jsonb(p) || jsonb_build_object('xmin',p.xmin::text) FROM current_chasm_executions p WHERE business_id=:'wid'),
+ 'runs',(SELECT jsonb_agg(to_jsonb(e) ORDER BY run_id) FROM executions e WHERE workflow_id=:'wid'),
+ 'nodes',(SELECT jsonb_agg(to_jsonb(n) ORDER BY run_id,chasm_path) FROM chasm_node_maps n WHERE workflow_id=:'wid'))
+ WHERE (SELECT run_id FROM current_chasm_executions WHERE business_id=:'wid')=uuid_send(:'rid'::uuid)
+ AND (SELECT count(*) FROM executions WHERE workflow_id=:'wid')=`+fmt.Sprint(count)+`;`)
+	if err != nil || rows == "" {
+		return "", fmt.Errorf("expected current=%s runs=%d: %v", current, count, err)
+	}
+	return rows, nil
+}

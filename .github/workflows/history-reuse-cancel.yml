@@ -1,0 +1,17 @@
+name: Standalone local reuse and lost acknowledgement
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/m2-reuse-cancel]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-reuse-cancel.yml', '.github/workflows/history-delete.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [history_standalone_reuse_token, history_standalone_lost_ack_cancel, history_standalone_lost_ack_partitions]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: ${{ matrix.scenario }}

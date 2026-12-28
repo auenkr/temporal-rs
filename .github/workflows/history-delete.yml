@@ -68,7 +68,7 @@ jobs:
         if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Gate standalone transfers at Matching
-        if: inputs.scenario == 'history_standalone_unsent_swap' || inputs.scenario == 'history_standalone_lost_ack' || inputs.scenario == 'history_standalone_lost_ack_partitions'
+        if: inputs.scenario == 'history_standalone_unsent_swap' || inputs.scenario == 'history_standalone_lost_ack' || inputs.scenario == 'history_standalone_lost_ack_partitions' || inputs.scenario == 'history_standalone_lost_ack_cancel'
         run: |
           set -euo pipefail
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
@@ -79,7 +79,7 @@ jobs:
               go/service/matching/handler.go > "$RUNNER_TEMP/unsent-handler.go"
           test "$(grep -c 'rejectUnsent(request)' "$RUNNER_TEMP/unsent-handler.go")" = 1
           cat evals/scripts/unsent-matching.go.inc >> "$RUNNER_TEMP/unsent-handler.go"
-          if [[ "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions ]]; then
+          if [[ "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ]]; then
             sed -i -e '/if err := rejectUnsent(request)/d' -e 's/h.engine.AddActivityTask(ctx, request)/h.addWithLostAck(ctx, request)/' "$RUNNER_TEMP/unsent-handler.go"
             test "$(grep -c 'h.addWithLostAck(ctx, request)' "$RUNNER_TEMP/unsent-handler.go")" = 1
             cat evals/scripts/lost-ack-matching.go.inc >> "$RUNNER_TEMP/unsent-handler.go"
@@ -128,7 +128,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions ]]; then
+          if [[ "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ]]; then
             go build -overlay "$RUNNER_TEMP/unsent.json" -o "$GO_SERVER" ./cmd/server
           elif [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
             go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
