@@ -494,6 +494,11 @@ func promotedHeartbeatRetry(ctx context.Context, former *restoreCluster, db *wor
 		if rows, err := standaloneRows(ctx, "global_"+former.name, run); err != nil || rows != replica {
 			return fmt.Errorf("reverse replica changed during duplicate observation: %v", err)
 		}
+		if os.Getenv("FAILBACK_RUST_PAIR") == "true" {
+			if err := verifyHeartbeatPair(former, db.restoreCluster); err != nil {
+				return err
+			}
+		}
 		fmt.Printf("reverse heartbeat stable run=%s both databases unchanged for 12s\n", run)
 	}
 	if limit {
@@ -585,7 +590,20 @@ func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query 
 	return replica, err
 }
 
-// The namespace has moved to the pinned Go sender. Only restart the old
+func verifyHeartbeatPair(former, sender *restoreCluster) error {
+	for _, cell := range []*restoreCluster{former, sender} {
+		if _, err := verifiedExecutable(cell.peers[0].Process.Pid, "rust"); err != nil {
+			return err
+		}
+		if _, err := verifiedExecutable(cell.peers[1].Process.Pid, "go"); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Rust History pair sender=%d receiver=%d Go peer groups=%d,%d\n", sender.peers[0].Process.Pid, former.peers[0].Process.Pid, sender.peers[1].Process.Pid, former.peers[1].Process.Pid)
+	return nil
+}
+
+// The namespace has moved to the promoted sender. Only restart the old
 // owner's History, leaving both databases and every other process in place.
 func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluster, impl string, query *wf.DescribeActivityExecutionRequest, details *common.Payloads, recorded, original time.Time) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || (impl != "go" && impl != "rust") || len(former.peers) != 2 || len(sender.peers) != 2 {
@@ -595,7 +613,11 @@ func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluste
 	if _, err := verifiedExecutable(old.Process.Pid, "go"); err != nil {
 		return err
 	}
-	if _, err := verifiedExecutable(sender.peers[0].Process.Pid, "go"); err != nil {
+	source := "go"
+	if os.Getenv("FAILBACK_RUST_PAIR") == "true" {
+		source = "rust"
+	}
+	if _, err := verifiedExecutable(sender.peers[0].Process.Pid, source); err != nil {
 		return err
 	}
 	run := uuid.MustParse(query.RunId)
@@ -643,6 +665,9 @@ func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluste
 	if after, err := timers(); err != nil || after != pending {
 		return fmt.Errorf("receiver restart changed physical timer rows: %v", err)
 	}
-	fmt.Printf("reverse receiver=%s pid=%d->%d sender=go pid=%d run=%s checkpoint=2 rows and timers unchanged\n", impl, old.Process.Pid, next.Process.Pid, sender.peers[0].Process.Pid, run)
+	fmt.Printf("reverse receiver=%s pid=%d->%d sender=%s pid=%d run=%s checkpoint=2 rows and timers unchanged\n", impl, old.Process.Pid, next.Process.Pid, source, sender.peers[0].Process.Pid, run)
+	if source == "rust" {
+		return verifyHeartbeatPair(former, sender)
+	}
 	return nil
 }
