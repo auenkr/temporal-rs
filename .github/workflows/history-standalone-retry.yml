@@ -41,6 +41,9 @@ on:
       non_eager_heartbeat:
         type: boolean
         default: false
+      timeout_cancel:
+        type: boolean
+        default: false
       timeout_retries:
         type: boolean
         default: false
@@ -100,6 +103,7 @@ jobs:
       WORKER_DELAY: ${{ inputs.worker_delay }}
       WORKER_BUDGET: ${{ inputs.worker_budget }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
+      TIMEOUT_CANCEL: ${{ inputs.timeout_cancel }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -201,7 +205,13 @@ jobs:
             exhaust) grep -Eq '^retry [0-9a-f-]+ started=.* stamp=2 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace ;;
             *) exit 1 ;;
           esac
-      - if: inputs.timeout_retries && !inputs.timeout_budget && !inputs.retry_success && !inputs.retry_failure && !inputs.worker_budget
+      - if: inputs.timeout_cancel
+        run: |
+          test "$TIMEOUT_TAKEOVER:$TIMEOUT_BUDGET" = true:false
+          test "$(grep -Fxc "timeout-cancel=$TIMEOUT_KIND attempt=2 replay=stable stale=NotFound redelivery=0" results/retry.trace)" = 1
+          test "$(grep -c '^timeout-cancel=' results/retry.trace)" = 1
+          ! grep -Eq '^timeout-(retry|budget)=' results/retry.trace
+      - if: inputs.timeout_retries && !inputs.timeout_budget && !inputs.timeout_cancel && !inputs.retry_success && !inputs.retry_failure && !inputs.worker_budget
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1

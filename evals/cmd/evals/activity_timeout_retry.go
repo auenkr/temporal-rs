@@ -14,6 +14,7 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	tokens "go.temporal.io/server/api/token/v1"
 	activity "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common/payload"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -199,6 +200,73 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		if err != nil || before != after {
 			return fmt.Errorf("late completion changed persisted state: %v", err)
 		}
+		return nil
+	}
+	if os.Getenv("TIMEOUT_CANCEL") == "true" {
+		if owner == "" {
+			return fmt.Errorf("timeout cancellation requires takeover")
+		}
+		request := &wf.RequestCancelActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, Identity: "operator", RequestId: uuid.NewString(), Reason: "stop <timeout> & wait"}
+		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil || !time.Now().Before(due) {
+			return fmt.Errorf("cancel before %s: %v", due, err)
+		}
+		closed, err := client.DescribeActivityExecution(ctx, desc)
+		if err != nil || closed.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED {
+			return fmt.Errorf("initial cancellation %v: %v", closed, err)
+		}
+		if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil {
+			return fmt.Errorf("cancel replay: %w", err)
+		}
+		rows, err := standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		check := func() error {
+			resp, err := client.DescribeActivityExecution(ctx, desc)
+			info := resp.GetInfo()
+			result := resp.GetOutcome().GetFailure()
+			canceled := result.GetCanceledFailureInfo()
+			want := &common.Payloads{Payloads: []*common.Payload{payload.EncodeString(request.Reason)}}
+			if err != nil || info.GetRunId() != desc.RunId || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || info.GetAttempt() != 2 || info.GetCloseTime() == nil || !info.GetCloseTime().AsTime().Before(due) || info.GetCanceledReason() != request.Reason || !proto.Equal(info.GetLastFailure(), prior) || result.GetMessage() != "Activity canceled" || canceled.GetIdentity() != request.Identity || !proto.Equal(canceled.GetDetails(), want) {
+				return fmt.Errorf("timeout cancellation %v: %v", resp, err)
+			}
+			if !proto.Equal(info.GetCloseTime(), closed.GetInfo().GetCloseTime()) || !proto.Equal(resp.GetOutcome(), closed.GetOutcome()) {
+				return fmt.Errorf("cancellation changed after replay: %v", resp)
+			}
+			after, err := standaloneRows(ctx, "global_active", run)
+			if err != nil || after != rows {
+				return fmt.Errorf("post-replay rows changed: %v", err)
+			}
+			return nil
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		if err := stale(first.TaskToken); err != nil {
+			return err
+		}
+		if !time.Now().Before(due) {
+			return fmt.Errorf("missed timeout retry window")
+		}
+		until := due.Add(7 * time.Second)
+		quiet, stop := context.WithTimeout(ctx, time.Until(until)+25*time.Second)
+		defer stop()
+		timer := time.AfterFunc(time.Until(until), stop)
+		defer timer.Stop()
+		poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity}
+		for quiet.Err() == nil {
+			extra, err := client.PollActivityTaskQueue(quiet, poll)
+			if len(extra.GetTaskToken()) != 0 || (err != nil && !(quiet.Err() == context.Canceled && status.Code(err) == codes.Canceled)) {
+				return fmt.Errorf("canceled retry attempt=%d poll error=%v", extra.GetAttempt(), err)
+			}
+		}
+		if ctx.Err() != nil || quiet.Err() != context.Canceled || time.Now().Before(until) {
+			return fmt.Errorf("timeout cancellation observation interrupted")
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		fmt.Printf("timeout-cancel=%s attempt=2 replay=stable stale=NotFound redelivery=0\n", kind)
 		return nil
 	}
 	if err := stale(first.TaskToken); err != nil {
