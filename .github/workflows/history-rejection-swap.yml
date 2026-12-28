@@ -1,0 +1,12 @@
+name: History rejection contracts across owner replacement
+on:
+  push:
+    branches: [t3/history-rejection-swap]
+    paths: ['evals/**', '.github/workflows/history-rejection-swap.yml', '.github/workflows/history-delete.yml']
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_rejection_swap

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,9 +19,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
 var HistoryRejectionEffects = Scenario{Name: "history_rejection_effects", Once: true, Run: historyRejectionEffects}
+var HistoryRejectionSwap = Scenario{Name: "history_rejection_swap", Once: true, Run: historyRejectionEffects}
 
 func historyRejectionEffects(ctx context.Context, env *Env) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
@@ -55,17 +59,7 @@ func historyRejectionEffects(ctx context.Context, env *Env) error {
 		return err
 	}
 	ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
-	conn, err := historyConn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	history := historyservice.NewHistoryServiceClient(conn)
 	describe := &historyservice.DescribeMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()}}
-	before, err := history.DescribeMutableState(ctx, describe)
-	if err != nil || before.GetDatabaseMutableState() == nil {
-		return fmt.Errorf("missing control state: %v", err)
-	}
 	const snapshot = `WITH roots AS (SELECT xmin::text AS version, * FROM executions WHERE namespace_id=decode(replace(:'wid','-',''),'hex'))
 SELECT jsonb_build_array(
  (SELECT jsonb_agg(to_jsonb(root) ORDER BY workflow_id,run_id) FROM roots root),
@@ -77,6 +71,69 @@ SELECT jsonb_build_array(
 	if err != nil || stored == "" {
 		return fmt.Errorf("missing namespace snapshot: %v", err)
 	}
+	verify := func() error {
+		if current, err := chainSQL(ctx, ns, snapshot); err != nil || current != stored {
+			return fmt.Errorf("changed namespace snapshot: %v", err)
+		}
+		if current, err := observe(); err != nil || current != baseline {
+			return fmt.Errorf("queue/visibility baseline=%q current=%q: %v", baseline, current, err)
+		}
+		return nil
+	}
+	initial := os.Getenv("HISTORY_IMPL")
+	owners := []string{initial}
+	if os.Getenv("EVALS_SCENARIO") == "history_rejection_swap" {
+		owners = append(owners, cluster.Go, initial)
+	}
+	for phase, owner := range owners {
+		if phase > 0 {
+			previous := env.Cluster.PIDs()
+			if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
+				return err
+			}
+			current := env.Cluster.PIDs()
+			for _, peer := range []string{"frontend", "matching", "worker"} {
+				if previous[peer] <= 0 || previous[peer] != current[peer] {
+					return fmt.Errorf("changed peer %s", peer)
+				}
+			}
+			if previous["history"] == current["history"] {
+				return fmt.Errorf("History PID unchanged")
+			}
+		}
+		if len(owners) > 1 {
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", env.Cluster.PIDs()["history"]))
+			if err != nil {
+				return err
+			}
+			expected, err := os.Stat(os.Getenv(strings.ToUpper(owner) + "_SERVER"))
+			if err != nil || !os.SameFile(actual, expected) {
+				return fmt.Errorf("wrong History executable for %s: %v", owner, err)
+			}
+		}
+		if err := rejectionPhase(ctx, describe, verify); err != nil {
+			return fmt.Errorf("phase %d owner %s: %w", phase, owner, err)
+		}
+		fmt.Printf("rejection phase=%d owner=%s cases=6\n", phase, owner)
+	}
+	return nil
+}
+
+func rejectionPhase(ctx context.Context, describe *historyservice.DescribeMutableStateRequest, verify func() error) error {
+	ns, id := describe.NamespaceId, describe.Execution.WorkflowId
+	conn, err := historyConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	history := historyservice.NewHistoryServiceClient(conn)
+	before, err := history.DescribeMutableState(ctx, describe)
+	if err != nil || before.GetDatabaseMutableState() == nil || before.GetDatabaseMutableState().GetExecutionState().GetRunId() != describe.Execution.RunId {
+		return fmt.Errorf("missing control run: %v", err)
+	}
+	if err := verify(); err != nil {
+		return fmt.Errorf("before rejection: %w", err)
+	}
 	check := func(label, want string, nilReply bool, callErr error) error {
 		if !nilReply || callErr == nil || !proto.Equal(status.Convert(callErr).Proto(), status.New(codes.Unknown, want).Proto()) {
 			return fmt.Errorf("%s nilReply=%t status=%v details=%d", label, nilReply, callErr, len(status.Convert(callErr).Proto().GetDetails()))
@@ -85,11 +142,8 @@ SELECT jsonb_build_array(
 		if err != nil || !proto.Equal(before.GetDatabaseMutableState(), after.GetDatabaseMutableState()) {
 			return fmt.Errorf("%s changed persisted mutable state: %v", label, err)
 		}
-		if current, err := chainSQL(ctx, ns, snapshot); err != nil || current != stored {
-			return fmt.Errorf("%s changed namespace snapshot: %v", label, err)
-		}
-		if current, err := observe(); err != nil || current != baseline {
-			return fmt.Errorf("%s queue/visibility baseline=%q current=%q: %v", label, baseline, current, err)
+		if err := verify(); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
 		}
 		fmt.Printf("rejection effects %s queues=unchanged visibility=unchanged\n", label)
 		fmt.Printf("rejection %s Unknown details=0 nilReply=true mutable=unchanged sql=unchanged\n", label)
@@ -112,8 +166,8 @@ SELECT jsonb_build_array(
 	}
 	ref := &persistencepb.StateMachineRef{Path: []*persistencepb.StateMachineKey{{Type: "nexusoperations.Operation", Id: "1"}}}
 	for _, request := range []*historyservice.InvokeStateMachineMethodRequest{
-		{NamespaceId: ns, WorkflowId: id, RunId: run.GetRunID(), MethodName: "Complete", Ref: ref, Input: []byte{0xff}},
-		{NamespaceId: ns, WorkflowId: id, RunId: run.GetRunID()},
+		{NamespaceId: ns, WorkflowId: id, RunId: describe.Execution.RunId, MethodName: "Complete", Ref: ref, Input: []byte{0xff}},
+		{NamespaceId: ns, WorkflowId: id, RunId: describe.Execution.RunId},
 		{NamespaceId: ns, WorkflowId: id + "-missing", MethodName: "missing.method"},
 	} {
 		result, err := history.InvokeStateMachineMethod(ctx, request)
@@ -126,8 +180,8 @@ SELECT jsonb_build_array(
 		return ctx.Err()
 	case <-time.After(2 * time.Second):
 	}
-	if current, err := observe(); err != nil || current != baseline {
-		return fmt.Errorf("delayed queue/visibility baseline=%q current=%q: %v", baseline, current, err)
+	if err := verify(); err != nil {
+		return fmt.Errorf("delayed check: %w", err)
 	}
 	fmt.Println("rejection effects seed=observed delayed=unchanged")
 	return nil
