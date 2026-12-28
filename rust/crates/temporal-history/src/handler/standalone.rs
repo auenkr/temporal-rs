@@ -181,5 +181,4 @@ macro_rules! activity_service {
         }
     };
 }
-activity_service! {
-}
+activity_service! {}

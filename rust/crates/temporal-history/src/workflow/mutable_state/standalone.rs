@@ -939,9 +939,11 @@ impl MutableState {
                 outcome.variant = Some(Variant::Failed(Failed {
                     failure: Some(Failure {
                         message: req.reason,
-                        failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
-                            identity: req.identity,
-                        })),
+                        failure_info: Some(FailureInfo::TerminatedFailureInfo(
+                            TerminatedFailureInfo {
+                                identity: req.identity,
+                            },
+                        )),
                         ..Default::default()
                     }),
                 }));

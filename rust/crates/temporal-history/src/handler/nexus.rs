@@ -6,12 +6,11 @@ use temporal_proto::temporal::server::api::historyservice::v1::complete_nexus_op
 use super::*;
 use crate::engine::machines::{NexusCompletion, Unsuccessful};
 use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::{
-    DeleteNexusOperationRequest, DeleteNexusOperationResponse,
-    TerminateNexusOperationRequest, TerminateNexusOperationResponse,
-    DescribeNexusOperationRequest, DescribeNexusOperationResponse, PollNexusOperationRequest,
-    PollNexusOperationResponse, RequestCancelNexusOperationRequest,
-    RequestCancelNexusOperationResponse, StartNexusOperationRequest, StartNexusOperationResponse,
-    nexus_operation_service_server::NexusOperationService,
+    DeleteNexusOperationRequest, DeleteNexusOperationResponse, DescribeNexusOperationRequest,
+    DescribeNexusOperationResponse, PollNexusOperationRequest, PollNexusOperationResponse,
+    RequestCancelNexusOperationRequest, RequestCancelNexusOperationResponse,
+    StartNexusOperationRequest, StartNexusOperationResponse, TerminateNexusOperationRequest,
+    TerminateNexusOperationResponse, nexus_operation_service_server::NexusOperationService,
 };
 
 #[tonic::async_trait]

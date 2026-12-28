@@ -1,0 +1,15 @@
+name: M2 combined close comparisons
+on:
+  push:
+    branches: [wip/m2-seven-routes]
+permissions:
+  contents: read
+jobs:
+  activity:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_reuse_terminated
+  nexus:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_operation_close
