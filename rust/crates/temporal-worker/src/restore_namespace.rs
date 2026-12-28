@@ -12,22 +12,22 @@ pub const STATS_MEMO: &str = "RestoreStats";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
-struct Job {
+pub struct Job {
     #[serde(rename = "NamespaceID")]
-    namespace_id: String,
+    pub namespace_id: String,
     #[serde(rename = "RestoreID")]
-    restore_id: String,
-    restore_version: i64,
+    pub restore_id: String,
+    pub restore_version: i64,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
-struct Stats {
-    total_estimate: i64,
-    processed_count: i64,
-    skipped_count: i64,
+pub struct Stats {
+    pub total_estimate: i64,
+    pub processed_count: i64,
+    pub skipped_count: i64,
     // Preserve the refresh host's original RFC3339 offset and fractional precision.
-    refresh_start_time: String,
+    pub refresh_start_time: String,
 }
 
 fn retry(initial: i64, coefficient: f64, maximum: i64) -> RetryPolicy {
@@ -67,5 +67,35 @@ pub fn register_workflow(registry: &mut Registry) {
             .get()
             .await?;
         Ok(Some(value::single(stats)))
+    });
+}
+
+/// Both handlers must be available on every worker polling the restore queue.
+#[async_trait::async_trait]
+pub trait RestoreActivities: Send + Sync {
+    async fn refresh(&self, ctx: temporal_workflow::ActivityContext, job: Job) -> Result<Stats, Error>;
+    async fn complete(&self, ctx: temporal_workflow::ActivityContext, job: Job) -> Result<(), Error>;
+}
+
+pub(crate) fn register(registry: &mut Registry, activities: std::sync::Arc<dyn RestoreActivities>) {
+    register_workflow(registry);
+    let refresh = activities.clone();
+    registry.activity(REFRESH, move |ctx, input| {
+        let refresh = refresh.clone();
+        async move {
+            let job = value::from_json(value::first(input.as_ref()))
+                .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+            let stats = refresh.refresh(ctx, job).await?;
+            Ok(Some(value::single(value::json(&stats))))
+        }
+    });
+    registry.activity(COMPLETE, move |ctx, input| {
+        let activities = activities.clone();
+        async move {
+            let job = value::from_json(value::first(input.as_ref()))
+                .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+            activities.complete(ctx, job).await?;
+            Ok(None)
+        }
     });
 }

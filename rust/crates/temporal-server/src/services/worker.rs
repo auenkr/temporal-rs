@@ -74,13 +74,25 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    build_with_restore(shared, None).await
+}
+
+/// Explicit dependency injection only. Normal startup never enables restore.
+#[cfg(feature = "worker-batch")]
+pub async fn build_with_restore(
+    shared: &Shared,
+    restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>,
+) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
     let mut managers = Vec::new();
+    if restore.is_some() && !is_set(GLOBAL_NAMESPACE) {
+        return Err("restore requires an isolated global worker".into());
+    }
     if is_set(GLOBAL_NAMESPACE) {
         if std::env::var_os(BATCH_NAMESPACE) == std::env::var_os(GLOBAL_NAMESPACE) {
             return Err("global eval and batch workers require distinct namespaces".into());
         }
-        managers.push(build_global(shared).await?);
+        managers.push(build_global(shared, restore).await?);
     }
     if is_set(BATCH_NAMESPACE) {
         managers.push(build_batch(shared)?);
@@ -128,7 +140,7 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
 
 /// Dedicated eval queues share the namespace manager's ownership and drain logic.
 #[cfg(feature = "worker-batch")]
-async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
+async fn build_global(shared: &Shared, restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>) -> Result<NamespaceManager, String> {
     let namespace = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     let clients = shared.clients.clone();
     let dlq = temporal_worker::dlq::Dlq {
@@ -153,6 +165,10 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         .persistence
         .metadata_manager()
         .map_err(|e| e.to_string())?;
+    let global = match restore {
+        Some(activities) => global.with_restore(activities)?,
+        None => global,
+    };
     let global = global.with_deletion_metadata(metadata, shared.cluster.current_cluster_name());
     let global = if scanner_target::enabled(
         &shared.config.persistence,

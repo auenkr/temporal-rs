@@ -42,6 +42,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    restore: Option<Arc<dyn crate::restore_namespace::RestoreActivities>>,
     deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
@@ -71,10 +72,20 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            restore: None,
             deletion: None,
             scanner: None,
             history_scan: None,
         })
+    }
+
+    /// Never attach a restore implementation to an ordinary global worker.
+    pub fn with_restore(mut self, activities: Arc<dyn crate::restore_namespace::RestoreActivities>) -> Result<Self, String> {
+        if !self.namespace.strip_prefix("evals-restore-").is_some_and(|id| !id.is_empty()) {
+            return Err("restore requires a dedicated evals-restore- namespace".into());
+        }
+        self.restore = Some(activities);
+        Ok(self)
     }
 
     pub fn with_deletion_metadata(
@@ -110,6 +121,9 @@ impl Global {
 
     fn queues(&self, parent_enabled: bool) -> Vec<(&'static str, Registry)> {
         let mut default = Registry::new();
+        if let Some(activities) = &self.restore {
+            crate::restore_namespace::register(&mut default, activities.clone());
+        }
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
         if let Some(activities) = &self.deletion {
