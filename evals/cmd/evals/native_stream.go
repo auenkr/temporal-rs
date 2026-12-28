@@ -146,8 +146,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}); err != nil {
 		return err
 	}
+	var trace map[string]any
 	if capture {
-		trace := map[string]any{
+		trace = map[string]any{
 			"method": history.HistoryService_StreamWorkflowReplicationMessages_FullMethodName,
 			"peer":   address,
 		}
@@ -166,10 +167,6 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err := streamProof(ctx, "after", active, standby, trace); err != nil {
 			return err
 		}
-		mode := os.Getenv("RESTORE_RUST_PEERS")
-		if mode != "receiver" && mode != "history" {
-			return nil
-		}
 	} else if !defaults {
 		return nil
 	}
@@ -184,16 +181,18 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	cold := map[string]any{}
+	var restored, terminated proto.Message
 	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
 			return fmt.Errorf("post-ack standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)
-		if err != nil || owner <= current || ack < durable {
+		if err != nil || owner <= current || (capture && owner <= ackEpoch) || ack < durable {
 			return fmt.Errorf("post-ack epoch=%d next=%d expected at least %d: %v", owner, ack, durable, err)
 		}
 		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
+		restored = got
 		cold["epoch"], cold["checkpoint"], cold["events"] = owner, ack, len(got.Events)
 		return nil
 	}); err != nil {
@@ -211,12 +210,26 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
+		terminated = got
 		cold["closedEvents"] = len(got.Events)
 		return nil
 	}); err != nil || defaults {
 		return err
 	}
-	return streamProof(ctx, "cold", active, standby, cold)
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "receiver" || mode == "history" {
+		return streamProof(ctx, "cold", active, standby, cold)
+	}
+	trace["restart_epoch"], trace["restart_next"] = cold["epoch"], cold["checkpoint"]
+	trace["closed_events"] = len(closed.Events)
+	for key, message := range map[string]proto.Message{"restored": restored, "closed": closed, "terminated": terminated} {
+		data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(message)
+		if err != nil {
+			return err
+		}
+		trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	return streamProof(ctx, "restart", active, standby, trace)
 }
 
 func streamProof(ctx context.Context, phase string, active, standby *restoreCluster, trace map[string]any) error {

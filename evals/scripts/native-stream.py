@@ -65,10 +65,15 @@ def capture(phase):
     if phase == 'before':
         before.write_text(json.dumps(active))
         return
-    require(phase in ('after', 'cold') and json.loads(before.read_text()) == active, active)
+    require(phase in ('after', 'cold', 'restart') and json.loads(before.read_text()) == active, active)
     standby = listener(sys.argv[3], 8234, modes[mode][1])
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
+    if phase == 'after' and modes[mode][1] == 'go':
+        (folder / 'ack.json').write_text(json.dumps(trace, indent=2))
+        return
+    if phase == 'restart':
+        trace['ack_standby'] = json.loads((folder / 'ack.json').read_text())['standby']
     path = 'cold.json' if phase == 'cold' else 'trace.json'
     (folder / path).write_text(json.dumps(trace, indent=2))
 
@@ -107,6 +112,19 @@ def pair(receiver):
             for key in ('pid', 'inode'):
                 require(cold['standby'][key] != trace['standby'][key], cold)
             trace['cold'] = cold
+        else:
+            prior = json.loads((folder / 'ack.json').read_text())
+            require(prior['standby'] == trace['ack_standby'] and all(
+                prior[key] == trace[key] for key in ('identity', 'mode', 'active', 'method', 'peer', 'reader',
+                                                     'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
+                                                     'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), trace)
+            old, new = prior['standby'], trace['standby']
+            require(all(old[key] == new[key] for key in ('port', 'binary', 'services')) and
+                    all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
+            require(trace['restart_epoch'] > final and trace['restart_next'] >= ack, trace)
+            require(trace['restored'] == trace['source'] and trace['closed_events'] == 3 and
+                    re.fullmatch('[0-9a-f]{64}', trace['closed']) and trace['closed'] != trace['source'] and
+                    trace['closed'] == trace['terminated'], trace)
         reports[implementation] = trace
     require(set(reports) == {'go', 'rust'}, reports)
     Path('stream-evidence.json').write_text(json.dumps(reports, indent=2))
