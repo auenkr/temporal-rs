@@ -122,15 +122,19 @@ func familyNoProgress(t *testing.T, f *failure.Failure, nonRetryable bool) {
 	require.JSONEq(t, "1", string(app.Details.Payloads[0].Data))
 }
 
-func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) {
+func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.WorkflowRun) []*history.HistoryEvent {
 	t.Helper()
 	// WorkflowRun.Get would follow retries. Inspect the first close during backoff.
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
 	require.True(t, it.HasNext())
 	closeEvent, err := it.Next()
 	require.NoError(t, err)
-	failed := closeEvent.GetWorkflowExecutionFailedEventAttributes()
-	require.NotNil(t, failed)
+	// Go History's FixFollowEvents can rewrite close-only responses.
+	firstRun := familyEvents(t, ctx, c, run)
+	last := firstRun[len(firstRun)-1]
+	t.Logf("close-only=%s persisted=%s", closeEvent.EventType, last.EventType)
+	failed := last.GetWorkflowExecutionFailedEventAttributes()
+	require.NotNil(t, failed, "unexpected close %v", last)
 	require.Equal(t, enums.RETRY_STATE_IN_PROGRESS, failed.RetryState)
 	familyNoProgress(t, failed.Failure, false)
 	require.NotEmpty(t, failed.NewExecutionRunId)
@@ -144,6 +148,7 @@ func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.
 	require.Equal(t, run.GetRunID(), start.ContinuedExecutionRunId)
 	require.Equal(t, run.GetRunID(), start.FirstExecutionRunId)
 	require.Equal(t, time.Minute, start.FirstWorkflowTaskBackoff.AsDuration())
+	return firstRun
 }
 
 func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, blocked bool) {
@@ -273,14 +278,15 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	require.Equal(t, map[string]string{"DeletedNamespaceID": "abcde123", "DeletedNamespace": familyTombstone}, parentResult)
 	reclaim := familyChild(t, ctx, cli, parent, familyEvents(t, ctx, cli, parent), familyReclaim, false)
 	blocked := os.Getenv("FAMILY_BLOCKED") == "1"
+	var events []*history.HistoryEvent
 	if blocked {
-		familyRetry(t, ctx, cli, reclaim)
+		events = familyRetry(t, ctx, cli, reclaim)
 	} else {
 		var outcome map[string]any
 		require.NoError(t, reclaim.Get(ctx, &outcome))
 		require.Equal(t, map[string]any{"DeleteSuccessCount": float64(4), "DeleteErrorCount": float64(1), "NamespaceDeleted": true}, outcome)
+		events = familyEvents(t, ctx, cli, reclaim)
 	}
-	events := familyEvents(t, ctx, cli, reclaim)
 	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity", blocked)
 	executions := familyChild(t, ctx, cli, reclaim, events, familyExecutions, true)
 	var counts map[string]int
