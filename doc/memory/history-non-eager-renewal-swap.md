@@ -49,3 +49,18 @@ and deadline, inherited checkpoint one at replacement pickup and a
 distinct second checkpoint on terminal timeout with a clean prior cause.
 Stale tokens returned NotFound and no duplicate was observed. The M2
 runtime was unchanged. This comparison excludes promotion and reset.
+
+## Successful second pickup across backoff restart
+
+`t3/history-non-eager-success` from `c77531277` reuses the preceding controls
+and replacement heartbeat with `retry_success: true`. Actions `52160590098`
+passed 4/4 at `f69573fca2a7e03d444715afd1daece6d2775656`: Go→Go `161292344855`,
+Go→Rust `161292344926`, Rust→Go `161292344615`, Rust→Rust `161292344896`.
+No additional Rust change. Attempt two completes before its renewed six-second
+deadline. Immediately and after expiry, Describe must report Completed, attempt
+two, the exact result, checkpoint two with its original recorded time, and
+the prior timeout as LastFailure. Poll through the deadline plus five seconds;
+neither token can complete again (NotFound), and the CHASM rows stay identical.
+Final mixed observations were 5.22s after due for Go→Rust and 5.16s for Rust→Go.
+This checks visible effects, not whether a physical timer callback ran or was
+removed. The History restart is during backoff, not after completion.

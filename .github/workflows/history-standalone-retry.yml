@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      retry_success:
+        type: boolean
+        default: false
       schedule_to_start:
         type: boolean
         default: false
@@ -70,6 +73,7 @@ jobs:
       RENEWAL_SWAP: ${{ inputs.renewal_swap }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
       TIMEOUT_RESTART: ${{ inputs.non_eager_heartbeat && inputs.timeout_takeover && matrix.restart || 'opposite' }}
+      RETRY_SUCCESS: ${{ inputs.retry_success }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -141,7 +145,7 @@ jobs:
             exhaust) grep -Eq '^retry [0-9a-f-]+ started=.* stamp=2 exhausted; stale tokens and duplicate poll fenced$' results/retry.trace ;;
             *) exit 1 ;;
           esac
-      - if: inputs.timeout_retries && !inputs.timeout_budget
+      - if: inputs.timeout_retries && !inputs.timeout_budget && !inputs.retry_success
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
@@ -151,7 +155,11 @@ jobs:
           if test "$from" = go; then to=history; else to=go; fi
           if test "$TIMEOUT_RESTART" != opposite; then
             to=$TIMEOUT_RESTART
-            test "$(grep -Fxc 'non-eager backoff checkpoint=2 prior=clean terminal=renewed' results/retry.trace)" = 1
+            if test "$RETRY_SUCCESS" = true; then
+              test "$(grep -Fxc 'non-eager backoff checkpoint=2 result=preserved stale=NotFound duplicate=0' results/retry.trace)" = 1
+            else
+              test "$(grep -Fxc 'non-eager backoff checkpoint=2 prior=clean terminal=renewed' results/retry.trace)" = 1
+            fi
           fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
