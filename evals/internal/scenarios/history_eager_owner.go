@@ -28,6 +28,12 @@ import (
 
 func HistoryEagerOwner(initial, name string) Scenario {
 	return Scenario{Name: name, Run: func(ctx context.Context, env *Env) error {
+		if os.Getenv("EAGER_RUST_RESTART_ONLY") == "true" {
+			if initial != cluster.Rust {
+				return fmt.Errorf("Rust restart requires an initial Rust History owner")
+			}
+			return eagerOwnerSwap(ctx, env, cluster.Rust, cluster.Rust, name)
+		}
 		if err := eagerOwnerSwap(ctx, env, initial, cluster.Go, name); err != nil {
 			return err
 		}

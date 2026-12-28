@@ -12,6 +12,9 @@ on:
       matching_drain:
         type: string
         default: ''
+      eager_rust_restart_only:
+        type: boolean
+        default: false
       heartbeat_update_boundary:
         type: boolean
         default: false
@@ -53,6 +56,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
+      EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
       DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -160,8 +164,16 @@ jobs:
           for name in ${tests//|/ }; do
             grep -E "^--- PASS: $name " ../results/go-metrics.trace
           done
+      - name: Validate isolated Rust restart selector
+        if: inputs.eager_rust_restart_only
+        run: |
+          test "$RETEST" != true
+          case "$EVALS_SCENARIO" in
+            history_eager_owner|history_eager_heartbeat_cancel|history_eager_heartbeat_retry) ;;
+            *) exit 1 ;;
+          esac
       - name: Go History
-        if: env.RETEST != 'true'
+        if: env.RETEST != 'true' && !inputs.eager_rust_restart_only
         working-directory: evals
         env:
           HISTORY_IMPL: go
@@ -199,8 +211,12 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           set -o pipefail
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/rust.trace
-          ../bin/evals compare ../results/go.json ../results/rust.json
-          for side in go rust; do
+          sides=(rust)
+          if [[ $EAGER_RUST_RESTART_ONLY != true ]]; then
+            ../bin/evals compare ../results/go.json ../results/rust.json
+            sides=(go rust)
+          fi
+          for side in "${sides[@]}"; do
             jq -e --arg side "$side" --arg go "$(realpath "$GO_SERVER")" --arg rust "$(realpath "$RUST_SERVER")" '
               .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
               (.services | keys) == ["frontend","history","matching","worker"] and
@@ -237,7 +253,13 @@ jobs:
         if: inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
         run: |
           test -z "$(gofmt -l evals/internal/scenarios/history_eager_owner.go)"
-          for pair in go:go rust:go go:rust; do
+          pairs=(go:go rust:go go:rust)
+          if [[ $EAGER_RUST_RESTART_ONLY == true ]]; then
+            pairs=(rust:rust)
+            test ! -e results/go.trace
+            test "$(grep -Ec '^eager (owner|heartbeat|retry) ' results/rust.trace)" = 1
+          fi
+          for pair in "${pairs[@]}"; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
             marker="eager owner ${pair%:*}->${pair#*:} recovered original token attempt=1 duplicate=NotFound backlog=0"

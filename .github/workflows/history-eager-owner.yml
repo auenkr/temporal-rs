@@ -1,6 +1,11 @@
 name: Workflow eager activity owner replacement
 on:
   workflow_dispatch:
+    inputs:
+      rust_restart_only:
+        description: Run only the Rust to Rust restart controls
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -12,3 +17,4 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: ${{ matrix.scenario }}
+      eager_rust_restart_only: ${{ inputs.rust_restart_only }}
