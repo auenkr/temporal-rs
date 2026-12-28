@@ -24,4 +24,21 @@ Import logs identify the active History process and peer on 7234. Passive attrib
 
 Both artifacts contain passing `baseline.json` and `rust_history.json` on the exact candidate with only History changed. Use those two lanes for comparison. Other service combinations in each artifact add no independent method credit. `evals/internal/scenarios/nexus_completion.go` prepares operations on Go, selects the configured History owner for direct 7234 calls, then reloads on Go. Each scenario checked success, failure and cancellation, duplicate NotFound and exactly one start and one terminal event with the expected identity and outcome. These are workflow-target fixtures. The service manifests and checked calls do not independently pin the listener inode across swaps.
 
-All six workflow runs succeeded on attempt one. No strict checker changes, reruns or runtime changes. The seven methods have supplemental success evidence on this revision. Strict coverage on this revision would require its own complete set of accepted producer windows and appropriate checker support for additional sources.
+All six workflow runs succeeded on attempt one. No strict checker changes, reruns or runtime changes. The seven methods have supplemental success evidence on this revision. The same-revision strict results below use only the three accepted producer windows.
+
+## Strict comparison on the same revision
+
+Unchanged `history-rpc-evidence.yml` run `52189118720` on `wip/m6-seven-check` passed with `discover=false`. Artifact `18008016384` records `04467fbd5665f69ae740c43f29a7543a1bc8bb6a` and the pinned Go revision above. Each input and the checker passed on attempt one. The comparisons used one iteration and Go peers with History swapped.
+
+| Window | Ref under `wip/` | Scenario | Run | Artifact |
+| --- | --- | --- | --- | --- |
+| HANDOFF | m6-seven-handoff | history_handoff including legacy DLQ | 52186335171 | 18006663390 |
+| PEERS | m6-seven-peers | all with history_trace | 52186338476 | 18006338130 |
+| SYNC | m6-seven-sync | history_sync | 52186341955 | 18005719348 |
+
+Across 79 distinct methods the checker counted **70 paired successes, two rejection-only and seven unobserved**. `methods.tsv` is identical to the earlier `52182024993` table. `CancelNexusOperation` and `InvokeStateMachineMethod` remain rejection-only. The six supplemental runs above cover exactly the seven absent names with six unary methods and one stream. They contribute zero rows to this strict calculation. Their evidence limitations remain unchanged even though the revision now matches.
+
+The eight unmatched PEERS rows split into two Go-only and six Rust-only. Both affected methods also have paired successes. The exact messages remain in `evidence.json`.
+
+- `DescribeWorkflowExecution` had two Frontend Unknown observations per side in `queue_executors`. The missing-execution template matches but generated workflow and run IDs differ. Workflow prefixes were Go `2355ad17`, `f3f3b41b` and Rust `862fd5be`, `b234346c`. No status remapping or ID normalization was applied.
+- `RecordActivityTaskStarted` had four Rust-only Matching OK keys. Raw calls in `cancellation`, `child_workflow`, `visibility_list` and `workflow_activity` showed 1, 1, 3 and 1 Rust starts respectively, zero Go starts, and 1, 1, 3 and 1 successful completions on each side. This repeats the earlier eager versus ordinary dispatch pattern. The trace lacks per-activity event IDs to exclude duplicate state independently. The prior focused correlation on `552fe6837` remains separate.
