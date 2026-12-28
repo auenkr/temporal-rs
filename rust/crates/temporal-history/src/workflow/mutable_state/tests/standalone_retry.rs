@@ -66,9 +66,28 @@ fn after_failure(timeout: Duration) -> (MutableState, Arc<TestShard>) {
     (state, shard)
 }
 
+fn assert_read_only_dispatch(state: &MutableState, due: Time) {
+    let nodes = state.chasm_nodes.clone();
+    let timer = state.insert_tasks()[&Category::TIMER]
+        .iter()
+        .find_map(|task| match &task.kind {
+            TaskKind::Chasm(timer) => Some(&timer.info),
+            _ => None,
+        })
+        .unwrap();
+    let request = state.standalone_dispatch(timer).unwrap().unwrap();
+    assert_eq!(request.stamp, 2);
+    for _ in 0..2 {
+        assert!(state.standalone_retry_due(due).unwrap());
+        assert_eq!(state.standalone_dispatch(timer).unwrap().unwrap(), request);
+    }
+    assert_eq!(state.chasm_nodes, nodes);
+    assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+}
+
 #[test]
 fn override_survives_policy_cap_and_due_replay() {
-    let (mut state, shard) = after_failure(Duration::HOUR);
+    let (state, shard) = after_failure(Duration::HOUR);
     let due = NOW + chrono::Duration::minutes(1);
     let info = state.standalone_info(false).unwrap();
     assert_eq!(info.attempt, 2);
@@ -77,13 +96,11 @@ fn override_survives_policy_cap_and_due_replay() {
         Some(to_proto_timestamp(due))
     );
     assert!(!state.standalone_valid(1).unwrap());
-    assert!(!state.dispatch_standalone_retry(NOW).unwrap());
-    assert!(state.dispatch_standalone_retry(due).is_err());
+    assert!(!state.standalone_retry_due(NOW).unwrap());
+    assert!(state.standalone_retry_due(due).is_err());
     assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
     shard.seconds.store(60, Ordering::SeqCst);
-    assert!(state.dispatch_standalone_retry(due).unwrap());
-    assert!(!state.dispatch_standalone_retry(due).unwrap());
-    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+    assert_read_only_dispatch(&state, due);
     assert!(state.standalone_valid(2).unwrap());
     assert!(
         state
@@ -111,7 +128,7 @@ fn reset_replaces_backoff_with_one_immediate_dispatch() {
     for seconds in [60, 62] {
         shard.seconds.store(seconds, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(seconds);
-        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+        assert!(!state.standalone_retry_due(fire).unwrap());
     }
     assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
 }
@@ -137,7 +154,7 @@ fn paused_reset_dispatches_once_on_reset_or_explicit_unpause() {
         assert_eq!(state.standalone_valid(4).unwrap(), !keep_paused);
         shard.seconds.store(62, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(62);
-        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+        assert!(!state.standalone_retry_due(fire).unwrap());
         if keep_paused {
             assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
             state
@@ -161,7 +178,7 @@ fn paused_retry_waits_for_later_of_resume_and_backoff() {
         let due = NOW + chrono::Duration::minutes(1);
         shard.seconds.store(seconds, Ordering::SeqCst);
         if seconds > 60 {
-            assert!(!state.dispatch_standalone_retry(due).unwrap());
+            assert!(!state.standalone_retry_due(due).unwrap());
         }
         state
             .apply_standalone(&token, Update::Unpause(Default::default()))
@@ -191,17 +208,17 @@ fn cancellation_fences_both_retry_timers() {
     for seconds in [60, 62] {
         shard.seconds.store(seconds, Ordering::SeqCst);
         let fire = NOW + chrono::Duration::seconds(seconds);
-        assert!(!state.dispatch_standalone_retry(fire).unwrap());
+        assert!(!state.standalone_retry_due(fire).unwrap());
     }
     assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
 }
 
 #[test]
 fn retry_at_schedule_to_close_deadline_is_terminal() {
-    let (mut state, _) = after_failure(Duration::MINUTE);
+    let (state, _) = after_failure(Duration::MINUTE);
     let outcome = state.standalone_outcome().unwrap().unwrap();
     assert_eq!(outcome.retry_state(), RetryState::Timeout);
-    assert!(!state.dispatch_standalone_retry(NOW).unwrap());
+    assert!(!state.standalone_retry_due(NOW).unwrap());
     assert!(!state.insert_tasks().contains_key(&Category::TIMER));
 }
 
@@ -213,13 +230,11 @@ fn timeout_replay_cannot_schedule_a_second_retry() {
     shard.seconds.store(1, Ordering::SeqCst);
     assert!(state.expire_standalone(fire).unwrap());
     assert!(!state.expire_standalone(fire).unwrap());
-    assert!(!state.dispatch_standalone_retry(fire).unwrap());
+    assert!(!state.standalone_retry_due(fire).unwrap());
     assert!(state.standalone_valid(2).unwrap());
     shard.seconds.store(2, Ordering::SeqCst);
     let due = NOW + chrono::Duration::seconds(2);
-    assert!(state.dispatch_standalone_retry(due).unwrap());
-    assert!(!state.dispatch_standalone_retry(due).unwrap());
-    assert_eq!(state.insert_tasks()[&Category::TRANSFER].len(), 1);
+    assert_read_only_dispatch(&state, due);
 }
 
 #[test]
@@ -239,7 +254,7 @@ fn timeout_retry_deadline_preserves_distinct_attempt_and_outcome() {
         panic!("expected deadline failure");
     };
     assert_eq!(info.timeout_type(), TimeoutType::ScheduleToClose);
-    assert!(!state.dispatch_standalone_retry(state.now()).unwrap());
+    assert!(!state.standalone_retry_due(state.now()).unwrap());
 }
 
 #[test]
