@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use temporal_common::payload::{ENCODING, encoding};
+use temporal_common::payload::{self, ENCODING, encoding};
 use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
 use temporal_workflow::{
     ActivityOptions, Context, ContinueAsNew, Duration, Error, Exit, Future, Selector,
@@ -70,7 +70,7 @@ fn stats(
 }
 
 // A local []byte result uses binary/plain, while a token nested in JSON uses base64.
-// Only nil ends pagination. A present zero-length token must survive continuation.
+// Go decodes an empty binary marker for the final []byte result as nil.
 fn token(data: Option<&Payloads>) -> Result<Option<String>, Error> {
     let Some(payload) = value::first(data) else {
         return Ok(None);
@@ -78,7 +78,7 @@ fn token(data: Option<&Payloads>) -> Result<Option<String>, Error> {
     match payload.metadata.get(ENCODING).map(|v| &v[..]) {
         Some(bytes) if bytes == encoding::NIL.as_bytes() => Ok(None),
         Some(bytes) if bytes == encoding::BINARY.as_bytes() => {
-            Ok(Some(STANDARD.encode(&payload.data)))
+            Ok((!payload.data.is_empty()).then(|| STANDARD.encode(&payload.data)))
         }
         _ => value::from_json(Some(payload))
             .map_err(|e| Error::application(e.to_string(), "", false)),
@@ -115,7 +115,9 @@ pub async fn run(ctx: &Context, mut params: ReclaimResourcesParams) -> WorkflowR
         (params.namespace.is_empty(), "namespace is required"),
     ] {
         if missing {
-            return Err(Error::application(message, "InvalidArgument", true).into());
+            return Err(Error::application(message, "InvalidArgument", true)
+                .with_details(value::single(payload::nil()))
+                .into());
         }
     }
     let start = match params.first_run_start_time.as_str() {

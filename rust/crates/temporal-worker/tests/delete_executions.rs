@@ -39,7 +39,7 @@ fn registry(mock: Option<u8>) -> Arc<Registry> {
                 other => panic!("{other:?}"),
             };
             let token = if n >= limit {
-                payload::nil()
+                payload::from_bytes([])
             } else {
                 payload::from_bytes([n, 0, 255])
             };
@@ -164,8 +164,7 @@ async fn compare_tasks(dir: &Path, case: &str, limit: u8) {
         options.supports_sdk_metadata = true;
         options.namespace = "fixture".into();
         let mut run = Run::new(registry(Some(limit)), Arc::new(options));
-        let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap()
-        else {
+        let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
             panic!("no completion")
         };
         println!("{key}: {} commands", reply.commands.len());
