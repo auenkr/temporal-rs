@@ -18,8 +18,19 @@ the sequential rejection and compare execution, pointer, five trees and
 nine nodes before and after it. Reload again to verify both physical
 event-5 forks, four logical histories and SQL 6/31/31.
 
-The isolated branch runs this case only across the four owner pairs.
-Actions result pending. No production changes.
+Actions [52351981063](https://github.com/auenkr/temporal-rs/actions/runs/52351981063)
+passed at b4ed07947 on t3/history-import-superseded-race. The focused
+workflow required Go → Go, Go → Rust, Rust → Go and Rust → Rust to pass
+the overlap, cold fork and sequential rejection markers, SQL 6/31/31 and
+raw node IDs 1,3,4,5. This covers replacement-first ordering only.
+No production changes.
+
+At M2 16ab45feb the import workflow, fixture and engine still matched
+43eaf229c. The receiver already has the sequential check from 414e2732f.
+For integration use the same tested fixture with SUPERSEDED_RACE=true
+on the existing stale-third invocation and require its overlap marker.
+Keep the separate seven-node sibling race unchanged. The focused branch
+guard alone does not enable this case on another branch.
 
 Extend the existing stale-third invocation on `f4dc055d7`, not a new suite.
 Save the original v31 replay token before resuming v21. After publishing
