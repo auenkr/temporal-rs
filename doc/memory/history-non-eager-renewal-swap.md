@@ -154,3 +154,7 @@ before policy due. Both mixed owners preserved the checkpoint timestamp,
 failure, closure and CHASM rows, returned NotFound for late completion and
 delivered nothing through rejected dispatch +5s. No Rust change needed.
 This does not exercise exact deadline equality or namespace promotion.
+
+### M2 integrated worker budget
+
+[Actions 52343560362](https://github.com/auenkr/temporal-rs/actions/runs/52343560362) passed all four History pairs at 3b90f0646. The manual worker_budget option takes precedence over other non-eager modes. Each job required Failed with retry state Timeout, the exact worker failure and separate checkpoint, no delivery through rejected dispatch plus five seconds, and unchanged rows after stale completion returned NotFound. Replacement occurred after closure.
