@@ -28,6 +28,12 @@ StartToClose from both initial owners. Reported results for this revision:
 - Backoff `52189778662`: 4/4 passed (`161386515072`, `161386515376`,
   `161386515387`, `161386515512`). Both replacements preserved the original
   deadline, CHASM rows and checkpoint before retry pickup in all four cases.
-- Return after pickup `52189780954`: `161386521074`, `161386521452` and
-  `161386521562` passed. Go → Rust → Go StartToClose `161386521495` was
-  still running at this checkpoint. No full-matrix pass claimed yet.
+- Return after pickup `52189780954`: 4/4 passed (`161386521074`,
+  `161386521452`, `161386521562`, and Go → Rust → Go StartToClose
+  `161386521495`). The returning owner saw attempt two running with the
+  original checkpoint and rejected the first token before expiry.
+
+All eight cases passed on the reconciled revision, including terminal
+exhaustion, stale completion rejection and the five-second duplicate poll.
+The twenty-case suite was not repeated. For M2 take `ad3e65170` once and
+the final version of this note; intermediate status commits are unnecessary.
