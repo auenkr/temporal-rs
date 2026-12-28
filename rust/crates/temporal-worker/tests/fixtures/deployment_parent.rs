@@ -61,94 +61,100 @@ scenario!(force);
 async fn compare_parent(case: &str) {
     let root = std::env::var_os("DEPLOY_DIR").unwrap();
     let dir = Path::new(&root);
-        let hist: History = load(dir, &format!("{case}.pb"));
-        let exec = WorkflowExecution {
-            workflow_id: "execution-fixture".into(),
-            run_id: "11111111-2222-4333-8444-555555555555".into(),
+    let hist: History = load(dir, &format!("{case}.pb"));
+    let exec = WorkflowExecution {
+        workflow_id: "execution-fixture".into(),
+        run_id: "11111111-2222-4333-8444-555555555555".into(),
+    };
+    replay(
+        Arc::new(parent_registry(|| panic!("revision must be recorded"))),
+        "fixture",
+        exec,
+        hist,
+    )
+    .await
+    .unwrap();
+    println!("replayed {case}");
+    let turns = if matches!(case, "create" | "failed") {
+        3
+    } else {
+        2
+    };
+    for turn in 0..turns {
+        let key = format!("{case}-{turn}");
+        let response: PollWorkflowTaskQueueResponse = load(dir, &format!("{key}.task"));
+        let expected: RespondWorkflowTaskCompletedRequest = load(dir, &format!("{key}.go"));
+        let mut task = WorkflowTask {
+            response,
+            pages: Box::new(Offline),
         };
-        replay(
-            Arc::new(parent_registry(|| panic!("revision must be recorded"))),
-            "fixture",
-            exec,
-            hist,
-        )
-        .await
-        .unwrap();
-        println!("replayed {case}");
-        let turns = if matches!(case, "create" | "failed") {
-            3
-        } else {
-            2
+        let mut options = WorkerOptions::default();
+        options.supports_sdk_metadata = true;
+        options.namespace = "fixture".into();
+        let mut run = Run::new(Arc::new(parent_registry(|| 2)), Arc::new(options));
+        let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
+        else {
+            panic!("no completion")
         };
-        for turn in 0..turns {
-            let key = format!("{case}-{turn}");
-            let response: PollWorkflowTaskQueueResponse = load(dir, &format!("{key}.task"));
-            let expected: RespondWorkflowTaskCompletedRequest = load(dir, &format!("{key}.go"));
-            let mut task = WorkflowTask {
-                response,
-                pages: Box::new(Offline),
-            };
-            let mut options = WorkerOptions::default();
-            options.supports_sdk_metadata = true;
-            options.namespace = "fixture".into();
-            let mut run = Run::new(Arc::new(parent_registry(|| 2)), Arc::new(options));
-            let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
-            else {
-                panic!("no completion")
-            };
-            // Match the Go workflow-only worker at the outbound RPC boundary.
-            let slots =
-                temporal_workflow::worker::eager::reserve(&mut reply.commands, "fixture", None);
-            assert!(slots.is_empty());
-            println!("{key}: {} commands", reply.commands.len());
-            std::fs::write(dir.join(format!("{key}.rust")), reply.encode_to_vec()).unwrap();
-            assert_eq!(reply.messages.len(), expected.messages.len());
-            for (x, y) in reply.messages.iter().zip(&expected.messages) {
-                assert_eq!(x.id, y.id);
-                assert_eq!(x.protocol_instance_id, y.protocol_instance_id);
-                use temporal_proto::temporal::api::update::v1::{Acceptance, Response};
-                assert_eq!(x.sequencing_id, y.sequencing_id);
-                let x_body = x.body.as_ref().unwrap();
-                let y_body = y.body.as_ref().unwrap();
-                assert_eq!(x_body.type_url, y_body.type_url);
-                let a = &x_body.value[..];
-                let b = &y_body.value[..];
-                match x.id.as_str() {
-                    "u/accept" => assert_eq!(Acceptance::decode(a).unwrap(), Acceptance::decode(b).unwrap()),
-                    "u/complete" if case == "failed" => compare_failure(a, b),
-                    "u/complete" => assert_eq!(Response::decode(a).unwrap(), Response::decode(b).unwrap()),
-                    _ => panic!("unexpected update message"),
+        // Match the Go workflow-only worker at the outbound RPC boundary.
+        let slots = temporal_workflow::worker::eager::reserve(&mut reply.commands, "fixture", None);
+        assert!(slots.is_empty());
+        println!("{key}: {} commands", reply.commands.len());
+        std::fs::write(dir.join(format!("{key}.rust")), reply.encode_to_vec()).unwrap();
+        assert_eq!(reply.messages.len(), expected.messages.len());
+        for (x, y) in reply.messages.iter().zip(&expected.messages) {
+            assert_eq!(x.id, y.id);
+            assert_eq!(x.protocol_instance_id, y.protocol_instance_id);
+            use temporal_proto::temporal::api::update::v1::{Acceptance, Response};
+            assert_eq!(x.sequencing_id, y.sequencing_id);
+            let x_body = x.body.as_ref().unwrap();
+            let y_body = y.body.as_ref().unwrap();
+            assert_eq!(x_body.type_url, y_body.type_url);
+            let a = &x_body.value[..];
+            let b = &y_body.value[..];
+            match x.id.as_str() {
+                "u/accept" => assert_eq!(
+                    Acceptance::decode(a).unwrap(),
+                    Acceptance::decode(b).unwrap()
+                ),
+                "u/complete" if case == "failed" => compare_failure(a, b),
+                "u/complete" => {
+                    assert_eq!(Response::decode(a).unwrap(), Response::decode(b).unwrap())
                 }
-            }
-            assert_eq!(reply.commands.len(), expected.commands.len());
-            for (a, b) in reply.commands.into_iter().zip(expected.commands) {
-                assert_eq!(a.command_type, b.command_type);
-                match (a.attributes.unwrap(), b.attributes.unwrap()) {
-                    (
-                        Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut a),
-                        Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut b),
-                    ) => {
-                        canonical_versions(&mut a.search_attributes);
-                        canonical_versions(&mut b.search_attributes);
-                        let x: WorkerDeploymentWorkflowArgs =
-                            value::to_message(value::first(a.input.take().as_ref())).unwrap();
-                        let y: WorkerDeploymentWorkflowArgs =
-                            value::to_message(value::first(b.input.take().as_ref())).unwrap();
-                        assert_eq!(x, y);
-                        assert_eq!(a, b);
-                    }
-                    (
-                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut a),
-                        Command::UpsertWorkflowSearchAttributesCommandAttributes(mut b),
-                    ) => {
-                        canonical_versions(&mut a.search_attributes);
-                        canonical_versions(&mut b.search_attributes);
-                        assert_eq!(a, b);
-                    }
-                    (a, b) => assert_eq!(a, b, "{key}"),
-                }
+                _ => panic!("unexpected update message"),
             }
         }
+        assert_eq!(reply.commands.len(), expected.commands.len());
+        for (a, b) in reply.commands.into_iter().zip(expected.commands) {
+            assert_eq!(a.command_type, b.command_type);
+            assert_eq!(a.event_group_markers, b.event_group_markers, "{key}");
+            assert_eq!(a.user_metadata, b.user_metadata, "{key}");
+            match (a.attributes.unwrap(), b.attributes.unwrap()) {
+                (
+                    Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut a),
+                    Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut b),
+                ) => {
+                    canonical_versions(&mut a.search_attributes);
+                    canonical_versions(&mut b.search_attributes);
+                    let x: WorkerDeploymentWorkflowArgs =
+                        value::to_message(value::first(a.input.take().as_ref())).unwrap();
+                    let y: WorkerDeploymentWorkflowArgs =
+                        value::to_message(value::first(b.input.take().as_ref())).unwrap();
+                    assert_eq!(x, y);
+                    assert_eq!(a, b);
+                }
+                (
+                    Command::UpsertWorkflowSearchAttributesCommandAttributes(mut a),
+                    Command::UpsertWorkflowSearchAttributesCommandAttributes(mut b),
+                ) => {
+                    canonical_versions(&mut a.search_attributes);
+                    canonical_versions(&mut b.search_attributes);
+                    assert_eq!(a, b);
+                }
+                (a, b) => assert_eq!(a, b, "{key}"),
+            }
+        }
+    }
 }
 
 // Go places the new change first and iterates a map for the preceding changes.

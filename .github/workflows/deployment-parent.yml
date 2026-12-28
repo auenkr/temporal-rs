@@ -40,8 +40,9 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/creation.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/{creation,version}.rs
           git diff -- crates > "$DEPLOY_DIR/format.patch"
+          test ! -s "$DEPLOY_DIR/format.patch"
           cp crates/temporal-worker/tests/{fixtures/,}deployment_parent.rs
           cp crates/temporal-worker/tests/{fixtures/,}deployment_version.rs
           # Expose the real pre-send reservation step only inside this disposable checkout.
