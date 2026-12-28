@@ -2,8 +2,8 @@
 
 Base `b8635e2f4` covered one-attempt expiry only. The standalone retry
 fixture covered worker failure, not promoted timeout. Run
-`history-promoted-heartbeat-retry.yml` for warm, cross-binary and original
-one-attempt swap controls. Only standby History changes; Go pin
+`history-promoted-heartbeat-retry.yml` for warm, cross-binary and retry-limit
+cases. See `history-cold-renewals.md` for the one-attempt controls. Only standby History changes; Go pin
 `6f1263af4e13f70502187053004d4680d582e043`, disposable PostgreSQL.
 
 Baseline `52150334966`: Rust skipped the passive pure timer for maximum
@@ -38,3 +38,34 @@ and no additional worker token over 12 seconds. Original one-attempt swaps
 passed jobs 161273609994 and 161273610014. This measures worker-visible
 delivery, not internal enqueue count, further expiry, reverse replication,
 local retryable starts, or duplicate absence beyond the observation window.
+
+## Combined verification after e0c07f200
+
+[Actions 52283153232](https://github.com/auenkr/temporal-rs/actions/runs/52283153232)
+passed all six jobs at `2dcb162144b514b98b86e4b0e02c3b077ba13380`.
+The original one-attempt matrix passed separately in 52277567173.
+The M2 base already schedules retryable expiry, arms timers at pickup and
+chains the previous failure on terminal expiry. This integration reuses
+the comparisons through `216278e96` with the current stamp checks. The
+Rust changes admit replicated heartbeat wakes for retryable eager
+activities while retaining the single-attempt StartToClose guard, and
+decode an existing empty RequestData data node on replacement pickup.
+The Go-origin SQL body was NULL and Rust-origin body was zero bytes.
+Missing nodes still fail.
+
+| Standby History | Completion job | Pickup after scheduled dispatch | Retry-limit job |
+| --- | --- | ---: | --- |
+| Go | 161688099563 | 2.530 ms | — |
+| Rust | 161688099485 | 9.526 ms | — |
+| Go → Rust | 161688099462 | 10.457 ms | 161688099546 |
+| Rust → Go | 161688099015 | 3.444 ms | 161688099575 |
+
+Each job verified the exact ten-second backoff from first-attempt
+completion, count and stamp 2 with started stamp 1 then 2, and checkpoint
+two at pickup. All four swaps retained the three physical timer rows.
+With no worker completion, attempt two expired 55 seconds after pickup
+plus 3.193 ms on Rust and 2.523 ms on Go. The final failure contained
+checkpoint two and the first timeout as cause, with MaximumAttemptsReached.
+All jobs retained stable durable rows and observed no extra token for 12s.
+This covers two attempts on an eager start, without measuring internal
+enqueue counts, reverse replication or longer-term duplicate delivery.
