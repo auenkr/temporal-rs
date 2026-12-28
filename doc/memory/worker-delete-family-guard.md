@@ -1,0 +1,11 @@
+# Offline namespace deletion family registration
+
+Branch `wip/m7-delete-family-guard` starts at `7aa076092f45214662b7c74cdd455338403f40ea` from `wip/m6-delete-exec-chain`. Picks in order are `350bc039637d61124a53fe2c4a1907d5c11f1dff` and `12fb6e08b0f6965b5399f590aa8415f711ada9b0`. [Initial run](https://github.com/auenkr/temporal-rs/actions/runs/52277630661/job/161669718402) and [final verification](https://github.com/auenkr/temporal-rs/actions/runs/52279015992/job/161674339588) passed. Go pin was `6f1263af4e13f70502187053004d4680d582e043`.
+
+The nondefault Cargo feature `delete-namespace-eval` exposes delete_namespace::guarded::OfflineFamily. Its constructor requires the exact workflow namespace `temporal-delete-family-eval` and explicit in-memory MockProviders. The private registry only yields offline Run instances. Registration itself issues no calls. No default startup, shared worker registration, server configuration, poller, remote activity implementation or real provider is included.
+
+The pinned Go component registered three workflows and eleven local activity names into a recording registry. Rust matched those names. The final job checked formatting and listed the default test build to confirm the guarded fixture was absent. The explicit feature test rejected absent providers, empty/default/system/unrelated workflow namespaces and nonfixture targets for each workflow before any mock calls.
+
+The Rust harness supplied the synthetic selector fixture. It fed the parent command's workflow type, ID and payload into reclamation, synthesized the five-second refresh timer firing and fed the resulting child command to execution deletion. Both commands targeted the dedicated eval namespace and used the expected tombstone ID suffix. Nine local mock calls ran. Mark and rename were recorded no-ops. The harness inspected exactly one unsent DeleteExecutionsActivity command for abcde123 and fixture-deleted-abcde with page size 1000 on the dedicated activity queue.
+
+Go supplied registration names only in these jobs. Connected dispatch used synthetic Rust workflow tasks. No server, real deletion, namespace writes, activity delivery, child completion, terminal cleanup or live Go/Rust handoff was exercised. Keep production registration disabled.
