@@ -18,7 +18,11 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
     )?);
     global.with_migration(
         Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone(), None)),
-        Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, metadata, Some(TargetCluster(shared.cluster.clone())))),
+        Arc::new(Probe(
+            MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+            metadata,
+            Some(TargetCluster(shared.cluster.clone())),
+        )),
     )
 }
 
@@ -40,8 +44,17 @@ impl Activities for Probe {
             && !info.is_local
             && info.task_queue == self.0
         {
-            if name == "ShardedDescribeTargetCluster" && body["TargetClusterName"].as_str().is_some_and(|s| s.is_empty() || s.starts_with("evals-migration-")) {
-                return self.2.as_ref().ok_or_else(invalid)?.execute(name, ctx, input).await;
+            if name == "ShardedDescribeTargetCluster"
+                && body["TargetClusterName"]
+                    .as_str()
+                    .is_some_and(|s| s.is_empty() || s.starts_with("evals-migration-"))
+            {
+                return self
+                    .2
+                    .as_ref()
+                    .ok_or_else(invalid)?
+                    .execute(name, ctx, input)
+                    .await;
             }
             if let Some(ns) = body["Namespace"].as_str()
                 && (ns.is_empty() || ns.starts_with("evals-migration-data-"))

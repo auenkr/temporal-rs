@@ -85,7 +85,11 @@ impl Activities for TargetCluster {
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
         if name != "ShardedDescribeTargetCluster" {
-            return Err(Error::application("unsupported target operation", "InvalidArgument", true));
+            return Err(Error::application(
+                "unsupported target operation",
+                "InvalidArgument",
+                true,
+            ));
         }
         let request: TargetRequest = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
@@ -102,11 +106,15 @@ impl Activities for TargetCluster {
         let count = info.shard_count;
         if count <= 0 {
             return Err(Error::application(
-                format!("target cluster {quoted} has non-positive ShardCount ({count}) in cluster metadata"),
+                format!(
+                    "target cluster {quoted} has non-positive ShardCount ({count}) in cluster metadata"
+                ),
                 "InvalidTargetShardCount",
                 true,
             ));
         }
-        Ok(Some(value::single(value::json(&serde_json::json!({"ShardCount": count})))))
+        Ok(Some(value::single(value::json(
+            &serde_json::json!({"ShardCount": count}),
+        ))))
     }
 }
