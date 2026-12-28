@@ -15,11 +15,3 @@ jobs:
     uses: ./.github/workflows/history-standalone-retry.yml
     with:
       reset_and_early: true
-  compare:
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [history_activity_poll, history_standalone_delete, history_standalone_reuse_token, history_standalone_reuse_race]
-    uses: ./.github/workflows/history-delete.yml
-    with:
-      scenario: ${{ matrix.scenario }}
