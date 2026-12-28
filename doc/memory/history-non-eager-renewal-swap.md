@@ -92,3 +92,22 @@ both tokens as NotFound, and delivered no extra task. This bounds observable
 timer effects; it does not establish that a stale callback actually executed.
 
 On wip/m2-seven-routes the manual retry_failure input takes precedence over retry_success and renewal_swap. All three default to false. The Go fixture matches 88fec623d. The four results above cover that source revision.
+
+## Retryable worker failure on the last attempt
+
+`t3/history-non-eager-retryable` from `f13beea8f` uses the same worker
+failure comparison with `retry_failure: true` and `retryable: true`.
+Actions `52164132072` passed 4/4 on the first run at
+`8c4e4847f95e88ad6cbaf53975f22e886dcbd034`: Go→Go `161303696921`, Go→Rust
+`161303696872`, Rust→Go `161303696867`, Rust→Rust `161303696578`.
+
+Only the worker's NonRetryable bit changed. Permanent is a type label, not
+on the policy exclusion list. Both implementations return Failed with
+MaximumAttemptsReached instead of NonRetryableFailure. LastFailure and Outcome
+retain the exact Permanent → Validation chain without the prior timeout.
+Checkpoint two stays separate. Go→Rust and Rust→Go observed unchanged CHASM
+rows 5.18s and 5.21s past renewed expiry respectively, NotFound on both late
+completions and no extra delivery. No proof of physical callback execution,
+no runtime changes and no namespace promotion.
+
+On wip/m2-seven-routes the manual retryable option also enables retry_failure and selects takeover during backoff. The source run covers the identical Go fixture at 8c4e4847f.

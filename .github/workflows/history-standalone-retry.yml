@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      retryable:
+        type: boolean
+        default: false
       retry_failure:
         type: boolean
         default: false
@@ -87,6 +90,7 @@ jobs:
       TIMEOUT_RESTART: ${{ inputs.non_eager_heartbeat && inputs.timeout_takeover && matrix.restart || 'opposite' }}
       RETRY_SUCCESS: ${{ inputs.retry_success }}
       RETRY_FAILURE: ${{ inputs.retry_failure }}
+      WORKER_RETRYABLE: ${{ inputs.retryable }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
       WORKER_IMPL: go
@@ -200,7 +204,9 @@ jobs:
           if test "$TIMEOUT_RESTART" != opposite; then
             to=$TIMEOUT_RESTART
             if test "$RETRY_FAILURE" = true; then
-              test "$(grep -Fxc 'non-eager backoff checkpoint=2 failure=NonRetryableFailure stale=NotFound duplicate=0' results/retry.trace)" = 1
+              reason=NonRetryableFailure
+              if test "$WORKER_RETRYABLE" = true; then reason=MaximumAttemptsReached; fi
+              test "$(grep -Fxc "non-eager backoff checkpoint=2 failure=$reason stale=NotFound duplicate=0" results/retry.trace)" = 1
             elif test "$RETRY_SUCCESS" = true; then
               test "$(grep -Fxc 'non-eager backoff checkpoint=2 result=preserved stale=NotFound duplicate=0' results/retry.trace)" = 1
             else

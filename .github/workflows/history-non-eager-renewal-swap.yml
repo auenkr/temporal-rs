@@ -2,6 +2,10 @@ name: History non-eager heartbeat takeover
 on:
   workflow_dispatch:
     inputs:
+      retryable:
+        description: Fail attempt two with a retryable worker error (takes precedence over all other options)
+        type: boolean
+        default: false
       retry_failure:
         description: Fail attempt two after backoff restart (takes precedence over success and renewal swap)
         type: boolean
@@ -22,7 +26,8 @@ jobs:
     with:
       timeout_retries: true
       non_eager_heartbeat: true
-      renewal_swap: ${{ inputs.renewal_swap && !inputs.retry_success && !inputs.retry_failure }}
-      timeout_takeover: ${{ !inputs.renewal_swap || inputs.retry_success || inputs.retry_failure }}
-      retry_success: ${{ inputs.retry_success && !inputs.retry_failure }}
-      retry_failure: ${{ inputs.retry_failure }}
+      renewal_swap: ${{ inputs.renewal_swap && !inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
+      timeout_takeover: ${{ !inputs.renewal_swap || inputs.retry_success || inputs.retry_failure || inputs.retryable }}
+      retry_success: ${{ inputs.retry_success && !inputs.retry_failure && !inputs.retryable }}
+      retry_failure: ${{ inputs.retry_failure || inputs.retryable }}
+      retryable: ${{ inputs.retryable }}

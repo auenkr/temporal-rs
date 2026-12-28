@@ -202,20 +202,25 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 			return fmt.Errorf("replacement checkpoint %v: %v", info, err)
 		}
 		secondBase = info.LastHeartbeatTime.AsTime()
-		nonRetryable := os.Getenv("RETRY_FAILURE") == "true"
-		if nonRetryable || os.Getenv("RETRY_SUCCESS") == "true" {
+		workerFailure := os.Getenv("RETRY_FAILURE") == "true"
+		if workerFailure || os.Getenv("RETRY_SUCCESS") == "true" {
 			result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("attempt two succeeded")}}}
 			expiry := secondBase.Add(window)
 			wantStatus := enums.ACTIVITY_EXECUTION_STATUS_COMPLETED
 			lastFailure := prior
 			marker := "result=preserved"
-			if nonRetryable {
+			wantRetry := enums.RETRY_STATE_NON_RETRYABLE_FAILURE
+			if workerFailure {
 				wantStatus = enums.ACTIVITY_EXECUTION_STATUS_FAILED
-				marker = "failure=NonRetryableFailure"
+				retryable := os.Getenv("WORKER_RETRYABLE") == "true"
+				if retryable {
+					wantRetry = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
+				}
+				marker = "failure=" + wantRetry.String()
 				lastFailure = &failure.Failure{
 					Message: "worker rejected attempt two",
 					FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{
-						Type: "Permanent", NonRetryable: true,
+						Type: "Permanent", NonRetryable: !retryable,
 					}},
 					Cause: &failure.Failure{Message: "invalid input", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Validation"}}},
 				}
@@ -230,8 +235,8 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 				info := resp.GetInfo()
 				outcome := resp.GetOutcome()
 				matches := proto.Equal(outcome.GetResult(), result)
-				if nonRetryable {
-					matches = outcome.GetRetryState() == enums.RETRY_STATE_NON_RETRYABLE_FAILURE && proto.Equal(outcome.GetFailure(), lastFailure)
+				if workerFailure {
+					matches = outcome.GetRetryState() == wantRetry && proto.Equal(outcome.GetFailure(), lastFailure)
 				}
 				if err != nil || info.GetStatus() != wantStatus || info.GetAttempt() != 2 || !info.GetCloseTime().AsTime().Before(expiry) || info.GetCloseTime().AsTime().Before(secondBase) || !matches || !proto.Equal(info.GetLastFailure(), lastFailure) || info.GetTotalHeartbeatCount() != 2 || !info.GetLastHeartbeatTime().AsTime().Equal(secondBase) || !proto.Equal(info.GetHeartbeatDetails(), checkpoint) {
 					return fmt.Errorf("terminal replacement %v: %v", resp, err)
