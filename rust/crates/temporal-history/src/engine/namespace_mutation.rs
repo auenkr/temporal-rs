@@ -56,13 +56,16 @@ impl WorkflowApi {
         } else {
             let component = state.namespace_mutation()?;
             if component.mutation.as_ref() != Some(mutation) {
-                return Err(Error::invalid_argument("namespace mutation business ID reused"));
+                return Err(Error::invalid_argument(
+                    "namespace mutation business ID reused",
+                ));
             }
             if component.status() == ComponentStatus::Completed {
                 lease.release()?;
                 return pointer.release();
             }
-            if component.status() != ComponentStatus::Running || state.root_archetype() != archetype {
+            if component.status() != ComponentStatus::Running || state.root_archetype() != archetype
+            {
                 return Err(Error::internal("unexpected namespace mutation state"));
             }
             component
@@ -89,7 +92,10 @@ impl WorkflowApi {
 }
 
 async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -> Result<()> {
-    let detail = mutation.namespace_detail.as_ref().expect("validated detail");
+    let detail = mutation
+        .namespace_detail
+        .as_ref()
+        .expect("validated detail");
     let namespace = Namespace {
         detail: Stored::new(detail.clone()),
         is_global: true,
@@ -98,7 +104,9 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
     let result = match mutation.operation() {
         NamespaceOperation::Create => metadata.create_namespace(&namespace.detail, true).await,
         NamespaceOperation::Update => metadata.update_namespace(&namespace).await,
-        NamespaceOperation::Unspecified => return Err(Error::invalid_argument("invalid operation")),
+        NamespaceOperation::Unspecified => {
+            return Err(Error::invalid_argument("invalid operation"));
+        }
     };
     if let Err(error) = result {
         if mutation.operation() == NamespaceOperation::Update

@@ -39,17 +39,20 @@ impl MutableState {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
         };
-        let root = self.chasm_nodes.entry(String::new()).or_insert_with(|| ChasmNode {
-            metadata: Stored::new(ChasmNodeMetadata {
-                initial_versioned_transition: Some(version),
-                attributes: Some(Attributes::ComponentAttributes(ChasmComponentAttributes {
-                    type_id: archetype,
+        let root = self
+            .chasm_nodes
+            .entry(String::new())
+            .or_insert_with(|| ChasmNode {
+                metadata: Stored::new(ChasmNodeMetadata {
+                    initial_versioned_transition: Some(version),
+                    attributes: Some(Attributes::ComponentAttributes(ChasmComponentAttributes {
+                        type_id: archetype,
+                        ..Default::default()
+                    })),
                     ..Default::default()
-                })),
-                ..Default::default()
-            }),
-            data: None,
-        });
+                }),
+                data: None,
+            });
         root.metadata.last_update_versioned_transition = Some(version);
         root.data = Some(component.to_blob()?);
         self.chasm_updates.insert(String::new());

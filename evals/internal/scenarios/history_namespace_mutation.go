@@ -25,7 +25,7 @@ import (
 
 var HistoryNamespaceMutation = Scenario{Name: "history_namespace_mutation", Once: true, Run: namespaceMutationProbe}
 
-type triggerRequest = mutation.TriggerNamespaceMutationRequest
+type mutationReq = mutation.TriggerNamespaceMutationRequest
 
 func namespaceMutationProbe(ctx context.Context, _ *Env) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_history_namespace_mutation_"+os.Getenv("HISTORY_IMPL") {
@@ -43,30 +43,30 @@ func namespaceMutationProbe(ctx context.Context, _ *Env) error {
 		Config:            &persistence.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)},
 		ReplicationConfig: &persistence.NamespaceReplicationConfig{ActiveClusterName: "active", Clusters: []string{"active"}},
 	}
-	base := &triggerRequest{NamespaceId: id, SystemNamespaceId: primitives.SystemNamespaceID, BusinessId: id + ":" + uuid.NewString(),
+	base := &mutationReq{NamespaceId: id, SystemNamespaceId: primitives.SystemNamespaceID, BusinessId: id + ":" + uuid.NewString(),
 		Mutation: &mutation.NamespaceMutation{IsGlobalNamespace: true, Operation: server.NAMESPACE_OPERATION_CREATE, NamespaceDetail: detail}}
 	for _, test := range []struct {
 		message string
-		change  func(*triggerRequest)
+		change  func(*mutationReq)
 	}{
-		{"mutation is required", func(req *triggerRequest) { req.Mutation = nil }},
-		{"mutation.is_global_namespace must be true", func(req *triggerRequest) { req.Mutation.IsGlobalNamespace = false }},
-		{"mutation.replicate_only and mutation.shadow are mutually exclusive", func(req *triggerRequest) { req.Mutation.ReplicateOnly, req.Mutation.Shadow = true, true }},
-		{"mutation.replicate_only requires an update operation", func(req *triggerRequest) { req.Mutation.ReplicateOnly = true }},
-		{"mutation.shadow_legacy_task_payload is required", func(req *triggerRequest) { req.Mutation.Shadow = true }},
-		{"namespace_id is required", func(req *triggerRequest) { req.NamespaceId = "" }},
-		{"system_namespace_id is required", func(req *triggerRequest) { req.SystemNamespaceId = "" }},
-		{"system_namespace_id must be the Temporal system namespace ID", func(req *triggerRequest) { req.SystemNamespaceId = id }},
-		{"business_id is required", func(req *triggerRequest) { req.BusinessId = "" }},
-		{"mutation.namespace_detail is required", func(req *triggerRequest) { req.Mutation.NamespaceDetail = nil }},
-		{"mutation.namespace_detail.info is required", func(req *triggerRequest) { req.Mutation.NamespaceDetail.Info = nil }},
-		{"mutation.namespace_detail.config is required", func(req *triggerRequest) { req.Mutation.NamespaceDetail.Config = nil }},
-		{"mutation.namespace_detail.replication_config is required", func(req *triggerRequest) { req.Mutation.NamespaceDetail.ReplicationConfig = nil }},
-		{"mutation.namespace_detail.info.id is required", func(req *triggerRequest) { req.Mutation.NamespaceDetail.Info.Id = "" }},
-		{"namespace_id must match mutation.namespace_detail.info.id", func(req *triggerRequest) { req.NamespaceId = uuid.NewString() }},
-		{"mutation.operation must be create or update", func(req *triggerRequest) { req.Mutation.Operation = 0 }},
+		{"mutation is required", func(req *mutationReq) { req.Mutation = nil }},
+		{"mutation.is_global_namespace must be true", func(req *mutationReq) { req.Mutation.IsGlobalNamespace = false }},
+		{"mutation.replicate_only and mutation.shadow are mutually exclusive", func(req *mutationReq) { req.Mutation.ReplicateOnly, req.Mutation.Shadow = true, true }},
+		{"mutation.replicate_only requires an update operation", func(req *mutationReq) { req.Mutation.ReplicateOnly = true }},
+		{"mutation.shadow_legacy_task_payload is required", func(req *mutationReq) { req.Mutation.Shadow = true }},
+		{"namespace_id is required", func(req *mutationReq) { req.NamespaceId = "" }},
+		{"system_namespace_id is required", func(req *mutationReq) { req.SystemNamespaceId = "" }},
+		{"system_namespace_id must be the Temporal system namespace ID", func(req *mutationReq) { req.SystemNamespaceId = id }},
+		{"business_id is required", func(req *mutationReq) { req.BusinessId = "" }},
+		{"mutation.namespace_detail is required", func(req *mutationReq) { req.Mutation.NamespaceDetail = nil }},
+		{"mutation.namespace_detail.info is required", func(req *mutationReq) { req.Mutation.NamespaceDetail.Info = nil }},
+		{"mutation.namespace_detail.config is required", func(req *mutationReq) { req.Mutation.NamespaceDetail.Config = nil }},
+		{"mutation.namespace_detail.replication_config is required", func(req *mutationReq) { req.Mutation.NamespaceDetail.ReplicationConfig = nil }},
+		{"mutation.namespace_detail.info.id is required", func(req *mutationReq) { req.Mutation.NamespaceDetail.Info.Id = "" }},
+		{"namespace_id must match mutation.namespace_detail.info.id", func(req *mutationReq) { req.NamespaceId = uuid.NewString() }},
+		{"mutation.operation must be create or update", func(req *mutationReq) { req.Mutation.Operation = 0 }},
 	} {
-		req := proto.Clone(base).(*triggerRequest)
+		req := proto.Clone(base).(*mutationReq)
 		test.change(req)
 		reply, err := client.TriggerNamespaceMutation(ctx, req)
 		if reply != nil || err == nil || terminalStatus(err, serviceerror.NewInvalidArgument(test.message)) != nil {
@@ -83,7 +83,7 @@ func namespaceMutationProbe(ctx context.Context, _ *Env) error {
 	}
 	var expected *persistence.NamespaceDetail
 	for _, mode := range []string{"shadow", "create", "replicate-only", "update"} {
-		req := proto.Clone(base).(*triggerRequest)
+		req := proto.Clone(base).(*mutationReq)
 		req.BusinessId = id + ":" + uuid.NewString()
 		change := req.Mutation
 		before, err := version()

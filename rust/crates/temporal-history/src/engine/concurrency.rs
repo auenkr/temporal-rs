@@ -18,7 +18,8 @@ impl WorkflowApi {
         key: &str,
         create: bool,
     ) -> Result<(Lease, Lease, Write)> {
-        self.lock_component(namespace, key, create, archetype()).await
+        self.lock_component(namespace, key, create, archetype())
+            .await
     }
 
     pub(super) async fn lock_component(

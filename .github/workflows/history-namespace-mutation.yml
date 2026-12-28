@@ -51,10 +51,11 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
           (cd evals && gofmt -d internal/scenarios/history_namespace_mutation.go)
-          (cd rust && rustup toolchain install --no-self-update && cargo fmt -p temporal-history -p temporal-server -- --check > ../results/format.log) || cat results/format.log
+          (cd rust && rustup toolchain install --no-self-update && cargo fmt -p temporal-history -p temporal-server -- --check) | tee results/format.log
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           (cd rust && cargo build --locked -p temporal-server)
+          test ! -s results/format.log
       - name: Compare local namespace mutations and CHASM persistence
         working-directory: evals
         run: bash scripts/history-namespace-mutation.sh
