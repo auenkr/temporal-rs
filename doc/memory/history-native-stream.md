@@ -175,3 +175,31 @@ both cuts, then advanced to `1048584` after the final replacement. Exact
 two-event histories before termination and three afterward, with one row
 at next_event_id 4, ruled out duplicate application in these runs. The
 second cut still withholds an already sent ACK at the source Frontend.
+
+## Source replacement after receiver commit, before source acknowledgement
+
+`t3/history-native-source-swap` from `9cc6007c8`, tested
+`224ef9b99e9169e083216af67ec29632619e2277`, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Actions
+`history-native-source-swap.yml` run `52178632885` attempt 1 passed all
+three lanes and comparison job `161354063959`, artifact `18003008611`.
+The prior receiver tests kept source History unchanged; this fixture keeps
+the Go receiver listener and both Frontends alive and replaces only source
+History. No trigger or receiver kill in this mode.
+
+| Source History | Job | Task | 7234 listener PIDs |
+| --- | --- | --- | --- |
+| Go → Go | 161350520486 | 1048582 | 23690 → 23889 |
+| Go → Rust | 161350520209 | 1048580 | 23332 → 23538 |
+| Rust → Go | 161350520464 | 1048581 | 23221 → 23442 |
+
+In each lane the source Frontend overlay withheld the Go receiver's ACK
+`1048584` after SQL showed one execution at next_event_id 3. Source History
+stopped gracefully. Its replacement reacquired shard 1 (epoch 1 → 2) and
+replayed the same task ID, run and deterministic History attributes digest.
+With the new ACK `2097152` still withheld, the same single row remained
+and the persisted source reader was still `1048576` on both observations.
+After release it reached `2097152`. Local histories with redirection off
+matched exactly at two events and again at three after termination, with
+one execution at next_event_id 4. This checks History payload identity,
+not identical stream watermarks, abrupt source death or Rust receivers.

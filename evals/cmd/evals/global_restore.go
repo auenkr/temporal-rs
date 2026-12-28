@@ -263,7 +263,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		isolateHistory = true
 		c.env = append(c.env, "PICKUP_GATE="+os.Getenv("RESULTS"))
 	}
-	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_timeout_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_schedule_to_start" {
+	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_timeout_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_schedule_to_start" || os.Getenv("NATIVE_SOURCE_SWAP") != "" {
 		isolateHistory = true
 	}
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
