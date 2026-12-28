@@ -50,7 +50,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
-      DYNAMIC_CONFIG: ${{ inputs.scenario == 'history_completion_pages' && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: go
     steps:
@@ -118,6 +118,9 @@ jobs:
           else
             echo 'WHN_RECHECK=1' >> "$GITHUB_ENV"
           fi
+      - name: Check replacement fixture formatting
+        if: inputs.scenario == 'history_completion_replace'
+        run: test -z "$(gofmt -l evals/internal/scenarios/history_completion_pages.go evals/cmd/evals/main.go)"
       - name: Compile shared History fixtures
         working-directory: evals
         run: |
@@ -197,6 +200,19 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Verify completion buffer loss and exactly one committed retry per replacement
+        if: inputs.scenario == 'history_completion_replace'
+        run: |
+          set -euo pipefail
+          once() {
+            test "$(grep -Fxc "completion replacement=$2 lost=Aborted attempt=1 writes=1 markers=3 replay=NotFound" results/$1.trace)" = 1
+          }
+          once go 'go->go'
+          once rust 'rust->rust'
+          once rust 'rust->go'
+          once rust 'go->rust'
+          test "$(grep -c '^completion replacement=' results/go.trace)" = 1
+          test "$(grep -c '^completion replacement=' results/rust.trace)" = 3
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
         run: |

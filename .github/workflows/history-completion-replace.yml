@@ -1,0 +1,11 @@
+name: History replacement during paginated workflow task completion
+on:
+  push:
+    branches: [wip/m5-wft-pages-replace]
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_completion_replace

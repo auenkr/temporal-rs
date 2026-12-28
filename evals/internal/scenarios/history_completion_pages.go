@@ -18,6 +18,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
 func HistoryCompletionPages(name string) Scenario {
@@ -28,6 +30,27 @@ func historyCompletionPages(ctx context.Context, env *Env) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions postgres")
 	}
+	if os.Getenv("EVALS_SCENARIO") != "history_completion_replace" {
+		return completionPageRound(ctx, env, "", "")
+	}
+	owner := os.Getenv("HISTORY_IMPL")
+	if !((owner == cluster.Go && os.Getenv("DBNAME") == "temporal_baseline") || (owner == cluster.Rust && os.Getenv("DBNAME") == "temporal_rust_history")) {
+		return fmt.Errorf("requires isolated paired History databases")
+	}
+	targets := []string{owner}
+	if owner == cluster.Rust {
+		targets = append(targets, cluster.Go, cluster.Rust)
+	}
+	for _, next := range targets {
+		if err := completionPageRound(ctx, env, owner, next); err != nil {
+			return fmt.Errorf("completion pages %s->%s: %w", owner, next, err)
+		}
+		owner = next
+	}
+	return nil
+}
+
+func completionPageRound(ctx context.Context, env *Env, from, to string) error {
 	description, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
 		return err
@@ -84,13 +107,70 @@ func historyCompletionPages(ctx context.Context, env *Env) error {
 		if intermediate || code != codes.OK {
 			row, err := readRepair(ctx, ns, run)
 			if err != nil || row.next != start.next || row.version != start.version || !proto.Equal(row.info, start.info) {
-				return fmt.Errorf("page %d changed persisted start: %v", page, err)
+				return fmt.Errorf("page %d changed persisted execution: %v", page, err)
 			}
 		}
 		return nil
 	}
 	var labels []string
-	if os.Getenv("EVALS_SCENARIO") == "history_completion_disabled" {
+	if to != "" {
+		pages := []string{"first", "second"}
+		buffer := func() error {
+			for i, label := range pages {
+				if err := send(int32(i), true, codes.OK, "", marker(label)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := buffer(); err != nil {
+			return err
+		}
+		before := env.Cluster.PIDs()
+		if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+			return err
+		}
+		after := env.Cluster.PIDs()
+		if before["history"] <= 0 || after["history"] <= 0 || before["history"] == after["history"] {
+			return fmt.Errorf("History was not replaced: %v -> %v", before, after)
+		}
+		for _, role := range []string{"frontend", "matching", "worker"} {
+			if before[role] <= 0 || before[role] != after[role] {
+				return fmt.Errorf("%s changed during History replacement", role)
+			}
+		}
+		replacement, err := historyConn(ctx)
+		if err != nil {
+			return err
+		}
+		defer replacement.Close()
+		history = h.NewHistoryServiceClient(replacement)
+		final := func(code codes.Code, message string) error {
+			return send(2, false, code, message, marker("final"), complete)
+		}
+		if err := final(codes.Aborted, "workflow task completion buffer lost for scheduled event 2 attempt 1"); err != nil {
+			return err
+		}
+		if err := buffer(); err != nil {
+			return err
+		}
+		if err := send(0, true, codes.OK, "", marker("duplicate")); err != nil {
+			return err
+		}
+		if err := final(codes.OK, ""); err != nil {
+			return err
+		}
+		closed, err := readRepair(ctx, ns, run)
+		if err != nil || closed.version != start.version+1 || closed.next != 9 {
+			return fmt.Errorf("expected a single completion write: before=%d after=%d next=%d: %v", start.version, closed.version, closed.next, err)
+		}
+		// The rejected replay must leave the closed state unchanged.
+		start = closed
+		if err := final(codes.NotFound, "Workflow task not found."); err != nil {
+			return err
+		}
+		labels = append(pages, "final")
+	} else if os.Getenv("EVALS_SCENARIO") == "history_completion_disabled" {
 		msg := "workflow task completion pagination is disabled for this namespace " + env.Namespace
 		if err := send(0, true, codes.FailedPrecondition, msg, marker("disabled")); err != nil {
 			return err
@@ -153,6 +233,13 @@ func historyCompletionPages(ctx context.Context, env *Env) error {
 		}
 	}
 	fmt.Printf("completion pages markers=%v events=%d\n", labels, len(events))
+	if to != "" {
+		if events[3].GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId() != 2 {
+			return fmt.Errorf("wrong scheduled task")
+		}
+		fmt.Printf("completion replacement=%s->%s lost=Aborted attempt=1 writes=1 markers=3 replay=NotFound\n", from, to)
+		return nil
+	}
 	if len(labels) != 0 {
 		// The terminal command can be on an intermediate page, followed by
 		// a commandless final request. The task has to stay started until then.
