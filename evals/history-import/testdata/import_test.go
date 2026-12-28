@@ -119,7 +119,11 @@ func TestHistoryImport(t *testing.T) {
 	source := &commonpb.WorkflowExecution{WorkflowId: id, RunId: start.RunId}
 	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
-	interrupted := handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
+	successorCommit := os.Getenv("IMPORT_SUCCESSOR_COMMIT") == "true"
+	if successorCommit && (first == second || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true") {
+		t.Fatal("successor commit requires an isolated cross-implementation run")
+	}
+	interrupted := handlerCrash || lost || successorCommit || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
 		for _, signal := range []string{"before-crash", "after-resume"} {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: source, SignalName: signal, RequestId: uuid.NewString()})
@@ -397,6 +401,7 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			return
 		}
 		crash(second)
+		resumePID := servers.PIDs()["history"]
 		stage(1, 2, false, 4, "0|2")
 		request.HistoryBatches = raw.HistoryBatches[3:]
 		_, err := host.ImportWorkflowExecution(ctx, request)
@@ -410,8 +415,13 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 		}
 		verify("0|2")
 		stage(2, 4, true, 6, "0|4")
-		crash(first)
-		stage(2, 4, false, 6, "0|4")
+		coldReader := second
+		if successorCommit {
+			coldReader = first
+		} else {
+			crash(first)
+			stage(2, 4, false, 6, "0|4")
+		}
 		request.HistoryBatches = nil
 		commit, err := host.ImportWorkflowExecution(ctx, request)
 		check(err)
@@ -419,7 +429,14 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			t.Fatalf("invalid commit %v", commit)
 		}
 		verify("1|4")
-		crash(second)
+		if successorCommit {
+			if servers.PIDs()["history"] != resumePID {
+				t.Fatal("History changed between resume and commit")
+			}
+			_, err := verifiedExecutable(resumePID, second)
+			check(err)
+		}
+		crash(coldReader)
 		got := read(target)
 		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 			t.Fatalf("cold nodes %v", got.HistoryNodeIds)
@@ -430,6 +447,10 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 			}
 		}
 		verify("1|4")
+		if successorCommit {
+			t.Logf("successor commit %s -> %s -> %s pid=%d cold=%d run=%s exact cold nodes %v", first, second, coldReader, resumePID, servers.PIDs()["history"], target.RunId, got.HistoryNodeIds)
+			return
+		}
 		t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
 		return
 	}
