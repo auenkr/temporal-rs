@@ -247,6 +247,10 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err != nil || cb.GetLastAttemptCompleteTime() == nil {
 			return fmt.Errorf("waiting for delivery %v %v", cb, err)
 		}
+		// Rescheduling retains the failed attempt timestamp until delivery finishes.
+		if attempts == 2 && cb.GetStatus() == callbackpb.CALLBACK_STATUS_SCHEDULED && cb.Attempt == 1 {
+			return fmt.Errorf("waiting for scheduled callback retry")
+		}
 		if attempts == 2 && cb.GetStatus() == callbackpb.CALLBACK_STATUS_BACKING_OFF {
 			if backoff == nil {
 				backoff = cb
