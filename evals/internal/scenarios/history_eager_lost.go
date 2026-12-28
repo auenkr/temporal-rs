@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -406,6 +407,19 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		}
 	}
 	var committedCancel string
+	storedDelivery := func() (string, error) {
+		return chainSQL(ctx, activityQueue.Name, `SELECT 'tasks:' || to_jsonb(t)::text FROM tasks t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0
+            UNION ALL SELECT 'tasks_v2:' || to_jsonb(t)::text FROM tasks_v2 t WHERE position(convert_to(:'wid','UTF8') IN task_queue_id)>0;`)
+	}
+	var delivery string
+	checkDelivery := func() error {
+		current, err := storedDelivery()
+		if err != nil || (current != "" && current != delivery) {
+			return fmt.Errorf("unexpected new Matching task after pickup: %v", err)
+		}
+		fmt.Printf("lost failure run=%s original Matching row retained=%t new=0\n", run.GetRunID(), current != "")
+		return nil
+	}
 	if cancelRetry {
 		if err := workflow.signal(ctx, run.GetRunID(), "cancel-retry"); err != nil {
 			return err
@@ -450,6 +464,12 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err := wantStoredTask(ctx, activityQueue.Name); err != nil {
 			return err
 		}
+		if loseFailure {
+			delivery, err = storedDelivery()
+			if err != nil || delivery == "" || strings.Contains(delivery, "\n") {
+				return fmt.Errorf("expected one durable Matching task before pickup: %v", err)
+			}
+		}
 		pickup, stop := context.WithTimeout(ctx, 15*time.Second)
 		retry, err := api.PollActivityTaskQueue(pickup, poll)
 		stop()
@@ -481,7 +501,7 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 		if err := rejectFailure("resolved", 9, 0); err != nil {
 			return err
 		}
-		if err := noBacklog(); err != nil {
+		if err := checkDelivery(); err != nil {
 			return err
 		}
 	}
@@ -504,6 +524,11 @@ func lostEagerGrant(ctx context.Context, env *Env, attempts int32, owner, replac
 	}
 	if info, err := read(); err != nil || info != nil {
 		return fmt.Errorf("pending after resolution attempt=%d: %v", info.GetAttempt(), err)
+	}
+	if loseFailure {
+		if err := checkDelivery(); err != nil {
+			return err
+		}
 	}
 	if cancelRetry {
 		if time.Now().Before(retryAt.Add(7 * time.Second)) {
