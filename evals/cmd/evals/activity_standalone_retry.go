@@ -120,6 +120,16 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		ScheduleToCloseTimeout: durationpb.New(5 * time.Minute), StartToCloseTimeout: durationpb.New(2 * time.Minute),
 		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(delay), MaximumAttempts: 2},
 	}
+	outcome := os.Getenv("RETRY_OUTCOME")
+	heartbeat := outcome == "heartbeat-exhaust"
+	if strings.HasPrefix(outcome, "reset-timeout-") {
+		req.StartToCloseTimeout = durationpb.New(25 * time.Second)
+	} else if heartbeat || strings.HasPrefix(outcome, "reset-heartbeat-two-") {
+		req.HeartbeatTimeout = durationpb.New(25 * time.Second)
+	} else if strings.HasPrefix(outcome, "reset-heartbeat-") {
+		req.RetryPolicy.MaximumAttempts = 1
+		req.HeartbeatTimeout = durationpb.New(25 * time.Second)
+	}
 	var first *wf.PollActivityTaskQueueResponse
 	if err := awaitRestore(ctx, "eager attempt 1", func(call context.Context) error {
 		started, err := client.StartActivityExecution(call, req)
@@ -134,12 +144,22 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	run := uuid.MustParse(first.ActivityRunId)
 	db := &workerCluster{restoreCluster: cell}
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true}
-	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+	switch outcome {
+	case "reset-terminate-retain", "reset-terminate-clear",
+		"reset-retain", "reset-clear", "reset-success-retain", "reset-success-clear", "reset-cancel-retain", "reset-cancel-clear",
+		"reset-timeout-retain", "reset-timeout-clear", "reset-heartbeat-retain", "reset-heartbeat-clear",
+		"reset-heartbeat-two-retain", "reset-heartbeat-two-clear":
+		return runningReset(ctx, cell, req, first, desc, outcome)
+	}
+	workerFailure := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 	fail := func(token []byte) error {
-		_, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Failure: cause})
+		_, err := client.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Failure: workerFailure})
 		return err
 	}
-	if err := fail(first.TaskToken); err != nil {
+	cause := workerFailure
+	if heartbeat {
+		cause = &failure.Failure{Message: "activity Heartbeat timeout", FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: enums.TIMEOUT_TYPE_HEARTBEAT}}}
+	} else if err := fail(first.TaskToken); err != nil {
 		return fmt.Errorf("retryable failure: %w", err)
 	}
 	var due time.Time
@@ -159,10 +179,17 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		return retryStamp(call, db, run, due, stamp, 1)
 	}
 	backoff := scheduledRetry
-	if err := backoff(ctx); err != nil {
+	if heartbeat {
+		expiry := first.StartedTime.AsTime().Add(req.HeartbeatTimeout.AsDuration())
+		if err := awaitRestoreFor(ctx, time.Until(expiry)+20*time.Second, "heartbeat backoff", backoff); err != nil {
+			return err
+		}
+		if due.Before(expiry.Add(delay)) {
+			return fmt.Errorf("early heartbeat retry %s for expiry %s", due, expiry)
+		}
+	} else if err := backoff(ctx); err != nil {
 		return err
 	}
-	outcome := os.Getenv("RETRY_OUTCOME")
 	early := outcome == "early"
 	options := outcome == "paused-options"
 	keep := outcome == "reset-keep" || options
@@ -216,19 +243,7 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := duplicateRetryTimer(ctx, db, run); err != nil {
 		return err
 	}
-	restart := os.Getenv("RETRY_RESTART")
-	if restart == "" {
-		restart = os.Getenv("RESTORE_RUST_PEERS")
-	}
-	fmt.Printf("retry ownership %s -> %s\n", os.Getenv("RESTORE_RUST_PEERS"), restart)
-	binary := os.Getenv("GO_SERVER")
-	if restart == "history" {
-		binary = os.Getenv("RUST_SERVER")
-	} else if restart != "go" {
-		return fmt.Errorf("unknown restart owner %q", restart)
-	}
-	cell.peers[0], err = cell.launch(ctx, binary, "retry-restart", "history")
-	if err != nil {
+	if err := launchRetryHistory(ctx, cell); err != nil {
 		return err
 	}
 	if err := awaitRestore(ctx, "restart during backoff", backoff); err != nil {
@@ -483,11 +498,25 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	if err := stale(wrong, "activity not found for ID: "+req.ActivityId); err != nil {
 		return err
 	}
-	if err := fail(second.TaskToken); err != nil {
+	wantStatus := enums.ACTIVITY_EXECUTION_STATUS_FAILED
+	if heartbeat {
+		wantStatus = enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT
+		cause.Cause = proto.Clone(cause).(*failure.Failure)
+		expiry := second.StartedTime.AsTime().Add(req.HeartbeatTimeout.AsDuration())
+		if err := awaitRestoreFor(ctx, time.Until(expiry)+20*time.Second, "heartbeat exhaustion", func(call context.Context) error {
+			resp, err := client.DescribeActivityExecution(call, desc)
+			if err != nil || resp.GetInfo().GetCloseTime().AsTime().Before(expiry) {
+				return fmt.Errorf("expected close at or after %s: %v %v", expiry, resp, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else if err := fail(second.TaskToken); err != nil {
 		return err
 	}
 	final, err := client.DescribeActivityExecution(ctx, desc)
-	if err != nil || final.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_FAILED || final.GetInfo().GetAttempt() != 2 || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), cause) {
+	if err != nil || final.GetInfo().GetStatus() != wantStatus || final.GetInfo().GetAttempt() != 2 || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), cause) || (heartbeat && !proto.Equal(final.GetInfo().GetLastFailure(), cause)) {
 		return fmt.Errorf("exhaustion %v: %v", final, err)
 	}
 	rows, err = standaloneRows(ctx, "global_active", run)
@@ -506,6 +535,23 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	fmt.Printf("retry %s started=%s stamp=%d exhausted; stale tokens and duplicate poll fenced\n", run, second.StartedTime.AsTime(), stamp)
 	return retryStamp(ctx, db, run, due, stamp, stamp)
+}
+
+func launchRetryHistory(ctx context.Context, cell *restoreCluster) error {
+	restart := os.Getenv("RETRY_RESTART")
+	if restart == "" {
+		restart = os.Getenv("RESTORE_RUST_PEERS")
+	}
+	fmt.Printf("retry ownership %s -> %s\n", os.Getenv("RESTORE_RUST_PEERS"), restart)
+	binary := os.Getenv("GO_SERVER")
+	if restart == "history" {
+		binary = os.Getenv("RUST_SERVER")
+	} else if restart != "go" {
+		return fmt.Errorf("unknown restart owner %q", restart)
+	}
+	var err error
+	cell.peers[0], err = cell.launch(ctx, binary, "retry-restart", "history")
+	return err
 }
 
 func quietRetry(ctx context.Context, client wf.WorkflowServiceClient, poll *wf.PollActivityTaskQueueRequest, duration time.Duration) error {
