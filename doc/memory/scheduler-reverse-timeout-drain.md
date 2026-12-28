@@ -144,3 +144,17 @@ standby and delivered callback states, successful result, expected invoker,
 source and legacy ownership, and exactly two target executions. Rust History
 logs showed no failed task or DLQ entry. The stale deadline passes under Go
 after handback. This case does not trace its dequeue or inject delivery faults.
+
+## M2 integration at e404e0394
+
+The manual Evals workflow accepts scheduler_retry_blocker for
+scheduler_to_workflow_drain. With retry enabled, leave scheduler_timeout_blocker
+false for successful completion (52295049329) or set it true for natural
+retry exhaustion (52295055035). Both passed on pinned Go and Go → Rust → Go
+History with one iteration per lane. Each observed one successful callback
+on attempt one and two ordered target completions after the retry closed.
+The mixed successful retry closed at 12:42:14 UTC and remained stable past
+the 12:43:10 deadline. The mixed timeout closed after the 12:44:02 deadline.
+These focused runs cover one internal callback and one retry. The existing
+four-outcome default selector and crash controls were preserved and were
+outside these runs.
