@@ -7,3 +7,7 @@ The existing eager check joins commands, grants, Matching starts and completion 
 Use the existing `history_eager_peers` Evals job once on the chosen candidate with one iteration, Go peers and Rust History against the Go baseline. Check existing jobs first. Serialize with other Evals jobs on that ref or use a dedicated same-SHA ref. Inspect `history-peers/activity-events.json` in the evals artifact alongside both call logs and listener proofs. This supplemental check leaves the strict all-scenario traces and checker unchanged. Prior run `52189622980` predates inline Rust grants. No result is claimed for this prepared patch pending base confirmation and consolidated verification.
 
 M2 retains the 26-scenario versioned suite. Only the six original inline runs per side enter this SQL comparison.
+
+## M2 verification before the four replacement cases
+
+Actions 52378024273 at `322e9bc6d25a2786c9904d50db20e794cec44f8b` passed the 26-case comparison (job 162011000565, evals artifact 18084552840). Go and Rust each recorded 20 inline grants, 21 Matching starts, two pre-start cancellations, 41 completions and two legacy rejections. The SQL identity joins passed for all six original runs per side. This revision predates the 30-case suite and the ordered deployment mutation controls.

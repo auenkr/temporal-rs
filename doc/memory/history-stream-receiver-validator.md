@@ -17,3 +17,28 @@ Actions replay `52198364782` passed all five jobs. Each row is a separate attemp
 Retained artifacts only, no producer dispatch. This is supplemental native delivery evidence, not strict coverage or proof of all four paths on `99cac0a69`. M7 owns remaining reconciled captures. Do not substitute historical archives for those runs.
 
 M2 labels both acknowledgement and restart records. Select `go-go` for the manual `go` receiver, or use `go-rust` and `rust-go` directly. The separate `rust` cold-read fixture is outside this validator. Existing unlabeled M2 restart captures do not qualify. The source replay did not exercise the M2 producer changes.
+
+## Separate P0 producer verification with receiver_path
+
+On `99cac0a69fab72f697c1de09dc2ab8af1c399452`, Go pin
+`6f1263af4e13f70502187053004d4680d582e043`, all four paths passed both
+source lanes and pairing on Actions attempt 1. Artifact IDs by source:
+
+| Path | Run | Go | Rust | Pair | Restart cursor | After termination |
+| --- | --- | --- | --- | --- | --- | --- |
+| baseline | 52198115097 | 18011217892 | 18011736591 | 18012265238 | not run | not run |
+| go-go | 52198798208 | 18012181101 | 18011786486 | 18010693392 | 2097152 | not sampled |
+| go-rust | 52199647687 | 18011478770 | 18011633644 | 18011992685 | 3145728 | 3145734 |
+| rust-go | 52196705493 | 18011222247 | 18011730225 | 18009589317 | 2097152 | 3145734 |
+
+Both sources in each row matched the listed cursor values. Reader 8589934593
+stayed at 1048576 during exact task replay across epochs 1 → 2 and advanced
+to 2097152 after two events. Baseline stopped there with Go receiver. Every
+restart changed receiver PID and listener inode on port 8234, preserved the
+two events at epoch 3 and replicated a single termination. Go listeners ran
+Worker/Matching/History together; Rust listeners served History alone.
+
+Serialize dispatches per branch: namespace-smoke concurrency uses ref and
+fixture, not receiver_path. Overlapping dispatches 52196695148, 52196698549
+and 52196702025 were canceled before evidence and are excluded. Only the
+missing paths were dispatched again. No strict unary or crash claims.
