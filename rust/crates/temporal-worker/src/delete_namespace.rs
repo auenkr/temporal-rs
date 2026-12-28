@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_common::headers::scope;
 use temporal_persistence::manager::MetadataManager;
+use temporal_persistence::manager::metadata::Namespace;
 use temporal_persistence::types::GetNamespaceRequest;
+use temporal_proto::temporal::api::enums::v1::NamespaceState;
 
 pub const GENERATE_DELETED_NAMESPACE_NAME: &str = "GenerateDeletedNamespaceNameActivity";
 
@@ -117,4 +119,55 @@ pub async fn rename_namespace(
         });
     }
     Ok(())
+}
+
+pub const MARK_NAMESPACE_DELETED: &str = "MarkNamespaceDeletedActivity";
+
+#[async_trait]
+pub trait DeletionMetadata: Sync {
+    async fn table_version(&self) -> Result<i64, ServiceError>;
+    async fn read_namespace(&self, name: &str) -> Result<Namespace, ServiceError>;
+    async fn write_namespace(&self, namespace: &Namespace) -> Result<(), ServiceError>;
+}
+
+#[async_trait]
+impl DeletionMetadata for MetadataManager {
+    async fn table_version(&self) -> Result<i64, ServiceError> {
+        Ok(self.get_metadata().await?)
+    }
+
+    async fn read_namespace(&self, name: &str) -> Result<Namespace, ServiceError> {
+        Ok(self
+            .get_namespace(&GetNamespaceRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .await?)
+    }
+
+    async fn write_namespace(&self, namespace: &Namespace) -> Result<(), ServiceError> {
+        Ok(self.update_namespace(namespace).await?)
+    }
+}
+
+pub async fn mark_namespace_deleted(
+    metadata: &dyn DeletionMetadata,
+    name: &str,
+) -> Result<(), ServiceError> {
+    let mut caller = scope::current_caller();
+    caller.name = name.to_owned();
+    scope::with_caller(caller, async {
+        // The write condition is the table version observed before the row read.
+        let version = metadata.table_version().await?;
+        let mut row = metadata.read_namespace(name).await?;
+        let info = row
+            .detail
+            .info
+            .as_mut()
+            .ok_or_else(|| ServiceError::internal("missing namespace info"))?;
+        info.state = NamespaceState::Deleted as i32;
+        row.notification_version = version;
+        metadata.write_namespace(&row).await
+    })
+    .await
 }
