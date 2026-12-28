@@ -77,3 +77,29 @@ The Go pin is unchanged. All checks below ran on that revision:
 The included batch first-writer fixture was not rerun. Its dedicated evidence
 is 52222810935 job 161492463577, limited to the held final target. No claim
 about first writer for the other targets follows from their final counts.
+
+## Mixed election and local scheduler
+
+[Run 52228276513](https://github.com/auenkr/temporal-rs/actions/runs/52228276513)
+passed 12/12 at `76492f06f3679cf28fb4ebb3b6df8aa50fdf53dc` with the same Go
+pin. The previous tip lacked both the election fixture and the permanent
+application failure marker fix. This revision keeps sequential tests separate
+from mixed, simultaneously running standby Workers.
+
+- Election 161509903012 observed Go PID 6762 then Rust PID 6763 (7 and 7
+  polls); 161509903330 observed Rust PID 6886 then Go PID 6885 (8 and 7).
+  Port 8249 exited gracefully; the already-running 8239 took over. Both
+  persisted ACK 0 then 1 and retained the ACK boundary and pending row
+  after source-only cleanup. Sole poller observations cover stable windows,
+  not membership convergence. Sequential jobs 161509903359 and 161509903375
+  also passed.
+- Scheduler 161509903347 passed 41 workflow tests and four local cases.
+  Both typed duplicates recorded attempt 1, -1 ns backoff and zero actions.
+  Two generic conflicts then synthetic success recorded attempt 3, zero
+  backoff and one action in both runtimes. The marker correction applies to
+  explicitly non-retryable application failures under a retry policy; it
+  does not schedule another attempt. No real target workflow was started.
+- Lifecycle 161509903405 and 161509903415, global executor 161509903348,
+  161509903407, 161509903510 and 161509903549, and mock deletion 161509903445
+  passed under the same isolation limits as above. No live deletion entry
+  or namespace lookup integration was added.
