@@ -151,11 +151,16 @@ func familyRetry(t *testing.T, ctx context.Context, c client.Client, run client.
 	return firstRun, next
 }
 
-func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, blocked bool) {
+func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, blocked bool, identity string) {
 	t.Helper()
 	var scheduled, started, finished int64
+	var tasks int
 	var locals []string
 	for _, e := range events {
+		if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil {
+			require.Equal(t, identity, a.Identity)
+			tasks++
+		}
 		if m := e.GetMarkerRecordedEventAttributes(); m.GetMarkerName() == "LocalActivity" {
 			data := m.Details["data"].GetPayloads()
 			require.Len(t, data, 1)
@@ -183,7 +188,7 @@ func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, b
 			require.Zero(t, started)
 			require.Equal(t, scheduled, a.ScheduledEventId)
 			require.EqualValues(t, 1, a.Attempt)
-			require.Equal(t, "family-eval", a.Identity)
+			require.Equal(t, identity, a.Identity)
 			started = e.EventId
 		}
 		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
@@ -207,6 +212,7 @@ func familyActivity(t *testing.T, events []*history.HistoryEvent, name string, b
 			finished = e.EventId
 		}
 	}
+	require.Positive(t, tasks)
 	require.Positive(t, scheduled)
 	require.Greater(t, started, scheduled)
 	require.Greater(t, finished, started)
@@ -261,18 +267,40 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 		_, err = cli.CountWorkflow(ctx, &ws.CountWorkflowExecutionsRequest{Namespace: familyNamespace})
 		return err == nil
 	}, 45*time.Second, time.Second)
-	stop := filepath.Join(t.TempDir(), "done")
-	worker := exec.CommandContext(ctx, os.Getenv("FAMILY_BINARY"), "--ignored", "--exact", "delete_namespace::guarded::service::go_history::disposable_go_history", "--nocapture")
-	worker.Env = append(os.Environ(), "FAMILY_NAMESPACE_ID="+nsID, "FAMILY_NONCE="+nonce, "FAMILY_STOP="+stop)
-	worker.Stdout = os.Stdout
-	worker.Stderr = os.Stderr
-	require.NoError(t, worker.Start())
-	defer func() {
-		if worker.ProcessState == nil {
-			_ = worker.Process.Kill()
-			_ = worker.Wait()
+	blocked := os.Getenv("FAMILY_BLOCKED") == "1"
+	replace := os.Getenv("FAMILY_REPLACE") == "1"
+	if replace {
+		require.True(t, blocked)
+	}
+	launch := func(identity string) func() {
+		dir := t.TempDir()
+		stop := filepath.Join(dir, "done")
+		worker := exec.CommandContext(ctx, os.Getenv("FAMILY_BINARY"), "--ignored", "--exact", "delete_namespace::guarded::service::go_history::disposable_go_history", "--nocapture")
+		worker.Env = append(os.Environ(), "FAMILY_NAMESPACE_ID="+nsID, "FAMILY_NONCE="+nonce, "FAMILY_STOP="+stop, "FAMILY_IDENTITY="+identity)
+		worker.Stdout = os.Stdout
+		worker.Stderr = os.Stderr
+		require.NoError(t, worker.Start())
+		t.Cleanup(func() {
+			if worker.ProcessState == nil {
+				_ = worker.Process.Kill()
+				_ = worker.Wait()
+			}
+		})
+		if identity == "family-replacement" {
+			require.Eventually(t, func() bool {
+				id, err := os.ReadFile(filepath.Join(dir, "done.ready"))
+				return err == nil && string(id) == nsID
+			}, 20*time.Second, 100*time.Millisecond)
 		}
-	}()
+		t.Logf("started %s pid=%d", identity, worker.Process.Pid)
+		return func() {
+			require.NoError(t, os.WriteFile(stop, nil, 0600))
+			require.NoError(t, worker.Wait())
+			t.Logf("stopped %s pid=%d", identity, worker.Process.Pid)
+		}
+	}
+	identity := "family-eval"
+	stopWorker := launch(identity)
 	start := func(id, name string) client.WorkflowRun {
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "fixture", WorkflowExecutionTimeout: 90 * time.Second}, familyParent, map[string]string{"Namespace": name})
 		require.NoError(t, err)
@@ -292,7 +320,6 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	require.NoError(t, parent.Get(ctx, &parentResult))
 	require.Equal(t, map[string]string{"DeletedNamespaceID": "abcde123", "DeletedNamespace": familyTombstone}, parentResult)
 	reclaim := familyChild(t, ctx, cli, parent, familyEvents(t, ctx, cli, parent), familyReclaim, false)
-	blocked := os.Getenv("FAMILY_BLOCKED") == "1"
 	var events []*history.HistoryEvent
 	var retry client.WorkflowRun
 	if blocked {
@@ -300,26 +327,32 @@ func TestGuardedFamilyGoHistory(t *testing.T) {
 	} else {
 		events = familySuccess(t, ctx, cli, reclaim)
 	}
-	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity", blocked)
+	familyActivity(t, events, "EnsureNoExecutionsAdvVisibilityActivity", blocked, identity)
 	executions := familyChild(t, ctx, cli, reclaim, events, familyExecutions, true)
 	var counts map[string]int
 	require.NoError(t, executions.Get(ctx, &counts))
 	require.Equal(t, map[string]int{"SuccessCount": 4, "ErrorCount": 1}, counts)
-	familyActivity(t, familyEvents(t, ctx, cli, executions), "DeleteExecutionsActivity", false)
+	familyActivity(t, familyEvents(t, ctx, cli, executions), "DeleteExecutionsActivity", false, identity)
+	if replace {
+		stopWorker()
+		identity = "family-replacement"
+		stopWorker = launch(identity)
+		require.Len(t, familyEvents(t, ctx, cli, retry), 1)
+		t.Log("replacement started during backoff")
+	}
 	if blocked {
 		recovered := familySuccess(t, ctx, cli, retry)
 		require.Greater(t, len(recovered), 1)
 		require.Equal(t, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, recovered[1].EventType)
 		elapsed := recovered[1].EventTime.AsTime().Sub(recovered[0].EventTime.AsTime())
 		require.GreaterOrEqual(t, elapsed, time.Minute)
-		familyActivity(t, recovered, "EnsureNoExecutionsAdvVisibilityActivity", false)
+		familyActivity(t, recovered, "EnsureNoExecutionsAdvVisibilityActivity", false, identity)
 		second := familyChild(t, ctx, cli, retry, recovered, familyExecutions, true)
 		require.NotEqual(t, executions.GetRunID(), second.GetRunID())
-		familyActivity(t, familyEvents(t, ctx, cli, second), "DeleteExecutionsActivity", false)
+		familyActivity(t, familyEvents(t, ctx, cli, second), "DeleteExecutionsActivity", false, identity)
 		t.Logf("verified attempt 2 recovery after %s with one mock cleanup", elapsed)
 	}
-	require.NoError(t, os.WriteFile(stop, nil, 0600))
-	require.NoError(t, worker.Wait())
+	stopWorker()
 	ns, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: familyNamespace})
 	require.NoError(t, err)
 	require.Equal(t, nsID, ns.NamespaceInfo.Id)

@@ -1,7 +1,7 @@
 name: Guarded family on disposable Go History
 on:
   push:
-    branches: [wip/m7-delete-family-go-history]
+    branches: [wip/m7-delete-family-go-history, wip/m7-delete-family-worker-replacement]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -72,6 +72,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
           FAMILY_BLOCKED: "1"
+          FAMILY_REPLACE: "1"
         run: |
           set -euo pipefail
           jq -n --arg to "$PWD/cmd/evals/delete_family_history_test.go" --arg from "$PWD/worker/testdata/delete_family_history_test.go" '{Replace:{($to):$from}}' > "$RUNNER_TEMP/family.json"
@@ -80,3 +81,4 @@ jobs:
           grep -F 'verified Go History parent and both child links' "$RUNNER_TEMP/results.log"
           grep -F 'verified retryable NoProgress without cleanup' "$RUNNER_TEMP/results.log"
           grep -F 'verified attempt 2 recovery' "$RUNNER_TEMP/results.log"
+          grep -F 'replacement started during backoff' "$RUNNER_TEMP/results.log"

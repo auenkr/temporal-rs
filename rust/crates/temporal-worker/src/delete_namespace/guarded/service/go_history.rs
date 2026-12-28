@@ -44,9 +44,13 @@ async fn disposable_go_history() {
     .unwrap();
     let stop = CancellationToken::new();
     let mut workers = tokio::task::JoinSet::new();
-    let blocked = std::env::var("FAMILY_BLOCKED").as_deref() == Ok("1");
+    let replace = std::env::var("FAMILY_REPLACE").as_deref() == Ok("1");
+    let identity = std::env::var("FAMILY_IDENTITY").unwrap();
+    let successor = identity == "family-replacement";
+    assert!(identity == "family-eval" || (replace && successor));
+    let blocked = !successor && std::env::var("FAMILY_BLOCKED").as_deref() == Ok("1");
     for (queue, registry) in [(QUEUE, family.0), (ACTIVITIES, remote_mocks(1, blocked))] {
-        let mut config = WorkerConfig::new(EVAL_NAMESPACE, queue, "family-eval");
+        let mut config = WorkerConfig::new(EVAL_NAMESPACE, queue, &identity);
         config.workflow_pollers = if queue == QUEUE { 2 } else { 0 };
         config.activity_pollers = usize::from(queue == ACTIVITIES);
         workers.spawn(worker::run(
@@ -55,6 +59,9 @@ async fn disposable_go_history() {
             registry,
             stop.clone(),
         ));
+    }
+    if successor {
+        std::fs::write(stop_file.with_extension("ready"), &id).unwrap();
     }
     tokio::select! {
         ended = workers.join_next() => panic!("worker stopped early: {ended:?}"),
@@ -70,19 +77,25 @@ async fn disposable_go_history() {
         result.unwrap().unwrap();
     }
     connection.close();
-    let mut expected = LOCAL_ACTIVITIES[..7].to_vec();
+    let mut expected = if successor {
+        vec!["GetNamespaceCacheRefreshInterval"]
+    } else {
+        LOCAL_ACTIVITIES[..7].to_vec()
+    };
     expected.extend([
         "CountExecutionsAdvVisibilityActivity",
         executions::NEXT_PAGE,
     ]);
-    if blocked {
+    if blocked && !replace {
         expected.extend([
             "GetNamespaceCacheRefreshInterval",
             "CountExecutionsAdvVisibilityActivity",
             executions::NEXT_PAGE,
         ]);
     }
-    expected.push("DeleteNamespaceActivity");
+    if !replace || successor {
+        expected.push("DeleteNamespaceActivity");
+    }
     assert_eq!(*calls.lock().unwrap(), expected);
-    println!("Go History verified mock-only local calls {expected:?}");
+    println!("Go History verified mock-only local calls {identity} {expected:?}");
 }
