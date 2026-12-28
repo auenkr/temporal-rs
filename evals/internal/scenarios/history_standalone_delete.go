@@ -98,6 +98,12 @@ var HistoryStandaloneDelete = Scenario{Name: "history_standalone_delete", Once: 
 	if err := gone(live.RunId, ""); err != nil {
 		return err
 	}
+	for _, run := range []string{live.RunId, ""} {
+		_, err := api.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: env.Namespace, ActivityId: id, RunId: run})
+		if err := missing(err); err != nil {
+			return fmt.Errorf("describe deleted run %q: %w", run, err)
+		}
+	}
 	_, err = api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
 		Namespace: env.Namespace, Identity: "delete-worker", TaskToken: live.EagerActivityTask.TaskToken,
 	})

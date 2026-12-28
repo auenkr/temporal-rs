@@ -868,6 +868,21 @@ impl WorkflowApi {
         })
     }
 
+    // CHASM exposes the business ID even when the backing execution is gone.
+    async fn activity_execution(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: &WorkflowKey,
+    ) -> Result<Lease> {
+        self.any_run(shard, key, archetype()).await.map_err(|err| {
+            if crate::workflow::event_loader::is_not_found(&err) {
+                Error::not_found(format!("activity not found for ID: {}", key.workflow_id))
+            } else {
+                err
+            }
+        })
+    }
+
     pub(crate) async fn describe_standalone(
         &self,
         namespace: &str,
@@ -875,7 +890,7 @@ impl WorkflowApi {
     ) -> Result<wf::DescribeActivityExecutionResponse> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(namespace, &query.activity_id, &query.run_id);
-        let mut lease = self.any_run(&shard, &key, archetype()).await?;
+        let mut lease = self.activity_execution(&shard, &key).await?;
         let mut info = lease
             .state()
             .expect("loaded")
@@ -943,7 +958,7 @@ impl WorkflowApi {
     ) -> Result<bool> {
         let shard = self.shard()?;
         let key = WorkflowKey::new(&token.namespace_id, &token.activity_id, &token.run_id);
-        let mut lease = self.any_run(&shard, &key, archetype()).await?;
+        let mut lease = self.activity_execution(&shard, &key).await?;
         let state = lease.state().expect("loaded");
         let ns = shard
             .services()
