@@ -1,9 +1,14 @@
 name: History native receiver crash evidence
 on:
   push:
-    branches: [t3/history-native-crash-evidence]
+    branches: [t3/history-native-crash-evidence, t3/history-native-crash-swap]
     paths: ['evals/**', '.github/workflows/history-native-crash-evidence.yml', '.github/workflows/namespace-smoke.yml', 'rust/**']
   workflow_dispatch:
+    inputs:
+      replacement:
+        type: choice
+        options: [same, swap]
+        default: same
 permissions:
   contents: read
   actions: read
@@ -11,7 +16,7 @@ jobs:
   crash:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: native-crash-evidence
+      fixture: ${{ (inputs.replacement == 'swap' || (!inputs.replacement && github.ref_name == 't3/history-native-crash-swap')) && 'native-crash-swap' || 'native-crash-evidence' }}
       global_restore: true
       history_case: native_crash
   evidence:
@@ -25,9 +30,10 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          REPLACEMENT: ${{ inputs.replacement || (github.ref_name == 't3/history-native-crash-swap' && 'swap' || 'same') }}
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'stream-evidence-crash-*' --dir captures
-          python3 evals/scripts/native-stream.py crash-pair
+          python3 evals/scripts/native-stream.py crash-pair "$REPLACEMENT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: history-native-crash-evidence

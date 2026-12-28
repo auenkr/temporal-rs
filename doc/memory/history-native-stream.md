@@ -153,3 +153,25 @@ run `52175836913` attempt 1 passed. Pair job `161344079461`, artifact
 
 Scope: single-task batches, immediate shard writes, HistoryV2 on disposable
 PostgreSQL. No synthetic ack, manual replay, source crash or DLQ coverage.
+
+## Replace the crashed receiver with the other implementation
+
+The previous cuts restarted the same binary. `t3/history-native-crash-swap`
+from `df2ca2fef` changes only standby History after each SIGKILL. Dispatch
+`history-native-crash-evidence.yml` with `replacement=swap` (`same` retains
+the control). Actions `52176975900` attempt 1 passed at
+`f67cefbdeb18108f70e0c253215b872b0931116a`, same pinned Go source and
+Frontend overlay. Pair job `161348608201`, artifact `18003826537`.
+
+| Receiver order: blocked insert → committed but ACK withheld → recovered | Job | Verified History listener PIDs |
+| --- | --- | --- |
+| Go → Rust → Go | 161345211759 | 23015 → 23138 → 23194 |
+| Rust → Go → Rust | 161345211557 | 24802 → 24920 → 24995 |
+
+In each lane all three deliveries carried task `1048582` with matching run
+and History attributes. The standby SQL row was absent after the first kill
+and had next_event_id 3 after the second. Source next stayed `1048576` at
+both cuts, then advanced to `1048584` after the final replacement. Exact
+two-event histories before termination and three afterward, with one row
+at next_event_id 4, ruled out duplicate application in these runs. The
+second cut still withholds an already sent ACK at the source Frontend.

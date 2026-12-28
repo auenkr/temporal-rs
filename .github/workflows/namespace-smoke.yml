@@ -483,6 +483,7 @@ jobs:
             test -z "$(gofmt -l cmd/evals/{delayed_failover,promotion_join,activity_failback,before_demotion}.go)"
           fi
           if [[ "$RESTORE_RUST_PEERS" == crash-* ]]; then
+            export NATIVE_CRASH_SWAP="${{ inputs.fixture == 'native-crash-swap' }}"
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#crash-}"
             export NATIVE_CRASH="$RUNNER_TEMP/native-cut"
             cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
