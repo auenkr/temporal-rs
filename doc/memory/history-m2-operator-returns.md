@@ -16,5 +16,13 @@ return modes alone use 80s failure backoff. Each selects four jobs; default
 cancel/exhaust and timeout axes, markers and both timeout callers remain intact.
 
 Source evidence only: `52192623064` cancellation and `52194844644` pause each
-passed four jobs. `52189778662` and `52189780954` passed on the base. No
-combined verification was dispatched; these are not results for the new tree.
+passed four jobs. `52189778662` and `52189780954` passed on the base.
+
+## Combined revision `034c12998daf8198fa8796219ca2797b98b5ac00`
+
+- Pause `52197185522` passed 4/4: `161410301797`, `161410302086`,
+  `161410302099`, `161410302221`. All four paused retries remained undelivered
+  through due +7s, then delivered attempt two once with stamp four after resume.
+- Cancellation `52197182442`: `161410290278`, `161410290694` and `161410290859`
+  passed. Job `161410290719` was still running at the last coordinator update.
+  Combined verification remains pending.
