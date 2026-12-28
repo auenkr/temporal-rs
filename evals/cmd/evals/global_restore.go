@@ -246,7 +246,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
-	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
+	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
 	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_timeout_retry" {
 		isolateHistory = true
 	}
@@ -436,6 +436,9 @@ func globalRestore() (err error) {
 		if os.Getenv("FAILBACK_DIVERGENCE") == "true" {
 			standby.activityRelay = observer
 			observer.forkActivity = newActivityFork(2, 3)
+			if os.Getenv("DISPLACED_COLD") == "true" {
+				observer.cold = &coldDisplaced{disconnected: make(chan struct{})}
+			}
 		}
 		address, stop, e := observer.listen()
 		if e != nil {

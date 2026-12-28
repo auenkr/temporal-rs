@@ -1,0 +1,31 @@
+name: History standby validity and displaced activity clocks
+on:
+  push:
+    branches: [wip/m5-clock-standby]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lag:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-lag
+  receiver:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {fixture: displaced-cold, scenario: activity_failback_displaced}
+          - {fixture: clock-boundary, scenario: activity_failback_clock_rust}
+          - {fixture: clock-late, scenario: activity_failback_clock_late_rust}
+          - {fixture: clock-terminal, scenario: activity_failback_clock_terminal_rust}
+          - {fixture: clock-origin, scenario: activity_failback_clock_origin}
+          - {fixture: missing-initial, scenario: activity_failback_missing_initial}
+          - {fixture: divergence, scenario: activity_failback_divergence}
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: ${{ matrix.scenario }}
+      fixture: ${{ matrix.fixture }}

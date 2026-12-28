@@ -109,7 +109,6 @@ impl WorkflowApi {
         verify: rep::VerifyVersionedTransitionTaskAttributes,
         expected: VersionedTransition,
     ) -> Result<()> {
-        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         if verify.archetype_id != archetype()
             || verify.workflow_id.is_empty()
             || verify.run_id.is_empty()
@@ -121,6 +120,19 @@ impl WorkflowApi {
             return Err(Error::NotPorted("non-eventless activity verification"));
         }
         let key = WorkflowKey::new(verify.namespace_id, verify.workflow_id, verify.run_id);
+        self.repair_standalone(source, remote, target_cluster_id, key, expected)
+            .await
+    }
+
+    async fn repair_standalone(
+        &self,
+        source: &str,
+        remote: &dyn temporal_client::AdminClient,
+        target_cluster_id: i32,
+        key: WorkflowKey,
+        expected: VersionedTransition,
+    ) -> Result<()> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
         let local = shard.current_cluster_name();
@@ -185,7 +197,7 @@ impl WorkflowApi {
             archetype_id: archetype(),
             versioned_transition_artifact: artifact,
         };
-        Box::pin(self.apply_standalone_snapshot(source, sync)).await?;
+        Box::pin(self.apply_standalone_snapshot(source, sync, None)).await?;
         let mut lease = self.any_run(&shard, &key, archetype()).await?;
         check_staleness(
             &lease
@@ -204,7 +216,8 @@ impl WorkflowApi {
     pub async fn apply_standalone_snapshot(
         &self,
         source: &str,
-        sync:temporal_proto::temporal::server::api::replication::v1::SyncVersionedTransitionTaskAttributes,
+        sync: rep::SyncVersionedTransitionTaskAttributes,
+        repair: Option<(&dyn temporal_client::AdminClient, i32)>,
     ) -> Result<()> {
         use temporal_proto::temporal::server::api::replication::v1::versioned_transition_artifact::StateAttributes;
         if sync.archetype_id != archetype() {
@@ -415,9 +428,24 @@ impl WorkflowApi {
                 return pointer.release();
             }
             Ok(current) => {
-                Box::pin(self.resolve_activity_runs(key, current.run_id, snapshot, incremental))
-                    .await?;
-                return pointer.release();
+                let gap = Box::pin(self.resolve_activity_runs(
+                    key,
+                    current.run_id,
+                    snapshot,
+                    incremental,
+                ))
+                .await?;
+                pointer.release()?;
+                if let Some(key) = gap {
+                    let (remote, cluster) = repair.ok_or_else(|| {
+                        Error::unavailable("standalone repair still missing mutation base")
+                    })?;
+                    return Box::pin(
+                        self.repair_standalone(source, remote, cluster, key, transition),
+                    )
+                    .await;
+                }
+                return Ok(());
             }
             Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
             Err(err) => return Err(err),
@@ -460,16 +488,16 @@ impl WorkflowApi {
         pointer.release()
     }
 
-    // Called with the current pointer locked. Compare distinct failover versions
-    // only. Equal versions require the last-running clock tie breaker.
+    // Called with the current pointer locked. A completed ID may be reused by
+    // the same owner. Go orders these runs by their last-running clocks.
     async fn resolve_activity_runs(
         &self,
         key: WorkflowKey,
         current_id: String,
         snapshot: temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
         base: Option<VersionedTransition>,
-    ) -> Result<()> {
-        use temporal_chasm::transition_history::check_staleness;
+    ) -> Result<Option<WorkflowKey>> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
         use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
@@ -477,35 +505,98 @@ impl WorkflowApi {
         let mut current = self.any_run(&shard, &current_key, archetype()).await?;
         let old = current.state().expect("loaded");
         let version = old.last_write_version()?;
-        let history = &snapshot
-            .execution_info
-            .as_ref()
-            .expect("validated")
-            .transition_history;
+        let info = snapshot.execution_info.as_ref().expect("validated");
+        let history = &info.transition_history;
         let tip = *history.last().expect("validated");
         let incoming = tip.namespace_failover_version;
-        if incoming == version || incoming > ns.failover_version() || tip.transition_count <= 0 {
+        let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
+        let same_owner = incoming == version;
+        let prior_clock = old.execution_info().last_running_clock;
+        let loses_tie = same_owner && info.last_running_clock <= prior_clock;
+        let state = snapshot.execution_state.as_ref().expect("validated");
+        // The owner may have closed the displaced run before starting the
+        // current run. Apply its delayed close only to that existing replica.
+        // A full snapshot has no mutation base. Require the same immediate
+        // predecessor in storage as for the corresponding incremental close.
+        let close_base = VersionedTransition {
+            namespace_failover_version: version,
+            transition_count: tip.transition_count.saturating_sub(1),
+        };
+        let success = state.status() == WorkflowExecutionStatus::Completed;
+        let terminal = match (tip.transition_count, base) {
+            (2, None) => success && old.is_running(),
+            (2, Some(v)) if v == close_base => {
+                (success && (old.is_running() || completed))
+                    || (old.is_running() && state.status() == WorkflowExecutionStatus::Failed)
+            }
+            (3, Some(v)) if v == close_base => {
+                old.is_running() && state.status() == WorkflowExecutionStatus::Failed
+            }
+            _ => false,
+        };
+        let late_close = loses_tie
+            && info.last_running_clock < prior_clock
+            && terminal
+            && state.state() == WorkflowExecutionState::Completed
+            && info.close_time.is_some()
+            && snapshot
+                .chasm_nodes
+                .get("Outcome")
+                .and_then(|node| node.metadata.as_ref())
+                .and_then(|meta| meta.last_update_versioned_transition)
+                == Some(tip);
+        let initial = base.is_none()
+            && tip.transition_count == 1
+            && state.state() == WorkflowExecutionState::Running
+            && (completed || old.is_running());
+        if same_owner
+            && (prior_clock <= 0
+                || info.last_running_clock <= 0
+                || incoming != ns.failover_version()
+                || !(initial || late_close))
+        {
+            return Err(Error::NotPorted("unsupported activity clock conflict"));
+        }
+        if incoming > ns.failover_version() || tip.transition_count <= 0 {
             return Err(Error::NotPorted("ambiguous activity run precedence"));
         }
-        if incoming < version {
+        if incoming < version || loses_tie {
             current.release()?;
             match self.any_run(&shard, &key, archetype()).await {
                 Ok(mut existing) => {
                     let prior = existing.state().expect("loaded");
                     let local = &prior.execution_info().transition_history;
                     if check_staleness(local, &tip).is_ok() {
-                        return existing.release();
+                        existing.release()?;
+                        return Ok(None);
+                    }
+                    if late_close
+                        && (local.last() != Some(&close_base)
+                            || prior.execution_info().last_running_clock >= info.last_running_clock)
+                    {
+                        return Err(Error::NotPorted("invalid displaced activity close"));
                     }
                     if prior.execution_state().state() != WorkflowExecutionState::Zombie
-                        || snapshot
-                            .execution_state
-                            .as_ref()
-                            .is_none_or(|s| s.state() != WorkflowExecutionState::Completed)
+                        || !matches!(
+                            snapshot.execution_state.as_ref().map(|s| s.state()),
+                            Some(
+                                WorkflowExecutionState::Running | WorkflowExecutionState::Completed
+                            )
+                        )
                         || local.is_empty()
                         || local.iter().any(|v| check_staleness(history, v).is_err())
-                        || base.is_some_and(|v| check_staleness(local, &v).is_err())
                     {
                         return Err(Error::NotPorted("unsupported noncurrent activity update"));
+                    }
+                    if let Some(base) = base {
+                        match check_staleness(local, &base) {
+                            Ok(()) => (),
+                            Err(StalenessError::StaleState(_)) => {
+                                existing.release()?;
+                                return Ok(Some(key));
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
                     }
                     prior.import_standalone(
                         snapshot,
@@ -515,7 +606,28 @@ impl WorkflowApi {
                             Import::Replace
                         },
                     )?;
-                    return existing
+                    if late_close {
+                        use temporal_proto::temporal::api::enums::v1::ActivityExecutionStatus;
+                        let expected = if success {
+                            ActivityExecutionStatus::Completed
+                        } else if tip.transition_count == 3 {
+                            ActivityExecutionStatus::Canceled
+                        } else {
+                            ActivityExecutionStatus::Failed
+                        };
+                        if prior.standalone_info(false)?.status() != expected {
+                            return Err(Error::NotPorted("unexpected displaced activity outcome"));
+                        }
+                    }
+                    // The source still owned this run when it wrote the update.
+                    // Suppress it locally until the conflict termination arrives.
+                    if prior.is_running() {
+                        prior.update_state_status(
+                            WorkflowExecutionState::Zombie,
+                            WorkflowExecutionStatus::Running,
+                        )?;
+                    }
+                    existing
                         .persist(
                             shard.as_ref(),
                             Write::Update(UpdateWorkflowMode::BypassCurrent),
@@ -524,7 +636,8 @@ impl WorkflowApi {
                             WriteEffects::default(),
                         )
                         .await?
-                        .release();
+                        .release()?;
+                    return Ok(None);
                 }
                 Err(Error::Persistence(PersistenceError::NotFound(_))) => (),
                 Err(err) => return Err(err),
@@ -553,7 +666,7 @@ impl WorkflowApi {
                 previous_last_write_version: 0,
                 check_run_already_exists: true,
             };
-            return lease
+            lease
                 .persist(
                     shard.as_ref(),
                     write,
@@ -562,15 +675,15 @@ impl WorkflowApi {
                     WriteEffects::default(),
                 )
                 .await?
-                .release();
+                .release()?;
+            return Ok(None);
         }
-        let completed = old.execution_state().state() == WorkflowExecutionState::Completed;
+        let prior_owner = shard.cluster_name_for_failover_version(true, version);
         if incoming != ns.failover_version()
             || base.is_some()
             || tip.transition_count != 1
             || (!completed && !old.is_running())
-            || shard.cluster_name_for_failover_version(true, version)
-                != shard.current_cluster_name()
+            || (!same_owner && prior_owner != shard.current_cluster_name())
         {
             return Err(Error::NotPorted("unsupported activity run replacement"));
         }
@@ -601,19 +714,32 @@ impl WorkflowApi {
             )
             .await?
             .release()?;
-            return current.release();
+            current.release()?;
+            return Ok(None);
         }
-        old.terminate_standalone_conflict(version)?;
+        // Only the owner can write a termination. If its close has not
+        // arrived yet, keep the displaced replica for that later update.
+        let policy = if same_owner {
+            old.update_state_status(
+                WorkflowExecutionState::Zombie,
+                WorkflowExecutionStatus::Running,
+            )?;
+            TransactionPolicy::Passive
+        } else {
+            old.terminate_standalone_conflict(version)?;
+            TransactionPolicy::Active
+        };
         current
             .persist(
                 shard.as_ref(),
                 Write::ReplaceWithReplica(Box::new(next)),
-                TransactionPolicy::Active,
+                policy,
                 None,
                 WriteEffects::default(),
             )
             .await?
-            .release()
+            .release()?;
+        Ok(None)
     }
 
     pub(crate) async fn start_standalone(

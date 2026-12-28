@@ -326,6 +326,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	id := d.GetNamespaceInfo().GetId()
 	if terminal {
+		if os.Getenv("FAILBACK_RUN_CLOCK") == "true" {
+			if err := move(standalone, id, 1, 2); err != nil {
+				return err
+			}
+			return activityRunClock(ctx, standby, active, standalone, id, held)
+		}
 		if os.Getenv("FAILBACK_RUN_CONFLICT") == "true" {
 			return differentActivityRuns(ctx, active, standby, standalone, id, held, func(owner int, version int64) error { return move(standalone, id, owner, version) })
 		}

@@ -224,7 +224,19 @@ impl MutableState {
             && self.chasm_deletes.is_empty()
             && !self.callback_workflow_task
         {
-            self.check_chasm_write()?;
+            // A newer start can displace a still-running replica. Only its
+            // execution state changes. Preserve the entire activity tree.
+            if policy == TransactionPolicy::Passive
+                && self.state_in_db == State::Running
+                && self.execution_state.state() == State::Zombie
+                && self.execution_state.status() == Status::Running
+                && self.root_archetype() == standalone::archetype()
+                && !self.is_dirty()
+            {
+                self.standalone_info(false)?;
+            } else {
+                self.check_chasm_write()?;
+            }
         }
         if self.execution_info.time_skipping_info.is_some()
             && (policy != TransactionPolicy::Active

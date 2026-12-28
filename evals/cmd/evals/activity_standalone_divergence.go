@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,15 +18,38 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+// Only the clock boundary selector changes frames, after recording the source.
+type clockOverride struct {
+	id    string
+	clock int64
+	prior *rep.ReplicationTask
+}
+
 // Delay one real owner update in each direction without rewriting its envelope.
 type activityFork struct {
 	version, count int64
 	frames         chan *rep.ReplicationTask
 	release        chan struct{}
+	terminal       chan struct{}
+	checkpoint     chan int64
+	gap            bool
+	clock          atomic.Pointer[clockOverride]
+	firstStart     *rep.ReplicationTask
+	firstClose     *rep.ReplicationTask
 }
 
 func newActivityFork(version, count int64) *activityFork {
-	return &activityFork{version, count, make(chan *rep.ReplicationTask, 16), make(chan struct{})}
+	return &activityFork{version: version, count: count, frames: make(chan *rep.ReplicationTask, 16), release: make(chan struct{}), terminal: make(chan struct{}), checkpoint: make(chan int64, 1)}
+}
+func displacedTerminal() int64 {
+	if os.Getenv("DISPLACED_ORDER") == "true" {
+		return 4
+	}
+	return 3
+}
+func (g *activityFork) displaced(task *rep.ReplicationTask) bool {
+	a := task.GetSyncVersionedTransitionTaskAttributes()
+	return os.Getenv("FAILBACK_DISPLACED") == "true" && strings.HasPrefix(a.GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) && task.GetVersionedTransition().GetNamespaceFailoverVersion() == g.version
 }
 func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask) error {
 	a := task.GetSyncVersionedTransitionTaskAttributes()
@@ -33,10 +58,25 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	}
 	vt := task.GetVersionedTransition()
 	art := a.GetVersionedTransitionArtifact()
+	if os.Getenv("FAILBACK_DISPLACED") == "true" && vt.GetTransitionCount() == displacedTerminal() && vt.GetNamespaceFailoverVersion() == g.version && strings.HasPrefix(task.GetVerifyVersionedTransitionTaskAttributes().GetWorkflowId(), fmt.Sprintf("split-runs-%d-", g.version)) {
+		select {
+		case <-g.terminal:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	hold := vt.GetNamespaceFailoverVersion() == g.version && vt.GetTransitionCount() == g.count
+	gate := g.release
 	if strings.HasPrefix(a.GetWorkflowId(), "split-runs-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-runs-%d-", g.version)) && vt.GetTransitionCount() == 1 && vt.GetNamespaceFailoverVersion() == g.version
 		fmt.Printf("run conflict id=%s run=%s\n", a.WorkflowId, a.RunId)
+		if g.displaced(task) {
+			hold = vt.GetTransitionCount() >= displacedTerminal()-1
+			if vt.GetTransitionCount() == displacedTerminal() {
+				gate = g.terminal
+			}
+		}
 	}
 	if strings.HasPrefix(a.GetWorkflowId(), "split-close-") {
 		hold = strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", g.version)) && vt.GetTransitionCount() == 2 && vt.GetNamespaceFailoverVersion() == g.version
@@ -47,9 +87,35 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if override := g.clock.Load(); override != nil && override.id == a.GetWorkflowId() {
+		if prior := override.prior; prior != nil {
+			// Replay the first start, then deliver its held close in the successor close slot.
+			sameRun := prior.GetSyncVersionedTransitionTaskAttributes().GetRunId() == a.GetRunId()
+			slot := int64(2)
+			if sameRun && os.Getenv("CLOCK_BOUNDARY") == "late-cancel" {
+				slot = 3
+			} else if !sameRun && os.Getenv("CLOCK_BOUNDARY") == "late-closed" {
+				slot = 1
+			}
+			if vt.GetTransitionCount() != slot || sameRun != (prior.GetVersionedTransition().GetTransitionCount() == 1) {
+				return fmt.Errorf("unexpected clock completion slot")
+			}
+			task.Attributes, task.VersionedTransition = prior.Attributes, prior.VersionedTransition
+		} else {
+			info := art.GetSyncWorkflowStateSnapshotAttributes().GetState().GetExecutionInfo()
+			if info == nil {
+				info = art.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetExecutionInfo()
+			}
+			if info == nil || vt.GetTransitionCount() != 1 || info.LastRunningClock <= override.clock {
+				return fmt.Errorf("expected fresh clock snapshot")
+			}
+			fmt.Printf("clock injection run=%s original=%d incoming=%d\n", a.RunId, info.LastRunningClock, override.clock)
+			info.LastRunningClock = override.clock
+		}
+	}
 	if hold {
 		select {
-		case <-g.release:
+		case <-gate:
 			fmt.Printf("split release task=%d\n", task.SourceTaskId)
 		case <-ctx.Done():
 			return ctx.Err()
@@ -60,12 +126,26 @@ func (g *activityFork) intercept(ctx context.Context, task *rep.ReplicationTask)
 func (g *activityFork) next(ctx context.Context, run string, version, count int64, path string) (*pb.ChasmNode, error) {
 	select {
 	case task := <-g.frames:
+		if runningClockCase(os.Getenv("CLOCK_BOUNDARY")) {
+			if count == 1 && g.firstStart == nil {
+				g.firstStart = task
+			} else if path == "Outcome" && g.firstClose == nil {
+				g.firstClose = task
+			}
+		}
 		a := task.GetSyncVersionedTransitionTaskAttributes()
 		vt := task.GetVersionedTransition()
 		if a.GetRunId() != run || vt.GetNamespaceFailoverVersion() != version || vt.GetTransitionCount() != count {
 			return nil, fmt.Errorf("unexpected split transition %v for %s", vt, run)
 		}
 		art := a.GetVersionedTransitionArtifact()
+		if path == "LastHeartbeat" && g.displaced(task) && (version == 2 || art.GetSyncWorkflowStateSnapshotAttributes() == nil) {
+			base := art.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
+			if base.GetNamespaceFailoverVersion() != version || base.GetTransitionCount() != count-1 {
+				return nil, fmt.Errorf("unexpected displaced mutation base %v", base)
+			}
+			g.gap = count == 3
+		}
 		if path == "Outcome" && strings.HasPrefix(a.WorkflowId, "split-close-") && !strings.HasPrefix(a.WorkflowId, fmt.Sprintf("split-close-%d-", version)) && art.GetSyncWorkflowStateSnapshotAttributes() == nil {
 			return nil, fmt.Errorf("winning close is not a full snapshot at %v", vt)
 		}

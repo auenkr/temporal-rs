@@ -138,7 +138,12 @@ impl Receiver {
                             "replicated component belongs to another shard",
                         ));
                     }
-                    Box::pin(api.apply_standalone_snapshot(remote, sync)).await?;
+                    Box::pin(api.apply_standalone_snapshot(
+                        remote,
+                        sync,
+                        Some((admin.as_ref(), client.cluster_id)),
+                    ))
+                    .await?;
                     continue;
                 }
                 if let Some(SyncActivityTaskAttributes(activity)) = task.attributes {

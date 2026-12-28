@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -32,6 +33,8 @@ import (
 type gapRelay struct {
 	validityLag       atomic.Pointer[validityGate]
 	forkActivity      *activityFork
+	seenDisplaced     sync.Map
+	cold              *coldDisplaced
 	outbound          *outboundActivityTrace
 	activityReplay    atomic.Bool
 	pollStreams       atomic.Int32
@@ -109,6 +112,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			return err
 		}
 		resp, err := adminservice.NewAdminServiceClient(r.source).SyncWorkflowState(ctx, req)
+		if r.cold != nil && strings.HasPrefix(req.GetExecution().GetWorkflowId(), "split-runs-2-") {
+			if req.GetVersionedTransition().GetNamespaceFailoverVersion() != 2 || req.GetVersionedTransition().GetTransitionCount() != 1 || req.TargetClusterId != 1 {
+				return fmt.Errorf("unexpected displaced repair base %v target %d", req.VersionedTransition, req.TargetClusterId)
+			}
+			r.cold.syncs.Add(1)
+			fmt.Printf("displaced sync run=%s base=%v err=%v\n", req.Execution.RunId, req.VersionedTransition, err)
+		}
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reconnect-") {
 			if os.Getenv("FAILBACK_MISSING_INITIAL") == "true" {
 				a := resp.GetVersionedTransitionArtifact()
@@ -228,6 +238,8 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return err
 	}
 	var rejectedTask atomic.Int64
+	var staleSlot atomic.Int64
+	var firstSlot, replaySlot atomic.Int64
 	var connection int64
 	if r.outbound != nil {
 		connection = r.outbound.next.Add(1)
@@ -243,6 +255,30 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if r.cold != nil {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if id := firstSlot.Load(); id > 0 && ack > id {
+					if ack <= staleSlot.Load() {
+						continue
+					}
+					fmt.Printf("displaced blocked stream=%d first=%d last=%d exclusive=%d\n", connection, id, staleSlot.Load(), ack)
+					r.forkActivity.checkpoint <- ack
+					<-ctx.Done()
+					close(r.cold.disconnected)
+					return
+				}
+				if id := replaySlot.Load(); id > 0 && ack > id {
+					r.cold.covered.Store(ack)
+				}
+			}
+			if id := staleSlot.Load(); id > 0 {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if ack > id && staleSlot.CompareAndSwap(id, 0) {
+					r.forkActivity.checkpoint <- ack
+				}
 			}
 			if id := rejectedTask.Load(); id > 0 {
 				state := req.GetSyncReplicationState()
@@ -296,17 +332,61 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var grouped historypb.History
 	var groupedRun string
 	var activityUpdates []*replicationspb.ReplicationTask
+	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
+	var earlier *replicationspb.ReplicationTask
 	for {
 		resp, err := up.Recv()
 		if err != nil {
 			return err
 		}
 		if r.forkActivity != nil {
+			// Retain the entire stream prefix, including watermarks, while the
+			// source produces the heartbeat. Release in order after promotion.
+			buffer := len(delayed) != 0
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				// Restart also reconnects the receiver as a sender. Forward its
+				// replay unchanged without feeding old slots into the next gate.
+				if os.Getenv("DISPLACED_COLD") == "true" && r.forkActivity.version == 1 && r.repeatedDisplaced(task) {
+					continue
+				}
+				if r.cold != nil && r.cold.replayed(connection, task) {
+					replaySlot.Store(task.SourceTaskId)
+				}
+				if r.forkActivity.displaced(task) {
+					buffer = task.GetVersionedTransition().GetTransitionCount() < displacedTerminal()-1
+				}
 				if err := r.forkActivity.intercept(ctx, task); err != nil {
 					return err
 				}
+				if os.Getenv("DISPLACED_ORDER") == "true" && r.forkActivity.displaced(task) {
+					switch task.VersionedTransition.TransitionCount {
+					case 2:
+						earlier = task
+					case 3:
+						if earlier == nil || earlier.SourceTaskId >= task.SourceTaskId || earlier.Priority != task.Priority || earlier.GetSyncVersionedTransitionTaskAttributes().RunId != task.GetSyncVersionedTransitionTaskAttributes().RunId {
+							return fmt.Errorf("missing ordered heartbeat slots")
+						}
+						earlier.Attributes, task.Attributes = task.Attributes, earlier.Attributes
+						earlier.VersionedTransition, task.VersionedTransition = task.VersionedTransition, earlier.VersionedTransition
+						staleSlot.Store(task.SourceTaskId)
+						if r.cold != nil {
+							r.cold.original.Store(&displacedSlots{connection, earlier.SourceTaskId, task.SourceTaskId, earlier.GetSyncVersionedTransitionTaskAttributes().RunId})
+							firstSlot.Store(earlier.SourceTaskId)
+						}
+						fmt.Printf("displaced order 3 then 2 slots=%d,%d priority=%v\n", earlier.SourceTaskId, task.SourceTaskId, task.Priority)
+					}
+				}
 			}
+			if buffer {
+				delayed = append(delayed, resp)
+				continue
+			}
+			for _, frame := range delayed {
+				if err := down.SendMsg(frame); err != nil {
+					return err
+				}
+			}
+			delayed = nil
 		}
 		if r.outbound != nil {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
