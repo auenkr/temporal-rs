@@ -228,7 +228,11 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 					}
 					return nil
 				}
-				if err := cold.restart(ctx, round.winner, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown, false); err != nil {
+				restartCell := round.winner
+				if cold.sourceDown != nil {
+					restartCell = round.loser
+				}
+				if err := cold.restart(ctx, restartCell, uuid.MustParse(old.ActivityRunId), repairedRows, checkDown, false); err != nil {
 					return err
 				}
 				close(fork.terminal)
@@ -258,6 +262,9 @@ func differentActivityRuns(ctx context.Context, active, standby *restoreCluster,
 		if cold := round.loser.activityRelay.cold; cold != nil {
 			slots := cold.original.Load()
 			fmt.Printf("cold displaced replay stream=%d exclusive=%d syncs=%d\n", cold.replay.Load(), cold.covered.Load(), cold.syncs.Load())
+			if cold.sourceDown != nil && cold.coldBase.Load() != cold.replay.Load() {
+				return fmt.Errorf("missing cold source artifact on replacement stream")
+			}
 			if cold.terminal.Load() <= slots.last || cold.covered.Load() <= cold.terminal.Load() || cold.replay.Load() == 0 || cold.replay.Load() == cold.blocked.Load() || cold.syncs.Load() != 1 {
 				return fmt.Errorf("missing covered heartbeat verification replay or repeated repair")
 			}

@@ -260,7 +260,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
+	if offset != 0 && (os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -448,6 +448,9 @@ func globalRestore() (err error) {
 			observer.forkActivity = newActivityFork(2, 3)
 			if os.Getenv("DISPLACED_COLD") == "true" {
 				observer.cold = &coldDisplaced{disconnected: make(chan struct{})}
+				if os.Getenv("DISPLACED_SOURCE_RESTART") == "true" {
+					observer.cold.sourceDown = make(chan struct{})
+				}
 				if os.Getenv("DISPLACED_REPEAT") == "true" {
 					observer.cold.secondDown = make(chan struct{})
 				}

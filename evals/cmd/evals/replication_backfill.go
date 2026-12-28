@@ -268,7 +268,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					}
 					fmt.Printf("displaced blocked stream=%d first=%d last=%d exclusive=%d\n", connection, id, staleSlot.Load(), ack)
 					r.forkActivity.checkpoint <- ack
-					<-ctx.Done()
+					select {
+					case <-r.cold.sourceDown:
+						cancel()
+					case <-ctx.Done():
+					}
 					close(r.cold.disconnected)
 					return
 				}
@@ -363,6 +367,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				// replay unchanged without feeding old slots into the next gate.
 				if os.Getenv("DISPLACED_COLD") == "true" && r.forkActivity.version == 1 && r.repeatedDisplaced(task) {
 					continue
+				}
+				if r.cold != nil && r.cold.sourceDown != nil {
+					if replay, err := r.cold.sourceReplay(connection, task); err != nil {
+						return err
+					} else if replay {
+						if task.SourceTaskId == r.cold.terminal.Load() {
+							replaySlot.Store(task.SourceTaskId)
+						}
+						continue
+					}
 				}
 				if r.cold != nil && os.Getenv("DISPLACED_SOURCE") == "true" {
 					if replay, err := r.cold.regenerated(connection, task); err != nil {
