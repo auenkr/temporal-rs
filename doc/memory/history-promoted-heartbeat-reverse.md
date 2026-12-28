@@ -1,0 +1,47 @@
+# Reverse replication after promoted heartbeat expiry
+
+Base `246a0dccf`. The original Go owner stays online as the reverse receiver.
+Only the standby History process changes before promotion. Go is pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. Run the branch caller
+`history-promoted-heartbeat-reverse.yml` for both completion and final
+expiry across both replacement directions on disposable PostgreSQL.
+
+Check the former owner's local database independently of its Describe
+response. LastAttempt and LastHeartbeat must match the promoted owner's
+data bytes and last update transitions. At closure also compare Outcome.
+Public checks cover run, status, attempt, checkpoint, last failure, start
+and schedule times, close and result or terminal cause. Backoff must arrive
+before scheduled dispatch and pickup before the next heartbeat deadline.
+The fixture waits for replica pickup before responding to attempt two.
+Final convergence has a 30s bound. Each cell's ordered CHASM rows and
+execution record version must remain unchanged across the final 12s
+poll with no additional worker token. No writes are retried.
+
+## Difference and integration
+
+[52303030949](https://github.com/auenkr/temporal-rs/actions/runs/52303030949)
+at `6a09327a0` passed the four sender-to-replica comparisons. Both Rust
+sender jobs nevertheless showed version 2 counts 4/6/7 at backoff, pickup
+and closure. Go showed 4/5/6. Rust rewrote the logical scheduled dispatch
+as an immediate transfer before pickup. Pinned Go sends directly to
+Matching. M2 already fixed that write in `b2c4e345f`. Commit `c3ad32778`
+reuses its Rust hunks for verification on this base. Skip that commit
+where the M2 fix is present. The new comparison requires 4/5/6 explicitly.
+
+[52306976758](https://github.com/auenkr/temporal-rs/actions/runs/52306976758)
+at `212b85074376f04584b9a3f05dd7762a623c47ac` **failed overall**.
+Both completion jobs (Go→Rust 161767707694, Rust→Go 161767707691) and
+the Rust→Go limit job 161767707055 passed all strict checks. Go→Rust
+limit job 161767707636 timed out on the pre-existing Matching partition
+unload probe before the standalone fixture began. Its deadline and
+failure are unchanged.
+
+[52309028915](https://github.com/auenkr/temporal-rs/actions/runs/52309028915)
+at `af010e48f7e7ef34c41a8f5036d788412948a4ad` selected only the unexercised
+Go→Rust limit job 161774634838. It passed with the same Rust and evals
+code, three timer rows intact, version 2 counts 4/5/6, exact timeout cause
+and stable rows in both databases. The selection change was reverted.
+Together the two strict runs cover all four cases. These results cover
+two attempts and one original Go receiver. They do not demonstrate a Rust
+reverse receiver, replication stream task counts, failback after expiry
+or stability beyond the observation window.

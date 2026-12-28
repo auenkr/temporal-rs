@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [reverse-limit-promoted-heartbeat-retry]
+        fixture: [reverse-swap-promoted-heartbeat-retry, reverse-limit-promoted-heartbeat-retry]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: ${{ matrix.fixture }}
