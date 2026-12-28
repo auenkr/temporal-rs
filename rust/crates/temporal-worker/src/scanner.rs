@@ -5,6 +5,7 @@
 //! take tasks away from one that has it.
 
 pub mod executions;
+pub mod family;
 pub mod history;
 pub mod taskqueue;
 

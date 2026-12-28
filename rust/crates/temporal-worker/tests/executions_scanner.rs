@@ -11,6 +11,7 @@ use temporal_proto::temporal::api::{
     taskqueue::v1::TaskQueue,
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
+use temporal_worker::scanner::family::{BUILD_ID, INVARIANTS, Scan, BuildIdInput, register_build_id, register_invariant};
 use temporal_worker::scanner::executions::{
     ACTIVITY, TASK_QUEUE, WORKFLOW_TYPE, register_workflow,
 };
@@ -50,9 +51,9 @@ fn append(history: &mut History, kind: EventType, attributes: Event) {
     });
 }
 
-fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
+fn first_task(scan: Scan, custom: bool) -> (WorkflowTask, History, WorkflowExecution) {
     let workflow_type = WorkflowType {
-        name: WORKFLOW_TYPE.into(),
+        name: scan.workflow.into(),
     };
     let execution = WorkflowExecution {
         workflow_id: "fixture".into(),
@@ -65,7 +66,7 @@ fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
         Event::WorkflowExecutionStartedEventAttributes(WorkflowExecutionStartedEventAttributes {
             workflow_type: Some(workflow_type.clone()),
             task_queue: Some(TaskQueue {
-                name: TASK_QUEUE.into(),
+                name: scan.queue.into(),
                 ..Default::default()
             }),
             workflow_task_timeout: Some(prost_types::Duration {
@@ -73,6 +74,7 @@ fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
                 nanos: 0,
             }),
             original_execution_run_id: "run".into(),
+            input: custom.then(|| temporal_workflow::value::single(temporal_workflow::value::json(&BuildIdInput { namespace_list_page_size: 7, task_queue_list_page_size: 13, ignore_retention_time: true }))),
             ..Default::default()
         }),
     );
@@ -105,11 +107,13 @@ fn first_task() -> (WorkflowTask, History, WorkflowExecution) {
 
 #[tokio::test]
 async fn mocked_scavenger() {
+    let executions = Scan {workflow: WORKFLOW_TYPE, activity: ACTIVITY, queue: TASK_QUEUE};
+    for (scan, custom, invariant) in [(executions,false,false),(BUILD_ID,false,false),(BUILD_ID,true,false)].into_iter().chain(INVARIANTS.map(|s| (s,false,true))) {
     let mut registry = Registry::new();
-    register_workflow(&mut registry);
+    if invariant {register_invariant(&mut registry,scan);} else if scan.workflow == BUILD_ID.workflow {register_build_id(&mut registry);} else {register_workflow(&mut registry);}
     let registry = Arc::new(registry);
     for name in ["success", "failure"] {
-        let (mut task, mut h, execution) = first_task();
+        let (mut task, mut h, execution) = first_task(scan,custom);
         let mut run = Run::new(registry.clone(), Default::default());
         let Some(Completion::Task(mut request)) = run.process(&mut task, &Offline).await.unwrap()
         else {
@@ -121,7 +125,7 @@ async fn mocked_scavenger() {
         else {
             panic!("expected activity");
         };
-        assert_eq!(a.activity_type.as_ref().unwrap().name, ACTIVITY);
+        assert_eq!(a.activity_type.as_ref().unwrap().name, scan.activity);
         append(
             &mut h,
             EventType::WorkflowTaskCompleted,
@@ -222,7 +226,7 @@ async fn mocked_scavenger() {
             }),
         );
         match reply.commands.pop().unwrap().attributes.unwrap() {
-            Command::CompleteWorkflowExecutionCommandAttributes(done) if name == "success" => {
+            Command::CompleteWorkflowExecutionCommandAttributes(done) if !invariant && name == "success" => {
                 assert!(done.result.is_none());
                 append(
                     &mut h,
@@ -235,7 +239,7 @@ async fn mocked_scavenger() {
                     ),
                 );
             }
-            Command::FailWorkflowExecutionCommandAttributes(failed) if name == "failure" => {
+            Command::FailWorkflowExecutionCommandAttributes(failed) if !invariant && name == "failure" => {
                 assert!(failed.failure.is_some());
                 append(
                     &mut h,
@@ -249,6 +253,12 @@ async fn mocked_scavenger() {
                     ),
                 );
             }
+            Command::ContinueAsNewWorkflowExecutionCommandAttributes(next) if invariant => {
+                assert_eq!(next.workflow_type.as_ref().unwrap().name,scan.workflow);
+                assert_eq!(next.task_queue.as_ref().unwrap().name,scan.queue);
+                assert!(next.input.is_none());
+                append(&mut h, EventType::WorkflowExecutionContinuedAsNew, Event::WorkflowExecutionContinuedAsNewEventAttributes(WorkflowExecutionContinuedAsNewEventAttributes {workflow_type:next.workflow_type, task_queue:next.task_queue, workflow_task_completed_event_id:10,new_execution_run_id:"next".into(),..Default::default()}));
+            }
             other => panic!("unexpected {other:?}"),
         }
         replay(registry.clone(), "fixture", execution, h.clone())
@@ -256,10 +266,11 @@ async fn mocked_scavenger() {
             .unwrap();
         if let Some(dir) = std::env::var_os("SCANNER_DIR") {
             std::fs::write(
-                std::path::PathBuf::from(dir).join(format!("{name}.pb")),
+                std::path::PathBuf::from(dir).join(format!("{}-{custom}-{name}.pb",scan.workflow)),
                 h.encode_to_vec(),
             )
             .unwrap();
         }
+    }
     }
 }
