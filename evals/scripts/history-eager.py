@@ -22,7 +22,11 @@ expected.update({different[0]: 1, different[1]: 2})
 redirect = ["eager-cross-redirect", "eager-cross-redirect-denied"]
 cross.extend(redirect)
 expected.update({redirect[0]: 2, redirect[1]: 1})
-fallbacks = Counter(controls + ["eager-mixed"] + versioned + cross)
+deployments = ["eager-pinned", "eager-auto"]
+partial = [name + "-partial" for name in deployments]
+deployments.extend(partial)
+expected.update({name: 2 for name in deployments})
+fallbacks = Counter(controls + ["eager-mixed"] + versioned + cross + deployments)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
 
@@ -65,6 +69,14 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
             continue
         assert row['code'] == 'OK' and not row['message'], row
         assert row['caller'] == ('matching' if method == 'RecordActivityTaskStarted' else 'frontend'), row
+        if name in deployments:
+            assert row["deployment"] == name and row["version"] == "blue", row
+            if method == "RespondWorkflowTaskCompleted":
+                assert row["behavior"] == ("Pinned" if name.startswith("eager-pinned") else "AutoUpgrade"), row
+                if row["requests"]:
+                    assert [a["id"] for a in row["grants"] or []] == ["inline"], row
+            else:
+                assert row["worker"] == (name if row["id"] == "inline" else name + "-poller"), row
         if method == 'RespondWorkflowTaskCompleted':
             scheduled = row['requests'] or []
             if name == cancel and scheduled:
@@ -88,7 +100,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 assert name not in followups, row
                 followups[name] = row['run']
             for item in scheduled:
-                assert item['eager'] == (name != 'eager-optout'), row
+                assert item['eager'] == (name != 'eager-optout' and not (name in deployments and name not in partial and item['id'] == 'queued')), row
                 requests.append((name, row['run'], item['id']))
             for grant in row['grants'] or []:
                 assert grant['run'] == row['run'] and grant['id'] in [a['id'] for a in scheduled], row
@@ -130,4 +142,6 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     for mode in ('mixed', 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
     assert logs.count('eager grant control denied destination-denied-') == 1
-    print(side, "verified fourteen inline grants, fifteen fallback starts, two pre-start cancellations, twenty-nine completions and two legacy cross-queue rejections")
+    for name in partial:
+        assert logs.count('eager partial deployment grant ' + name) == 1, name
+    print(side, "verified eighteen inline grants, nineteen fallback starts, two pre-start cancellations, thirty-seven completions and two legacy cross-queue rejections")

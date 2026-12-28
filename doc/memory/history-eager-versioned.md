@@ -77,3 +77,18 @@ With the mixed, paused and cancellation controls retained, M2 now expects
 20 scenarios per owner, 14 inline grants, 15 Matching starts, two pre-start
 cancellations, 29 completions and two legacy rejections. These are expected
 counts for the combined checker. The source run covered 17 scenarios.
+
+## Deployment workers with pinned and auto-upgrade workflows
+
+On `wip/m5-eager-deployment`, `347252dcd` removes two unconditional Rust History dispatch failures. Deployment options can reach workflow task start with the target deployment and revision from Matching. Follow-up transfers can reach the existing workflow task directive builder with effective behavior, deployment and revision. The guards for legacy deployment series capabilities and workflow limiters remain. The blockers were identified in source. No pre-change failure run was dispatched.
+
+Targeted PostgreSQL `history_eager_peers` run `52188554692` (artifact `18007802352`) passed both deployment behaviors with an eager activity and an explicit opt-out. Expanded run `52190351202` at `211984c48e0664092e927333d836a647c98bb180` (job `161388360368`, artifact `18008896534`) retained those cases and added a partial grant per behavior. Pinned Go `6f1263af4e13f70502187053004d4680d582e043` and the Rust History swap each passed 21 scenarios once, with 15 inline grants, 17 Matching starts, 32 completions and two legacy rejections.
+
+The fixture seeds `blue` as current for both queue types via Matching SyncDeploymentUserData. Neither activity sets UseWorkflowBuildId. For partial grants, the Matching overlay requires both items to carry the expected deployment and build with count one, then grants only the first. The trace checks the deployment on workflow completions, Matching pickup and activity completions. Closed history on both sides linked schedule 5 → start 7 → completion 8 to the workflow worker and schedule 6 → start 10 → completion 11 to the distinct `-poller` identity, all attempt one. Both workflows also completed their follow-up workflow task on `blue`.
+
+These cases cover a stable current version on one queue. They do not exercise a rollout, a change of deployment during execution or the production grant allocation policy.
+
+The M2 integration retains the mixed, paused and same-task cancellation
+controls. Its 24 scenarios expect 18 inline grants, 19 Matching starts,
+two pre-start cancellations, 37 completions and two legacy rejections
+per owner. The 21-scenario source run did not exercise this combined set.

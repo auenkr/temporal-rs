@@ -140,10 +140,6 @@ impl WorkflowApi {
                 .worker_version_capabilities
                 .as_ref()
                 .is_some_and(|caps| caps.use_versioning && !caps.deployment_series_name.is_empty())
-                || poll
-                    .deployment_options
-                    .as_ref()
-                    .is_some_and(|options| options.worker_versioning_mode > 1)
                 || !req.limiters.is_empty()
             {
                 return Err(Error::NotPorted("versioned or limited workflow dispatch"));
@@ -279,9 +275,6 @@ impl WorkflowApi {
             return Ok(None);
         }
         let info = state.execution_info();
-        if state.effective_versioning_behavior() as i32 != 0 {
-            return Err(Error::NotPorted("versioned transfer"));
-        }
         let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);
         let request = AddWorkflowTaskRequest {
             namespace_id: key.namespace_id.clone(),

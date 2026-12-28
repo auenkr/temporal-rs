@@ -24,6 +24,12 @@ system.enableActivityEagerDispatchCheck:
   - value: true
     constraints:
       namespace: eager-cross-redirect-denied
+  - value: true
+    constraints:
+      namespace: eager-pinned-partial
+  - value: true
+    constraints:
+      namespace: eager-auto-partial
 frontend.workerVersioningDataAPIs:
   - value: true
     constraints:
