@@ -88,11 +88,22 @@ impl VersionReader for Reads {
                 true,
             ));
         }
-        let task_queue_infos = self.1.task_queues(&ctx, &version).await?;
-        Ok(WorkerDeploymentVersionInfo {
-            task_queue_infos,
-            ..Default::default()
-        })
+        let info = self.1.describe_version(&ctx, &version).await?;
+        let configured = version.starts_with("probe.read.") || version.starts_with("probe:read.");
+        let valid = match &info.compute_config {
+            None => !configured,
+            Some(config) => {
+                configured
+                    && config.scaling_groups.len() == 1
+                    && config.scaling_groups.get("primary").is_some_and(|group| {
+                        group.task_queue_types == [1, 2] && group.region_ids == ["fixture"]
+                    })
+            }
+        };
+        if !valid {
+            return Err(Error::application("controller mismatch", "Fixture", true));
+        }
+        Ok(info)
     }
 
     async fn is_version_missing_task_queues(

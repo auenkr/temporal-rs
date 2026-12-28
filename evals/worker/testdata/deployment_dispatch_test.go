@@ -227,7 +227,9 @@ func TestDeploymentDispatch(t *testing.T) {
 		}
 		if os.Getenv("DEPLOYMENT_READ_PROBE") == "1" {
 			if phase == 0 {
-				for _, key := range []string{"build", build, "missing", "empty", "present", "rate"} {
+				start(selected, target, "probe-controller", "temporal-sys-worker-controller-instance:probe:configured")
+				start(selected, target, "probe-controller-error", "temporal-sys-worker-controller-instance:probe:broken")
+				for _, key := range []string{"build", build, "missing", "empty", "present", "rate", "broken"} {
 					families := map[string]*deploy.VersionLocalState_TaskQueueFamilyData{
 						"probe-queue": {TaskQueues: map[int32]*deploy.TaskQueueVersionData{1: {}, 2: {}}},
 					}
@@ -247,6 +249,10 @@ func TestDeploymentDispatch(t *testing.T) {
 					state := &deploy.QueryDescribeVersionResponse{VersionState: &deploy.VersionLocalState{
 						Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: key}, TaskQueueFamilies: families,
 					}}
+					if key == build {
+						// Controller identity comes from the returned version, not the query key.
+						state.VersionState.Version.BuildId = "configured"
+					}
 					start(selected, target, "probe-version-state", wd.GenerateVersionWorkflowID("probe", key), state)
 				}
 				_, err := queues.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
@@ -264,7 +270,7 @@ func TestDeploymentDispatch(t *testing.T) {
 				must(err)
 			}
 			checkBacklog(t, ctx, queues, nsID, phase)
-			labels := []string{"describe", "discovery", "missing", "empty", "present", "rate"}
+			labels := []string{"describe", "discovery", "missing", "empty", "present", "rate", "broken"}
 			if phase == 1 {
 				labels = append(labels, "reassigned")
 			}
@@ -301,13 +307,22 @@ func TestDeploymentDispatch(t *testing.T) {
 					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: "probe.build"}
 					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{}
 				}
-				if label == "discovery" {
+				if label == "broken" {
+					activity = "DescribeVersionFromWorkerDeployment"
+					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: next}
+					_, err := selected.WorkflowService().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{Namespace: target, Version: next})
+					require.ErrorContains(t, err, "controller probe failure")
+				} else if label == "discovery" {
 					activity = "DescribeVersionFromWorkerDeployment"
 					version := "probe" + []string{".", ":"}[phase] + build
 					input = &deploy.DescribeVersionFromWorkerDeploymentActivityArgs{Version: version}
 					reply, err := selected.WorkflowService().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{Namespace: target, Version: version})
 					must(err)
 					queues := reply.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos()
+					groups := reply.GetWorkerDeploymentVersionInfo().GetComputeConfig().GetScalingGroups()
+					require.Len(t, groups, 1)
+					require.Equal(t, []string{"fixture"}, groups["primary"].GetRegionIds())
+					require.Equal(t, []enums.TaskQueueType{1, 2}, groups["primary"].GetTaskQueueTypes())
 					require.Len(t, queues, 3)
 					want = &deploy.DescribeVersionFromWorkerDeploymentActivityResult{TaskQueueInfos: queues}
 					t.Logf("Go version discovery phase=%d version=%s queues=%v", phase, version, queues)
@@ -356,11 +371,23 @@ func TestDeploymentDispatch(t *testing.T) {
 						require.True(t, proto.Equal(want, got), "Go %v Rust %v", want, got)
 						events = append(events, "done")
 					}
-					require.Nil(t, event.GetActivityTaskFailedEventAttributes())
+					if attr := event.GetActivityTaskFailedEventAttributes(); attr != nil {
+						require.Equal(t, "broken", label)
+						require.Contains(t, attr.GetFailure().GetMessage(), "controller probe failure")
+						events = append(events, "failed")
+					}
+					if event.GetWorkflowExecutionFailedEventAttributes() != nil {
+						events = append(events, "failed workflow")
+					}
 					require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
 					if event.GetWorkflowExecutionCompletedEventAttributes() != nil {
 						events = append(events, "closed")
 					}
+				}
+				if label == "broken" {
+					require.Equal(t, []string{activity, "started", "failed", "failed workflow"}, events)
+					t.Logf("verified controller failure phase=%d owner=%s", phase, identity)
+					continue
 				}
 				require.Equal(t, []string{activity, "started", "done", "closed"}, events)
 				if label == "rate" {

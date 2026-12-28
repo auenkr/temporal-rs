@@ -1,4 +1,5 @@
 mod backlog;
+mod controller;
 use std::sync::Arc;
 
 use temporal_common::{
@@ -11,7 +12,10 @@ use temporal_namespace::Namespace;
 use temporal_proto::temporal::{
     api::{
         common::v1::WorkflowExecution,
-        deployment::v1::worker_deployment_version_info::VersionTaskQueueInfo,
+        compute::v1::ComputeConfig,
+        deployment::v1::{
+            WorkerDeploymentVersionInfo, worker_deployment_version_info::VersionTaskQueueInfo,
+        },
         query::v1::WorkflowQuery, workflowservice::v1::QueryWorkflowRequest,
     },
     server::api::{
@@ -32,6 +36,7 @@ pub struct VersionDiscovery {
 struct DiscoveredVersion {
     version: Option<temporal_worker_versioning::Version>,
     queues: Vec<VersionTaskQueueInfo>,
+    compute_config: Option<ComputeConfig>,
 }
 
 impl VersionDiscovery {
@@ -48,11 +53,11 @@ impl VersionDiscovery {
         }
     }
 
-    pub async fn task_queues(
+    pub async fn describe_version(
         &self,
         ctx: &ActivityContext,
         raw: &str,
-    ) -> Result<Vec<VersionTaskQueueInfo>, Error> {
+    ) -> Result<WorkerDeploymentVersionInfo, Error> {
         if ctx.info.namespace != self.namespace {
             return Err(Error::application(
                 "deployment namespace mismatch",
@@ -62,7 +67,12 @@ impl VersionDiscovery {
         }
         tokio::select! {
             () = ctx.cancel.cancelled() => Err(Error::canceled(None)),
-            result = self.query(raw) => result.map(|info| info.queues).map_err(|error| crate::service_error(&error)),
+            result = self.query(raw) => result.map(|info| WorkerDeploymentVersionInfo {
+                task_queue_infos: info.queues,
+                compute_config: info.compute_config,
+                deployment_version: info.version.as_ref().map(version::to_external),
+                ..Default::default()
+            }).map_err(|error| crate::service_error(&error)),
         }
     }
 
@@ -141,7 +151,9 @@ impl VersionDiscovery {
                 });
             }
         }
+        let controller = version::to_string_v32(state.version.as_ref());
         Ok(DiscoveredVersion {
+            compute_config: self.controller(controller).await?,
             version: state.version,
             queues,
         })
