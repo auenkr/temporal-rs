@@ -824,3 +824,16 @@ Go→Go package formatting step flagged the standalone promotion guard.
 [The isolated formatting recheck](https://github.com/auenkr/temporal-rs/actions/runs/52254240296)
 passed at `414afe0e4` after whitespace-only Rust changes. The comparison
 matrix was not repeated.
+
+## M2 queue for automatic import routing
+
+Queue `t3/history-import-auto-route` range `d79274d96..4cbf6e742` once.
+Fixture `dab82dce7` and evidence-only `4cbf6e742` apply cleanly over
+`1f3eabc8d`. Preserve the explicit transfer, blocked takeover and staged
+overlap controls. No production changes are needed.
+
+[Source Actions 52138804014](https://github.com/auenkr/temporal-rs/actions/runs/52138804014)
+passed all four owner pairs. AUTO_IMPORT seeds only the initial non-owner
+and uses explicit bounded backoff. It covers neither dynamic client discovery
+nor the default retry budget. The survivor read is live. Combined verification
+remains pending.
