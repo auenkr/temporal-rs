@@ -8,6 +8,32 @@ type Reply<T> = std::result::Result<Response<T>, Status>;
 pub(super) use crate::workflow::mutable_state::standalone::Update;
 
 impl HistoryHandler {
+    async fn standalone_operator<T: Default>(
+        &self,
+        namespace_id: String,
+        activity_id: String,
+        run_id: String,
+        update: Update,
+    ) -> Reply<T> {
+        let engine = self
+            .engine(&namespace_id, &activity_id)
+            .await
+            .map_err(|err| self.status(err))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        let token = Task {
+            namespace_id,
+            activity_id,
+            run_id,
+            ..Default::default()
+        };
+        api.update_standalone(token, update)
+            .await
+            .map_err(|err| self.status(err))?;
+        Ok(Response::new(T::default()))
+    }
+
     pub(super) async fn standalone_heartbeat(
         &self,
         token: Task,
@@ -85,11 +111,22 @@ macro_rules! activity_service {
             async fn request_cancel_activity_execution(&self, request:Request<svc::RequestCancelActivityExecutionRequest>)->Reply<svc::RequestCancelActivityExecutionResponse>{
                 let input=request.into_inner();
                 let req=input.frontend_request.ok_or_else(||Status::invalid_argument("missing cancel request"))?;
-                let engine=self.engine(&input.namespace_id,&req.activity_id).await.map_err(|e|self.status(e))?;
-                let api=engine.workflows().ok_or_else(||Status::unavailable("History engine unavailable"))?;
-                let token=Task{namespace_id:input.namespace_id,activity_id:req.activity_id.clone(),run_id:req.run_id.clone(),..Default::default()};
-                api.update_standalone(token,Update::RequestCancel(req)).await.map_err(|e|self.status(e))?;
-                Ok(Response::new(Default::default()))
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::RequestCancel(req)).await
+            }
+            async fn pause_activity_execution(&self, request: Request<svc::PauseActivityExecutionRequest>) -> Reply<svc::PauseActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing pause request"))?;
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Pause(req)).await
+            }
+            async fn unpause_activity_execution(&self, request: Request<svc::UnpauseActivityExecutionRequest>) -> Reply<svc::UnpauseActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing unpause request"))?;
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Unpause(req)).await
+            }
+            async fn reset_activity_execution(&self, request: Request<svc::ResetActivityExecutionRequest>) -> Reply<svc::ResetActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing reset request"))?;
+                self.standalone_operator(input.namespace_id, req.activity_id.clone(), req.run_id.clone(), Update::Reset(req)).await
             }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let input = request.into_inner();
@@ -109,8 +146,5 @@ activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
     terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
     delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
-    pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
-    unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
-    reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,
     update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
 }
