@@ -1,0 +1,11 @@
+name: Standalone stale pickup after activity ID reuse
+on:
+  push:
+    branches: [t3/history-standalone-reuse-swap, wip/m2-reuse-swap]
+permissions:
+  contents: read
+jobs:
+  reuse:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_reuse_swap
