@@ -361,7 +361,6 @@ impl Shared {
             worker_instance_key: self.instance_key.clone(),
             task_queue: self.config.task_queue.clone(),
             task_queue_types: types,
-            ..Default::default()
         };
         let result = self
             .client

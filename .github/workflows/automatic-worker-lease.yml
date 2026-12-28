@@ -68,7 +68,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo fmt --all -- --check > "$RUNNER_TEMP/format" || head -100 "$RUNNER_TEMP/format"
+          cargo fmt --all -- --check
           features=()
           if [[ "$WORKER_IMPL" == rust ]]; then
             features=(--features worker-batch)
@@ -94,7 +94,9 @@ jobs:
             EVALS_SCENARIO=frontend_worker_lease ../bin/executor.test -test.v -test.timeout=8m -test.run '^TestFrontendWorkerLease$' | tee "$RESULTS/public.log"
             grep -F -- '--- PASS: TestFrontendWorkerLease' "$RESULTS/public.log"
           fi
-          test ! -s "$RUNNER_TEMP/format"
+      - working-directory: rust
+        if: matrix.history == 'rust'
+        run: cargo clippy -p temporal-workflow --all-targets --locked -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
