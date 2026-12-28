@@ -163,9 +163,14 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			}
 			trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
 		}
-		return streamProof(ctx, "after", active, standby, trace)
-	}
-	if !defaults {
+		if err := streamProof(ctx, "after", active, standby, trace); err != nil {
+			return err
+		}
+		mode := os.Getenv("RESTORE_RUST_PEERS")
+		if mode != "receiver" && mode != "history" {
+			return nil
+		}
+	} else if !defaults {
 		return nil
 	}
 	if err := standby.close(); err != nil {
@@ -178,6 +183,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
+	cold := map[string]any{}
 	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
@@ -188,6 +194,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return fmt.Errorf("post-ack epoch=%d next=%d expected at least %d: %v", owner, ack, durable, err)
 		}
 		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
+		cold["epoch"], cold["checkpoint"], cold["events"] = owner, ack, len(got.Events)
 		return nil
 	}); err != nil {
 		return err
@@ -199,13 +206,17 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return err
 	}
-	return awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
+	if err := awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
+		cold["closedEvents"] = len(got.Events)
 		return nil
-	})
+	}); err != nil || defaults {
+		return err
+	}
+	return streamProof(ctx, "cold", active, standby, cold)
 }
 
 func streamProof(ctx context.Context, phase string, active, standby *restoreCluster, trace map[string]any) error {

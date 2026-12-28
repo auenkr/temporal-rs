@@ -39,26 +39,29 @@ def capture(phase):
     folder = Path(os.environ['RESULTS']) / 'native-stream'
     folder.mkdir(exist_ok=True)
     mode = os.environ['RESTORE_RUST_PEERS']
-    active = listener(sys.argv[2], 7234, modes[mode])
+    active = listener(sys.argv[2], 7234, modes[mode][0])
     before = folder / 'before.json'
     if phase == 'before':
         before.write_text(json.dumps(active))
         return
-    require(phase == 'after' and json.loads(before.read_text()) == active, active)
-    standby = listener(sys.argv[3], 8234, 'go')
+    require(phase in ('after', 'cold') and json.loads(before.read_text()) == active, active)
+    standby = listener(sys.argv[3], 8234, modes[mode][1])
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
-    (folder / 'trace.json').write_text(json.dumps(trace, indent=2))
+    path = 'cold.json' if phase == 'cold' else 'trace.json'
+    (folder / path).write_text(json.dumps(trace, indent=2))
 
 
-def pair():
+def pair(receiver):
     reports = {}
-    for mode, implementation in modes.items():
+    for mode, (implementation, destination) in modes.items():
+        if destination != receiver:
+            continue
         folder = Path('captures') / ('stream-evidence-native-' + mode)
         trace = json.loads((folder / 'trace.json').read_text())
         require(trace['identity'] == identity and trace['mode'] == mode, trace)
         require(trace['active'] == json.loads((folder / 'before.json').read_text()), trace)
-        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, 'go')]:
+        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, receiver)]:
             owner = trace[role]
             binary = 'temporal-server-go' if impl == 'go' else 'temporal-server'
             require(owner['binary'] == binary and owner['port'] == port and owner['inode'] > 0, owner)
@@ -73,18 +76,30 @@ def pair():
         first_bound, replay_bound = trace['bounds']
         require(initial < replay <= final and 0 < start == unchanged <= trace['task'] < ack, trace)
         require(trace['task'] < min(first_bound, replay_bound), trace)
+        if receiver == 'rust':
+            cold = json.loads((folder / 'cold.json').read_text())
+            require(cold['identity'] == identity and cold['mode'] == mode and cold['active'] == trace['active'], cold)
+            require(cold['epoch'] > final and cold['checkpoint'] >= ack, cold)
+            require(cold['events'] == 2 and cold['closedEvents'] == 3, cold)
+            for key in ('port', 'binary', 'services'):
+                require(cold['standby'][key] == trace['standby'][key], cold)
+            for key in ('pid', 'inode'):
+                require(cold['standby'][key] != trace['standby'][key], cold)
+            trace['cold'] = cold
         reports[implementation] = trace
+    require(set(reports) == {'go', 'rust'}, reports)
     Path('stream-evidence.json').write_text(json.dumps(reports, indent=2))
     print(json.dumps(reports))
 
 
-modes = {'go': 'go', 'sender': 'rust'}
+modes = {'go': ('go', 'go'), 'sender': ('rust', 'go'),
+         'receiver': ('go', 'rust'), 'history': ('rust', 'rust')}
 identity = {key: os.environ[key] for key in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
 identity['go'] = '6f1263af4e13f70502187053004d4680d582e043'
 root = Path(__file__).resolve().parents[2]
 for directory, revision in [(root, identity['GITHUB_SHA']), (root / 'go', identity['go'])]:
     require(subprocess.check_output(['git', '-C', directory, 'rev-parse', 'HEAD'], text=True).strip() == revision, directory)
 if sys.argv[1] == 'pair':
-    pair()
+    pair(sys.argv[2] if len(sys.argv) > 2 else 'go')
 else:
     capture(sys.argv[1])

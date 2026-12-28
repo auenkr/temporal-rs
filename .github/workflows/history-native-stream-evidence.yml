@@ -1,6 +1,11 @@
 name: History native stream evidence
 on:
   workflow_dispatch:
+    inputs:
+      receiver:
+        type: choice
+        options: [go, rust]
+        default: go
 permissions:
   contents: read
   actions: read
@@ -8,7 +13,7 @@ jobs:
   native:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: native-stream-evidence
+      fixture: ${{ inputs.receiver == 'rust' && 'native-stream-receiver' || 'native-stream-evidence' }}
       global_restore: true
       history_case: native_stream
   evidence:
@@ -22,9 +27,10 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          RECEIVER: ${{ inputs.receiver }}
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'stream-evidence-*' --dir captures
-          python3 evals/scripts/native-stream.py pair
+          python3 evals/scripts/native-stream.py pair "$RECEIVER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: history-stream-evidence

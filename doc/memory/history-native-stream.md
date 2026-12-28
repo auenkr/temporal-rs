@@ -86,3 +86,35 @@ method to unary counts or pool results across revisions.
 ### M2 integration
 
 The standalone manual workflow uses the same native-stream-evidence fixture and pairing script as the [supplemental audit](https://github.com/auenkr/temporal-rs/actions/runs/52352616911). That run at da22940b6 retained Go and Rust sender artifacts 18073284365 and 18075675892. M2 gates capture with STREAM_PROOF so unrelated native stream cases keep their existing behavior. The standalone wrapper was added separately without repeating the producer runs. The evidence remains separate from unary inventory counts.
+
+## Rust receiver pair and cold readback
+
+`t3/history-native-stream-receiver` extends `6f4032e79`. Actions `52174056913`
+attempt 1 passed at `e0105800e43ed72e839122b6087fa9bd33ab42b3` with the
+same Go pin. Pair job `161339702134`, `history-stream-evidence` artifact
+`18001094015`. Dispatch `history-native-stream-evidence.yml` with
+`receiver=rust` to select only the two Rust receiver lanes. Unlike the
+older default-interval Go → Rust check, this also compares Rust → Rust
+with the same fast shard writes, live listener attribution and digest checks.
+
+| Source | Job | Task / exclusive bound | Rust receiver PID before → after cold restart |
+| --- | --- | --- | --- |
+| Go | 161335710751 | 1048582 / 1048583 | 25216 → 25858 |
+| Rust | 161335710453 | 1048581 / 1048582 | 23640 → 24294 |
+
+Both direct reads replayed the identical task after source reacquisition
+(epoch 1 → 2, PostgreSQL reader `8589934593` unchanged at `1048576`).
+Native Rust consumption matched both local events with redirection disabled
+and advanced the durable next cursor to `2097152`. After stopping standby,
+closing the source shard and starting a new Rust listener on 8234, the same
+two events were readable at epoch 3 with next `3145728`. A fresh termination
+then produced exactly three matching events. No runtime fix was needed.
+This is graceful restart after durable acknowledgement, not a crash during
+apply or a measurement of wire timing. The earlier Go receiver pair remains
+separate evidence at its own revision; no unary coverage change.
+
+M2 retains opt-in proof capture and artifact upload for both dedicated
+fixtures. Only the Rust receiver fixture selects native-receiver and
+native-history. Keep the fast non-capture return in the else branch so
+Rust proof runs reach the cold restart. The integrated workflow defaults
+to Go and uses manual dispatch. The run above measured the source branch.
