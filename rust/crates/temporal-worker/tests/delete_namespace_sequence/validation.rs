@@ -174,7 +174,12 @@ async fn parent_validation() {
             _ if allowed => 4,
             _ => panic!("unknown rejection {case}"),
         };
-        let order = [GET_INFO, CHECK_PROTECTED, CHECK_NEXUS, MARK_NAMESPACE_DELETED];
+        let order = [
+            GET_INFO,
+            CHECK_PROTECTED,
+            CHECK_NEXUS,
+            MARK_NAMESPACE_DELETED,
+        ];
         assert_eq!(recorded, order[..count], "{case}");
         let checked_cluster = count > 0 && !case.starts_with("system-");
         assert_eq!(versions, i32::from(checked_cluster), "{case}");
