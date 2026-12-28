@@ -1,0 +1,115 @@
+//! Optional scanner queues for isolated global workers. No default implementations.
+use super::*;
+use crate::scanner::{executions, family::{self, BuildIdInput, Scan}};
+use temporal_workflow::{ActivityContext, Error, value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scanner {
+    Executions,
+    BuildId,
+    OverdueNextAction,
+    StuckOpen,
+    UnknownState,
+}
+
+impl Scanner {
+    pub fn spec(self) -> Scan {
+        match self {
+            Self::Executions => Scan {
+                workflow: executions::WORKFLOW_TYPE,
+                activity: executions::ACTIVITY,
+                queue: executions::TASK_QUEUE,
+            },
+            Self::BuildId => family::BUILD_ID,
+            Self::OverdueNextAction => family::INVARIANTS[0],
+            Self::StuckOpen => family::INVARIANTS[1],
+            Self::UnknownState => family::INVARIANTS[2],
+        }
+    }
+}
+
+impl Global {
+    /// A queue becomes available only together with its activity dependency.
+    /// This does not start scanner workflows or install any storage clients.
+    pub fn bind_scanner<F>(
+        &mut self,
+        kind: Scanner,
+        activity: impl Fn(ActivityContext, Option<BuildIdInput>) -> F + Send + Sync + 'static,
+    ) -> Result<(), String>
+    where
+        F: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        check_namespace(&self.namespace)?;
+        let spec = kind.spec();
+        if self.bound_scanners.contains_key(spec.queue) {
+            return Err(format!("scanner already bound: {}", spec.queue));
+        }
+        let mut registry = Registry::new();
+        match kind {
+            Scanner::Executions => executions::register_workflow(&mut registry),
+            Scanner::BuildId => family::register_build_id(&mut registry),
+            _ => family::register_invariant(&mut registry, spec),
+        }
+        let activity = Arc::new(activity);
+        registry.activity(spec.activity, move |ctx, input| {
+            let activity = activity.clone();
+            async move {
+                let args = input.as_ref().map_or(&[][..], |p| p.payloads.as_slice());
+                let decoded = match (kind, args) {
+                    (Scanner::BuildId, [arg]) => Some(value::from_json(Some(arg))
+                        .map_err(|e| Error::application(e.0, "InvalidInput", true))?),
+                    (Scanner::BuildId, _) => return Err(Error::application("expected build ID input", "InvalidInput", true)),
+                    (_, []) => None,
+                    _ => return Err(Error::application("unexpected scanner input", "InvalidInput", true)),
+                };
+                activity(ctx, decoded).await?;
+                Ok(None)
+            }
+        });
+        registry.run_activities_as(scanner::activity_caller());
+        self.bound_scanners.insert(spec.queue, registry);
+        Ok(())
+    }
+
+    /// The same paired registrations used by the isolated worker's queue loop.
+    pub fn bound_scanners(&self) -> impl Iterator<Item = (&'static str, Registry)> + '_ {
+        self.bound_scanners.iter().map(|(&queue, registry)| (queue, registry.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
+    use temporal_rpc::client::{Connection, Options, Target};
+
+    struct Offline;
+    #[tonic::async_trait]
+    impl HistoryService for Offline {}
+
+    #[tokio::test]
+    async fn only_bound_queues_enter_the_service_loop() {
+        let config = Collection::noop();
+        let mut global = Global::isolated(
+            "evals-scanner-queues".into(),
+            Frontend::new(Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap()),
+            config.clone(),
+            Handler::noop(),
+            Arc::new(Dlq {history:Arc::new(Offline),admin:Arc::new(|_|panic!("no admin"))}),
+            parent_close::Forwarding::new("fixture".into(),config,|_|panic!("no forwarding")),
+        ).unwrap();
+        let baseline = global.queues(false).len();
+        assert_eq!(baseline, 2);
+        for (i, kind) in [Scanner::Executions, Scanner::BuildId, Scanner::OverdueNextAction, Scanner::StuckOpen, Scanner::UnknownState].into_iter().enumerate() {
+            global.bind_scanner(kind, |_,_| async { panic!("no dispatch") }).unwrap();
+            let queues = global.queues(false);
+            assert_eq!(queues.len(),baseline+i+1);
+            let name=kind.spec().queue;
+            assert_eq!(queues.iter().filter(|(q,_)| *q==name).count(),1);
+            let opts=global.options(name,"fixture");
+            assert_eq!(opts.task_queue,name);
+            assert_eq!(opts.namespace,"evals-scanner-queues");
+            assert_eq!(opts.max_heartbeat_throttle_interval,std::time::Duration::from_secs(1));
+        }
+    }
+}

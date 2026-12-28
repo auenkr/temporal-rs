@@ -11,12 +11,12 @@ use temporal_proto::temporal::api::{
     taskqueue::v1::TaskQueue,
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::scanner::executions::{
-    ACTIVITY, TASK_QUEUE, WORKFLOW_TYPE, register_workflow,
-};
-use temporal_worker::scanner::family::{
-    BUILD_ID, BuildIdInput, INVARIANTS, Scan, register_build_id, register_invariant,
-};
+use temporal_worker::scanner::family::{BuildIdInput,Scan};
+use temporal_worker::{dlq::Dlq, global::{Global, Scanner}, parent_close::Forwarding};
+use temporal_rpc::client::{Connection,Options,Target};
+use temporal_dynamicconfig::Collection;
+use temporal_common::metrics::Handler;
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkflowTask, replay,
 };
@@ -115,28 +115,14 @@ fn first_task(scan: Scan, custom: bool) -> (WorkflowTask, History, WorkflowExecu
 
 #[tokio::test]
 async fn mocked_scavenger() {
-    let executions = Scan {
-        workflow: WORKFLOW_TYPE,
-        activity: ACTIVITY,
-        queue: TASK_QUEUE,
-    };
-    for (scan, custom, invariant) in [
-        (executions, false, false),
-        (BUILD_ID, false, false),
-        (BUILD_ID, true, false),
-    ]
-    .into_iter()
-    .chain(INVARIANTS.map(|s| (s, false, true)))
-    {
-        let mut registry = Registry::new();
-        if invariant {
-            register_invariant(&mut registry, scan);
-        } else if scan.workflow == BUILD_ID.workflow {
-            register_build_id(&mut registry);
-        } else {
-            register_workflow(&mut registry);
-        }
-        let registry = Arc::new(registry);
+    for (kind,custom) in KINDS.map(|kind|(kind,false)).into_iter().chain([(Scanner::BuildId,true)]) {
+        let scan = kind.spec();
+        let invariant = !matches!(kind,Scanner::Executions|Scanner::BuildId);
+        let mut global = isolated("evals-scanner-replay").unwrap();
+        global.bind_scanner(kind, |_,_| async {panic!("replay must never run an activity")}).unwrap();
+        let (queue,registry)=global.bound_scanners().next().unwrap();
+        assert_eq!(queue,scan.queue);
+        let registry=Arc::new(registry);
         for name in ["success", "failure"] {
             let (mut task, mut h, execution) = first_task(scan, custom);
             let mut run = Run::new(registry.clone(), Default::default());
@@ -317,6 +303,71 @@ async fn mocked_scavenger() {
                 )
                 .unwrap();
             }
+        }
+    }
+}
+
+const KINDS: [Scanner;5] = [Scanner::Executions,Scanner::BuildId,Scanner::OverdueNextAction,Scanner::StuckOpen,Scanner::UnknownState];
+
+#[tonic::async_trait]
+impl HistoryService for Offline {}
+
+fn isolated(namespace: &str) -> Result<Global,String> {
+    let config = Collection::noop();
+    let frontend = temporal_workflow::worker::Frontend::new(Connection::new(Target::Host("127.0.0.1:1".into()),Options::default()).unwrap());
+    Global::isolated(namespace.into(),frontend,config.clone(),Handler::noop(),Arc::new(Dlq{
+        history:Arc::new(Offline),admin:Arc::new(|_|panic!("no admin")),
+    }),Forwarding::new("fixture".into(),config,|_|panic!("no forwarding")))
+}
+
+// Exercise the registered closures through the local dispatcher. No poller,
+// real activity or backend is started. Workflow replay uses remote commands above.
+#[tokio::test]
+async fn paired_bindings() {
+    assert!(isolated("temporal-system").is_err());
+    let mut global=isolated("evals-scanner-bindings").unwrap();
+    assert_eq!(global.bound_scanners().count(),0);
+    let calls=Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (i,kind) in KINDS.into_iter().enumerate() {
+        let observed=calls.clone();
+        global.bind_scanner(kind,move |ctx,input|{
+            let observed=observed.clone();
+            async move {
+                assert_eq!(ctx.info.activity_type,kind.spec().activity);
+                if kind==Scanner::BuildId {
+                    let input=input.unwrap();
+                    assert_eq!((input.namespace_list_page_size,input.task_queue_list_page_size,input.ignore_retention_time),(7,13,true));
+                } else { assert!(input.is_none()); }
+                observed.lock().unwrap().push(kind);
+                Ok(())
+            }
+        }).unwrap();
+        assert!(global.bind_scanner(kind,|_,_|async{panic!("duplicate")}).is_err());
+        assert_eq!(global.bound_scanners().count(),i+1);
+    }
+    for (queue,registry) in global.bound_scanners() {
+        let kind=KINDS.into_iter().find(|k| k.spec().queue==queue).unwrap();
+        for valid in [true,false] {
+            let mut probe=registry.clone();
+            probe.workflow("binding-probe", move |ctx,input|async move {
+                let options=temporal_workflow::LocalActivityOptions{
+                    start_to_close:temporal_workflow::Duration::from_secs(5),..Default::default()
+                };
+                ctx.execute_local_activity(options,kind.spec().activity,input.unwrap_or_default().payloads).get().await?;
+                Ok(None)
+            });
+            let (mut task,_,_)=first_task(Scan{workflow:"binding-probe",..kind.spec()},(kind==Scanner::BuildId)==valid);
+            let mut run=Run::new(Arc::new(probe),Default::default());
+            let Some(Completion::Task(reply))=run.process(&mut task,&Offline).await.unwrap() else {panic!("probe failed")};
+            assert_eq!(reply.commands.len(),2);
+            assert!(matches!(reply.commands[0].attributes,Some(Command::RecordMarkerCommandAttributes(_))));
+            match &reply.commands[1].attributes {
+                Some(Command::CompleteWorkflowExecutionCommandAttributes(_)) if valid => (),
+                Some(Command::FailWorkflowExecutionCommandAttributes(_)) if !valid => (),
+                other=>panic!("unexpected binding result {other:?}"),
+            }
+            assert_eq!(calls.lock().unwrap().pop(),if valid {Some(kind)} else {None});
+            assert!(calls.lock().unwrap().is_empty());
         }
     }
 }

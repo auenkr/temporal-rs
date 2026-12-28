@@ -27,6 +27,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+mod scanners;
+pub use scanners::Scanner;
 pub use deletion::register_namespace_lookup;
 
 struct HistoryScan {
@@ -44,6 +46,7 @@ pub struct Global {
     forwarding: parent_close::Forwarding,
     deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
+    bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
 
@@ -74,6 +77,7 @@ impl Global {
             deletion: None,
             scanner: None,
             history_scan: None,
+            bound_scanners: Default::default(),
         })
     }
 
@@ -147,6 +151,7 @@ impl Global {
             scan.run_activities_as(scanner::activity_caller());
             result.push((scanner::history::TASK_QUEUE, scan));
         }
+        result.extend(self.bound_scanners());
         if parent_enabled {
             let mut parent = Registry::new();
             parent_close::register_workflow(&mut parent);
@@ -162,7 +167,7 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
-        let mut options = if queue == scanner::TASK_QUEUE || queue == scanner::history::TASK_QUEUE {
+        let mut options = if queue == scanner::TASK_QUEUE || queue == scanner::history::TASK_QUEUE || self.bound_scanners.contains_key(queue) {
             let mut options = scanner::worker_config(&self.namespace, identity, &self.config);
             options.task_queue = queue.to_owned();
             options

@@ -2,7 +2,7 @@ name: Offline scanner family replay
 on:
   workflow_call:
   push:
-    branches: [wip/m5-scanner-family]
+    branches: [wip/m5-scanner-bindings]
     paths-ignore: ["doc/**"]
 permissions:
   contents: read
@@ -31,13 +31,15 @@ jobs:
           cp go/service/worker/scanner/offline_test.go "$RUNNER_TEMP/scanner/executions-scanner.go.inc"
           cd rust
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/src/scanner/family.rs crates/temporal-worker/tests/executions_scanner.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global.rs crates/temporal-worker/src/global/scanners.rs crates/temporal-worker/src/scanner/family.rs crates/temporal-worker/tests/executions_scanner.rs
+          cp crates/temporal-worker/src/global.rs crates/temporal-worker/src/global/scanners.rs "$RUNNER_TEMP/scanner/"
           cp crates/temporal-worker/src/scanner/family.rs "$RUNNER_TEMP/scanner/"
           cp crates/temporal-worker/tests/executions_scanner.rs "$RUNNER_TEMP/scanner/"
       - name: Compare mock outcomes and replay Rust scanner histories with pinned Go
         run: |
           (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -run '^$' ./service/worker/scanner) &
           build=$!
+          (cd rust && cargo test --locked -p temporal-worker --lib global:: -- --nocapture)
           (cd rust && cargo test --locked -p temporal-worker --test executions_scanner -- --nocapture)
           wait "$build"
           cd go
