@@ -125,7 +125,16 @@ func TestHistoryImport(t *testing.T) {
 	inFlight := os.Getenv("TRANSFER_IMPORT") == "true"
 	multi := inFlight || os.Getenv("MULTI_IMPORT") == "true"
 	concurrent := multi || os.Getenv("CONCURRENT_IMPORT") == "true"
-	handlerCrash := os.Getenv("IMPORT_HANDLER_CRASH") == "true"
+	var mode string
+	for _, selector := range []string{"IMPORT_HANDLER_CRASH", "IMPORT_MANUAL_ROLLBACK", "IMPORT_NATURAL_ROLLBACK", "IMPORT_PENDING_ROLLBACK"} {
+		if os.Getenv(selector) == "true" {
+			if mode != "" {
+				t.Fatalf("conflicting import rollback controls: %s and %s", mode, selector)
+			}
+			mode = selector
+		}
+	}
+	handlerCrash := mode != ""
 	lost := os.Getenv("LOST_IMPORT_RESPONSE") == "true"
 	interrupted := concurrent || handlerCrash || lost || os.Getenv("INTERRUPTED_IMPORT") == "true"
 	if interrupted {
@@ -572,24 +581,43 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_overlap();`)
 					t.Logf("concurrent commits %s -> %s exact cold nodes %v", first, second, got.HistoryNodeIds)
 					return
 				}
-				// A sequence is visible across transactions even while the insert holds
-				// its locks. The replacement sees the released gate and passes through.
-				sql(`CREATE SEQUENCE import_release;
-CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE expires timestamptz := clock_timestamp() + interval '120 seconds';
-BEGIN
-  IF (SELECT is_called FROM import_release) THEN RETURN NEW; END IF;
-  PERFORM pg_advisory_xact_lock(827361, 492153);
-  WHILE NOT (SELECT is_called FROM import_release) LOOP
-    IF clock_timestamp() >= expires THEN RAISE EXCEPTION 'import pause expired'; END IF;
+				manual := mode == "IMPORT_MANUAL_ROLLBACK"
+				pending := mode == "IMPORT_PENDING_ROLLBACK"
+				overlap := manual || pending
+				forced := mode == "IMPORT_HANDLER_CRASH"
+				pause := `PERFORM pg_sleep(120); RAISE EXCEPTION 'import pause expired';`
+				var bypass string
+				if manual {
+					sql(`CREATE SEQUENCE import_release;`)
+					bypass = `IF (SELECT is_called FROM import_release) THEN RETURN NEW; END IF;`
+					pause = `WHILE NOT (SELECT is_called FROM import_release) LOOP
+    IF clock_timestamp() >= statement_timestamp() + interval '120 seconds' THEN RAISE EXCEPTION 'import pause expired'; END IF;
     PERFORM pg_sleep(0.05);
   END LOOP;
-  RETURN NEW;
+  RETURN NEW;`
+				} else if pending {
+					pause = `PERFORM pg_sleep(11); RETURN NEW;`
+				} else if !forced {
+					pause = `PERFORM pg_sleep(4); RETURN NEW;`
+				}
+				sql(`CREATE FUNCTION import_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  ` + bypass + `
+  PERFORM pg_advisory_xact_lock(827361, 492153);
+  ` + pause + `
 END $$;
 CREATE TRIGGER import_pause AFTER INSERT ON executions FOR EACH ROW
 WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
+				released := false
 				cleanup := func() {
-					sql(`SELECT nextval('import_release'); DROP TRIGGER IF EXISTS import_pause ON executions; DROP FUNCTION IF EXISTS import_pause(); DROP SEQUENCE import_release;`)
+					if manual {
+						if !released {
+							sql(`SELECT nextval('import_release');`)
+						}
+						sql(`DROP TRIGGER import_pause ON executions; DROP FUNCTION import_pause(); DROP SEQUENCE import_release;`)
+						return
+					}
+					sql(`DROP TRIGGER IF EXISTS import_pause ON executions; DROP FUNCTION IF EXISTS import_pause();`)
 				}
 				defer cleanup()
 				const marker = `FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492153 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`
@@ -616,60 +644,112 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION import_pause();`)
 				}
 				pid := servers.PIDs()["history"]
 				t.Logf("%s pid=%d AFTER INSERT blocked, SQL 0|4 staged=%s", first, pid, staged)
+				var backend string
+				if !forced {
+					lookup := "SELECT pid " + marker
+					if !manual {
+						lookup += " AND pid IN (SELECT pid FROM pg_stat_activity WHERE wait_event='PgSleep')"
+					}
+					backend = sql(lookup)
+					if backend == "" {
+						t.Fatal("missing sleeping import backend")
+					}
+				}
+				killed := time.Now()
 				check(servers.CrashService("history"))
 				if err := <-done; status.Code(err) != codes.Unavailable || !bytes.Equal(original, request.Token) {
 					t.Fatalf("interrupted commit: %v", err)
 				}
-				backend := sql("SELECT pid " + marker)
-				if backend == "" {
-					t.Fatal("original transaction ended before takeover")
-				}
-				// The new owner must wait on the old transaction during shard acquisition.
-				started := make(chan error, 1)
-				startCtx, stopStart := context.WithCancel(ctx)
-				go func() {
-					defer close(started)
-					started <- servers.StartStoppedHistory(startCtx, second)
-				}()
-				defer func() {
-					stopStart()
-					<-started
-				}()
-				waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity
+				restarting := time.Now()
+				var started chan error
+				if !forced {
+					interruptedAt := time.Since(killed)
+					if overlap {
+						startCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+						started = make(chan error, 1)
+						go func() {
+							defer close(started)
+							started <- servers.StartStoppedHistory(startCtx, second)
+						}()
+						defer func() {
+							cancel()
+							<-started
+						}()
+						waiter := `SELECT pid,wait_event,left(query,160) FROM pg_stat_activity
 WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='transactionid'
 AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking_pids(pid)) ORDER BY pid`
-				for {
-					select {
-					case err := <-started:
-						t.Fatalf("replacement startup exited before shard lock observation: %v", err)
-					default:
-					}
-					if blocked := sql(waiter); blocked != "" {
-						verify("0|4")
-						if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) != blocked {
-							t.Fatal("lost lock dependency or changed staging during takeover")
+						for {
+							select {
+							case err := <-started:
+								t.Fatalf("startup returned before shard wait: %v", err)
+							default:
+							}
+							if blocked := sql(waiter); blocked != "" {
+								verify("0|4")
+								if sql(state) != staged || sql("SELECT pid "+marker) != backend || sql(waiter) != blocked {
+									t.Fatal("changed staging or lost replacement lock dependency")
+								}
+								t.Logf("pending takeover %s -> %s at=%v backend=%s waiter=%s", first, second, time.Since(killed), backend, blocked)
+								if manual {
+									if sql("SELECT nextval('import_release')") != "1" {
+										t.Fatal("manual gate was already released")
+									}
+									released = true
+									t.Log("manual release after verified shard contention")
+								}
+								break
+							}
+							if sql("SELECT pid "+marker) != backend || time.Since(killed) > 15*time.Second {
+								t.Fatal("no blocked replacement before rollback")
+							}
+							time.Sleep(75 * time.Millisecond)
 						}
-						t.Logf("takeover %s -> %s old backend=%s waiter=%s", first, second, backend, blocked)
-						sql("SELECT nextval('import_release')")
-						break
 					}
-					if sql("SELECT pid "+marker) != backend {
-						t.Fatal("old transaction ended without a blocked replacement")
+					observe := "SELECT (SELECT count(*) " + marker + "),(SELECT count(*) FROM pg_stat_activity WHERE pid=" + backend + ")"
+					var lastHeld time.Duration
+					for {
+						probe := time.Since(killed)
+						observed := sql(observe)
+						if observed == "0|0" {
+							break
+						}
+						if observed == "1|1" {
+							lastHeld = probe
+						}
+						if time.Since(killed) > 15*time.Second {
+							t.Fatalf("backend %s still present or locked: %s", backend, observed)
+						}
+						time.Sleep(75 * time.Millisecond)
 					}
-					time.Sleep(50 * time.Millisecond)
+					gone := time.Since(killed)
+					verify("0|4")
+					if sql(state) != staged {
+						t.Fatal("rollback changed staged history or current owner")
+					}
+					t.Logf("%s rollback %s -> %s backend=%s unavailable=%v last-held=%v gone=%v SQL 0|4", mode, first, second, backend, interruptedAt, lastHeld, gone)
+				} else {
+					terminated := sql("SELECT pg_terminate_backend(pid,5000) " + marker)
+					if (terminated != "" && terminated != "t") || sql("SELECT count(*) "+marker) != "0" || sql(state) != staged {
+						t.Fatalf("transaction did not roll back: %q", terminated)
+					}
 				}
-				check(<-started)
-				if servers.PIDs()["history"] == pid {
-					t.Fatal("unchanged History PID")
-				}
-				if sql("SELECT count(*) "+marker) != "0" || sql("SELECT count(*) FROM pg_stat_activity WHERE pid="+backend) != "0" || !bytes.Equal(original, request.Token) {
-					t.Fatal("old backend survived or token changed")
+				if !manual {
+					cleanup()
 				}
 				verify("0|4")
-				if sql(state) != staged {
-					t.Fatal("rollback changed staged history or current owner")
+				if overlap {
+					check(<-started)
+					verify("0|4")
+					if sql(state) != staged {
+						t.Fatal("replacement changed staged state before retry")
+					}
+				} else {
+					restarting = time.Now()
+					check(servers.StartStoppedHistory(ctx, second))
 				}
-				t.Logf("natural disconnect backend=%s replacement History=%d rollback=0|4", backend, servers.PIDs()["history"])
+				if servers.PIDs()["history"] == pid || !bytes.Equal(original, request.Token) {
+					t.Fatal("unchanged History PID or changed token")
+				}
 				host = connect(second)
 				commit, err := host.ImportWorkflowExecution(ctx, request)
 				check(err)
@@ -677,6 +757,7 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 					t.Fatalf("unexpected resumed commit %v", commit)
 				}
 				verify("1|4")
+				t.Logf("%s recovery %s -> %s restart-to-verified=%v kill-to-verified=%v", mode, first, second, time.Since(restarting), time.Since(killed))
 				before := snapshot()
 				crash(first)
 				_, err = host.ImportWorkflowExecution(ctx, request)
