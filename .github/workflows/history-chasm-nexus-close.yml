@@ -1,0 +1,12 @@
+name: Standalone Nexus terminate and delete
+on:
+  push:
+    branches: [t3/history-chasm-nexus-close]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-chasm-nexus-close.yml', '.github/workflows/history-delete.yml']
+permissions:
+  contents: read
+jobs:
+  close:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_operation_close

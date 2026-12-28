@@ -197,6 +197,18 @@ jobs:
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
+      - name: Compare standalone Nexus terminate replay and deletion
+        if: inputs.scenario == 'nexus_operation_close'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          expected=$(grep '^Nexus terminate go->go ' results/go.trace | cut -d' ' -f4-)
+          [[ $expected =~ ^replayDB=[0-9]+\ replayTransition=[0-9]+\ conflict=FailedPrecondition\ outcome=terminated$ ]]
+          for pair in go:go rust:go rust:rust go:rust; do
+            trace=results/rust.trace
+            if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            test "$(grep -Fxc "Nexus terminate ${pair%:*}->${pair#*:} $expected" "$trace")" = 1
+            test "$(grep -Fxc "Nexus delete ${pair%:*}->${pair#*:} closed=removed running=removed repeat=NotFound" "$trace")" = 1
+          done
       - name: Verify standalone Nexus Describe across History replacement
         if: inputs.scenario == 'nexus_cancel_swap'
         run: |
