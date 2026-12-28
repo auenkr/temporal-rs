@@ -145,3 +145,31 @@ JSON fields matched. The Go cluster provider was configured by the test;
 this does not exercise membership discovery, live parent dispatch, MySQL,
 or any namespace mutation beyond seeding. The earlier 12-job run was on
 the preceding revision, not this isolated lookup change.
+
+## Multi-task replay through validation
+
+[Actions 52233861851](https://github.com/auenkr/temporal-rs/actions/runs/52233861851)
+passed at `3dea20618ef241bfa8a2c83710678119a789e0c2`, job 161527602067,
+artifact 18026570022 (three protobuf histories and Go/Rust logs). This is a
+Go-produced history comparison, unlike the synthetic post-validation replay.
+
+An isolated probe on pinned Go services used a disposable PostgreSQL namespace,
+the actual lookup activity and validateNamespace, a configured active cluster,
+Nexus bypass and a non-mutating mark sentinel. Slow protection and sentinel
+calls forced workflow-task boundaries. Marker completion event IDs and live
+call counts are ordered lookup, protection, Nexus, mock mark:
+
+| Selector | Completion IDs | Calls | Outcome |
+| --- | --- | --- | --- |
+| ID | 4, 10, 10, 18 | 1, 1, 1, 1 | Boundary |
+| Name | 4, 10, 10, 18 | 1, 1, 1, 1 | Boundary |
+| Protected name | 4, 10 | 1, 1, 0, 0 | FailedPrecondition |
+
+Each history had one version marker, attempt-one local markers, no failed
+or timed-out workflow task, no remote activity and no child. Two fresh Go
+replayers per history left the counters unchanged. Two fresh Rust replayers
+per file ran validate_and_mark with no activities registered and observed the
+expected non-retryable error exactly once per replay. Namespace info matched
+before and after. The probe catches that error as a result; it is not the
+live deletion workflow. No mutation, full parent registration, child start,
+Rust-produced history or live cross-language takeover is claimed.
