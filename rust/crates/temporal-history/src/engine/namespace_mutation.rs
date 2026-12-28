@@ -2,15 +2,17 @@ use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::time::{Duration, Time, ZERO, add, time_value, to_proto_timestamp};
 use prost::Message;
-use temporal_persistence::PersistenceError;
-use temporal_proto::temporal::api::failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo};
-use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::ApplyLocalTask;
 use temporal_chasm::type_id::generate_type_id;
+use temporal_persistence::PersistenceError;
 use temporal_persistence::{
     Stored,
     manager::metadata::{MetadataManager, Namespace, SYSTEM_NAMESPACE_ID},
     types::GetNamespaceRequest,
 };
+use temporal_proto::temporal::api::failure::v1::{
+    ApplicationFailureInfo, Failure, failure::FailureInfo,
+};
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::ApplyLocalTask;
 use temporal_proto::temporal::{
     api::enums::v1::EventType,
     server::{
@@ -77,7 +79,10 @@ impl WorkflowApi {
         loop {
             let component = lease.state().expect("loaded").namespace_mutation()?;
             lease.release()?;
-            let local = component.local_apply.as_ref().ok_or_else(|| Error::internal("missing local apply state"))?;
+            let local = component
+                .local_apply
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing local apply state"))?;
             match local.outcome() {
                 LocalApplyOutcome::Committed | LocalApplyOutcome::SkippedShadow => return Ok(()),
                 LocalApplyOutcome::Pending => {}
@@ -103,8 +108,13 @@ impl WorkflowApi {
         let TaskKind::Chasm(chasm) = &task.kind else {
             unreachable!()
         };
-        let data = chasm.info.data.as_ref().ok_or_else(|| Error::internal("missing local task"))?;
-        let apply = ApplyLocalTask::decode(&data.data[..]).map_err(|err| Error::internal(err.to_string()))?;
+        let data = chasm
+            .info
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing local task"))?;
+        let apply = ApplyLocalTask::decode(&data.data[..])
+            .map_err(|err| Error::internal(err.to_string()))?;
         let shard = self.shard()?;
         Self::active_namespace(&shard, SYSTEM_NAMESPACE_ID).await?;
         let archetype = chasm.info.archetype_id;
@@ -114,21 +124,30 @@ impl WorkflowApi {
             return lease.release();
         }
         let mut component = state.namespace_mutation()?;
-        let mut local = component.local_apply.take().ok_or_else(|| Error::internal("missing local status"))?;
+        let mut local = component
+            .local_apply
+            .take()
+            .ok_or_else(|| Error::internal("missing local status"))?;
         if component.status() != ComponentStatus::Running
             || local.outcome() != LocalApplyOutcome::Pending
             || local.attempt_count != apply.attempt
         {
             return lease.release();
         }
-        let mutation = component.mutation.as_ref().ok_or_else(|| Error::internal("missing mutation"))?;
+        let mutation = component
+            .mutation
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing mutation"))?;
         if !mutation.peer_cells.is_empty() || !mutation.is_global_namespace {
             return Err(Error::NotPorted("unsupported namespace apply target"));
         }
         let result = if mutation.shadow || mutation.replicate_only {
             Ok(())
         } else {
-            let metadata = self.namespace_metadata.as_ref().ok_or_else(|| Error::unavailable("namespace metadata unavailable"))?;
+            let metadata = self
+                .namespace_metadata
+                .as_ref()
+                .ok_or_else(|| Error::unavailable("namespace metadata unavailable"))?;
             apply_local(metadata, mutation).await
         };
         let now = state.now();
@@ -144,7 +163,8 @@ impl WorkflowApi {
                 LocalApplyOutcome::SkippedShadow
             } else {
                 LocalApplyOutcome::Committed
-            }.into();
+            }
+            .into();
             local.resolved_at = Some(to_proto_timestamp(now));
             local.failure = None;
             component.status = ComponentStatus::Completed.into();
@@ -171,26 +191,44 @@ fn local_error(failure: Option<&Failure>) -> Error {
     }
 }
 
-fn record_failure(local: &mut LocalApplyStatus, now: Time, expiration: Duration, error: Error) -> Option<Time> {
+fn record_failure(
+    local: &mut LocalApplyStatus,
+    now: Time,
+    expiration: Duration,
+    error: Error,
+) -> Option<Time> {
     use PersistenceError as P;
     let mut message = error.to_string();
     let kind = match error {
-        Error::Persistence(P::Unavailable(_) | P::Timeout(_) | P::DeadlineExceeded(_) | P::ConditionFailed(_)) => "Unavailable",
+        Error::Persistence(
+            P::Unavailable(_) | P::Timeout(_) | P::DeadlineExceeded(_) | P::ConditionFailed(_),
+        ) => "Unavailable",
         Error::Persistence(P::NamespaceAlreadyExists(_)) => "AlreadyExists",
         Error::Persistence(P::InvalidArgument(_)) => "InvalidArgument",
         _ => "Internal",
     };
     local.outcome = LocalApplyOutcome::Failed.into();
     if kind == "Unavailable" {
-        let expiration = if expiration > Duration::ZERO { expiration } else { Duration::from_mins(5) };
-        let first = local.first_attempt_at.get_or_insert(to_proto_timestamp(now));
+        let expiration = if expiration > Duration::ZERO {
+            expiration
+        } else {
+            Duration::from_mins(5)
+        };
+        let first = local
+            .first_attempt_at
+            .get_or_insert(to_proto_timestamp(now));
         let deadline = add(time_value(Some(first)), expiration);
         local.attempt_count = local.attempt_count.saturating_add(1);
         local.last_attempt_at = Some(to_proto_timestamp(now));
         if now >= deadline {
-            message = format!("local namespace mutation outcome remained unresolved after {expiration}: {message}");
+            message = format!(
+                "local namespace mutation outcome remained unresolved after {expiration}: {message}"
+            );
         }
-        local.last_failure = Some(Failure { message: message.clone(), ..Default::default() });
+        local.last_failure = Some(Failure {
+            message: message.clone(),
+            ..Default::default()
+        });
         if now < deadline {
             local.outcome = LocalApplyOutcome::Pending.into();
             let seconds = (1_i64 << (local.attempt_count - 1).clamp(0, 9)).min(300);
@@ -201,11 +239,13 @@ fn record_failure(local: &mut LocalApplyStatus, now: Time, expiration: Duration,
     local.resolved_at = Some(to_proto_timestamp(now));
     local.failure = Some(Failure {
         message,
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
-            r#type: kind.into(),
-            non_retryable: kind != "Unavailable",
-            ..Default::default()
-        })),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                r#type: kind.into(),
+                non_retryable: kind != "Unavailable",
+                ..Default::default()
+            },
+        )),
         ..Default::default()
     });
     None
@@ -254,16 +294,42 @@ async fn apply_local(metadata: &MetadataManager, mutation: &NamespaceMutation) -
                 other => other,
             };
             return match current {
-                Ok(row) if row.is_global && row.detail.info.as_ref().is_some_and(|stored| stored.id == info.id) => Ok(()),
-                Err(PersistenceError::NamespaceNotFound(_)) if matches!(error, PersistenceError::NamespaceAlreadyExists(_) | PersistenceError::Unavailable(_) | PersistenceError::Timeout(_) | PersistenceError::DeadlineExceeded(_)) => {
-                    Err(PersistenceError::Unavailable(format!("local namespace mutation outcome remains unresolved: {error}")).into())
+                Ok(row)
+                    if row.is_global
+                        && row
+                            .detail
+                            .info
+                            .as_ref()
+                            .is_some_and(|stored| stored.id == info.id) =>
+                {
+                    Ok(())
                 }
-                Err(read) if !matches!(read, PersistenceError::NamespaceNotFound(_)) => Err(read.into()),
+                Err(PersistenceError::NamespaceNotFound(_))
+                    if matches!(
+                        error,
+                        PersistenceError::NamespaceAlreadyExists(_)
+                            | PersistenceError::Unavailable(_)
+                            | PersistenceError::Timeout(_)
+                            | PersistenceError::DeadlineExceeded(_)
+                    ) =>
+                {
+                    Err(PersistenceError::Unavailable(format!(
+                        "local namespace mutation outcome remains unresolved: {error}"
+                    ))
+                    .into())
+                }
+                Err(read) if !matches!(read, PersistenceError::NamespaceNotFound(_)) => {
+                    Err(read.into())
+                }
                 _ => Err(error.into()),
             };
         }
         let mut expected = detail.clone();
-        expected.config.get_or_insert_default().bad_binaries.get_or_insert_default();
+        expected
+            .config
+            .get_or_insert_default()
+            .bad_binaries
+            .get_or_insert_default();
         if !current.is_ok_and(|row| row.is_global && *row.detail == expected) {
             return Err(error.into());
         }

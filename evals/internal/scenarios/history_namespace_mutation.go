@@ -150,10 +150,23 @@ func namespaceMutationProbe(ctx context.Context, env *Env) error {
 	if owner == "rust" {
 		other = "go"
 	}
-	for _, target := range []string{owner, other} {
-		if err := recoverNamespaceMutation(ctx, env, base, target, version); err != nil {
-			return fmt.Errorf("mutation recovery %s->%s: %w", owner, target, err)
+	current := owner
+	for index, target := range []string{owner, owner, other, owner} {
+		req := proto.Clone(base).(*mutationReq)
+		if index%2 == 0 {
+			req.NamespaceId = uuid.NewString()
+			req.Mutation.NamespaceDetail.Info.Id = req.NamespaceId
+			req.Mutation.NamespaceDetail.Info.Name = "eval-" + req.NamespaceId
+		} else {
+			req.Mutation.Operation = server.NAMESPACE_OPERATION_UPDATE
+			req.Mutation.NamespaceDetail.ConfigVersion = int64(index + 1)
+			req.Mutation.NamespaceDetail.Info.Description = uuid.NewString()
 		}
+		req.BusinessId = req.NamespaceId + ":" + uuid.NewString()
+		if err := recoverNamespaceMutation(ctx, env, req, target, version); err != nil {
+			return fmt.Errorf("mutation recovery %s->%s: %w", current, target, err)
+		}
+		current = target
 	}
 	return nil
 }

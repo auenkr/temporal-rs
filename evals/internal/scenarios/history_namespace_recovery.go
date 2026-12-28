@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	mutation "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
@@ -17,23 +16,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func recoverNamespaceMutation(ctx context.Context, env *Env, base *mutationReq, target string, version func() (int64, error)) error {
-	req := proto.Clone(base).(*mutationReq)
-	id := uuid.NewString()
-	req.NamespaceId, req.BusinessId = id, id+":"+uuid.NewString()
-	req.Mutation.NamespaceDetail.Info.Id = id
-	req.Mutation.NamespaceDetail.Info.Name = "eval-" + id
+func recoverNamespaceMutation(ctx context.Context, env *Env, req *mutationReq, target string, version func() (int64, error)) error {
+	id := req.NamespaceId
 	before, err := version()
 	if err != nil {
 		return err
 	}
 	req.Mutation.ExpectedVersion = before
-	_, err = chainSQL(ctx, id, `CREATE OR REPLACE FUNCTION eval_unresolved_create() RETURNS trigger LANGUAGE plpgsql AS $$
+	_, err = chainSQL(ctx, id, `CREATE OR REPLACE FUNCTION eval_unresolved_write() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  RAISE EXCEPTION 'disposable unresolved create' USING ERRCODE='23505';
+  IF TG_OP = 'INSERT' THEN
+    RAISE EXCEPTION 'disposable unresolved create' USING ERRCODE='23505';
+  END IF;
+  RAISE EXCEPTION 'disposable unresolved update';
 END $$;
-CREATE TRIGGER eval_unresolved BEFORE INSERT ON namespaces FOR EACH ROW
-WHEN (NEW.id=uuid_send(:'wid'::uuid)) EXECUTE FUNCTION eval_unresolved_create();`)
+CREATE TRIGGER eval_unresolved BEFORE INSERT OR UPDATE ON namespaces FOR EACH ROW
+WHEN (NEW.id=uuid_send(:'wid'::uuid)) EXECUTE FUNCTION eval_unresolved_write();`)
 	if err != nil {
 		return err
 	}
@@ -45,11 +43,13 @@ WHEN (NEW.id=uuid_send(:'wid'::uuid)) EXECUTE FUNCTION eval_unresolved_create();
 	client := mutation.NewNamespaceReplicationServiceClient(conn)
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := client.TriggerNamespaceMutation(call, req)
-		done <- err
-	}()
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := client.TriggerNamespaceMutation(call, req)
+			done <- err
+		}()
+	}
 	root := func() (*mutation.NamespaceMutationState, string, error) {
 		row, err := chainSQL(ctx, req.BusinessId, fmt.Sprintf(`SELECT encode(n.data,'hex') FROM chasm_node_maps n
 JOIN current_chasm_executions e USING (shard_id,namespace_id,run_id)
@@ -85,8 +85,13 @@ AND e.archetype_id=%d AND octet_length(n.chasm_path)=0`, primitives.SystemNamesp
 		return err
 	}
 	cancel()
-	if err := <-done; err == nil {
-		return fmt.Errorf("interrupted call reported success")
+	for range 2 {
+		if err := <-done; err == nil {
+			return fmt.Errorf("interrupted call reported success")
+		}
+	}
+	if rows, err := chainSQL(ctx, req.BusinessId, "SELECT count(*) FROM chasm_node_maps WHERE workflow_id=:'wid' AND octet_length(chasm_path)=0"); err != nil || rows != "1" {
+		return fmt.Errorf("duplicate execution count=%s: %v", rows, err)
 	}
 	if _, row, err := root(); err != nil || row != snapshot {
 		return fmt.Errorf("pending mutation changed at shutdown: %v", err)
@@ -179,6 +184,6 @@ AND e.archetype_id=%d AND octet_length(n.chasm_path)=0`, primitives.SystemNamesp
 		return err
 	}
 	fmt.Printf("mutation recovery target=%s pending-attempt=%d\n", target, pending.AttemptCount)
-	fmt.Println("mutation probe persisted-backoff autonomous=committed delta=1 replay=stable")
+	fmt.Printf("mutation probe %s persisted-backoff autonomous=committed delta=1 replay=stable\n", req.Mutation.Operation)
 	return nil
 }

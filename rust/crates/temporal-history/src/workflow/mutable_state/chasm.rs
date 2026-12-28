@@ -64,9 +64,15 @@ impl MutableState {
             return Err(Error::internal("invalid namespace mutation root"));
         };
         let type_id = generate_type_id("namespacereplication.apply_local");
-        attrs.side_effect_tasks.retain(|task| task.type_id != type_id);
+        attrs
+            .side_effect_tasks
+            .retain(|task| task.type_id != type_id);
         if let Some(due) = next {
-            let attempt = component.local_apply.as_ref().expect("pending apply").attempt_count;
+            let attempt = component
+                .local_apply
+                .as_ref()
+                .expect("pending apply")
+                .attempt_count;
             let data: Option<common::DataBlob> = Some(encode(&ApplyLocalTask { attempt }).into());
             attrs.side_effect_tasks.push(Logical {
                 type_id,
@@ -89,7 +95,9 @@ impl MutableState {
                     archetype_id: archetype,
                     type_id,
                     data,
-                    component_initial_versioned_transition: root.metadata.initial_versioned_transition,
+                    component_initial_versioned_transition: root
+                        .metadata
+                        .initial_versioned_transition,
                     component_last_update_versioned_transition: Some(version),
                     task_versioned_transition: Some(version),
                     task_versioned_transition_offset: 1,
