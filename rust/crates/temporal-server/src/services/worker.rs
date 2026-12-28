@@ -149,6 +149,11 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         Arc::new(dlq),
         forwarding,
     )?;
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let global = global.with_deletion_metadata(metadata);
     let global = if scanner_target::enabled(
         &shared.config.persistence,
         std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1"),

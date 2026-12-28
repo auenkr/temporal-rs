@@ -64,7 +64,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs
+          rustfmt --edition 2024 --check crates/temporal-worker/src/global.rs
           cargo build -p temporal-server --locked --features worker-batch
+          cargo test -p temporal-worker --locked --features sdk --lib global::deletion::tests
           cargo test -p temporal-server --locked --features worker-batch --test startup worker_owns_system_namespace_and_drains_on_shutdown
       - working-directory: go
         env:
