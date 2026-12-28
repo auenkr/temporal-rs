@@ -77,11 +77,20 @@ SELECT 'matching='||count(*) FROM (SELECT task_queue_id FROM tasks UNION ALL SEL
 	return nil
 }
 
+func matchingCrash() bool {
+	return strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-matching-")
+}
+
 func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) error {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || cell.name != "active" || len(cell.peers) != 2 {
+	peers := 2
+	if matchingCrash() {
+		peers = 3
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || cell.name != "active" || len(cell.peers) != peers {
 		return fmt.Errorf("expected isolated History in Actions")
 	}
 	selector := strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-")
+	selector = strings.TrimPrefix(selector, "matching-")
 	holdReply := strings.HasSuffix(selector, "-reply")
 	from, to, ok := strings.Cut(strings.TrimSuffix(selector, "-reply"), "-")
 	if !ok || (from != "go" && from != "rust") || (to != "go" && to != "rust") {
@@ -116,7 +125,11 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 			return nil
 		})
 	}
-	if err := marker("history-" + from); err != nil {
+	history := from
+	if matchingCrash() {
+		history = "go"
+	}
+	if err := marker("history-" + history); err != nil {
 		return err
 	}
 	var original *pb.TaskInfo
@@ -147,20 +160,38 @@ func unsentTransfer(ctx context.Context, cell *restoreCluster, name, ns string) 
 			return fmt.Errorf("first send disconnected before owner loss")
 		}
 	}
-	if err := deliveryOwner(ctx, cell, from, to, "replacement"); err != nil {
-		return err
-	}
-	if err := marker("replacement"); err != nil {
-		return err
-	}
-	if holdReply {
-		for _, label := range []string{"disconnected", "replayed"} {
-			if err := marker(label); err != nil {
+	if matchingCrash() {
+		if err := replaceDeliveryPeer(ctx, cell, from, to, "replayed", 1, "matching", "7235"); err != nil {
+			return err
+		}
+		if err := marker("replayed"); err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "transfer-disconnected")); !os.IsNotExist(err) {
+			return fmt.Errorf("original response canceled before Matching crash")
+		}
+		for _, i := range []int{0, 2} {
+			if _, err := verifiedExecutable(cell.peers[i].Process.Pid, "go"); err != nil {
 				return err
 			}
 		}
-		if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "transfer-early")); !os.IsNotExist(err) {
-			return fmt.Errorf("original History retried before replacement")
+		fmt.Printf("fixed History pid=%d Worker pid=%d\n", cell.peers[0].Process.Pid, cell.peers[2].Process.Pid)
+	} else {
+		if err := deliveryOwner(ctx, cell, from, to, "replacement"); err != nil {
+			return err
+		}
+		if err := marker("replacement"); err != nil {
+			return err
+		}
+		if holdReply {
+			for _, label := range []string{"disconnected", "replayed"} {
+				if err := marker(label); err != nil {
+					return err
+				}
+			}
+			if _, err := os.Stat(filepath.Join(os.Getenv("RESULTS"), "transfer-early")); !os.IsNotExist(err) {
+				return fmt.Errorf("original History retried before replacement")
+			}
 		}
 	}
 	var queued *pb.TaskInfo

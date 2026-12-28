@@ -22,31 +22,35 @@ import (
 )
 
 func deliveryOwner(ctx context.Context, cell *restoreCluster, from, to, label string) error {
-	old := cell.peers[0]
+	return replaceDeliveryPeer(ctx, cell, from, to, label, 0, "history", "7234")
+}
+
+func replaceDeliveryPeer(ctx context.Context, cell *restoreCluster, from, to, label string, index int, service, port string) error {
+	old := cell.peers[index]
 	if _, err := verifiedExecutable(old.Process.Pid, from); err != nil {
 		return err
 	}
 	if err := old.Process.Kill(); err != nil {
 		return err
 	}
-	cell.peers[0] = nil
+	cell.peers[index] = nil
 	if old.Wait() == nil || old.ProcessState.Success() {
-		return fmt.Errorf("expected History process loss")
+		return fmt.Errorf("expected %s process loss", service)
 	}
-	next, err := cell.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), label, "history")
+	next, err := cell.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), label, service)
 	if err != nil {
 		return err
 	}
-	cell.peers[0] = next
+	cell.peers[index] = next
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if _, err := verifiedExecutable(next.Process.Pid, to); err != nil {
 		return err
 	}
 	for {
-		out, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :7234").CombinedOutput()
+		out, err := exec.CommandContext(ctx, "ss", "-H", "-ltnp", "sport = :"+port).CombinedOutput()
 		if err == nil && bytes.Count(out, []byte("pid=")) == 1 && bytes.Contains(out, []byte(fmt.Sprintf("pid=%d,", next.Process.Pid))) {
-			fmt.Printf("delivery History %s pid=%d to %s pid=%d\n", from, old.Process.Pid, to, next.Process.Pid)
+			fmt.Printf("delivery %s %s pid=%d to %s pid=%d\n", service, from, old.Process.Pid, to, next.Process.Pid)
 			return nil
 		}
 		select {

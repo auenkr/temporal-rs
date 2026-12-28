@@ -23,6 +23,11 @@ if hold_reply:
 out.write_text(text)
 (tmp / 'pickup.json').write_text(json.dumps({'Replace': {str(src): str(out)}}))
 
+if os.getenv("SWAP_MATCHING") == "true":
+    from matching_crash import instrument
+    instrument(tmp, src, out)
+    raise SystemExit(0)
+
 rust = Path('rust/crates/temporal-server/src/services/history/transfer.rs')
 text = rust.read_text()
 pos = text.index('                dispatch::activity_task(', text.index('api.prepare_standalone_dispatch'))

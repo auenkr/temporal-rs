@@ -237,6 +237,7 @@ jobs:
         if: startsWith(inputs.fixture, 'delivery-unsent-')
         env:
           HOLD_MATCHING_REPLY: ${{ endsWith(inputs.fixture, '-reply') }}
+          SWAP_MATCHING: ${{ startsWith(inputs.fixture, 'delivery-unsent-matching-') }}
         run: python3 evals/scripts/unsent-transfer.py
       - name: Build the Go server and schema tool
         working-directory: go

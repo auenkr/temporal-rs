@@ -71,6 +71,9 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
 		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
 	}
+	if c.name == "active" && matchingCrash() && len(services) == 1 && services[0] == "matching" {
+		cmd.Env = append(cmd.Env, "MATCHING_PHASE="+label)
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -294,6 +297,21 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		}
 		c.peers = append(c.peers, peer)
 		fmt.Printf("%s Rust %s pid=%d\n", c.name, service, peer.Process.Pid)
+	}
+	if offset == 0 && matchingCrash() {
+		if mode != "go" || len(c.peers) != 1 {
+			return fmt.Errorf("expected fixed Go History")
+		}
+		binary := os.Getenv("GO_SERVER")
+		if strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-matching-rust-") {
+			binary = os.Getenv("RUST_SERVER")
+		}
+		owner, err := c.launch(ctx, binary, "accepted", "matching")
+		if err != nil {
+			return err
+		}
+		c.peers = append(c.peers, owner)
+		goServices = []string{"worker"}
 	}
 	peers, err := c.launch(ctx, os.Getenv("GO_SERVER"), "peers", goServices...)
 	if err != nil {

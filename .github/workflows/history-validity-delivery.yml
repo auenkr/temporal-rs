@@ -2,8 +2,12 @@ name: Matching delivery after lost pickup
 on:
   workflow_dispatch:
     inputs:
+      matching_crash:
+        description: Replace Matching after enqueue with Go History fixed (takes precedence over other options)
+        type: boolean
+        default: false
       hold_matching_reply:
-        description: Crash History after Matching enqueues but before it replies (takes precedence over other options)
+        description: Crash History after Matching enqueues but before it replies (overrides unsent and queued options)
         type: boolean
         default: false
       unsent:
@@ -31,7 +35,7 @@ permissions:
   actions: read
 jobs:
   control:
-    if: ${{ !inputs.hold_matching_reply && !inputs.unsent && !inputs.queued_race_loss && !inputs.queued_race && !inputs.queued && !inputs.queued_rust_origin }}
+    if: ${{ !inputs.matching_crash && !inputs.hold_matching_reply && !inputs.unsent && !inputs.queued_race_loss && !inputs.queued_race && !inputs.queued && !inputs.queued_rust_origin }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
@@ -41,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: ${{ fromJSON(inputs.hold_matching_reply && '["unsent-go-go-reply","unsent-go-rust-reply","unsent-rust-go-reply","unsent-rust-rust-reply"]' || inputs.unsent && '["unsent-go-go","unsent-go-rust","unsent-rust-go","unsent-rust-rust"]' || inputs.queued_race_loss && '["queued-go-race-loss","queued-rust-race-loss","queued-source-go-race-loss","queued-source-rust-race-loss"]' || inputs.queued_race && '["queued-go-race","queued-rust-race","queued-source-go-race","queued-source-rust-race"]' || inputs.queued_rust_origin && '["queued-go","queued-source-go","queued-source-rust"]' || inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
+        direction: ${{ fromJSON(inputs.matching_crash && '["unsent-matching-go-go-reply","unsent-matching-go-rust-reply","unsent-matching-rust-go-reply","unsent-matching-rust-rust-reply"]' || inputs.hold_matching_reply && '["unsent-go-go-reply","unsent-go-rust-reply","unsent-rust-go-reply","unsent-rust-rust-reply"]' || inputs.unsent && '["unsent-go-go","unsent-go-rust","unsent-rust-go","unsent-rust-rust"]' || inputs.queued_race_loss && '["queued-go-race-loss","queued-rust-race-loss","queued-source-go-race-loss","queued-source-rust-race-loss"]' || inputs.queued_race && '["queued-go-race","queued-rust-race","queued-source-go-race","queued-source-rust-race"]' || inputs.queued_rust_origin && '["queued-go","queued-source-go","queued-source-rust"]' || inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
