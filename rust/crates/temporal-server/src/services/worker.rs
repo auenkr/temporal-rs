@@ -41,6 +41,8 @@ use crate::startup::{Listener, Service, Shared};
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
 const GLOBAL_NAMESPACE: &str = "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE";
+#[cfg(feature = "eval-migration-catchup")]
+mod migration_fixture;
 /// Turns on namespace replication if it is `true`.
 const REPLICATION: &str = "TEMPORAL_WORKER_NAMESPACE_REPLICATION";
 
@@ -173,6 +175,12 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
             .get()
     {
         with_history_inventory(shared, global).await?
+    } else {
+        global
+    };
+    #[cfg(feature = "eval-migration-catchup")]
+    let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
+        migration_fixture::bind(global)?
     } else {
         global
     };
