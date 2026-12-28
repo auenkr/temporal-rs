@@ -94,23 +94,24 @@ impl MutableState {
                 root.first_attempt_started_time.or(attempt.started_time);
             self.activity_node("", Some(archetype()), &root);
             self.activity_node("LastAttempt", None, &attempt);
-            if root.eager_execution_accepted {
-                let started = time_value(attempt.started_time.as_ref());
-                self.schedule_standalone_timer(
-                    start_timer(),
-                    started,
-                    root.start_to_close_timeout,
-                    attempt.stamp,
-                )?;
-                self.schedule_standalone_timer(
-                    heartbeat_timer(),
-                    started,
-                    root.heartbeat_timeout,
-                    attempt.stamp,
-                )?;
-            }
+            let started = time_value(attempt.started_time.as_ref());
+            self.schedule_standalone_timer(
+                start_timer(),
+                started,
+                root.start_to_close_timeout,
+                attempt.stamp,
+            )?;
+            self.schedule_standalone_timer(
+                heartbeat_timer(),
+                started,
+                root.heartbeat_timeout,
+                attempt.stamp,
+            )?;
             let node = self.chasm_nodes.get_mut("").expect("activity root");
             if let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes {
+                attrs
+                    .pure_tasks
+                    .retain(|task| task.type_id != pickup_timer());
                 let dispatch = temporal_chasm::type_id::generate_type_id("activity.dispatch");
                 attrs
                     .side_effect_tasks

@@ -1,0 +1,25 @@
+name: Standalone pickup expiry and heartbeat renewal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pickup:
+    strategy:
+      fail-fast: false
+      matrix:
+        takeover: [false, true]
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      schedule_to_start: true
+      timeout_takeover: ${{ matrix.takeover }}
+  heartbeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        swap: [false, true]
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      timeout_retries: true
+      non_eager_heartbeat: true
+      renewal_swap: ${{ matrix.swap }}

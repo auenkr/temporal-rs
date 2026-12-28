@@ -6,11 +6,12 @@ use temporal_proto::temporal::api::failure::v1::{
     ApplicationFailureInfo, Failure, failure::FailureInfo,
 };
 use temporal_proto::temporal::api::workflowservice::v1::StartActivityExecutionRequest;
+use temporal_proto::temporal::server::api::historyservice::v1::RecordActivityTaskStartedRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
-fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<TestShard>) {
+fn activity_state() -> (MutableState, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
-    let mut state = MutableState::new(
+    let state = MutableState::new(
         shard.clone(),
         Settings::default(),
         Arc::new(Namespace::new(namespace_detail(), false, 0)),
@@ -18,6 +19,11 @@ fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<Test
         "run",
         NOW,
     );
+    (state, shard)
+}
+
+fn eager(timeout: Duration, window: Option<Duration>) -> (MutableState, Arc<TestShard>) {
+    let (mut state, shard) = activity_state();
     state
         .create_standalone(StartActivityExecutionRequest {
             request_id: "start".into(),
@@ -234,4 +240,48 @@ fn timeout_retry_deadline_preserves_distinct_attempt_and_outcome() {
     };
     assert_eq!(info.timeout_type(), TimeoutType::ScheduleToClose);
     assert!(!state.dispatch_standalone_retry(state.now()).unwrap());
+}
+
+#[test]
+fn matching_pickup_arms_once_and_heartbeat_supersedes_first_wake() {
+    let (mut state, shard) = activity_state();
+    let request = StartActivityExecutionRequest {
+        request_id: "scheduled".into(),
+        start_to_close_timeout: Some(to_proto_duration(Duration::MINUTE)),
+        heartbeat_timeout: Some(to_proto_duration(Duration::from_secs(5))),
+        retry_policy: Some(RetryPolicy {
+            initial_interval: Some(to_proto_duration(Duration::SECOND)),
+            maximum_attempts: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(state.create_standalone(request).unwrap().is_none());
+    assert_eq!(timers(&state), 0);
+    shard.seconds.store(10, Ordering::SeqCst);
+    let pickup = RecordActivityTaskStartedRequest {
+        request_id: "pickup".into(),
+        stamp: 1,
+        poll_request: Some(Default::default()),
+        ..Default::default()
+    };
+    state.start_standalone_attempt(pickup.clone()).unwrap();
+    assert_eq!(timers(&state), 2);
+    state.start_standalone_attempt(pickup).unwrap();
+    assert_eq!(timers(&state), 2);
+    shard.seconds.store(12, Ordering::SeqCst);
+    let token = Token {
+        attempt: 1,
+        activity_attempt_stamp: 1,
+        ..Default::default()
+    };
+    state
+        .apply_standalone(&token, Update::Heartbeat(None))
+        .unwrap();
+    shard.seconds.store(15, Ordering::SeqCst);
+    assert!(!state.expire_standalone(state.now()).unwrap());
+    shard.seconds.store(17, Ordering::SeqCst);
+    assert!(state.expire_standalone(state.now()).unwrap());
+    assert!(state.standalone_valid(2).unwrap());
+    assert!(!state.expire_standalone(state.now()).unwrap());
 }

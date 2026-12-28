@@ -2,7 +2,16 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      schedule_to_start:
+        type: boolean
+        default: false
       paused_options:
+        type: boolean
+        default: false
+      renewal_swap:
+        type: boolean
+        default: false
+      non_eager_heartbeat:
         type: boolean
         default: false
       timeout_retries:
@@ -26,9 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, history]
-        restart: ${{ fromJSON(inputs.timeout_retries && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON(inputs.timeout_retries && '["none"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
-        kind: ${{ fromJSON(inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
+        restart: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || '["go","history"]') }}
+        outcome: ${{ fromJSON((inputs.timeout_retries || inputs.schedule_to_start) && '["none"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
+        kind: ${{ fromJSON(inputs.non_eager_heartbeat && '["Heartbeat"]' || inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -48,12 +57,14 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       FRONTEND_IMPL: go
-      EVALS_SCENARIO: ${{ inputs.timeout_retries && 'standalone_timeout_retry' || 'standalone_retry' }}
+      EVALS_SCENARIO: ${{ inputs.schedule_to_start && 'standalone_schedule_to_start' || inputs.timeout_retries && 'standalone_timeout_retry' || 'standalone_retry' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
-      RETRY_RESTART: ${{ !inputs.timeout_retries && matrix.restart || '' }}
-      RETRY_OUTCOME: ${{ !inputs.timeout_retries && matrix.outcome || '' }}
+      RETRY_RESTART: ${{ !inputs.timeout_retries && !inputs.schedule_to_start && matrix.restart || '' }}
+      RETRY_OUTCOME: ${{ !inputs.timeout_retries && !inputs.schedule_to_start && matrix.outcome || '' }}
       TIMEOUT_KIND: ${{ matrix.kind }}
+      NON_EAGER_HEARTBEAT: ${{ inputs.non_eager_heartbeat }}
+      RENEWAL_SWAP: ${{ inputs.renewal_swap }}
       TIMEOUT_TAKEOVER: ${{ inputs.timeout_takeover }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       RESULTS: ${{ github.workspace }}/results
@@ -79,11 +90,11 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: matrix.peers == 'history' || matrix.restart == 'history' || inputs.timeout_takeover
+        if: matrix.peers == 'history' || matrix.restart == 'history' || inputs.timeout_takeover || inputs.renewal_swap
         with:
           workspaces: rust
       - working-directory: rust
-        if: matrix.peers == 'history' || matrix.restart == 'history' || inputs.timeout_takeover
+        if: matrix.peers == 'history' || matrix.restart == 'history' || inputs.timeout_takeover || inputs.renewal_swap
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-history -- --check
@@ -104,7 +115,7 @@ jobs:
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Fxc 'paused-options replay=unchanged reset=held resumed=1 stamp=6 completed=true' results/retry.trace)" = 1
           test "$(grep -c '^reset dispatch=' results/retry.trace)" = 1
-      - if: ${{ !inputs.timeout_retries && !inputs.paused_options }}
+      - if: ${{ !inputs.timeout_retries && !inputs.paused_options && !inputs.schedule_to_start }}
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Ec '^retry [0-9a-f-]+ (canceled before |started=)' results/retry.trace)" = 1
@@ -117,16 +128,37 @@ jobs:
         run: |
           test "$(grep -Fxc "timeout-retry=$TIMEOUT_KIND stamp=2 exhausted=MaximumAttemptsReached stale=NotFound duplicate=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-retry=' results/retry.trace)" = 1
-      - if: inputs.timeout_takeover
+      - if: inputs.timeout_takeover && !inputs.schedule_to_start
         run: |
           from=$RESTORE_RUST_PEERS
           if test "$from" = go; then to=history; else to=go; fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
           test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+      - if: inputs.timeout_takeover && inputs.schedule_to_start
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "pickup-swap=$from->$to stamp=1 physical=1 deadline=preserved" results/retry.trace)" = 1
+          test "$(grep -c '^pickup-swap=' results/retry.trace)" = 1
+      - if: inputs.schedule_to_start
+        run: |
+          test "$(grep -Fxc 'schedule-to-start attempt=1 started=0 retry=Timeout late=0 fresh=completed' results/retry.trace)" = 1
       - if: inputs.timeout_budget
         run: |
           test "$(grep -Fxc "timeout-budget=$TIMEOUT_KIND attempt=1 retry=Timeout outcome=ScheduleToClose stale=NotFound redelivery=0" results/retry.trace)" = 1
           test "$(grep -c '^timeout-budget=' results/retry.trace)" = 1
           ! grep -q '^timeout-retry=' results/retry.trace
+      - if: inputs.non_eager_heartbeat
+        run: |
+          for entry in 'attempts=1 heartbeat=true' 'attempts=2 heartbeat=false' 'attempts=2 heartbeat=true'; do
+            test "$(grep -Fxc "non-eager $entry scheduled=1 matching=1" results/retry.trace)" = 1
+          done
+          test "$(grep -c '^non-eager attempts=' results/retry.trace)" = 3
+      - if: inputs.renewal_swap
+        run: |
+          from=$RESTORE_RUST_PEERS
+          if test "$from" = go; then to=history; else to=go; fi
+          test "$(grep -Fxc "renewal-swap=$from->$to pickup=1 persisted=unchanged heartbeat=1 obsolete=running" results/retry.trace)" = 1
+          test "$(grep -c '^renewal-swap=' results/retry.trace)" = 1
       - if: failure()
         run: grep -ihE 'error|fatal|panic' results/namespace-logs/*.log | cut -c1-430 | tail -25 || true

@@ -47,7 +47,14 @@ func standaloneTimeoutRetries(ctx context.Context, cell *restoreCluster) error {
 }
 
 func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind enums.TimeoutType, owner string) error {
-	const window = 6 * time.Second
+	window := 6 * time.Second
+	swap := os.Getenv("RENEWAL_SWAP") == "true"
+	if swap {
+		if os.Getenv("NON_EAGER_HEARTBEAT") != "true" || kind != enums.TIMEOUT_TYPE_HEARTBEAT {
+			return fmt.Errorf("renewal swap requires non-eager heartbeat")
+		}
+		window = 40 * time.Second
+	}
 	delay := 10 * time.Second
 	if owner != "" {
 		delay = 40 * time.Second
@@ -64,6 +71,10 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	var checkpoint *common.Payloads
 	if kind == enums.TIMEOUT_TYPE_HEARTBEAT {
 		req.StartToCloseTimeout = durationpb.New(time.Minute)
+		if swap {
+			req.StartToCloseTimeout = durationpb.New(2 * time.Minute)
+			req.ScheduleToCloseTimeout = durationpb.New(4 * time.Minute)
+		}
 		req.HeartbeatTimeout = durationpb.New(window)
 		checkpoint = &common.Payloads{Payloads: []*common.Payload{{Data: []byte("checkpoint")}}}
 	}
@@ -75,7 +86,17 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		}
 	}
 	var first *wf.PollActivityTaskQueueResponse
-	if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
+	if os.Getenv("NON_EAGER_HEARTBEAT") == "true" {
+		if checkpoint == nil || budget || owner != "" {
+			return fmt.Errorf("invalid non-eager heartbeat mode")
+		}
+		req.RequestEagerExecution = false
+		var err error
+		first, err = nonEagerHeartbeat(ctx, cell, req)
+		if err != nil {
+			return err
+		}
+	} else if err := awaitRestore(ctx, "eager timeout attempt", func(call context.Context) error {
 		start, err := client.StartActivityExecution(call, req)
 		first = start.GetEagerActivityTask()
 		if err != nil || first.GetAttempt() != 1 || len(first.GetTaskToken()) == 0 || first.GetStartedTime() == nil {
@@ -89,6 +110,12 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	desc := &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: req.ActivityId, RunId: first.ActivityRunId, IncludeLastFailure: true, IncludeOutcome: true, IncludeHeartbeatDetails: true}
 	base := first.StartedTime.AsTime()
 	if checkpoint != nil {
+		old := base.Add(window)
+		if swap {
+			if err := replaceBeforeRenewal(ctx, cell, desc, first, old); err != nil {
+				return err
+			}
+		}
 		_, err := client.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: first.TaskToken, Identity: req.Identity, Details: checkpoint})
 		if err != nil {
 			return err
@@ -98,6 +125,11 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 			return fmt.Errorf("checkpoint: %v", err)
 		}
 		base = beat.Info.LastHeartbeatTime.AsTime()
+		if swap {
+			if err := verifyRenewal(ctx, cell, desc, first, beat, old, base.Add(window)); err != nil {
+				return err
+			}
+		}
 	}
 	prior := &failure.Failure{Message: fmt.Sprintf("activity %s timeout", kind), FailureInfo: &failure.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failure.TimeoutFailureInfo{TimeoutType: kind}}}
 	if budget {
@@ -105,7 +137,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 		return timeoutBudget(ctx, cell, req, desc, first, prior, base.Add(window))
 	}
 	var due time.Time
-	if err := awaitRestoreFor(ctx, 24*time.Second, "timeout backoff", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, window+18*time.Second, "timeout backoff", func(call context.Context) error {
 		resp, err := client.DescribeActivityExecution(call, desc)
 		info := resp.GetInfo()
 		due = info.GetNextAttemptScheduleTime().AsTime()
@@ -158,7 +190,7 @@ func timeoutRetry(ctx context.Context, cell *restoreCluster, name string, kind e
 	want := proto.Clone(prior).(*failure.Failure)
 	want.Cause = prior
 	want.GetTimeoutFailureInfo().LastHeartbeatDetails = checkpoint
-	if err := awaitRestoreFor(ctx, 24*time.Second, "retry exhaustion", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, window+18*time.Second, "retry exhaustion", func(call context.Context) error {
 		final, err := client.DescribeActivityExecution(call, desc)
 		info := final.GetInfo()
 		if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetAttempt() != 2 || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime().Add(window-time.Millisecond)) || final.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(final.GetOutcome().GetFailure(), want) || !proto.Equal(info.GetLastFailure(), want) {
@@ -201,18 +233,7 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 		from, to = to, from
 		next = "go"
 	}
-	checkBinary := func(binary string) error {
-		want, err := os.Stat(binary)
-		if err != nil {
-			return err
-		}
-		got, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cell.peers[0].Process.Pid))
-		if err != nil || !os.SameFile(got, want) {
-			return fmt.Errorf("unexpected History executable: %v", err)
-		}
-		return nil
-	}
-	if err := checkBinary(from); err != nil {
+	if err := checkHistoryBinary(cell, from); err != nil {
 		return err
 	}
 	if err := stopRestoreServer(cell.peers[0]); err != nil {
@@ -243,7 +264,7 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 	}); err != nil {
 		return err
 	}
-	if err := checkBinary(to); err != nil {
+	if err := checkHistoryBinary(cell, to); err != nil {
 		return err
 	}
 	after, err := standaloneRows(ctx, "global_active", run)
@@ -251,5 +272,17 @@ func swapTimeoutBackoff(ctx context.Context, cell *restoreCluster, owner string,
 		return fmt.Errorf("timeout backoff mutated or deadline missed: %v", err)
 	}
 	fmt.Printf("timeout-takeover=%s owner=%s->%s persisted=unchanged deadline=preserved\n", kind, owner, next)
+	return nil
+}
+
+func checkHistoryBinary(cell *restoreCluster, binary string) error {
+	want, err := os.Stat(binary)
+	if err != nil {
+		return err
+	}
+	got, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cell.peers[0].Process.Pid))
+	if err != nil || !os.SameFile(got, want) {
+		return fmt.Errorf("unexpected History executable: %v", err)
+	}
 	return nil
 }

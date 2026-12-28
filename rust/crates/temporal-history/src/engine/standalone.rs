@@ -802,17 +802,9 @@ impl WorkflowApi {
             || start
                 .start_delay
                 .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-            || (!start.request_eager_execution
-                && start
-                    .heartbeat_timeout
-                    .is_some_and(|d| d.seconds != 0 || d.nanos != 0)
-                && !start
-                    .retry_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.maximum_attempts == 1))
         {
             return Err(Error::NotPorted(
-                "standalone activity requires immediate dispatch without callbacks, links or non-eager retryable heartbeat timers",
+                "standalone activity requires immediate dispatch without callbacks or links",
             ));
         }
         let pointer = self
