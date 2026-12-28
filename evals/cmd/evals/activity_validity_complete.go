@@ -50,7 +50,12 @@ func (r recoveredPickup) complete(ctx context.Context, cell *restoreCluster, que
 	if err != nil || len(token) == 0 {
 		return fmt.Errorf("serialize recovered token: %v", err)
 	}
-	before, err := standaloneRows(ctx, "global_standby", run)
+	return completeDelivered(ctx, cell, query, run, token, r.winner.PollRequest.Identity, r.winner.RequestId, t.Attempt, t.ActivityAttemptStamp)
+}
+
+func completeDelivered(ctx context.Context, cell *restoreCluster, query *wf.DescribeActivityExecutionRequest, run uuid.UUID, token []byte, worker, requestID string, attempt, stamp int32) error {
+	db := "global_" + cell.name
+	before, err := standaloneRows(ctx, db, run)
 	if err != nil {
 		return err
 	}
@@ -58,12 +63,12 @@ func (r recoveredPickup) complete(ctx context.Context, cell *restoreCluster, que
 	if err != nil {
 		return err
 	}
-	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("recovered-" + r.winner.RequestId)}}}
-	request := &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: r.winner.PollRequest.Identity, TaskToken: token, Result: result}
+	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("recovered-" + requestID)}}}
+	request := &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: worker, TaskToken: token, Result: result}
 	if _, err := cell.workflow.RespondActivityTaskCompleted(ctx, request); err != nil {
 		return fmt.Errorf("recovered completion: %w", err)
 	}
-	closed, err := standaloneRows(ctx, "global_standby", run)
+	closed, err := standaloneRows(ctx, db, run)
 	if err != nil {
 		return err
 	}
@@ -90,10 +95,10 @@ func (r recoveredPickup) complete(ctx context.Context, cell *restoreCluster, que
 	describe.IncludeOutcome = true
 	d, err := cell.workflow.DescribeActivityExecution(ctx, describe)
 	i := d.GetInfo()
-	if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != 2 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || i.GetCloseTime() == nil || !proto.Equal(d.GetOutcome().GetResult(), result) {
+	if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != attempt || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || i.GetCloseTime() == nil || !proto.Equal(d.GetOutcome().GetResult(), result) {
 		return fmt.Errorf("recovered completion status=%v attempt=%d err=%v", i.GetStatus(), i.GetAttempt(), err)
 	}
-	fmt.Printf("recovered completion run=%s attempt=%d stamp=%d version=%d to %d outcomes=%d status=%v\n", run, t.Attempt, t.ActivityAttemptStamp, base, v, outcomes, i.GetStatus())
+	fmt.Printf("recovered completion run=%s attempt=%d stamp=%d version=%d to %d outcomes=%d status=%v\n", run, attempt, stamp, base, v, outcomes, i.GetStatus())
 	for _, conflicting := range []bool{false, true} {
 		duplicate := proto.Clone(request).(*wf.RespondActivityTaskCompletedRequest)
 		if conflicting {
@@ -105,7 +110,7 @@ func (r recoveredPickup) complete(ctx context.Context, cell *restoreCluster, que
 		if resp != nil || status.Code(err) != codes.NotFound || s.Message() != "activity not found for ID: "+query.ActivityId || len(s.Proto().Details) != 1 || !s.Proto().Details[0].MessageIs(&errorpb.NotFoundFailure{}) || len(s.Proto().Details[0].Value) != 0 {
 			return fmt.Errorf("unexpected duplicate completion: %v", err)
 		}
-		after, err := standaloneRows(ctx, "global_standby", run)
+		after, err := standaloneRows(ctx, db, run)
 		if err != nil || after != closed {
 			return fmt.Errorf("duplicate completion changed storage: %v", err)
 		}

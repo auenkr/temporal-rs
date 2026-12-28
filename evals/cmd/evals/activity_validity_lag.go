@@ -94,12 +94,17 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		attempts = 3
 		fmt.Printf("retry lag source mode=%s standby=go\n", os.Getenv("RESTORE_RUST_PEERS"))
 	}
+	startTimeout := 5 * time.Minute
+	if os.Getenv("PICKUP_DELIVERY") != "" {
+		attempts = 3
+		startTimeout = 15 * time.Second
+	}
 	id := "lag-" + uuid.NewString()
 	q := &tq.TaskQueue{Name: id}
 	start, err := active.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: id, RequestId: uuid.NewString(), Identity: "lag-worker",
 		ActivityType: &common.ActivityType{Name: "lag"}, TaskQueue: q, RequestEagerExecution: true,
-		StartToCloseTimeout: durationpb.New(5 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: attempts},
+		StartToCloseTimeout: durationpb.New(startTimeout), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: attempts},
 	})
 	first := start.GetEagerActivityTask()
 	if err != nil || first.GetAttempt() != 1 || first.GetActivityId() != id {
@@ -256,6 +261,9 @@ func activityValidityLag(ctx context.Context, active, standby *restoreCluster, c
 		}
 		if lagErr != nil || caughtErr != nil {
 			return fmt.Errorf("lag=%v catchup=%v", lagErr, caughtErr)
+		}
+		if os.Getenv("PICKUP_DELIVERY") != "" {
+			return matchingDelivery(ctx, active, query, queued, run, q)
 		}
 		if pickup != nil {
 			beforeReplay := func(committed string) error {
