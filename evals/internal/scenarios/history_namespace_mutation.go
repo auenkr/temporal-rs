@@ -39,15 +39,15 @@ func namespaceMutationProbe(ctx context.Context, _ *Env) error {
 	client := mutation.NewNamespaceReplicationServiceClient(conn)
 	id := uuid.NewString()
 	detail := &persistence.NamespaceDetail{
-		Info: &persistence.NamespaceInfo{Id: id, Name: "eval-" + id, State: enums.NAMESPACE_STATE_REGISTERED},
-		Config: &persistence.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)},
+		Info:              &persistence.NamespaceInfo{Id: id, Name: "eval-" + id, State: enums.NAMESPACE_STATE_REGISTERED},
+		Config:            &persistence.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)},
 		ReplicationConfig: &persistence.NamespaceReplicationConfig{ActiveClusterName: "active", Clusters: []string{"active"}},
 	}
 	base := &triggerRequest{NamespaceId: id, SystemNamespaceId: primitives.SystemNamespaceID, BusinessId: id + ":" + uuid.NewString(),
 		Mutation: &mutation.NamespaceMutation{IsGlobalNamespace: true, Operation: server.NAMESPACE_OPERATION_CREATE, NamespaceDetail: detail}}
 	for _, test := range []struct {
 		message string
-		change func(*triggerRequest)
+		change  func(*triggerRequest)
 	}{
 		{"mutation is required", func(req *triggerRequest) { req.Mutation = nil }},
 		{"mutation.is_global_namespace must be true", func(req *triggerRequest) { req.Mutation.IsGlobalNamespace = false }},
