@@ -21,3 +21,16 @@ Run 52137049670 at 2bd6a0bf2 isolated `long_poll_token` on Rust to Go: identical
 GitHub Actions 52138535039 passed at `851daa957e1f6cae1798af847e2a13729dec321c`: pinned Go restart controls and Rust→Rust, Rust→Go, Go→Rust with Go peers. The retired run stayed canceled with unchanged SQL; stale pickup was rejected and the successor recorded one start and completion. This verifies token issuance, not waiting with a supplied token, physical task deletion or unbounded absence of redelivery.
 
 After lost-ack cancellation and guarded local reuse `65a0e8415` (equivalent to `3066757c4`, do not apply twice), take `32bf1415f`, `2627b6a15`, `22b39cfe3` in order. Integrate the workflow and eval-only delta from `50acaee7b..851daa957`, preserving other selectors. No replication or wait changes are required.
+
+## M2 integration on 2026-12-28
+
+[Actions 52247723978](https://github.com/auenkr/temporal-rs/actions/runs/52247723978/job/161571561907)
+passed both columns at `6939c5bdf`. The existing guarded reuse change was
+present once. Describe now uses the integrated activity lookup and shares
+the persisted root reference builder with dispatch. Go restart controls,
+Rust restart and both cross-language swaps preserved the retired SQL state
+and allowed one successor start and completion. Stale pickup returned
+FailedPrecondition with different messages (“invalid transition from Canceled”
+on Go and “activity not scheduled” on Rust). Token transitions matched
+storage. Polls were bounded and supplied-token waiting was outside this run.
+The temporary integration trigger was removed after verification.

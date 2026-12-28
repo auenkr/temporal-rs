@@ -1,7 +1,7 @@
 name: Standalone stale pickup after activity ID reuse
 on:
   push:
-    branches: [t3/history-standalone-reuse-swap, wip/m2-reuse-swap]
+    branches: [t3/history-standalone-reuse-swap]
 permissions:
   contents: read
 jobs:
