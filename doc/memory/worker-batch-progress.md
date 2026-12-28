@@ -20,4 +20,12 @@ service doubles: four valid records resume at token 2 without a count and
 signal only w2–w4; overflow and invalid base64 must count and signal w0–w4.
 It checks page, totals and exact signal multiplicity. This is not a live
 cluster takeover or an assertion that Go normally emits noncanonical JSON.
-Actions evidence pending.
+
+Actions `52219647058`, job `161482309558`, passed at `9e77749cb`. Go and
+Rust output matched exactly: records 0–3 decoded to token `Mg==`, page 1,
+total 7, one success and one error; records 4–5 selected restart. All 14
+Rust batcher tests passed with zero failures, including the activity's
+resume and restart target assertions. The comparison and format checks passed.
+
+M7: pick `da0794b47` (decoder), then `9e77749cb` (fixtures and comparison),
+then this evidence note. No shared registration changes.
