@@ -63,6 +63,29 @@ def overlay(tmp):
     dest = tmp / 'history-grpc.go'
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
+    if active == 'queue_executors':
+        text = text.replace('import (', 'import (\n "fmt"\n "go.temporal.io/api/serviceerror"', 1)
+        trace = trace.replace('map[string]string', 'map[string]any').replace('    var p peer.Peer', '''
+    var finished chan error
+    if _, ok := args.(*DescribeWorkflowExecutionRequest); ok {
+        finished = make(chan error, 1)
+        opts = append(opts, grpc.OnFinish(func(e error) { finished <- e }))
+    }
+    var p peer.Peer''').replace('    f, e :=', '''
+    switch req := args.(type) {
+    case *DeleteWorkflowExecutionRequest:
+        row["ns"], row["workflow"], row["run"] = req.GetNamespaceId(), req.GetWorkflowExecution().GetWorkflowId(), req.GetWorkflowExecution().GetRunId()
+    case *DescribeWorkflowExecutionRequest:
+        x := req.GetRequest().GetExecution()
+        row["ns"], row["namespace"], row["workflow"], row["run"] = req.GetNamespaceId(), req.GetRequest().GetNamespace(), x.GetWorkflowId(), x.GetRunId()
+        if err != nil {
+            var wire *status.Status
+            select { case result := <-finished: wire = status.Convert(result); default: panic("missing Describe gRPC finish") }
+            semantic := serviceerror.ToStatus(err)
+            row["wire"], row["semantic"], row["type"] = wire.Proto(), semantic.Proto(), fmt.Sprintf("%T", err)
+        }
+    }
+    f, e :=''')
     if active == 'scheduler_public_id_reuse':
         trace = trace.replace('    f, e :=', '    if r, ok := args.(*DeleteScheduleRequest); ok { row["id"] = r.GetFrontendRequest().GetScheduleId() }\n    f, e :=')
     if create:

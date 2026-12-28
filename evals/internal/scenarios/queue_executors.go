@@ -2,8 +2,11 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -354,12 +357,30 @@ func (e *Env) wantDeleted(ctx context.Context, namespace, id, runID string) erro
 		if !errors.As(err, &notFound) {
 			return fmt.Errorf("describe returned %v, want NotFound", err)
 		}
+		if dir := missingTraceDir(); dir != "" {
+			st := serviceerror.ToStatus(notFound)
+			data, err := json.Marshal(map[string]any{"namespace": namespace, "workflow": id, "run": runID,
+				"type": fmt.Sprintf("%T", notFound), "code": st.Code().String(), "message": st.Message(), "details": st.Proto().Details})
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, runID+".json"), data, 0600); err != nil {
+				return err
+			}
+		}
 		count, err := e.countVisible(ctx, namespace, id)
 		if err != nil {
 			return err
 		}
 		return equal("visibility records", count, 0)
 	})
+}
+
+func missingTraceDir() string {
+	if os.Getenv("EVALS_SCENARIO") == "queue_executors" {
+		return os.Getenv("HISTORY_PEERS")
+	}
+	return ""
 }
 
 func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
@@ -392,7 +413,13 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
-	return e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
+	if err := e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID()); err != nil {
+		return err
+	}
+	if dir := missingTraceDir(); dir != "" {
+		return os.WriteFile(filepath.Join(dir, fmt.Sprintf("running-%t", running)), []byte(run.GetRunID()), 0600)
+	}
+	return nil
 }
 
 var UpdateClose = Scenario{Name: "history_update_close", Run: speculativeTimeout}
