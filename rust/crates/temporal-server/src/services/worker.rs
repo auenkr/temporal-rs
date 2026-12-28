@@ -4,6 +4,8 @@
 mod scanner_target;
 #[cfg(feature = "worker-batch")]
 mod schedule_invariants;
+#[cfg(feature = "worker-batch")]
+mod build_id_scan;
 
 use std::sync::Arc;
 
@@ -179,6 +181,7 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         global
     };
     let global = schedule_invariants::bind(shared, global).await?;
+    let global = build_id_scan::bind(shared, global).await?;
     let hostname = format!("rust-global-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(global))
 }

@@ -8,7 +8,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 
 const ID: &str = "11111111-1111-4111-8111-111111111111";
 
-fn fixture() -> Persistence {
+pub(in crate::services::worker) fn fixture() -> Persistence {
     let mut p = Persistence {
         default_store: "default".into(),
         visibility_store: "visibility".into(),

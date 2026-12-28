@@ -18,13 +18,13 @@ use temporal_searchattribute::{NamespaceMapperProvider, SystemProvider};
 use temporal_worker::global::{Global, Scanner};
 use temporal_workflow::{ActivityContext, Error};
 
-const NAMESPACE: &str = "evals-schedule-unknown";
+pub(super) const NAMESPACE: &str = "evals-schedule-unknown";
 const QUERY: &str = r#"ScheduleNextActionTime IS NULL AND ScheduleIdleCloseTime IS NULL AND TemporalSchedulePaused = false AND ExecutionStatus = "Running""#;
 const COUNT: CounterDef =
     CounterDef::new("schedule_invariants_scanner_unknown_state", "", Unit::None);
 const ERRORS: CounterDef = CounterDef::new("schedule_invariants_scanner_errors", "", Unit::None);
 
-fn target(p: &Persistence, name: &str) -> Result<(), String> {
+pub(super) fn target(p: &Persistence, name: &str) -> Result<(), String> {
     if name != NAMESPACE
         || !p.secondary_visibility_store.is_empty()
         || p.data_stores.contains_key("")
@@ -69,7 +69,7 @@ impl ChasmRegistry for NoOtherArchetypes {
     }
 }
 
-async fn store(
+pub(super) async fn store(
     p: &Persistence,
     config: &Arc<Collection>,
     namespaces: Arc<Registry>,
@@ -442,4 +442,4 @@ impl Invariants {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
