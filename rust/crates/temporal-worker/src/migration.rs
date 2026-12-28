@@ -75,7 +75,13 @@ pub async fn catchup(ctx: &Context, params: CatchUpParams) -> Result<(), Error> 
     result.map(|_| ())
 }
 
-async fn emit(ctx: &Context, params: &CatchUpParams, phase: &str, status: &str, err: Option<&Error>) {
+async fn emit(
+    ctx: &Context,
+    params: &CatchUpParams,
+    phase: &str,
+    status: &str,
+    err: Option<&Error>,
+) {
     let info = ctx.info();
     let mut first = info.first_run_id;
     if first.is_empty() {
