@@ -1,11 +1,13 @@
 use super::*;
 use crate::workflow::mutable_state::standalone::{Import, archetype};
 use temporal_chasm::component_ref::ComponentRef;
+use temporal_common::error::ErrorKind;
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
-use temporal_proto::temporal::api::enums::v1::ActivityIdReusePolicy;
+use temporal_proto::temporal::api::enums::v1::{ActivityIdConflictPolicy, ActivityIdReusePolicy};
+use temporal_proto::temporal::api::errordetails::v1::ActivityExecutionAlreadyStartedFailure;
 use temporal_proto::temporal::api::workflowservice::v1 as wf;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::token::v1::Task;
@@ -680,6 +682,19 @@ impl WorkflowApi {
                         started: false,
                         ..Default::default()
                     });
+                }
+                if state.is_running() && start.id_conflict_policy() == ActivityIdConflictPolicy::Fail {
+                    let detail = ActivityExecutionAlreadyStartedFailure {
+                        start_request_id: state.execution_state().create_request_id.clone(),
+                        run_id: current.run_id,
+                    };
+                    lease.release()?;
+                    pointer.release()?;
+                    return Err(ServiceError::new(
+                        ErrorKind::ActivityExecutionAlreadyStarted(detail),
+                        "activity execution already started",
+                    )
+                    .into());
                 }
                 if state.execution_state().state() != WorkflowExecutionState::Completed
                     || start.id_reuse_policy() != ActivityIdReusePolicy::AllowDuplicate
