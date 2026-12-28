@@ -1,0 +1,30 @@
+# Reverse BUFFER_ALL: worker-canceled blocker
+
+Base `a548d76a5` includes the failed-blocker support. Eval `8ac6355b` adds
+a third independent schedule after the success and failure controls. The
+worker issues CancelWorkflowExecution with two payloads including its run ID.
+This tests a worker close command, not an external request-cancel RPC.
+
+Pinned Go `service/history/workflow/mutable_state_impl.go:1005` constructs
+`operation canceled` with CanceledFailureInfo containing the close details.
+`chasm/lib/scheduler/completion.go:42` restores Canceled rather than Failed.
+The Rust candidate changes only the internal scheduler close guard and
+workflow completion mapping. No external callback or update expansion.
+
+Require matching history details, exact retained failure before and after
+drain, full invoker status and close time, callback success on attempt one,
+and SQL target counts 0 → 1 → 1 across handback → 2 in enqueue order.
+Keep the closed source and V1 owner stable. Go control restarts Go; mixed
+changes only History Go → Rust → Go.
+
+Candidate `52139006948`, job `161223278124`, passed at `77f307a38`.
+`scheduler_to_workflow_drain` passed once per lane: pinned Go 69236.4 ms,
+mixed History 74289.4 ms. Each iteration includes completed, failed and
+canceled schedules with the checks above. The independent pre-fix run
+`52138847462` at `f417755c2` was still running at handoff; this is paired
+candidate evidence, not a claim of an observed pre-fix failure.
+
+M2: after failed-blocker eval `f2a7907ec` and Rust `8b82591fc`, take
+`8ac6355bc` (eval) then `493b82494` (Rust). Omit branch triggers `f417755c2`
+and `77f307a38`. The separate natural timeout run `52140907133` is pending
+and excluded, as are external cancellation requests and callback retries.
