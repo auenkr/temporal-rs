@@ -1,7 +1,7 @@
 name: History durable Worker lease
 on:
   push:
-    branches: [wip/m6-worker-state, wip/m2-seven-routes]
+    branches: [wip/m6-worker-state]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-worker-state.yml']
   workflow_dispatch:
 permissions:

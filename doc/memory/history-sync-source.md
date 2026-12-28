@@ -139,3 +139,14 @@ Verified c96240a12ada57a62f353879cdfe8b032d9aad1d with the following Actions run
 - 52146817503 passed branch CI including the check job and PostgreSQL evaluation.
 
 Scope is standalone operations supported by this History implementation. Time-dependent circuit breaker and throttle overrides, dynamically added callback links and standalone request links remain outside this projection. Future transition tokens and live concurrent wakeup during a blocked read were not compared. The implementation checks for changes at 100 ms intervals. System History cancellation remains separate.
+
+### Integrated Nexus Describe before the seven-route merge
+
+At ee8288075d66f90da3e8be7218ed17539ca50ed9, Actions 52276200830
+(nexus_cancel_swap) and 52276207287 (nexus_cancel_pending) passed.
+The swap covered one cancellation attempt, DB 3→5→6→7, transitions
+2→4→5→6, changed and unchanged Describe tokens, and terminal readback.
+The pending comparison saw two callback requests with no duplicate,
+stable Go reload, and FailedPrecondition with identical row and timer
+for both current and explicit completed requests. Describe polls at
+100 ms. These runs predate the combined route checks.

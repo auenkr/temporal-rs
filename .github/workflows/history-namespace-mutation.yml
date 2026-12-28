@@ -1,7 +1,5 @@
 name: History namespace mutation
 on:
-  push:
-    branches: [wip/m2-seven-routes]
   workflow_dispatch:
 permissions:
   contents: read
