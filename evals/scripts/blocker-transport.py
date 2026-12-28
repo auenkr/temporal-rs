@@ -48,6 +48,32 @@ func (c blockerConn) Invoke(ctx context.Context, method string, args, reply any,
     return err
 }
 '''
+if os.getenv('SCHEDULER_LOST_START') == 'true':
+    if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('SCHEDULER_BACKOFF_SOURCE') != 'go' or os.getenv('SCHEDULER_TARGET_START_FAULT') == 'true':
+        raise RuntimeError('requires isolated Go-source History comparison')
+    marker = 'var p peer.Peer'
+    assert trace.count(marker) == 1
+    text = text.replace('import (', 'import (\n    "sync/atomic"', 1)
+    trace += '\nvar lostStart atomic.Bool\n'
+    trace = trace.replace(marker, r'''if path := os.Getenv("EVALS_LOST_START"); path != "" && req.GetScheduledEventId() == 2 {
+            run, readErr := os.ReadFile(path)
+            if readErr == nil && string(run) == req.GetWorkflowExecution().GetRunId() {
+                err := c.ClientConn.Invoke(ctx, method, args, reply, opts...)
+                resp := reply.(*RecordWorkflowTaskStartedResponse)
+                drop := err == nil && lostStart.CompareAndSwap(false, true)
+                fmt.Fprintf(os.Stderr, "lost-start run=%s request=%s scheduled=%d started=%d next=%d attempt=%d time=%d drop=%t code=%s at=%d\n",
+                    run, req.GetRequestId(), resp.GetScheduledEventId(), resp.GetStartedEventId(), resp.GetNextEventId(),
+                    resp.GetAttempt(), resp.GetStartedTime().AsTime().UnixNano(), drop, status.Code(err), time.Now().UnixNano())
+                if drop {
+                    proof := fmt.Sprintf("%s %d %d", req.GetRequestId(), resp.GetStartedEventId(), resp.GetStartedTime().AsTime().UnixNano())
+                    if err := os.WriteFile(path+".reply", []byte(proof), 0600); err != nil { panic(err) }
+                    resp.Reset()
+                    return status.Error(codes.Unavailable, "eval lost committed task start")
+                }
+                return err
+            }
+        }
+        ''' + marker)
 dest = out / 'blocker-grpc.go'
 dest.write_text(text + trace)
 

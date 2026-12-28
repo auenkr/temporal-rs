@@ -151,6 +151,9 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if service == "matching" && impl == Go && os.Getenv("SCHEDULER_LOST_START") == "true" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_LOST_START="+c.LostStartPath())
+	}
 	if (service == "frontend" || service == "matching") && impl == Go && os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCKER_TRACE=1")
 	}
@@ -511,6 +514,11 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 		return err
 	}
 	return c.RecoverHistory(ctx, impl)
+}
+
+// LostStartPath scopes the Go Matching overlay to this cluster's held run.
+func (c *Cluster) LostStartPath() string {
+	return filepath.Join(c.cfg.LogDir, "lost-start")
 }
 
 // RecoverFaultingHistory scopes the test overlay to one replacement process.

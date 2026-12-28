@@ -336,6 +336,15 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			if err := checkPending(ctx); err != nil {
 				return err
 			}
+			if os.Getenv("SCHEDULER_LOST_START") == "true" {
+				run, err := uuid.Parse(heldRun)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(env.Cluster.LostStartPath(), []byte(run.String()), 0600); err != nil {
+					return err
+				}
+			}
 			recoveryStart = time.Now().UTC()
 			fmt.Printf("overdue callback stopped=%s due=%s launch=%s owner=%s\n", stopped, due, recoveryStart, replacement)
 			if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
@@ -579,7 +588,7 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 			return err
 		}
 	}
-	if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
+	if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" || os.Getenv("SCHEDULER_LOST_START") == "true" {
 		first := resetWorkflow{env: env, id: targetID(0), queue: "sentinel-test"}
 		return errors.Join(missed, first.verifyRecoveredStart(ctx, uuid.MustParse(heldRun).String()))
 	}
@@ -598,6 +607,14 @@ func (w resetWorkflow) verifyRecoveredStart(ctx context.Context, run string) err
 		events[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != events[2].GetEventId() ||
 		events[4].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != events[3].GetEventId() {
 		return fmt.Errorf("unexpected recovered target history %s: %v", run, events)
+	}
+	if os.Getenv("SCHEDULER_LOST_START") == "true" {
+		lost, err := os.ReadFile(w.env.Cluster.LostStartPath() + ".reply")
+		start := events[2].GetWorkflowTaskStartedEventAttributes()
+		durable := fmt.Sprintf("%s %d %d", start.GetRequestId(), events[2].GetEventId(), events[2].GetEventTime().AsTime().UnixNano())
+		if err != nil || string(lost) != durable {
+			return fmt.Errorf("lost reply %q differs from durable start %q: %v", lost, durable, err)
+		}
 	}
 	fmt.Printf("verified recovered target run=%s events=5 starts=1 completions=1\n", run)
 	return nil
