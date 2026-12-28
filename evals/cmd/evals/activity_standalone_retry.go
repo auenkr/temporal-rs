@@ -114,6 +114,10 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 	}
 	queue := smokeStartRequest(name).TaskQueue
 	delay := 40 * time.Second
+	returnCanceled := os.Getenv("RETRY_CANCEL_RETURN") == "true"
+	if returnCanceled {
+		delay = 80 * time.Second
+	}
 	req := &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: uuid.NewString(), RequestId: uuid.NewString(), Identity: "retry-worker",
 		ActivityType: &common.ActivityType{Name: "retry"}, TaskQueue: queue, RequestEagerExecution: true,
@@ -409,11 +413,65 @@ func standaloneRetry(ctx context.Context, cell *restoreCluster) error {
 		if err := check(); err != nil {
 			return err
 		}
+		initial := os.Getenv("RESTORE_RUST_PEERS")
+		if returnCanceled {
+			if err := stopRestoreServer(cell.peers[0]); err != nil {
+				return err
+			}
+			cell.peers[0] = nil
+			binary := os.Getenv("GO_SERVER")
+			if initial == "history" {
+				binary = os.Getenv("RUST_SERVER")
+			}
+			cell.peers[0], err = cell.launch(ctx, binary, "retry-cancel-return", "history")
+			if err != nil {
+				return err
+			}
+			if err := awaitRestoreFor(ctx, time.Until(due), "return before canceled retry", func(call context.Context) error {
+				resp, err := client.DescribeActivityExecution(call, desc)
+				if err != nil || resp.GetInfo().GetRunId() != first.ActivityRunId || resp.GetInfo().GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_CANCELED || !proto.Equal(resp.GetOutcome(), closed.GetOutcome()) || !proto.Equal(resp.GetInfo().GetCloseTime(), closed.GetInfo().GetCloseTime()) {
+					return fmt.Errorf("lost cancellation %v: %v", resp, err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			want, err := os.Stat(binary)
+			if err != nil {
+				return err
+			}
+			got, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cell.peers[0].Process.Pid))
+			if err != nil || !os.SameFile(got, want) {
+				return fmt.Errorf("unexpected returning History: %v", err)
+			}
+			if err := check(); err != nil {
+				return err
+			}
+			if _, err := client.RequestCancelActivityExecution(ctx, request); err != nil {
+				return fmt.Errorf("return cancellation replay: %w", err)
+			}
+			rows, err = standaloneRows(ctx, "global_active", run)
+			if err != nil {
+				return err
+			}
+			if err := check(); err != nil {
+				return err
+			}
+			if !time.Now().Before(due) {
+				return fmt.Errorf("missed canceled retry eligibility")
+			}
+		}
 		if err := quietRetry(ctx, client, poll, time.Until(due)+7*time.Second); err != nil {
 			return err
 		}
 		if err := check(); err != nil {
 			return err
+		}
+		if returnCanceled {
+			if time.Now().Before(due.Add(7 * time.Second)) {
+				return fmt.Errorf("short canceled retry observation")
+			}
+			fmt.Printf("cancel-return=%s->%s->%s persisted=unchanged replay=stable delivery=0\n", initial, restart, initial)
 		}
 		fmt.Printf("retry %s canceled before %s; both timers fenced through %s\n", run, due, time.Now())
 		return nil
