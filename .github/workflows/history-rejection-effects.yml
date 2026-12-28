@@ -1,0 +1,10 @@
+name: History rejection status details and persistence
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_rejection_effects

@@ -293,6 +293,16 @@ jobs:
             grep -E '^physical .* phase=completed rows=0$' "$trace"
             grep -E '^physical .* phase=final rows=0$' "$trace"
           done
+      - name: Verify both rejection-only contracts per owner
+        if: inputs.scenario == 'history_rejection_effects'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          test -z "$(gofmt -l evals/internal/scenarios/history_rejection_effects.go)"
+          for side in go rust; do
+            for label in missing-service missing-operation sync-cancel method-Complete method- method-missing.method; do
+              test "$(grep -Fxc "rejection $label Unknown details=0 nilReply=true mutable=unchanged sql=unchanged" results/$side.trace)" = 1
+            done
+          done
       - name: Verify eager heartbeat takeover directions
         if: inputs.scenario == 'history_eager_takeover'
         run: |
