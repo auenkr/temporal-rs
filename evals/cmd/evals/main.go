@@ -329,6 +329,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_eager_cancel" {
+		selected = []scenarios.Scenario{scenarios.HistoryEagerCancel}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_by_id" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityByID(impl["history"])}
 	}
