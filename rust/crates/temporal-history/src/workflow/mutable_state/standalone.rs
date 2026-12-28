@@ -22,6 +22,7 @@ pub(crate) enum Import {
 pub(crate) enum Update {
     Heartbeat(Option<Payloads>),
     RequestCancel(wf::RequestCancelActivityExecutionRequest),
+    Terminate(wf::TerminateActivityExecutionRequest),
     Complete(Option<Payloads>, String),
     Fail(Option<Box<Failure>>, String),
     Cancel(Option<Payloads>, String),
@@ -589,6 +590,22 @@ impl MutableState {
     ) -> Result<WriteResult> {
         let info = self.standalone_info(false)?;
         let mut root: a::ActivityState = self.activity_data("")?;
+        if let Update::Terminate(req) = &update {
+            if !req.request_id.is_empty()
+                && root
+                    .terminate_state
+                    .as_ref()
+                    .is_some_and(|previous| previous.request_id == req.request_id)
+            {
+                return Ok(WriteResult::Duplicate);
+            }
+            if !self.is_running() {
+                return Err(Error::not_found(format!(
+                    "no running activity execution: it closed with status {:?}",
+                    root.status()
+                )));
+            }
+        }
         if let Update::RequestCancel(req) = &update
             && let Some(previous) = &root.cancel_state
         {
@@ -605,7 +622,8 @@ impl MutableState {
         }
         let mut attempt: a::ActivityAttemptState = self.activity_data("LastAttempt")?;
         if !self.is_running()
-            || (root.status() == Phase::Scheduled && !matches!(update, Update::RequestCancel(_)))
+            || (root.status() == Phase::Scheduled
+                && !matches!(update, Update::RequestCancel(_) | Update::Terminate(_)))
             || (token.attempt != 0 && token.attempt != info.attempt)
             || (token.activity_attempt_stamp != 0
                 && attempt.started_stamp != 0
@@ -632,6 +650,22 @@ impl MutableState {
             })
         };
         let (phase, identity) = match update {
+            Update::Terminate(req) => {
+                use temporal_proto::temporal::api::failure::v1::TerminatedFailureInfo;
+                root.terminate_state = Some(a::ActivityTerminateState {
+                    request_id: req.request_id,
+                });
+                outcome.variant = Some(Variant::Failed(Failed {
+                    failure: Some(Failure {
+                        message: req.reason,
+                        failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
+                            identity: req.identity,
+                        })),
+                        ..Default::default()
+                    }),
+                }));
+                (Phase::Terminated, attempt.last_worker_identity.clone())
+            }
             Update::Heartbeat(details) => {
                 self.activity_node(
                     "LastHeartbeat",
@@ -787,10 +821,10 @@ impl MutableState {
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(
             State::Completed,
-            if phase == Phase::Completed {
-                Status::Completed
-            } else {
-                Status::Failed
+            match phase {
+                Phase::Completed => Status::Completed,
+                Phase::Terminated => Status::Terminated,
+                _ => Status::Failed,
             },
         )?;
         self.execution_info.close_time = now;

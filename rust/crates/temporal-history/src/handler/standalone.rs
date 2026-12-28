@@ -91,6 +91,15 @@ macro_rules! activity_service {
                 api.update_standalone(token,Update::RequestCancel(req)).await.map_err(|e|self.status(e))?;
                 Ok(Response::new(Default::default()))
             }
+            async fn terminate_activity_execution(&self, request: Request<svc::TerminateActivityExecutionRequest>) -> Reply<svc::TerminateActivityExecutionResponse> {
+                let input = request.into_inner();
+                let req = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing termination request"))?;
+                let engine = self.engine(&input.namespace_id, &req.activity_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+                let token = Task { namespace_id: input.namespace_id, activity_id: req.activity_id.clone(), run_id: req.run_id.clone(), ..Default::default() };
+                api.update_standalone(token, Update::Terminate(req)).await.map_err(|e| self.status(e))?;
+                Ok(Response::new(Default::default()))
+            }
             async fn describe_activity_execution(&self, request: Request<svc::DescribeActivityExecutionRequest>) -> Reply<svc::DescribeActivityExecutionResponse> {
                 let input = request.into_inner();
                 let query = input.frontend_request.ok_or_else(|| Status::invalid_argument("missing activity query"))?;
@@ -107,7 +116,6 @@ macro_rules! activity_service {
 }
 activity_service! {
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
-    terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
     delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
     pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
     unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
