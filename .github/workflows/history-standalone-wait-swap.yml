@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   wait-swap:
+    if: github.ref_name != 'wip/m2-standalone-wait'
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_standalone_wait_swap

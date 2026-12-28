@@ -956,10 +956,9 @@ impl WorkflowApi {
                 let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
                 timeout = timeout.min(remaining.saturating_sub(buffer));
             }
-            let submitted = temporal_chasm::component_ref::ComponentRef::deserialize(
-                &query.long_poll_token,
-            )
-            .map_err(|_| Error::invalid_argument("invalid long poll token"))?;
+            let submitted =
+                temporal_chasm::component_ref::ComponentRef::deserialize(&query.long_poll_token)
+                    .map_err(|_| Error::invalid_argument("invalid long poll token"))?;
             let wait = async {
                 loop {
                     let mut lease = self.activity_execution(&shard, &key).await?;
@@ -978,7 +977,9 @@ impl WorkflowApi {
                         std::cmp::Ordering::Less => return Ok(lease),
                         std::cmp::Ordering::Greater => {
                             lease.release()?;
-                            return Err(Error::unavailable("activity state behind long poll token"));
+                            return Err(Error::unavailable(
+                                "activity state behind long poll token",
+                            ));
                         }
                         std::cmp::Ordering::Equal => {
                             let mut watch = self.cache.notifier.watch(state.workflow_key());
