@@ -409,8 +409,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_failure_limits" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityFailureLimits}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "history_eager_owner" {
-		selected = []scenarios.Scenario{scenarios.HistoryEagerOwner(impl["history"])}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_eager_owner" || focus == "history_eager_heartbeat_cancel" {
+		selected = []scenarios.Scenario{scenarios.HistoryEagerOwner(impl["history"], focus)}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_timeouts" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerTimeouts}
