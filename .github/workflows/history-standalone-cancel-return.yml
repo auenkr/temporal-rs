@@ -1,0 +1,10 @@
+name: Standalone return after backoff cancellation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      cancel_return: true
