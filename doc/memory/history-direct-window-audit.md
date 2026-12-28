@@ -1,0 +1,59 @@
+# History RPCs outside the three standard evidence windows
+
+The retained strict control `52148049301` measured `68ee3ba3c` using HANDOFF `52051242246` (default and enabled legacy DLQ), PEERS `52051266755` (all, history_trace enabled) and SYNC `52051252090` (enabled SyncActivity). Its `methods.tsv` has 40 successful names, 38 unobserved and one rejection-only. Compare those names to the frozen `history-rpc-inventory.md` ledger and the six subsequent upgrades in `ce3a6ab1d:doc/memory/history-m2-rpc-audit.md`. Of 77 historical successes, **37 lacked paired OK rows across all three windows**. The remaining two names are `InvokeStateMachineMethod` (rejection only) and `CancelNexusOperation` (unobserved here, rejection elsewhere). No positive production contract was established for either.
+
+The historical total spans revisions. The list below is a crosswalk to existing evidence, not input to the checker. Some later fixtures only exist on the indicated sibling revisions. The M2 `962e52754` discovery in `history-rpc-evidence-check.md` had no compatible windows. Its coverage is unknown.
+
+## Twelve with separate structured traces in the frozen ledger
+
+| Missing method | Named fixture | Historical run |
+| --- | --- | --- |
+| GetWorkflowExecutionHistoryReverse | history_reverse | 52062569385 |
+| GetWorkflowExecutionRawHistoryV2 | history_raw_v2 | 52068719623 |
+| IsWorkflowTaskValid | history_task_validity | 52068719585 |
+| ResetStickyTaskQueue | history_sticky_reset | 52068719585 |
+| RefreshWorkflowTasks, VerifyFirstWorkflowTaskScheduled | history_task_refresh | 52068719585 |
+| VerifyChildExecutionCompletionRecorded | history_verify_child | 52068719585 |
+| ScheduleWorkflowTask | history_schedule_task | 52068719585 |
+| SignalWithStartWorkflowExecution | history_signal_with_start | 52068719585 |
+| RemoveSignalMutableState | history_remove_signal | 52068719585 |
+| UpdateWorkflowExecutionOptions | history_options | 52060752720 |
+| StartNexusOperation | nexus_standalone with tracing, NexusDirect | 52051269715 |
+
+## Nineteen credited through named direct fixtures in the frozen ledger
+
+| Missing method | Named fixture | Historical run |
+| --- | --- | --- |
+| UnbindSession, TerminateWorkflowExecution | history_unbind_session, history_terminate_direct | 52068719585 |
+| RecordActivityTaskHeartbeat | history_activity_by_id | 52065238300 |
+| RespondActivityTaskFailed, RespondActivityTaskCanceled | history_activity_terminal | 52065238300 |
+| UpdateActivityOptions, PauseActivity, UnpauseActivity, ResetActivity | history_activity_admin | 52065238300 |
+| DeleteExecution, DeleteWorkflowVisibilityRecord, ForceDeleteWorkflowExecution | history_delete | 52051239582 |
+| ImportWorkflowExecution, ReplicateEventsV2 | TestHistoryImport | 52108874902 |
+| ReplicateWorkflowState | history_replicate_state | 52051239555 |
+| ReapplyEvents | history_direct_reapply | 52068719587 |
+| StreamWorkflowReplicationMessages | native_stream | 52051278316 |
+| CompleteNexusOperation | nexus_completion | 51658568818 |
+| CompleteNexusOperationChasm | nexus_backoff, also exercised by nexus_completion | 52076550221 |
+
+## Six later direct successes
+
+| Missing method | Named fixture | Historical run |
+| --- | --- | --- |
+| ResetWorkflowExecution | history_direct_reset | 52119143684 |
+| PauseWorkflowExecution, UnpauseWorkflowExecution | history_workflow_pause | 52119143684 |
+| RespondWorkflowTaskFailed | history_wft_failure | 52119143684 |
+| RecordChildExecutionCompleted | history_record_child before takeover | 52118161089 |
+| IsActivityTaskValid | history_activity_validity | 52124667974 |
+
+## Capture boundary
+
+`production-matrix.sh` exits through the peer report first when `HISTORY_TRACE=true`. Leave that switch off for HANDOFF and SYNC. `historyBaseline` attaches a context-scoped unary interceptor to `historyConn`, verifies the listener and processes before and after, and closes the file before cursor forks or owner swaps. Other direct scenarios can emit JSON to stdout or dedicated artifacts without entering either direct inventory. PEERS wraps the generated Go service client's unary Invoke during stable scenario windows and pairs exact scenario, Go caller, code and message. It excludes restart windows and cannot establish stream success. Dedicated Nexus tracing exits after its own comparison. Merely enabling tracing cannot fold these other sources into the three inventories.
+
+The narrow addition in `75d7d1706502d3bcdd5f66bc2e16499263f3d79f` uses only the original default HANDOFF listener and closed five-event execution. The reverse response must equal the checked forward events in reverse order. The unbounded raw V2 request must return the current version history and the exact ordered PostgreSQL node IDs and bytes. Both require a complete page. No extra workflow, swap, checker input, or normalization rule. Keep branch-switch, pagination, negative and multi-owner coverage in the dedicated fixtures. For future captures, fence owner phases before crediting any mixed-leg success and use a separate stream completion contract for the bidirectional method.
+
+## Verified narrow delta
+
+`wip/m5-history-direct-evidence` starts at `c85e82c20` (M2 `962e52754` plus the existing checker). Pick `75d7d1706` for the two fixture changes only. Evals `52149183939`, job `161255849193`, artifact `17992877773` passed on that commit with `scenario=history_handoff`, `iterations=1`, tracing off, Rust History and Go peers against all Go. Both `history-baseline/{go,rust}/calls.jsonl` files contain one empty-message OK per added method at `127.0.0.1:7234`. Legacy DLQ reports both unobserved as intended.
+
+Unchanged checker discovery `52152368994`, artifact `17992518347`, accepted both rows as `success history_handoff` with zero unmatched rows. HANDOFF alone yielded 29 successes, two rejection-only and 48 unobserved. PEERS and SYNC are missing on this exact SHA. Do not combine this partial result with the historical 40 or infer a fresh three-window total. No other service suite was dispatched.
