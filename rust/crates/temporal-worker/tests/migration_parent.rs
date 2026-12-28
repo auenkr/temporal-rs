@@ -1,3 +1,4 @@
+mod migration_support;
 use async_trait::async_trait;
 use prost::Message;
 use serde_json::Value;
@@ -9,7 +10,6 @@ use temporal_proto::temporal::api::{
     history::v1::{History, HistoryEvent},
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::migration::sharded::parent;
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkerOptions, WorkflowTask,
     replay, value,
@@ -20,31 +20,7 @@ fn json(data: Option<&Payloads>) -> Value {
 }
 
 fn registry(mock: bool) -> Arc<Registry> {
-    let mut r = Registry::new();
-    parent::register(&mut r);
-    if mock {
-        r.activity("ShardedGetMetadata", |ctx, input| async move {
-            assert!(ctx.info.is_local);
-            assert_eq!(
-                json(input.as_ref()),
-                serde_json::json!({"Namespace":"tenant"})
-            );
-            Ok(Some(value::single(value::json(
-                &serde_json::json!({"ShardCount":4,"NamespaceID":"ns-id"}),
-            ))))
-        });
-        r.activity("ShardedDescribeTargetCluster", |ctx, input| async move {
-            assert!(ctx.info.is_local);
-            assert_eq!(
-                json(input.as_ref()),
-                serde_json::json!({"TargetClusterName":"west"})
-            );
-            Ok(Some(value::single(value::json(
-                &serde_json::json!({"ShardCount":32}),
-            ))))
-        });
-    }
-    Arc::new(r)
+    migration_support::registry(true, mock, Default::default())
 }
 fn compare_input(a: Option<Payloads>, b: Option<Payloads>) {
     let a = a.unwrap();
@@ -146,7 +122,7 @@ macro_rules! scenario {
             let hist: History = load(dir, &format!("{case}.pb"));
             replay(
                 registry(false),
-                "fixture",
+                migration_support::NS,
                 first.workflow_execution.unwrap(),
                 hist,
             )
@@ -181,7 +157,7 @@ async fn compare_tasks(dir: &Path, case: &str, limit: u8) {
         };
         let mut options = WorkerOptions::default();
         options.supports_sdk_metadata = true;
-        options.namespace = "fixture".into();
+        options.namespace = migration_support::NS.into();
         let mut run = Run::new(registry(turn == 0), Arc::new(options));
         let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else {
             panic!("no completion")

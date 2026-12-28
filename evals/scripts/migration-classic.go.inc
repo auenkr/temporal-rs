@@ -41,7 +41,7 @@ func compareClassic(t *testing.T, local bool) {
 	ws.RegisterWorkflowServiceServer(server, service)
 	go server.Serve(listener)
 	defer server.Stop()
-	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: queue})
+	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: fixtureNamespace})
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
@@ -208,7 +208,7 @@ func compareClassic(t *testing.T, local bool) {
 					child := event(hist, enums.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED)
 					child.Attributes = &h.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes{StartChildWorkflowExecutionInitiatedEventAttributes: &h.StartChildWorkflowExecutionInitiatedEventAttributes{Namespace: a.Namespace, WorkflowId: a.WorkflowId, WorkflowType: a.WorkflowType, TaskQueue: a.TaskQueue, Input: a.Input, ParentClosePolicy: a.ParentClosePolicy, WorkflowTaskCompletedEventId: prev + 1}}
 					ch := &common.WorkflowExecution{WorkflowId: a.WorkflowId, RunId: "22222222-2222-4333-8444-000000000001"}
-					event(hist, enums.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &h.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: child.EventId, Namespace: queue, WorkflowType: a.WorkflowType, WorkflowExecution: ch}}
+					event(hist, enums.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &h.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: child.EventId, Namespace: fixtureNamespace, WorkflowType: a.WorkflowType, WorkflowExecution: ch}}
 				case enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
 					a := c.GetScheduleActivityTaskCommandAttributes()
 					s := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)

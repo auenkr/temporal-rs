@@ -28,10 +28,19 @@ pub(super) fn rate<S: serde::Serializer>(v: &f64, serializer: S) -> Result<S::Ok
 
 /// Register only in a private workflow registry. No activity worker is started.
 pub fn register(registry: &mut Registry) {
-    for (workflow, activity) in [
-        (CLASSIC, "SeedReplicationQueueWithUserDataEntries"),
-        (SHARDED, "ShardedSeedReplicationQueueWithUserDataEntries"),
-    ] {
+    register_classic(registry);
+    register_sharded(registry);
+}
+
+pub(crate) fn register_classic(registry: &mut Registry) {
+    bind(registry, CLASSIC, "SeedReplicationQueueWithUserDataEntries");
+}
+
+pub(crate) fn register_sharded(registry: &mut Registry) {
+    bind(registry, SHARDED, "ShardedSeedReplicationQueueWithUserDataEntries");
+}
+
+fn bind(registry: &mut Registry, workflow: &str, activity: &'static str) {
         registry.workflow(workflow, move |ctx, input| async move {
             let params: Params = value::from_json(value::first(input.as_ref()))
                 .map_err(|err| Error::application(err.to_string(), "", false))?;
@@ -60,5 +69,4 @@ pub fn register(registry: &mut Registry) {
                 .await?;
             Ok(None)
         });
-    }
 }

@@ -1,3 +1,4 @@
+mod migration_support;
 use async_trait::async_trait;
 use prost::Message;
 use std::{fs, path::PathBuf, sync::Arc};
@@ -6,7 +7,6 @@ use temporal_proto::temporal::api::{
     history::v1::{History, HistoryEvent},
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::migration::sharded;
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkerOptions, WorkflowTask,
     replay,
@@ -35,9 +35,7 @@ impl Responder for Offline {
 }
 
 fn registry() -> Arc<Registry> {
-    let mut registry = Registry::new();
-    sharded::register(&mut registry);
-    Arc::new(registry)
+    migration_support::registry(true, false, Default::default())
 }
 
 #[tokio::test]
@@ -66,7 +64,7 @@ async fn paired() {
                 pages: Box::new(Offline),
             };
             let mut options = WorkerOptions::default();
-            options.namespace = "fixture".into();
+            options.namespace = migration_support::NS.into();
             options.supports_sdk_metadata = true;
             let mut run = Run::new(registry(), Arc::new(options));
             let Some(Completion::Task(actual)) = run.process(&mut task, &Offline).await.unwrap()
@@ -157,7 +155,7 @@ async fn paired() {
         }
         let history =
             History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice()).unwrap();
-        replay(registry(), "fixture", execution.unwrap(), history)
+        replay(registry(), migration_support::NS, execution.unwrap(), history)
             .await
             .unwrap();
         println!("Rust replay {key}");

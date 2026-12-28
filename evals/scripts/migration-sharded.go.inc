@@ -33,7 +33,7 @@ func TestShardedOffline(t *testing.T) {
 	ws.RegisterWorkflowServiceServer(server, service)
 	go server.Serve(listener)
 	defer server.Stop()
-	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: queue})
+	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: fixtureNamespace})
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
@@ -61,7 +61,7 @@ func TestShardedOffline(t *testing.T) {
 			params.BatchSize = 1
 		}
 		input := encode(params)
-		event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: &h.WorkflowExecutionStartedEventAttributes{WorkflowType: wt, TaskQueue: q, Input: input, OriginalExecutionRunId: exec.RunId, FirstExecutionRunId: exec.RunId, ParentWorkflowExecution: parent, ParentWorkflowNamespace: queue, WorkflowTaskTimeout: durationpb.New(10 * time.Second)}}
+		event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: &h.WorkflowExecutionStartedEventAttributes{WorkflowType: wt, TaskQueue: q, Input: input, OriginalExecutionRunId: exec.RunId, FirstExecutionRunId: exec.RunId, ParentWorkflowExecution: parent, ParentWorkflowNamespace: fixtureNamespace, WorkflowTaskTimeout: durationpb.New(10 * time.Second)}}
 
 		stage := 0
 		var prev int64

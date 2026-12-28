@@ -1,9 +1,10 @@
+mod migration_support;
 use async_trait::async_trait;
 use prost::Message;
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use temporal_proto::temporal::api::{
@@ -12,7 +13,6 @@ use temporal_proto::temporal::api::{
     history::v1::{History, HistoryEvent},
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::migration::classic;
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkerOptions, WorkflowTask,
     replay, value,
@@ -22,61 +22,12 @@ fn json(data: Option<&Payloads>) -> Value {
     value::from_json(value::first(data)).unwrap()
 }
 
-type Calls = Arc<Mutex<Vec<(String, &'static str, Payloads)>>>;
+use migration_support::Calls;
 fn v2() -> bool {
     std::env::var("MIGRATION_VERSION").as_deref() == Ok("v2")
 }
 fn registry(mock: bool, calls: Calls) -> Arc<Registry> {
-    let mut r = Registry::new();
-    if v2() {
-        classic::register_v2(&mut r);
-    } else {
-        classic::register(&mut r);
-    }
-    if mock {
-        if v2() {
-            for (name, kind) in [
-                ("GenerateReplicationTasks", "generate"),
-                ("VerifyReplicationTasks", "verify"),
-            ] {
-                let trace = calls.clone();
-                r.activity(name, move |ctx, input| {
-                    let trace = trace.clone();
-                    async move {
-                        assert!(ctx.info.is_local);
-                        assert_eq!(ctx.info.attempt, 1);
-                        trace.lock().unwrap().push((
-                            ctx.info.activity_id.clone(),
-                            kind,
-                            input.unwrap(),
-                        ));
-                        if kind == "verify" {
-                            return Ok(Some(value::single(value::json(
-                                &serde_json::json!({"VerifiedWorkflowCount":1}),
-                            ))));
-                        }
-                        if ctx.info.workflow_execution.workflow_id == "failed" {
-                            return Err(temporal_workflow::Error::application(
-                                "denied", "Fixture", true,
-                            ));
-                        }
-                        Ok(None)
-                    }
-                });
-            }
-        }
-        r.activity("GetMetadata", |ctx, input| async move {
-            assert!(ctx.info.is_local);
-            assert_eq!(
-                json(input.as_ref()),
-                serde_json::json!({"Namespace":"tenant"})
-            );
-            Ok(Some(value::single(value::json(
-                &serde_json::json!({"ShardCount":4,"NamespaceID":"ns-id"}),
-            ))))
-        });
-    }
-    Arc::new(r)
+    migration_support::registry(false, mock, calls)
 }
 fn compare_input(a: Option<Payloads>, b: Option<Payloads>) {
     let a = a.unwrap();
@@ -265,7 +216,7 @@ macro_rules! scenario {
                 .count();
             replay(
                 registry(false, Calls::default()),
-                "fixture",
+                migration_support::NS,
                 first.workflow_execution.unwrap(),
                 hist,
             )
@@ -299,7 +250,7 @@ async fn compare_tasks(dir: &Path, case: &str, limit: usize) {
         };
         let mut options = WorkerOptions::default();
         options.supports_sdk_metadata = true;
-        options.namespace = "fixture".into();
+        options.namespace = migration_support::NS.into();
         let mut run = Run::new(registry(true, calls.clone()), Arc::new(options));
         let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
         else {

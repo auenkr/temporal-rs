@@ -32,7 +32,7 @@ func TestOfflineHandover(t *testing.T) {
 	ws.RegisterWorkflowServiceServer(server, service)
 	go server.Serve(listener)
 	defer server.Stop()
-	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: queue})
+	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: fixtureNamespace})
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})

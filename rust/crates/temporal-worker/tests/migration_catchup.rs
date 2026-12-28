@@ -1,7 +1,8 @@
+mod migration_support;
 use prost::Message;
 use std::sync::{Arc, Mutex};
 use temporal_proto::temporal::api::{common::v1::WorkflowExecution, history::v1::History};
-use temporal_worker::migration::{CATCHUP, catchup, register_catchup};
+use temporal_worker::migration::{CATCHUP, catchup};
 use temporal_workflow::{Registry, replay, value};
 
 #[tokio::test]
@@ -22,11 +23,9 @@ async fn paired() {
             workflow_id: "fixture".into(),
             run_id: "11111111-2222-4333-8444-555555555555".into(),
         };
-        let mut registered = Registry::new();
-        register_catchup(&mut registered);
         replay(
-            Arc::new(registered),
-            "fixture",
+            migration_support::registry(false, false, Default::default()),
+            migration_support::NS,
             execution.clone(),
             history.clone(),
         )
@@ -59,7 +58,7 @@ async fn paired() {
                 Ok(Some(value::single(value::json(&serde_json::json!({})))))
             }
         });
-        replay(Arc::new(checked), "fixture", execution, history)
+        replay(Arc::new(checked), migration_support::NS, execution, history)
             .await
             .unwrap();
         let expected = match mode {

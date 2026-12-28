@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 )
 
 const queue = "fixture"
+const fixtureNamespace = "evals-migration-fixture"
 
 func fixtureFile(name string) string { return filepath.Join(os.Getenv("RESULTS"), name) }
 func saveFixture(t *testing.T, name string, msg proto.Message) {
@@ -48,7 +50,7 @@ func (*fixtureService) GetSystemInfo(context.Context, *ws.GetSystemInfoRequest) 
 	return &ws.GetSystemInfoResponse{Capabilities: &ws.GetSystemInfoResponse_Capabilities{SdkMetadata: true}}, nil
 }
 func (*fixtureService) DescribeNamespace(context.Context, *ws.DescribeNamespaceRequest) (*ws.DescribeNamespaceResponse, error) {
-	return &ws.DescribeNamespaceResponse{NamespaceInfo: &ns.NamespaceInfo{Name: queue, State: enums.NAMESPACE_STATE_REGISTERED}}, nil
+	return &ws.DescribeNamespaceResponse{NamespaceInfo: &ns.NamespaceInfo{Name: fixtureNamespace, State: enums.NAMESPACE_STATE_REGISTERED}}, nil
 }
 func (s *fixtureService) PollWorkflowTaskQueue(ctx context.Context, r *ws.PollWorkflowTaskQueueRequest) (*ws.PollWorkflowTaskQueueResponse, error) {
 	if r.TaskQueue.Name == queue {
@@ -91,6 +93,13 @@ func completeTask(hist *h.History) int64 {
 var paths = []string{"success", "seed-failed", "signal-failed"}
 
 func TestUserDataCommands(t *testing.T) {
+	for prefix, typ := range map[string]reflect.Type{"": reflect.TypeOf((*activities)(nil)), shardedActivityPrefix: reflect.TypeOf((*shardedActivities)(nil))} {
+		var methods string
+		for i := 0; i < typ.NumMethod(); i++ {
+			methods += prefix + typ.Method(i).Name + "\n"
+		}
+		require.NoError(t, os.WriteFile(fixtureFile(prefix+"activities.txt"), []byte(methods), 0600))
+	}
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	service := &fixtureService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,7 +108,7 @@ func TestUserDataCommands(t *testing.T) {
 	ws.RegisterWorkflowServiceServer(server, service)
 	go server.Serve(listener)
 	defer server.Stop()
-	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: queue})
+	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: fixtureNamespace})
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
@@ -118,7 +127,7 @@ func TestUserDataCommands(t *testing.T) {
 			params := TaskQueueUserDataReplicationParamsWithNamespace{Namespace: "fixture-tenant", TaskQueueUserDataReplicationParams: TaskQueueUserDataReplicationParams{PageSize: 20 + j, RPS: 1 + float64(j)/2}}
 			input, err := converter.GetDefaultDataConverter().ToPayloads(params)
 			require.NoError(t, err)
-			event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: &h.WorkflowExecutionStartedEventAttributes{WorkflowType: wt, TaskQueue: q, Input: input, OriginalExecutionRunId: exec.RunId, FirstExecutionRunId: exec.RunId, ParentWorkflowExecution: parent, ParentWorkflowNamespace: queue, WorkflowTaskTimeout: durationpb.New(10 * time.Second)}}
+			event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED).Attributes = &h.HistoryEvent_WorkflowExecutionStartedEventAttributes{WorkflowExecutionStartedEventAttributes: &h.WorkflowExecutionStartedEventAttributes{WorkflowType: wt, TaskQueue: q, Input: input, OriginalExecutionRunId: exec.RunId, FirstExecutionRunId: exec.RunId, ParentWorkflowExecution: parent, ParentWorkflowNamespace: fixtureNamespace, WorkflowTaskTimeout: durationpb.New(10 * time.Second)}}
 			var prev int64
 			step := func(stage string) *ws.RespondWorkflowTaskCompletedRequest {
 				schedule(hist)

@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+pub mod migration;
 pub use deletion::register_namespace_lookup;
 
 struct HistoryScan {
@@ -42,6 +43,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    migration: Option<migration::Bindings>,
     deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
@@ -71,10 +73,20 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            migration: None,
             deletion: None,
             scanner: None,
             history_scan: None,
         })
+    }
+
+    pub fn with_migration(
+        mut self,
+        classic: Arc<dyn migration::Activities>,
+        sharded: Arc<dyn migration::Activities>,
+    ) -> Result<Self, String> {
+        self.migration = Some(migration::Bindings::new(&self.namespace, classic, sharded)?);
+        Ok(self)
     }
 
     pub fn with_deletion_metadata(
@@ -115,6 +127,7 @@ impl Global {
         if let Some(activities) = &self.deletion {
             deletion::register(&mut default, activities);
         }
+        let migration = self.migration.as_ref().map(|bindings| bindings.bind(&mut default));
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
         let mut activities = Registry::new();
         dlq::register_activities(&mut activities, self.dlq.clone());
@@ -123,6 +136,9 @@ impl Global {
             (DEFAULT_WORKER_TASK_QUEUE, default),
             (DLQ_ACTIVITY_TASK_QUEUE, activities),
         ];
+        if let Some(queues) = migration {
+            result.extend(queues);
+        }
         if let Some((tasks, _)) = &self.scanner {
             let mut scan = Registry::new();
             scanner::register_workflow(&mut scan);

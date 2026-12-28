@@ -37,7 +37,7 @@ func TestShardedParentOffline(t *testing.T) {
 	ws.RegisterWorkflowServiceServer(server, service)
 	go server.Serve(listener)
 	defer server.Stop()
-	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: queue})
+	cli, err := client.Dial(client.Options{HostPort: listener.Addr().String(), Namespace: fixtureNamespace})
 	require.NoError(t, err)
 	defer cli.Close()
 	w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
@@ -151,14 +151,14 @@ func TestShardedParentOffline(t *testing.T) {
 			child.Attributes = &h.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes{StartChildWorkflowExecutionInitiatedEventAttributes: &h.StartChildWorkflowExecutionInitiatedEventAttributes{
 				Namespace: a.Namespace, WorkflowId: a.WorkflowId, WorkflowType: a.WorkflowType, TaskQueue: a.TaskQueue, Input: a.Input, ParentClosePolicy: a.ParentClosePolicy, WorkflowIdReusePolicy: a.WorkflowIdReusePolicy, RetryPolicy: a.RetryPolicy, WorkflowTaskCompletedEventId: prev + 1, WorkflowExecutionTimeout: a.WorkflowExecutionTimeout, WorkflowRunTimeout: a.WorkflowRunTimeout, WorkflowTaskTimeout: a.WorkflowTaskTimeout}}
 			if key == "rejected" {
-				event(hist, enums.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED).Attributes = &h.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes{StartChildWorkflowExecutionFailedEventAttributes: &h.StartChildWorkflowExecutionFailedEventAttributes{InitiatedEventId: child.EventId, WorkflowTaskCompletedEventId: prev + 1, Namespace: queue, WorkflowId: a.WorkflowId, WorkflowType: a.WorkflowType, Cause: enums.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS}}
+				event(hist, enums.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED).Attributes = &h.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes{StartChildWorkflowExecutionFailedEventAttributes: &h.StartChildWorkflowExecutionFailedEventAttributes{InitiatedEventId: child.EventId, WorkflowTaskCompletedEventId: prev + 1, Namespace: fixtureNamespace, WorkflowId: a.WorkflowId, WorkflowType: a.WorkflowType, Cause: enums.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS}}
 				return nil
 			}
 			ch := &common.WorkflowExecution{WorkflowId: a.WorkflowId, RunId: fmt.Sprintf("22222222-2222-4333-8444-%012d", index)}
 			started := event(hist, enums.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED)
-			started.Attributes = &h.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &h.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: child.EventId, Namespace: queue, WorkflowType: a.WorkflowType, WorkflowExecution: ch}}
+			started.Attributes = &h.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &h.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: child.EventId, Namespace: fixtureNamespace, WorkflowType: a.WorkflowType, WorkflowExecution: ch}}
 			return func(token []byte) {
-				event(hist, enums.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED).Attributes = &h.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{ChildWorkflowExecutionCompletedEventAttributes: &h.ChildWorkflowExecutionCompletedEventAttributes{InitiatedEventId: child.EventId, StartedEventId: started.EventId, Namespace: queue, WorkflowType: a.WorkflowType, WorkflowExecution: ch, Result: encode(shardedChildResult{VerifiedCount: 4, NextPageToken: token})}}
+				event(hist, enums.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED).Attributes = &h.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{ChildWorkflowExecutionCompletedEventAttributes: &h.ChildWorkflowExecutionCompletedEventAttributes{InitiatedEventId: child.EventId, StartedEventId: started.EventId, Namespace: fixtureNamespace, WorkflowType: a.WorkflowType, WorkflowExecution: ch, Result: encode(shardedChildResult{VerifiedCount: 4, NextPageToken: token})}}
 			}
 		}
 		var end *cmd.Command

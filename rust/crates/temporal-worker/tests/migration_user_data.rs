@@ -1,3 +1,4 @@
+mod migration_support;
 use async_trait::async_trait;
 use prost::Message;
 use std::{fs, path::PathBuf, sync::Arc};
@@ -6,7 +7,6 @@ use temporal_proto::temporal::api::{
     history::v1::{History, HistoryEvent},
     workflowservice::v1::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest},
 };
-use temporal_worker::migration::user_data;
 use temporal_workflow::{
     Completion, Heartbeat, HistoryPages, Registry, Responder, Run, WorkerOptions, WorkflowTask,
     replay,
@@ -34,10 +34,8 @@ impl Responder for Offline {
     }
 }
 
-fn registry() -> Arc<Registry> {
-    let mut registry = Registry::new();
-    user_data::register(&mut registry);
-    Arc::new(registry)
+fn registry(family: usize) -> Arc<Registry> {
+    migration_support::registry(family == 1, false, Default::default())
 }
 
 #[tokio::test]
@@ -59,9 +57,9 @@ async fn paired() {
                     pages: Box::new(Offline),
                 };
                 let mut options = WorkerOptions::default();
-                options.namespace = "fixture".into();
+                options.namespace = migration_support::NS.into();
                 options.supports_sdk_metadata = true;
-                let mut run = Run::new(registry(), Arc::new(options));
+                let mut run = Run::new(registry(family), Arc::new(options));
                 let Some(Completion::Task(actual)) =
                     run.process(&mut task, &Offline).await.unwrap()
                 else {
@@ -127,10 +125,71 @@ async fn paired() {
             let history =
                 History::decode(fs::read(dir.join(format!("{key}.pb"))).unwrap().as_slice())
                     .unwrap();
-            replay(registry(), "fixture", execution.unwrap(), history)
+            replay(registry(family), migration_support::NS, execution.unwrap(), history)
                 .await
                 .unwrap();
             println!("Rust replay {key}");
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Go activity inventory"]
+async fn dispatch_inventory() {
+    use migration_support::NS;
+    use std::sync::Mutex;
+    use temporal_proto::temporal::api::common::v1::Payloads;
+    use temporal_worker::global::migration::{Activities, Bindings};
+    use temporal_workflow::{ActivityContext, Duration, Error, LocalActivityOptions};
+
+    struct Probe(bool, Arc<Mutex<Vec<String>>>);
+    #[async_trait]
+    impl Activities for Probe {
+        async fn execute(&self, name: &str, ctx: ActivityContext, _: Option<Payloads>) -> Result<Option<Payloads>, Error> {
+            assert_eq!(self.0, name.starts_with("Sharded"));
+            assert_eq!(ctx.info.activity_type, name);
+            self.1.lock().unwrap().push(name.to_owned());
+            Ok(None)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let bind = |ns| Bindings::new(ns, Arc::new(Probe(false, seen.clone())), Arc::new(Probe(true, seen.clone())));
+    for ns in ["default", "temporal-system", "evals-other", "evals-migration-", "evals-migration-a b"] {
+        assert!(bind(ns).is_err());
+    }
+    let dir = PathBuf::from(std::env::var_os("RESULTS").unwrap());
+    let inventory = |prefix: &str| {
+        fs::read_to_string(dir.join(format!("{prefix}activities.txt"))).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    let classic = inventory("");
+    let sharded = inventory("Sharded");
+    assert_eq!((classic.len(), sharded.len()), (13, 15));
+    let mut default = Registry::new();
+    let [(_, a), (_, b)] = bind(NS).unwrap().bind(&mut default);
+    let all = [classic.clone(), sharded.clone()].concat();
+    for (mut registry, expected) in [(default, all), (a, classic), (b, sharded)] {
+        let raw = fs::read(dir.join("0-success-seed.task")).unwrap();
+        let response = PollWorkflowTaskQueueResponse::decode(raw.as_slice()).unwrap();
+        let names = expected.clone();
+        // Reuse a first task solely as a local SDK dispatcher, even for the
+        // activity-only queue. No task is polled or sent to a server.
+        registry.workflow(&response.workflow_type.as_ref().unwrap().name, move |ctx, _| {
+            let names = names.clone();
+            async move {
+                for name in names {
+                    let options = LocalActivityOptions { start_to_close: Duration::from_secs(2), ..Default::default() };
+                    ctx.execute_local_activity(options, &name, []).get().await?;
+                }
+                Ok(None)
+            }
+        });
+        let mut task = WorkflowTask {response, pages: Box::new(Offline)};
+        let mut options = WorkerOptions::default();
+        options.namespace = NS.into();
+        let mut run = Run::new(Arc::new(registry), Arc::new(options));
+        let Some(Completion::Task(reply)) = run.process(&mut task, &Offline).await.unwrap() else { panic!("missing dispatch response") };
+        assert!(matches!(reply.commands.last().unwrap().attributes.as_ref(), Some(Command::CompleteWorkflowExecutionCommandAttributes(_))));
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), expected);
+        println!("guarded dispatch {}", expected.len());
     }
 }
