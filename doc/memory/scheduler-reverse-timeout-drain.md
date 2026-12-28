@@ -206,3 +206,32 @@ scenario with scheduler_retry_blocker and scheduler_callback_fault true,
 scheduler_timeout_blocker false. The injected Unavailable precedes send.
 Recovery finishes before handback. This does not cover lost acknowledgments
 after commit or require the first target to wait until callback recovery.
+
+## Replace History during persisted internal callback backoff
+
+`wip/m2-scheduler-backoff-handback` extends `1efb0373c`. Take the drain
+scenario and reusable `evals.yml` from `903aef969f3e66479f78a71f0340eaab13963ceb`.
+Omit the branch caller. Add `scheduler_backoff_handback: true` to the
+retry-success fault configuration above. The earlier fault case replaces
+History after recovery. This variant moves that replacement into backoff,
+using a 25s initial interval with jitter only here. The persisted due time
+bounds the swap. A missed deadline fails the scenario.
+
+[Actions 52162448206](https://github.com/auenkr/temporal-rs/actions/runs/52162448206)
+job 161298305256 passed once per PostgreSQL lane with Go `6f1263af4` and
+only History swapped. After the first failure the V1 watcher found target
+one. Before and after replacement, PostgreSQL showed the same callback
+protobuf including failure and retry time, the unchanged invoker and one
+target. Go completed attempt two after the original due time. The first
+target retained its run ID through recovery. Only then did the harness
+complete it to release target two. The exact retry result, callback states
+and two total target executions survived the unused workflow deadline.
+
+| History at replacement | Retry closed | Target one | Go ready and checked | Due | Delivered | Target two |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go → Go | 20:06:31.291 | 20:06:31.317 | 20:06:36.954 | 20:06:54.437 | 20:06:54.450 | 20:06:54.694 |
+| Rust → Go | 20:08:50.506 | 20:08:50.539 | 20:08:58.131 | 20:09:10.762 | 20:09:10.776 | 20:09:11.118 |
+
+UTC December 27, 2026. This tests Go resuming a pending retry after a
+pre-send fault. Rust takeover during backoff and response loss after
+receiver commit remain separate cases. No production changes.

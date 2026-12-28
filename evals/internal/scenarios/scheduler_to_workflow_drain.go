@@ -236,11 +236,67 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	var delivered *callbackpb.CallbackState
 	attempts := int32(1)
 	var backoff *callbackpb.CallbackState
+	handback := os.Getenv("SCHEDULER_BACKOFF_HANDBACK") == "true"
+	var heldRun string
 	if os.Getenv("SCHEDULER_CALLBACK_FAULT") == "true" {
 		if success == nil {
 			return fmt.Errorf("callback fault requires a successful retry")
 		}
 		attempts = 2
+	}
+	targetID := func(n int) string {
+		// Pinned V1 defaults to the version before MigrationHandoffFixes.
+		return id + "-target-" + i.BufferedStarts[n+1].NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
+	}
+	if handback {
+		if attempts != 2 {
+			return fmt.Errorf("backoff handback requires the first delivery fault")
+		}
+		if err := eventually(ctx, deliveryWait, func() error {
+			cb, err := drainCallback(ctx, ns, w)
+			if err != nil || cb.GetStatus() != callbackpb.CALLBACK_STATUS_BACKING_OFF || cb.GetAttempt() != 1 || cb.LastAttemptFailure == nil || cb.NextAttemptScheduleTime == nil {
+				return fmt.Errorf("waiting for persisted first backoff, status %v: %v", cb.GetStatus(), err)
+			}
+			backoff = cb
+			return nil
+		}); err != nil {
+			return err
+		}
+		due := backoff.NextAttemptScheduleTime.AsTime()
+		swapCtx, cancel := context.WithDeadline(ctx, due)
+		defer cancel()
+		if err := awaitWatcher(swapCtx, env, wid, targetID(0)); err != nil {
+			return err
+		}
+		var err error
+		heldRun, err = legacyOwner(swapCtx, ns, targetID(0))
+		if err != nil || heldRun == "" {
+			return fmt.Errorf("missing first target before handback: %v", err)
+		}
+		checkPending := func() error {
+			cb, err := drainCallback(swapCtx, ns, w)
+			if err != nil || !proto.Equal(cb, backoff) {
+				return fmt.Errorf("backoff changed across replacement: %v", err)
+			}
+			if err := verifyInvoker(swapCtx, ns, id, i); err != nil {
+				return err
+			}
+			return schedulerTargetCount(swapCtx, ns, id, 1)
+		}
+		if err := checkPending(); err != nil {
+			return err
+		}
+		fmt.Printf("backoff before replacement run=%s target=%s now=%s due=%s\n", terminal, heldRun, time.Now().UTC(), due)
+		if err := env.Cluster.SwapHistory(swapCtx, cluster.Go); err != nil {
+			return err
+		}
+		if err := checkPending(); err != nil {
+			return err
+		}
+		if !time.Now().Before(due) {
+			return fmt.Errorf("replacement missed callback deadline %s", due)
+		}
+		fmt.Printf("backoff preserved under Go now=%s due=%s\n", time.Now().UTC(), due)
 	}
 	if err := eventually(ctx, deliveryWait, func() error {
 		cb, err := drainCallback(ctx, ns, w)
@@ -333,9 +389,8 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	}
 	fmt.Printf("reverse recorded blocker=%s outcome=%s closed=%v deferred=2\n", done.RunId, outcome, done.Completed.CloseTime)
 
-	for n, start := range i.BufferedStarts[1:] {
-		// Pinned V1 defaults to the version before MigrationHandoffFixes.
-		target := id + "-target-" + start.NominalTime.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
+	for n := range i.BufferedStarts[1:] {
+		target := targetID(n)
 		var rid string
 		if err := eventually(ctx, 30*time.Second, func() error {
 			var err error
@@ -350,7 +405,10 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		if err := schedulerTargetCount(ctx, ns, id, n+1); err != nil {
 			return err
 		}
-		if n == 0 {
+		if n == 0 && handback && rid != heldRun {
+			return fmt.Errorf("first target changed from %s to %s", heldRun, rid)
+		}
+		if n == 0 && !handback {
 			if err := awaitWatcher(ctx, env, wid, target); err != nil {
 				return err
 			}

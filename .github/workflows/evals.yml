@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_backoff_handback:
+        type: boolean
+        default: false
       scheduler_callback_fault:
         type: boolean
         default: false
@@ -27,6 +30,10 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      scheduler_backoff_handback:
+        description: Return History to Go during the first callback backoff (requires retry and callback fault)
+        type: boolean
+        default: false
       scheduler_callback_fault:
         description: Fail the first internal callback before send for a successful scheduler retry
         type: boolean
@@ -96,7 +103,7 @@ permissions:
 concurrency:
   # The workflow is CI when that has started the run, so runs by hand are independent of it.
   # Independent focused comparisons can share a frozen SHA without cancelling each other.
-  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
+  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario == 'scheduler_to_workflow_drain' && inputs.scheduler_retry_blocker && format('retry-{0}-{1}-{2}', inputs.scheduler_timeout_blocker, inputs.scheduler_callback_fault, inputs.scheduler_backoff_handback) || github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -204,6 +211,7 @@ jobs:
       SCHEDULER_TIMEOUT_BLOCKER: ${{ inputs.scheduler_timeout_blocker }}
       SCHEDULER_RETRY_BLOCKER: ${{ inputs.scheduler_retry_blocker }}
       SCHEDULER_CALLBACK_FAULT: ${{ inputs.scheduler_callback_fault }}
+      SCHEDULER_BACKOFF_HANDBACK: ${{ inputs.scheduler_backoff_handback }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       SQL_HOST: 127.0.0.1
@@ -253,13 +261,16 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Fail the first retry-success callback in disposable server sources
-        if: inputs.scheduler_callback_fault
+        if: inputs.scheduler_callback_fault || inputs.scheduler_backoff_handback
         run: |
           test "$EVALS_SCENARIO" = scheduler_to_workflow_drain
+          test "$SCHEDULER_CALLBACK_FAULT" = true
           test "$SCHEDULER_RETRY_BLOCKER" = true
           test "$SCHEDULER_TIMEOUT_BLOCKER" != true
           python3 evals/scripts/scheduler-callback-fault.py
-          printf '\ncallback.retryPolicy.initialInterval:\n  - value: 5s\n' >> evals/config/matrix.yaml
+          interval=5s
+          if [[ "$SCHEDULER_BACKOFF_HANDBACK" == true ]]; then interval=25s; fi
+          printf '\ncallback.retryPolicy.initialInterval:\n  - value: %s\n' "$interval" >> evals/config/matrix.yaml
       - name: Build the Go server and schema tool
         working-directory: go
         env:
