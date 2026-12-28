@@ -65,7 +65,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover' || inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel'
+        if: inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover' || inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Gate standalone transfers at Matching
         if: inputs.scenario == 'history_standalone_unsent_swap' || inputs.scenario == 'history_standalone_lost_ack' || inputs.scenario == 'history_standalone_lost_ack_partitions' || inputs.scenario == 'history_standalone_lost_ack_cancel'
@@ -222,7 +222,7 @@ jobs:
           test "$(grep -c '^eager takeover=' results/go.trace)" = 1
           test "$(grep -c '^eager takeover=' results/rust.trace)" = 2
       - name: Verify original eager worker completion after History replacement
-        if: inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel'
+        if: inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
         run: |
           test -z "$(gofmt -l evals/internal/scenarios/history_eager_owner.go)"
           for pair in go:go rust:go go:rust; do
@@ -231,6 +231,8 @@ jobs:
             marker="eager owner ${pair%:*}->${pair#*:} recovered original token attempt=1 duplicate=NotFound backlog=0"
             if [[ $EVALS_SCENARIO == history_eager_heartbeat_cancel ]]; then
               marker="eager heartbeat ${pair%:*}->${pair#*:} recovered checkpoint cancel=false,false,true canceled=1 duplicate=NotFound backlog=0"
+            elif [[ $EVALS_SCENARIO == history_eager_heartbeat_retry ]]; then
+              marker="eager retry ${pair%:*}->${pair#*:} recovered checkpoint timeout=Heartbeat attempt=2 stale=NotFound duplicate=NotFound terminal=1"
             fi
             test "$(grep -Fxc "$marker" "$trace")" = 1
           done

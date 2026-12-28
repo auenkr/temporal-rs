@@ -1,0 +1,13 @@
+name: Eager workflow heartbeat timeout after replacement
+on:
+  push:
+    branches: [t3/history-workflow-eager-heartbeat-retry]
+    paths: ['evals/**', '.github/workflows/history-eager-heartbeat-retry.yml', '.github/workflows/history-delete.yml', 'rust/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_eager_heartbeat_retry
