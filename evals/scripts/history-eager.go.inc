@@ -1,0 +1,31 @@
+    // Preserve the raw task identity without retaining tokens or payloads.
+    decodeTask := func(data []byte) *tokenpb.Task {
+        var task tokenpb.Task
+        if err := task.Unmarshal(data); err != nil { panic(err) }
+        return &task
+    }
+    switch req := args.(type) {
+    case *RespondWorkflowTaskCompletedRequest:
+        task := decodeTask(req.GetCompleteRequest().GetTaskToken())
+        row["run"] = task.GetRunId()
+        var requests, grants []map[string]any
+        for _, command := range req.GetCompleteRequest().GetCommands() {
+            if a := command.GetScheduleActivityTaskCommandAttributes(); a != nil {
+                requests = append(requests, map[string]any{"id": a.GetActivityId(), "eager": a.GetRequestEagerExecution()})
+            }
+        }
+        for _, a := range reply.(*RespondWorkflowTaskCompletedResponse).GetActivityTasks() {
+            grant := decodeTask(a.GetTaskToken())
+            grants = append(grants, map[string]any{"id": a.GetActivityId(), "run": grant.GetRunId(), "event": grant.GetScheduledEventId(), "attempt": grant.GetAttempt()})
+        }
+        row["requests"], row["grants"] = requests, grants
+    case *RecordActivityTaskStartedRequest:
+        start := reply.(*RecordActivityTaskStartedResponse)
+        row["run"], row["event"] = req.GetWorkflowExecution().GetRunId(), req.GetScheduledEventId()
+        row["id"] = start.GetScheduledEvent().GetActivityTaskScheduledEventAttributes().GetActivityId()
+        row["attempt"] = start.GetAttempt()
+    case *RespondActivityTaskCompletedRequest:
+        task := decodeTask(req.GetCompleteRequest().GetTaskToken())
+        row["run"], row["event"] = task.GetRunId(), task.GetScheduledEventId()
+        row["id"], row["attempt"] = task.GetActivityId(), task.GetAttempt()
+    }

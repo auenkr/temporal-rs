@@ -1,0 +1,23 @@
+frontend.WorkflowPauseEnabled:
+  - value: true
+    constraints:
+      namespace: eager-paused
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+system.enableActivityEagerExecution:
+  - value: false
+    constraints:
+      namespace: eager-disabled
+system.enableActivityEagerDispatchCheck:
+  - value: true
+    constraints:
+      namespace: eager-denied
+  - value: true
+    constraints:
+      namespace: eager-malformed
+  - value: true
+    constraints:
+      namespace: eager-error
+  - value: true
+    constraints:
+      namespace: eager-mixed

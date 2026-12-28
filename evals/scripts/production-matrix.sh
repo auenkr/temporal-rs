@@ -108,6 +108,15 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_delete_guards || ${EVALS_SCENARIO:-} == s
   exit 0
 fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
+  if [[ ${EVALS_SCENARIO:-} == history_eager_mixed_swap || ${EVALS_SCENARIO:-} == history_eager_mixed_partial || ${EVALS_SCENARIO:-} == history_eager_matching_first || ${EVALS_SCENARIO:-} == history_eager_both_inline ]]; then
+    run_candidate go_to_rust
+    run_candidate rust_to_go history
+    if [[ $EVALS_SCENARIO == history_eager_mixed_partial || ${EVALS_SCENARIO:-} == history_eager_matching_first || ${EVALS_SCENARIO:-} == history_eager_both_inline ]]; then
+      run_candidate rust_to_rust history
+    fi
+    python3 scripts/history-eager-mixed-swap.py "$RESULTS"
+    exit 0
+  fi
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == nexus_standalone ]]; then
     for owner in go rust; do
@@ -115,6 +124,10 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
       jq -c 'if .code == "AlreadyExists" then .message |= sub("run_id=[0-9a-f-]+$"; "run_id=<verified>") else . end' "$trace" > "$trace.comparable"
     done
     diff -u "$RESULTS/history-peers/"{go,rust}/nexus.jsonl.comparable
+    exit 0
+  fi
+  if [[ ${EVALS_SCENARIO:-} == history_eager_peers ]]; then
+    python3 scripts/history-eager.py "$RESULTS"
     exit 0
   fi
   python3 scripts/history-peers.py report "$RESULTS"
