@@ -22,7 +22,7 @@ use temporal_proto::temporal::{
 
 pub(super) const LAST: DataField<LastCompletionResult> = DataField::new("LastCompletionResult");
 
-fn log(
+pub(super) fn log(
     ctx: &mut MutableContext<'_>,
     parent: Handle<impl Component>,
     message: String,

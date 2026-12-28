@@ -129,6 +129,11 @@ pub fn close(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<()
     Ok(())
 }
 
+fn boundary(after: i64, period: i64) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
+    let seconds = after.div_euclid(period).checked_add(1).and_then(|n| n.checked_mul(period)).ok_or_else(invalid)?;
+    chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(invalid)
+}
+
 // The action count advances only after a durable start acknowledgement.
 // Derive the same boundary both before dispatch and when replaying a transfer.
 fn next_fire(
@@ -137,6 +142,12 @@ fn next_fire(
 ) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let created = info.create_time.ok_or_else(invalid)?;
+    if let Some(updated) = info.update_time.filter(|t| t.seconds > 0) {
+        // Counts include earlier specs. Use the update and most recent scheduled
+        // action as the lower bound for the current spec.
+        let after = info.recent_actions.iter().filter_map(|a| a.schedule_time).map(|t| t.seconds).fold(updated.seconds, i64::max);
+        return boundary(after, period);
+    }
     if info.missed_catchup_window < 0 {
         return Err(invalid());
     }
@@ -178,6 +189,7 @@ pub(super) fn upcoming(
 
 fn start(
     s: &SchedulerState,
+    start_token: i64,
     fire: chrono::DateTime<chrono::Utc>,
 ) -> Result<BufferedStart, ServiceError> {
     let Action::StartWorkflow(target) = s
@@ -191,7 +203,7 @@ fn start(
         "{}-{}-{}-{ms}-{ms}",
         strconv::quote(&s.namespace_id),
         strconv::quote(&s.schedule_id),
-        token(s)?
+        start_token
     );
     let at = Some(to_proto_timestamp(fire));
     Ok(BufferedStart {
@@ -210,8 +222,8 @@ fn start(
     })
 }
 
-// Only consuming a finite budget changes the conflict token in Go.
-fn token(s: &SchedulerState) -> Result<i64, ServiceError> {
+// Before any update only a finite budget advances the token.
+fn token(s: &SchedulerState, pending: bool) -> Result<i64, ServiceError> {
     let state = s
         .schedule
         .as_ref()
@@ -220,6 +232,9 @@ fn token(s: &SchedulerState) -> Result<i64, ServiceError> {
     let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
     if count < 0 {
         return Err(invalid());
+    }
+    if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
+        return s.conflict_token.checked_sub(i64::from(pending && state.limited_actions)).filter(|v| *v > 0).ok_or_else(invalid);
     }
     if state.limited_actions {
         count.checked_add(1).ok_or_else(invalid)
@@ -252,7 +267,7 @@ pub(super) fn generate(
     }
     let i = ctx.data(inv)?;
     let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
-    if s.conflict_token != token(s)?
+    if s.conflict_token != token(s, false)?
         || !i.buffered_starts.is_empty()
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
@@ -260,6 +275,10 @@ pub(super) fn generate(
         return Err(invalid());
     }
     let first = next_fire(s, period)?;
+    let first = if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
+        let mark = ctx.data(g)?.last_processed_time.ok_or_else(invalid)?;
+        first.max(boundary(mark.seconds, period)?)
+    } else { first };
     let now = ctx.now();
     // Go skips strictly older boundaries. Round the cutoff up to a whole
     // second because this path only supports integral UTC boundaries.
@@ -278,7 +297,7 @@ pub(super) fn generate(
     }
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
-    let fire = next_fire(s, period)?;
+    let fire = if expired > 0 { first + chrono::Duration::seconds(((expired - 1) / period + 1) * period) } else { first };
     if fire > now {
         let mark = if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
             s.info.as_ref().ok_or_else(invalid)?.create_time
@@ -291,7 +310,7 @@ pub(super) fn generate(
         generator.future_action_times = future;
         return ctx.add_task::<Generate>(g, TaskAttributes::at(fire), GeneratorTask::default());
     }
-    let b = start(s, fire)?;
+    let b = start(s, token(s, false)?, fire)?;
     if schedule.state.as_ref().ok_or_else(invalid)?.limited_actions {
         let s = ctx.data_mut(root)?;
         s.conflict_token = s.conflict_token.checked_add(1).ok_or_else(invalid)?;
@@ -326,8 +345,14 @@ pub fn request(
         return Err(invalid());
     };
     let fire = next_fire(s, period)?;
+    let fire = if s.info.as_ref().and_then(|i| i.update_time).is_some_and(|t| t.seconds > 0) {
+        let mark = super::listing::components(ctx, root)?.0.last_processed_time.ok_or_else(invalid)?;
+        let at = from_proto_timestamp(Some(&mark));
+        if at < fire || mark.nanos != 0 || mark.seconds.rem_euclid(period) != 0 { return Err(invalid()); }
+        at
+    } else { fire };
     let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
-    let expected = token(s)?
+    let expected = token(s, true)?
         .checked_add(i64::from(limited))
         .ok_or_else(invalid)?;
     if s.closed
@@ -338,7 +363,7 @@ pub fn request(
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
-        || *b != start(s, fire)?
+        || *b != start(s, token(s, true)?, fire)?
     {
         return Err(invalid());
     }

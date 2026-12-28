@@ -27,6 +27,11 @@ impl MutableState {
     }
 
     pub(crate) fn scheduler_flags(&self) -> Result<(bool, bool)> {
+        let root = self.scheduler_root()?;
+        Ok((root.sentinel, root.closed))
+    }
+
+    pub(crate) fn scheduler_root(&self) -> Result<SchedulerState> {
         if self.root_archetype() != scheduler::archetype() {
             return Err(Error::internal("unexpected scheduler archetype"));
         }
@@ -35,8 +40,7 @@ impl MutableState {
             .get("")
             .and_then(|n| n.data.as_ref())
             .ok_or_else(|| Error::internal("missing scheduler root"))?;
-        let root = Stored::<SchedulerState>::from_blob(data)?;
-        Ok((root.sentinel, root.closed))
+        Ok(Stored::<SchedulerState>::from_blob(data)?.into_message())
     }
 
     pub(crate) fn reserve_schedule(
@@ -257,6 +261,7 @@ impl MutableState {
             .as_ref()
             .and_then(scheduler::active::period)
             .is_none()
+            && root.info.as_ref().and_then(|i| i.update_time).is_none()
             && !(cfg!(feature = "eval-scheduler-chain")
                 && self.workflow_key().workflow_id.starts_with("eval-paused-"))
         {
@@ -465,6 +470,39 @@ impl MutableState {
             |ctx, root| scheduler::outbound::trigger(ctx, root, policy),
         )?;
         tree.attach_request_id(&backend, request_id.into(), 50, MAX_AGE_NS)?;
+        Self::commit_tree(tree, &mut backend)?;
+        Ok(true)
+    }
+}
+
+impl MutableState {
+    pub(crate) fn update_schedule(
+        &mut self,
+        request: &temporal_proto::temporal::api::workflowservice::v1::UpdateScheduleRequest,
+        metrics: &Handler,
+    ) -> Result<bool> {
+        const MAX_AGE_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+        let nodes = self.chasm_nodes.clone();
+        let closed = self.scheduler_flags()?.1;
+        let now = self.now();
+        let mut backend = Backend { state: self, metrics, tasks: Vec::new() };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let id = &request.request_id;
+        if !id.is_empty() && tree.has_request_id(id, now, MAX_AGE_NS)? {
+            return Ok(false);
+        }
+        if closed {
+            return Err(temporal_common::error::ServiceError::failed_precondition("schedule closed").into());
+        }
+        if backend.state.chasm_nodes.keys().any(|p| p.starts_with("Backfillers#")) {
+            return Err(Error::NotPorted("scheduler backfills"));
+        }
+        tree.update(&mut backend, &ComponentRef::default(), Intent::Progress, |ctx, root| {
+            scheduler::update(ctx, root, request)
+        })?;
+        if !id.is_empty() {
+            tree.attach_request_id(&backend, id.clone(), 50, MAX_AGE_NS)?;
+        }
         Self::commit_tree(tree, &mut backend)?;
         Ok(true)
     }
