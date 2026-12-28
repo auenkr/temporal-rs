@@ -104,9 +104,24 @@ func schedulerScenario(original, name string) Scenario {
 				return checkIDReuse(ctx, c, migrate, name == "scheduler_public_id_reuse")
 			})
 		}
+		if name == "scheduler_update_handoff" {
+			pairs := [][2]string{{cluster.Go, cluster.Go}}
+			if original == cluster.Rust {
+				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
+			}
+			for _, pair := range pairs {
+				err := run(pair[0], func(c schedulerpb.SchedulerServiceClient) error {
+					return checkScheduleUpdateTimes(ctx, c, reserve(uuid.NewString()), migrate(uuid.NewString()), &updateHandoff{env, pair[0], pair[1]})
+				})
+				if err != nil {
+					return fmt.Errorf("update handoff %s to %s and back: %w", pair[0], pair[1], err)
+				}
+			}
+			return nil
+		}
 		if name == "scheduler_update_times" {
 			return run(original, func(c schedulerpb.SchedulerServiceClient) error {
-				return checkScheduleUpdateTimes(ctx, c, reserve(seed), migrate(real))
+				return checkScheduleUpdateTimes(ctx, c, reserve(seed), migrate(real), nil)
 			})
 		}
 		if name == "scheduler_delete_guards" {

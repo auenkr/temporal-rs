@@ -12,7 +12,9 @@ import (
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -23,8 +25,28 @@ func SchedulerUpdateTimes(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_update_times")
 }
 
-func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServiceClient, reserve *schedulerpb.CreateSentinelRequest, live *schedulerpb.CreateFromMigrationStateRequest) error {
+func SchedulerUpdateHandoff(owner string) Scenario {
+	return schedulerScenario(owner, "scheduler_update_handoff")
+}
+
+type updateHandoff struct {
+	env      *Env
+	from, to string
+}
+
+func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServiceClient, reserve *schedulerpb.CreateSentinelRequest, live *schedulerpb.CreateFromMigrationStateRequest, swap *updateHandoff) error {
 	ns, id := reserve.NamespaceId, live.State.SchedulerState.ScheduleId
+	replaceHistory := func(owner string) (*grpc.ClientConn, error) {
+		if err := swap.env.Cluster.SwapHistory(ctx, owner); err != nil {
+			return nil, err
+		}
+		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return nil, err
+		}
+		c = schedulerpb.NewSchedulerServiceClient(conn)
+		return conn, nil
+	}
 	replacement := proto.Clone(live.State.SchedulerState.Schedule).(*schedulepb.Schedule)
 	replacement.State.Notes = "replacement"
 	replacement.Spec.Interval[0].Interval = durationpb.New(15 * time.Minute)
@@ -94,6 +116,14 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	if e != nil || current != run || after.GetConflictToken() != before.ConflictToken+1 || after.GetInfo().GetUpdateTime() == nil || !proto.Equal(after.GetSchedule(), replacement) {
 		return fmt.Errorf("replace persisted %v %v", after, e)
 	}
+	if swap != nil {
+		conn, err := replaceHistory(swap.to)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		fmt.Printf("paused replay %s -> %s run=%s\n", swap.from, swap.to, run)
+	}
 	replacement.State.Notes = "must not apply"
 	if e := update(); e != nil {
 		return fmt.Errorf("replay: %w", e)
@@ -121,7 +151,10 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	}
 	// Reuse the rejected request ID without a token. A failed attempt must
 	// neither consume the ID nor leave behind a partially applied update.
-	const period = 5 * time.Second
+	period := 5 * time.Second
+	if swap != nil {
+		period = 10 * time.Second
+	}
 	u.ConflictToken = nil
 	u.Memo = &commonpb.Memo{}
 	replacement.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
@@ -132,6 +165,7 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	}
 	deadline := time.Now().Add(30 * time.Second)
 	var fire time.Time
+	var consumed *schedulerpb.SchedulerState
 	for {
 		current, active, err := schedulerRoot(ctx, ns, id, true)
 		if err != nil || current != run || active.GetInfo().GetUpdateTime() == nil {
@@ -143,6 +177,7 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 			if active.ConflictToken != after.ConflictToken+2 || active.Schedule.State.RemainingActions != 0 || len(actions) != 1 || !actions[0].GetScheduleTime().AsTime().Equal(fire) || actions[0].GetStartWorkflowResult().GetWorkflowId() != id+"-target-"+fire.Format(time.RFC3339) || actions[0].GetStartWorkflowResult().GetRunId() == "" {
 				return fmt.Errorf("unexpected action %v", active)
 			}
+			consumed = active
 			break
 		}
 		if active.Info.ActionCount != 0 || time.Now().After(deadline) {
@@ -150,8 +185,34 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	if swap != nil {
+		conn, err := replaceHistory(swap.from)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		fmt.Printf("consumed replay %s -> %s run=%s target=%s\n", swap.to, swap.from, run, consumed.Info.RecentActions[0].GetStartWorkflowResult().GetRunId())
+	}
 	if e := update(); e != nil {
 		return fmt.Errorf("replay after fire: %w", e)
+	}
+	if swap != nil {
+		q.EndTime = at(30)
+		if err := list(3, 10); err != nil {
+			return fmt.Errorf("matching after consumption: %w", err)
+		}
+		// Observe a full boundary even when membership convergence took longer
+		// than the first interval following the start.
+		next := time.Now().UTC().Truncate(period).Add(period + time.Second)
+		time.Sleep(time.Until(next))
+		current, final, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil || current != run || final.GetConflictToken() != consumed.ConflictToken || !proto.Equal(final.GetSchedule(), consumed.Schedule) || !proto.Equal(final.GetInfo().GetUpdateTime(), consumed.Info.UpdateTime) || final.GetInfo().GetActionCount() != 1 || len(final.Info.RecentActions) != 1 || !proto.Equal(final.Info.RecentActions[0], consumed.Info.RecentActions[0]) {
+			return fmt.Errorf("consumed replay changed persisted state %v %v", final, err)
+		}
+		if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
+			return err
+		}
+		fmt.Printf("handoff verified run=%s token=%d target-count=1 observed=%s\n", run, final.ConflictToken, next)
 	}
 	time.Sleep(time.Until(fire.Add(period + time.Second)))
 	d, e = c.DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: reserve.Namespace, ScheduleId: id}})

@@ -627,6 +627,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_to_workflow" {
 		selected = []scenarios.Scenario{scenarios.SchedulerToWorkflow(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_handoff" {
+		selected = []scenarios.Scenario{scenarios.SchedulerUpdateHandoff(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_times" {
 		selected = []scenarios.Scenario{scenarios.SchedulerUpdateTimes(impl["history"])}
 	}
