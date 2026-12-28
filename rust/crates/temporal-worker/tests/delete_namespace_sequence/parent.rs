@@ -138,13 +138,23 @@ async fn capture() {
         assert_eq!(*calls.lock().unwrap(), order);
         let last = reply.commands.last().unwrap().attributes.as_ref().unwrap();
         if case == "rename-error" {
-            assert!(matches!(last, Command::FailWorkflowExecutionCommandAttributes(_)));
+            assert!(matches!(
+                last,
+                Command::FailWorkflowExecutionCommandAttributes(_)
+            ));
             assert_eq!(*observed.lock().unwrap(), ["rename"]);
         } else {
-            assert!(matches!(last, Command::StartChildWorkflowExecutionCommandAttributes(_)));
+            assert!(matches!(
+                last,
+                Command::StartChildWorkflowExecutionCommandAttributes(_)
+            ));
             assert!(observed.lock().unwrap().is_empty());
         }
-        fs::write(directory().join(format!("{case}.rust")), reply.encode_to_vec()).unwrap();
+        fs::write(
+            directory().join(format!("{case}.rust")),
+            reply.encode_to_vec(),
+        )
+        .unwrap();
     }
 }
 
@@ -163,7 +173,9 @@ async fn replay_both() {
                 let observed = Arc::new(Mutex::new(Vec::new()));
                 let registry = Arc::new(parent(observed.clone()));
                 let execution = task(case).workflow_execution.unwrap();
-                replay(registry, "fixture", execution, history).await.unwrap();
+                replay(registry, "fixture", execution, history)
+                    .await
+                    .unwrap();
                 assert_eq!(*observed.lock().unwrap(), [outcome]);
                 println!("verified Rust replay {name}");
             }

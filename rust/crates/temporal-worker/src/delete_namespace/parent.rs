@@ -41,6 +41,7 @@ pub async fn delete_namespace(
         id_reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
         retry_policy: Some(RetryPolicy {
             initial_interval: Some(to_proto_duration(Duration::from_secs(60))),
+            maximum_interval: Some(to_proto_duration(Duration::ZERO)),
             maximum_attempts: 3,
             ..Default::default()
         }),

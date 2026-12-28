@@ -35,14 +35,15 @@ jobs:
           cp "$PARENT_DIR/delete-parent.go.inc" go/service/worker/deletenamespace/eval_parent_test.go
           cd rust
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/{contract,parent}.rs
-          rustfmt --edition 2024 --emit stdout crates/temporal-worker/tests/delete_namespace_sequence/parent.rs | tail -n +3 > "$PARENT_DIR/parent.rs"
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/{contract,parent}.rs crates/temporal-workflow/src/context.rs crates/temporal-worker/tests/delete_namespace_sequence/parent.rs
       - name: Capture pinned Go SDK commands against fake service
         working-directory: go
         run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 2m -v -run '^TestParentCommands$' ./service/worker/deletenamespace
       - name: Capture Rust commands from the identical tasks
         working-directory: rust
-        run: cargo test --locked -p temporal-worker --test delete_namespace_sequence parent_cases::capture -- --ignored --exact --nocapture
+        run: |
+          cargo test --locked -p temporal-workflow --lib
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence parent_cases::capture -- --ignored --exact --nocapture
       - name: Compare commands and replay both sets with pinned Go
         working-directory: go
         run: |
