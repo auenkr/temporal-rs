@@ -789,3 +789,35 @@ replay, commit and restart again. All four cold blobs match exactly at nodes
 These cases use a single version and a fresh staged branch on disposable
 PostgreSQL. They leave divergent branches, mixed versions and concurrent
 writers during rejection untested.
+
+## Rejected overlap racing a valid continuation
+
+M2 pick `81c79fe8c00fdd8b94372ff429c793a828e02faf` on `dd9e3bd7b` extends
+`INTERRUPTED_IMPORT` in place. The base already checked sequential errors.
+[Actions 52138793222](https://github.com/auenkr/temporal-rs/actions/runs/52138793222)
+passed Go→Go 161222582971, Go→Rust 161222582837, Rust→Go 161222582498 and
+Rust→Rust 161222582864 including the full import suite. Go pin remains
+`6f1263af4e13f70502187053004d4680d582e043`. No new Rust change was needed.
+
+The second implementation receives two clones of the same prefix token.
+A run-specific PostgreSQL BEFORE INSERT trigger holds valid `[4,5]` at node
+4 for two seconds. A second direct connection sends `[3,4,5]` after the
+transaction marker appears. Require its gRPC OutPayload, unchanged physical
+prefix digest, no execution or current row, marker still held and no valid
+reply yet. Both receivers reject the overlap with nil response, Internal,
+`cannot add version history with a lower event id 3. Last event id: 3` and
+no details. The valid caller alone advances to next ID 6 with applied=true.
+
+After restart, replaying the accepted suffix with its returned token reports
+applied=false. Commit once, restart again and require AlreadyExists with
+`duplicate task, completing it` on commit replay. The ordered physical row
+digest stays fixed from acceptance through replay. One execution and its
+current owner retain record version 2, next ID 6, write versions 1 and stable
+execution/state/current data hashes. Cold raw nodes `[1,3,4,5]` match every
+source blob exactly.
+
+The mixed jobs showed different response timing. The Go receiver's rejection
+was available at the blocked-prefix check. Rust's arrived about 1.94 seconds
+later. This asserts overlapping RPCs and exact outcomes without imposing a
+response order or latency guarantee. Only valid-first, same-version requests
+on one History owner are covered. No routing or mixed-version changes.

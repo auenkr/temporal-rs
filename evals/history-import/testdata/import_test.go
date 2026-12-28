@@ -231,11 +231,8 @@ func TestHistoryImport(t *testing.T) {
 			}
 			host = connect(side)
 		}
-		stage := func(lo, hi int, applied bool, next int64, rows string) {
+		acceptStage := func(lo, hi int, applied bool, next int64, rows string, resp *historyservice.ImportWorkflowExecutionResponse) {
 			t.Helper()
-			request.HistoryBatches = raw.HistoryBatches[lo:hi]
-			resp, err := host.ImportWorkflowExecution(ctx, request)
-			check(err)
 			var token struct {
 				MutableStateRow []byte
 				DBRecordVersion int64
@@ -251,6 +248,13 @@ func TestHistoryImport(t *testing.T) {
 			verify(rows)
 			t.Logf("stage [%d,%d) applied=%t next=%d execution|nodes=%s", lo, hi, applied, next, rows)
 			request.Token = resp.Token
+		}
+		stage := func(lo, hi int, applied bool, next int64, rows string) {
+			t.Helper()
+			request.HistoryBatches = raw.HistoryBatches[lo:hi]
+			resp, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			acceptStage(lo, hi, applied, next, rows, resp)
 		}
 		stage(0, 2, true, 4, "0|2")
 		if concurrent || handlerCrash || lost {
@@ -729,7 +733,82 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			t.Fatal("gap changed staged history")
 		}
 		t.Logf("overlap and rejected batches preserved %s", before)
-		stage(2, 4, true, 6, "0|4")
+		query := func(text string) string {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			cmd.Stdin = strings.NewReader(text)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("race SQL %v %s", err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		// Only the valid continuation should reach the first new node.
+		query(`CREATE FUNCTION pause_continuation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(827361, 492154);
+  PERFORM pg_sleep(2);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER pause_continuation BEFORE INSERT ON history_node FOR EACH ROW
+WHEN (NEW.tree_id = uuid_send(:'rid'::uuid) AND NEW.node_id = 4) EXECUTE FUNCTION pause_continuation();`)
+		defer query(`DROP TRIGGER pause_continuation ON history_node; DROP FUNCTION pause_continuation();`)
+		const marker = `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=827361 AND objid=492154 AND objsubid=2 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database());`
+		attempt, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		type outcome struct {
+			resp *historyservice.ImportWorkflowExecutionResponse
+			err  error
+		}
+		submit := func(client historyservice.HistoryServiceClient, lo int) <-chan outcome {
+			input := proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest)
+			input.HistoryBatches = raw.HistoryBatches[lo:]
+			done := make(chan outcome, 1)
+			go func() {
+				resp, err := client.ImportWorkflowExecution(attempt, input)
+				done <- outcome{resp, err}
+			}()
+			return done
+		}
+		sent := make(chan struct{}, 1)
+		peerConn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(importSent{sent}))
+		check(err)
+		defer peerConn.Close()
+		valid := submit(host, 2)
+		for query(marker) != "1" {
+			select {
+			case result := <-valid:
+				t.Fatalf("valid request exited before node 4 gate: %v", result.err)
+			case <-attempt.Done():
+				t.Fatal(attempt.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		overlap := submit(historyservice.NewHistoryServiceClient(peerConn), 1)
+		select {
+		case <-sent:
+		case <-attempt.Done():
+			t.Fatal(attempt.Err())
+		}
+		if stagedDigest() != before || query(marker) != "1" || len(valid) != 0 {
+			t.Fatal("overlap missed the uncommitted valid append")
+		}
+		t.Log("overlap [3 4 5] sent while valid node 4 blocked, prefix unchanged")
+		rejected := <-overlap
+		failure := status.Convert(rejected.err)
+		if rejected.resp != nil || failure.Code() != codes.Internal || failure.Message() != "cannot add version history with a lower event id 3. Last event id: 3" || len(failure.Details()) != 0 {
+			t.Fatalf("concurrent overlap: %v", rejected.err)
+		}
+		t.Logf("concurrent rejection %v", rejected.err)
+		accepted := <-valid
+		check(accepted.err)
+		acceptStage(2, 4, true, 6, "0|4", accepted.resp)
+		const nodes = `SELECT string_agg(node_id::text,',' ORDER BY node_id),md5(string_agg(h::text,',' ORDER BY node_id,txn_id)) FROM history_node h WHERE tree_id=uuid_send(:'rid'::uuid);`
+		physical := query(nodes)
+		if !strings.HasPrefix(physical, "1,3,4,5|") || query(`SELECT count(*) FROM current_executions WHERE workflow_id=:'wid';`) != "0" {
+			t.Fatalf("unexpected rows after race %s", physical)
+		}
 		crash(first)
 		stage(2, 4, false, 6, "0|4")
 		request.HistoryBatches = nil
@@ -739,7 +818,17 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			t.Fatalf("invalid commit %v", commit)
 		}
 		verify("1|4")
+		const persisted = `SELECT e.run_id=uuid_send(:'rid'::uuid),e.db_record_version,e.next_event_id,e.last_write_version,c.last_write_version,md5(e.data),md5(e.state),md5(c.data) FROM executions e JOIN current_executions c ON c.run_id=e.run_id WHERE c.workflow_id=:'wid';`
+		committed := query(persisted)
+		if !strings.HasPrefix(committed, "t|2|6|1|1|") || query(nodes) != physical {
+			t.Fatalf("unexpected committed state %s", committed)
+		}
 		crash(second)
+		duplicate, err := host.ImportWorkflowExecution(ctx, request)
+		if duplicate != nil || status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" || query(persisted) != committed || query(nodes) != physical {
+			t.Fatalf("cold commit replay after overlap: %v", err)
+		}
+		t.Logf("overlap race durable nodes %s execution %s", physical, committed)
 		got := read(target)
 		if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
 			t.Fatalf("cold nodes %v", got.HistoryNodeIds)
