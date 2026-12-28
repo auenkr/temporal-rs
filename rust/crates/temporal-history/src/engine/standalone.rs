@@ -886,7 +886,9 @@ impl WorkflowApi {
                         ..Default::default()
                     });
                 }
-                if state.is_running() && start.id_conflict_policy() == ActivityIdConflictPolicy::Fail {
+                if state.is_running()
+                    && start.id_conflict_policy() == ActivityIdConflictPolicy::Fail
+                {
                     let detail = ActivityExecutionAlreadyStartedFailure {
                         start_request_id: state.execution_state().create_request_id.clone(),
                         run_id: current.run_id,
