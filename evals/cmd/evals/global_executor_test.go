@@ -104,6 +104,13 @@ func TestGlobalHistoryExecutor(t *testing.T) {
 	inspect := func(j job, phase int, pending bool) {
 		t.Helper()
 		dlq := j.activity == primitives.DLQActivityTQ
+		expectedOwner := owner
+		// Go worker.HostInfoProvider uses the hostname, while parent-close uses ring membership.
+		if dlq && impl["worker"] == cluster.Go {
+			host, err := os.Hostname()
+			must(err)
+			expectedOwner = "temporal-system@" + host
+		}
 		if !pending {
 			err := j.run.Get(ctx, nil)
 			if dlq {
@@ -130,14 +137,14 @@ func TestGlobalHistoryExecutor(t *testing.T) {
 				scheduled++
 			}
 			if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil {
-				if a.Identity != owner {
-					t.Fatalf("workflow start %q want %q", a.Identity, owner)
+				if a.Identity != expectedOwner {
+					t.Fatalf("workflow start %q want %q", a.Identity, expectedOwner)
 				}
 				starts++
 			}
 			if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
-				if a.Identity != owner {
-					t.Fatalf("workflow completion %q want %q", a.Identity, owner)
+				if a.Identity != expectedOwner {
+					t.Fatalf("workflow completion %q want %q", a.Identity, expectedOwner)
 				}
 				completed++
 			}
@@ -148,8 +155,8 @@ func TestGlobalHistoryExecutor(t *testing.T) {
 				activityID = e.EventId
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
-				if a.Identity != owner || a.Attempt != 1 || a.ScheduledEventId != activityID {
-					t.Fatalf("activity start %v want %q", a, owner)
+				if a.Identity != expectedOwner || a.Attempt != 1 || a.ScheduledEventId != activityID {
+					t.Fatalf("activity start %v want %q", a, expectedOwner)
 				}
 				activities++
 			}
@@ -170,7 +177,7 @@ func TestGlobalHistoryExecutor(t *testing.T) {
 		if starts < 2 || scheduled != starts || completed != starts || activities != 1 || terminals != 1 || activityID == 0 || owner != verify() {
 			t.Fatalf("scheduled=%d starts=%d completed=%d activities=%d terminals=%d", scheduled, starts, completed, activities, terminals)
 		}
-		t.Logf("phase=%d history=%s worker=%s owner=%s job=%s run=%s workflow_queue=%s activity_queue=%s workflow_starts=%d activity_starts=%d", phase, impl["history"], impl["worker"], owner, j.run.GetID(), j.run.GetRunID(), j.workflow, j.activity, starts, activities)
+		t.Logf("phase=%d history=%s worker=%s owner=%s job=%s run=%s workflow_queue=%s activity_queue=%s workflow_starts=%d activity_starts=%d", phase, impl["history"], impl["worker"], expectedOwner, j.run.GetID(), j.run.GetRunID(), j.workflow, j.activity, starts, activities)
 	}
 	incoming := queue(other[w])
 	for _, j := range queue(w) {
