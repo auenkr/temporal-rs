@@ -45,3 +45,37 @@ Together the two strict runs cover all four cases. These results cover
 two attempts and one original Go receiver. They do not demonstrate a Rust
 reverse receiver, replication stream task counts, failback after expiry
 or stability beyond the observation window.
+
+## Isolated reverse receivers after promotion
+
+[Actions 52322621508](https://github.com/auenkr/temporal-rs/actions/runs/52322621508)
+passed all four jobs on `91a9f1b69252e8c8f7c15065d5b456113073394e`
+from `12f69dc78`. Use `history-heartbeat-receiver.yml`. Both cells start
+with pinned Go History. After the two renewals and promotion to version 2,
+only the demoted History process is killed, reaped and replaced. Its Go
+and Rust replacements share the same topology, with independent disposable
+databases per job. The promoted Go sender remains running. The fixture
+checks all three History executables through /proc and retains the M2
+dispatch fix already on the base.
+
+| Receiver | End of attempt two | Job | Former History PID change | Go sender PID |
+| --- | --- | --- | --- | --- |
+| Go | Completion | 161820955309 | 25226 → 25902 | 25309 |
+| Rust | Completion | 161820955576 | 24959 → 25625 | 25039 |
+| Go | Heartbeat timeout | 161820955435 | 25961 → 26614 | 26046 |
+| Rust | Heartbeat timeout | 161820954935 | 24649 → 25307 | 24734 |
+
+Each receiver read checkpoint two before the original deadline with
+unchanged local CHASM rows, execution database version and nonempty
+physical timer rows across replacement. All four matched the sender's
+LastAttempt and LastHeartbeat data and transitions at backoff and pickup,
+then those nodes and Outcome at closure. The observed version 2 transition
+counts were 4, 5 and 6. The exact completion result or MaximumAttemptsReached
+timeout with its prior cause survived replication. Both databases remained
+stable and no extra worker token appeared over the final 12s.
+
+No additional production change was needed. This tests a cold receiver
+with the first attempt already persisted and a live Go sender. It does
+not cover missing-state repair, a simultaneous Rust sender and receiver,
+another failback or longer observation. Read polling timestamps include
+the polling interval and do not measure transport latency.
