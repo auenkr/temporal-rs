@@ -1,7 +1,7 @@
 name: Automatic System Worker lease
 on:
   push:
-    branches: [wip/m6-automatic-lease]
+    branches: [wip/m6-automatic-lease, wip/m6-lease-shutdown]
     paths: ['rust/**', 'evals/**', '.github/workflows/automatic-worker-lease.yml']
   workflow_dispatch:
 permissions:
