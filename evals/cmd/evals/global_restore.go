@@ -180,6 +180,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err != nil {
 		return err
 	}
+	if gate := os.Getenv("NATIVE_CRASH"); gate != "" && offset == 0 {
+		c.env = append(c.env, "SOURCE_CRASH_GATE="+gate)
+	}
 	if c.mysqlFixture {
 		c.env = append(c.env, "DB=mysql8", "MYSQL_SEEDS=127.0.0.1", "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
 	} else if os.Getenv("RESET_CUT") == "true" && os.Getenv("SQL_PLUGIN") == "mysql8" {
@@ -266,7 +269,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
+	if offset != 0 && (os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -525,6 +528,9 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_direct_reapply" {
 		return directHistoryReapply(ctx, active, name)
+	}
+	if gate := os.Getenv("NATIVE_CRASH"); gate != "" {
+		return nativeCrash(ctx, active, standby, name, gate)
 	}
 	if os.Getenv("NATIVE_STREAM") == "true" {
 		return nativeStream(ctx, active, standby, name)
