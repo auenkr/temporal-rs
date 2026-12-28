@@ -12,3 +12,9 @@ Actions 52136551529 passed both jobs at 4636db0cd. Times UTC on 2026-12-27:
 | Rust | 161215399067 | 01a2b850-cc57-7113-a215-b5ae36e8e012 | 16:24:12.663 | 16:24:23.048 |
 
 At least five seconds past deadline and before promotion, both cells still reported Running with no close time or outcome and unchanged ordered CHASM rows plus db_record_version. The promoted owner then persisted one Outcome at v2/count 2, attempt one, exact StartToClose failure and MaximumAttemptsReached. A second read 12 seconds later matched the same close and durable rows including db_record_version. Rust closed later than Go in this pair; no latency parity claim. This is bounded observation, not proof beyond the standby discard window, reverse replication, restart or multi-attempt behavior.
+
+## Combined promotion checks on 2026-12-28
+
+[Actions 52240645343](https://github.com/auenkr/temporal-rs/actions/runs/52240645343) passed all four comparisons at `1aa7ec274` atop `0ebb8cf3c`. The integration retained the existing reconnect and divergence SQL checks and included the database record version for overdue reads. The temporary matrix ran both timings before restoring the original overdue caller.
+
+Before-deadline promotion passed Go job 161549080280 and Rust job 161549080722. Overdue promotion passed Go job 161549080718 and Rust job 161549080699. All four logged failover version 2, transition count 2 and MaximumAttemptsReached. Both overdue jobs confirmed a single stable outcome after 12 seconds. The original owner was Go in all cases. The same single-attempt and bounded observation limits apply.

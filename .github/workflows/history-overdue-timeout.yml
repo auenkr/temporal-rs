@@ -1,7 +1,7 @@
 name: Overdue standalone StartToClose promotion
 on:
   push:
-    branches: [t3/history-overdue-start-timeout, wip/m2-overdue-promotion]
+    branches: [t3/history-overdue-start-timeout]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-overdue-timeout.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
 permissions:
@@ -9,12 +9,8 @@ permissions:
   actions: read
 jobs:
   paired:
-    strategy:
-      fail-fast: false
-      matrix:
-        fixture: [overdue-start-timeout, promoted-start-timeout]
     uses: ./.github/workflows/namespace-smoke.yml
     with:
-      fixture: ${{ matrix.fixture }}
+      fixture: overdue-start-timeout
       global_restore: true
       history_case: activity_failback_promoted_timeout
