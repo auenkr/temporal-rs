@@ -628,37 +628,78 @@ func pollCancelReplay(ctx context.Context, client wf.WorkflowServiceClient, quer
 	watch, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	type result struct {
+		waiter   int
 		response *wf.DescribeActivityExecutionResponse
 		err      error
 	}
-	done := make(chan result, 1)
-	go func() {
-		response, err := client.DescribeActivityExecution(watch, poll)
-		done <- result{response, err}
-	}()
+	abandoned, abandon := context.WithCancel(watch)
+	defer abandon()
+	const waiters = 3
+	started := make(chan struct{}, waiters)
+	done := make(chan result, waiters)
+	for waiter := range waiters {
+		call := watch
+		if waiter == 0 {
+			call = abandoned
+		}
+		go func() {
+			request := proto.Clone(poll).(*wf.DescribeActivityExecutionRequest)
+			started <- struct{}{}
+			response, err := client.DescribeActivityExecution(call, request)
+			done <- result{waiter, response, err}
+		}()
+	}
+	for range waiters {
+		<-started
+	}
 	select {
 	case early := <-done:
-		return fmt.Errorf("unchanged Describe returned before replay: %v %v", early.response, early.err)
+		return fmt.Errorf("Describe waiter %d returned before cancellation: %v %v", early.waiter, early.response, early.err)
 	case <-time.After(time.Second):
 	case <-watch.Done():
 		return watch.Err()
 	}
+	abandon()
+	select {
+	case canceled := <-done:
+		if canceled.waiter != 0 || status.Code(canceled.err) != codes.Canceled || canceled.response != nil || watch.Err() != nil {
+			return fmt.Errorf("unexpected waiter %d cancellation: %v %v", canceled.waiter, canceled.response, canceled.err)
+		}
+	case <-time.After(2 * time.Second):
+		return fmt.Errorf("Describe waiter did not cancel")
+	}
+	select {
+	case early := <-done:
+		return fmt.Errorf("Describe survivor %d returned before replay: %v %v", early.waiter, early.response, early.err)
+	case <-time.After(time.Second):
+	case <-watch.Done():
+		return watch.Err()
+	}
+	fmt.Printf("concurrent Describe run=%s blocked=3 canceled=0:Canceled survivors=2 still waiting after 1s\n", query.RunId)
 	sent := time.Now()
 	if _, err := client.RequestCancelActivityExecution(watch, req); err != nil {
 		return fmt.Errorf("takeover replay: %w", err)
 	}
-	select {
-	case woke := <-done:
+	var first *wf.DescribeActivityExecutionResponse
+	for range waiters - 1 {
+		var woke result
+		select {
+		case woke = <-done:
+		case <-watch.Done():
+			return watch.Err()
+		}
 		desc := woke.response
 		var ref persistence.ChasmComponentRef
 		if woke.err != nil || desc.GetRunId() != query.RunId || desc.GetInfo().GetRunId() != query.RunId || desc.GetInfo().GetStateTransitionCount() != 8 || !proto.Equal(desc.GetOutcome(), before.GetOutcome()) || !proto.Equal(desc.GetInfo().GetCloseTime(), before.GetInfo().GetCloseTime()) || proto.Unmarshal(desc.GetLongPollToken(), &ref) != nil || ref.RunId != query.RunId || ref.ExecutionVersionedTransition.GetNamespaceFailoverVersion() != 2 || ref.ExecutionVersionedTransition.GetTransitionCount() != 7 || time.Since(sent) > 4*time.Second {
 			return fmt.Errorf("unexpected replay wake after %v: %v %v", time.Since(sent), desc, woke.err)
 		}
-		fmt.Printf("unchanged Describe run=%s blocked=1s replay wake=%v count=8 VT=2:7\n", query.RunId, time.Since(sent))
-		return nil
-	case <-watch.Done():
-		return watch.Err()
+		if first != nil && !proto.Equal(first, desc) {
+			return fmt.Errorf("Describe survivors disagree on replay response")
+		}
+		first = desc
+		fmt.Printf("concurrent Describe run=%s survivor=%d replay wake=%v count=8 VT=2:7\n", query.RunId, woke.waiter, time.Since(sent))
 	}
+	return nil
 }
 
 func verifyCancelVersion(ctx context.Context, cell *workerCluster, run uuid.UUID, expected, count int64) error {
