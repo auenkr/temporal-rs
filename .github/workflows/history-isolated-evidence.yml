@@ -1,7 +1,7 @@
 name: History supplemental evidence
 on:
   push:
-    branches: [t3/history-isolated-validator]
+    branches: [t3/history-isolated-validator, t3/history-isolated-nexus-validator]
     paths: [.github/workflows/history-isolated-evidence.yml, evals/scripts/history-isolated-evidence.py]
   workflow_dispatch:
     inputs:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(inputs.targets || '[{"family":"replication","revision":"cdeadac9a74d7a14f99df830b6ef13be60976443","run":"52170507268"},{"family":"import","revision":"a2b622ad22c150e99f4d18de75ff443932dfee94","run":"52172275731"},{"family":"stream","revision":"7dd7fc3ffec38d3587bbb6afcfb78bda771610d9","run":"52172433551"}]') }}
+        target: ${{ fromJSON(inputs.targets || (github.ref_name == 't3/history-isolated-nexus-validator' && '[{"family":"nexus","revision":"ca85159411800f81116030cd05e15cfb051796b1","run":"52173317635","artifact":"18000908122"}]') || '[{"family":"replication","revision":"cdeadac9a74d7a14f99df830b6ef13be60976443","run":"52170507268"},{"family":"import","revision":"a2b622ad22c150e99f4d18de75ff443932dfee94","run":"52172275731"},{"family":"stream","revision":"7dd7fc3ffec38d3587bbb6afcfb78bda771610d9","run":"52172433551"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

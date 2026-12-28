@@ -14,6 +14,14 @@ Actions `52174267830` at `50d3fa6bac992df3f4054c866dc0f5b99cceb0ff` read existin
 
 Manual `history-isolated-evidence.yml` input `targets` is a JSON array, e.g. `[{"family":"replication","revision":"cdeadac9a74d7a14f99df830b6ef13be60976443","run":"52170507268"}]`. Each job writes `supplement.json` under `history-supplement-<family>-<run>`. Use live artifacts only. The validator requires attempt 1 to avoid ambiguous artifact attribution. It does not reconstruct runner process checks from saved snapshots or aggregate across families. These three measurements have different SHAs; none changes the strict 59 at `2c81a2736`.
 
+## Verified Nexus completion supplement
+
+Validator `06ecf3a142611d24f69a8c21885a07dc05d03e4b` (after `50d3fa6ba`) passed Actions `52174887088`, job `161338418550`. It read only producer `52173317635`, artifact `18000908122` (`history-nexus-window`), at `ca85159411800f81116030cd05e15cfb051796b1`. Manual target: `[{"family":"nexus","revision":"ca85159411800f81116030cd05e15cfb051796b1","run":"52173317635","artifact":"18000908122"}]`.
+
+Both `CompleteNexusOperation` and `CompleteNexusOperationChasm` passed. Each side’s four distinct service PIDs and binaries, Go peers and 7234 listener were checked against the saved proof; the selected History PID and executable matched the second takeover in Go → selected → Go → selected. The producer checked live socket ownership before and after. The validator also required successful scenario summaries and Go reload verification for success, failure and cancellation.
+
+All 15 ordered rows per method matched across Go and Rust, including messages. Each group of five starts with InvalidArgument for malformed HSM failure or Unimplemented for absent CHASM outcome, then two NotFound request-ID controls, OK and duplicate NotFound. Successful indices: 3, 8, 13. Six independent mutations were rejected: missing member, invalid listener inode, wrong measured PID, changed rejection message, missing OK and wrong revision. This covers workflow callbacks only, not Nexus Start, Cancel, standalone operations or HTTP. No strict total changed.
+
 ## Admission and reporting
 
 1. Reuse existing successful runs of the expected repository and workflow at the exact tested 40-character SHA. Verify checkout, Go `6f1263af4e13f70502187053004d4680d582e043` and all 79 distinct History proto names. A common base, identical files or a docs-only descendant is not the same revision.
