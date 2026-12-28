@@ -1,0 +1,12 @@
+name: Standalone paused options and reset
+on:
+  push:
+    branches: [t3/history-frozen-operators]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-standalone-retry.yml
+    with:
+      paused_options: true

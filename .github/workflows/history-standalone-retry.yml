@@ -2,6 +2,9 @@ name: History standalone retry
 on:
   workflow_call:
     inputs:
+      paused_options:
+        type: boolean
+        default: false
       timeout_retries:
         type: boolean
         default: false
@@ -24,7 +27,7 @@ jobs:
       matrix:
         peers: [go, history]
         restart: ${{ fromJSON(inputs.timeout_retries && '["none"]' || '["go","history"]') }}
-        outcome: ${{ fromJSON(inputs.timeout_retries && '["none"]' || '["cancel","exhaust"]') }}
+        outcome: ${{ fromJSON(inputs.timeout_retries && '["none"]' || inputs.paused_options && '["paused-options"]' || '["cancel","exhaust"]') }}
         kind: ${{ fromJSON(inputs.timeout_retries && '["Heartbeat","StartToClose"]' || '["failure"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -90,10 +93,18 @@ jobs:
         run: |
           go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
+          if test "$RETRY_OUTCOME" = paused-options; then
+            printf '\nhistory.enableStandaloneActivityOperatorCommands:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
           printf '\nhistory.enableTransitionHistory:\n  - value: true\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"
           set -o pipefail
           ../bin/evals global-restore | tee ../results/retry.trace
-      - if: ${{ !inputs.timeout_retries }}
+      - if: inputs.paused_options
+        run: |
+          test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
+          test "$(grep -Fxc 'paused-options replay=unchanged reset=held resumed=1 stamp=6 completed=true' results/retry.trace)" = 1
+          test "$(grep -c '^reset dispatch=' results/retry.trace)" = 1
+      - if: ${{ !inputs.timeout_retries && !inputs.paused_options }}
         run: |
           test "$(grep -Fxc "retry ownership $RESTORE_RUST_PEERS -> $RETRY_RESTART" results/retry.trace)" = 1
           test "$(grep -Ec '^retry [0-9a-f-]+ (canceled before |started=)' results/retry.trace)" = 1
