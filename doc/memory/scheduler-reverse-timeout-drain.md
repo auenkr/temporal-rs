@@ -189,3 +189,20 @@ exactly two ordered target executions, the run-specific result and unchanged
 callback states five seconds beyond the unused deadline. Recovery occurred
 before handback. This does not cover response loss after receiver commit,
 restart during backoff, or arbitrary duplicate network delivery.
+
+## M2 pre-send callback recovery
+
+Actions 52302126347 saw Scheduled on mixed History after attempt one
+left backoff. The failed attempt timestamp was still present. The fixture
+incorrectly treated it as completed delivery. In fault mode, wait through
+Scheduled at attempt one within the existing deadline. Still require the
+persisted backoff, exact callback identity, success at attempt two after
+the due time, stable result and two ordered completions.
+
+Actions 52304590240 passed both lanes at 60e5829d5. Go delivered 10.7 ms
+after the retry deadline and mixed History delivered 45.9 ms after it.
+Both recorded one callback and two completed targets. Use the drain
+scenario with scheduler_retry_blocker and scheduler_callback_fault true,
+scheduler_timeout_blocker false. The injected Unavailable precedes send.
+Recovery finishes before handback. This does not cover lost acknowledgments
+after commit or require the first target to wait until callback recovery.
