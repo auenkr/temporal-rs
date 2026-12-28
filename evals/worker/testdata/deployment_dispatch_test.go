@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
+	query "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	deploy "go.temporal.io/server/api/deployment/v1"
@@ -226,7 +227,7 @@ func TestDeploymentDispatch(t *testing.T) {
 		}
 		if os.Getenv("DEPLOYMENT_READ_PROBE") == "1" {
 			if phase == 0 {
-				for _, key := range []string{"build", build, "missing", "empty", "present"} {
+				for _, key := range []string{"build", build, "missing", "empty", "present", "rate"} {
 					families := map[string]*deploy.VersionLocalState_TaskQueueFamilyData{
 						"probe-queue": {TaskQueues: map[int32]*deploy.TaskQueueVersionData{1: {}, 2: {}}},
 					}
@@ -239,6 +240,9 @@ func TestDeploymentDispatch(t *testing.T) {
 					}
 					if key == "empty" {
 						delete(families["probe-queue"].TaskQueues, int32(enums.TASK_QUEUE_TYPE_ACTIVITY))
+					}
+					if key == "rate" {
+						families["rate-queue"] = &deploy.VersionLocalState_TaskQueueFamilyData{TaskQueues: map[int32]*deploy.TaskQueueVersionData{1: {}}}
 					}
 					state := &deploy.QueryDescribeVersionResponse{VersionState: &deploy.VersionLocalState{
 						Version: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: key}, TaskQueueFamilies: families,
@@ -260,9 +264,37 @@ func TestDeploymentDispatch(t *testing.T) {
 				must(err)
 			}
 			checkBacklog(t, ctx, queues, nsID, phase)
-			for _, label := range []string{"describe", "discovery", "missing", "empty", "present"} {
+			labels := []string{"describe", "discovery", "missing", "empty", "present", "rate"}
+			if phase == 1 {
+				labels = append(labels, "reassigned")
+			}
+			for _, label := range labels {
 				activity := "IsVersionMissingTaskQueues"
-				var input proto.Message = &deploy.IsVersionMissingTaskQueuesArgs{PrevCurrentVersion: "probe.build", NewCurrentVersion: "probe." + label}
+				previous, next := "probe.build", "probe."+label
+				switch label {
+				case "rate":
+					previous, next = "probe.rate", "probe.present"
+					if phase == 0 {
+						setProbeOwner(t, ctx, queues, nsID, "rate-queue", "probe", "rate")
+						call, stop := context.WithTimeout(ctx, 3*time.Second)
+						_, err := queues.QueryWorkflow(call, &matching.QueryWorkflowRequest{
+							NamespaceId: nsID, TaskQueue: &tq.TaskQueue{Name: "rate-queue", Kind: enums.TASK_QUEUE_KIND_NORMAL},
+							QueryRequest: &workflowservice.QueryWorkflowRequest{
+								Namespace: target, Execution: &common.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+								Query: &query.WorkflowQuery{QueryType: "rate-probe"},
+							},
+							VersionDirective: &internal.TaskVersionDirective{Behavior: enums.VERSIONING_BEHAVIOR_PINNED, DeploymentVersion: &deploy.WorkerDeploymentVersion{DeploymentName: "probe", BuildId: "rate"}},
+						})
+						stop()
+						require.Error(t, err, "rate fixture must have no query worker")
+					}
+					checkProbeStats(t, ctx, queues, nsID, "rate-queue", "probe:rate", false, phase == 0)
+				case "reassigned":
+					next = "probe.missing"
+					setProbeOwner(t, ctx, queues, nsID, "probe-queue", "other", "new")
+					checkProbeStats(t, ctx, queues, nsID, "probe-queue", "probe:build", true, false)
+				}
+				var input proto.Message = &deploy.IsVersionMissingTaskQueuesArgs{PrevCurrentVersion: previous, NewCurrentVersion: next}
 				var want proto.Message = &deploy.IsVersionMissingTaskQueuesResult{}
 				if label == "describe" {
 					activity = "DescribeVersionFromWorkerDeployment"
@@ -289,9 +321,9 @@ func TestDeploymentDispatch(t *testing.T) {
 						must(err)
 						return response.GetWorkerDeploymentVersionInfo()
 					}
-					decision, err := wd.MissingQueuesForEval(ctx, queues, target, nsID, describe("probe.build"), describe("probe."+label))
+					decision, err := wd.MissingQueuesForEval(ctx, queues, target, nsID, describe(previous), describe(next))
 					must(err)
-					require.Equal(t, label == "missing", decision)
+					require.Equal(t, label == "missing" || (label == "rate" && phase == 0), decision)
 					want = &deploy.IsVersionMissingTaskQueuesResult{IsMissingTaskQueues: decision}
 					t.Logf("Go missing queue phase=%d label=%s expected=%t", phase, label, decision)
 				}
@@ -331,6 +363,9 @@ func TestDeploymentDispatch(t *testing.T) {
 					}
 				}
 				require.Equal(t, []string{activity, "started", "done", "closed"}, events)
+				if label == "rate" {
+					checkProbeStats(t, ctx, queues, nsID, "rate-queue", "probe:rate", false, phase == 0)
+				}
 				t.Logf("verified read phase=%d label=%s activity=%s owner=%s", phase, label, activity, identity)
 			}
 		}
@@ -353,6 +388,44 @@ func TestDeploymentDispatch(t *testing.T) {
 		}
 		t.Logf("verified isolation phase=%d pending=%d workflow_pollers=0 activity_pollers=0", phase, len(controls))
 	}
+}
+
+func setProbeOwner(t *testing.T, ctx context.Context, service matching.MatchingServiceClient, id, name, owner, build string) {
+	t.Helper()
+	kind := enums.TASK_QUEUE_TYPE_WORKFLOW
+	config := &deployment.RoutingConfig{RevisionNumber: 2, CurrentDeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: owner, BuildId: build}, CurrentVersionChangedTime: timestamppb.Now()}
+	result, err := service.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+		NamespaceId: id, TaskQueue: name, DeploymentName: owner, TaskQueueTypes: []enums.TaskQueueType{kind},
+		UpdateRoutingConfig: config,
+		UpsertVersionsData:  map[string]*deploy.WorkerDeploymentVersionData{build: {RevisionNumber: 2, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}},
+	})
+	require.NoError(t, err)
+	require.True(t, result.RoutingConfigChanged)
+	require.Eventually(t, func() bool {
+		response, err := service.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: id, DescRequest: &workflowservice.DescribeTaskQueueRequest{
+			TaskQueue: &tq.TaskQueue{Name: name, Kind: enums.TASK_QUEUE_KIND_NORMAL}, TaskQueueType: kind,
+		}})
+		return err == nil && response.GetDescResponse().GetVersioningInfo().GetCurrentVersion() == owner+"."+build
+	}, 30*time.Second, 200*time.Millisecond)
+	t.Logf("Matching queue=%s current=%s.%s", name, owner, build)
+}
+
+func checkProbeStats(t *testing.T, ctx context.Context, service matching.MatchingServiceClient, id, name, version string, backlog, rate bool) {
+	t.Helper()
+	kind := enums.TASK_QUEUE_TYPE_WORKFLOW
+	var stats *tq.TaskQueueStats
+	require.Eventually(t, func() bool {
+		response, err := service.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: id, DescRequest: &workflowservice.DescribeTaskQueueRequest{
+			TaskQueue: &tq.TaskQueue{Name: name, Kind: enums.TASK_QUEUE_KIND_NORMAL}, ApiMode: enums.DESCRIBE_TASK_QUEUE_MODE_ENHANCED,
+			TaskQueueType: kind, TaskQueueTypes: []enums.TaskQueueType{kind}, Versions: &tq.TaskQueueVersionSelection{BuildIds: []string{version}}, ReportStats: true,
+		}})
+		stats = response.GetDescResponse().GetVersionsInfo()[version].GetTypesInfo()[int32(kind)].GetStats()
+		if err != nil || stats == nil || stats.ApproximateBacklogCount < 0 || stats.TasksAddRate < 0 {
+			return false
+		}
+		return (stats.ApproximateBacklogCount > 0) == backlog && (stats.TasksAddRate > 0) == rate
+	}, 60*time.Second, 500*time.Millisecond)
+	t.Logf("Matching queue=%s queried=%s backlog=%d rate=%f", name, version, stats.ApproximateBacklogCount, stats.TasksAddRate)
 }
 
 func checkBacklog(t *testing.T, ctx context.Context, service matching.MatchingServiceClient, id string, phase int) {
