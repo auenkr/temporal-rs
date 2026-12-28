@@ -33,3 +33,7 @@ Branch `wip/m5-displaced-source-restart-rust-receiver` extends `5b9e7d719`. Acti
 | Start, heartbeat slots, termination | 1048587, 1048590, 1048592, 1048596 | 1048577, 1048579, 1048581, 1048583 |
 
 Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed four full terminal snapshots at count 4. Neither reused a stale base. Each replacement stream reached exclusive 2097152. Both jobs observed one repair from version 2 count 1 through winner completion, exact heartbeat and conflict outcome, Completed/Terminated record 3 throughout recovery and unchanged winning pointer and rows until completion. No production fix was needed. This extends the single source crash case to Rust receivers with surviving PostgreSQL. Simultaneous loss of both processes remains untested here.
+
+### M2 with continuous Rust receiver
+
+[Actions 52326581032](https://github.com/auenkr/temporal-rs/actions/runs/52326581032) passed at 9c43c2768. Go source job 161834549498 restarted PID 6400 → 6984 with Rust receiver 6323 unchanged. Rust source job 161834549066 restarted PID 7237 → 7779 with Rust receiver 7152 unchanged. Streams 6 and 8 respectively reached exclusive 2097152 with one sync and one repair through completion using the original token. The workflow remains available manually.

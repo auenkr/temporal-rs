@@ -1,8 +1,5 @@
 name: History source restart with live Rust receiver
 on:
-  push:
-    paths:
-      - .github/workflows/history-displaced-source-restart-rust.yml
   workflow_dispatch:
 permissions:
   contents: read
