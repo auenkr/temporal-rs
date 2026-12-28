@@ -28,3 +28,15 @@ client exhausted two attempts against 7234 with Unavailable. After
 resolver convergence and verified rollback, one explicit call per
 client yielded one commit. Duplicate replay preserved cold nodes
 [1 3 4 5]. This requires caller recovery and leaves Rust callers untested.
+
+## Lost success with live discovery
+
+After 11929bd3c, queue 3d2519410 and evidence e68e67d4d from
+t3/history-import-dynamic-lost-ok. The fixture and workflow still need
+the earlier discovery controls on M2. Actions 52156338827 passed all
+four owner pairs at 3d2519410. The pinned Go caller saw Unavailable
+after the owner had committed. The cold survivor returned nodes
+[1 3 4 5] before replay. History and Frontend duplicate requests returned
+AlreadyExists and preserved the same nodes and single commit. Verify
+durable state before distinguishing this case from rollback. Rust callers
+and arbitrary transport failures remain outside the comparison.
