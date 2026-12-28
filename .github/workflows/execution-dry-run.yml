@@ -2,7 +2,7 @@ name: Executions scanner dry run
 on:
   workflow_call:
   push:
-    branches: [wip/m5-executions-dry-run]
+    branches: [wip/m5-executions-deep]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -67,15 +67,15 @@ jobs:
       - name: Compare pinned Go Admin mock with Rust proposals
         run: |
           snapshot() {
-            psql -XAt -v ON_ERROR_STOP=1 -d temporal_scanner_eval -c 'SELECT row_to_json(e) FROM executions e ORDER BY workflow_id'
+            psql -XAt -v ON_ERROR_STOP=1 -d temporal_scanner_eval -c 'SELECT row_to_json(e) FROM executions e ORDER BY workflow_id; SELECT row_to_json(n) FROM history_node n ORDER BY shard_id,tree_id,node_id'
           }
           snapshot > "$RUNNER_TEMP/before"
-          test "$(wc -l < "$RUNNER_TEMP/before")" -eq 7
+          test "$(wc -l < "$RUNNER_TEMP/before")" -eq 16
           (cd rust && cargo test --locked -p temporal-server --features worker-batch --lib --no-run) &
           compile=$!
           (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestExecutionOracle$' ./service/worker/scanner/executions)
           wait "$compile"
-          cp oracle.txt oracle.txt.keys "$RUNNER_TEMP/proof/"
+          cp oracle.txt oracle.txt.deep oracle.txt.keys "$RUNNER_TEMP/proof/"
           cat oracle.txt
           cd rust
           cargo test --locked -p temporal-server --features worker-batch --lib services::worker::executions_scan::tests::paired -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/proof/result"

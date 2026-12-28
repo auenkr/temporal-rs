@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
+ history "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/adminservicemock/v1"
 	enum "go.temporal.io/server/api/enums/v1"
@@ -36,7 +37,7 @@ import (
 const fixtureID = "11111111-1111-4111-8111-111111111111"
 const fixtureName = "evals-schedule-unknown"
 
-var fixtures = []string{"clean", "bounds", "expired", "buffer", "missing", "empty", "running-old"}
+var fixtures = []string{"clean", "bounds", "expired", "buffer", "missing", "empty", "running-old","absent","later-only","gap","bad-token","alternate"}
 
 func ids(i int) (int32, string, string) {
 	return int32(i%2 + 1), "execution-read-" + fixtures[i], fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1)
@@ -72,6 +73,24 @@ func TestExecutionSeed(t *testing.T) {
 				version.Items = nil
 			}
 		}
+        token,err:=proto.Marshal(&pb.HistoryBranch{TreeId:run,BranchId:run})
+        require.NoError(t,err)
+        version.BranchToken=token
+        if kind=="bad-token"{version.BranchToken=[]byte{0xff}}
+        if kind=="alternate"{
+          info.VersionHistories.Histories=[]*hist.VersionHistory{{},version}
+          info.VersionHistories.CurrentVersionHistoryIndex=1
+        }
+        var nodes []int64
+        switch kind {
+        case "clean":nodes=[]int64{1}
+        case "gap":nodes=[]int64{1,5}
+        case "later-only":nodes=[]int64{2}
+        }
+        for _,id:=range nodes{
+          batch:=&history.History{Events:[]*history.HistoryEvent{{EventId:id,Version:1}}}
+          fmt.Fprintf(&script,"INSERT INTO history_node VALUES(%d,uuid_send('%s'::uuid),uuid_send('%s'::uuid),%d,-1,0,%s,'Proto3');\n",shard,run,run,id,encode(batch))
+        }
 		prefix := fmt.Sprintf("%d,uuid_send('%s'::uuid),'%s',uuid_send('%s'::uuid)", shard, fixtureID, wf, run)
 		fmt.Fprintf(&script, "INSERT INTO executions VALUES(%s,6,1,%s,'Proto3',%s,'Proto3',1);\n", prefix, encode(info), encode(state))
 		if kind == "bounds" || kind == "clean" {
@@ -84,7 +103,7 @@ func TestExecutionSeed(t *testing.T) {
 				}
 				fmt.Fprintf(&script, "INSERT INTO timer_info_maps VALUES(%s,'t%d',%s,'Proto3');\n", prefix, id, encode(&pb.TimerInfo{StartedEventId: id}))
 			}
-		} else {
+		} else if i<7 {
 			fmt.Fprintf(&script, "INSERT INTO signal_info_maps VALUES(%s,6,decode('','hex'),'Proto3');\n", prefix)
 		}
 	}
@@ -112,7 +131,8 @@ func TestExecutionOracle(t *testing.T) {
 	ns := detail()
 	registry.EXPECT().GetNamespaceByID(namespace.ID(fixtureID)).Return(namespace.NewNamespaceForTest(ns.Info, ns.Config, false, ns.ReplicationConfig, 0), nil).AnyTimes()
 	admin := adminservicemock.NewMockAdminServiceClient(ctrl)
-	var removed string
+	for _,deep:=range []bool{false,true}{
+ var removed string
 	admin.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).Times(1).DoAndReturn(func(_ context.Context, r *adminservice.DeleteWorkflowExecutionRequest, _ ...grpc.CallOption) (*adminservice.DeleteWorkflowExecutionResponse, error) {
 		require.Equal(t, fixtureName, r.Namespace)
 		require.Equal(t, chasm.WorkflowArchetype, r.Archetype)
@@ -127,9 +147,15 @@ func TestExecutionOracle(t *testing.T) {
 		shard, wf, run := ids(i)
 		result, err := manager.GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{ShardID: shard, NamespaceID: fixtureID, WorkflowID: wf, RunID: run})
 		require.NoError(t, err)
-		scan := &task{ctx: ctx, logger: logger, registry: registry, adminClient: admin, shardID: shard, executionDataDurationBuffer: dynamicconfig.GetDurationPropertyFn(90 * 24 * time.Hour), enableHistoryEventIDValidator: dynamicconfig.GetBoolPropertyFn(false)}
+		scan := &task{executionManager:manager,ctx: ctx, logger: logger, registry: registry, adminClient: admin, shardID: shard, executionDataDurationBuffer: dynamicconfig.GetDurationPropertyFn(90 * 24 * time.Hour), enableHistoryEventIDValidator: dynamicconfig.GetBoolPropertyFn(deep)}
 		state := &MutableState{WorkflowMutableState: result.State}
 		findings := scan.validate(state)
+        if deep && fixtures[i]=="absent" {
+           stale:=proto.Clone(result.State).(*pb.WorkflowMutableState)
+           stale.ExecutionState.RunId="33333333-3333-4333-8333-333333333333"
+           res,err:=NewHistoryEventIDValidator(shard,manager).Validate(ctx,&MutableState{WorkflowMutableState:stale})
+           require.NoError(t,err);require.Empty(t,res)
+        }
 		require.NoError(t, scan.handleFailures(state, findings))
 		var tags []string
 		for _, f := range findings {
@@ -137,5 +163,8 @@ func TestExecutionOracle(t *testing.T) {
 		}
 		fmt.Fprintf(&report, "%d %s %s %t %s\n", shard, wf, run, removed == run, strings.Join(tags, ","))
 	}
-	require.NoError(t, os.WriteFile(os.Getenv("SCAN_ORACLE"), []byte(report.String()), 0600))
+	path:=os.Getenv("SCAN_ORACLE")
+ if deep{path+=".deep";t.Log(report.String());require.GreaterOrEqual(t,strings.Count(report.String(),"history_event_id_validator"),3)}
+ require.NoError(t, os.WriteFile(path, []byte(report.String()), 0600))
+ }
 }

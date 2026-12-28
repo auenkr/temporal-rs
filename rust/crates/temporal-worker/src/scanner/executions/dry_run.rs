@@ -8,7 +8,7 @@ use temporal_common::{
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_namespace::Registry;
 use temporal_persistence::{
-    manager::ExecutionManager,
+    PersistenceError,manager::{ExecutionManager, history::ReadHistoryBranchRequest},
     types::{WorkflowKeyRequest, workflow_archetype_id},
 };
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
@@ -61,15 +61,12 @@ fn read_error(e: impl ToString) -> Error {
 }
 
 pub fn check_config(config: &Arc<Collection>) -> Result<(), String> {
-    if keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR
-        .get(config)
-        .get()
-        || keys::EXECUTION_SCANNER_PER_HOST_QPS.get(config).get() <= 0
+    if keys::EXECUTION_SCANNER_PER_HOST_QPS.get(config).get() <= 0
         || keys::EXECUTION_SCANNER_PER_SHARD_QPS.get(config).get() <= 0
         || keys::EXECUTION_DATA_DURATION_BUFFER.get(config).get().0 < 0
     {
         return Err(
-            "execution dry run requires shallow validation, positive QPS and a nonnegative buffer"
+            "execution dry run requires positive QPS and a nonnegative buffer"
                 .into(),
         );
     }
@@ -142,12 +139,20 @@ impl Scan {
                 }
                 let buffer = keys::EXECUTION_DATA_DURATION_BUFFER.get(&self.config).get();
                 let retention = TimeDelta::nanoseconds(ns.retention().0.saturating_add(buffer.0));
-                let tags = super::validate(&state, Utc::now(), |_| Ok(retention)).unwrap_or_else(
+                let mut tags = super::validate(&state, Utc::now(), |_| Ok(retention)).unwrap_or_else(
                     |reason| {
                         tracing::warn!(%wf,reason,"execution validation unavailable");
                         Vec::new()
                     },
                 );
+                if tags.is_empty() && keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR.get(&self.config).get()
+                    && let Some(version)=state.execution_info.version_histories.as_ref().and_then(|v|v.histories.get(v.current_version_history_index as usize)).filter(|v|!v.items.is_empty()){
+                    match missing_first_batch(&self.executions,&key,&version.branch_token).await{
+                        Ok(true)=>tags.push("history_event_id_validator"),
+                        Ok(false)=>{},
+                        Err(error)=>tracing::warn!(%wf,%error,"first history batch validation unavailable"),
+                    }
+                }
                 REQUESTS.with(&metrics).record(1);
                 if !tags.is_empty() {
                     FAILURES.with(&metrics).record(1);
@@ -173,4 +178,19 @@ impl Scan {
             outcome=scan=>outcome,
         }
     }
+}
+
+/// Pinned Go checks only the first raw batch. A retention cleanup may have
+/// removed the execution between reading mutable state and reading its history.
+pub async fn missing_first_batch(manager:&ExecutionManager,key:&WorkflowKeyRequest,token:&[u8])->Result<bool,PersistenceError>{
+ let request=ReadHistoryBranchRequest{shard_id:key.shard_id,branch_token:token.to_vec(),min_event_id:1,max_event_id:2,page_size:1,next_page_token:vec![]};
+ match manager.read_raw_history_branch(&request).await{
+ Ok(_)=>Ok(false),
+ Err(PersistenceError::NotFound(_) | PersistenceError::DataLoss(_))=>match manager.get_workflow_execution(key).await{
+ Ok(_)=>Ok(true),
+ Err(PersistenceError::NotFound(_))=>Ok(false),
+ Err(e)=>Err(e),
+ },
+ Err(e)=>Err(e),
+ }
 }

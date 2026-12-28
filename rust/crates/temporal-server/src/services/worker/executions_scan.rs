@@ -66,9 +66,8 @@ mod tests {
 
         let client = MemoryClient::new();
         let config = Collection::new(client.clone());
-        assert!(check_config(&config).is_err());
-        let _guard =
-            client.override_setting(&keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR, false);
+        assert!(keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR.get(&config).get());
+
         check_config(&config).unwrap();
         let path = std::env::var("SCAN_ORACLE").unwrap();
         let raw = std::fs::read_to_string(format!("{path}.keys")).unwrap();
@@ -123,6 +122,16 @@ mod tests {
             config,
             metrics,
         };
+        use temporal_persistence::types::{WorkflowKeyRequest,workflow_archetype_id};
+        use temporal_worker::scanner::executions::dry_run::missing_first_batch;
+        let mut stale=WorkflowKeyRequest{shard_id:2,namespace_id:"11111111-1111-4111-8111-111111111111".into(),workflow_id:"execution-read-absent".into(),run_id:"22222222-2222-4222-8222-000000000008".into(),archetype_id:workflow_archetype_id()};
+        let state=scan.executions.get_workflow_execution(&stale).await.unwrap().state;
+        let token=&state.execution_info.version_histories.as_ref().unwrap().histories[0].branch_token;
+        assert!(missing_first_batch(&scan.executions,&stale,token).await.unwrap());
+        stale.run_id="33333333-3333-4333-8333-333333333333".into();
+        assert!(!missing_first_batch(&scan.executions,&stale,token).await.unwrap());
+        for deep in [false,true]{
+        let _guard=client.override_setting(&keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR,deep);
         for canceled in [true, false] {
             let (sender, mut receiver) = tokio::sync::watch::channel(None);
             let spec = Scanner::Executions.spec();
@@ -171,10 +180,12 @@ mod tests {
             }
             outcome.unwrap();
             receiver.changed().await.unwrap();
-            assert_eq!(report.lines().count(), 7);
+            assert_eq!(report.lines().count(), 12);
             assert_eq!(report.matches(" true ").count(), 1);
-            assert_eq!(report, std::fs::read_to_string(&path).unwrap());
-            println!("{report}");
+            let expected=if deep{format!("{path}.deep")}else{path.clone()};
+            assert_eq!(report, std::fs::read_to_string(expected).unwrap());
+            println!("deep={deep}\n{report}");
+            }
         }
         scan.namespaces.stop();
     }
