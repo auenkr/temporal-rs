@@ -1,11 +1,17 @@
 name: Matching delivery after lost pickup
 on:
   workflow_dispatch:
+    inputs:
+      queued:
+        description: Replace History before polling and again after committed pickup
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
 jobs:
   control:
+    if: ${{ !inputs.queued }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
@@ -15,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [go-rust, rust-go]
+        direction: ${{ fromJSON(inputs.queued && '["queued-go","queued-rust","queued-go-rust"]' || '["go-rust","rust-go"]') }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true

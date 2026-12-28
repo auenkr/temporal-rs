@@ -1,0 +1,28 @@
+# Retry dispatch across a pre-poll History replacement
+
+This follow-up to `history-matching-delivery.md` uses the same pinned Go and disposable PostgreSQL clusters. The sole worker poll starts after the first replacement has had three seconds beyond successful Scheduled Describe to process due tasks. A second replacement occurs after Matching receives the committed attempt-2 start but before it sees the injected Unavailable. No worker token is constructed.
+
+## Reproduction
+
+`a2f2df85b`, Actions `52157553352`, observed two distinct effects. Both jobs intentionally failed the initial single-row backlog assumption.
+
+* Go → Go job `161282644973` had multiple Matching stamp-2 rows after restart. CHASM and execution version remained byte-identical, version 3 and root transition 2, with the original dispatch timestamp.
+* Go → Rust job `161282644701` also had multiple stamp-2 rows. Execution version increased from 3 to 4. The root and logical dispatch changed from transition 2 to 3, and the scheduled timestamp became Go zero time (`-62135596800` Unix seconds). Public Describe still reported Scheduled attempt 2.
+
+Pinned Go `chasm/lib/activity/tasks.go` validates the scheduled stamp and calls Matching as a side effect. Rust `dispatch_standalone_retry` instead called `enqueue_standalone_dispatch`, which replaced the scheduled logical task with an immediate transfer and persisted the changed root. This explains the extra transition and why a fresh Matching request could carry a different reference. Replaying a due dispatch may legitimately enqueue multiple copies. A single Matching row is required before takeover, and every post-takeover stamp-2 copy must preserve the original component reference. No ordinary validity selector relaxes its uniqueness assertion.
+
+## Change
+
+The timer executor sends the validated request directly through existing Matching dispatch. It releases the lease before the RPC and retains active ownership, version, deadline, stamp and scheduled-state guards. Pure timeout processing only expires activities. Focused tests repeat dispatch preparation and require identical requests, unchanged CHASM nodes, and no transfer insertion. The integration fixture additionally checks the exact execution version delta from lost attempt 2 to delivered attempt 3, one timeout and one start.
+
+## Verified result
+
+Actions `52159089455` passed at `438d4bb84e51b9c1b081c470f614a2134232acc0` on `wip/m5-queued-takeover` above `94bc063ff`.
+
+| History owners | Job | Time between starts |
+| --- | --- | --- |
+| Go → Go → Go | 161287528904 | 17.004842492 s |
+| Go → Rust → Go | 161287529191 | 17.004450731 s |
+| Go → Go → Rust | 161287529146 | 17.009145059 s |
+
+All three went from one queued stamp-2 entry to two with identical references, unchanged execution version 3, root transition 2 and byte-identical CHASM state. Pickup moved 3 → 4. After the injected loss, same-ID Unavailable and a fresh obsolete stamp-2 request, the original poll returned attempt 3 with prior StartToClose failure at version 6. Public completion with the actual token moved 6 → 7 with one Outcome. Both duplicate completions returned exact typed NotFound without writes. Job 161287529191 also passed all four focused Rust tests. This resolves the previously observed pre-pickup mutation and extra timeout dispatch version for these cases. The fixture exercises an active History process swap on one database, with one partition and one poll. It does not measure namespace promotion or the frequency of backlog replay.

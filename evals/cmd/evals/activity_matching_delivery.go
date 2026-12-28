@@ -77,6 +77,52 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	from, to := "go", "go"
 	switch os.Getenv("PICKUP_DELIVERY") {
+	case "delivery-queued-go", "delivery-queued-rust", "delivery-queued-go-rust":
+		from = strings.TrimPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-queued-")
+		if from == "go-rust" {
+			from, to = "go", "rust"
+		}
+		if err := deliveryOwner(ctx, cell, "go", from, "delivery-queued"); err != nil {
+			return err
+		}
+		if err := awaitRestore(ctx, "queued owner ready", func(ctx context.Context) error {
+			d, err := cell.workflow.DescribeActivityExecution(ctx, query)
+			i := d.GetInfo()
+			if err != nil || i.GetRunId() != run.String() || i.GetAttempt() != 2 || i.GetRunState() != enums.PENDING_ACTIVITY_STATE_SCHEDULED {
+				return fmt.Errorf("queued retry state=%v: %v", i, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		// Let the replacement drain due tasks while the worker remains absent.
+		time.Sleep(3 * time.Second)
+		after, err := standaloneRows(ctx, "global_active", run)
+		if err != nil {
+			return err
+		}
+		for _, snapshot := range []string{before, after} {
+			version, err := pickupVersion(snapshot)
+			if err != nil {
+				return err
+			}
+			for _, row := range strings.Fields(snapshot) {
+				cols := strings.Split(row, "|")
+				if len(cols) != 3 || cols[0] != "" {
+					continue
+				}
+				data, err := hex.DecodeString(cols[1])
+				var meta pb.ChasmNodeMetadata
+				if err != nil || proto.Unmarshal(data, &meta) != nil {
+					return fmt.Errorf("invalid queued root")
+				}
+				fmt.Printf("queued version=%d transition=%v dispatch=%v\n", version, meta.GetLastUpdateVersionedTransition(), meta.GetComponentAttributes().GetSideEffectTasks())
+			}
+		}
+		pending, err := queuedValidityTask(ctx, q.Name, 2, queued)
+		if after != before || err != nil || pending == nil {
+			return fmt.Errorf("queued takeover changed state rowsEqual=%t queueEqual=%t err=%v", after == before, pending != nil, err)
+		}
 	case "delivery-go":
 	case "delivery-go-rust":
 		to = "rust"
@@ -156,6 +202,12 @@ func matchingDelivery(ctx context.Context, cell *restoreCluster, query *wf.Descr
 	}
 	if t.Attempt != 3 {
 		return fmt.Errorf("unexpected delivered attempt %d", t.Attempt)
+	}
+	if strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-queued-") {
+		// One timeout and one start, with no intervening dispatch write.
+		if delivered, err := pickupVersion(rows); err != nil || delivered != v+2 {
+			return fmt.Errorf("timeout delivery version %d to %d: %v", v, delivered, err)
+		}
 	}
 	var current activity.ActivityAttemptState
 	for _, row := range strings.Fields(rows) {

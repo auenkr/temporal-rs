@@ -42,3 +42,5 @@ after StartToClose in 17.005, 17.015 and 17.005 seconds respectively.
 Each required one completion and two rejected duplicates without further
 row changes. This covers replacement after committed pickup only. The
 earlier pre-pickup row difference remains open.
+
+Follow-up [queued takeover](history-queued-takeover.md) reproduces and fixes the pre-poll mutation and extra retry dispatch write in a separate three-owner sequence.

@@ -93,7 +93,7 @@ impl MutableState {
         self.persist_standalone_dispatch(attempt.stamp, true, due)
     }
 
-    pub(crate) fn dispatch_standalone_retry(&mut self, fire: Time) -> Result<bool> {
+    pub(crate) fn standalone_retry_due(&self, fire: Time) -> Result<bool> {
         if !self.is_running()
             || self.activity_data::<a::ActivityState>("")?.status() != Phase::Scheduled
         {
@@ -128,7 +128,6 @@ impl MutableState {
         if self.now() < due {
             return Err(Error::unavailable("standalone retry not due"));
         }
-        self.enqueue_standalone_dispatch(attempt.stamp, true)?;
         Ok(true)
     }
 }

@@ -125,14 +125,25 @@ impl WorkflowApi {
             return Err(Error::internal("expected activity dispatch"));
         };
         let shard = self.shard()?;
-        Self::active_namespace(&shard, &task.workflow_key.namespace_id).await?;
+        let ns = Self::active_namespace(&shard, &task.workflow_key.namespace_id).await?;
         let mut lease = self
             .any_run(&shard, &task.workflow_key, archetype())
             .await?;
-        let request = lease
-            .state()
-            .expect("loaded")
-            .standalone_dispatch(&chasm.info)?;
+        let state = lease.state().expect("loaded");
+        // A scheduled dispatch is a side effect. Replaying it must preserve
+        // the queued component reference and the original retry deadline.
+        if chasm.category == crate::tasks::Category::TIMER {
+            if state.last_write_version()? > ns.failover_version() {
+                return Err(Error::unavailable(
+                    "standalone timer ahead of namespace ownership",
+                ));
+            }
+            if !state.standalone_retry_due(task.visibility_time)? {
+                lease.release()?;
+                return Ok(None);
+            }
+        }
+        let request = state.standalone_dispatch(&chasm.info)?;
         lease.release()?;
         Ok(request)
     }
@@ -1026,21 +1037,7 @@ impl WorkflowApi {
                 "standalone timer ahead of namespace ownership",
             ));
         }
-        let changed = match &task.kind {
-            crate::tasks::TaskKind::Chasm(timer) => {
-                if !Self::is_standalone_dispatch(task)
-                    || state.standalone_dispatch(&timer.info)?.is_none()
-                {
-                    return lease.release();
-                }
-                state.dispatch_standalone_retry(task.visibility_time)?
-            }
-            _ => {
-                state.dispatch_standalone_retry(task.visibility_time)?
-                    || state.expire_standalone(task.visibility_time)?
-            }
-        };
-        if !changed {
+        if !state.expire_standalone(task.visibility_time)? {
             return lease.release();
         }
         lease
