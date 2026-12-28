@@ -31,19 +31,34 @@ impl Metadata {
         if history_shards <= 0 {
             return Err("migration metadata requires a positive history shard count".into());
         }
-        Ok(Self { namespaces, history_shards })
+        Ok(Self {
+            namespaces,
+            history_shards,
+        })
     }
 }
 
 #[async_trait]
 impl Activities for Metadata {
-    async fn execute(&self, name: &str, _: ActivityContext, input: Option<Payloads>) -> Result<Option<Payloads>, Error> {
+    async fn execute(
+        &self,
+        name: &str,
+        _: ActivityContext,
+        input: Option<Payloads>,
+    ) -> Result<Option<Payloads>, Error> {
         if !matches!(name, "GetMetadata" | "ShardedGetMetadata") {
-            return Err(Error::application("unsupported metadata operation", "InvalidArgument", true));
+            return Err(Error::application(
+                "unsupported metadata operation",
+                "InvalidArgument",
+                true,
+            ));
         }
         let request: Request = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
-        let entry = self.namespaces.by_name(&request.namespace).await
+        let entry = self
+            .namespaces
+            .by_name(&request.namespace)
+            .await
             .map_err(|err| crate::service_error(&err))?;
         Ok(Some(value::single(value::json(&Response {
             shard_count: self.history_shards,

@@ -20,8 +20,8 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/migration"
 	"google.golang.org/protobuf/proto"
 )
@@ -44,8 +44,8 @@ func routingWorkflow(ctx workflow.Context, in routeInput) (migration.MetadataRes
 }
 
 type routeMock struct {
-	queue  string
-	shards int32
+	queue    string
+	shards   int32
 	registry namespace.Registry
 }
 
@@ -54,10 +54,12 @@ func (m *routeMock) GetMetadata(ctx context.Context, in migration.MetadataReques
 	if info.TaskQueue != m.queue {
 		return migration.MetadataResponse{}, temporal.NewNonRetryableApplicationError("wrong queue", "Fixture", nil)
 	}
-	if !strings.HasPrefix(in.Namespace,"mock-"){
-		result,err:=migration.EvalMetadata(ctx,m.registry,4,m.queue==primitives.MigrationShardedActivityTQ,in)
-		if err!=nil{return migration.MetadataResponse{},err}
-		return *result,nil
+	if !strings.HasPrefix(in.Namespace, "mock-") {
+		result, err := migration.EvalMetadata(ctx, m.registry, 4, m.queue == primitives.MigrationShardedActivityTQ, in)
+		if err != nil {
+			return migration.MetadataResponse{}, err
+		}
+		return *result, nil
 	}
 	if in.Namespace == "mock-retry" && info.Attempt == 1 {
 		return migration.MetadataResponse{}, temporal.NewApplicationError("retry once", "RetryOnce")
@@ -88,16 +90,16 @@ func checkDedicatedRoutes(t *testing.T, ctx context.Context, cli client.Client, 
 	if kind == cluster.Go {
 		for _, r := range routes {
 			w := worker.New(cli, r.queue, worker.Options{Identity: owner, DisableWorkflowWorker: true})
-			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards,metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
+			w.RegisterActivityWithOptions(&routeMock{r.queue, r.shards, metadataRegistry(cli)}, activity.RegisterOptions{Name: r.prefix})
 			must(w.Start())
 			// The caller checks live poller identities after these cases.
 			t.Cleanup(w.Stop)
 		}
 	}
 	for i, r := range routes {
-		checkMetadata(t,ctx,cli,kind,owner,dir,target,targetID,r.queue,r.prefix+"GetMetadata")
+		checkMetadata(t, ctx, cli, kind, owner, dir, target, targetID, r.queue, r.prefix+"GetMetadata")
 		for _, mode := range []string{"success", "retry", "cross"} {
-			in := routeInput{r.queue, r.prefix + "GetMetadata", mode,"mock-"+mode}
+			in := routeInput{r.queue, r.prefix + "GetMetadata", mode, "mock-" + mode}
 			if mode == "cross" {
 				in.Activity = routes[1-i].prefix + "GetMetadata"
 			}

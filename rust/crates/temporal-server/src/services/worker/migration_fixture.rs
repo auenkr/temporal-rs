@@ -5,11 +5,17 @@ use temporal_common::primitives::{
     DEFAULT_WORKER_TASK_QUEUE, MIGRATION_ACTIVITY_TASK_QUEUE, MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
 };
 use temporal_proto::temporal::api::common::v1::Payloads;
-use temporal_worker::global::{Global, migration::{Activities, Metadata}};
+use temporal_worker::global::{
+    Global,
+    migration::{Activities, Metadata},
+};
 use temporal_workflow::{ActivityContext, Error, value};
 
 pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, String> {
-    let metadata = Arc::new(Metadata::new(shared.namespaces.clone(), shared.config.persistence.num_history_shards)?);
+    let metadata = Arc::new(Metadata::new(
+        shared.namespaces.clone(),
+        shared.config.persistence.num_history_shards,
+    )?);
     global.with_migration(
         Arc::new(Probe(MIGRATION_ACTIVITY_TASK_QUEUE, metadata.clone())),
         Arc::new(Probe(MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, metadata)),
