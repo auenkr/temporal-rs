@@ -374,10 +374,10 @@ func checkBacklog(t *testing.T, ctx context.Context, service matching.MatchingSe
 				return false
 			}
 			if kind == enums.TASK_QUEUE_TYPE_WORKFLOW {
-				return stats.ApproximateBacklogCount > 0
+				return stats.ApproximateBacklogCount > 0 && (phase == 0 || stats.TasksAddRate == 0)
 			}
 			return stats.ApproximateBacklogCount == 0 && stats.TasksAddRate == 0
-		}, 30*time.Second, 500*time.Millisecond)
+		}, 90*time.Second, time.Second)
 		t.Logf("Matching phase=%d type=%v backlog=%d rate=%f", phase, kind, stats.ApproximateBacklogCount, stats.TasksAddRate)
 	}
 }

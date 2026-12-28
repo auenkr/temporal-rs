@@ -5,7 +5,9 @@ use temporal_proto::temporal::{
         taskqueue::v1::{TaskQueue, TaskQueueVersionSelection},
         workflowservice::v1::DescribeTaskQueueRequest,
     },
-    server::api::matchingservice::v1::{self as matching, matching_service_server::MatchingService},
+    server::api::matchingservice::v1::{
+        self as matching, matching_service_server::MatchingService,
+    },
 };
 
 impl VersionDiscovery {
