@@ -79,6 +79,18 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          for mode in mixed divergent; do
+            fork=false
+            if [[ $mode == divergent ]]; then fork=true; fi
+            trace="$RUNNER_TEMP/$mode.log"
+            DIVERGENT_IMPORT="$fork" MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/$mode" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$trace"
+            grep -F 'mixed rejections preserved' "$trace"
+            grep -F 'mixed cold versions' "$trace" | grep -F 'rows 6|11|11'
+            grep -F 'exact cold nodes [1 3 4 5]' "$trace"
+            if [[ $mode == divergent ]]; then
+              grep -F 'divergent cold current=' "$trace"
+            fi
+          done
           TRANSFER_IMPORT=true RESULTS="$RESULTS/transfer" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/transfer.log"
           grep -F -- "both retries outstanding on survivor" "$RUNNER_TEMP/transfer.log"
           MULTI_IMPORT=true RESULTS="$RESULTS/multi" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/multi.log"
