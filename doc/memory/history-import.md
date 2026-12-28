@@ -734,3 +734,19 @@ and concurrent controls, and natural disconnect with rollback=0|4 for
 the blocked takeover. The successful races required one OK and one
 AlreadyExists. Clients followed redirects explicitly. This run does not
 exercise automatic routing or a network partition.
+
+## M2 queue for valid-first overlap
+
+Queued once on the combined import stack. The lock takeover from
+`8887e78b2` is present. The sequential validation base through `dd9e3bd7b`
+is missing. Reconcile its fixture `149040cdf` and validation changes
+`6f1aa75f9`, `dc789c788` separately before taking `81c79fe8c` and notes
+`177f90531`. Preserve the existing lease recheck, multi-host transfers,
+natural rollback and concurrent final-token assertions. The race itself
+changes only the fixture and workflow. It extends INTERRUPTED_IMPORT.
+
+[Source run 52138793222](https://github.com/auenkr/temporal-rs/actions/runs/52138793222)
+passed all four pairs at `81c79fe8c`. One owner received the valid suffix
+first and rejected the same-version overlap. Go and Rust differed in
+response timing. Preserve the exact error and durable checks without
+requiring reply order. Combined verification remains pending.
