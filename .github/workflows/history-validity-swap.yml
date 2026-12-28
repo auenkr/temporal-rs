@@ -1,0 +1,14 @@
+name: History swap after promoted pickup race
+on:
+  push:
+    branches: [wip/m5-validity-swap, wip/m2-validity-swap]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lag:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      history_case: activity_failback_incremental
+      fixture: validity-swap

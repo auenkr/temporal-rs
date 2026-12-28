@@ -51,3 +51,16 @@ Both logged overlapping client calls, one persisted start (record version
 replay, and final validity false. The promoted-worker won in both jobs.
 Either identity is legal. This extends the earlier sequential checks with
 one race per receiver. No service changes were required.
+
+## Replay on the other History implementation
+
+[Actions 52142054242](https://github.com/auenkr/temporal-rs/actions/runs/52142054242) passed at `5e61b0b426d0ac599303d6df9d3396c5031bbb85` on `wip/m5-validity-swap`. Apply the range after `760d31a91`. Use `namespace-smoke.yml` with `global_restore=true`, `history_case=activity_failback_incremental`, `fixture=validity-swap`. The push wrapper is `history-validity-swap.yml`. The original `validity-promotion` selector retains same-owner replay.
+
+| Race → replay | Job | Artifact | History PIDs | Winner |
+| --- | --- | --- | --- | --- |
+| Go → Rust | 161233059351 | 17990120036 | 25244 → 25406 | promoted-worker |
+| Rust → Go | 161233059382 | 17989785955 | 23403 → 23613 | competing-worker |
+
+Both runs observed overlapping pickup RPCs and one execution record increment from 3 to 4. After the race, only the promoted cell's History process was gracefully stopped and replaced. The fixture verified each executable against `/proc/<pid>/exe` and sole ownership of listener 8234. The database, config, Frontend, Matching, Worker and direct client remained in place. Each replacement observed Started attempt 2, returned false for the original reference before replay, and retained byte-identical CHASM rows and the same record version through both reads.
+
+Each replacement accepted the winning request ID with the original timestamp. Both persisted LastAttempt observations matched the winner's exact request ID, worker, start time, reference bytes, attempt and stamps. Loser replay returned FailedPrecondition `invalid transition from Started` with ObsoleteMatchingTaskFailure and no storage change. Final validity remained false. Each job checked six direct validity and six direct pickup calls. As in the same-owner test, winner replay allows a record version change while requiring identical start identity. This covers one graceful same-database process switch per direction following an acknowledged race. It does not cover crashes during commit, lost responses, or redistribution through Matching. No production code changed.
