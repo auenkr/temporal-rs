@@ -14,7 +14,17 @@ Actions replay `52198364782` passed all five jobs. Each row is a separate attemp
 | 7e02439f6 | go-rust | 52193011472 | 18008823731 / 18010040755 / 18010090831 | 161414145092 | 76 |
 | 05117a842 | rust-go | 52194749535 | 18010780639 / 18010756232 / 18010800409 | 161414145082 | 76 |
 
-Retained artifacts only, no producer dispatch. This is supplemental native delivery evidence, not strict coverage or proof of all four paths on `99cac0a69`. M7 owns remaining reconciled captures. Do not substitute historical archives for those runs.
+## Completed same-revision set
+
+Actions `52200648128` at `02ab3cec5` replayed only the remaining three attempt-1 captures. Together with the Rust→Go row from `52198364782`, validator `2385413ca` accepted all four paths on `99cac0a69fab72f697c1de09dc2ab8af1c399452` and rejected 278 mutations (52 + 74 + 76 + 76). No historical rows count toward this total.
+
+| Revision | Receiver | Producer | Artifacts | Replay job | Rejections |
+|---|---|---|---|---|---:|
+| 99cac0a69 | baseline | 52198115097 | 18012265238 / 18011217892 / 18011736591 | 161421409937 | 52 |
+| 99cac0a69 | go-go | 52198798208 | 18010693392 / 18012181101 / 18011786486 | 161421409661 | 74 |
+| 99cac0a69 | go-rust | 52199647687 | 18011992685 / 18011478770 / 18011633644 | 161421410172 | 76 |
+
+Retained artifacts only, no producer dispatch. Supplemental native delivery evidence, not strict coverage. Skip both branch-only workflow commits; the validator pick is unchanged.
 
 M2 labels both acknowledgement and restart records. Select `go-go` for the manual `go` receiver, or use `go-rust` and `rust-go` directly. The separate `rust` cold-read fixture is outside this validator. Existing unlabeled M2 restart captures do not qualify. The source replay did not exercise the M2 producer changes.
 
