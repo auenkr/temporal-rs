@@ -130,7 +130,10 @@ fn main() -> Result<()> {
             .map(|method| Method::new(method, prefix, &path))
             .collect();
         let client = match prefix {
-            "HistoryClient" | "ActivityClient" | "NexusOperationClient" | "SchedulerClient"
+            "HistoryClient"
+            | "ActivityClient"
+            | "NexusOperationClient"
+            | "SchedulerClient"
             | "WorkerClient" => "RoutedHistoryClient",
             "MatchingClient" => "RoutedMatchingClient",
             _ => "DirectClient",
