@@ -718,3 +718,19 @@ raw nodes `[1 3 4 5]`, lost replies, interrupted staging and the full import
 suite. The gate keeps its 120-second failure bound. This measures overlapping
 shard acquisition on PostgreSQL 17.5. It does not measure disconnect detection
 while a statement sleeps indefinitely or two simultaneous commit RPCs.
+
+## Combined M2 verification, 2026-12-28
+
+[Actions 52242188206](https://github.com/auenkr/temporal-rs/actions/runs/52242188206)
+passed at `866566f24` on Go→Go (161553980712), Go→Rust (161553980961),
+Rust→Go (161553980823) and Rust→Rust (161553980421). This resolves the
+earlier coordination queue. The prerequisite lease recheck from `f7e1c24ea`
+is present once as `b26112e5c`. The four multi-host picks through `d79274d96`
+change only the harness, workflow and notes.
+
+All four logs showed both retries outstanding on the surviving host with
+an uncommitted insert, exact nodes [1 3 4 5] for the in-flight, post-commit
+and concurrent controls, and natural disconnect with rollback=0|4 for
+the blocked takeover. The successful races required one OK and one
+AlreadyExists. Clients followed redirects explicitly. This run does not
+exercise automatic routing or a network partition.
