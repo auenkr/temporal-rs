@@ -1008,17 +1008,17 @@ WHEN (NEW.run_id = uuid_send(:'rid'::uuid)) EXECUTE FUNCTION sibling_pause();`)
 					if !proto.Equal(middle.HistoryBatches[2], previousSignal) {
 						t.Fatal("wrong v11 signal")
 					}
-				if third {
-					other := readThrough(target, 5, 21)
-					if !proto.Equal(other.VersionHistory, histories.Histories[2]) || fmt.Sprint(other.HistoryNodeIds) != "[1 3 4 5]" || len(other.HistoryBatches) != 4 {
-						t.Fatalf("wrong v21 sibling %v", other)
-					}
-					for index, batch := range other.HistoryBatches {
-						if !proto.Equal(batch, siblingBatches[index]) {
-							t.Fatalf("wrong v21 batch %d", index)
+					if third {
+						other := readThrough(target, 5, 21)
+						if !proto.Equal(other.VersionHistory, histories.Histories[2]) || fmt.Sprint(other.HistoryNodeIds) != "[1 3 4 5]" || len(other.HistoryBatches) != 4 {
+							t.Fatalf("wrong v21 sibling %v", other)
+						}
+						for index, batch := range other.HistoryBatches {
+							if !proto.Equal(batch, siblingBatches[index]) {
+								t.Fatalf("wrong v21 batch %d", index)
+							}
 						}
 					}
-				}
 					if sibling {
 						t.Logf("sibling cold middle=%v", middle.VersionHistory.Items)
 					} else {
