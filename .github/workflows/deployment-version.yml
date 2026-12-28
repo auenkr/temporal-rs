@@ -33,6 +33,7 @@ jobs:
           cp "$DEPLOY_DIR/deployment-version.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestVersionCommands$' ./service/worker/workerdeployment
+          grep -n -A12 "func getChangeVersions" "$(go env GOMODCACHE)"/go.temporal.io/sdk@v1.51.0/internal/*.go || true
       - name: Rust command comparison and cold replay
         if: always()
         working-directory: rust
