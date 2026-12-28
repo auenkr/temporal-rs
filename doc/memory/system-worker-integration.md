@@ -42,3 +42,16 @@ No rename event sink, deletion workflow or live namespace mutation is enabled
 by this comparison. See worker-delete-namespace-name.md for mock parity.
 Batch checkpoint, scheduler errors, replication cleanup and mixed executor
 results in the other Worker notes are separate runs, not integrated coverage.
+
+## Combined lifecycle, ownership and sequence
+
+[Run 52224222119](https://github.com/auenkr/temporal-rs/actions/runs/52224222119)
+passed all five jobs at `c1afbc777249ffbcbd7c3662757daf773a5d8ef7`, a
+workflow-only change from `4260f88116eb0af2c8a35fa98042ae4cb8cdd4f4`.
+Go lifecycle 161496992666 and Rust lifecycle 161496992398 passed both phases.
+Ownership 161496992591 (Go cleanup) and 161496992737 (Rust cleanup) checked
+both sequential standby orders, durable ACK 0 to 1 and source cleanup preserving
+the boundary and pending row. Deletion 161496992731 compared five isolated
+sequences, replayed their Rust markers in both runtimes and checked 26 mock
+activity cases. No live parent, validation, concurrent election or mixed
+global executor matrix is claimed for this revision.
