@@ -44,10 +44,18 @@ def capture(phase):
     if phase == 'before':
         before.write_text(json.dumps(active))
         return
-    require(phase == 'after' and json.loads(before.read_text()) == active, active)
-    standby = listener(sys.argv[3], 8234, 'go')
+    require(phase in ('after', 'restart') and json.loads(before.read_text()) == active, active)
+    standby = listener(sys.argv[3], 8234, successor if phase == 'restart' else receiver)
     trace = json.load(sys.stdin)
     trace.update(identity=identity, mode=mode, active=active, standby=standby)
+    if receiver_path == 'baseline':
+        (folder / 'trace.json').write_text(json.dumps(trace, indent=2))
+        return
+    trace['receiver_path'] = receiver_path
+    if phase == 'after':
+        (folder / 'ack.json').write_text(json.dumps(trace, indent=2))
+        return
+    trace['ack_standby'] = json.loads((folder / 'ack.json').read_text())['standby']
     (folder / 'trace.json').write_text(json.dumps(trace, indent=2))
 
 
@@ -58,7 +66,10 @@ def pair():
         trace = json.loads((folder / 'trace.json').read_text())
         require(trace['identity'] == identity and trace['mode'] == mode, trace)
         require(trace['active'] == json.loads((folder / 'before.json').read_text()), trace)
-        for role, port, impl in [('active', 7234, implementation), ('standby', 8234, 'go')]:
+        owners = [('active', 7234, implementation), ('standby', 8234, successor)]
+        if receiver_path != 'baseline':
+            owners.append(('ack_standby', 8234, receiver))
+        for role, port, impl in owners:
             owner = trace[role]
             binary = 'temporal-server-go' if impl == 'go' else 'temporal-server'
             require(owner['binary'] == binary and owner['port'] == port and owner['inode'] > 0, owner)
@@ -73,12 +84,33 @@ def pair():
         first_bound, replay_bound = trace['bounds']
         require(initial < replay <= final and 0 < start == unchanged <= trace['task'] < ack, trace)
         require(trace['task'] < min(first_bound, replay_bound), trace)
+        if receiver_path == 'baseline':
+            require('receiver_path' not in trace and 'ack_standby' not in trace, trace)
+            reports[implementation] = trace
+            continue
+        prior = json.loads((folder / 'ack.json').read_text())
+        require(prior['receiver_path'] == trace['receiver_path'] == receiver_path, trace)
+        require(prior['standby'] == trace['ack_standby'] and all(
+            prior[key] == trace[key] for key in ('identity', 'mode', 'active', 'method', 'peer', 'reader',
+                                                 'namespace', 'workflow', 'run', 'events', 'task', 'epochs',
+                                                 'bounds', 'checkpoints', 'first', 'replay', 'source', 'delivered')), trace)
+        old, new = prior['standby'], trace['standby']
+        require(all(old[key] > 0 and new[key] > 0 and old[key] != new[key] for key in ('pid', 'inode')), trace)
+        if successor != receiver:
+            require(trace['closed_epoch'] >= trace['restart_epoch'] and trace['closed_next'] > trace['restart_next'], trace)
+        require(trace['restart_epoch'] > final and trace['restart_next'] >= ack, trace)
+        require(trace['restored'] == trace['source'] and trace['closed_events'] == 3 and
+                re.fullmatch('[0-9a-f]{64}', trace['closed']) and trace['closed'] != trace['source'] and
+                trace['closed'] == trace['terminated'], trace)
         reports[implementation] = trace
     Path('stream-evidence.json').write_text(json.dumps(reports, indent=2))
     print(json.dumps(reports))
 
 
 modes = {'go': 'go', 'sender': 'rust'}
+receiver_path = os.environ.get('NATIVE_RECEIVER_PATH') or 'baseline'
+require(receiver_path in ('baseline', 'go-go', 'go-rust', 'rust-go'), receiver_path)
+receiver, successor = ('go', 'go') if receiver_path == 'baseline' else receiver_path.split('-')
 identity = {key: os.environ[key] for key in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
 identity['go'] = '6f1263af4e13f70502187053004d4680d582e043'
 root = Path(__file__).resolve().parents[2]

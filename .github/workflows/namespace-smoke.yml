@@ -6,6 +6,9 @@ on:
         type: boolean
       history_case:
         type: string
+      native_receiver_path:
+        type: string
+        default: baseline
       fixture:
         type: string
         required: true
@@ -432,6 +435,7 @@ jobs:
           REMOTE_NAMESPACE: ${{ inputs.remote_namespace }}
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
+          NATIVE_RECEIVER_PATH: ${{ inputs.native_receiver_path || 'baseline' }}
           BEFORE_DEMOTION: ${{ endsWith(inputs.fixture, '-before') }}
           PROMOTION_DURING_JOIN: ${{ inputs.promotion_during_join }}
           MATCHING_XDC_CASSANDRA: ${{ inputs.matching_cassandra || inputs.matching_rf3 }}

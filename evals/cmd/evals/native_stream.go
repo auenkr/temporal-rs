@@ -31,6 +31,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	defaults := os.Getenv("NATIVE_STANDBY") == "true"
+	path := os.Getenv("NATIVE_RECEIVER_PATH")
 	limit := 90 * time.Second
 	if defaults {
 		limit = 7 * time.Minute
@@ -145,8 +146,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}); err != nil {
 		return err
 	}
+	var trace map[string]any
 	if !defaults {
-		trace := map[string]any{
+		trace = map[string]any{
 			"method": history.HistoryService_StreamWorkflowReplicationMessages_FullMethodName,
 			"peer":   address,
 		}
@@ -162,7 +164,12 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			}
 			trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
 		}
-		return streamProof(ctx, "after", active, standby, trace)
+		if err := streamProof(ctx, "after", active, standby, trace); err != nil {
+			return err
+		}
+		if path == "" || path == "baseline" {
+			return nil
+		}
 	}
 	if err := standby.close(); err != nil {
 		return err
@@ -171,18 +178,29 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
 	}
-	if err := standby.start(ctx, 1000); err != nil {
+	successor := os.Getenv("RESTORE_RUST_PEERS")
+	rustTakeover := !defaults && path == "go-rust"
+	goTakeover := !defaults && path == "rust-go"
+	if rustTakeover {
+		successor = "receiver"
+	} else if goTakeover {
+		successor = "go"
+	}
+	if err := standby.startWithPeers(ctx, 1000, successor); err != nil {
 		return err
 	}
+	var restartEpoch, restartNext int64
+	var restored, terminated proto.Message
 	if err := awaitRestore(local, "post-ack restart retained history and source checkpoint", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
 			return fmt.Errorf("post-ack standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)
-		if err != nil || owner <= current || ack < durable {
+		if err != nil || owner <= current || (!defaults && owner <= ackEpoch) || ack < durable {
 			return fmt.Errorf("post-ack epoch=%d next=%d expected at least %d: %v", owner, ack, durable, err)
 		}
+		restartEpoch, restartNext, restored = owner, ack, got
 		fmt.Printf("post-ack epoch=%d next=%d prior=%d\n", owner, ack, durable)
 		return nil
 	}); err != nil {
@@ -195,13 +213,33 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return err
 	}
-	return awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
+	if err := awaitRestore(local, "native post-ack termination replicated exactly once", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
 		if err != nil || len(closed.Events) != 3 || !proto.Equal(closed, got) {
 			return fmt.Errorf("post-ack termination differs: %v", err)
 		}
+		if rustTakeover || goTakeover {
+			owner, ack, err := pollCheckpoint(ctx)
+			if err != nil || owner < restartEpoch || ack <= restartNext {
+				return fmt.Errorf("termination checkpoint epoch=%d next=%d prior=%d: %v", owner, ack, restartNext, err)
+			}
+			trace["closed_epoch"], trace["closed_next"] = owner, ack
+		}
+		terminated = got
 		return nil
-	})
+	}); err != nil || defaults {
+		return err
+	}
+	trace["restart_epoch"], trace["restart_next"] = restartEpoch, restartNext
+	trace["closed_events"] = len(closed.Events)
+	for key, message := range map[string]proto.Message{"restored": restored, "closed": closed, "terminated": terminated} {
+		data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(message)
+		if err != nil {
+			return err
+		}
+		trace[key] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	return streamProof(ctx, "restart", active, standby, trace)
 }
 
 func streamProof(ctx context.Context, phase string, active, standby *restoreCluster, trace map[string]any) error {

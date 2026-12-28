@@ -4,6 +4,12 @@ on:
     branches: [t3/history-native-stream-evidence]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-native-stream-evidence.yml', '.github/workflows/namespace-smoke.yml']
   workflow_dispatch:
+    inputs:
+      receiver_path:
+        description: Receiver at acknowledgment and after restart (baseline stops at acknowledgment)
+        type: choice
+        options: [baseline, go-go, go-rust, rust-go]
+        default: baseline
 permissions:
   contents: read
   actions: read
@@ -14,6 +20,7 @@ jobs:
       fixture: native-stream-evidence
       global_restore: true
       history_case: native_stream
+      native_receiver_path: ${{ inputs.receiver_path || 'baseline' }}
   evidence:
     needs: native
     runs-on: ubuntu-24.04
@@ -25,6 +32,7 @@ jobs:
           persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          NATIVE_RECEIVER_PATH: ${{ inputs.receiver_path || 'baseline' }}
         run: |
           gh run download "$GITHUB_RUN_ID" --pattern 'stream-evidence-*' --dir captures
           python3 evals/scripts/native-stream.py pair
