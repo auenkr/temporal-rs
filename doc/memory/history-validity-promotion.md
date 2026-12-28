@@ -64,3 +64,15 @@ one race per receiver. No service changes were required.
 Both runs observed overlapping pickup RPCs and one execution record increment from 3 to 4. After the race, only the promoted cell's History process was gracefully stopped and replaced. The fixture verified each executable against `/proc/<pid>/exe` and sole ownership of listener 8234. The database, config, Frontend, Matching, Worker and direct client remained in place. Each replacement observed Started attempt 2, returned false for the original reference before replay, and retained byte-identical CHASM rows and the same record version through both reads.
 
 Each replacement accepted the winning request ID with the original timestamp. Both persisted LastAttempt observations matched the winner's exact request ID, worker, start time, reference bytes, attempt and stamps. Loser replay returned FailedPrecondition `invalid transition from Started` with ObsoleteMatchingTaskFailure and no storage change. Final validity remained false. Each job checked six direct validity and six direct pickup calls. As in the same-owner test, winner replay allows a record version change while requiring identical start identity. This covers one graceful same-database process switch per direction following an acknowledged race. It does not cover crashes during commit, lost responses, or redistribution through Matching. No production code changed.
+
+## Combined M2 replacement after pickup race
+
+[Actions 52261506527](https://github.com/auenkr/temporal-rs/actions/runs/52261506527)
+passed at `d46dd7361`. Go → Rust job 161616282761 replaced PID 25035
+with 25222. Rust → Go job 161616283363 replaced PID 26533 with 26760.
+Both confirmed the new executable on listener 8234. The competing-worker
+won both overlapping races, with one record version change from 3 to 4.
+The reference was invalid before and after replay. Each replacement kept
+the original attempt-two start on winner replay and rejected the loser
+without a write. Winner replay checks logical identity independently of
+record version. These were graceful same-database switches after acknowledgment.

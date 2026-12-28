@@ -1,7 +1,7 @@
 name: History swap after promoted pickup race
 on:
   push:
-    branches: [wip/m5-validity-swap, wip/m2-validity-swap]
+    branches: [wip/m5-validity-swap]
 permissions:
   contents: read
   actions: read
