@@ -1,0 +1,15 @@
+name: M2 import formatting recheck
+on:
+  push:
+    branches: [wip/m2-import-overlap-combined]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history --check

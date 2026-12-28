@@ -443,12 +443,18 @@ impl WorkflowApi {
                 let delayed = ns.active_cluster_name() == local
                     && ns.failover_version() > transition.namespace_failover_version
                     && incremental == Some(*local_tip)
-                    && local_tip.namespace_failover_version == transition.namespace_failover_version
-                    && local_tip.transition_count.checked_add(1) == Some(transition.transition_count)
-                    && !ns.replication_config().failover_history.iter().any(|entry| {
-                        entry.failover_version > local_tip.namespace_failover_version
-                            && entry.failover_version < ns.failover_version()
-                    });
+                    && local_tip.namespace_failover_version
+                        == transition.namespace_failover_version
+                    && local_tip.transition_count.checked_add(1)
+                        == Some(transition.transition_count)
+                    && !ns
+                        .replication_config()
+                        .failover_history
+                        .iter()
+                        .any(|entry| {
+                            entry.failover_version > local_tip.namespace_failover_version
+                                && entry.failover_version < ns.failover_version()
+                        });
                 if !(current_owner || delayed)
                     || incremental.is_some_and(|base| check_staleness(history, &base).is_err())
                     || (fork && !replace_fork)
