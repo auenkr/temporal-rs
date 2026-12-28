@@ -1,5 +1,6 @@
 //! Migration orchestration for isolated registries. No cluster activity bindings.
 pub mod classic;
+pub mod handover;
 mod progress;
 pub mod sharded;
 pub mod user_data;
