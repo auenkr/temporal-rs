@@ -403,6 +403,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_eager_takeover" {
 		selected = []scenarios.Scenario{scenarios.HistoryEagerTakeover}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_rejection_effects" {
+		selected = []scenarios.Scenario{scenarios.HistoryRejectionEffects}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_rejection_swap" {
+		selected = []scenarios.Scenario{scenarios.HistoryRejectionSwap}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_delete" {
 		selected = []scenarios.Scenario{scenarios.HistoryDelete}
 	}
@@ -995,6 +1001,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_backoff" || focus == "nexus_overdue" || focus == "nexus_cancel_pending" {
 		dynamicConfig, err = filepath.Abs("config/nexus-backoff.yaml")
+	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "history_rejection_effects" || focus == "history_rejection_swap" {
+		dynamicConfig, err = filepath.Abs("config/nexus-direct.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
 		dynamicConfig, err = filepath.Abs("config/nexus-standalone.yaml")
