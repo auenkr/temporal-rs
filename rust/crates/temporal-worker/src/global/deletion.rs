@@ -1,6 +1,6 @@
 use crate::delete_namespace::{
-    GENERATE_DELETED_NAMESPACE_NAME, RENAME_NAMESPACE, generate_deleted_namespace_name,
-    rename_namespace,
+    GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
+    generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
 };
 use temporal_persistence::manager::MetadataManager;
 use temporal_proto::temporal::api::common::v1::Payloads;
@@ -26,6 +26,17 @@ fn arguments<const COUNT: usize>(
 }
 
 pub(super) fn register(registry: &mut Registry, metadata: MetadataManager) {
+    let mark = metadata.clone();
+    registry.activity(MARK_NAMESPACE_DELETED, move |context, input| {
+        let mark = mark.clone();
+        async move {
+            let [name] = arguments::<1>(context.info.is_local, input)?;
+            mark_namespace_deleted(&mark, &name)
+                .await
+                .map_err(|error| crate::service_error(&error))?;
+            Ok(None)
+        }
+    });
     let lookup = metadata.clone();
     registry.activity(GENERATE_DELETED_NAMESPACE_NAME, move |context, input| {
         let lookup = lookup.clone();
@@ -55,6 +66,9 @@ mod tests {
 
     #[test]
     fn local_only_ordered_strings() {
+        let name = value::single(value::json("previous"));
+        assert!(arguments::<1>(false, Some(name.clone())).is_err());
+        assert_eq!(arguments::<1>(true, Some(name)).unwrap(), ["previous"]);
         let mut input = Payloads {
             payloads: vec![value::json("id"), value::json("previous")],
         };
