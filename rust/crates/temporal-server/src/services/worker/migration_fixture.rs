@@ -22,9 +22,10 @@ impl Activities for Probe {
     ) -> Result<Option<Payloads>, Error> {
         let info = ctx.info;
         let invalid = || Error::application("unexpected migration probe", "Fixture", true);
-        let body: serde_json::Value = value::from_json(value::first(input.as_ref()))
-            .map_err(|_| invalid())?;
-        if info.is_local || info.workflow_type != "catchup"
+        let body: serde_json::Value =
+            value::from_json(value::first(input.as_ref())).map_err(|_| invalid())?;
+        if info.is_local
+            || info.workflow_type != "catchup"
             || info.task_queue != DEFAULT_WORKER_TASK_QUEUE
             || body["Namespace"] != "mock-tenant"
         {
