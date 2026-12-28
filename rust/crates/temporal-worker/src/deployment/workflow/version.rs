@@ -538,13 +538,32 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
 async fn start_parent(ctx: &Context, handle: &Handle) -> Result<(), Error> {
     use temporal_proto::temporal::server::api::deployment::v1::StartWorkerDeploymentRequest;
 
-    let recorded = ctx.side_effect(|| value::single(value::json(&uuid::Uuid::new_v4().to_string())));
+    let recorded =
+        ctx.side_effect(|| value::single(value::json(&uuid::Uuid::new_v4().to_string())));
     let request_id = value::from_json(value::first(Some(&recorded)))
         .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
-    let deployment_name = state(handle).data.version.as_ref().unwrap().deployment_name.clone();
-    let request = StartWorkerDeploymentRequest { deployment_name, request_id };
-    ctx.execute_activity(creation::activity_options(5), "StartWorkerDeploymentWorkflow", [value::message(&request)])
-        .get().await?;
+    let deployment_name = state(handle)
+        .data
+        .version
+        .as_ref()
+        .unwrap()
+        .deployment_name
+        .clone();
+    let request = StartWorkerDeploymentRequest {
+        deployment_name,
+        request_id,
+    };
+    let mut options = creation::activity_options(5);
+    if let Some(policy) = &mut options.retry_policy {
+        policy.maximum_interval = Some(Default::default());
+    }
+    ctx.execute_activity(
+        options,
+        "StartWorkerDeploymentWorkflow",
+        [value::message(&request)],
+    )
+    .get()
+    .await?;
     state(handle).data.started_deployment_workflow = true;
     Ok(())
 }

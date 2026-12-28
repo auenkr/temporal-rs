@@ -29,6 +29,7 @@ jobs:
           mkdir "$DEPLOY_DIR"
           echo "DEPLOY_DIR=$DEPLOY_DIR" >> "$GITHUB_ENV"
           gofmt evals/scripts/deployment-version.go.inc > "$DEPLOY_DIR/deployment-version.go.inc"
+          cmp evals/scripts/deployment-version.go.inc "$DEPLOY_DIR/deployment-version.go.inc"
           cp "$DEPLOY_DIR/deployment-version.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestVersionCommands$' ./service/worker/workerdeployment

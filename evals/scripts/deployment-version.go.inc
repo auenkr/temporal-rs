@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -18,12 +19,11 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
-	deploy "go.temporal.io/server/api/deployment/v1"
-"go.temporal.io/server/common/sdk"
-"github.com/google/uuid"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	deploy "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/sdk"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -94,7 +94,7 @@ const firstRun = "11111111-2222-4333-8444-555555555555"
 
 func TestVersionCommands(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-cases:=[]string{"v0","v1","failed","started","revisioned"}
+	cases := []string{"v0", "v1", "failed", "started", "revisioned"}
 	for _, scenario := range cases {
 		t.Run(scenario, func(t *testing.T) {
 			service := &mockService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
@@ -104,22 +104,26 @@ cases:=[]string{"v0","v1","failed","started","revisioned"}
 			ws.RegisterWorkflowServiceServer(server, service)
 			go server.Serve(listener)
 			defer server.Stop()
-			cli, err := client.Dial(client.Options{DataConverter:sdk.PreferProtoDataConverter,HostPort: listener.Addr().String(), Namespace: queue})
+			cli, err := client.Dial(client.Options{DataConverter: sdk.PreferProtoDataConverter, HostPort: listener.Addr().String(), Namespace: queue})
 			require.NoError(t, err)
 			defer cli.Close()
 			w := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true})
-dc:=sdk.PreferProtoDataConverter
-revision:=InitialVersion
-if scenario=="v1" || scenario=="failed"{revision=AsyncSetCurrentAndRamping}
-if scenario=="revisioned"{revision=VersionDataRevisionNumber}
-version:=func(ctx workflow.Context,args *deploy.WorkerDeploymentVersionWorkflowArgs)error{
-return VersionWorkflow(ctx,func() DeploymentWorkflowVersion{return revision},func()time.Duration{return 5*time.Minute},func()time.Duration{return 3*time.Minute},args)
-}
-params:=&deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName:queue,NamespaceId:"fixture-id",VersionState:&deploy.VersionLocalState{Version:&deploy.WorkerDeploymentVersion{DeploymentName:"demo",BuildId:"build"},StartedDeploymentWorkflow:scenario=="started"}}
-opts:=workflow.RegisterOptions{Name:WorkerDeploymentVersionWorkflowType}
-w.RegisterWorkflowWithOptions(version,opts)
-require.NoError(t,w.Start())
-defer w.Stop()
+			dc := sdk.PreferProtoDataConverter
+			revision := InitialVersion
+			if scenario == "v1" || scenario == "failed" {
+				revision = AsyncSetCurrentAndRamping
+			}
+			if scenario == "revisioned" {
+				revision = VersionDataRevisionNumber
+			}
+			version := func(ctx workflow.Context, args *deploy.WorkerDeploymentVersionWorkflowArgs) error {
+				return VersionWorkflow(ctx, func() DeploymentWorkflowVersion { return revision }, func() time.Duration { return 5 * time.Minute }, func() time.Duration { return 3 * time.Minute }, args)
+			}
+			params := &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName: queue, NamespaceId: "fixture-id", VersionState: &deploy.VersionLocalState{Version: &deploy.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "build"}, StartedDeploymentWorkflow: scenario == "started"}}
+			opts := workflow.RegisterOptions{Name: WorkerDeploymentVersionWorkflowType}
+			w.RegisterWorkflowWithOptions(version, opts)
+			require.NoError(t, w.Start())
+			defer w.Stop()
 			input, err := dc.ToPayloads(params)
 			require.NoError(t, err)
 			typ := &common.WorkflowType{Name: WorkerDeploymentVersionWorkflowType}
@@ -148,81 +152,88 @@ defer w.Stop()
 				completed := completeTask(hist)
 				hist.Events[completed-1].GetWorkflowTaskCompletedEventAttributes().SdkMetadata = reply.SdkMetadata
 				previous = started
-scheduled:=int64(0)
-finished:=false
-var requestID string
-for _,cmd:=range reply.Commands{
-t.Logf("%s %v",key,cmd.CommandType)
-switch cmd.CommandType{
-case enums.COMMAND_TYPE_RECORD_MARKER:
-a:=cmd.GetRecordMarkerCommandAttributes()
-if a.MarkerName=="SideEffect"{
-require.Empty(t,requestID)
-require.NoError(t,dc.FromPayloads(a.Details["data"],&requestID))
-require.NoError(t,uuid.Validate(requestID))
-}
-e:=event(hist,enums.EVENT_TYPE_MARKER_RECORDED)
-e.Attributes=&h.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes:&h.MarkerRecordedEventAttributes{MarkerName:a.MarkerName,Details:a.Details,WorkflowTaskCompletedEventId:completed}}
-case enums.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES:
-a:=cmd.GetUpsertWorkflowSearchAttributesCommandAttributes()
-e:=event(hist,enums.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES)
-e.Attributes=&h.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{UpsertWorkflowSearchAttributesEventAttributes:&h.UpsertWorkflowSearchAttributesEventAttributes{SearchAttributes:a.SearchAttributes,WorkflowTaskCompletedEventId:completed}}
-case enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-a:=cmd.GetScheduleActivityTaskCommandAttributes()
-require.Zero(t,turn);require.Zero(t,scheduled)
-require.Equal(t,"StartWorkerDeploymentWorkflow",a.ActivityType.Name)
-var req deploy.StartWorkerDeploymentRequest
-require.NoError(t,dc.FromPayloads(a.Input,&req))
-require.Equal(t,"demo",req.DeploymentName);require.NotEmpty(t,requestID);require.Equal(t,requestID,req.RequestId)
-e:=event(hist,enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)
-scheduled=e.EventId
-e.Attributes=&h.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes:&h.ActivityTaskScheduledEventAttributes{ActivityId:a.ActivityId,ActivityType:a.ActivityType,TaskQueue:a.TaskQueue,Input:a.Input,StartToCloseTimeout:a.StartToCloseTimeout,RetryPolicy:a.RetryPolicy,WorkflowTaskCompletedEventId:completed}}
-case enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
-require.NotEqual(t,"failed",scenario)
-a:=cmd.GetContinueAsNewWorkflowExecutionCommandAttributes()
-var next deploy.WorkerDeploymentVersionWorkflowArgs
-require.NoError(t,dc.FromPayloads(a.Input,&next))
-require.Equal(t,scenario!="revisioned",next.VersionState.StartedDeploymentWorkflow)
-require.True(t,proto.Equal(params.VersionState.Version,next.VersionState.Version))
-e:=event(hist,enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
-e.Attributes=&h.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{WorkflowExecutionContinuedAsNewEventAttributes:&h.WorkflowExecutionContinuedAsNewEventAttributes{WorkflowType:typ,Input:a.Input,WorkflowTaskCompletedEventId:completed,NewExecutionRunId:uuid.NewString()}}
-finished=true
-case enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION:
-require.Equal(t,"failed",scenario)
-a:=cmd.GetFailWorkflowExecutionCommandAttributes()
-e:=event(hist,enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED)
-e.Attributes=&h.HistoryEvent_WorkflowExecutionFailedEventAttributes{WorkflowExecutionFailedEventAttributes:&h.WorkflowExecutionFailedEventAttributes{Failure:a.Failure,WorkflowTaskCompletedEventId:completed}}
-finished=true
-default:t.Fatalf("unexpected %v",cmd)
-}
-}
-if turn==0{require.Equal(t,scenario!="revisioned"&&scenario!="started",scheduled!=0);require.Equal(t,scheduled!=0,requestID!="")}
-if finished{
-saveFixture(t,scenario+".pb",hist)
-r,err:=worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{DataConverter:dc})
-require.NoError(t,err)
-r.RegisterWorkflowWithOptions(version,opts)
-require.NoError(t,r.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),hist))
-return
-}
-if scheduled!=0{
-e:=event(hist,enums.EVENT_TYPE_ACTIVITY_TASK_STARTED)
-e.Attributes=&h.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes:&h.ActivityTaskStartedEventAttributes{ScheduledEventId:scheduled,Attempt:1}}
-if scenario=="failed"{
-f:=event(hist,enums.EVENT_TYPE_ACTIVITY_TASK_FAILED)
-f.Attributes=&h.HistoryEvent_ActivityTaskFailedEventAttributes{ActivityTaskFailedEventAttributes:&h.ActivityTaskFailedEventAttributes{ScheduledEventId:scheduled,StartedEventId:e.EventId,RetryState:enums.RETRY_STATE_NON_RETRYABLE_FAILURE,Failure:&failure.Failure{Message:"mock limit",FailureInfo:&failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo:&failure.ApplicationFailureInfo{Type:"TooManyDeployments",NonRetryable:true}}}}}
-}else{
-f:=event(hist,enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
-f.Attributes=&h.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes:&h.ActivityTaskCompletedEventAttributes{ScheduledEventId:scheduled,StartedEventId:e.EventId}}
-}
-}else{
-signal,err:=dc.ToPayloads(&deploy.ForceCANVersionSignalArgs{})
-require.NoError(t,err)
-e:=event(hist,enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
-e.Attributes=&h.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes:&h.WorkflowExecutionSignaledEventAttributes{SignalName:ForceCANSignalName,Input:signal}}
-}
-}
-t.Fatal("workflow did not close")
-})
-}
+				scheduled := int64(0)
+				finished := false
+				var requestID string
+				for _, cmd := range reply.Commands {
+					t.Logf("%s %v", key, cmd.CommandType)
+					switch cmd.CommandType {
+					case enums.COMMAND_TYPE_RECORD_MARKER:
+						a := cmd.GetRecordMarkerCommandAttributes()
+						if a.MarkerName == "SideEffect" {
+							require.Empty(t, requestID)
+							require.NoError(t, dc.FromPayloads(a.Details["data"], &requestID))
+							require.NoError(t, uuid.Validate(requestID))
+						}
+						e := event(hist, enums.EVENT_TYPE_MARKER_RECORDED)
+						e.Attributes = &h.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes: &h.MarkerRecordedEventAttributes{MarkerName: a.MarkerName, Details: a.Details, WorkflowTaskCompletedEventId: completed}}
+					case enums.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES:
+						a := cmd.GetUpsertWorkflowSearchAttributesCommandAttributes()
+						e := event(hist, enums.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES)
+						e.Attributes = &h.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{UpsertWorkflowSearchAttributesEventAttributes: &h.UpsertWorkflowSearchAttributesEventAttributes{SearchAttributes: a.SearchAttributes, WorkflowTaskCompletedEventId: completed}}
+					case enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
+						a := cmd.GetScheduleActivityTaskCommandAttributes()
+						require.Zero(t, turn)
+						require.Zero(t, scheduled)
+						require.Equal(t, "StartWorkerDeploymentWorkflow", a.ActivityType.Name)
+						var req deploy.StartWorkerDeploymentRequest
+						require.NoError(t, dc.FromPayloads(a.Input, &req))
+						require.Equal(t, "demo", req.DeploymentName)
+						require.NotEmpty(t, requestID)
+						require.Equal(t, requestID, req.RequestId)
+						e := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED)
+						scheduled = e.EventId
+						e.Attributes = &h.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &h.ActivityTaskScheduledEventAttributes{ActivityId: a.ActivityId, ActivityType: a.ActivityType, TaskQueue: a.TaskQueue, Input: a.Input, StartToCloseTimeout: a.StartToCloseTimeout, RetryPolicy: a.RetryPolicy, WorkflowTaskCompletedEventId: completed}}
+					case enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
+						require.NotEqual(t, "failed", scenario)
+						a := cmd.GetContinueAsNewWorkflowExecutionCommandAttributes()
+						var next deploy.WorkerDeploymentVersionWorkflowArgs
+						require.NoError(t, dc.FromPayloads(a.Input, &next))
+						require.Equal(t, scenario != "revisioned", next.VersionState.StartedDeploymentWorkflow)
+						require.True(t, proto.Equal(params.VersionState.Version, next.VersionState.Version))
+						e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+						e.Attributes = &h.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{WorkflowExecutionContinuedAsNewEventAttributes: &h.WorkflowExecutionContinuedAsNewEventAttributes{WorkflowType: typ, Input: a.Input, WorkflowTaskCompletedEventId: completed, NewExecutionRunId: uuid.NewString()}}
+						finished = true
+					case enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION:
+						require.Equal(t, "failed", scenario)
+						a := cmd.GetFailWorkflowExecutionCommandAttributes()
+						e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED)
+						e.Attributes = &h.HistoryEvent_WorkflowExecutionFailedEventAttributes{WorkflowExecutionFailedEventAttributes: &h.WorkflowExecutionFailedEventAttributes{Failure: a.Failure, WorkflowTaskCompletedEventId: completed}}
+						finished = true
+					default:
+						t.Fatalf("unexpected %v", cmd)
+					}
+				}
+				if turn == 0 {
+					require.Equal(t, scenario != "revisioned" && scenario != "started", scheduled != 0)
+					require.Equal(t, scheduled != 0, requestID != "")
+				}
+				if finished {
+					saveFixture(t, scenario+".pb", hist)
+					r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{DataConverter: dc})
+					require.NoError(t, err)
+					r.RegisterWorkflowWithOptions(version, opts)
+					require.NoError(t, r.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
+					return
+				}
+				if scheduled != 0 {
+					e := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_STARTED)
+					e.Attributes = &h.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes: &h.ActivityTaskStartedEventAttributes{ScheduledEventId: scheduled, Attempt: 1}}
+					if scenario == "failed" {
+						f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_FAILED)
+						f.Attributes = &h.HistoryEvent_ActivityTaskFailedEventAttributes{ActivityTaskFailedEventAttributes: &h.ActivityTaskFailedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId, RetryState: enums.RETRY_STATE_NON_RETRYABLE_FAILURE, Failure: &failure.Failure{Message: "mock limit", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TooManyDeployments", NonRetryable: true}}}}}
+					} else {
+						f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
+						f.Attributes = &h.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: &h.ActivityTaskCompletedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId}}
+					}
+				} else {
+					signal, err := dc.ToPayloads(&deploy.ForceCANVersionSignalArgs{})
+					require.NoError(t, err)
+					e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+					e.Attributes = &h.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &h.WorkflowExecutionSignaledEventAttributes{SignalName: ForceCANSignalName, Input: signal}}
+				}
+			}
+			t.Fatal("workflow did not close")
+		})
+	}
 }
