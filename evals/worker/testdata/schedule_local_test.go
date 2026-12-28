@@ -155,9 +155,9 @@ func TestScheduleLocalAttempts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, actions := int32(1), int64(0)
+			want, actions, backoff := int32(1), int64(0), -time.Nanosecond
 			if mode == "generic" {
-				want, actions = 3, 1
+				want, actions, backoff = 3, 1, 0
 			}
 			// Wait for the marker, not merely the last call to the conflict endpoint.
 			for {
@@ -189,7 +189,7 @@ func TestScheduleLocalAttempts(t *testing.T) {
 					if err := sdk.PreferProtoDataConverter.FromPayloads(m.Details["data"], &data); err != nil {
 						t.Fatal(err)
 					}
-					if data.ActivityType != "StartWorkflow" || data.ActivityID == "" || data.Attempt != want || data.Backoff != 0 ||
+					if data.ActivityType != "StartWorkflow" || data.ActivityID == "" || data.Attempt != want || data.Backoff != backoff ||
 						markerID != 0 || completed == 0 || m.WorkflowTaskCompletedEventId != completed {
 						t.Fatalf("%s unexpected local marker %+v %v", id, data, m)
 					}

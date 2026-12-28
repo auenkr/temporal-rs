@@ -77,6 +77,8 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
             "$PWD/cmd/evals/schedule_local_test.go" "$PWD/worker/testdata/schedule_local_test.go" \
             "$PWD/cmd/evals/schedule_live_test.go" "$PWD/worker/testdata/schedule_live_test.go" > "$RUNNER_TEMP/live.json"
+          sdk_dir=$(go list -mod=mod -m -f '{{.Dir}}' go.temporal.io/sdk)
+          grep -nE "noRetryBackoff|localActivityRetryPolicy|retryBackoff|result.backoff" "$sdk_dir"/internal/internal_{task_handlers,workflow,worker}.go || true
           go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 6m -run '^TestScheduleLocalAttempts$' ./cmd/evals 2>&1 | tee local.log
           test "$(grep -c 'verified .* run=.* calls=' local.log)" = 4
           gofmt -d worker/testdata/schedule_local_test.go
