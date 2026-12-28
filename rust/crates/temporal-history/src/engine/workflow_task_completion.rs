@@ -231,8 +231,10 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
 
         // A worker can keep a task that makes no progress alive only for so long.
-        let is_heartbeat =
-            force && prefix.is_empty() && request.commands.is_empty() && request.messages.is_empty();
+        let is_heartbeat = force
+            && prefix.is_empty()
+            && request.commands.is_empty()
+            && request.messages.is_empty();
         let timed_out = is_heartbeat && {
             let timeout = keys::WORKFLOW_TASK_HEARTBEAT_TIMEOUT
                 .get(&self.dynamic)
