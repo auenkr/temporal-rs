@@ -894,6 +894,7 @@ fn next_run(env: &Env, next: &ContinueAsNew) -> ContinueAsNewWorkflowExecutionCo
             name: or(&next.workflow_type, &info.workflow_type),
         }),
         input: next.input.clone(),
+        header: Some(Default::default()),
         inherit_build_id: task_queue == info.task_queue,
         task_queue: Some(TaskQueue {
             name: task_queue,
