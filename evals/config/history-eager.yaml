@@ -21,6 +21,9 @@ system.enableActivityEagerDispatchCheck:
   - value: true
     constraints:
       namespace: eager-mixed
+  - value: true
+    constraints:
+      namespace: eager-cross-redirect-denied
 frontend.workerVersioningDataAPIs:
   - value: true
     constraints:
@@ -41,3 +44,9 @@ frontend.workerVersioningRuleAPIs:
   - value: true
     constraints:
       namespace: eager-cross-different-assigned
+  - value: true
+    constraints:
+      namespace: eager-cross-redirect
+  - value: true
+    constraints:
+      namespace: eager-cross-redirect-denied

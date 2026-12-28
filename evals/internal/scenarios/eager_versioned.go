@@ -17,9 +17,14 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+const (
+	eagerRedirect = "eager-cross-redirect"
+	eagerDenied   = "eager-cross-redirect-denied"
+)
+
 func VersionedEager() []Scenario {
 	var cases []Scenario
-	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned"} {
+	for _, mode := range []string{"eager-legacy", "eager-assigned", "eager-cross-legacy", "eager-cross-assigned", "eager-cross-different-legacy", "eager-cross-different-assigned", eagerRedirect, eagerDenied} {
 		cases = append(cases, Scenario{Name: mode, Once: true, Run: func(ctx context.Context, env *Env) error {
 			e, err := setupNamespace(ctx, env.Cluster, mode, false)
 			if err != nil {
@@ -59,6 +64,10 @@ func installEagerBuild(ctx context.Context, e *Env, q *tq.TaskQueue, mode string
 		if err := r.verify(ctx, e, mode); err != nil {
 			return err
 		}
+		if (mode == eagerRedirect || mode == eagerDenied) && strings.HasPrefix(q.Name, "destination-") {
+			r.winner = mode
+			return r.installChain(ctx, e)
+		}
 	}
 	return nil
 }
@@ -80,8 +89,14 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 	}
 	if strings.HasPrefix(mode, "eager-cross-") {
 		dest = &tq.TaskQueue{Name: "destination-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
+		if mode == eagerDenied {
+			dest.Name = "destination-denied-" + uuid.NewString()
+		}
 		if err := installEagerBuild(ctx, e, dest, destinationBuild); err != nil {
 			return err
+		}
+		if mode == eagerRedirect || mode == eagerDenied {
+			destinationBuild = "terminal"
 		}
 	}
 	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: q.Name}, mode)
@@ -96,6 +111,9 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 		return err
 	}
 	ids := []string{"default", "compatible"}
+	if mode == eagerDenied {
+		ids = ids[1:]
+	}
 	if strings.HasPrefix(mode, "eager-cross-") && strings.HasSuffix(mode, "-legacy") {
 		if reject {
 			ids = ids[1:]
@@ -149,16 +167,21 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 	if len(inline) != len(ids)-1 || (len(inline) > 0 && inline[0].ActivityId != "compatible") {
 		return fmt.Errorf("%s expected compatible grants only, got %d", mode, len(inline))
 	}
+	if mode == eagerRedirect || mode == eagerDenied {
+		if err := wantStoredTask(ctx, dest.Name); err != nil {
+			return fmt.Errorf("%s awaiting redirected task: %w", mode, err)
+		}
+	}
 	queued, err := svc.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: e.Namespace, TaskQueue: dest, Identity: destinationBuild, WorkerVersionCapabilities: &common.WorkerVersionCapabilities{BuildId: destinationBuild, UseVersioning: true}})
-	if err != nil || queued.GetActivityId() != "default" {
-		return fmt.Errorf("%s default poll id=%q err=%v", mode, queued.GetActivityId(), err)
+	if err != nil || queued.GetActivityId() != ids[0] {
+		return fmt.Errorf("%s expected %s poll id=%q err=%v", mode, ids[0], queued.GetActivityId(), err)
 	}
 	for _, a := range append(inline, queued) {
 		if err := e.isFirstDelivery(run, a.WorkflowExecution, a.Attempt); err != nil {
 			return err
 		}
 		worker := mode
-		if a.ActivityId == "default" {
+		if a.ActivityId == "default" || mode == eagerDenied {
 			worker = destinationBuild
 		}
 		if _, err := svc.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
@@ -172,7 +195,12 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 			return err
 		}
 	}
-	last, err := svc.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: q, Identity: mode, WorkerVersionCapabilities: caps})
+	// A redirected dependent activity moves the workflow assignment with it.
+	if mode == eagerDenied {
+		caps = &common.WorkerVersionCapabilities{BuildId: destinationBuild, UseVersioning: true}
+		stamp = &common.WorkerVersionStamp{BuildId: destinationBuild, UseVersioning: true}
+	}
+	last, err := svc.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: q, Identity: caps.BuildId, WorkerVersionCapabilities: caps})
 	if err != nil {
 		return err
 	}
@@ -182,7 +210,7 @@ func versionedEager(ctx context.Context, e *Env, mode string, reject bool) error
 	finish := &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}
 	if _, err := svc.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-		Namespace: e.Namespace, Identity: mode, TaskToken: last.TaskToken, WorkerVersionStamp: stamp, Commands: []*command.Command{finish},
+		Namespace: e.Namespace, Identity: caps.BuildId, TaskToken: last.TaskToken, WorkerVersionStamp: stamp, Commands: []*command.Command{finish},
 	}); err != nil {
 		return err
 	}
@@ -210,12 +238,21 @@ func verifyEagerDestination(ctx context.Context, e *Env, run client.WorkflowRun,
 				return fmt.Errorf("unexpected schedule %s on %s", a.ActivityId, a.TaskQueue.GetName())
 			}
 			workers[event.EventId] = target
-			if a.ActivityId == "compatible" {
+			if a.ActivityId == "compatible" && source != eagerDenied {
 				workers[event.EventId] = source
 			}
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 			worker := workers[a.ScheduledEventId]
+			if source == eagerRedirect || source == eagerDenied {
+				var counter int64
+				if source == eagerDenied {
+					counter = 1
+				}
+				if a.GetBuildIdRedirectCounter() != counter || a.GetWorkerVersion().GetBuildId() != worker {
+					return fmt.Errorf("%s start build=%q redirect=%d", source, a.GetWorkerVersion().GetBuildId(), a.GetBuildIdRedirectCounter())
+				}
+			}
 			if worker == "" || a.Identity != worker || a.Attempt != 1 || starts[a.ScheduledEventId] != 0 {
 				return fmt.Errorf("schedule %d expected worker %q, got %q attempt %d", a.ScheduledEventId, worker, a.Identity, a.Attempt)
 			}

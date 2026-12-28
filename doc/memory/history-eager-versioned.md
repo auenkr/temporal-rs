@@ -61,3 +61,19 @@ The expanded M2 checker keeps the mixed, paused and same-task cancellation
 cases. The 18 scenarios now expect 13 inline grants, 13 Matching starts,
 two pre-start cancellations, 26 completions and two separate legacy
 rejections per owner. Run 52183666525 verified the 15 source scenarios.
+
+## Two-hop assignment redirects and eager fallback
+
+On `wip/m5-eager-redirect`, targeted `history_eager_peers` run `52185882475` passed at `0002d1c1ea9b4385a14d487a603a1174d96d73a5` (job `161373963656`, artifact `18007267679`). The comparison used pinned Go `6f1263af4e13f70502187053004d4680d582e043` and changed only History to Rust in the candidate cluster. All 17 scenarios passed once per side with 11 inline grants, 13 Matching starts, 24 completions and two legacy cross-queue rejections each. No production change was needed.
+
+Only the destination queue redirects the assigned source build through `bridge` to `terminal`. Both implementations recorded the same schedule → start → completion links and attempt-one worker identities.
+
+- `eager-cross-redirect` kept the compatible activity inline on the source worker (6 → 7 → 8). The independent default activity went through Matching to `terminal` (5 → 10 → 11). The next workflow task kept the source build.
+- `eager-cross-redirect-denied` enabled the grant check and forced a single denial in the Matching fixture. The compatible activity reached `terminal` through Matching (5 → 6 → 7). Its persisted redirect counter was one for the two-hop route. The next workflow task used `terminal` on the original workflow queue.
+
+Both fallback paths required one stored task before polling, the original assigned build in the start request's redirect information and the terminal worker and build on completion. The controlled denial exercises fallback after a negative grant decision. It does not establish that a redirect alone causes denial.
+
+With the mixed, paused and cancellation controls retained, M2 now expects
+20 scenarios per owner, 14 inline grants, 15 Matching starts, two pre-start
+cancellations, 29 completions and two legacy rejections. These are expected
+counts for the combined checker. The source run covered 17 scenarios.

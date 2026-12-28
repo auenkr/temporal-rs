@@ -19,6 +19,9 @@ expected.update({cross[0]: 1, cross[1]: 2})
 different = ["eager-cross-different-legacy", "eager-cross-different-assigned"]
 cross.extend(different)
 expected.update({different[0]: 1, different[1]: 2})
+redirect = ["eager-cross-redirect", "eager-cross-redirect-denied"]
+cross.extend(redirect)
+expected.update({redirect[0]: 2, redirect[1]: 1})
 fallbacks = Counter(controls + ["eager-mixed"] + versioned + cross)
 prefix = '/temporal.server.api.historyservice.v1.HistoryService/'
 
@@ -43,6 +46,7 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     requests, grants, starts, completions = [], [], [], []
     canceled_runs = []
     destinations, polls, rejected = {}, {}, {}
+    followups = {}
     for line in (folder / 'calls.jsonl').read_text().splitlines():
         row = json.loads(line)
         name = row['scenario']
@@ -70,12 +74,19 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
                 canceled_runs.append(row["run"])
             if name in versioned + cross and scheduled:
                 assert row["versioned"] and row["build"] == name, row
-                assert [(a["id"], a["compatible"]) for a in scheduled] == [("default", False), ("compatible", True)][:expected[name]], row
+                wanted = [("default", False), ("compatible", True)][:expected[name]]
+                if name == redirect[1]:
+                    wanted = [("compatible", True)]
+                assert [(a["id"], a["compatible"]) for a in scheduled] == wanted, row
                 assert [a["id"] for a in row["grants"] or []] == (["compatible"] if expected[name] == 2 else []), row
                 if name in cross:
                     queue, = {a["queue"] for a in scheduled}
                     assert queue.startswith("destination-"), row
                     destinations[row["run"]] = queue
+            if name in redirect and not scheduled:
+                assert row['versioned'] and row['build'] == ('terminal' if name == redirect[1] else name), row
+                assert name not in followups, row
+                followups[name] = row['run']
             for item in scheduled:
                 assert item['eager'] == (name != 'eager-optout'), row
                 requests.append((name, row['run'], item['id']))
@@ -85,18 +96,24 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
         elif method == 'RecordActivityTaskStarted':
             starts.append(delivery(name, row))
             if name in cross:
-                assert row["id"] == "default", row
+                assert row["id"] == ("compatible" if name == redirect[1] else "default"), row
                 polls[row["run"]] = row["queue"]
+                if name in redirect:
+                    assert row['worker'] == row['pollBuild'] == 'terminal' and row['redirectFrom'] == name, row
                 if name in different:
                     assert row["worker"] == "destination-" + name, row
                     assert row["pollBuild"] == ("" if name == different[0] else row["worker"]), row
         else:
+            if name in redirect:
+                worker = name if name == redirect[0] and row['id'] == 'compatible' else 'terminal'
+                assert row['worker'] == row['build'] == worker, row
             if name in different:
                 worker = name if row["id"] == "compatible" else "destination-" + name
                 assert row["worker"] == row["build"] == worker, row
             completions.append(delivery(name, row))
     assert set(rejected) == {cross[0], different[0]} and set(rejected.values()).isdisjoint(destinations), rejected
     assert len(destinations) == len(cross) and destinations == polls, (destinations, polls)
+    assert set(followups) == set(redirect) and all(run_id in polls for run_id in followups.values()), followups
     print(side, 'requests', requests, 'returned', grants, 'matching', starts, 'completed', completions)
     assert Counter(key[0] for key in requests) == expected and len(set(requests)) == sum(expected.values())
     # Both runs cancel schedule 5 in the scheduling task. Only the second has a survivor.
@@ -112,4 +129,5 @@ for label, side in [('baseline', 'go'), ('rust_history', 'rust')]:
     logs = ''.join(path.read_text() for path in (results / (label + '-logs')).glob('*matching-go.log'))
     for mode in ('mixed', 'denied', 'malformed', 'error'):
         assert logs.count(f'eager grant control {mode} eager-{mode}-') == 1, mode
-    print(side, "verified thirteen inline grants, thirteen fallback starts, two pre-start cancellations, twenty-six completions and two legacy cross-queue rejections")
+    assert logs.count('eager grant control denied destination-denied-') == 1
+    print(side, "verified fourteen inline grants, fifteen fallback starts, two pre-start cancellations, twenty-nine completions and two legacy cross-queue rejections")
