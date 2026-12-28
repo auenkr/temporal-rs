@@ -41,3 +41,13 @@ the comparison.
 Each pair member produced one successful attempt-two start and one FailedPrecondition `invalid transition from Started` with ObsoleteMatchingTaskFailure. The single version increment is measured before replay. Winner replay returned the original start time. Stored LastAttempt matched the winner's request ID, identity, time, component bytes, attempt 2 and both stamps 2 before and after replay. Loser replay returned the same typed rejection without changing CHASM rows or record version. The reference then validated false. Each job made five validity calls and six direct pickup calls including the former-owner and held probes. No production changes were needed for this extension.
 
 This checks one overlapping client pair per implementation over a shared gRPC connection. It does not measure server critical-section timing, repeated stress, or automatic Matching redispatch.
+
+## Combined M2 pickup race
+
+[Actions 52254523332](https://github.com/auenkr/temporal-rs/actions/runs/52254523332)
+passed at `455040d7d` on Go job 161593357442 and Rust job 161593357838.
+Both logged overlapping client calls, one persisted start (record version
+3 → 4), successful attempt-two replay, typed rejection of the loser and its
+replay, and final validity false. The promoted-worker won in both jobs.
+Either identity is legal. This extends the earlier sequential checks with
+one race per receiver. No service changes were required.
