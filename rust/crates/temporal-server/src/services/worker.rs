@@ -184,7 +184,7 @@ async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
     };
     let global = schedule_invariants::bind(shared, global).await?;
     let global = build_id_scan::bind(shared, global).await?;
-    let global = executions_scan::bind(shared, global).await?;
+    let global = executions_scan::bind(shared, global)?;
     let hostname = format!("rust-global-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(global))
 }
