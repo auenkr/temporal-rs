@@ -44,6 +44,9 @@ on:
       timeout_cancel:
         type: boolean
         default: false
+      timeout_roundtrip:
+        type: boolean
+        default: false
       timeout_retries:
         type: boolean
         default: false
@@ -102,6 +105,7 @@ jobs:
       WORKER_RETRYABLE: ${{ inputs.retryable }}
       WORKER_DELAY: ${{ inputs.worker_delay }}
       WORKER_BUDGET: ${{ inputs.worker_budget }}
+      TIMEOUT_ROUNDTRIP: ${{ inputs.timeout_roundtrip }}
       TIMEOUT_BUDGET: ${{ inputs.timeout_budget }}
       TIMEOUT_CANCEL: ${{ inputs.timeout_cancel }}
       RESULTS: ${{ github.workspace }}/results
@@ -245,7 +249,13 @@ jobs:
             fi
           fi
           test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$from->$to persisted=unchanged deadline=preserved" results/retry.trace)" = 1
-          test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+          if test "$TIMEOUT_ROUNDTRIP" = true; then
+            test "$(grep -Fxc "timeout-takeover=$TIMEOUT_KIND owner=$to->$from persisted=unchanged deadline=preserved" results/retry.trace)" = 1
+            test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 2
+            test "$(grep -Fxc "timeout-roundtrip=$TIMEOUT_KIND owner=$from->$to->$from checkpoint=preserved" results/retry.trace)" = 1
+          else
+            test "$(grep -c '^timeout-takeover=' results/retry.trace)" = 1
+          fi
       - if: inputs.timeout_takeover && inputs.schedule_to_start
         run: |
           from=$RESTORE_RUST_PEERS
