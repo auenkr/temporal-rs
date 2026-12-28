@@ -51,3 +51,7 @@ Go rebuilt from transition zero and verified counts 2, 3 and 4. Rust replayed fo
 | Start, heartbeat slots, termination | 1048606, 1048608, 1048610, 1048614 | 1048604, 1048606, 1048608, 1048610 |
 
 Rust read Go's queue and regenerated four count 4 terminal snapshots. Go read Rust's queue and sent a mutation from count zero followed by verification of 2, 3 and 4. Each matched its own restart control. Both reached exclusive 2097152 without stale base reuse. Exactly one repair from version 2 count 1 occurred through original-token completion. The loser retained the exact heartbeat and termination at record 3 across downtime and replay. The winner's pointer including xmin and rows stayed unchanged until completion. No production fix was needed. This pair covers one source replacement with a live Rust receiver and surviving PostgreSQL. It does not exercise a fixed Go receiver or concurrent crashes.
+
+### Integrated source swaps
+
+[Actions 52329218280](https://github.com/auenkr/temporal-rs/actions/runs/52329218280) passed at c1181bedf. Go→Rust job 161843626178 kept Rust receiver PID 6430 and regenerated four terminal snapshots on stream 7. Rust→Go job 161843626581 kept Rust receiver PID 7411 and rebuilt from zero on stream 12. Both reached exclusive 2097152 with one repair through original-token completion. The manual workflow selects the expected replay format by replacement implementation. These results cover a single sender replacement with a continuous Rust receiver and intact PostgreSQL.

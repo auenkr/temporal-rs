@@ -1,8 +1,5 @@
 name: History source language swap with live Rust receiver
 on:
-  push:
-    paths:
-      - .github/workflows/history-displaced-source-swap.yml
   workflow_dispatch:
 permissions:
   contents: read
