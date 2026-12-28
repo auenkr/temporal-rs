@@ -15,3 +15,13 @@ On `666fac346`, Git merged `b308423c2` and `9566494f4` in both orders to the sam
 - **Trigger scope.** Both evidence workflows have branch-restricted push triggers. Neither file was present on main `b11f702fd`. Do not assume a normal integration push will run them. Confirm dispatch availability and retain the existing evidence refs. No producer or checker runs were launched for this source audit.
 
 M7 confirmed the baseline pick stands. Later post-ack `0b9d388a9`, Rust takeover `7e02439f6` and reverse `05117a842` extend shared stream paths. Preserve namespace native exports and workflow push filters when adding them. The later receiver selector uses `github.ref_name` and defaults to Go→Go. An arbitrary integration ref cannot establish mixed takeover. Validator `ee011e2ea` covers only the original frozen capture.
+
+## Eager composition on retry-twenty
+
+Combining the P0 tree above with `417b84cc3` followed by `4d2342d0d` from `666fac346` yields tree `652bc6461f82c3902fd1aa80ae37af37090a1065` in either merge order. Git checked 42 paths with no whitespace errors. All 23 P0 blobs remain identical. The six eager runtime paths and 13 evaluation paths are disjoint from them. No conflict repair is needed.
+
+- `evals.yml` adds six choices. `history_eager_mixed_matrix` expands only to `history_eager_mixed_swap`, `history_eager_mixed_partial` and `history_eager_matching_first`. Retain the separate `history_eager_both_inline` and `history_eager_peers` comparisons. The matrix and both-inline cover 11 and four lanes respectively. Eager selectors force tracing and one iteration. They share the default Evals concurrency group with strict producers.
+- `main.go` uses per-label trace directories for the four mixed recovery fixtures. The eager hooks in `history-peers.py` are scenario-specific. `production-matrix.sh` exits through dedicated eager checks. Strict PEERS still requires `all` with History tracing. Leave tracing off for HANDOFF and SYNC to reach their own checks. Reassess actual Matching starts against persisted event IDs after enabling inline dispatch. Do not enforce the frozen Rust six-start route or carry forward old unmatched counts.
+- Keep `history-record-child.yml` calling `history-delete.yml` with `history_record_child` separately. The normal HANDOFF path preserves its recorder and passes nil for the race. The separate scenario enters `recordChildCloseRace` and the fixture dispatches the race before the retry branch. No eager selector replaces this path.
+
+This is a source comparison only. Prior eager results and frozen strict counts remain revision-specific. No jobs were started.
