@@ -51,8 +51,49 @@ fn decode_state(token: &ImportToken, key: &WorkflowKey) -> Result<WorkflowMutabl
     let histories = info.version_histories.as_ref().ok_or_else(invalid_token)?;
     let current = version_history::current(histories)?;
     let branch = parse_history_branch(&current.branch_token)?;
-    if (!token.exists && (histories.histories.len() != 1 || !branch.ancestors.is_empty()))
-        || branch.tree_id != key.run_id
+    if !token.exists {
+        let staged = histories.histories.as_slice();
+        let current_index = histories.current_version_history_index as usize;
+        if staged.len() > 3 || current_index != staged.len() - 1 {
+            return Err(invalid_token());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for (position, child) in staged.iter().enumerate() {
+            let physical = parse_history_branch(&child.branch_token)?;
+            if physical.tree_id != key.run_id || !ids.insert(physical.branch_id.clone()) {
+                return Err(invalid_token());
+            }
+            if position == 0 {
+                if !physical.ancestors.is_empty() {
+                    return Err(invalid_token());
+                }
+                continue;
+            }
+            let previous = &staged[..position];
+            let (ancestor, index) = version_history::find_lca_item_and_index(
+                previous.iter().map(|entry| entry.items.as_slice()),
+                &child.items,
+            )
+            .map_err(|_| invalid_token())?;
+            let local = &staged[index as usize];
+            let parent = parse_history_branch(&local.branch_token)?;
+            let (range, prefix) = physical.ancestors.split_last().ok_or_else(invalid_token)?;
+            let begin = prefix.last().map_or(1, |prior| prior.end_node_id);
+            if parent.ancestors.as_slice() != prefix
+                || range.branch_id != parent.branch_id
+                || range.begin_node_id != begin
+                || ancestor.event_id < begin
+                || ancestor.event_id >= version_history::last_item(local)?.event_id
+                || ancestor.event_id >= version_history::last_item(child)?.event_id
+                || range.end_node_id != ancestor.event_id + 1
+                || version_history::copy_until_lca(local, &ancestor)?.items
+                    != version_history::copy_until_lca(child, &ancestor)?.items
+            {
+                return Err(invalid_token());
+            }
+        }
+    }
+    if branch.tree_id != key.run_id
         || version_history::last_item(current)?.event_id != row.next_event_id - 1
     {
         return Err(invalid_token());
@@ -556,7 +597,14 @@ impl WorkflowApi {
             {
                 return Err(Error::NotPorted("incompatible import prefix"));
             }
-            if request.token.is_empty() {
+            let staged_fork = !token.exists
+                && histories.histories.len() <= 2
+                && parse_history_branch(&local.branch_token)?
+                    .ancestors
+                    .last()
+                    .is_none_or(|range| ancestor.event_id >= range.end_node_id)
+                && ancestor.event_id < version_history::last_item(local)?.event_id;
+            if request.token.is_empty() || staged_fork {
                 state = self.rebuild_fork(&state, local, ancestor).await?;
             } else if index != histories.current_version_history_index
                 || state.next_event_id() != first.event_id

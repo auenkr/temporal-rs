@@ -65,6 +65,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: rust
@@ -79,6 +80,14 @@ jobs:
           source="$PWD/history-import/testdata/import_test.go"
           target="$PWD/cmd/evals/import_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          SIBLING_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/sibling" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/sibling.log"
+          test "$(grep -Fc 'sibling cold middle=' "$RUNNER_TEMP/sibling.log")" = 1
+          NESTED_IMPORT=true DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/nested" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/nested.log"
+          grep -F -- "nested cold" "$RUNNER_TEMP/nested.log"
+          DIVERGENT_IMPORT=true MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/divergent" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/divergent.log"
+          grep -F -- "divergent cold" "$RUNNER_TEMP/divergent.log"
+          MIXED_IMPORT=true INTERRUPTED_IMPORT=true RESULTS="$RESULTS/mixed" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/mixed.log"
+          grep -F -- "mixed cold versions" "$RUNNER_TEMP/mixed.log"
           TRANSFER_IMPORT=true RESULTS="$RESULTS/transfer" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/transfer.log"
           grep -F -- "both retries outstanding on survivor" "$RUNNER_TEMP/transfer.log"
           MULTI_IMPORT=true RESULTS="$RESULTS/multi" go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout 10m -v -run '^TestHistoryImport$' ./cmd/evals | tee "$RUNNER_TEMP/multi.log"

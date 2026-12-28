@@ -891,3 +891,30 @@ record version 2, next ID 6, write versions 1 and unchanged hashes across
 commit replay. This new sequence orders the calls by waiting for rejection
 before restart. It covers a single-version PostgreSQL branch and makes no
 claim about simultaneously executing two requests in reverse order.
+
+### Mixed versions on a staged continuation
+
+[Actions 52137205929](https://github.com/auenkr/temporal-rs/actions/runs/52137205929)
+at `9c62396836a86d5d40bcf6aaf7b98822784463c8` passed Go→Go 161217502195,
+Go→Rust 161217501816, Rust→Go 161217502075 and Rust→Rust 161217502027.
+Each job ran the new mixed fixture and the existing suite on disposable
+PostgreSQL with Go peers pinned at `6f1263af4e13f70502187053004d4680d582e043`.
+
+After staging through event 3 at version 1 and restarting History, use the
+continuation from a duplicate of node 3. Advertise versions 1 through event
+3 and 11 through event 5. In a single RPC, mixing version 1 and 11 across
+blobs (3,4), (3,5) or (4,5), or inside one blob (4,5), returns InvalidArgument
+`event version mismatch` without details. This takes precedence over the
+cross-blob gap in (3,5). Within one blob, repeating ID 4 while changing its
+version returns InvalidArgument `event ID mismatch` without details. Every
+rejection preserved the ordered SQL digest of nodes 1 and 3 and left zero
+execution and current rows.
+
+The same token accepted events 4 and 5 together at version 11. Restarting
+on the original owner and replaying returned EventsApplied=false with next
+ID 6. Commit and another restart exposed exactly the four expected blobs at
+nodes 1,3,4,5 and version endpoints (3,1),(5,11). SQL showed one execution,
+four physical nodes, next ID 6 and write version 11 in both execution tables.
+No Rust change was needed. Version 11 is synthesized from the source suffix.
+This tests sequential takeover on one branch, leaving actual namespace
+failover, competing writers and divergent continuations outside the fixture.

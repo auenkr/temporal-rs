@@ -113,8 +113,8 @@ func TestHistoryImport(t *testing.T) {
 		return historyservice.NewHistoryServiceClient(conn)
 	}
 	host := connect(first)
-	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
-		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, MaximumPageSize: 100}}
+	readThrough := func(execution *commonpb.WorkflowExecution, end, version int64) *adminservice.GetWorkflowExecutionRawHistoryResponse {
+		query := &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: execution, StartEventId: 1, EndEventId: end, EndEventVersion: version, MaximumPageSize: 100}}
 		result, err := host.GetWorkflowExecutionRawHistory(ctx, query)
 		check(err)
 		for len(result.Response.NextPageToken) != 0 {
@@ -126,6 +126,9 @@ func TestHistoryImport(t *testing.T) {
 			result.Response.NextPageToken = page.Response.NextPageToken
 		}
 		return result.Response
+	}
+	read := func(execution *commonpb.WorkflowExecution) *adminservice.GetWorkflowExecutionRawHistoryResponse {
+		return readThrough(execution, 0, 0)
 	}
 	raw := read(source)
 	if !interrupted && len(raw.HistoryBatches) != 2 {
@@ -231,7 +234,7 @@ func TestHistoryImport(t *testing.T) {
 			}
 			host = connect(side)
 		}
-		acceptStage := func(lo, hi int, applied bool, next int64, rows string, resp *historyservice.ImportWorkflowExecutionResponse) {
+		acceptStage := func(lo, hi int, applied bool, next int64, rows string, resp *historyservice.ImportWorkflowExecutionResponse) *historyspb.VersionHistories {
 			t.Helper()
 			var token struct {
 				MutableStateRow []byte
@@ -248,13 +251,14 @@ func TestHistoryImport(t *testing.T) {
 			verify(rows)
 			t.Logf("stage [%d,%d) applied=%t next=%d execution|nodes=%s", lo, hi, applied, next, rows)
 			request.Token = resp.Token
+			return state.ExecutionInfo.VersionHistories
 		}
-		stage := func(lo, hi int, applied bool, next int64, rows string) {
+		stage := func(lo, hi int, applied bool, next int64, rows string) *historyspb.VersionHistories {
 			t.Helper()
 			request.HistoryBatches = raw.HistoryBatches[lo:hi]
 			resp, err := host.ImportWorkflowExecution(ctx, request)
 			check(err)
-			acceptStage(lo, hi, applied, next, rows, resp)
+			return acceptStage(lo, hi, applied, next, rows, resp)
 		}
 		stage(0, 2, true, 4, "0|2")
 		if concurrent || handlerCrash || lost {
@@ -733,6 +737,179 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			t.Fatal("gap changed staged history")
 		}
 		t.Logf("overlap and rejected batches preserved %s", before)
+		if os.Getenv("MIXED_IMPORT") == "true" {
+			request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 5, Version: 11}}}
+			blob := func(events ...*historypb.HistoryEvent) *commonpb.DataBlob {
+				data, err := proto.Marshal(&historypb.History{Events: events})
+				check(err)
+				return &commonpb.DataBlob{EncodingType: four.EncodingType, Data: data}
+			}
+			var suffix []*historypb.HistoryEvent
+			for i := 2; i < 4; i++ {
+				batch := &historypb.History{}
+				check(proto.Unmarshal(raw.HistoryBatches[i].Data, batch))
+				if len(batch.Events) != 1 || batch.Events[0].Version != 1 {
+					t.Fatalf("unexpected suffix %v", batch)
+				}
+				batch.Events[0].Version = 11
+				suffix = append(suffix, batch.Events[0])
+				raw.HistoryBatches[i] = blob(batch.Events[0])
+			}
+			const mismatch = "event version mismatch"
+			reject(codes.InvalidArgument, mismatch, three, raw.HistoryBatches[2])
+			reject(codes.InvalidArgument, mismatch, three, raw.HistoryBatches[3])
+			reject(codes.InvalidArgument, mismatch, four, raw.HistoryBatches[3])
+			old := &historypb.History{}
+			check(proto.Unmarshal(four.Data, old))
+			reject(codes.InvalidArgument, mismatch, blob(old.Events[0], suffix[1]))
+			reject(codes.InvalidArgument, "event ID mismatch", blob(old.Events[0], suffix[0]))
+			t.Logf("mixed rejections preserved %s", before)
+			divergent := os.Getenv("DIVERGENT_IMPORT") == "true"
+			nodes := "4"
+			if divergent {
+				request.VersionHistory = raw.VersionHistory
+				replacement := raw.HistoryBatches[2]
+				raw.HistoryBatches[2] = four
+				stage(2, 3, true, 5, "0|3")
+				raw.HistoryBatches[2] = replacement
+				request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 5, Version: 11}}}
+				crash(first)
+				first, second = second, first
+				nodes = "5"
+			}
+			histories := stage(2, 4, true, 6, "0|"+nodes)
+			if divergent {
+				t.Logf("divergent staged %v", histories)
+				if histories.CurrentVersionHistoryIndex != 1 || len(histories.Histories) != 2 || len(histories.Histories[0].Items) != 1 || !proto.Equal(histories.Histories[0].Items[0], &historyspb.VersionHistoryItem{EventId: 4, Version: 1}) {
+					t.Fatal("wrong fork selection")
+				}
+			}
+			crash(first)
+			replayed := stage(2, 4, false, 6, "0|"+nodes)
+			if divergent && !proto.Equal(histories, replayed) {
+				t.Fatalf("fork changed on replay %v", replayed)
+			}
+			nested := os.Getenv("NESTED_IMPORT") == "true"
+			sibling := os.Getenv("SIBLING_IMPORT") == "true"
+			previousSignal := raw.HistoryBatches[2]
+			previousClose := raw.HistoryBatches[3]
+			if nested || sibling {
+				lo := 3
+				request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 4, Version: 11}, {EventId: 5, Version: 21}}}
+				nodes = "6"
+				if sibling {
+					lo, nodes = 2, "7"
+					request.VersionHistory = &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}, {EventId: 5, Version: 21}}}
+				}
+				for index := lo; index < 4; index++ {
+					batch := &historypb.History{}
+					check(proto.Unmarshal(raw.HistoryBatches[index].Data, batch))
+					batch.Events[0].Version = 21
+					data, err := proto.Marshal(batch)
+					check(err)
+					raw.HistoryBatches[index] = &commonpb.DataBlob{EncodingType: previousClose.EncodingType, Data: data}
+				}
+				histories = stage(lo, 4, true, 6, "0|"+nodes)
+				if histories.CurrentVersionHistoryIndex != 2 || len(histories.Histories) != 3 || !proto.Equal(histories.Histories[0], replayed.Histories[0]) || !proto.Equal(histories.Histories[1], replayed.Histories[1]) {
+					t.Fatalf("unexpected second fork %v", histories)
+				}
+				if sibling {
+					ids := make(map[string]bool)
+					var rootID string
+					for index, history := range histories.Histories {
+						branch := &persistencepb.HistoryBranch{}
+						check(proto.Unmarshal(history.BranchToken, branch))
+						if branch.TreeId != target.RunId || branch.BranchId == "" || ids[branch.BranchId] {
+							t.Fatalf("invalid sibling branch %v", branch)
+						}
+						if index == 0 {
+							rootID = branch.BranchId
+							if len(branch.Ancestors) != 0 {
+								t.Fatalf("unexpected root ancestry %v", branch)
+							}
+						} else if len(branch.Ancestors) != 1 || branch.Ancestors[0].BranchId != rootID || branch.Ancestors[0].BeginNodeId != 1 || branch.Ancestors[0].EndNodeId != 4 {
+							t.Fatalf("wrong sibling range %v", branch)
+						}
+						ids[branch.BranchId] = true
+					}
+				}
+				t.Logf("second fork staged %v", histories)
+				crash(second)
+				first, second = second, first
+				if replay := stage(lo, 4, false, 6, "0|"+nodes); !proto.Equal(histories, replay) {
+					t.Fatalf("second fork changed on replay %v", replay)
+				}
+			}
+			request.HistoryBatches = nil
+			commit, err := host.ImportWorkflowExecution(ctx, request)
+			check(err)
+			if commit.EventsApplied || len(commit.Token) != 0 {
+				t.Fatalf("invalid commit %v", commit)
+			}
+			verify("1|" + nodes)
+			crash(second)
+			got := read(target)
+			if len(got.HistoryBatches) != 4 || fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" {
+				t.Fatalf("cold nodes %v", got.HistoryNodeIds)
+			}
+			for i, batch := range got.HistoryBatches {
+				if !proto.Equal(batch, raw.HistoryBatches[i]) {
+					t.Fatalf("cold batch %d changed", i)
+				}
+			}
+			verify("1|" + nodes)
+			if divergent {
+				old, err := host.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{NamespaceId: ns, Execution: target, StartEventId: 1, EndEventId: 4, EndEventVersion: 1, MaximumPageSize: 100}})
+				check(err)
+				if !proto.Equal(got.VersionHistory, histories.Histories[histories.CurrentVersionHistoryIndex]) || !proto.Equal(old.Response.VersionHistory, histories.Histories[0]) || len(old.Response.HistoryBatches) != 3 || !proto.Equal(old.Response.HistoryBatches[2], four) {
+					t.Fatalf("wrong cold branches current=%v old=%v", got.VersionHistory, old.Response)
+				}
+				if nested || sibling {
+					middle := readThrough(target, 5, 11)
+					if !proto.Equal(middle.VersionHistory, histories.Histories[1]) || fmt.Sprint(middle.HistoryNodeIds) != "[1 3 4 5]" || len(middle.HistoryBatches) != 4 || !proto.Equal(middle.HistoryBatches[3], previousClose) || fmt.Sprint(old.Response.HistoryNodeIds) != "[1 3 4]" {
+						t.Fatalf("wrong nested branches %v %v", middle, old.Response)
+					}
+					for i := 0; i < 2; i++ {
+						if !proto.Equal(middle.HistoryBatches[i], raw.HistoryBatches[i]) || !proto.Equal(old.Response.HistoryBatches[i], raw.HistoryBatches[i]) {
+							t.Fatalf("wrong ancestor batch %d", i)
+						}
+					}
+					if !proto.Equal(middle.HistoryBatches[2], previousSignal) {
+						t.Fatal("wrong v11 signal")
+					}
+					if sibling {
+						t.Logf("sibling cold middle=%v", middle.VersionHistory.Items)
+					} else {
+						t.Logf("nested cold middle=%v", middle.VersionHistory.Items)
+					}
+				}
+				t.Logf("divergent cold current=%v old=%v", got.VersionHistory.Items, old.Response.VersionHistory.Items)
+			}
+			items := got.GetVersionHistory().GetItems()
+			if len(items) != len(request.VersionHistory.Items) {
+				t.Fatalf("unexpected cold versions %v", items)
+			}
+			for i, item := range items {
+				if !proto.Equal(item, request.VersionHistory.Items[i]) {
+					t.Fatalf("unexpected cold version %v", item)
+				}
+			}
+			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
+			cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+			cmd.Stdin = strings.NewReader(`SELECT e.next_event_id,e.last_write_version,c.last_write_version FROM executions e JOIN current_executions c ON e.run_id=c.run_id WHERE c.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid);`)
+			out, err := cmd.CombinedOutput()
+			check(err)
+			want := "6|11|11"
+			if nested || sibling {
+				want = "6|21|21"
+			}
+			if strings.TrimSpace(string(out)) != want {
+				t.Fatalf("unexpected mixed execution %s", out)
+			}
+			t.Logf("mixed cold versions %v rows %s", items, out)
+			t.Logf("interrupted import %s -> %s run=%s exact cold nodes %v", first, second, target.RunId, got.HistoryNodeIds)
+			return
+		}
 		query := func(text string) string {
 			t.Helper()
 			cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "rid="+target.RunId, "-v", "wid="+target.WorkflowId)
