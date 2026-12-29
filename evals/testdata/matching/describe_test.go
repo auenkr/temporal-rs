@@ -492,6 +492,7 @@ func logicalBacklog(ctx context.Context, queue string) (map[string]float64, erro
 	if err != nil {
 		return nil, err
 	}
+	queue = strings.ReplaceAll(queue, "-", "_") // As the metrics reporters do.
 	backlog := map[string]float64{}
 	for _, sample := range families["approximate_backlog_count"].GetMetric() {
 		labels := map[string]string{}
