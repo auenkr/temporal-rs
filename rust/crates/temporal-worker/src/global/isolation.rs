@@ -103,13 +103,18 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
         for (queue, _) in global.queues(false) {
             assert_eq!(global.options(queue, "ring-owner").identity, "ring-owner");
         }
+        let sql = [scanner::TASK_QUEUE, scanner::history::TASK_QUEUE];
+        for queue in sql {
+            assert_eq!(global.options(queue, "ring-owner").identity, "ring-owner");
+        }
         let global = global.with_per_host_placement();
-        assert_eq!(
-            global
-                .options(scanner::TASK_QUEUE, "scanner-owner")
-                .identity,
-            "scanner-owner"
-        );
+        for queue in sql {
+            let options = global.options(queue, "scanner-owner");
+            assert_eq!(options.identity, format!("temporal-system@{address}"));
+            assert_eq!(options.task_queue, queue);
+        }
+        let dry_run = global.options(scanner::executions::TASK_QUEUE, "manual");
+        assert_eq!(dry_run.identity, "manual");
         assert_eq!(global.per_host_namespace(), Some(name));
         for enabled in [false, true] {
             let queues = global.queues(enabled);

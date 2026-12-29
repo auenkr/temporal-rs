@@ -237,7 +237,11 @@ func TestTaskQueueScanner(t *testing.T) {
 	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
 	ns := "evals-global-" + uuid.NewString()
 	scenario := os.Getenv("SCENARIO")
-	cross := scenario == "history-cross"
+	perHost := scenario == "history-host"
+	cross := scenario == "history-cross" || perHost
+	if perHost {
+		serverEnv = append(serverEnv, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
+	}
 	historyServer := cross || scenario == "history-server" || scenario == "history-shutdown" || scenario == "history-disabled"
 	if historyServer {
 		impl["worker"] = cluster.Rust
@@ -482,7 +486,14 @@ func TestTaskQueueScanner(t *testing.T) {
 			if !os.SameFile(actual, binary) {
 				t.Fatal("expected real Rust server")
 			}
-			owner := fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, ns)
+			starter := fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, ns)
+			owner, defaultOwner := starter, starter
+			if perHost {
+				hostname, err := os.Hostname()
+				must(t, err)
+				defaultOwner = "temporal-system@" + hostname
+				owner = "temporal-system@127.0.0.1:7239"
+			}
 			const queue = "temporal-sys-history-scanner-taskqueue-0"
 			const cron = "temporal-sys-history-scanner"
 			enabled := scenario != "history-disabled"
@@ -491,9 +502,13 @@ func TestTaskQueueScanner(t *testing.T) {
 				if err != nil {
 					return 0, err
 				}
+				want := owner
+				if q == "default-worker-tq" {
+					want = defaultOwner
+				}
 				for _, p := range r.Pollers {
-					if p.Identity != owner {
-						t.Fatalf("unexpected %s poller %s", q, p.Identity)
+					if p.Identity != want {
+						t.Fatalf("unexpected %s poller %s, want %s", q, p.Identity, want)
 					}
 				}
 				return len(r.Pollers), nil
@@ -556,10 +571,10 @@ func TestTaskQueueScanner(t *testing.T) {
 			e, err := cli.GetWorkflowHistory(ctx, cron, cronRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 			must(t, err)
 			a := e.GetWorkflowExecutionStartedEventAttributes()
-			if a.GetCronSchedule() != "0 */12 * * *" || a.GetIdentity() != owner || a.GetTaskQueue().GetName() != queue || a.GetWorkflowType().GetName() != "temporal-sys-history-scanner-workflow" || a.GetWorkflowRunTimeout().AsDuration() != 0 {
+			if a.GetCronSchedule() != "0 */12 * * *" || a.GetIdentity() != starter || a.GetTaskQueue().GetName() != queue || a.GetWorkflowType().GetName() != "temporal-sys-history-scanner-workflow" || a.GetWorkflowRunTimeout().AsDuration() != 0 {
 				t.Fatalf("unexpected History cron %v", a)
 			}
-			t.Logf("registered History cron %s by %s", cronRun, owner)
+			t.Logf("registered History cron %s by %s", cronRun, starter)
 			verify()
 			if cross {
 				for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
@@ -583,7 +598,7 @@ func TestTaskQueueScanner(t *testing.T) {
 				first, err := cli.GetWorkflowHistory(ctx, scannerID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
 				must(t, err)
 				started := first.GetWorkflowExecutionStartedEventAttributes()
-				if started.GetCronSchedule() != "0 */12 * * *" || started.GetIdentity() != owner || started.GetTaskQueue().GetName() != scannerQueue || started.GetWorkflowType().GetName() != scannerWorkflow {
+				if started.GetCronSchedule() != "0 */12 * * *" || started.GetIdentity() != starter || started.GetTaskQueue().GetName() != scannerQueue || started.GetWorkflowType().GetName() != scannerWorkflow {
 					t.Fatalf("unexpected task queue cron %v", started)
 				}
 				id := uuid.NewString()

@@ -1,6 +1,9 @@
 name: Guarded Worker scanner registration
 on:
   workflow_dispatch:
+  push:
+    branches: [wip/dec29-sql-scanner-owner]
+    paths: [.github/workflows/scanner-registration.yml]
 permissions:
   contents: read
 jobs:
@@ -46,6 +49,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs}
           cargo build -p temporal-server --locked --features worker-batch
           cargo build -p temporal-worker --locked --features sdk --example scanner
           cargo test --locked -p temporal-worker --lib global::
@@ -56,6 +60,20 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - name: Check pinned Go scanner worker identity with a membership address
+        working-directory: go
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src="$PWD/service/worker/scanner/scanner_test.go"
+          sed -e '/"go.temporal.io\/sdk\/client"/a\ sdkworker "go.temporal.io/sdk/worker"' \
+              -e 's/NewHostInfoFromAddress("localhost")/NewHostInfoFromAddress("127.0.0.1:7239")/' \
+              -e 's/sc.TaskQueueName, gomock.Any()/sc.TaskQueueName, gomock.Cond(func(o sdkworker.Options) bool { return o.Identity == "temporal-system@127.0.0.1:7239" })/' \
+              "$src" > "$RUNNER_TEMP/check_test.go"
+          grep -F 'gomock.Cond' "$RUNNER_TEMP/check_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$src" "$RUNNER_TEMP/check_test.go" > "$RUNNER_TEMP/identity.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/identity.json" -count=1 -v ./service/worker/scanner -run '^TestScanner$/^TestScannerEnabled$/^(HistoryScannerSQL|TaskQueueScannerSQL|AllScannersSQL)$' | tee "$RUNNER_TEMP/go.log"
+          test "$(grep -c -- '--- PASS: TestScanner/TestScannerEnabled/' "$RUNNER_TEMP/go.log")" = 3
       - name: Build the Go cluster and install its schema
         working-directory: go
         env:
@@ -87,9 +105,10 @@ jobs:
             "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -c -o "$RUNNER_TEMP/scanner.test" ./cmd/evals
           cd cmd/evals
-          for SCENARIO in history-disabled history-cross; do
+          for SCENARIO in history-disabled history-cross history-host; do
             export SCENARIO
             "$RUNNER_TEMP/scanner.test" -test.v -test.timeout=5m -test.run "^TestTaskQueueScanner\$/^$SCENARIO\$" | tee "$RUNNER_TEMP/$SCENARIO.log"
             grep -F -- "--- PASS: TestTaskQueueScanner/$SCENARIO (" "$RUNNER_TEMP/$SCENARIO.log"
           done
           test "$(grep -c 'verified cross workflow=' "$RUNNER_TEMP/history-cross.log")" = 2
+          test "$(grep -c 'verified cross workflow=.*owner=temporal-system@127.0.0.1:7239' "$RUNNER_TEMP/history-host.log")" = 2

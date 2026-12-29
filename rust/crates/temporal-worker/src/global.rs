@@ -312,8 +312,13 @@ impl Global {
         };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
-        // Go injects os.Hostname into workerManager. The standalone
-        // parent-close processor instead receives the advertised address.
+        // Service.initScanner and parent-close receive the membership address.
+        // workerManager receives os.Hostname. Keep ring placement unchanged.
+        if self.global_identity.is_some()
+            && matches!(queue, scanner::TASK_QUEUE | scanner::history::TASK_QUEUE)
+        {
+            options.identity.clone_from(&self.parent_identity);
+        }
         if let Some(owner) = &self.global_identity
             && matches!(
                 queue,
