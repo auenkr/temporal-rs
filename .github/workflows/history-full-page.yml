@@ -1,5 +1,7 @@
 name: Focused History page regression
 on:
+  push:
+    branches: [wip/dec29-history-reverse-raw-pages]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,19 +25,23 @@ jobs:
         with:
           workspaces: rust
       - run: rustup toolchain install --no-self-update
-      - name: Check forward History API boundaries
+      - name: Check forward, reverse and admin raw History API boundaries
         run: |
           cargo test --locked -p temporal-history --lib shard::tests::full_page:: | tee "$RUNNER_TEMP/pages.log"
-          grep -F 'test result: ok. 4 passed; 0 failed' "$RUNNER_TEMP/pages.log"
+          grep -F 'test result: ok. 8 passed; 0 failed' "$RUNNER_TEMP/pages.log"
       - name: Confirm the old single-read implementation fails the regression
         run: |
           source_file=crates/temporal-history/src/engine/history.rs
           sed -i 's/read_full_page_events(\&mut ReadHistoryBranchRequest/read_history_branch(\&ReadHistoryBranchRequest/' "$source_file"
+          reverse_file=crates/temporal-history/src/engine/history_reverse.rs
+          sed -i 's/read_full_page_events_reverse(\&mut ReadHistoryBranchReverseRequest/read_history_branch_reverse(\&ReadHistoryBranchReverseRequest/' "$reverse_file"
           if cargo test --locked -p temporal-history --lib shard::tests::full_page:: > "$RUNNER_TEMP/old.log" 2>&1; then
             exit 1
           fi
           cat "$RUNNER_TEMP/old.log"
           grep -F 'skips_consecutive_superseded_pages ... FAILED' "$RUNNER_TEMP/old.log"
           grep -F 'fills_short_reads_without_splitting_batches ... FAILED' "$RUNNER_TEMP/old.log"
-          git restore "$source_file"
-      - run: rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/shard/tests{.rs,/full_page.rs}
+          grep -F 'reverse_skips_empty_reads_before_selected_transaction ... FAILED' "$RUNNER_TEMP/old.log"
+          git restore "$source_file" "$reverse_file"
+      - if: always()
+        run: rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/shard/tests{.rs,/full_page.rs}
