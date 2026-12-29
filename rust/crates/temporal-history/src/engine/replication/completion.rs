@@ -67,6 +67,68 @@ pub(crate) fn closing_task<'a>(
         })
 }
 
+// StartTransaction has staged a failure and a new schedule. Version history
+// still describes the persisted prefix until the active transaction closes.
+pub(super) async fn validate_flush(
+    shard: &dyn ShardContext,
+    state: &mut MutableState,
+    remote: &VersionHistory,
+    done: &HistoryEvent,
+    last: &HistoryEvent,
+    epoch: i64,
+) -> Result<()> {
+    let info = state.execution_info();
+    let histories = info
+        .version_histories
+        .as_ref()
+        .ok_or_else(|| Error::internal("missing failover histories"))?;
+    let local = version_history::current(histories)?;
+    let task = WorkflowTaskCompletedEventAttributes::of(done)?;
+    if !state.is_running()
+        || state.is_paused()
+        || state.has_buffered_events()
+        || state.current_version() != epoch
+        || state.namespace().failover_version() != epoch
+        || info.base_execution_info.is_some()
+        || !info.reset_run_id.is_empty()
+        || !info.new_execution_run_id.is_empty()
+        || !info.transition_history.is_empty()
+        || histories.histories.len() != 1
+        || local.items != [version_history::item(task.started_event_id, done.version)]
+        || remote.items != [version_history::item(last.event_id, done.version)]
+        || info.workflow_task_started_event_id != 0
+        || info.workflow_task_scheduled_event_id != done.event_id + 1
+    {
+        return Err(Error::NotPorted("unsupported former completion flush"));
+    }
+    let read = ReadHistoryBranchRequest {
+        shard_id: shard.shard_id(),
+        branch_token: local.branch_token.to_vec(),
+        min_event_id: task.started_event_id,
+        max_event_id: done.event_id,
+        page_size: 2,
+        next_page_token: Vec::new(),
+    };
+    let page = shard
+        .services()
+        .execution_manager
+        .read_history_branch(&read)
+        .await?;
+    let [started] = page.history_events.as_slice() else {
+        return Err(Error::unavailable("missing persisted failover task start"));
+    };
+    if !page.next_page_token.is_empty()
+        || started.event_id != task.started_event_id
+        || started.version != done.version
+        || started.event_type() != EventType::WorkflowTaskStarted
+        || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id
+            != task.scheduled_event_id
+    {
+        return Err(Error::invalid_argument("unrelated former task completion"));
+    }
+    Ok(())
+}
+
 pub(super) async fn retain(
     api: &WorkflowApi,
     mut lease: Lease,

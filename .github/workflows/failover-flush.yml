@@ -1,0 +1,94 @@
+name: Started task flush during History failback
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  conflict:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      candidate:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      STREAM_COMMIT: cold
+      GAP_ORDER: prefix
+      FORMER_PREFIX: stream
+      STARTED_FLUSH: 'true'
+      DELAYED_COMPLETION: 'true'
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned servers and relay
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/evals/{former_prefix,started_flush}.go | tee results/format.patch
+          go -C evals build -o ../bin/evals ./cmd/evals
+          go -C go build -o "$GO_SERVER" ./cmd/server
+          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust History
+        working-directory: rust
+        run: |
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/engine/replication{.rs,/completion.rs}
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare branch retention and cold redelivery
+        run: |
+          set -eo pipefail
+          cd evals
+          printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          for owner in go sender; do
+            export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
+            if [[ "$owner" == sender ]]; then export SQL_PORT=5433; fi
+            mkdir -p "$RESULTS"
+            scripts/setup-postgres.sh global_active visibility_active
+            scripts/setup-postgres.sh global_standby visibility_standby
+            ../bin/evals global-restore | tee "$RESULTS/control.log"
+            grep 'commit retry stream=.*unchanged events=7 signals=2 duplicates=0' "$RESULTS/control.log"
+          done
+          grep -h 'persisted failover task before former completion' "$RESULTS"/namespace-logs/active-*.log
+          test ! -s "$GITHUB_WORKSPACE/results/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: started-flush
+          path: results
