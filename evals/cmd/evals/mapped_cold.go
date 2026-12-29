@@ -17,7 +17,9 @@ import (
 	pb "go.temporal.io/server/api/persistence/v1"
 	rep "go.temporal.io/server/api/replication/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -30,6 +32,7 @@ type mappedColdProbe struct {
 	deltaBytes       atomic.Int64
 	lostVerify       atomic.Int32
 	verifyAgain      atomic.Bool
+	failedRepair     atomic.Pointer[cleanupSample]
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -193,6 +196,18 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 	}
 	fmt.Printf("cold intermediate requestBase=%d snapshot=%t task=%d cursor=%d rows=%s\n", step-1, delta == nil, task, s.slow, row)
 	if step == 3 {
+		if os.Getenv("MAPPED_RETRY") == "true" {
+			// Lose one real source reply. Only the receiver can initiate a retry.
+			if p.failedRepair.CompareAndSwap(nil, &s) {
+				fmt.Printf("repair injected Unavailable task=%d cursor=%d\n", task, s.slow)
+				return status.Error(codes.Unavailable, "fixture dropped intermediate repair response")
+			}
+			before := p.failedRepair.Load()
+			if s.task != before.task || s.slow != before.slow || s.epoch != before.epoch {
+				return p.fail("retained task, reader or shard changed across repair failure")
+			}
+			fmt.Printf("repair retry retained task=%d cursor=%d range=%d\n", task, s.slow, s.epoch)
+		}
 		p.replayed.Store(true)
 	} else {
 		p.repaired.Store(true)

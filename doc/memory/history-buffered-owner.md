@@ -669,3 +669,29 @@ It does not force a history breakpoint, cache expiry or a failed repair
 RPC. Cold snapshot fallback remains covered by 52618742123. No runtime
 or generic CHASM changes. Both format patches were empty. Documentation
 and manual trigger restoration were not rerun.
+
+## Transient repair RPC failure after delta loss
+
+[52625771459](https://github.com/auenkr/temporal-rs/actions/runs/52625771459)
+passed at 583a19343 on 8c86b8250 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector `mapped-retry`
+extends `mapped-loss`. After dropping the delta and first Verify, the
+relay obtained a valid SyncWorkflowState reply from transition 2 and
+returned gRPC Unavailable once instead of forwarding that reply.
+The receiver initiated the next request without fixture retries.
+
+Go → Rust replayed Verify on stream 6 after failure on stream 5.
+Rust → Go retried the RPC without another observed Verify and used
+stream 7 for the follow-up. Both attempts in each arm saw identical
+source task 1048583 bytes, range 1, durable reader cursor 1048582,
+no covering ACK and standby heartbeat transition 2. Both successful
+replies contained mutations from 2. SQL and local Describe agreed
+across three clusters before ACK release. The cursor reached 1048584,
+then 1048586 after a mutation from 3. Both faulted tasks disappeared
+naturally and the final heartbeat count was three.
+
+The Rust receiver used an extra stream in this trace. No state loss
+or premature acknowledgement was observed. This tests one transient
+response loss, not sustained outages or retry exhaustion. No runtime
+or generic CHASM guard changes. Format patches were empty. The final
+manual trigger restoration and documentation were not rerun.
