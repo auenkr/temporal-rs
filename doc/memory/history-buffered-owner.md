@@ -242,3 +242,45 @@ Check that path before attributing retention to crash recovery. No
 synthetic deletion, tuning, Go receiver or production change was involved.
 The manual-only workflow restoration and carry onto b4d3a0548 were not
 rerun. The four affected paths matched a1ec7cbff on that base.
+
+## Periodic replication cleanup with a lagging reader
+
+[Actions 52584033658](https://github.com/auenkr/temporal-rs/actions/runs/52584033658)
+passed at 7051893dc on b4d3a0548 plus 2645b7fd4. Manual selector
+`cleanup` requires retention and natural removal. Both format patches
+were empty. The pinned Go sender and Rust sender each replicated to
+a fixed promoted Rust receiver in separate disposable PostgreSQL fixtures.
+
+| Sender | ACK withheld and bytes retained | Source streams before → after SIGKILL | Last present → first absent after observed durable ACK |
+| --- | --- | --- | --- |
+| Go | 73.280 s | 1, 2 → 3 | 49.502 → 50.529 s |
+| Rust | 73.253 s | 1 → 2 | 59.787 → 60.815 s |
+
+Both senders replayed task 1048597 with identical HistoryTaskAttributes
+within each run. The first verified durable cursor was 1048598 and the
+final one was 2097152. Both public histories retained two ordered signals
+and physical history rows stayed unchanged through removal. No synthetic
+deletes or cleanup interval changes. The samples bound removal time,
+and the first verified ACK can be later than its actual commit.
+
+Rust starts one cancellation-aware loop per acquired global namespace
+shard, using the existing shard interval and jitter (one minute, 0.15).
+As in Go task_processor_manager.go, the exclusive deletion bound is the
+minimum of the safe high watermark and the first unread ID of every
+mapped enabled remote reader. Missing scopes or invalid shard mappings
+stop progress. Rust additionally caps the bound at the stored shard
+checkpoint and checks owner and range before deletion. This can delay
+cleanup when shard writes are throttled. Only successful range completion
+advances the local progress marker. The focused unit test covers missing
+and lagging readers, disabled peers, fan-out, fan-in and the high watermark.
+The live pair used one remote cluster each. Multiple simultaneous remote
+clusters, tiered streams and ownership races during deletion remain untested.
+
+[52580518781](https://github.com/auenkr/temporal-rs/actions/runs/52580518781)
+stopped at a test borrow error.
+[52581791201](https://github.com/auenkr/temporal-rs/actions/runs/52581791201)
+showed Rust removal but failed the Go relay and formatting gates.
+Go logged a stream liveness timeout while the ACK was withheld. The
+cleanup probe now verifies exact pre-kill reconnects while continuing
+to withhold the ACK and requires another exact delivery after exit.
+Manual trigger restoration and this note were not rerun.

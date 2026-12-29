@@ -5,7 +5,7 @@ on:
       promoted:
         description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup]
         default: rust
 permissions:
   contents: read
@@ -42,9 +42,10 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
-      BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
-      BUFFERED_SENDER_KILL: ${{ inputs.promoted == 'sender-kill' && 'true' || 'false' }}
+      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
+      BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
+      BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
+      BUFFERED_CLEANUP: ${{ (inputs.promoted == 'cleanup') && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -79,6 +80,11 @@ jobs:
         run: |
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$BUFFERED_CLEANUP" == true ]]; then
+            cargo test --locked -p temporal-history --lib shard::replication_cleanup
+            rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/shard/{config,context,mod,replication_cleanup}.rs
+            git diff -- crates/temporal-history/src/shard > ../results/rust-format.patch
+          fi
       - name: Compare retained and reapplied signals after cold restart
         env:
           PROMOTED: ${{ inputs.promoted }}
@@ -114,6 +120,10 @@ jobs:
             if [[ "$BUFFERED_SENDER_KILL" == true ]]; then
               grep -F 'buffered sender SIGKILL pid=' "$RESULTS/control.log" || failed=1
               grep -F 'buffered post-observation histories verified' "$RESULTS/control.log" || failed=1
+              if [[ "$BUFFERED_CLEANUP" == true ]]; then
+                grep -F 'buffered lagging reader retained task' "$RESULTS/control.log" || failed=1
+                grep -F 'buffered cleanup removed task=' "$RESULTS/control.log" || failed=1
+              fi
               echo "### $sender_binary" >> "$GITHUB_STEP_SUMMARY"
               grep -E '^buffered cleanup (removed|retained) ' "$RESULTS/control.log" >> "$GITHUB_STEP_SUMMARY" || failed=1
               if grep -q '^buffered cleanup retained ' "$RESULTS/control.log"; then
@@ -129,6 +139,7 @@ jobs:
           done
           test "$failed" = 0
           test ! -s "$GITHUB_WORKSPACE/results/format.patch"
+          test ! -s "$GITHUB_WORKSPACE/results/rust-format.patch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

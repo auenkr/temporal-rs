@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use temporal_common::backoff::Exponential;
 use temporal_common::go::Duration;
-use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
+use temporal_dynamicconfig::{Collection, Global, Namespace, Property, ShardId, keys};
 
 /// The number of bits of a task ID that count within one range ID. Part of the format of task IDs:
 /// all servers of a cluster must agree on it.
@@ -54,6 +54,8 @@ config! {
     events_cache_max_size_bytes: i64, Global = EVENTS_CACHE_MAX_SIZE_BYTES;
     events_cache_ttl: Duration, Global = EVENTS_CACHE_TTL;
     events_host_level_cache_max_size_bytes: i64, Global = EVENTS_HOST_LEVEL_CACHE_MAX_SIZE_BYTES;
+    replication_cleanup_interval: Duration, ShardId = REPLICATION_TASK_PROCESSOR_CLEANUP_INTERVAL;
+    replication_cleanup_jitter: f64, ShardId = REPLICATION_TASK_PROCESSOR_CLEANUP_JITTER_COEFFICIENT;
     replication_merge_successor: bool, Global = REPLICATION_ENABLE_UPDATE_WITH_NEW_TASK_MERGE;
     shard_finalizer_timeout: Duration, Global = SHARD_FINALIZER_TIMEOUT;
     shard_first_update_interval: Duration, Global = SHARD_FIRST_UPDATE_INTERVAL;

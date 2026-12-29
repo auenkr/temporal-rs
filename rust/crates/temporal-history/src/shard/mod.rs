@@ -23,6 +23,7 @@ mod info;
 mod keys;
 mod ownership;
 mod quota;
+mod replication_cleanup;
 mod util;
 mod write;
 
