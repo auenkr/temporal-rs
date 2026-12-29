@@ -316,8 +316,7 @@ async fn cross_page_inspection_resumes_from_the_completed_prefix() {
             assert_eq!(*inventory.reads.lock().unwrap(), [vec![], vec![1]]);
             assert_eq!(inventory.inspected.lock().unwrap().len(), 200);
             let saved = rx.borrow().clone();
-            let prefix: serde_json::Value =
-                value::from_json(value::first(saved.as_ref())).unwrap();
+            let prefix: serde_json::Value = value::from_json(value::first(saved.as_ref())).unwrap();
             assert_eq!(prefix["CurrentPage"], 0);
             assert_eq!(prefix["SuccessCount"], 0);
             assert!(prefix["NextPageToken"].is_null());
