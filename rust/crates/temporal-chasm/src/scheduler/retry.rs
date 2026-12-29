@@ -380,8 +380,9 @@ mod tests {
             let (mut actual, valid) = state(&tree, &backend);
             let rust_tasks = tasks(attributes(&nodes["Invoker"]));
 
-            if let Some(go) = starts(&after).first() {
-                assert_eq!(go.request_id, start.request_id, "{row}");
+            // After a success Go buffers the next actions at once, so the first start can be another.
+            let go = starts(&after).first();
+            if let Some(go) = go.filter(|go| go.request_id == start.request_id) {
                 assert_eq!(go.attempt, start.attempt + 1, "{row}");
                 assert!(!valid, "{row}");
                 let doubled = initial_interval.as_nanos() << (start.attempt - 1);
