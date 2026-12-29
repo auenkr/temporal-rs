@@ -95,6 +95,25 @@ if !bytes.Equal(s.ConflictToken,token)||s.RoutingConfig.RampingVersion!=target||
 var out d.SetCurrentVersionResponse
 update(parent,wd.SetCurrentVersion,&d.SetCurrentVersionArgs{Identity:"operator",Version:"__unversioned__",ConflictToken:token},&out)
 check(11,e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED,6)
+// The parent can publish Drained before the version receives its signal acknowledgement.
+// Follow the chain until the run that sent the summary has continued.
+cursor:=first[version]
+await("closed summary sender",func()bool{
+for cursor!=current(version){
+events:=cli.GetWorkflowHistory(ctx,version,cursor,false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+sent:=false
+next:=""
+for events.HasNext(){
+event,err:=events.Next();must(err)
+if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName()=="sync-version-summary"{sent=true}
+if a:=event.GetWorkflowExecutionContinuedAsNewEventAttributes();a!=nil{next=a.NewExecutionRunId}
+}
+if next==""||next==cursor{t.Fatal("broken version chain",cursor)}
+cursor=next
+if sent{return true}
+}
+return false
+})
 stop();stop=func(){}
 signals:=map[string]int{}
 writes:=map[int64][]string{}
@@ -139,7 +158,7 @@ must(replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),histor
 data,err:=proto.Marshal(history);must(err)
 cmd:=p.command("--replay");cmd.Stdin=bytes.NewReader(data)
 if output,err:=cmd.CombinedOutput();err!=nil{t.Fatalf("Rust replay %s %d: %v %s",id,count,err,output)}
-must(os.WriteFile(fmt.Sprintf("%s/%s-%02d.pb",os.Getenv("RESULTS"),id,count),data,0600))
+must(os.WriteFile(fmt.Sprintf("%s/%s-%02d.pb",os.Getenv("RESULTS"),strings.ReplaceAll(id,":","_"),count),data,0600))
 count++
 }
 t.Logf("dual replay %s %d closed histories",id,count)
