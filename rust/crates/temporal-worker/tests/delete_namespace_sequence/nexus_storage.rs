@@ -18,13 +18,18 @@ impl EndpointPages for Reader {
         req: &ListNexusEndpointsRequest,
     ) -> Result<ListNexusEndpointsResponse, ServiceError> {
         let res = self.manager.list(req).await?;
-        let entries: Vec<_> = res.entries.iter().map(|e| {
-            json!([e.id, e.version, e.endpoint.spec.as_ref().unwrap().name])
-        }).collect();
+        let entries: Vec<_> = res
+            .entries
+            .iter()
+            .map(|e| json!([e.id, e.version, e.endpoint.spec.as_ref().unwrap().name]))
+            .collect();
         self.pages.lock().unwrap().push(json!([
-            req.last_known_table_version, req.page_size,
+            req.last_known_table_version,
+            req.page_size,
             std::str::from_utf8(&req.next_page_token).unwrap(),
-            res.table_version, entries, std::str::from_utf8(&res.next_page_token).unwrap()
+            res.table_version,
+            entries,
+            std::str::from_utf8(&res.next_page_token).unwrap()
         ]));
         Ok(res)
     }
@@ -49,7 +54,10 @@ async fn postgres_validation() {
         };
         let factory = SqlFactory::new(&sql, "active").await.unwrap();
         let reader = Arc::new(Reader {
-            manager: NexusEndpointManager::new(factory.new_nexus_endpoint_store().unwrap(), Calls::default()),
+            manager: NexusEndpointManager::new(
+                factory.new_nexus_endpoint_store().unwrap(),
+                Calls::default(),
+            ),
             pages: Mutex::default(),
         });
         let client = MemoryClient::new();
@@ -68,7 +76,10 @@ async fn postgres_validation() {
             ]
         };
         for &(id, size, bypass, expected) in cases {
-            let _allow = client.override_setting(&keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET, bypass);
+            let _allow = client.override_setting(
+                &keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET,
+                bypass,
+            );
             let _size = client.override_setting(&keys::NEXUS_ENDPOINT_LIST_DEFAULT_PAGE_SIZE, size);
             let chain = execute(&registry, id, "evals-source").await;
             let pages = std::mem::take(&mut *reader.pages.lock().unwrap());
@@ -78,5 +89,9 @@ async fn postgres_validation() {
     }
     assert_eq!(rows.len(), 8);
     let dir = std::env::var_os("RESULTS").unwrap();
-    std::fs::write(std::path::PathBuf::from(dir).join("rust.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    std::fs::write(
+        std::path::PathBuf::from(dir).join("rust.json"),
+        serde_json::to_vec(&rows).unwrap(),
+    )
+    .unwrap();
 }

@@ -136,11 +136,7 @@ async fn registered_nexus() {
 
 fn probe(client: &Arc<MemoryClient>, pages: Arc<dyn EndpointPages + Send>) -> Arc<Registry> {
     let mut registry = Registry::new();
-    register_nexus_validation(
-        &mut registry,
-        &Collection::new(client.clone()),
-        pages,
-    );
+    register_nexus_validation(&mut registry, &Collection::new(client.clone()), pages);
     registry.workflow("ValidatedSequence", |ctx, input| async move {
         let options = LocalActivityOptions {
             start_to_close: Duration::from_secs(30),
@@ -163,16 +159,14 @@ fn probe(client: &Arc<MemoryClient>, pages: Arc<dyn EndpointPages + Send>) -> Ar
 async fn execute(registry: &Arc<Registry>, id: &str, name: &str) -> Vec<Value> {
     let (mut task, _, _) = first_task();
     let start = &mut task.response.history.as_mut().unwrap().events[0];
-    let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes
-    else {
+    let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes else {
         panic!("missing start")
     };
     attrs.input = Some(Payloads {
         payloads: vec![value::json(id), value::json(name)],
     });
     let mut run = Run::new(registry.clone(), Default::default());
-    let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
-    else {
+    let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap() else {
         panic!("missing completion")
     };
     assert_eq!(request.commands.len(), 2);
