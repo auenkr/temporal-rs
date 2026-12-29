@@ -220,6 +220,7 @@ impl WorkflowApi {
             (id.clone(), info)
         });
         let response = api::DescribeWorkflowExecutionResponse {
+            callbacks: state.describe_workflow_callbacks()?,
             pending_activities: pending_activities(&events, state).await?,
             pending_children: state
                 .pending()
