@@ -1,0 +1,12 @@
+name: Standalone activity conflict and reuse policies
+on:
+  push:
+    branches: [wip/dec29-8fbc44-activity-policies]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_policies

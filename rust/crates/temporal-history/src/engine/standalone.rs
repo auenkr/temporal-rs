@@ -6,6 +6,7 @@ use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
+use temporal_proto::temporal::api::common::v1::{Link, link};
 use temporal_proto::temporal::api::enums::v1::{ActivityIdConflictPolicy, ActivityIdReusePolicy};
 use temporal_proto::temporal::api::errordetails::v1::ActivityExecutionAlreadyStartedFailure;
 use temporal_proto::temporal::api::workflowservice::v1 as wf;
@@ -845,6 +846,13 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let ns = Self::active_namespace(&shard, namespace).await?;
         let id = start.activity_id.as_str();
+        let activity_link = |run_id: &str| Link {
+            variant: Some(link::Variant::Activity(link::Activity {
+                namespace: start.namespace.clone(),
+                activity_id: id.to_owned(),
+                run_id: run_id.to_owned(),
+            })),
+        };
         if id.is_empty()
             || start.request_id.is_empty()
             || start.activity_type.is_none()
@@ -886,17 +894,25 @@ impl WorkflowApi {
                 let key = WorkflowKey::new(namespace, id, &current.run_id);
                 let mut lease = self.any_run(&shard, &key, archetype()).await?;
                 let state = lease.state().expect("loaded");
-                if state.execution_state().create_request_id == start.request_id {
+                // Attachments were excluded above. Reusing a running execution
+                // returns its identity without creating another eager task.
+                if state.execution_state().create_request_id == start.request_id
+                    || (state.is_running()
+                        && start.id_conflict_policy() == ActivityIdConflictPolicy::UseExisting)
+                {
                     lease.release()?;
                     pointer.release()?;
                     return Ok(wf::StartActivityExecutionResponse {
+                        link: Some(activity_link(&current.run_id)),
                         run_id: current.run_id,
                         started: false,
                         ..Default::default()
                     });
                 }
-                if state.is_running()
-                    && start.id_conflict_policy() == ActivityIdConflictPolicy::Fail
+                if (state.is_running()
+                    && start.id_conflict_policy() == ActivityIdConflictPolicy::Fail)
+                    || (state.execution_state().state() == WorkflowExecutionState::Completed
+                        && start.id_reuse_policy() == ActivityIdReusePolicy::RejectDuplicate)
                 {
                     let detail = ActivityExecutionAlreadyStartedFailure {
                         start_request_id: state.execution_state().create_request_id.clone(),
@@ -933,6 +949,7 @@ impl WorkflowApi {
             &run_id,
             shard.now(),
         );
+        let link = activity_link(&run_id);
         let task = state.create_standalone(start)?;
         let mut lease = self
             .cache
@@ -966,6 +983,7 @@ impl WorkflowApi {
             run_id,
             started: true,
             eager_activity_task: task,
+            link: Some(link),
             ..Default::default()
         })
     }
