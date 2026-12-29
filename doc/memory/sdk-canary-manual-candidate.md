@@ -12,7 +12,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains fourteen workflows with workflow_dispatch only. It includes the
+contains eighteen workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. The cold replay adds one History runtime
 change after the thirteen-workflow suite.
@@ -20,6 +20,10 @@ change after the thirteen-workflow suite.
 | Workflow | True inputs (all others default false) | Checks |
 |---|---|---|
 | Temporal public SDK canary | none | 16 static service combinations with stopped SQL |
+| Temporal SDK reset across signals | none or mixed | Two homogeneous arms, optionally three additional Frontend and History pairs |
+| SDK local activity restart and replay | none | Odd and even decisions, retry and replay after graceful worker replacement |
+| Temporal SDK search attributes | none | Typed aliases, open and closed filters, SQL mapping |
+| Public SDK history and visibility archival | none | Filestore reads after primary deletion across four pairs |
 | Temporal live SDK rollback | none | Graceful signal wait with stopped SQL |
 | Temporal live SDK rollback | open_sql | Graceful plus held SQL before and after replacement |
 | Temporal live SDK rollback | crash | Signal-wait SIGKILL with stopped SQL |
@@ -589,3 +593,42 @@ Both valid launcher arms reached the missing-manifest check. Mixed
 readers, live readers, missing split or verification flags and ordinary
 static rrrr transfer were rejected before startup. This was an archive
 replay with no new services, database queries or live handoffs.
+
+## Consolidated public SDK coverage on 91ec31a0e
+
+From 145cf7647 take the coverage audit 91ec31a0e first. Then take
+**1ea79c47c**, **83aa1175a**, **53945a17c**, **48d2e3838**,
+**64f92e99f** and this documentation update. If reset through 48d2e3838
+is already present, start at 64f92e99f. That pick incorporates the
+manual trees through b5debd448 (local), 16ba44688 (search) and
+5177fc776 (archive). Skip their individual implementation and trigger
+commits. The original fourteen workflows are unchanged.
+
+The shared launcher selects one dedicated mode before starting any
+servers. It forwards CANARY_RESET_SIGNALS, CANARY_LOCAL_ACTIVITY or
+CANARY_SEARCH_ATTRIBUTES to the application. The local worker subprocess
+enters before namespace registration. Archival uses separate binaries.
+The [runbook](sdk-canary-runbook.md) lists inputs and artifact names.
+
+[Actions 52515228576, job 162470642261](https://github.com/auenkr/temporal-rs/actions/runs/52515228576/job/162470642261)
+passed at 21f7cbfde with only the temporary verification workflow added
+to 64f92e99f. The job checked 18 manual triggers, built both launchers,
+both public clients and the SQL reader, and checked the SDK dependency
+boundary. TestDedicatedMode exercised supported and invalid assignments.
+The launcher rejected conflicting reset/search, local/soak and
+search/batch flags before startup.
+
+| Retained producer | Artifact | Check on the combined tree |
+|---|---|---|
+| [Reset](temporal-sdk-reset-signals.md) 52511267057 | 18139069739 | Two homogeneous arms |
+| [Mixed reset](temporal-sdk-reset-signals.md) 52513178426 | 18142350828 | Three additional arms, five total with public and SQL identity controls |
+| [Local](sdk-local-activity.md) 52512122806 | 18140692468 | Replayed four histories with the combined SDK code and compared both result files across stacks |
+| [Search](sdk-canary-search.md) 52512927891 | 18142325748 | Four upserts and six list/count pairs per arm, retained SQL markers bound to run IDs |
+| [Archive](sdk-archive-canary.md) 52512839799 | 18141244221 | Eight archived executions, 16 mutations and three primary SQL counts of zero per arm |
+
+Each archive was checked against its producer run, SHA, name, digest,
+embedded revision and pinned Go revision. No services started and no
+SQL queries were repeated. The integrated checks do not establish a
+fresh eighteen-workflow pass. Mid-attempt local loss and live search
+and archive replacements are separate work. The [batch accounting
+failures](cadence-canary-coverage.md#proof-and-limits) remain open.

@@ -10,7 +10,7 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
-* This guide covers the 14 manual workflows at `7c41fcb58`. The previous
+* This guide covers the 18 manual workflows at `64f92e99f`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -25,18 +25,12 @@ missing cases and the separate batch accounting failures.
 * Use GitHub Actions only. Each job needs an Ubuntu 24.04 runner, Docker,
   checkout access including the Go submodule and dependency downloads.
   The workflow supplies disposable PostgreSQL 17.5, builds Go and Rust
-  with Rust's `worker-batch` feature and checks Go SDK v1.51.0 and server
+  and checks Go SDK v1.51.0 and server
   pin `6f1263af4e13f70502187053004d4680d582e043`. Allow up to 45 minutes
-  per job. No external cluster, database or production credentials are needed.
+  per job. Archival uses a separate launcher and a default Rust build.
+  No external cluster, database or production credentials are needed.
 
 ## Choose a baseline and artifact
-
-The [reset across signals follow-up](temporal-sdk-reset-signals.md) adds
-**Temporal SDK reset across signals** on `1ea79c47c`. The default pair
-produces `temporal-sdk-reset-signals`. On `53945a17c`, select `mixed=true`
-for five arms including all Frontend and History pairs with Go Matching
-and Worker. This produces `temporal-sdk-reset-mixed`.
-
 
 Arm letters are **Frontend, History, Matching, system Worker** in that
 order. `g` means Go and `r` means Rust. Compare with `gggg` in the same
@@ -47,11 +41,16 @@ application worker crash exercise different processes.
 
 All inputs are booleans, initially false. Leave unlisted inputs off.
 Each workflow file is under [workflows](../../.github/workflows/) and
-uses its default artifact name plus `.yml` as the filename.
+uses its default artifact name plus `.yml` as the filename, except for
+`temporal-sdk-local-activity.yml`.
 
 | GitHub Actions workflow | Default comparison | Default artifact |
 |---|---|---|
 | Temporal public SDK canary | 16 static mixes, three roots each | `temporal-sdk-canary` |
+| [Temporal SDK reset across signals](temporal-sdk-reset-signals.md) | Two homogeneous arms, forked histories and SQL pointers | `temporal-sdk-reset-signals` |
+| [SDK local activity restart and replay](sdk-local-activity.md) | Local choices, retry markers, remote echo and offline replay | `sdk-local-activity` |
+| [Temporal SDK search attributes](sdk-canary-search.md) | Typed aliases, filtered membership, counts and SQL | `temporal-sdk-search-attributes` |
+| [Public SDK history and visibility archival](sdk-archive-canary.md) | Four Frontend and History pairs, local filestore after primary deletion | `temporal-sdk-archive` |
 | Temporal live SDK rollback | Graceful Go → Rust → Go for each role during signal wait | `temporal-sdk-live` |
 | Temporal bounded SDK soak | 120 roots per homogeneous arm, visibility pages and backlog samples | `temporal-sdk-soak` |
 | SDK application worker crash recovery | Kill attempt one, recover on a fresh application PID with sticky and eager disabled | `temporal-sdk-app-loss` |
@@ -68,11 +67,12 @@ uses its default artifact name plus `.yml` as the filename.
 
 ## Optional inputs
 
-Only the following four workflows take inputs. For each row enable the
+Only the following five workflows take inputs. For each row enable the
 named option unless the row calls for a combination.
 
 | Workflow | Input | Effect and artifact |
 |---|---|---|
+| Reset across signals | `mixed` | Add grgg, rggg and rrgg to gggg and rrrr, `temporal-sdk-reset-mixed` |
 | Live rollback | `open_sql` | Graceful held snapshots, same default artifact |
 | Live rollback | `crash` | SIGKILL during signal wait, `temporal-sdk-crash` |
 | Live rollback | `activity_crash` | SIGKILL during attempt two, implies crash, `temporal-sdk-activity-crash` |
@@ -103,7 +103,9 @@ implies `visibility_query`. Only the most specific artifact is uploaded.
    `sql-before-cold.txt` against both `sql-cold-gggg.txt` and
    `sql-cold-rrrr.txt`. The separate control uses `sql-gggg.txt`.
    PostgreSQL stays running. For held reads inspect
-   `live/`. A passed rejection control means the checker rejected altered
+   `live/`. Local activity uses per-arm logs, callback files and result files
+   without SQL. Archive SQL reports contain three zero counts per arm.
+   A passed rejection control means the checker rejected altered
    evidence. Artifact replay cannot repeat the original database reads.
 3. Record public outcomes, SQL results and strict gate failures separately.
    Keep the failing SHA, inputs, job, artifact and exact discrepancy.
