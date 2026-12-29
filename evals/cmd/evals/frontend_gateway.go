@@ -128,9 +128,9 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 	if observed["nested-bool"].Status != 200 || observed["duplicate-bool"].Status != 400 || observed["duplicate-bool"].Code != 3 {
 		return fmt.Errorf("unexpected nested or duplicate boolean response")
 	}
-	// Collect both conversion families even if an earlier observation differs.
-	var numericErrors []error
-	checkNumber := func(label, path, message string) error {
+	// Collect query differences even if an earlier observation differs.
+	var queryErrors []error
+	checkQuery := func(label, path, message string) error {
 		if err := probe(label, "GET", path, "", ""); err != nil {
 			return err
 		}
@@ -140,7 +140,7 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		}
 		got := observed[label]
 		if got.Status != status || got.Code != code || got.Message != message {
-			numericErrors = append(numericErrors, fmt.Errorf("%s: got %+v, want HTTP %d code %d %q", label, got, status, code, message))
+			queryErrors = append(queryErrors, fmt.Errorf("%s: got %+v, want HTTP %d code %d %q", label, got, status, code, message))
 		}
 		return nil
 	}
@@ -149,7 +149,7 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		if _, err := strconv.ParseInt(raw, 10, 32); err != nil {
 			message = fmt.Sprintf("parsing field %q: %v", "page_size", err)
 		}
-		if err := checkNumber(fmt.Sprintf("int-%d", i), "/api/v1/namespaces?pageSize="+url.QueryEscape(raw), message); err != nil {
+		if err := checkQuery(fmt.Sprintf("int-%d", i), "/api/v1/namespaces?pageSize="+url.QueryEscape(raw), message); err != nil {
 			return err
 		}
 	}
@@ -165,14 +165,39 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		if !test.valid {
 			message = fmt.Sprintf("parsing field %q: %q is not a valid value", "task_queue_type", test.raw)
 		}
-		if err := checkNumber(fmt.Sprintf("enum-%d", i), queue+"taskQueueType="+url.QueryEscape(test.raw), message); err != nil {
+		if err := checkQuery(fmt.Sprintf("enum-%d", i), queue+"taskQueueType="+url.QueryEscape(test.raw), message); err != nil {
 			return err
 		}
 	}
-	if err := checkNumber("enum-list", queue+"taskQueueTypes=1&taskQueueTypes=99", `parsing list "task_queue_types": "99" is not a valid value`); err != nil {
+	if err := checkQuery("enum-list", queue+"taskQueueTypes=1&taskQueueTypes=99", `parsing list "task_queue_types": "99" is not a valid value`); err != nil {
 		return err
 	}
-	if err := errors.Join(numericErrors...); err != nil {
+	// The existing reachability limit makes repeated nested values observable.
+	const five = "reportTaskReachability=true&versions.buildIds=a&versions.buildIds=b&versions.buildIds=c&versions.buildIds=d&versions.buildIds=e"
+	const over = "Too many build ids queried at once with ReportTaskReachability==true, limit: 5"
+	for _, test := range []struct{ label, query, message string }{
+		{"bound-name", "taskQueue.name=x&taskQueue.name=y", ""},
+		{"bound-snake", "task_queue.name=x&task_queue.name=y", ""},
+		{"bound-namespace", "namespace=x&namespace=y", ""},
+		{"bound-sibling", "taskQueue.name=x&taskQueue.kind=99", `parsing field "kind": "99" is not a valid value`},
+		{"unknown-child", "versions.ignoreMe=1", ""},
+		{"nested-duplicate", "versions.unversioned=true&versions.unversioned=false", `too many values for field "unversioned": true, false`},
+		{"nested-scalar", "versions.allActive.child=1", `invalid path: "allActive" is not a message`},
+		{"nested-list", "versions.buildIds.child=1", `invalid path: "buildIds" is not a message`},
+		{"list-child", "taskQueueTypes.child=1", `invalid path: "taskQueueTypes" is not a message`},
+		{"list-valid", "taskQueueTypes=1&taskQueueTypes=TASK_QUEUE_TYPE_ACTIVITY", ""},
+		{"list-order", "taskQueueTypes=99&taskQueueTypes=98", `parsing list "task_queue_types": "99" is not a valid value`},
+		{"list-bracket", "taskQueueTypes%5B99%5D=1", `parsing list "task_queue_types": "99" is not a valid value`},
+		{"five-builds", five, ""},
+		{"six-builds", five + "&versions.buildIds=e", over},
+		{"mixed-builds", five + "&versions.build_ids=f", over},
+		{"bracket-builds", five + "&versions.buildIds%5Bf%5D=g", over},
+	} {
+		if err := checkQuery(test.label, queue+test.query, test.message); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(queryErrors...); err != nil {
 		return err
 	}
 	// A missing namespace gives a stable handler response after successful binding.
