@@ -17,7 +17,7 @@ use temporal_proto::temporal::api::{
     },
 };
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -140,29 +140,21 @@ impl Shared {
         let run = tokio::spawn(CHECKPOINT.scope(checkpoint, activity(context, task.input.take())));
 
         let requested = AtomicBool::new(false);
-        // Held while a heartbeat is on its way.
-        let sending = Mutex::new(());
-        let (result, requested) = {
+        let result = {
             let sends = async {
                 // Ends with the activity, which holds the sender.
                 while beats.changed().await.is_ok() {
-                    let guard = sending.lock().await;
                     let details = beats.borrow_and_update().clone();
                     let answer = self
                         .beat(&task, &resource, details, interval, &cancel)
                         .await;
                     requested.fetch_or(answer.cancel_requested, Ordering::Relaxed);
-                    drop(guard);
                     if answer.is_final {
                         tokio::time::sleep(interval).await;
-                    } else {
-                        // Whoever waits for this heartbeat goes first.
-                        tokio::task::yield_now().await;
                     }
                 }
                 std::future::pending::<()>().await;
             };
-            tokio::pin!(sends);
             let checkpoints = async {
                 while let Some(done) = checks.recv().await {
                     let answer = self.beat(&task, &resource, None, interval, &cancel).await;
@@ -171,7 +163,7 @@ impl Shared {
                 }
                 std::future::pending::<()>().await;
             };
-            let result = tokio::select! {
+            tokio::select! {
                 biased;
                 result = run => result.unwrap_or_else(|error| Err(local::panicked(error))),
                 () = tokio::time::sleep_until(deadline) => {
@@ -180,19 +172,9 @@ impl Shared {
                     tracing::info!(activity_type = name, "Activity ran into its timeout");
                     return;
                 }
-                () = &mut sends => return,
+                () = sends => return,
                 () = checkpoints => return,
-            };
-            let requested = requested.load(Ordering::Relaxed);
-            // The server has to get a heartbeat that is on its way before the end of the attempt,
-            // because the next one goes on from there (`temporalInvoker.Close`).
-            tokio::select! {
-                biased;
-                _ = sending.lock() => {}
-                () = cancel.cancelled() => {}
-                () = &mut sends => {}
             }
-            (result, requested)
         };
         // The next attempt can go on from what was held back. A server that ended the activity does
         // not need it. The receiver itself reports no change after the activity dropped the sender.
@@ -208,7 +190,8 @@ impl Shared {
             self.beat(&task, &resource, details, interval, &cancel)
                 .await;
         }
-        self.respond(&task, &resource, result, requested).await;
+        self.respond(&task, &resource, result, requested.into_inner())
+            .await;
     }
 
     /// Sends a heartbeat and cancels the activity if the server does not want it to go on.

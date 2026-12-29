@@ -32,7 +32,11 @@ use tonic::{
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
-    /// The activity fails while the server still works on its last heartbeat.
+    /// The activity fails while the server still works on its first heartbeat.
+    FirstFailure,
+    /// The same, but the activity completes.
+    FirstCompletion,
+    /// The activity fails while the server still works on a heartbeat that was held back.
     Failure,
     /// The same, but the activity completes.
     Completion,
@@ -110,8 +114,13 @@ impl WorkflowService for Service {
             self.0.add("refused 1");
             return Err(Status::failed_precondition("eval"));
         }
-        if matches!(self.0.case, Case::Failure | Case::Completion) && number == 2 {
-            self.0.add("arrived 2");
+        let slow = match self.0.case {
+            Case::FirstFailure | Case::FirstCompletion => 1,
+            Case::Failure | Case::Completion => 2,
+            _ => 0,
+        };
+        if number == slow {
+            self.0.add(format!("arrived {number}"));
             // This future ends here if the worker gives the request up.
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -200,6 +209,13 @@ async fn run(name: &str, case: Case) -> String {
                 service.add(format!("prompt {prompt}"));
                 return Ok(None);
             }
+            if matches!(case, Case::FirstFailure | Case::FirstCompletion) {
+                service.wait_for("arrived 1").await;
+                return match case {
+                    Case::FirstFailure => Err(Error::application("eval", "", false)),
+                    _ => Ok(None),
+                };
+            }
             service.wait_for("stored 1").await;
             context.heartbeat(progress(2));
             if matches!(case, Case::Failure | Case::Completion) {
@@ -222,8 +238,8 @@ async fn run(name: &str, case: Case) -> String {
         stop.clone(),
     ));
     let end = match case {
-        Case::Failure | Case::BufferedFailure => "ended failed",
-        Case::Completion | Case::BufferedCompletion | Case::Refusal => "ended completed",
+        Case::FirstFailure | Case::Failure | Case::BufferedFailure => "ended failed",
+        _ => "ended completed",
     };
     fake.wait_for(end).await;
     stop.cancel();
@@ -235,8 +251,18 @@ async fn run(name: &str, case: Case) -> String {
 }
 
 #[tokio::test]
-async fn an_attempt_ends_after_its_last_heartbeat() {
-    let expected = "stored 1, arrived 2, stored 2, ended ";
+async fn an_attempt_ends_after_a_heartbeat_that_was_sent_at_once() {
+    let expected = "arrived 1, stored 1, ended ";
+    let events = run("first-failure", Case::FirstFailure).await;
+    assert_eq!(events, format!("{expected}failed"));
+    let events = run("first-completion", Case::FirstCompletion).await;
+    assert_eq!(events, format!("{expected}completed"));
+}
+
+/// The Go SDK sends it with the context of the activity, which ends first.
+#[tokio::test]
+async fn an_attempt_gives_up_a_heartbeat_that_was_sent_later() {
+    let expected = "stored 1, arrived 2, ended ";
     let events = run("failure", Case::Failure).await;
     assert_eq!(events, format!("{expected}failed"));
     let events = run("completion", Case::Completion).await;

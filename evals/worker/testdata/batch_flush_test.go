@@ -24,7 +24,8 @@ import (
 
 // TestBatchFailedAttempt fails a page fetch while the newest checkpoint is buffered in the Worker
 // or in flight, replaces the Worker before the retry and requires the replacement to go on from
-// that checkpoint.
+// what the server has. A failed attempt sends a buffered checkpoint. The Go SDK gives up one that
+// its heartbeat timer already sent, so that attempt leaves the checkpoint before it.
 func TestBatchFailedAttempt(t *testing.T) {
 	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
@@ -172,8 +173,12 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exists("abandoned") || string(held) != string(savedData) {
-		t.Fatalf("%s lost its %s checkpoint: last %s, saved %s, abandoned=%t", impl, mode, held, savedData, exists("abandoned"))
+	outcome := "kept"
+	if mode == "inflight" {
+		outcome = "dropped"
+	}
+	if dropped := outcome == "dropped"; exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped {
+		t.Fatalf("%s %s checkpoint not %s: last %s, saved %s, abandoned=%t", impl, mode, outcome, held, savedData, exists("abandoned"))
 	}
 	if saved.CurrentPage < 1 || len(saved.PageToken) == 0 || saved.SuccessCount != 2*saved.CurrentPage || saved.ErrorCount != 0 || saved.TotalEstimate != count {
 		t.Fatalf("invalid checkpoint: %+v", saved)
@@ -260,5 +265,5 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 			t.Fatalf("%s has %d cancellation requests", target.GetID(), requests)
 		}
 	}
-	t.Logf("batch failed attempt %s %s->%s checkpoint=kept attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, saved.SuccessCount, count)
+	t.Logf("batch failed attempt %s %s->%s checkpoint=%s attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, outcome, saved.SuccessCount, count)
 }

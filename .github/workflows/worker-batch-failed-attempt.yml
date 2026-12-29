@@ -27,7 +27,7 @@ jobs:
           gofmt -d "$probe"
           test -z "$(gofmt -l "$probe")"
           go run "$probe" | grep '^heartbeat ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
-          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 5
+          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -135,8 +135,10 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 18m -run '^TestBatchFailedAttempt$' ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
           for mode in buffered inflight; do
+            outcome=kept
+            if [ "$mode" = inflight ]; then outcome=dropped; fi
             for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
               grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$pair (" "$RUNNER_TEMP/flush.log"
-              grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=kept attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
+              grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
             done
           done

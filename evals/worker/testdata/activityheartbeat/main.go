@@ -105,8 +105,9 @@ func (f *fake) RecordActivityTaskHeartbeat(ctx context.Context, request *workflo
 		f.add("refused 1")
 		return nil, status.Error(codes.FailedPrecondition, "eval")
 	}
-	if (f.name == "failure" || f.name == "completion") && number == 2 {
-		f.add("arrived 2")
+	slow := map[string]int{"first-failure": 1, "first-completion": 1, "failure": 2, "completion": 2}[f.name]
+	if number == slow {
+		f.add(fmt.Sprintf("arrived %d", number))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -137,6 +138,13 @@ func (f *fake) probe(ctx context.Context) error {
 		f.add(fmt.Sprintf("prompt %t", time.Since(start) < 2*time.Second))
 		return nil
 	}
+	if strings.HasPrefix(f.name, "first-") {
+		f.waitFor("arrived 1")
+		if f.name == "first-failure" {
+			return errors.New("eval")
+		}
+		return nil
+	}
 	f.waitFor("stored 1")
 	activity.RecordHeartbeat(ctx, 2)
 	if f.name == "failure" || f.name == "completion" {
@@ -149,7 +157,7 @@ func (f *fake) probe(ctx context.Context) error {
 }
 
 func main() {
-	for _, name := range []string{"failure", "completion", "buffered-failure", "buffered-completion", "refusal"} {
+	for _, name := range []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal"} {
 		f := &fake{name: name}
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
