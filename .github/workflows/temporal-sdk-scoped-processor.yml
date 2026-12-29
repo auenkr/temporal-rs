@@ -1,7 +1,5 @@
 name: Scoped Rust parent-close processor compared with retained Go
 on:
-  push:
-    branches: [wip/dec29-processor-relay-identity]
   workflow_dispatch:
 permissions:
   contents: read
