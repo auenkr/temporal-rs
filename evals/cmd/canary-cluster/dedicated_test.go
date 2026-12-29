@@ -3,7 +3,7 @@ package main
 import "testing"
 
 func TestDedicatedMode(t *testing.T) {
-	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true"}
+	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", "CANARY_SIGNAL_CHAIN=true"}
 	for _, flag := range flags {
 		for _, arm := range []string{"gggg", "rrrr", "grgg", "rggg", "rrgg", "gggr", "ggrg"} {
 			got, err := dedicatedMode(arm, "", []string{"GITHUB_ACTIONS=true", flag})

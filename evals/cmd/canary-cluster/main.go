@@ -323,7 +323,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var mode string
 	for _, entry := range env {
 		switch entry {
-		case reset, search, local:
+		case reset, search, local, "CANARY_SIGNAL_CHAIN=true":
 			mode = entry
 		}
 	}
