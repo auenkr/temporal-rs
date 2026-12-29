@@ -2,6 +2,10 @@ name: SDK application worker crash recovery
 on:
   workflow_dispatch:
     inputs:
+      mixed:
+        description: Use SDK defaults for all Frontend, History and Matching combinations with Go system Worker
+        type: boolean
+        default: false
       sdk_defaults:
         description: Use SDK sticky and eager defaults and trace public task delivery
         type: boolean
@@ -22,7 +26,8 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_APP_LOSS: 'true'
-      CANARY_APP_DEFAULTS: ${{ inputs.sdk_defaults && 'true' || 'false' }}
+      CANARY_APP_MIXED: ${{ inputs.mixed && 'true' || 'false' }}
+      CANARY_APP_DEFAULTS: ${{ (inputs.sdk_defaults || inputs.mixed) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -69,11 +74,21 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Run all-Go and all-Rust with fresh SDK worker processes
+      - name: Select static service combinations
+        shell: bash
+        run: |
+          arms=(gggg rrrr)
+          if [[ "$CANARY_APP_MIXED" == true ]]; then
+            arms=({g,r}{g,r}{g,r}g)
+            test "${#arms[@]}" = 8
+          fi
+          echo "APP_ARMS=${arms[*]}" >> "$GITHUB_ENV"
+          printf '%s\n' "${arms[@]}" > "$RESULTS/arms.txt"
+      - name: Run selected servers with fresh SDK worker processes
         shell: bash
         run: |
           failed=0
-          for arm in gggg rrrr; do
+          for arm in $APP_ARMS; do
             echo "::group::$arm (Frontend, History, Matching, system Worker)"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
@@ -81,13 +96,13 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
-      - name: Compare persisted PostgreSQL rows with both application ledgers
+      - name: Compare persisted PostgreSQL rows with each application ledger
         if: always() && !cancelled()
         shell: bash
         run: |
           sha256sum -c results/binaries.sha256
           failed=0
-          for arm in gggg rrrr; do
+          for arm in $APP_ARMS; do
             echo "::group::SQL $arm"
             log="$RESULTS/$arm/sql-check.txt"
             if DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
@@ -102,7 +117,7 @@ jobs:
             echo "::endgroup::"
           done
           test "$failed" = 0
-          test "$(wc -l < "$RESULTS/sql-summary.txt")" = 2
+          diff -u <(sed 's/$/ SQL passed/' "$RESULTS/arms.txt") "$RESULTS/sql-summary.txt"
           cat "$RESULTS/sql-summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Identify actual task delivery from SDK responses and callbacks
         if: always() && !cancelled() && env.CANARY_APP_DEFAULTS == 'true'
@@ -114,12 +129,16 @@ jobs:
         run: |
           python3 evals/scripts/check-sdk-app-loss.py "$RESULTS" | tee "$RESULTS/summary.txt"
           echo 'Role order is Frontend, History, Matching, system Worker. g = Go and r = Rust.' >> "$GITHUB_STEP_SUMMARY"
-          grep -Fx '6 SDK application worker recoveries, 18 closed runs, 52 rejection controls passed' "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          expected='6 SDK application worker recoveries, 18 closed runs, 52 rejection controls passed'
+          if [[ "$CANARY_APP_MIXED" == true ]]; then
+            expected='24 SDK application worker recoveries, 72 closed runs, 208 rejection controls passed'
+          fi
+          grep -Fx "$expected" "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
           test ! -s "$RESULTS/format.patch"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_APP_DEFAULTS == 'true' && 'temporal-sdk-app-defaults' || 'temporal-sdk-app-loss' }}
+          name: ${{ env.CANARY_APP_MIXED == 'true' && 'temporal-sdk-app-mixed' || env.CANARY_APP_DEFAULTS == 'true' && 'temporal-sdk-app-defaults' || 'temporal-sdk-app-loss' }}
           path: results
           if-no-files-found: error
           retention-days: 7
