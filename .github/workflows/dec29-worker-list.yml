@@ -1,6 +1,8 @@
 name: Paused hourly visibility after second History crash
 on:
-  workflow_dispatch:
+  push:
+    branches: [wip/dec29-8fbc44-paused-boundary-evidence]
+    paths-ignore: ['doc/**']
 permissions:
   contents: read
 jobs:
