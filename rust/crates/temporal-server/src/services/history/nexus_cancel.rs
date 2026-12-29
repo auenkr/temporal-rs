@@ -104,15 +104,14 @@ pub(super) async fn dispatch(
         Err(PersistenceError::NotFound(_)) => return failed(CallError::endpoint_not_registered()),
         Err(err) => return Err(Error::from(err).into()),
     };
-    let target = entry
-        .endpoint
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.target.as_ref());
-    let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref()) else {
+    let Some(spec) = entry.endpoint.spec.as_ref() else {
+        return failed(CallError::endpoint_not_registered());
+    };
+    let target = spec.target.as_ref().and_then(|target| target.variant.as_ref());
+    let Some(Variant::Worker(worker)) = target else {
         return Err(Error::NotPorted("external Nexus delivery").into());
     };
-    if worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
+    if spec.name.is_empty() || worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
         return failed(CallError::endpoint_not_registered());
     }
     // Re-resolve on every attempt. The endpoint can change after the operation starts.
@@ -160,7 +159,7 @@ pub(super) async fn dispatch(
         }),
         request: Some(Request {
             header: delivery.header,
-            endpoint: delivery.endpoint.clone(),
+            endpoint: spec.name.clone(),
             scheduled_time: Some(time::to_proto(time::now())),
             capabilities: Some(request::Capabilities {
                 temporal_failure_responses: true,
@@ -175,7 +174,7 @@ pub(super) async fn dispatch(
         let call = CallTarget {
             api: "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint",
             namespace: target.name(),
-            nexus_endpoint: &delivery.endpoint,
+            nexus_endpoint: &spec.name,
             request: Some(request.get_ref()),
         };
         match authorizer.authorize(None, &call).await {

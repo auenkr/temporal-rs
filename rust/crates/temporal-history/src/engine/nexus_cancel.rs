@@ -23,7 +23,6 @@ pub enum Outcome {
 
 pub struct Delivery {
     pub endpoint_id: String,
-    pub endpoint: String,
     pub variant: request::Variant,
     pub header: BTreeMap<String, String>,
     pub start_to_close: Option<Duration>,
