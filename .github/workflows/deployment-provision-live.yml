@@ -1,6 +1,13 @@
 name: Isolated controller provisioning
 on:
+  push:
+    branches: [wip/dec30-deployment-scaling]
   workflow_dispatch:
+    inputs:
+      scaling:
+        description: Route version updates to the isolated scaling fixture
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -25,6 +32,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
+      PROVISION_SCALING: ${{ (github.event_name == 'push' || inputs.scaling) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -55,7 +63,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/{src/deployment/workflow,src/deployment/workflow/{creation,provision},tests/fixtures/provision_live}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/{src/deployment/workflow,src/deployment/workflow/{creation,provision,version,version/compute},tests/fixtures/provision_live}.rs
           git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
           cp crates/temporal-worker/{tests/fixtures,examples}/provision_live.rs
           cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
@@ -77,7 +85,13 @@ jobs:
         run: |
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
           test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 2
-          test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
+          if [[ "$PROVISION_SCALING" == 1 ]]; then
+            grep -o 'verified scaling .*' "$RESULTS/live.log" > "$RESULTS/scaling"
+            test "$(wc -l < "$RESULTS/scaling")" = 6
+            diff -u <(head -3 "$RESULTS/scaling") <(tail -3 "$RESULTS/scaling")
+          else
+            test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

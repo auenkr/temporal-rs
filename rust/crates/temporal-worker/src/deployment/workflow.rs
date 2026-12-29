@@ -7,6 +7,8 @@ mod creation;
 mod parent;
 mod provision;
 pub use provision::register_test_provisioning;
+#[cfg(feature = "sdk")]
+pub use provision::register_test_scaling;
 pub(crate) mod pollers;
 pub(crate) mod propagation;
 pub mod reads;
@@ -66,7 +68,7 @@ pub fn register_with_drainage(
     settings: DrainageSettings,
 ) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
-        version::run(ctx, input, version, settings, false)
+        version::run(ctx, input, version, settings, version::Mode::Standard)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
         run(ctx, input, version, settings.signal_demotion, false)
@@ -417,6 +419,6 @@ fn register_legacy_version(registry: &mut Registry, version: fn() -> i64) {
         refresh_ns: || 300_000_000_000,
     };
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
-        version::run(ctx, input, version, settings, true)
+        version::run(ctx, input, version, settings, version::Mode::Legacy)
     });
 }
