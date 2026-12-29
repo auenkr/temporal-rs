@@ -6,8 +6,6 @@ on:
         description: Enable retry stamp increments and inject obsolete work across both swaps
         type: boolean
         default: false
-  push:
-    branches: [wip/dec29-6d9c48-retry-stamp]
 permissions:
   contents: read
 jobs:
@@ -15,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        control: ${{ fromJSON((inputs.stamp || github.event_name == 'push') && '["swap"]' || '["none","same","swap"]') }}
+        control: ${{ fromJSON(inputs.stamp && '["swap"]' || '["none","same","swap"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -29,7 +27,7 @@ jobs:
     env:
       CANARY_RETRY_HISTORY: 'true'
       CANARY_RETRY_CONTROL: ${{ matrix.control }}
-      CANARY_RETRY_STAMP: ${{ (inputs.stamp || github.event_name == 'push') && 'true' || 'false' }}
+      CANARY_RETRY_STAMP: ${{ inputs.stamp && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
