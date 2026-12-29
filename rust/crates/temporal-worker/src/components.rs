@@ -74,6 +74,7 @@ pub struct Dependencies {
 
 pub struct Components {
     deployment: Option<Deployment>,
+    deployment_deletion: bool,
     dependencies: Dependencies,
     specs: Arc<SpecBuilder>,
     cache: Arc<WorkflowCache>,
@@ -90,10 +91,21 @@ impl Components {
         };
         Self {
             deployment: None,
+            deployment_deletion: false,
             specs: Arc::new(SpecBuilder::new(move || warn.get(), move || max.get())),
             cache: WorkflowCache::new(cache_size),
             dependencies,
         }
+    }
+
+    /// Allow version cleanup only alongside live registration in the same disposable namespace.
+    pub fn with_deployment_deletion(mut self, namespace: &str) -> Result<Self, String> {
+        deployment::validate(namespace)?;
+        if namespace != self.dependencies.namespace || !matches!(self.deployment, Some(Deployment::Registration(_))) {
+            return Err("deployment deletion requires matching deployment registration".into());
+        }
+        self.deployment_deletion = true;
+        Ok(self)
     }
 
     /// Opt into the two startup workflows only on an isolated namespace.
@@ -313,7 +325,11 @@ impl NamespaceRuntime for Components {
                                 keys::MAX_ID_LENGTH_LIMIT
                                     .get(&self.dependencies.config)
                                     .get(),
+                                self.deployment_deletion,
                             );
+                            if self.deployment_deletion {
+                                workflow::pollers::register(&mut registry, matching.clone(), namespace.id().to_owned());
+                            }
                             workflow::register_matching(
                                 &mut registry,
                                 matching.clone(),

@@ -14,17 +14,12 @@ use temporal_proto::temporal::api::{
     deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
 };
 use temporal_proto::temporal::{
-    api::{
-        enums::v1::{DescribeTaskQueueMode, TaskQueueKind, TaskQueueType},
-        taskqueue::v1::{TaskQueue, TaskQueueVersionSelection},
-        workflowservice::v1::DescribeTaskQueueRequest,
-    },
     server::api::{
         deployment::v1::{
             CheckTaskQueuesHavePollersActivityArgs,
             CheckWorkerDeploymentUserDataPropagationRequest, SyncDeploymentVersionUserDataRequest,
         },
-        matchingservice::v1::{self as matching, matching_service_server::MatchingService},
+        matchingservice::v1::matching_service_server::MatchingService,
     },
 };
 use temporal_worker_versioning::{Version, version};
@@ -102,67 +97,11 @@ impl NamespaceMatching {
     #[allow(deprecated)]
     async fn has_pollers(&self, input: RawValue) -> anyhow::Result<bool> {
         let args = decode::<CheckTaskQueuesHavePollersActivityArgs>(input)?;
-        has_pollers(self.service.as_ref(), &self.id, &self.name, args).await
+        crate::deployment::workflow::pollers::has_pollers(self.service.as_ref(), &self.id, &self.name, args).await.map_err(anyhow::Error::msg)
     }
 }
 
 #[allow(deprecated)]
-async fn has_pollers(
-    service: &dyn MatchingService,
-    namespace_id: &str,
-    namespace: &str,
-    args: CheckTaskQueuesHavePollersActivityArgs,
-) -> anyhow::Result<bool> {
-    let id = version::to_string_v32(args.worker_deployment_version.as_ref());
-    for (name, types) in args.task_queues_and_types {
-        let request = matching::DescribeTaskQueueRequest {
-            namespace_id: namespace_id.to_owned(),
-            desc_request: Some(DescribeTaskQueueRequest {
-                namespace: namespace.to_owned(),
-                task_queue: Some(TaskQueue {
-                    name: name.clone(),
-                    kind: TaskQueueKind::Normal as i32,
-                    ..Default::default()
-                }),
-                api_mode: DescribeTaskQueueMode::Enhanced as i32,
-                versions: Some(TaskQueueVersionSelection {
-                    build_ids: vec![id.clone()],
-                    ..Default::default()
-                }),
-                report_pollers: true,
-                task_queue_type: TaskQueueType::Workflow as i32,
-                task_queue_types: types.types,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let response = service
-            .describe_task_queue(tonic::Request::new(request))
-            .await
-            .with_context(|| format!("error describing task queue with name {name}"))?
-            .into_inner();
-        if let Some(info) = response
-            .desc_response
-            .as_ref()
-            .and_then(|r| r.versions_info.get(&id))
-            && [
-                TaskQueueType::Workflow,
-                TaskQueueType::Activity,
-                TaskQueueType::Nexus,
-            ]
-            .iter()
-            .any(|kind| {
-                info.types_info
-                    .get(&(*kind as i32))
-                    .is_some_and(|v| !v.pollers.is_empty())
-            })
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn decode<T: Name + Default>(input: RawValue) -> anyhow::Result<T> {
     let [payload] = input.payloads.as_slice() else {
         anyhow::bail!("expected one deployment activity input");
@@ -420,15 +359,7 @@ pub fn register_lifecycle(
             Ok(Some(value::single(value::message(&drainage_info(count)))))
         }
     });
-    registry.activity("CheckIfTaskQueuesHavePollers",move|ctx,input|{
-        let matching=matching.clone();
-        let id=namespace_id.clone();
-        async move{
-            let args=value::to_message(value::first(input.as_ref())).map_err(invalid)?;
-            let active=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),result=has_pollers(matching.as_ref(),&id,&ctx.info.namespace,args)=>result.map_err(failed)?};
-            Ok(Some(value::single(value::json(&active))))
-        }
-    });
+    crate::deployment::workflow::pollers::register(registry, matching, namespace_id);
 }
 /// Use a namespace-bound SDK client for activity-only polling.
 pub fn drainage_worker(
