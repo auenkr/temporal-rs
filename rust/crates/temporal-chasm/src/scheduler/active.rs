@@ -1,5 +1,5 @@
-//! Fixed ALLOW_ALL schedules have no completion callback. Persist a single
-//! deterministic start before dispatching it through the History transfer queue.
+//! Fixed ALLOW_ALL schedules have no completion callback. Persist deterministic
+//! starts before dispatching them through the History transfer queue.
 use super::{
     generator::{Generate, Generator},
     invoker::{INVOKER, Invoker},
@@ -43,9 +43,11 @@ impl SideEffectTaskHandler for Execute {
                 .iter()
                 .any(|b| b.attempt > 0 && b.run_id.is_empty()));
         }
-        Ok(
-            matches!(i.buffered_starts.as_slice(), [b] if retry::eligible(i, b) && b.completed.is_some() == b.has_callback),
-        )
+        let starts = &i.buffered_starts;
+        Ok((starts.len() == 1 || starts.iter().all(waiting))
+            && starts
+                .iter()
+                .any(|b| retry::eligible(i, b) && b.completed.is_some() == b.has_callback))
     }
 }
 
@@ -301,134 +303,171 @@ pub(super) fn generate(
     if !fresh(schedule) {
         return Ok(());
     }
-    let i = ctx.data(inv)?;
     let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
-    if !i.buffered_starts.is_empty() {
-        // Go buffers more actions while a start is tried again. Here they wait for its outcome.
-        request(&ctx.as_context(), root)?;
-        let backoff = from_proto_timestamp(i.buffered_starts[0].backoff_time.as_ref());
-        return generate_after(ctx, g, backoff);
-    }
-    if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
-        return Err(invalid());
-    }
-    token(s, false)?;
+    let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
+    let waiting = pending(&ctx.as_context(), root)?.len() as i64;
+    // All starts of one run have the same token, as in Go.
+    let token = token(s, false)?;
     let updated = updated(s.info.as_ref().ok_or_else(invalid)?).is_some();
     let first = match ctx.data(g)?.last_processed_time {
         Some(mark) if updated => boundary(mark.seconds, period)?.max(next_fire(s, period)?),
         Some(mark) => boundary(mark.seconds, period)?,
         None if updated => return Err(invalid()),
         None => next_fire(s, period)?,
+    }
+    .timestamp();
+    // This path only supports integral UTC boundaries. The number of them before a second:
+    let before = |second: i64| ((second - first).max(0) + period - 1) / period;
+    let at = |n: i64| {
+        n.checked_mul(period)
+            .and_then(|seconds| seconds.checked_add(first))
+            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            .ok_or_else(invalid)
     };
-    // This path only supports integral UTC boundaries.
     let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
-    let window = catchup_window(policy, ctx.scheduler_tweakables());
-    let expired = (cutoff(now, window) - first.timestamp()).max(0);
-    if expired > 0 {
-        let skipped = (expired - 1) / period + 1;
-        let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
-        info.missed_catchup_window = info
-            .missed_catchup_window
-            .checked_add(skipped)
-            .ok_or_else(invalid)?;
-        let last = first + chrono::Duration::seconds((skipped - 1) * period);
-        ctx.data_mut(g)?.last_processed_time = Some(to_proto_timestamp(last));
-    }
-    let s = ctx.data(root)?;
-    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
-    let fire = if expired > 0 {
-        first + chrono::Duration::seconds(((expired - 1) / period + 1) * period)
-    } else {
-        first
+    let tweakables = ctx.scheduler_tweakables();
+    let missed = before(cutoff(now, catchup_window(policy, tweakables)));
+    let due = before(now.timestamp() + 1);
+    // Go buffers what is due while earlier starts wait for their next attempt, so that their
+    // delay does not use up the catch-up window. What does not fit is dropped.
+    let room = match tweakables.max_buffer_size {
+        size if size > 0 => (size - waiting).max(0),
+        _ => i64::MAX,
     };
-    if fire > now {
-        let mark = if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
-            s.info.as_ref().ok_or_else(invalid)?.create_time
-        } else {
-            ctx.data(g)?.last_processed_time
-        };
-        let future = upcoming(s, period, now)?;
-        let generator = ctx.data_mut(g)?;
-        generator.last_processed_time = mark;
-        generator.future_action_times = future;
-        return ctx.add_task::<Generate>(g, TaskAttributes::at(fire), GeneratorTask::default());
-    }
-    let b = start(s, token(s, false)?, fire)?;
-    if schedule.state.as_ref().ok_or_else(invalid)?.limited_actions {
-        let s = ctx.data_mut(root)?;
-        s.conflict_token = s.conflict_token.checked_add(1).ok_or_else(invalid)?;
+    let buffered = (due - missed).min(room);
+    let dropped = due - missed - buffered;
+    // Go drops the starts beyond the remaining actions when it readies them.
+    let taken = if limited {
+        let state = schedule.state.as_ref().ok_or_else(invalid)?;
+        buffered.min(state.remaining_actions)
+    } else {
+        buffered
+    };
+    let starts = (missed..missed + taken)
+        .map(|n| start(s, token, at(n)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next = at(due)?;
+    let mark = if due > 0 {
+        Some(to_proto_timestamp(at(due - 1)?))
+    } else if count == 0 && ctx.data(g)?.last_processed_time.is_none() {
+        s.info.as_ref().ok_or_else(invalid)?.create_time
+    } else {
+        ctx.data(g)?.last_processed_time
+    };
+
+    let s = ctx.data_mut(root)?;
+    let info = s.info.as_mut().ok_or_else(invalid)?;
+    let add = |count: i64, more: i64| count.checked_add(more).ok_or_else(invalid);
+    info.missed_catchup_window = add(info.missed_catchup_window, missed)?;
+    info.buffer_dropped = add(info.buffer_dropped, dropped)?;
+    if limited {
+        s.conflict_token = add(s.conflict_token, taken)?;
         s.schedule
             .as_mut()
             .and_then(|v| v.state.as_mut())
             .ok_or_else(invalid)?
-            .remaining_actions -= 1;
+            .remaining_actions -= taken;
     }
+    let more = s.schedule.as_ref().is_some_and(fresh);
+    let future = upcoming(ctx.data(root)?, period, now)?;
     let generator = ctx.data_mut(g)?;
-    generator.last_processed_time = b.actual_time;
-    generator.future_action_times.clear();
-    let i = ctx.data_mut(inv)?;
-    i.last_processed_time = Some(to_proto_timestamp(now));
-    i.buffered_starts.push(b);
-    ctx.add_task::<Execute>(
-        inv,
-        TaskAttributes::immediate(),
-        InvokerExecuteTask::default(),
-    )?;
-    // Go does not wake the generator when it drops a start, but relies on this timer.
-    let more = ctx.data(root)?.schedule.as_ref().is_some_and(fresh);
+    generator.last_processed_time = mark;
+    generator.future_action_times = future;
+    if !starts.is_empty() {
+        let i = ctx.data_mut(inv)?;
+        i.last_processed_time = Some(to_proto_timestamp(now));
+        i.buffered_starts.extend(starts);
+        retry::add_tasks(ctx, inv)?;
+    }
     if more {
-        generate_after(ctx, g, fire + chrono::Duration::seconds(period))?;
+        ctx.add_task::<Generate>(g, TaskAttributes::at(next), GeneratorTask::default())?;
     }
     Ok(())
 }
 
-// A timer that is not later than the generator's mark would be dropped.
-fn generate_after(
-    ctx: &mut MutableContext<'_>,
-    g: Handle<Generator>,
-    time: chrono::DateTime<chrono::Utc>,
-) -> Result<(), ServiceError> {
-    let at = time.max(ctx.now() + chrono::Duration::seconds(1));
-    ctx.add_task::<Generate>(g, TaskAttributes::at(at), GeneratorTask::default())
+/// A start that has no result yet.
+fn waiting(b: &BufferedStart) -> bool {
+    b.attempt > 0
+        && b.run_id.is_empty()
+        && b.start_time.is_none()
+        && b.completed.is_none()
+        && !b.has_callback
+        && !b.manual
+        && b.overlap_policy == ScheduleOverlapPolicy::AllowAll as i32
 }
 
-/// The request of the only pending start. Go may have buffered it, and may have tried it before.
-pub fn request(
-    ctx: &Context<'_>,
+/// The starts without a result. Go may have buffered them, and may have tried them before.
+/// Fails if there is anything else in the invoker, or if a start is not an action of the
+/// current spec that the generator has passed.
+pub(super) fn pending<'a>(
+    ctx: &Context<'a>,
     root: Handle<Scheduler>,
-) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+) -> Result<&'a [BufferedStart], ServiceError> {
     let s = ctx.data(root)?;
-    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
-    let period = period(schedule).ok_or_else(invalid)?;
+    let period = s
+        .schedule
+        .as_ref()
+        .and_then(period)
+        .ok_or_else(invalid)?;
     let (generator, i) = super::listing::components(ctx, root)?;
-    let [b] = i.buffered_starts.as_slice() else {
-        return Err(invalid());
-    };
     let info = s.info.as_ref().ok_or_else(invalid)?;
-    let time = b.actual_time.ok_or_else(invalid)?;
-    let fire = from_proto_timestamp(Some(&time));
-    // An action of the current spec that the generator has passed. Go leaves the desired time empty.
-    if time.nanos != 0
-        || time.seconds.rem_euclid(period) != 0
-        || fire <= from_proto_timestamp(Some(&info.create_time.ok_or_else(invalid)?))
-        || updated(info).is_some_and(|t| fire <= from_proto_timestamp(Some(&t)))
-        || fire > from_proto_timestamp(generator.last_processed_time.as_ref())
-        || s.closed
+    let supported = |b: &BufferedStart| {
+        let (Some(time), Some(created)) = (b.actual_time, info.create_time) else {
+            return false;
+        };
+        let fire = from_proto_timestamp(Some(&time));
+        // Go leaves the desired time empty.
+        waiting(b)
+            && time.nanos == 0
+            && time.seconds.rem_euclid(period) == 0
+            && fire > from_proto_timestamp(Some(&created))
+            && updated(info).is_none_or(|t| fire > from_proto_timestamp(Some(&t)))
+            && fire <= from_proto_timestamp(generator.last_processed_time.as_ref())
+            && b.nominal_time == b.actual_time
+            && b.desired_time.is_none_or(|t| t == time)
+    };
+    if s.closed
         || s.sentinel
         || s.workflow_migration.is_some()
         || s.namespace_id != ctx.execution_key().namespace_id
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
-        || b.attempt < 1
-        || b.desired_time.is_some_and(|t| t != time)
+        || !i.buffered_starts.iter().all(supported)
     {
         return Err(invalid());
     }
-    // Actions that Go buffered later, and that have started already, also advanced the token.
-    let latest = token(s, true)?;
+    Ok(&i.buffered_starts)
+}
+
+/// The requests of the starts that are ready, as many as Go sends in one task.
+pub fn requests(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+) -> Result<Vec<StartWorkflowExecutionRequest>, ServiceError> {
+    let starts = pending(ctx, root)?;
+    let (_, i) = super::listing::components(ctx, root)?;
+    let limit = match ctx.scheduler_tweakables().max_actions_per_execution {
+        limit if limit > 0 => limit as usize,
+        _ => Tweakables::default().max_actions_per_execution as usize,
+    };
+    let ready = starts.iter().filter(|b| retry::eligible(i, b)).take(limit);
+    ready.map(|b| request(ctx.data(root)?, b)).collect()
+}
+
+/// The request of a pending start, whose ID must be one that this schedule can have.
+pub(super) fn request(
+    s: &SchedulerState,
+    b: &BufferedStart,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    // Each limited action advances the token. A start keeps the one from when it was buffered,
+    // while others of the same run and of later ones are taken.
+    const OTHERS: i64 = 2000;
+    let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
-    let others = if limited { 100 } else { 0 };
+    let latest = token(s, true)?;
+    let others = if limited { OTHERS } else { 0 };
+    let fire = from_proto_timestamp(b.actual_time.as_ref());
     for token in ((latest - others).max(1)..=latest).rev() {
         let expected = BufferedStart {
             desired_time: b.desired_time,
@@ -473,6 +512,7 @@ pub(super) mod tests {
         Tweakables {
             default_catchup_window: next(),
             min_catchup_window: next(),
+            ..Default::default()
         }
     }
 
@@ -517,8 +557,8 @@ pub(super) mod tests {
     }
 
     /// The configured default and minimum, persisted policies, the time, and what Go's
-    /// `ProcessTimeRange` makes of them: the creation time, the missed actions, whether an action
-    /// starts, and the time of that start or of the next wakeup.
+    /// `ProcessTimeRange` makes of them: the creation time, the missed actions, the number of
+    /// starts, and the time of the first one or of the next wakeup.
     #[test]
     #[ignore = "requires Go scheduler catch-up fixtures"]
     fn generator_misses_the_same_actions_as_go() {
@@ -633,7 +673,7 @@ pub(super) mod tests {
                         &InvokerExecuteTask::default(),
                     )?;
                     let starts = ctx.data(inv)?.buffered_starts.clone();
-                    Ok((starts, valid, request(ctx, root)))
+                    Ok((starts, valid, requests(ctx, root)))
                 })
                 .unwrap();
             assert_eq!(starts, std::slice::from_ref(&start), "{row}");
@@ -642,7 +682,7 @@ pub(super) mod tests {
                 assert_eq!(after.buffered_starts, starts, "{row}");
                 assert_eq!(info.missed_catchup_window, 0, "{row}");
                 assert!(valid, "{row}");
-                assert_eq!(request.unwrap().request_id, start.request_id, "{row}");
+                assert_eq!(request.unwrap()[0].request_id, start.request_id, "{row}");
             } else {
                 // The only starts that expire in Go. They are refused here, and never sent.
                 let window = catchup_window(&policies, configured).max(Duration::from_secs(5));

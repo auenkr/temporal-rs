@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"go.temporal.io/server/chasm/lib/scheduler/internal"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/util"
 	"google.golang.org/protobuf/encoding/protodelim"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -173,8 +176,8 @@ func recordDeadline(t *testing.T) {
 	}
 }
 
-// Which actions the generator misses, for the test in active.rs. Rust buffers one start at a time, so
-// only the first one is recorded. ProcessBuffer runs in the same transaction and must not drop any.
+// Which actions the generator misses, for the test in active.rs: the number of starts and the time of
+// the first one are recorded. ProcessBuffer runs in the same transaction and must not drop any.
 func recordCatchup(t *testing.T) {
 	env := newTestEnv(t)
 	s := env.Scheduler
@@ -205,7 +208,7 @@ func recordCatchup(t *testing.T) {
 					require.NoError(t, err)
 					next := timestamppb.New(result.NextWakeupTime)
 					if len(result.BufferedStarts) > 0 {
-						s.Info.ActionCount = 1
+						s.Info.ActionCount = int64(len(result.BufferedStarts))
 						next = result.BufferedStarts[0].ActualTime
 						missed := s.Info.MissedCatchupWindow
 						kept := processBuffer(t, env, windows, now, result.BufferedStarts).BufferedStarts
@@ -297,28 +300,36 @@ func TestRustEarlyCallback(t *testing.T) {
 	}
 }
 
-// A schedule in Go whose starts fail, for the test in retry.rs. The generator buffers the actions, and
-// all tasks run at the time that Go armed them for.
+// retries runs the tasks of one schedule with an action every ten seconds, and writes each step for the
+// test in retry.rs.
 type retries struct {
 	t       *testing.T
 	file    *os.File
 	env     *invokerExecuteTestEnv
 	invoker *scheduler.Invoker
 	policy  [2]time.Duration
-	fail    func(workflowID string) error
-	request *workflowservice.StartWorkflowExecutionRequest
+	// The outcome of a start that is tried now.
+	outcome func(start *schedulespb.BufferedStart) error
+
+	mutex sync.Mutex
+	calls []proto.Message // Each request, and the status of its response.
 }
 
-func newRetries(t *testing.T, file *os.File, policy [2]time.Duration, limit int64, updated bool) *retries {
+const retryPeriod = 10 * time.Second
+
+func newRetries(t *testing.T, file *os.File, policy [2]time.Duration, window time.Duration, limit int64, updated bool) *retries {
 	schedule := defaultSchedule()
-	schedule.Spec.Interval[0].Interval = durationpb.New(10 * time.Second)
+	schedule.Spec.Interval[0].Interval = durationpb.New(retryPeriod)
 	schedule.Spec.Interval[0].Phase = nil
 	schedule.Action.GetStartWorkflow().WorkflowId = "target"
 	schedule.Action.GetStartWorkflow().TaskQueue = &taskqueuepb.TaskQueue{Name: "queue"}
 	schedule.Policies = &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}
+	if window > 0 {
+		schedule.Policies.CatchupWindow = durationpb.New(window)
+	}
 	schedule.State = &schedulepb.ScheduleState{LimitedActions: limit > 0, RemainingActions: limit}
 	env := newTestEnv(t, withSchedule(schedule))
-	env.AllowStuck("the test runs the generator, not its timer")
+	env.AllowStuck("the test runs the tasks, not their timers")
 	config := defaultConfig()
 	config.RetryPolicy = func() backoff.RetryPolicy {
 		return backoff.NewExponentialRetryPolicy(policy[0]).WithMaximumInterval(policy[1]).WithExpirationInterval(backoff.NoInterval)
@@ -334,12 +345,17 @@ func newRetries(t *testing.T, file *os.File, policy [2]time.Duration, limit int6
 	}}
 	client.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
 		func(_ context.Context, request *workflowservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.StartWorkflowExecutionResponse, error) {
-			if err := r.fail(request.WorkflowId); err != nil {
-				r.request = request
-				return nil, err
+			r.mutex.Lock()
+			defer r.mutex.Unlock()
+			n := slices.IndexFunc(r.invoker.BufferedStarts, func(b *schedulespb.BufferedStart) bool { return b.RequestId == request.RequestId })
+			err := r.outcome(r.invoker.BufferedStarts[n])
+			var status proto.Message = &commonpb.WorkflowType{}
+			if err != nil {
+				status = serviceerror.ToStatus(err).Proto()
 			}
-			if r.request == nil {
-				r.request = request
+			r.calls = append(r.calls, request, status)
+			if err != nil {
+				return nil, err
 			}
 			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run"}, nil
 		})
@@ -355,17 +371,6 @@ func newRetries(t *testing.T, file *os.File, policy [2]time.Duration, limit int6
 	return r
 }
 
-func (r *retries) generate(at time.Time, attributes chasm.TaskAttributes) {
-	r.env.TimeSource.Update(at)
-	generator := r.env.Scheduler.Generator.Get(r.env.MutableContext())
-	_, err := chasmtest.ExecutePureTask(context.Background(), r.env.engine, generator, newGeneratorHandler(r.env.testEnv), attributes, &schedulerpb.GeneratorTask{})
-	require.NoError(r.t, err)
-	for _, start := range r.invoker.BufferedStarts {
-		require.Positive(r.t, start.Attempt)
-		require.Nil(r.t, start.DesiredTime)
-	}
-}
-
 func (r *retries) state() *schedulerpb.SchedulerMigrationState {
 	ctx := r.env.ReadContext()
 	return proto.Clone(&schedulerpb.SchedulerMigrationState{
@@ -375,67 +380,85 @@ func (r *retries) state() *schedulerpb.SchedulerMigrationState {
 	}).(*schedulerpb.SchedulerMigrationState)
 }
 
-// The tasks that Go persisted with the invoker.
-func (r *retries) tasks() proto.Message {
-	return r.env.Node.Snapshot(nil).Nodes["Invoker"].GetMetadata().GetComponentAttributes()
-}
-
-func (r *retries) write(kind string, before *schedulerpb.SchedulerMigrationState, failure error, after *schedulerpb.SchedulerMigrationState, tasks proto.Message) {
-	request := r.request
-	if request == nil {
-		request = &workflowservice.StartWorkflowExecutionRequest{}
-	}
-	var status proto.Message = &commonpb.WorkflowType{}
-	if failure != nil {
-		status = serviceerror.ToStatus(failure).Proto()
-	}
-	writeRow(r.t, r.file, r.policy, &commonpb.WorkflowType{Name: kind}, timestamppb.New(r.env.TimeSource.Now()),
-		status, request, before, after, tasks, r.state())
-}
-
-// execute runs the task that sends the request, which fails with the error for the first action.
-func (r *retries) execute(failure error, record bool) {
+// step writes the kind, the time, the calls, and the state and persisted tasks around a task.
+func (r *retries) step(kind string, run func() bool) bool {
 	before := r.state()
-	first := r.invoker.BufferedStarts[0]
-	id, attempt := first.RequestId, first.Attempt
-	r.request = nil
-	r.fail = func(workflowID string) error {
-		if workflowID == first.WorkflowId {
-			return failure
-		}
-		return nil
+	r.calls = nil
+	if dropped := run(); dropped {
+		require.True(r.t, proto.Equal(before, r.state()))
+		return false
 	}
-	require.False(r.t, executeTaskOnce(r.t, r.env, r.invoker))
-	require.Equal(r.t, attempt <= 10, r.request != nil)
-	after, tasks := r.state(), r.tasks()
-	pending := len(r.invoker.BufferedStarts) > 0 && r.invoker.BufferedStarts[0].RequestId == id
-	if pending {
-		// Nothing is sent during the backoff.
-		require.Equal(r.t, attempt+1, r.invoker.BufferedStarts[0].Attempt)
-		require.True(r.t, executeTaskOnce(r.t, r.env, r.invoker))
-	} else if failure != nil {
-		// Go relies on the timer of the generator. Run it now to see the next actions.
-		r.generate(r.env.TimeSource.Now(), chasm.TaskAttributes{})
+	for _, start := range r.invoker.BufferedStarts {
+		require.Positive(r.t, start.Attempt)
+		require.Nil(r.t, start.DesiredTime)
 	}
-	if record {
-		r.write("execute", before, failure, after, tasks)
-	}
+	row := []proto.Message{&commonpb.WorkflowType{Name: kind}, timestamppb.New(r.env.TimeSource.Now()), &durationpb.Duration{Seconds: int64(len(r.calls) / 2)}}
+	nodes := r.env.Node.Snapshot(nil).Nodes
+	row = append(append(row, r.calls...), before, r.state(),
+		nodes["Invoker"].GetMetadata().GetComponentAttributes(), nodes["Generator"].GetMetadata().GetComponentAttributes())
+	writeRow(r.t, r.file, r.policy, row...)
+	return true
 }
 
-// process ends the backoff, late by some time.
-func (r *retries) process(late time.Duration, record bool) {
-	before := r.state()
-	at := r.invoker.BufferedStarts[0].BackoffTime.AsTime()
-	r.env.TimeSource.Update(at.Add(late))
-	r.request = nil
+// boundary is the time of the next action that the generator has not seen.
+func (r *retries) boundary() time.Time {
+	g := r.env.Scheduler.Generator.Get(r.env.ReadContext())
+	mark := util.MaxTime(g.LastProcessedTime.AsTime(), g.LastProcessedTaskTime.AsTime())
+	return mark.Truncate(retryPeriod).Add(retryPeriod)
+}
+
+func (r *retries) generate(now time.Time) {
+	at := r.boundary()
+	r.env.TimeSource.Update(now)
+	require.True(r.t, r.step("generate", func() bool {
+		generator := r.env.Scheduler.Generator.Get(r.env.MutableContext())
+		dropped, err := chasmtest.ExecutePureTask(context.Background(), r.env.engine, generator, newGeneratorHandler(r.env.testEnv), chasm.TaskAttributes{ScheduledTime: at}, &schedulerpb.GeneratorTask{})
+		require.NoError(r.t, err)
+		return dropped
+	}))
+}
+
+// execute sends requests, unless all starts are waiting.
+func (r *retries) execute() bool {
+	return r.step("execute", func() bool { return executeTaskOnce(r.t, r.env, r.invoker) })
+}
+
+// process ends the backoff that is due at a time.
+func (r *retries) process(at, now time.Time) {
+	r.env.TimeSource.Update(now)
 	handler := scheduler.NewInvokerProcessBufferTaskHandler(scheduler.InvokerTaskHandlerOptions{
 		Config: defaultConfig(), MetricsHandler: metrics.NoopMetricsHandler, BaseLogger: log.NewNoopLogger(), SpecProcessor: r.env.SpecProcessor,
 	})
-	dropped, err := chasmtest.ExecutePureTask(context.Background(), r.env.engine, r.invoker, handler, chasm.TaskAttributes{ScheduledTime: at}, &schedulerpb.InvokerProcessBufferTask{})
-	require.NoError(r.t, err)
-	require.False(r.t, dropped)
-	if record {
-		r.write("process", before, nil, r.state(), r.tasks())
+	require.True(r.t, r.step("process", func() bool {
+		dropped, err := chasmtest.ExecutePureTask(context.Background(), r.env.engine, r.invoker, handler, chasm.TaskAttributes{ScheduledTime: at}, &schedulerpb.InvokerProcessBufferTask{})
+		require.NoError(r.t, err)
+		return dropped
+	}))
+}
+
+// run takes the tasks in the order of their timers, each a bit late, until a time or until done.
+func (r *retries) run(until time.Time, done func() bool) {
+	lates := []time.Duration{0, 1, 300 * time.Millisecond}
+	for n := 0; !done(); n++ {
+		late := lates[n%3]
+		boundary := r.boundary()
+		var backoff time.Time
+		for _, start := range r.invoker.BufferedStarts {
+			at := start.BackoffTime.AsTime()
+			if at.After(r.invoker.LastProcessedTime.AsTime()) && (backoff.IsZero() || at.Before(backoff)) {
+				backoff = at
+			}
+		}
+		if !backoff.IsZero() && backoff.Before(boundary) {
+			r.process(backoff, util.MaxTime(backoff.Add(late), r.env.TimeSource.Now()))
+		} else {
+			r.generate(util.MaxTime(boundary.Add(late), r.env.TimeSource.Now()))
+		}
+		if r.env.TimeSource.Now().After(until) {
+			return
+		}
+		for r.execute() {
+		}
 	}
 }
 
@@ -444,64 +467,87 @@ func recordRetries(t *testing.T) {
 	require.NoError(t, err)
 	defer file.Close()
 	unavailable := serviceerror.NewUnavailable("unavailable")
+	exhausted := serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "exhausted")
+	late := serviceerror.NewDeadlineExceeded("late")
+	missing := serviceerror.NewNotFound("missing")
 	failures := []error{
-		nil,
-		unavailable,
-		serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "exhausted"),
-		serviceerror.NewDeadlineExceeded("late"),
+		nil, unavailable, exhausted, late, missing,
 		serviceerror.NewInternal("internal"),
-		serviceerror.NewNotFound("missing"),
 		serviceerror.NewNamespaceNotFound("missing"),
 		serviceerror.NewInvalidArgument("invalid"),
 		serviceerror.NewPermissionDenied("denied", ""),
 		serviceerror.NewWorkflowExecutionAlreadyStarted("started", "request", "run"),
 	}
-	lates := []time.Duration{0, 1, 1500 * time.Millisecond}
-	for _, policy := range [][2]time.Duration{{time.Second, time.Minute}, {300 * time.Millisecond, 7 * time.Second}} {
-		for _, limit := range []int64{0, 1, 3} {
-			for _, updated := range []bool{false, true} {
-				start := func() *retries {
-					r := newRetries(t, file, policy, limit, updated)
-					at := r.env.TimeSource.Now().Truncate(10 * time.Second).Add(10 * time.Second)
-					r.generate(at.Add(300*time.Millisecond), chasm.TaskAttributes{ScheduledTime: at})
-					require.Len(t, r.invoker.BufferedStarts, 1)
-					return r
-				}
-				// All attempts of one start, and the one that drops it.
-				r := start()
-				for attempt := range 11 {
-					r.execute(unavailable, true)
-					if attempt < 10 {
-						r.process(lates[attempt%3], true)
+	never := func() bool { return false }
+	policies := [][2]time.Duration{{time.Second, time.Minute}, {300 * time.Millisecond, 7 * time.Second}}
+	for p, policy := range policies {
+		// One start, whose first, second and tenth attempts have each outcome. An eleventh is not made.
+		for _, failure := range failures {
+			for _, attempt := range []int64{1, 2, 10} {
+				r := newRetries(t, file, policy, 0, 1, attempt == 2)
+				tried := false
+				r.outcome = func(start *schedulespb.BufferedStart) error {
+					tried = tried || start.Attempt == attempt
+					if start.Attempt < attempt {
+						return unavailable
 					}
+					return failure
 				}
-				for _, failure := range failures {
-					for _, attempts := range []int{0, 1, 9} {
-						r := start()
-						for range attempts {
-							r.execute(unavailable, false)
-							r.process(0, false)
-						}
-						r.execute(failure, true)
-					}
-				}
-				if limit == 1 {
-					continue
-				}
-				// Two actions at once. The second one starts, and leaves the older one to be tried again.
-				r = newRetries(t, file, policy, limit, updated)
-				at := r.env.TimeSource.Now().Truncate(10 * time.Second).Add(20 * time.Second)
-				r.generate(at, chasm.TaskAttributes{ScheduledTime: at.Add(-10 * time.Second)})
-				require.Len(t, r.invoker.BufferedStarts, 2)
-				r.request = nil
-				r.write("refuse", r.state(), nil, r.state(), r.tasks())
-				r.execute(unavailable, false)
-				require.Len(t, r.invoker.BufferedStarts, 1)
-				r.process(0, true)
-				r.execute(unavailable, true)
-				r.process(1, true)
-				r.execute(serviceerror.NewNotFound("missing"), true)
+				r.run(r.env.TimeSource.Now().Add(time.Hour), func() bool {
+					return tried && (attempt < 10 || len(r.invoker.BufferedStarts) == 0)
+				})
 			}
 		}
+		// Many starts that wait at once, longer than the shorter window. The first ones are due together.
+		for l, limit := range []int64{0, 4, 40} {
+			for u, updated := range []bool{false, true} {
+				for o := range 4 {
+					window := []time.Duration{0, 12 * time.Second}[(p+l+u+o)%2]
+					r := newRetries(t, file, policy, window, limit, updated)
+					origin := r.env.TimeSource.Now()
+					length := 200 * time.Second
+					switch o {
+					case 0: // Frontend comes back.
+						r.outcome = func(*schedulespb.BufferedStart) error {
+							if r.env.TimeSource.Now().Before(origin.Add(130 * time.Second)) {
+								return unavailable
+							}
+							return nil
+						}
+					case 1: // It does not, for longer than the attempts take.
+						length = 330 * time.Second
+						r.outcome = func(*schedulespb.BufferedStart) error { return unavailable }
+					case 2: // Each attempt has another outcome.
+						outcomes := []error{unavailable, nil, late, missing, exhausted, unavailable, unavailable}
+						r.outcome = func(start *schedulespb.BufferedStart) error {
+							return outcomes[(start.ActualTime.Seconds/10*3+start.Attempt)%7]
+						}
+					case 3: // The generator did not run for a while.
+						r.generate(origin.Add(123 * time.Second))
+						r.outcome = func(start *schedulespb.BufferedStart) error {
+							if start.Attempt == 1 && start.ActualTime.Seconds%20 == 0 {
+								return unavailable
+							}
+							return nil
+						}
+						for r.execute() {
+						}
+					}
+					r.run(origin.Add(length), never)
+				}
+			}
+		}
+	}
+	// More than the buffer holds, and then an action that finds it full.
+	for _, limit := range []int64{0, 1500} {
+		r := newRetries(t, file, policies[0], 0, limit, false)
+		r.outcome = func(*schedulespb.BufferedStart) error { return unavailable }
+		r.generate(r.boundary().Add(1003 * retryPeriod))
+		require.Len(t, r.invoker.BufferedStarts, 1000)
+		require.EqualValues(t, 4, r.env.Scheduler.Info.BufferDropped)
+		require.True(t, r.execute())
+		r.generate(r.boundary())
+		require.Len(t, r.invoker.BufferedStarts, 1000)
+		require.EqualValues(t, 5, r.env.Scheduler.Info.BufferDropped)
 	}
 }
