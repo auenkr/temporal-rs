@@ -92,6 +92,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-archive", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true", "RUNNER_TEMP=" + os.Getenv("RUNNER_TEMP")}
+	if os.Getenv("CANARY_ARCHIVE_CURSOR") == "true" {
+		if os.Getenv("CANARY_ARCHIVE_SWAP") != "true" {
+			return fmt.Errorf("cursor transfer requires Frontend replacement")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_CURSOR=true")
+	}
 	if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_SWAP=true")
 		if err := replace(ctx, cmd, c, impl, dir, arm, ns, check); err != nil {

@@ -218,6 +218,11 @@ func run() error {
 			return err
 		}
 		fmt.Println("primary describe=NotFound skip=NotFound visibility=0")
+		if os.Getenv("CANARY_ARCHIVE_CURSOR") == "true" {
+			if err := archiveCursor(ctx, c, ns, dir, stage, save); err != nil {
+				return err
+			}
+		}
 		for _, id := range ids {
 			e := executions[id]
 			h, err := read(e, true)
@@ -268,4 +273,59 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// Keep the token opaque. The replacement's first archived list starts at
+// page two, without a fresh list or a translation of the original token.
+func archiveCursor(ctx context.Context, c client.Client, ns, dir, stage string, save func(string, proto.Message) error) error {
+	r := &api.ListArchivedWorkflowExecutionsRequest{
+		Namespace: ns, PageSize: 1, Query: "WorkflowType = 'ArchiveEcho' AND ExecutionStatus = 'Completed'",
+	}
+	svc := c.WorkflowService()
+	path := filepath.Join(dir, "page-one.token")
+	start := 1
+	if stage != "" {
+		token, err := os.ReadFile(path)
+		if err != nil || len(token) == 0 {
+			return fmt.Errorf("missing saved archive cursor: %v", err)
+		}
+		r.NextPageToken = token
+		start = 2
+	}
+	for i := start; i <= 3; i++ {
+		name := fmt.Sprintf("%scursor-%d", stage, i)
+		if err := save(name+"-request", r); err != nil {
+			return err
+		}
+		page, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if err := save(name, page); err != nil {
+			return err
+		}
+		if i == 3 {
+			if len(page.Executions) != 0 || len(page.NextPageToken) != 0 {
+				return fmt.Errorf("%s expected empty terminal page", name)
+			}
+			break
+		}
+		if len(page.Executions) != 1 || len(page.NextPageToken) == 0 {
+			return fmt.Errorf("%s expected one result and cursor", name)
+		}
+		if i == 1 {
+			if err := os.WriteFile(path, page.NextPageToken, 0600); err != nil {
+				return err
+			}
+		}
+		r.NextPageToken = page.NextPageToken
+	}
+	r.NextPageToken = []byte("invalid-archive-cursor")
+	_, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+	var invalid *serviceerror.InvalidArgument
+	if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
+		return fmt.Errorf("malformed archive token: %v", err)
+	}
+	fmt.Printf("archive cursor stage=%q start=%d terminal=empty malformed=InvalidArgument\n", stage, start)
+	return nil
 }

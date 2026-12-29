@@ -11,7 +11,34 @@ import uuid
 sdk = runpy.run_path(str(Path(__file__).with_name('check-sdk-canary.py')))
 require = sdk['require']
 swap = os.getenv('CANARY_ARCHIVE_SWAP') == 'true'
+cursor = os.getenv('CANARY_ARCHIVE_CURSOR') == 'true'
+require(not cursor or swap, 'cursor requires replacement')
 names = ('archive-target', 'archive-control')
+
+
+def verify_cursor(data, namespace):
+    first = data['cursor-1.json']
+    second = data['cursor-2.json']
+    require(first['nextPageToken'] != second['nextPageToken'] and
+            base64.b64decode(first['nextPageToken'], validate=True) == data['saved_token'], 'saved token')
+    # Sequentially started workflows close in reverse listing order.
+    require(first['executions'] == data['archive-control-visibility.json']['executions']
+            and second['executions'] == data['archive-target-visibility.json']['executions'], 'reference order')
+    for stage in ('', 'replacement-'):
+        token = first['nextPageToken'] if stage else ''
+        for i in range(2 if stage else 1, 4):
+            key = f'{stage}cursor-{i}'
+            req = data[key+'-request.json']
+            require(req['namespace'] == namespace and req['pageSize'] == 1 and
+                    req['query'] == "WorkflowType = 'ArchiveEcho' AND ExecutionStatus = 'Completed'", 'cursor scope')
+            require(req.get('nextPageToken', '') == token, 'cursor input')
+            page = data[key+'.json']
+            if i == 3:
+                require(not page.get('executions') and not page.get('nextPageToken'), 'terminal page')
+            else:
+                require(page['executions'] == data[f'cursor-{i}.json']['executions'], 'resumed record')
+                token = page.get('nextPageToken')
+                require(token and token != req.get('nextPageToken'), 'cursor progress')
 
 
 def verify(data, arm):
@@ -73,6 +100,8 @@ def verify(data, arm):
             page = data['replacement-'+name+'-visibility.json']
             require(page.get('nextPageToken') and page['executions'] == data[name+'-visibility.json']['executions'],
                     'second visibility')
+    if cursor:
+        verify_cursor(data, ns)
     return ns, runs
 
 
@@ -82,6 +111,8 @@ failed = []
 for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
     try:
         data = sdk['read'](root / arm)
+        if cursor:
+            data['saved_token'] = (root / arm / 'page-one.token').read_bytes()
         ns, runs = verify(data, arm)
         require(ns not in namespaces and runs.isdisjoint(seen), 'shared evidence')
         namespaces.add(ns)
@@ -89,6 +120,8 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
         controls = ['archive mismatch', 'archive identity', 'drain', 'peer continuity']
         if swap:
             controls.extend(['replacement', 'primary removal', 'same store', 'second history', 'second visibility'])
+        if cursor:
+            controls.extend(['saved token', 'cursor input', 'resumed record', 'terminal page', 'cursor scope'])
         for reason in controls:
             bad = copy.deepcopy(data)
             if reason == 'archive mismatch':
@@ -108,6 +141,16 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 bad['replacement-archive-target-archived.json']['events'].pop()
             elif reason == 'second visibility':
                 bad['replacement-archive-target-visibility.json'] = bad['replacement-archive-control-visibility.json']
+            elif reason == 'saved token':
+                bad['saved_token'] = b''
+            elif reason == 'cursor input':
+                bad['replacement-cursor-2-request.json']['nextPageToken'] = ''
+            elif reason == 'resumed record':
+                bad['replacement-cursor-2.json']['executions'] = bad['cursor-1.json']['executions']
+            elif reason == 'terminal page':
+                bad['replacement-cursor-3.json']['nextPageToken'] = bad['cursor-1.json']['nextPageToken']
+            elif reason == 'cursor scope':
+                bad['replacement-cursor-2-request.json']['query'] = ''
             else:
                 bad['after.json']['history']['pid'] = 0
             try:
@@ -116,6 +159,8 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 require(str(err) == reason, 'wrong rejection')
             else:
                 raise ValueError('accepted '+reason)
+        if cursor:
+            print(arm, 'archive cursor matched reference=1+1+0 replacement=1+0 unique=2')
         print(arm, f'archival.history=2 archival.visibility=2 completed=2 primary=0 controls={len(controls)} readers={1+int(swap)}')
     except (KeyError, ValueError, TypeError) as err:
         print(arm, 'archive evidence failed', err)
