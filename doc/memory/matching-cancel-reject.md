@@ -38,3 +38,34 @@ Both paths require empty successful poll replies. The public history must
 end at termination immediately after the workflow or activity schedule.
 This tests closed executions, without simulating transient History errors,
 caller disconnects or peer loss.
+
+## Transient failures before a recorded start
+
+[Actions 52537143771](https://github.com/auenkr/temporal-rs/actions/runs/52537143771/job/162545211132)
+passed all 16 cases on 2026-12-29 at `d55f6643fa4108722535dbd5e8a39e94b7976cd7`.
+The [manual comparison](../../.github/workflows/matching-cancel-transient.yml)
+ran Go/Go, Go/Rust, Rust/Go and Rust/Rust with direct and forwarded
+workflow and activity polls. Both Matching binaries ran without overlays.
+The other roles used Go `6f1263af4e13f70502187053004d4680d582e043`.
+
+The [History overlay](../../evals/scripts/matching-transient-overlay.py)
+intercepts only the armed worker before any start mutation. Unavailable
+triggered a transport retry with the same request ID. Namespace-scoped
+ResourceExhausted with cause BusyWorkflow then led to a new Matching
+start request ID for the same workflow, run and scheduled event. The
+probe held that third call, shut down the original worker and released
+the call with BusyWorkflow. No fourth call came from the stopped worker.
+
+Direct shutdown counted zero during the matched start. Forwarded shutdown
+counted the one remaining child registration. Both returned zero on
+replay. The original poll ended empty. A fresh worker polling the writer
+received **attempt one** and completed the original execution. The eight
+workflow histories contained five events each and the eight activity
+histories eleven each. No runtime difference was observed.
+
+This is a controlled RPC error sequence on PostgreSQL. It does not
+exercise a network outage or sustained throttling. The successful-start
+and NotFound controls retain their separate workflows and earlier results.
+[Artifact 18152251653](https://github.com/auenkr/temporal-rs/actions/runs/52537143771/artifacts/18152251653)
+retains request IDs, process logs and histories for seven days.
+The temporary branch trigger was removed after verification.

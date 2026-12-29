@@ -1,9 +1,6 @@
 name: Matching recovery after transient History start failures
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-transient]
-    paths: [.github/workflows/matching-cancel-transient.yml]
 permissions:
   contents: read
 jobs:
