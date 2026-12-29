@@ -1,6 +1,7 @@
 package workerdeployment
 
 import (
+	compute "go.temporal.io/api/compute/v1"
 	deployment "go.temporal.io/api/deployment/v1"
 	protocol "go.temporal.io/api/protocol/v1"
 	update "go.temporal.io/api/update/v1"
@@ -44,6 +45,11 @@ func TestParentCommands(t *testing.T) {
 	if asyncRamp {
 		cases = []string{"async_set", "async_change", "async_clear", "async_identity", "async_sync_failed", "version_batches", "version_write_error", "version_wait_error", "version_empty", "version_zero"}
 	}
+	provision := os.Getenv("DEPLOY_PROVISION") == "1"
+	if provision {
+		require.False(t, batch)
+		cases = []string{"provision_ok", "provision_nil", "provision_update_failed", "provision_start_failed", "provision_cleanup_failed", "provision_duplicate"}
+	}
 	for _, scenario := range cases {
 		child := strings.HasPrefix(scenario, "version_")
 		t.Run(scenario, func(t *testing.T) {
@@ -69,7 +75,7 @@ func TestParentCommands(t *testing.T) {
 				}, func() int { return 100 }, func() bool { return false }, args)
 			}
 			params := &deploy.WorkerDeploymentWorkflowArgs{NamespaceName: queue, NamespaceId: "fixture-id", DeploymentName: "demo"}
-			if scenario == "duplicate" || scenario == "summary" {
+			if scenario == "duplicate" || scenario == "summary" || scenario == "provision_duplicate" {
 				params.State = &deploy.WorkerDeploymentLocalState{Versions: map[string]*deploy.WorkerDeploymentVersionSummary{"demo.build": {Version: "demo.build", CreateRequestId: "request-1", CreateTime: timestamppb.New(time.Unix(123, 0))}}}
 			}
 			var plan *batchPlan
@@ -79,6 +85,12 @@ func TestParentCommands(t *testing.T) {
 			var accepted int64
 			var responded bool
 			var starts, memos int
+			group := &compute.ComputeConfigScalingGroup{Provider: &compute.ComputeProvider{Type: "fixture"}, RegionIds: []string{"west", "east"}, TaskQueueTypes: []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY}, Scaler: &compute.ComputeScaler{Type: "fixed"}}
+			summary := &compute.ComputeConfigSummary{ScalingGroups: map[string]*compute.ComputeConfigScalingGroupSummary{"primary": {ProviderType: "reported", RegionIds: []string{"east"}, TaskQueueTypes: group.TaskQueueTypes}}}
+			if scenario == "provision_nil" {
+				summary = nil
+			}
+			external := &deployment.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "build"}
 			opts := workflow.RegisterOptions{Name: WorkerDeploymentWorkflowType}
 			var runner any = parent
 			var initial proto.Message = params
@@ -108,7 +120,11 @@ func TestParentCommands(t *testing.T) {
 				started := int64(len(hist.Events))
 				task := &ws.PollWorkflowTaskQueueResponse{TaskToken: []byte("fixture"), WorkflowExecution: exec, WorkflowType: typ, History: hist, StartedEventId: started, PreviousStartedEventId: previous, Attempt: 1, WorkflowExecutionTaskQueue: q}
 				if turn == 1 && scenario != "summary" && scenario != "force" {
-					args, err := dc.ToPayloads(&deploy.CreateWorkerDeploymentVersionArgs{Identity: "mock", Version: "demo.build", RequestId: "request-1"})
+					create := &deploy.CreateWorkerDeploymentVersionArgs{Identity: "mock", Version: "demo.build", RequestId: "request-1"}
+					if provision {
+						create.ComputeConfig = &compute.ComputeConfig{ScalingGroups: map[string]*compute.ComputeConfigScalingGroup{"primary": group}}
+					}
+					args, err := dc.ToPayloads(create)
 					require.NoError(t, err)
 					method := CreateWorkerDeploymentVersion
 					if batch {
@@ -162,6 +178,33 @@ func TestParentCommands(t *testing.T) {
 							result, activityFailed = plan.activity(t, a.ActivityType.Name, a.Input)
 							if scenario == "async_set" {
 								captured = plan.syncArgs
+							}
+						} else if provision {
+							switch starts {
+							case 0:
+								require.Equal(t, "UpdateWorkerControllerInstanceFromDeployment", a.ActivityType.Name)
+								var input deploy.UpdateWorkerControllerInstanceInput
+								require.NoError(t, dc.FromPayloads(a.Input, &input))
+								require.True(t, proto.Equal(&input, &deploy.UpdateWorkerControllerInstanceInput{Version: external, Identity: "mock", UpsertScalingGroups: map[string]*compute.ComputeConfigScalingGroupUpdate{"primary": {ScalingGroup: group}}}))
+								activityFailed = scenario == "provision_update_failed"
+								if !activityFailed && summary != nil {
+									result, err = dc.ToPayloads(summary)
+									require.NoError(t, err)
+								}
+							case 1:
+								require.Equal(t, "StartWorkerDeploymentVersionWorkflow", a.ActivityType.Name)
+								var req deploy.StartWorkerDeploymentVersionRequest
+								require.NoError(t, dc.FromPayloads(a.Input, &req))
+								require.True(t, proto.Equal(&req, &deploy.StartWorkerDeploymentVersionRequest{DeploymentName: "demo", BuildId: "build", RequestId: "request-1", Identity: "mock", ComputeConfig: summary}))
+								activityFailed = fail
+							case 2:
+								require.Equal(t, "DeleteWorkerControllerInstanceFromDeployment", a.ActivityType.Name)
+								var cleanup deploy.DeleteWorkerControllerInstanceInput
+								require.NoError(t, dc.FromPayloads(a.Input, &cleanup))
+								require.True(t, proto.Equal(&cleanup, &deploy.DeleteWorkerControllerInstanceInput{Version: external, Identity: "mock"}))
+								activityFailed = scenario == "provision_cleanup_failed"
+							default:
+								t.Fatal("unexpected provisioning activity")
 							}
 						} else {
 							require.Equal(t, "StartWorkerDeploymentVersionWorkflow", a.ActivityType.Name)
@@ -242,6 +285,22 @@ func TestParentCommands(t *testing.T) {
 							if batch {
 								require.True(t, responded)
 								plan.verify(t, &next, starts, memos, fail)
+							} else if provision {
+								require.True(t, responded)
+								require.Equal(t, map[string]int{"provision_ok": 2, "provision_nil": 2, "provision_update_failed": 1, "provision_start_failed": 3, "provision_cleanup_failed": 3, "provision_duplicate": 0}[scenario], starts)
+								if fail {
+									require.Empty(t, next.State.Versions)
+									require.Equal(t, 1, memos)
+								} else {
+									v := next.State.Versions["demo.build"]
+									require.Equal(t, "request-1", v.CreateRequestId)
+									if scenario != "provision_duplicate" {
+										require.True(t, proto.Equal(summary, v.ComputeConfig))
+										require.Equal(t, 2, memos)
+									} else {
+										require.Equal(t, 1, memos)
+									}
+								}
 							} else {
 								require.Equal(t, scenario != "force" && scenario != "summary", responded)
 								require.Equal(t, map[bool]int{true: 1, false: 0}[scenario == "create" || scenario == "failed"], starts)
@@ -274,6 +333,9 @@ func TestParentCommands(t *testing.T) {
 					if scenario == "failed" || activityFailed {
 						f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_FAILED)
 						f.Attributes = &h.HistoryEvent_ActivityTaskFailedEventAttributes{ActivityTaskFailedEventAttributes: &h.ActivityTaskFailedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId, RetryState: enums.RETRY_STATE_NON_RETRYABLE_FAILURE, Failure: &failure.Failure{Message: "mock limit", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TooManyDeployments", NonRetryable: true}}}}}
+						if provision && starts == 3 {
+							f.GetActivityTaskFailedEventAttributes().Failure.Message = "cleanup refused"
+						}
 					} else {
 						f := event(hist, enums.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
 						f.Attributes = &h.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: &h.ActivityTaskCompletedEventAttributes{ScheduledEventId: scheduled, StartedEventId: e.EventId, Result: result}}
