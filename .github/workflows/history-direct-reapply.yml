@@ -143,6 +143,7 @@ jobs:
           fi
           if [[ "$REAPPLY_UPDATE_DELIVERY" == true ]]; then
             expected=$((expected+4))
+            test "$(grep -c '^warm admission task retry ' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^reapplied HTTP ' "$RESULTS/reapply.trace")" = 16
             test "$(grep -c '^delivered update SQL ' "$RESULTS/reapply.trace")" = 8
             test "$(grep -c '^reapplied delivery verified closed=true ' "$RESULTS/reapply.trace")" = 2

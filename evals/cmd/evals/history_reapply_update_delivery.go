@@ -118,17 +118,29 @@ func deliverReappliedCallbacks(ctx context.Context, active *restoreCluster, db *
 		return fmt.Errorf("delivery %w history=%v read=%v", err, h, readErr)
 	}
 	before, err := fullLocalHistory(ctx, active.workflow, start.Namespace, execution)
-	end := int64(9)
-	if closed {
-		end = 12
-	}
+	const end = 12
 	if err != nil || int64(len(before.GetEvents())) != end {
 		return fmt.Errorf("completion history %v: %v", before, err)
+	}
+	// A warm direct admission is absent from the already-created update
+	// registry. Check the exact failure and recovery separately from a fork.
+	admission := int64(5)
+	if !closed {
+		admission = 3
+		failed := before.Events[6].GetWorkflowTaskFailedEventAttributes()
+		msg := failed.GetFailure().GetMessage()
+		if failed.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE || failed.GetScheduledEventId() != 2 || failed.GetStartedEventId() != 6 || !strings.Contains(msg, req.Meta.UpdateId) || !strings.Contains(msg, "state Completed") || before.Events[7].GetWorkflowTaskScheduledEventAttributes().GetAttempt() != 2 {
+			return fmt.Errorf("unexpected running update retry %v", before)
+		}
+		fmt.Printf("warm admission task retry run=%s cause=%s\n", run, failed.GetCause())
+	}
+	if before.Events[9].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 9 {
+		return fmt.Errorf("unexpected completion task %v", before.Events[9])
 	}
 	a := before.Events[end-2].GetWorkflowExecutionUpdateAcceptedEventAttributes()
 	done := before.Events[end-1].GetWorkflowExecutionUpdateCompletedEventAttributes()
 	payloads, err := converter.GetDefaultDataConverter().ToPayloads(run + "/1")
-	if err != nil || a.GetProtocolInstanceId() != req.Meta.UpdateId || done.GetAcceptedEventId() != end-1 || done.GetMeta().GetUpdateId() != req.Meta.UpdateId || !proto.Equal(done.GetOutcome().GetSuccess(), payloads) {
+	if err != nil || a.GetProtocolInstanceId() != req.Meta.UpdateId || a.GetAcceptedRequestSequencingEventId() != admission || done.GetAcceptedEventId() != end-1 || done.GetMeta().GetUpdateId() != req.Meta.UpdateId || !proto.Equal(done.GetOutcome().GetSuccess(), payloads) {
 		return fmt.Errorf("invalid acceptance=%v completion=%v: %v", a, done, err)
 	}
 	snapshot := func() (string, error) {
