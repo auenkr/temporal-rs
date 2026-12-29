@@ -1,0 +1,175 @@
+package main
+
+import (
+"context"
+"fmt"
+"os"
+"os/exec"
+"path/filepath"
+"testing"
+"time"
+
+"github.com/auenkr/temporal-rs/evals/internal/cluster"
+"github.com/google/uuid"
+"github.com/stretchr/testify/require"
+compute "go.temporal.io/api/compute/v1"
+deployment "go.temporal.io/api/deployment/v1"
+e "go.temporal.io/api/enums/v1"
+"go.temporal.io/api/serviceerror"
+ws "go.temporal.io/api/workflowservice/v1"
+wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
+"go.temporal.io/sdk/client"
+"go.temporal.io/sdk/converter"
+d "go.temporal.io/server/api/deployment/v1"
+"go.temporal.io/server/common/primitives"
+"go.temporal.io/server/common/sdk"
+wd "go.temporal.io/server/service/worker/workerdeployment"
+"google.golang.org/protobuf/proto"
+"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func TestProvisionLive(t *testing.T) {
+require.Equal(t,"true",os.Getenv("GITHUB_ACTIONS"))
+require.Equal(t,"127.0.0.1",os.Getenv("SQL_HOST"))
+require.Equal(t,"temporal_provision_eval",os.Getenv("DBNAME"))
+ctx,cancel:=context.WithTimeout(t.Context(),6*time.Minute)
+defer cancel()
+ns:="evals-deployment-"+uuid.NewString()
+config:=fmt.Sprintf(`workercontroller.enabled:
+  - value: true
+    constraints:
+      namespace: %s
+workercontroller.compute_providers.enabled:
+  - value: ["test-invoke"]
+    constraints:
+      namespace: %s
+workercontroller.scaling_algorithms.enabled:
+  - value: ["no-sync"]
+`,ns,ns)
+path:=filepath.Join(os.Getenv("RESULTS"),"dynamic.yaml")
+require.NoError(t,os.WriteFile(path,[]byte(config),0600))
+t.Setenv("DYNAMIC_CONFIG",path)
+env,err:=serverEnvironment()
+require.NoError(t,err)
+services:=map[string]string{"frontend":cluster.Go,"matching":cluster.Go,"history":cluster.Go,"worker":cluster.Go}
+servers,err:=cluster.Start(ctx,cluster.Config{Impl:services,Env:env,LogDir:os.Getenv("RESULTS"),Binaries:map[string]string{cluster.Go:os.Getenv("GO_SERVER")}})
+require.NoError(t,err)
+defer servers.Kill()
+initial:=servers.PIDs()
+cli,err:=client.DialContext(ctx,client.Options{HostPort:cluster.FrontendAddress,Namespace:ns,DataConverter:sdk.PreferProtoDataConverter})
+require.NoError(t,err)
+defer cli.Close()
+_,err=cli.WorkflowService().RegisterNamespace(ctx,&ws.RegisterNamespaceRequest{Namespace:ns,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)})
+require.NoError(t,err)
+for {
+if _,err:=cli.CountWorkflow(ctx,&ws.CountWorkflowExecutionsRequest{Namespace:ns});err==nil{break}
+require.NoError(t,ctx.Err())
+time.Sleep(200*time.Millisecond)
+}
+desc,err:=cli.WorkflowService().DescribeNamespace(ctx,&ws.DescribeNamespaceRequest{Namespace:ns})
+require.NoError(t,err)
+nsID:=desc.NamespaceInfo.Id
+cmd:=exec.CommandContext(ctx,os.Getenv("PROVISION_WORKER"))
+cmd.Env=append(os.Environ(),"PROVISION_NAMESPACE="+ns,"PROVISION_ID="+nsID)
+cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
+require.NoError(t,cmd.Start())
+defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
+for _,owner:=range []string{"go","rust"}{
+for _,build:=range []string{"created","rollback"}{
+t.Run(owner+"-"+build,func(t *testing.T){
+name:="eval-"+owner+"-"+build
+key:=name+"."+build
+parent:=wd.GenerateDeploymentWorkflowID(name)
+version:=wd.GenerateVersionWorkflowID(name,build)
+controller:=wciclient.GenerateWorkerControllerInstanceWorkflowID(&deployment.WorkerDeploymentVersion{DeploymentName:name,BuildId:build})
+absent:=func(id string){
+_,err:=cli.DescribeWorkflowExecution(ctx,id,"")
+var missing *serviceerror.NotFound
+require.ErrorAs(t,err,&missing)
+}
+absent(version)
+absent(controller)
+queue:=primitives.PerNSWorkerTaskQueue
+if owner=="rust"{queue="eval-provision-parent"}
+run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:parent,TaskQueue:queue},wd.WorkerDeploymentWorkflowType,&d.WorkerDeploymentWorkflowArgs{NamespaceName:ns,NamespaceId:nsID,DeploymentName:name})
+require.NoError(t,err)
+details,err:=converter.GetDefaultDataConverter().ToPayload(map[string]any{"note":"eval-local"})
+require.NoError(t,err)
+types:=[]e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}
+group:=&compute.ComputeConfigScalingGroup{TaskQueueTypes:types,Provider:&compute.ComputeProvider{Type:"test-invoke",Details:details},Scaler:&compute.ComputeScaler{Type:"no-sync"}}
+req:=&d.CreateWorkerDeploymentVersionArgs{Version:key,RequestId:uuid.NewString(),Identity:"eval-operator",ComputeConfig:&compute.ComputeConfig{ScalingGroups:map[string]*compute.ComputeConfigScalingGroup{"primary":group}}}
+create:=func()error{
+u,err:=cli.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:parent,UpdateName:wd.CreateWorkerDeploymentVersion,Args:[]any{req},WaitForStage:client.WorkflowUpdateStageCompleted})
+if err!=nil{return err}
+return u.Get(ctx,nil)
+}
+err=create()
+if build=="rollback"{require.ErrorContains(t,err,"fixture version start refused")}else{require.NoError(t,err)}
+r,err:=cli.QueryWorkflow(ctx,parent,"",wd.QueryDescribeDeployment)
+require.NoError(t,err)
+var state d.QueryDescribeWorkerDeploymentResponse
+require.NoError(t,r.Get(&state))
+it:=cli.GetWorkflowHistory(ctx,parent,run.GetRunID(),false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+var actions []string
+var completions,failures int
+for it.HasNext(){
+ev,err:=it.Next()
+require.NoError(t,err)
+require.Nil(t,ev.GetWorkflowTaskFailedEventAttributes())
+if a:=ev.GetActivityTaskScheduledEventAttributes();a!=nil{actions=append(actions,a.ActivityType.Name)}
+if a:=ev.GetActivityTaskCompletedEventAttributes();a!=nil{
+completions++
+if owner=="rust"{require.Equal(t,"rust-provision",a.Identity)}else{require.NotEqual(t,"rust-provision",a.Identity)}
+}
+if ev.GetActivityTaskFailedEventAttributes()!=nil{failures++}
+}
+want:=[]string{"UpdateWorkerControllerInstanceFromDeployment","StartWorkerDeploymentVersionWorkflow"}
+require.Equal(t,2,completions)
+if build=="rollback"{
+require.Equal(t,append(want,"DeleteWorkerControllerInstanceFromDeployment"),actions)
+require.Equal(t,1,failures)
+require.Empty(t,state.State.Versions)
+absent(version)
+require.NoError(t,cli.GetWorkflow(ctx,controller,"").Get(ctx,nil))
+closed,err:=cli.DescribeWorkflowExecution(ctx,controller,"")
+require.NoError(t,err)
+require.Equal(t,e.WORKFLOW_EXECUTION_STATUS_COMPLETED,closed.WorkflowExecutionInfo.Status)
+}else{
+require.Equal(t,want,actions)
+require.Zero(t,failures)
+expected:=&compute.ComputeConfigSummary{ScalingGroups:map[string]*compute.ComputeConfigScalingGroupSummary{"primary":{TaskQueueTypes:types,ProviderType:"test-invoke"}}}
+v:=state.State.Versions[key]
+require.NotNil(t,v)
+require.True(t,proto.Equal(expected,v.ComputeConfig),"%v",v.ComputeConfig)
+require.Equal(t,req.RequestId,v.CreateRequestId)
+query,err:=cli.QueryWorkflow(ctx,controller,"",wci.QueryDescribeWorkerControllerInstance)
+require.NoError(t,err)
+var info wci.QueryDescribeWorkerControllerInstanceResponse
+require.NoError(t,query.Get(&info))
+spec:=info.Spec.ScalingGroupSpecs["primary"]
+require.Equal(t,"test-invoke",string(spec.Compute.ProviderType))
+require.Equal(t,"no-sync",string(spec.Scaling.ScalingAlgorithm))
+require.Equal(t,types,spec.TaskTypes)
+require.True(t,proto.Equal(details,spec.Compute.Config))
+first:=func(id string)string{
+info,err:=cli.DescribeWorkflowExecution(ctx,id,"")
+require.NoError(t,err)
+return info.WorkflowExecutionInfo.FirstRunId
+}
+vid,cid:=first(version),first(controller)
+event,err:=cli.GetWorkflowHistory(ctx,version,vid,false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+require.NoError(t,err)
+var started d.WorkerDeploymentVersionWorkflowArgs
+require.NoError(t,sdk.PreferProtoDataConverter.FromPayloads(event.GetWorkflowExecutionStartedEventAttributes().Input,&started))
+require.True(t,proto.Equal(expected,started.VersionState.ComputeConfig))
+require.NoError(t,create())
+require.Equal(t,vid,first(version))
+require.Equal(t,cid,first(controller))
+}
+t.Logf("verified %s actions=%v completed=%d failed=%d",build,actions,completions,failures)
+})
+}
+}
+require.Equal(t,initial,servers.PIDs())
+}

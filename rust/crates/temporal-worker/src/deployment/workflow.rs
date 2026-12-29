@@ -5,6 +5,8 @@ mod activities;
 pub(crate) use activities::register_routing;
 mod creation;
 mod parent;
+mod provision;
+pub use provision::register_test_provisioning;
 pub(crate) mod pollers;
 pub(crate) mod propagation;
 pub mod reads;
