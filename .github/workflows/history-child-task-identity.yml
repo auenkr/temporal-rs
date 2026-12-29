@@ -1,0 +1,19 @@
+name: Child workflow task identity at parent termination
+on:
+  push:
+    branches: [wip/dec29-child-wft-identity]
+    paths: ['evals/**', '.github/workflows/history-child-task-identity.yml', '.github/workflows/evals.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: child_workflow
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '3'
+      child_task_identity: true

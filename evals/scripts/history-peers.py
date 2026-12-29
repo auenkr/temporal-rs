@@ -63,6 +63,17 @@ def overlay(tmp):
     dest = tmp / 'history-grpc.go'
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
+    if active == 'child_workflow' and os.getenv('CHILD_TASK_IDENTITY') == 'true':
+        text = text.replace('import (', 'import (\n "go.temporal.io/api/serviceerror"\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
+        trace = trace.replace('map[string]string', 'map[string]any').replace('    f, e :=', '''
+    if req, ok := args.(*RespondWorkflowTaskCompletedRequest); ok {
+        var task tokenpb.Task
+        if e := task.Unmarshal(req.GetCompleteRequest().GetTaskToken()); e != nil { panic(e) }
+        row["workflow"], row["run"] = task.WorkflowId, task.RunId
+        row["scheduled"], row["started"], row["attempt"] = task.ScheduledEventId, task.StartedEventId, task.Attempt
+        if err != nil { row["service_code"] = serviceerror.ToStatus(err).Code().String() }
+    }
+    f, e :=''')
     if active == "history_eager_peers":
         text = text.replace("import (", 'import (\n "go.temporal.io/api/serviceerror"\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
         fields = Path(__file__).with_name("history-eager.go.inc").read_text()

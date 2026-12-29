@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -97,6 +98,14 @@ func verifyChildPolicies(ctx context.Context, e *Env) error {
 		}
 		if tc.end == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED && end.GetWorkflowExecutionTerminatedEventAttributes().GetReason() != "by parent close policy" {
 			return fmt.Errorf("unexpected termination reason for %s", id)
+		}
+		if tc.end == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED && os.Getenv("CHILD_TASK_IDENTITY") == "true" {
+			if _, err := childTaskEvents(ctx, e, id, runID, nil); err != nil {
+				return err
+			}
+			if err := heldChildCompletion(ctx, e); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
