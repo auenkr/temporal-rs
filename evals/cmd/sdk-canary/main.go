@@ -284,6 +284,10 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns}
+	var retryRelease chan struct{}
+	if os.Getenv("CANARY_RETRY_HISTORY") == "true" {
+		retryRelease = gateRetryPolls(&opts)
+	}
 	if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 			return err
@@ -326,7 +330,7 @@ func run() error {
 		return policyCanary(ctx, c, ns, dir)
 	}
 	if os.Getenv("CANARY_RETRY") == "true" {
-		return retryCanary(ctx, c, dir)
+		return retryCanary(ctx, c, dir, retryRelease)
 	}
 	if os.Getenv("CANARY_WINDOW") == "true" {
 		return windowCanary(ctx, c, dir)

@@ -9,11 +9,13 @@ import (
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
+	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc"
 )
 
 type progressProbe struct {
@@ -24,6 +26,11 @@ type progressProbe struct {
 func (p *progressProbe) RetryProgress(ctx context.Context, lane string) (string, error) {
 	info := activity.GetInfo(ctx)
 	n := info.Attempt
+	if n == 2 && os.Getenv("CANARY_RETRY_HISTORY") == "true" {
+		if err := write(p.dir, "start-"+lane+".json", []int64{info.ScheduledTime.UnixNano(), info.StartedTime.UnixNano(), time.Now().UnixNano()}); err != nil {
+			return "", err
+		}
+	}
 	var prior string
 	if activity.HasHeartbeatDetails(ctx) {
 		if err := activity.GetHeartbeatDetails(ctx, &prior); err != nil {
@@ -91,7 +98,7 @@ func parallelRetries(ctx workflow.Context, interval time.Duration) ([]string, er
 	return results, nil
 }
 
-func retryCanary(ctx context.Context, c client.Client, dir string) error {
+func retryCanary(ctx context.Context, c client.Client, dir string, release chan struct{}) error {
 	w := worker.New(c, "sdk-canary", worker.Options{DisableEagerActivities: true})
 	w.RegisterActivity(&progressProbe{c, dir})
 	live := os.Getenv("CANARY_RETRY_HISTORY") == "true"
@@ -116,6 +123,10 @@ func retryCanary(ctx context.Context, c client.Client, dir string) error {
 		if err := awaitRetrySwap(ctx, c, dir, id, r.GetRunID()); err != nil {
 			return err
 		}
+		if err := write(dir, "released.json", time.Now().UnixNano()); err != nil {
+			return err
+		}
+		close(release)
 	}
 	var out []string
 	resultErr := r.Get(ctx, &out)
@@ -185,4 +196,29 @@ func awaitRetrySwap(ctx context.Context, c client.Client, dir, id, run string) e
 		}
 	}
 	return nil
+}
+
+// Limit outstanding polls as well as deliveries. Holding activity callbacks
+// alone would allow Matching to record starts before the second SQL read.
+func gateRetryPolls(opts *client.Options) chan struct{} {
+	release := make(chan struct{})
+	permits := make(chan struct{}, 3)
+	intercept := func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
+		if resp, ok := reply.(*api.PollActivityTaskQueueResponse); ok {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case permits <- struct{}{}:
+				err := invoke(ctx, method, req, reply, conn, options...)
+				if err != nil || len(resp.TaskToken) == 0 {
+					<-permits
+				}
+				return err
+			case <-release:
+			}
+		}
+		return invoke(ctx, method, req, reply, conn, options...)
+	}
+	opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
+	return release
 }

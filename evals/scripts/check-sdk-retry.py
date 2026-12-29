@@ -20,6 +20,10 @@ def payload(data):
 live = os.getenv("CANARY_RETRY_HISTORY") == "true"
 
 
+def nanos(timestamp):
+    return timestamp["seconds"] * 1_000_000_000 + timestamp.get("nanos", 0)
+
+
 def handoff(read, run, events, peers):
     stem = "live/parallel-retries-"
     require(peers == read(stem+"before") and read("after") == read(stem+"after"), "manifests")
@@ -29,6 +33,12 @@ def handoff(read, run, events, peers):
         row = progress[i]
         require(row["ID"] == lane and row["Schedule"] == i+5 and row["Attempt"] == 2
                 and row["Progress"] == lane+"/1" and 0 < row["Heartbeat"] < row["Due"], "checkpoint")
+    released = read("released")
+    for row in progress:
+        scheduled, started, callback = read("start-"+row["ID"])
+        require(started >= released and callback >= started, "poll barrier")
+        print(peers["history"]["impl"], row["ID"], "SQL due", row["Due"], "SDK scheduled/start", scheduled, started,
+              "start minus due ns", started-row["Due"])
     proof = read(stem+"before-sql")
     require(proof == read(stem+"after-sql") and proof["Next"] == 8 and proof["Run"] == run
             and proof["Workflow"] == "parallel-retries" and proof["Branch"], "open branch")
@@ -38,6 +48,12 @@ def handoff(read, run, events, peers):
         pending = read(directory+"pending")
         require(len(pending) == 3 and {a["activity_id"] for a in pending} == {"failure", "timeout", "exhaust"}
                 and all(a["attempt"] == 2 for a in pending), "pending")
+        checkpoints = {row["ID"]: row for row in progress}
+        for a in pending:
+            row = checkpoints[a["activity_id"]]
+            require(payload(a["heartbeat_details"]) == row["Progress"]
+                    and nanos(a["last_heartbeat_time"]) == row["Heartbeat"]
+                    and nanos(a["next_attempt_schedule_time"]) == row["Due"], "describe progress")
 
 
 def verify(root, override=None):
@@ -149,6 +165,8 @@ def controls(root):
     reject("outcomes", lambda result: result.pop(), "results")
     if live:
         reject("live/after-progress", lambda rows: rows[0].update(Progress="timeout/1"), "progress changed")
+        reject("live/parallel-retries-after-open/pending",
+               lambda rows: rows[0]["last_heartbeat_time"].update(seconds=0), "describe progress")
         reject("live/parallel-retries-after-sql", lambda proof: proof.update(Next=9), "open branch")
     reject("after", lambda peers: peers.pop("matching"), "roles")
 
@@ -160,4 +178,4 @@ for arm in ("gggg", "grgg" if live else "rrrr"):
     require(run not in runs, "reused run")
     runs.add(run)
     controls(root)
-    print(arm, run, "nine callbacks, three durable outcomes and", 6 if live else 4, "negative controls verified")
+    print(arm, run, "nine callbacks, three durable outcomes and", 7 if live else 4, "negative controls verified")
