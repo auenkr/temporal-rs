@@ -6,6 +6,7 @@ mod context;
 mod controller;
 mod dlq;
 mod executors;
+mod full_page;
 mod queues;
 mod race;
 mod repair;
@@ -702,20 +703,31 @@ impl ExecutionStore for FakeStore {
             nodes.reverse();
         }
         if !request.next_page_token.is_empty() {
-            let cursor = i64::from_be_bytes(request.next_page_token[..].try_into().unwrap());
+            let cursor = i64::from_be_bytes(request.next_page_token[..8].try_into().unwrap());
+            let transaction = request.next_page_token[8..]
+                .try_into()
+                .ok()
+                .map(i64::from_be_bytes);
             nodes.retain(|node| {
                 if request.reverse_order {
                     node.node_id < cursor
                 } else {
                     node.node_id > cursor
+                        || (node.node_id == cursor
+                            && transaction.is_some_and(|tx| node.transaction_id < tx))
                 }
             });
         }
         let mut next_page_token = Vec::new();
         let limit = request.page_size.max(1) as usize;
         if nodes.len() > limit {
+            // Forward SQL cursors order equal node IDs by descending transaction.
+            let last = &nodes[limit - 1];
+            next_page_token.extend_from_slice(&last.node_id.to_be_bytes());
+            if !request.reverse_order && nodes[limit].node_id == last.node_id {
+                next_page_token.extend_from_slice(&last.transaction_id.to_be_bytes());
+            }
             nodes.truncate(limit);
-            next_page_token = nodes[limit - 1].node_id.to_be_bytes().to_vec();
         }
         Ok(types::ReadHistoryBranchResponse {
             nodes,
