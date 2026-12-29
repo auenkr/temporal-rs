@@ -39,9 +39,25 @@ func TestRestoreLive(t *testing.T) {
 	require.True(t, filepath.IsAbs(dir))
 	file := func(name string) string { return filepath.Join(dir, name) }
 	write := func(name string, b []byte) { must(os.WriteFile(file(name), b, 0600)) }
+	compete := os.Getenv("RESTORE_CASE") == "compete"
+	if compete {
+		cfg, err := os.ReadFile(os.Getenv("DYNAMIC_CONFIG"))
+		must(err)
+		write("compete.yaml", append(cfg, []byte("\nsystem.enableActivityEagerExecution:\n  - value: false\n")...))
+		t.Setenv("DYNAMIC_CONFIG", file("compete.yaml"))
+	}
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	if compete {
+		env = append(env, "RESTORE_COMPETE=1")
+	}
+	if os.Getenv("RESTORE_CASE") == "shared" || compete {
+		env = append(env, "RESTORE_SHARED=1")
+	}
+	if os.Getenv("RESTORE_CASE") == "overlap" || os.Getenv("RESTORE_CASE") == "shared" || compete {
+		env = append(env, "RESTORE_OVERLAP=1")
+	}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
@@ -51,15 +67,15 @@ func TestRestoreLive(t *testing.T) {
 	compose := os.Getenv("RESTORE_PATH") == "compose"
 	first, second := cluster.Rust, cluster.Rust
 	switch os.Getenv("RESTORE_PATH") {
-	case "go-rust":
+	case "go-rust", "route-go":
 		first = cluster.Go
 	case "rust-go":
 		second = cluster.Go
-	case "", "rust-rust", "compose":
+	case "", "rust-rust", "compose", "route-rust":
 	default:
 		t.Fatal("unsupported restore path")
 	}
-	t.Logf("restore path=%s first=%s second=%s", os.Getenv("RESTORE_PATH"), first, second)
+	t.Logf("restore path=%s", os.Getenv("RESTORE_PATH"))
 	start := func(owner string) int {
 		impl["worker"] = owner
 		must(c.StartService(ctx, "worker"))
@@ -96,6 +112,17 @@ func TestRestoreLive(t *testing.T) {
 	defer sys.Close()
 	scoped := dial(control)
 	defer scoped.Close()
+	if path := os.Getenv("RESTORE_PATH"); path == "route-go" || path == "route-rust" {
+		checkRestoreRouting(t, ctx, sys, scoped, dial, first, func() *restoreHosts {
+			pid := start(first)
+			hosts := &restoreHosts{pids: map[string]int{identity(first, pid): pid}, seen: map[string]map[string]bool{}}
+			if compete {
+				hosts.compete(t, ctx, scoped, env)
+			}
+			return hosts
+		})
+		return
+	}
 	dest := dial(target)
 	defer dest.Close()
 	runs := map[string]string{}

@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'compose' }}
+      RESTORE_CASE: ${{ inputs.path || 'compete' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -53,9 +53,9 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          cp worker/testdata/restore_live_test.go cmd/evals/
-          cp cmd/evals/restore_live_test.go "$RESULTS/"
-          test -z "$(gofmt -l cmd/evals/restore_live_test.go)"
+          cp worker/testdata/restore_{live,routing,overlap,shared,compete}_test.go cmd/evals/
+          cp cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go "$RESULTS/"
+          test -z "$(gofmt -l cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go)"
           go test -mod=mod -c -o ../bin/lifecycle.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -63,10 +63,41 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs}
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs} crates/temporal-worker/src/restore_namespace/completion.rs
           worker=crates/temporal-server/src/services/worker.rs
           grep -F 'build_with_restore(shared, None).await' "$worker"
-          if [[ "$RESTORE_CASE" == compose ]]; then
+          if [[ "$RESTORE_CASE" == compete ]]; then
+            opts=crates/temporal-worker/src/global.rs
+            calls=crates/temporal-worker/src/restore_namespace/execution.rs
+            probe=crates/temporal-server/tests/fixtures/restore_compete.rs
+            rustfmt --check --edition 2024 "$probe"
+            sed -i '/options.client_version = SERVER_VERSION;/a\        if queue == DEFAULT_WORKER_TASK_QUEUE { options.concurrent_activities = 1; }' "$opts"
+            sed -i '/\.refresh_workflow_tasks(request)/{n;a\        record_refresh(execution);
+            }' "$calls"
+            grep -F 'record_refresh(execution);' "$calls"
+            grep -F 'options.concurrent_activities = 1' "$opts"
+            cat "$probe" >> "$calls"
+          fi
+          if [[ "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
+            registry=crates/temporal-worker/src/global/queue_registration.rs
+            check=crates/temporal-server/tests/fixtures/restore_shared.rs
+            rustfmt --check --edition 2024 "$check"
+            sed -i '/let sharded_names: Vec<_>/i\    verify_restore_placement(queues);' "$registry"
+            grep -F 'verify_restore_placement(queues)' "$registry"
+            cat "$check" >> "$registry"
+          fi
+          if [[ "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
+            adapter=crates/temporal-server/src/services/worker/restore_visibility.rs
+            barrier=crates/temporal-server/tests/fixtures/restore_overlap.rs
+            rustfmt --check --edition 2024 "$barrier"
+            sed -i '/let page = self$/i\        let size = overlap_page_size(ns.name(), token, size).await;' "$adapter"
+            grep -F 'let size = overlap_page_size' "$adapter"
+            cat "$barrier" >> "$adapter"
+          fi
+          if [[ "$RESTORE_CASE" == routing || "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
+            sed -i '/build_with_restore(shared, None).await/c\    let a = "evals-restore-target";\n    for invalid in [&[][..], &[a, a], &[a, "temporal-system"], &[a, "evals-restore-control"], &[a, "evals-restore-missing"]] { assert!(restore_visibility::build_targets(shared, invalid).await.is_err()); }\n    restore_visibility::build_targets(shared, &[a, "evals-restore-second"]).await' "$worker"
+            grep -F 'restore_visibility::build_targets' "$worker"
+          elif [[ "$RESTORE_CASE" == compose ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    for target in ["temporal-system", "evals-restore-control", "evals-restore-", "evals-restore-missing"] { assert!(restore_visibility::build_scoped(shared, target).await.is_err()); }\n    restore_visibility::build_scoped(shared, "evals-restore-target").await' "$worker"
             grep -F 'restore_visibility::build_scoped' "$worker"
           else
@@ -93,6 +124,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$RESTORE_CASE" in
+            compete) paths=(route-go) ;;
+            routing|overlap|shared) paths=(route-go route-rust) ;;
             both) paths=(go-rust rust-go) ;;
             rust-rust|go-rust|rust-go|compose) paths=("$RESTORE_CASE") ;;
             *) exit 2 ;;

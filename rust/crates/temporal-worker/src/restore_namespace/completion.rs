@@ -48,6 +48,15 @@ fn stopped(message: impl Into<String>) -> Error {
 }
 
 impl Provider {
+    /// Scope validation and restore execution must agree on missing namespaces.
+    pub fn lookup_error(e: ServiceError) -> Error {
+        if matches!(e.kind(), ErrorKind::NamespaceNotFound(_)) {
+            stopped("namespace not found").with_cause(service_error(&e))
+        } else {
+            service_error(&e)
+        }
+    }
+
     pub fn new(
         registry: Arc<Registry>,
         admin: Dial,
@@ -104,13 +113,11 @@ impl Provider {
         job: &Job,
         allow_lag: bool,
     ) -> Result<Option<Arc<Namespace>>, Error> {
-        let ns = self.registry.lookup(&job.namespace_id).await.map_err(|e| {
-            if matches!(e.kind(), ErrorKind::NamespaceNotFound(_)) {
-                stopped("namespace not found").with_cause(service_error(&e))
-            } else {
-                service_error(&e)
-            }
-        })?;
+        let ns = self
+            .registry
+            .lookup(&job.namespace_id)
+            .await
+            .map_err(Self::lookup_error)?;
         if ns.id() != job.namespace_id {
             return Err(stopped("namespace registry returned a different namespace"));
         }

@@ -126,6 +126,9 @@ impl Global {
         activities: Arc<dyn crate::restore_namespace::RestoreActivities>,
     ) -> Result<Self, String> {
         check_restore_namespace(&self.namespace)?;
+        if self.restore.is_some() {
+            return Err("restore already configured".into());
+        }
         self.restore = Some(activities);
         Ok(self)
     }
@@ -368,7 +371,7 @@ impl NamespaceRuntime for Global {
             let parent_enabled = enabled.get();
             let queues = self.queues(parent_enabled);
             parent_registration::validate(&queues, parent_enabled)?;
-            queue_registration::validate(&queues, self.migration.as_ref())?;
+            queue_registration::validate(&queues, self.migration.as_ref(), self.restore.is_some())?;
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();

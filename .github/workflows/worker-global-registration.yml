@@ -41,15 +41,19 @@ jobs:
         run: |
           cp ../evals/scripts/worker-registration-dlq.go.inc service/worker/dlq/eval_registration.go
           cp ../evals/scripts/worker-registration-migration.go.inc service/worker/migration/eval_registration.go
+          cp ../evals/scripts/worker-registration-restore.go.inc service/worker/restorenamespace/eval_registration.go
           cp ../evals/scripts/worker-registration.go.inc service/worker/eval_registration_test.go
-          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestGlobalQueueManifest$' ./service/worker
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^Test(Global|Restore)QueueManifest$' ./service/worker
       - name: Compare Rust registrations and challenge scoped guards
         working-directory: rust
         shell: bash
         run: |
           cargo test --locked -p temporal-worker --lib -- global::isolation:: global::tests::shared_namespaces_are_not_enabled | tee "$REGISTRATION_RESULTS/tests.log"
           grep -F 'global_queue_manifest_and_negative_controls ... ok' "$REGISTRATION_RESULTS/tests.log"
+          grep -F 'restore_queue_manifest_and_negative_controls ... ok' "$REGISTRATION_RESULTS/tests.log"
           diff -u "$REGISTRATION_RESULTS/go.txt" "$REGISTRATION_RESULTS/rust.txt"
+          diff -u "$REGISTRATION_RESULTS/restore-go.txt" "$REGISTRATION_RESULTS/restore-rust.txt"
+          cat "$REGISTRATION_RESULTS/restore-rust.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

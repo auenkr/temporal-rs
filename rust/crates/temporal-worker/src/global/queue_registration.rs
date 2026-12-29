@@ -5,6 +5,7 @@ use super::{
     migration::{Bindings, COMMON, Reads},
 };
 use crate::migration::{CATCHUP, classic, handover, sharded, user_data};
+use crate::restore_namespace as restore;
 use std::collections::{BTreeMap, BTreeSet};
 use temporal_common::primitives::{
     DEFAULT_WORKER_TASK_QUEUE as DEFAULT, DLQ_ACTIVITY_TASK_QUEUE as DLQ,
@@ -20,6 +21,7 @@ struct Handlers<'a> {
 pub(super) fn validate(
     queues: &[(&str, Registry)],
     migration: Option<&Bindings>,
+    restore_enabled: bool,
 ) -> Result<(), RuntimeError> {
     let sharded_names: Vec<_> = COMMON
         .into_iter()
@@ -38,6 +40,7 @@ pub(super) fn validate(
     let reserved: BTreeSet<_> = dlq::ACTIVITY_NAMES
         .into_iter()
         .chain([dlq::WORKFLOW_TYPE])
+        .chain([restore::WORKFLOW, restore::REFRESH, restore::COMPLETE])
         .chain(COMMON)
         .chain(sharded_names.iter().map(String::as_str))
         .chain(classic_workflows)
@@ -54,6 +57,13 @@ pub(super) fn validate(
             ..Default::default()
         },
     );
+    // Unlike DLQ activities, restore has no dedicated queue or compatibility copy.
+    if restore_enabled {
+        default.workflows.insert(restore::WORKFLOW);
+        default
+            .activities
+            .extend([restore::REFRESH, restore::COMPLETE]);
+    }
     if let Some(binding) = migration {
         let mut classic = Handlers::default();
         let mut sharded = Handlers::default();

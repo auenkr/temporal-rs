@@ -1,0 +1,9 @@
+# Restore registration checks before polling
+
+[Actions run 52576687350, job 162682608371](https://github.com/auenkr/temporal-rs/actions/runs/52576687350/job/162682608371) passed at 5e3ccccb20f63fe007a283a7ee648c92fe1aa261 on f2395d640. Artifact global-registration 18168767641 contains the manifests, Go revision, Rust test log and runner formatting patch. The final workflow is manual-only.
+
+The previous default-queue check ignored restore names. Global now passes the configured provider state to queue_registration::validate before any scanner startup or poller launch. Restore names are reserved even when disabled. When configured, the default queue must have temporal-sys-restore-namespace as a workflow and RefreshExecutions and CompleteRestore as activities. Other default handlers remain allowed. A second with_restore call fails before replacing the first provider.
+
+Pinned Go 6f1263af4e13f70502187053004d4680d582e043 used its Worker manager with a recording SDK factory. The restore and DLQ manifests matched exactly across ten entries. Seven were on default-worker-tq and the three dedicated activities belonged to DLQ. The separate 72-entry migration and DLQ comparison also matched. All ten selected Rust tests passed, including all eight handler subsets with restore enabled and disabled, wrong handler kinds, unrelated queue aliases, misplaced DLQ registration, duplicate binding and unrelated default handlers.
+
+Take the cumulative delta over f2395d640. Preserve the scanner and parent checks in Global::run and pass self.restore.is_some() as the third queue validation argument. No stock activation changed. This comparison checks registration names, queue placement and handler kinds without polling. It cannot identify replacement of an implementation under the same name inside a registry. See worker-restore-compete.md for separate live mixed-host evidence on the prior revision.
