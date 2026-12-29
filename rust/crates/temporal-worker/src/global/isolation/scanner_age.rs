@@ -222,3 +222,134 @@ async fn inspection_pool_drains_or_cancels_without_advancing_the_checkpoint() {
             .unwrap();
     }
 }
+
+struct Paged {
+    reads: Mutex<Vec<Vec<u8>>>,
+    inspected: Mutex<Vec<usize>>,
+    release: tokio::sync::Semaphore,
+    second: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl history::Branches for Paged {
+    fn full_pages(&self) -> bool {
+        true
+    }
+
+    async fn page(
+        &self,
+        size: i32,
+        token: Vec<u8>,
+    ) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError> {
+        assert_eq!(size, 100);
+        let start = match token.as_slice() {
+            [] => 0,
+            [1] => 100,
+            [2] => 200,
+            _ => panic!("bad cursor"),
+        };
+        self.reads.lock().unwrap().push(token);
+        Ok(GetAllHistoryTreeBranchesResponse {
+            branches: (start..(start + 100).min(200))
+                .map(|i| HistoryBranchDetail {
+                    info: format!("ns:row-{i}:run"),
+                    fork_time: Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(72))),
+                    branch_info: Some(HistoryBranch::default()),
+                })
+                .collect(),
+            next_page_token: match start {
+                0 => vec![1],
+                100 => vec![2],
+                _ => vec![],
+            },
+        })
+    }
+
+    async fn describe(&self, _: &str, workflow: &str, _: &str) -> Result<(), ServiceError> {
+        let row = workflow
+            .strip_prefix("row-")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        self.inspected.lock().unwrap().push(row);
+        if row == 99 {
+            self.release.acquire().await.unwrap().forget();
+        }
+        if row == 199 {
+            self.second.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, _: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
+        panic!("no orphans")
+    }
+}
+
+#[tokio::test]
+async fn cross_page_inspection_resumes_from_the_completed_prefix() {
+    use std::time::Duration as StdDuration;
+
+    for cancel in [false, true] {
+        let inventory = Arc::new(Paged {
+            reads: Mutex::default(),
+            inspected: Mutex::default(),
+            release: tokio::sync::Semaphore::new(0),
+            second: tokio::sync::Notify::new(),
+        });
+        let mut registry = Registry::new();
+        history::register_activities(
+            &mut registry,
+            inventory.clone(),
+            4.try_into().unwrap(),
+            StdDuration::ZERO,
+        );
+        let namespace = "evals-prefetch";
+        let mut context = history_context(namespace);
+        let stop = context.cancel.clone();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        context.heartbeat = Some(tx);
+        let worker = registry.clone();
+        let task = tokio::spawn(async move { worker.dispatch_for_test(context, None).await });
+        let run = async {
+            inventory.second.notified().await;
+            assert_eq!(*inventory.reads.lock().unwrap(), [vec![], vec![1]]);
+            assert_eq!(inventory.inspected.lock().unwrap().len(), 200);
+            let saved = rx.borrow().clone();
+            let prefix: serde_json::Value =
+                value::from_json(value::first(saved.as_ref())).unwrap();
+            assert_eq!(prefix["CurrentPage"], 0);
+            assert_eq!(prefix["SuccessCount"], 0);
+            assert!(prefix["NextPageToken"].is_null());
+            let result = if cancel {
+                stop.cancel();
+                assert!(task.await.unwrap().unwrap().unwrap_err().is_canceled());
+                inventory.reads.lock().unwrap().clear();
+                inventory.inspected.lock().unwrap().clear();
+                inventory.release.add_permits(1);
+                let mut retry = history_context(namespace);
+                retry.info.attempt = 2;
+                retry.info.heartbeat_details = saved;
+                registry.dispatch_for_test(retry, None).await
+            } else {
+                inventory.release.add_permits(1);
+                task.await.unwrap()
+            };
+            let payload = result.unwrap().unwrap();
+            let counts: serde_json::Value =
+                value::from_json(value::first(payload.as_ref())).unwrap();
+            assert_eq!(counts["CurrentPage"], 3);
+            assert_eq!(counts["SuccessCount"], 200);
+            assert_eq!(counts["ErrorCount"], 0);
+            assert_eq!(counts["SkipCount"], 0);
+            assert!(counts["NextPageToken"].is_null());
+            assert_eq!(*inventory.reads.lock().unwrap(), [vec![], vec![1], vec![2]]);
+            let mut actual = inventory.inspected.lock().unwrap().clone();
+            actual.sort_unstable();
+            assert_eq!(actual, (0..200).collect::<Vec<_>>());
+        };
+        tokio::time::timeout(StdDuration::from_secs(10), run)
+            .await
+            .unwrap();
+    }
+}
