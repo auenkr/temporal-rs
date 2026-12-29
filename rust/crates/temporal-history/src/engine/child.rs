@@ -511,13 +511,29 @@ impl WorkflowApi {
     ) -> Result<api::RecordChildExecutionCompletedResponse> {
         validate_namespace(&req.namespace_id)?;
         let shard = self.shard()?;
-        let mut lease = self
-            .running(
-                &shard,
-                key(req.namespace_id, req.parent_execution)?,
-                req.clock,
-            )
-            .await?;
+        // A child keeps its original parent ID across resets. Follow only
+        // persisted successors, releasing each run before acquiring the next.
+        let mut parent = key(req.namespace_id, req.parent_execution)?;
+        let mut redirects = 0;
+        let mut lease = loop {
+            let mut lease = self.located(&shard, parent.clone(), req.clock).await?;
+            let state = lease.state().expect("loaded");
+            if state.is_running() {
+                break lease;
+            }
+            let next = &state.execution_info().reset_run_id;
+            if next.is_empty() {
+                return Err(Error::not_found("workflow execution already completed"));
+            }
+            if redirects >= 100 {
+                return Err(Error::internal(
+                    "The chain of resets is too long to iterate.",
+                ));
+            }
+            parent.run_id.clone_from(next);
+            lease.release()?;
+            redirects += 1;
+        };
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;
         let id = req.parent_initiated_id;
