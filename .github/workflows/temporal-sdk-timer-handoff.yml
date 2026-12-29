@@ -1,5 +1,7 @@
 name: Temporal SDK pending timers across History replacement
 on:
+  push:
+    branches: [wip/dec29-6d9c48-timer-live]
   workflow_dispatch: {}
 permissions:
   contents: read
