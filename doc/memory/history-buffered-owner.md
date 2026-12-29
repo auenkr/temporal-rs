@@ -695,3 +695,47 @@ or premature acknowledgement was observed. This tests one transient
 response loss, not sustained outages or retry exhaustion. No runtime
 or generic CHASM guard changes. Format patches were empty. The final
 manual trigger restoration and documentation were not rerun.
+
+## Bounded repair outage after mapped delta loss
+
+Manual selector `mapped-outage` drops valid transition 3 repair replies
+for 30 seconds with Unavailable. Only receiver requests drive retries.
+The original 90-second recovery deadline and service defaults remain.
+
+[52627535906](https://github.com/auenkr/temporal-rs/actions/runs/52627535906)
+at 53f0bb45d failed overall. Go → Rust passed with 15 rejected replies
+on streams 5 through 19, roughly two seconds apart. Stream 20 obtained
+the mutation at 30.040 s. Cursor 1048582, range 1 and task 1048583
+bytes stayed fixed. The follow-up reached 1048586 and cleanup passed.
+Rust propagates repair failure out of consume. The stream supervisor
+in temporal-server/src/services/history/replication.rs removes finished
+handles after scanning and sleeps one second between scans. It has
+no per-task attempt limit in that loop.
+
+Rust → Go exposed a mistaken fixture assertion. It required the cursor
+to stay fixed even when Go reported the first pending task. Pinned Go
+6f1263af4e13f70502187053004d4680d582e043 returns the queue front in
+ExecutableTaskTrackerImpl.LowWatermark. Rust persists that inclusive
+minimum and reports the last acknowledged ID as minimum minus one.
+The corrected check permits movement to the pending ID only when
+the relay observed that exact watermark. It rejects regressions,
+covering ACKs before repair, missing or changed task bytes and shard
+range changes.
+
+[52630202730](https://github.com/auenkr/temporal-rs/actions/runs/52630202730)
+at 865448e0b reran only Rust → Go and passed. Go remained on stream 7
+through 12 failures and recovered at 31.911 s. The relay observed
+1048583 after attempt 1. SQL first showed that pending minimum at
+attempt 4 and still retained identical task bytes in range 1 through
+repair. The cursor reached 1048584 after release and 1048586 after
+the next heartbeat. Both directions matched SQL and local Describe
+before releasing the covering ACK and naturally removed both tasks.
+
+Go's ExecutableTaskImpl.RetryPolicy uses the defaults in
+common/dynamicconfig/constants.go of 1 s initial delay, 1.2 multiplier,
+5 s maximum interval, 80 attempts and 10 minutes expiration. The
+observed RPC counts do not establish exhaustion of that task policy.
+Rust opened more streams in this bounded comparison. Neither arm
+lost state or acknowledged the pending task early. No runtime or
+generic CHASM guard changes. Both format patches were empty. The
+manual-only two-direction selector and documentation were not rerun.
