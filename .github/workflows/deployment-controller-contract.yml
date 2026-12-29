@@ -1,0 +1,26 @@
+name: Inspect pinned controller timer activities
+on:
+  push:
+    branches: [wip/dec30-controller-timers]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
+          cd "$src/wci/workflow"
+          sed -n '657,704p' workflow.go
+          grep -n -A17 -E 'PullStatsActivity(Request|Response) struct|ValidateSpecRequest struct|InvokeWorkersToRegisterTaskQueuesResponse struct|maxPollInterval[[:space:]]+([a-zA-Z.]+ )?=' *.go
+          grep -n -A60 'func .*PullStats(' activities.go
