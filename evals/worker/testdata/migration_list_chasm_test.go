@@ -21,6 +21,7 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflow/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -138,9 +139,19 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 	}
 	wait(3)
 	original := map[string]*ws.DescribeScheduleResponse{}
+	crash := os.Getenv("LIST_PAUSED_CRASH") == "1"
 	for _, owner := range []string{source, target} {
 		if owner == target {
-			require.NoError(t, c.SwapHistory(ctx, target))
+			if crash {
+				require.NoError(t, c.CrashService("history"))
+				require.NotContains(t, c.PIDs(), "history")
+				for _, s := range seeds {
+					checkPausedWithoutOwner(t, ctx, nsID, s.req.ScheduleId, s.run, original[s.req.ScheduleId])
+				}
+				require.NoError(t, c.StartStoppedHistory(ctx, target))
+			} else {
+				require.NoError(t, c.SwapHistory(ctx, target))
+			}
 			after := c.PIDs()
 			require.NotEqual(t, before["history"], after["history"])
 			require.Equal(t, before["matching"], after["matching"])
@@ -188,7 +199,45 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 		}
 		wait(3)
 	}
-	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3", frontend, source, target)
+	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
+}
+
+func checkPausedWithoutOwner(t *testing.T, ctx context.Context, nsID, id, run string, original *ws.DescribeScheduleResponse) {
+	t.Helper()
+	require.Equal(t, run, listChasmRoot(t, ctx, nsID, id))
+	conn := pausedObserver(t, ctx)
+	defer conn.Close(ctx)
+	var data []byte
+	var targets int
+	err := conn.QueryRow(ctx, `SELECT c.data, (SELECT count(*) FROM executions e
+  WHERE e.namespace_id=c.namespace_id AND e.workflow_id=$2 || '-target')
+FROM chasm_node_maps c WHERE c.namespace_id=uuid_send($1::text::uuid)
+  AND c.workflow_id=$2 AND c.run_id=uuid_send($3::text::uuid) AND octet_length(c.chasm_path)=0`, nsID, id, run).Scan(&data, &targets)
+	require.NoError(t, err)
+	require.Zero(t, targets)
+	var root schedulerpb.SchedulerState
+	require.NoError(t, proto.Unmarshal(data, &root))
+	require.Equal(t, nsID, root.NamespaceId)
+	require.Equal(t, id, root.ScheduleId)
+	require.Equal(t, int64(1), root.ConflictToken)
+	require.False(t, root.Sentinel || root.Closed)
+	require.True(t, root.GetSchedule().GetState().GetPaused())
+	require.True(t, proto.Equal(original.Schedule.Action, root.GetSchedule().GetAction()))
+	require.True(t, proto.Equal(original.Info.CreateTime, root.GetInfo().GetCreateTime()))
+	require.Zero(t, root.GetInfo().GetActionCount())
+	require.Empty(t, root.GetInfo().GetRunningWorkflows())
+	t.Logf("owner absent id=%s run=%s paused=true token=1 targets=0", id, run)
+}
+
+func pausedObserver(t *testing.T, ctx context.Context) *pgx.Conn {
+	t.Helper()
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=temporal sslmode=disable")
+	require.NoError(t, err)
+	cfg.Database, cfg.Password = os.Getenv("DBNAME"), os.Getenv("SQL_PASSWORD")
+	cfg.RuntimeParams["default_transaction_read_only"] = "on"
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	return conn
 }
 
 func checkOrdinaryPaused(t *testing.T, ctx context.Context, nsID, id string, d *ws.DescribeScheduleResponse) {
@@ -205,12 +254,7 @@ func checkOrdinaryPaused(t *testing.T, ctx context.Context, nsID, id string, d *
 	for i, at := range d.Info.FutureActionTimes {
 		require.Equal(t, d.Info.CreateTime.AsTime().Truncate(time.Hour).Add(time.Duration(i+1)*time.Hour), at.AsTime())
 	}
-	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=temporal sslmode=disable")
-	require.NoError(t, err)
-	cfg.Database, cfg.Password = os.Getenv("DBNAME"), os.Getenv("SQL_PASSWORD")
-	cfg.RuntimeParams["default_transaction_read_only"] = "on"
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	require.NoError(t, err)
+	conn := pausedObserver(t, ctx)
 	defer conn.Close(ctx)
 	var targets int
 	require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2", nsID, id+"-target").Scan(&targets))
