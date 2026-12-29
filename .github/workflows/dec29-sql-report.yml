@@ -1,0 +1,18 @@
+name: Retained equal-age SQL controls
+on:
+  push:
+    branches: [wip/dec29-6d9c48-sql-report]
+    paths: [.github/workflows/dec29-sql-report.yml, evals/scripts/scheduler_equal_age_sql.py, evals/scripts/check-scheduler-equal-age.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  retained:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 evals/scripts/check-scheduler-equal-age.py
+        env:
+          GH_TOKEN: ${{ github.token }}
