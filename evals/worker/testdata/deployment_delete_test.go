@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
 	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
@@ -19,6 +21,19 @@ import (
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
 )
+
+func deletePublicVersion(t *testing.T,ctx context.Context,cli client.Client,ns,name,key string)error{
+	t.Helper()
+	require.True(t,strings.HasPrefix(ns,"evals-deployment-"))
+	build,ok:=strings.CutPrefix(key,name+".")
+	require.True(t,ok)
+	require.NotEmpty(t,build)
+	resp,err:=cli.WorkflowService().DeleteWorkerDeploymentVersion(ctx,&workflowservice.DeleteWorkerDeploymentVersionRequest{
+		Namespace:ns,Identity:"operator",DeploymentVersion:&deploymentpb.WorkerDeploymentVersion{DeploymentName:name,BuildId:build},
+	})
+	if err==nil{require.NotNil(t,resp)}
+	return err
+}
 
 func spareController(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
 	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
@@ -68,6 +83,23 @@ func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues m
 		}
 		require.False(t, present())
 		require.NotContains(t, state().Versions, key)
+		if os.Getenv("DEPLOYMENT_PUBLIC_DELETE")=="1" {
+			closed:=func()(string,int64){
+				r,err:=cli.DescribeWorkflowExecution(ctx,id,"")
+				require.NoError(t,err)
+				info:=r.WorkflowExecutionInfo
+				require.Equal(t,e.WORKFLOW_EXECUTION_STATUS_COMPLETED,info.Status)
+				return info.Execution.RunId,info.HistoryLength
+			}
+			run,n:=closed()
+			require.NoError(t,remove(key))
+			again,m:=closed()
+			require.Equal(t,run,again)
+			require.Equal(t,n,m)
+			require.False(t,present())
+			require.NotContains(t,state().Versions,key)
+			t.Logf("verified public repeat controller=%s unchanged=true",build)
+		}
 		it := cli.GetWorkflowHistory(ctx, id, "", false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var actions []string
 		for it.HasNext() {

@@ -1,6 +1,13 @@
 name: Isolated deployment provider
 on:
+  push:
+    branches: [wip/dec29-deployment-public]
   workflow_dispatch:
+    inputs:
+      public_delete:
+        description: Exercise Frontend deletion instead of direct updates
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -27,6 +34,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_DELETE: '1'
+      DEPLOYMENT_PUBLIC_DELETE: ${{ (github.event_name == 'push' || inputs.public_delete) && '1' || '0' }}
       EVALS_SCENARIO: deployment_provider
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -69,18 +77,32 @@ jobs:
         run: |
           set -eo pipefail
           root="$RESULTS"
-          for impl in go rust; do
-            export WORKER_IMPL="$impl" RESULTS="$root/$impl"
+          run_case() {
+            local impl="$1" frontend="$2"
+            export WORKER_IMPL="$impl" FRONTEND_IMPL="$frontend" RESULTS="$root/$impl-$frontend"
             export DBNAME="temporal_deployment_provider_$impl"
+            if [[ "$DEPLOYMENT_PUBLIC_DELETE" == 1 ]]; then
+              export DBNAME="${DBNAME}_$frontend"
+            fi
             export VISIBILITY_DBNAME="${DBNAME}_visibility"
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/provider.test -test.v -test.timeout=7m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             test "$(grep -c 'verified deletion controller=' "$RESULTS/provider.log")" = 2
-            grep -oE 'verified (provider|deletion) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
+            if [[ "$DEPLOYMENT_PUBLIC_DELETE" == 1 ]]; then
+              test "$(grep -c 'verified public FailedPrecondition' "$RESULTS/provider.log")" = 2
+              test "$(grep -c 'verified public repeat' "$RESULTS/provider.log")" = 2
+            fi
+            grep -oE 'verified (provider|deletion|public) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
+            diff -u "$root/go-go/outcome" "$RESULTS/outcome"
+          }
+          for frontend in go rust; do
+            if [[ "$frontend" == rust && "$DEPLOYMENT_PUBLIC_DELETE" != 1 ]]; then break; fi
+            for impl in go rust; do
+              run_case "$impl" "$frontend"
+            done
           done
-          diff -u "$root/go/outcome" "$root/rust/outcome"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
