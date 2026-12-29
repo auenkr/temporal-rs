@@ -1,8 +1,5 @@
 name: Public workflow batch cancellation
 on:
-  push:
-    branches: [wip/dec29-acb703-batch-aligned]
-    paths: [.github/workflows/temporal-worker-batch-cancel.yml]
   workflow_dispatch:
     inputs:
       aligned:
@@ -31,7 +28,6 @@ on:
         default: false
 permissions:
   contents: read
-  actions: read
 jobs:
   paired:
     runs-on: ubuntu-24.04
@@ -45,13 +41,13 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_BATCH_ALIGNED: ${{ (github.event_name == 'push' || inputs.aligned) && 'true' || 'false' }}
+      CANARY_BATCH_ALIGNED: ${{ inputs.aligned && 'true' || 'false' }}
       CANARY_BATCH_RESTART: ${{ inputs.restart_control && 'true' || 'false' }}
-      CANARY_BATCH_SWAP: ${{ ((github.event_name == 'push' || inputs.aligned) || inputs.restart_control || inputs.handoff) && 'true' || 'false' }}
+      CANARY_BATCH_SWAP: ${{ (inputs.aligned || inputs.restart_control || inputs.handoff) && 'true' || 'false' }}
       CANARY_BATCH_CANCEL: 'true'
-      CANARY_BATCH_QUERY: ${{ ((((github.event_name == 'push' || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
-      CANARY_BATCH_CHAIN: ${{ (((github.event_name == 'push' || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) && 'true' || 'false' }}
-      CANARY_BATCH_CAP: ${{ ((((github.event_name == 'push' || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.capped_query) && 'true' || 'false' }}
+      CANARY_BATCH_QUERY: ${{ (((inputs.aligned || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
+      CANARY_BATCH_CHAIN: ${{ ((inputs.aligned || inputs.restart_control || inputs.handoff) || inputs.chain_query) && 'true' || 'false' }}
+      CANARY_BATCH_CAP: ${{ (((inputs.aligned || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.capped_query) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -108,7 +104,7 @@ jobs:
         run: |
           hostname > "$RESULTS/hostname.txt"
           failed=0
-          for arm in gggr; do
+          for arm in gggg gggr; do
             echo "::group::batch $arm"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
@@ -118,24 +114,11 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
-      - name: Compare retained Go origin with fresh Rust origin
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Compare batch ownership and target outcomes
         if: always() && !cancelled()
         shell: bash
         run: |
-          pair="$RUNNER_TEMP/paired"
-          mkdir "$pair"
-          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18136798689"
-          gh api "$api" > "$RESULTS/retained-meta.json"
-          jq -e '.workflow_run.id == 52504373962 and .workflow_run.head_sha == "39bd9b6773df35cde726bae01c3fc9201a911b0e" and .name == "temporal-worker-batch-aligned" and .expired == false' "$RESULTS/retained-meta.json"
-          gh api "$api/zip" > "$RUNNER_TEMP/old.zip"
-          echo "$(jq -r '.digest|split(":")[1]' "$RESULTS/retained-meta.json")  $RUNNER_TEMP/old.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/old.zip" 'gggg/*' sql-gggg.txt hostname.txt -d "$pair"
-          cmp "$pair/hostname.txt" "$RESULTS/hostname.txt"
-          cp -r "$RESULTS/gggr" "$RESULTS/sql-gggr.txt" "$pair/"
-          echo 'Retained Go origin 52504373962, fresh Rust origin only'
-          python3 evals/scripts/check-batch-cancel.py "$pair" | tee "$RESULTS/summary.txt"
+          python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt"
           counts='executions=5 current=5 histories=5 visibility=5 canceled=3 completed=2'
           if [[ "$CANARY_BATCH_QUERY" == true ]]; then
             counts='executions=6 current=6 histories=6 visibility=6 canceled=3 completed=3'
@@ -144,13 +127,13 @@ jobs:
             counts='executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3'
           fi
           for arm in gggg gggr; do
-            grep -Fx "$arm SQL verified $counts" "$pair/sql-$arm.txt"
+            grep -Fx "$arm SQL verified $counts" "$RESULTS/sql-$arm.txt"
           done
           test ! -s "$RESULTS/format.patch"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_BATCH_ALIGNED == 'true' && 'temporal-worker-batch-aligned-rust' || env.CANARY_BATCH_RESTART == 'true' && 'temporal-worker-batch-restart' || env.CANARY_BATCH_SWAP == 'true' && 'temporal-worker-batch-handoff' || env.CANARY_BATCH_CHAIN == 'true' && 'temporal-worker-batch-chain' || env.CANARY_BATCH_CAP == 'true' && 'temporal-worker-batch-pages' || env.CANARY_BATCH_QUERY == 'true' && 'temporal-worker-batch-query' || 'temporal-worker-batch-cancel' }}
+          name: ${{ env.CANARY_BATCH_ALIGNED == 'true' && 'temporal-worker-batch-aligned' || env.CANARY_BATCH_RESTART == 'true' && 'temporal-worker-batch-restart' || env.CANARY_BATCH_SWAP == 'true' && 'temporal-worker-batch-handoff' || env.CANARY_BATCH_CHAIN == 'true' && 'temporal-worker-batch-chain' || env.CANARY_BATCH_CAP == 'true' && 'temporal-worker-batch-pages' || env.CANARY_BATCH_QUERY == 'true' && 'temporal-worker-batch-query' || 'temporal-worker-batch-cancel' }}
           path: results
           if-no-files-found: error
           retention-days: 7
