@@ -38,11 +38,18 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	if live != "" {
 		want := "gggg"
+		owner := cluster.Go
 		if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
 			if live != "history" || os.Getenv("CANARY_OPEN_CURSOR") != "true" || os.Getenv("CANARY_SWAP_HISTORY") != "true" {
 				return fmt.Errorf("cursor crash requires open History replacement")
 			}
 			want = "rggg"
+		}
+		if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
+			if want != "rggg" || os.Getenv("CANARY_APPEND_FAULT") != "true" {
+				return fmt.Errorf("reverse append requires History cursor faults")
+			}
+			want, owner = "rrgg", cluster.Rust
 		}
 		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
 			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
@@ -50,7 +57,7 @@ func run() error {
 			}
 			want = "grgg"
 		}
-		if arm != want || impl[live] != cluster.Go {
+		if arm != want || impl[live] != owner {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live

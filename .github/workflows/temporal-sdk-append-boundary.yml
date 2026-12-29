@@ -1,6 +1,13 @@
 name: Temporal SDK in-flight append recovery
 on:
+  push:
+    branches: [wip/dec29-sdk-append-reverse]
   workflow_dispatch:
+    inputs:
+      reverse:
+        type: boolean
+        description: Interrupt Rust before insert and Go after commit
+        default: false
 permissions:
   contents: read
 jobs:
@@ -16,6 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      CANARY_REVERSE_APPEND: ${{ (github.event_name == 'push' || inputs.reverse) && 'true' || 'false' }}
       CANARY_APPEND_FAULT: 'true'
       CANARY_CURSOR_CRASH: 'true'
       CANARY_SWAP_HISTORY: 'true'
@@ -75,7 +83,9 @@ jobs:
         run: |
           (cd .. && sha256sum -c results/binaries.sha256)
           bash scripts/setup-postgres.sh canary_history canary_visibility_history
-          CANARY_LIVE_ROLE=history ../bin/canary-cluster rggg
+          arm=rggg
+          if [[ "$CANARY_REVERSE_APPEND" == true ]]; then arm=rrgg; fi
+          CANARY_LIVE_ROLE=history ../bin/canary-cluster "$arm"
       - name: Reconcile every history, result, service and visibility row
         if: always() && !cancelled()
         shell: bash
@@ -94,7 +104,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-append-boundary
+          name: ${{ env.CANARY_REVERSE_APPEND == 'true' && 'temporal-sdk-append-reverse' || 'temporal-sdk-append-boundary' }}
           path: results
           if-no-files-found: error
           retention-days: 7
