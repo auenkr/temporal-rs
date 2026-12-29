@@ -11,7 +11,7 @@ on:
         description: Kill during started application activity attempt two and hold until recovery
         default: false
       crash_open_sql:
-        description: Check held signal-wait SQL snapshots across SIGKILL (requires crash)
+        description: Check SQL across SIGKILL (requires crash or activity_crash)
         type: boolean
         default: false
       crash:
@@ -47,10 +47,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
-      - name: Reject incompatible signal-wait SQL options
-        if: (inputs.open_sql && (inputs.crash || inputs.activity_crash)) || (inputs.crash_open_sql && (!inputs.crash || inputs.activity_crash))
+      - name: Reject incompatible handoff SQL options
+        if: (inputs.open_sql && (inputs.crash || inputs.activity_crash)) || (inputs.crash_open_sql && !inputs.crash && !inputs.activity_crash)
         run: |
-          echo "::error::Use open_sql for graceful handoff or crash_open_sql with crash for signal-wait SIGKILL. Neither applies to held activities."
+          echo "::error::Use open_sql for graceful handoff or crash_open_sql with crash or activity_crash for SIGKILL."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

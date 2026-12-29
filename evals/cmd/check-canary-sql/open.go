@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +26,7 @@ type openProof struct {
 	Shard                            int32
 	Next                             int64
 	HistorySHA256                    string
+	Pending                          *pendingProof `json:",omitempty"`
 }
 
 func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openProof, error) {
@@ -65,7 +67,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		return p, fmt.Errorf("open history")
 	}
 	for i, event := range stored.Events {
-		if event.EventId != int64(i+1) || event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+		if event.EventId != int64(i+1) || (!heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
 			return p, fmt.Errorf("open sequence")
 		}
 	}
@@ -73,7 +75,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	if err != nil {
 		return p, err
 	}
-	return openProof{s.Namespace, workflow, id, branch.BranchId, x.Shard, x.Next, fmt.Sprintf("%x", sha256.Sum256(raw))}, nil
+	return openProof{s.Namespace, workflow, id, branch.BranchId, x.Shard, x.Next, fmt.Sprintf("%x", sha256.Sum256(raw)), nil}, nil
 }
 
 func checkOpen(dir, workflow, stage string) error {
@@ -107,6 +109,7 @@ func checkOpen(dir, workflow, stage string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	s := &snapshot{Nodes: map[string][]node{}}
+	var activities []activityRow
 	err := inspect(ctx, db, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "SELECT encode(id,'hex')::uuid::text FROM namespaces WHERE name=$1", peers["frontend"].Namespace).Scan(&s.Namespace); err != nil {
 			return err
@@ -121,6 +124,14 @@ FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 
 FROM current_executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 LIMIT 2`, s.Namespace, workflow)
 		if err != nil {
 			return err
+		}
+		if heldActivity() {
+			activities, err = query[activityRow](ctx, tx, `SELECT shard_id,schedule_id,data
+FROM activity_info_maps WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2
+AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
+			if err != nil {
+				return err
+			}
 		}
 		s.Nodes[id], err = query[node](ctx, tx, `SELECT shard_id,encode(branch_id,'hex')::uuid::text,node_id,data
 FROM history_node WHERE tree_id=uuid_send($1::text::uuid) ORDER BY node_id LIMIT 65`, id)
@@ -147,12 +158,18 @@ FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 LIMIT 2`, s.
 	if err != nil {
 		return err
 	}
+	if heldActivity() {
+		proof.Pending, err = checkPending(dir, &proof, &sdk, activities)
+		if err != nil {
+			return err
+		}
+	}
 	if stage == "after" {
 		var before openProof
 		if err := read(dir, workflow+"-before-sql.json", &before); err != nil {
 			return err
 		}
-		if proof != before {
+		if !reflect.DeepEqual(proof, before) {
 			return fmt.Errorf("open SQL identity or history changed")
 		}
 	}
