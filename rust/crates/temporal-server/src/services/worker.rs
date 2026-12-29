@@ -94,17 +94,32 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     const TARGET: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET";
     const TARGETS: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS";
     const DISCOVERY: &str = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS";
+    const PEER: &str = "TEMPORAL_WORKER_RESTORE_EVAL_PEER";
+    let peer = std::env::var_os(PEER);
     let mut selectors = [TARGET, TARGETS, DISCOVERY]
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|value| (key, value)));
-    if let Some((key, value)) = selectors.next() {
+    let selected = selectors.next();
+    if peer.is_some() && !matches!(&selected, Some((TARGET, _))) {
+        return Err(format!("{PEER} requires {TARGET}"));
+    }
+    if let Some((key, value)) = selected {
         if selectors.next().is_some() {
             return Err("restore target selectors are mutually exclusive".into());
         }
         let value = value
             .to_str()
             .ok_or_else(|| format!("{key} must be valid UTF-8"))?;
-        let result = if key == TARGET {
+        let result = if let Some(peer) = peer {
+            if !shared.cluster.is_global_namespace_enabled() {
+                return Err(format!("{PEER} requires global namespaces"));
+            }
+            let peer = peer
+                .to_str()
+                .filter(|s| !s.is_empty() && s.trim() == *s && !s.contains([',', '*']))
+                .ok_or_else(|| format!("{PEER} requires one exact cluster name"))?;
+            restore_visibility::build_replicated(shared, value, peer).await
+        } else if key == TARGET {
             restore_visibility::build_scoped(shared, value).await
         } else {
             let names = value.split(',').collect::<Vec<_>>();

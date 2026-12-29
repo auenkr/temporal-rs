@@ -232,8 +232,46 @@ func TestRestoreTransport(t *testing.T) {
 		require.False(t, h.HasNext())
 	}
 	pending()
-	must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
-	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
+	if startup {
+		require.Equal(t, "rust", side)
+		require.False(t, ring)
+		const single = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET=" + target
+		const peer = "TEMPORAL_WORKER_RESTORE_EVAL_PEER="
+		const named = peer + "standby"
+		reject := func(reason string, extra ...string) {
+			t.Helper()
+			attempt, stop := context.WithTimeout(ctx, 20*time.Second)
+			defer stop()
+			cmd := exec.CommandContext(attempt, os.Getenv("RUST_SERVER"), "--config-file", a.config, "--allow-no-auth", "start", "--service", "worker")
+			cmd.Env = append(append([]string{}, a.env...), extra...)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, attempt.Err(), extra)
+			require.Error(t, err, extra)
+			require.Contains(t, string(out), reason, extra)
+			t.Logf("startup rejected %v", extra)
+		}
+		reject("requires TEMPORAL_WORKER_RESTORE_EVAL_TARGET", named)
+		reject("requires TEMPORAL_WORKER_RESTORE_EVAL_TARGET", named, "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS="+target)
+		reject("requires TEMPORAL_WORKER_RESTORE_EVAL_TARGET", named, "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS="+target)
+		reject("mutually exclusive", named, single, "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS="+target)
+		reject("registered local targets", single)
+		for _, invalid := range []string{"", "*", "standby,other", " standby"} {
+			reject("one exact cluster name", single, peer+invalid)
+		}
+		for _, invalid := range []string{"active", "unknown"} {
+			reject("registered global target", single, peer+invalid)
+		}
+		for _, invalid := range []string{"TEMPORAL_WORKER_NAMESPACE_REPLICATION=true", "TEMPORAL_WORKER_BATCH_NAMESPACE=evals-restore-batch", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=temporal-system"} {
+			reject("distinct isolated control", single, named, invalid)
+		}
+		pending()
+		a.env = append(a.env, single, named)
+	} else {
+		must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
+		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir)
+	}
 	var ringEvidence string
 	transfer := os.Getenv("RESTORE_TRANSFER") == "true"
 	mixed := os.Getenv("RESTORE_MIXED") == "true"
