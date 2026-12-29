@@ -176,7 +176,11 @@ func cycleReplica(t *testing.T, ctx context.Context, a, b *restoreCluster, job r
 	require.ErrorContains(t, err, target)
 	t.Logf("referenced peer removal refused: %v", err)
 	clusters := []*replication.ClusterReplicationConfig{{ClusterName: a.name}, {ClusterName: b.name}}
-	for _, n := range []int{1, 2} {
+	sizes := []int{1, 2}
+	if os.Getenv("RESTORE_EXCLUDE") == "true" {
+		sizes = sizes[:1]
+	}
+	for _, n := range sizes {
 		_, err := a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters[:n]}})
 		require.NoError(t, err)
 		for _, c := range []*restoreCluster{a, b} {
@@ -226,6 +230,30 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 	must(os.WriteFile(filepath.Join(dir, "before-outage.pb"), raw, 0600))
 	for _, name := range []string{"active-go", "standby-go"} {
 		require.Equal(t, 1, strings.Count(logs(name), "RESTORE_RECEIVED "))
+	}
+	if os.Getenv("RESTORE_EXCLUDE") == "true" {
+		var first string
+		for _, line := range strings.Split(logs("standby-go"), "\n") {
+			if strings.HasPrefix(line, "RESTORE_RECEIVED ") {
+				first = line
+			}
+		}
+		require.NotEmpty(t, first)
+		require.Contains(t, logs("active-go"), first)
+		must(os.WriteFile(filepath.Join(dir, "first-receipt"), []byte(first), 0600))
+		cycleReplica(t, ctx, a, b, job)
+		removed := time.Now()
+		require.Eventually(t, func() bool {
+			return read() && info.LastHeartbeatUpdateTime.AsTime().After(removed)
+		}, 75*time.Second, 250*time.Millisecond)
+		require.Equal(t, saved, hb)
+		require.Equal(t, sid, schedule)
+		require.Equal(t, owner, info.StartedIdentity)
+		require.Equal(t, int32(1), info.Attempt)
+		must(os.WriteFile(filepath.Join(dir, "excluded.pb"), raw, 0600))
+		t.Logf("excluded standby still live pid=%d checkpoint=1/3 schedule=%d owner=%s token=%d bytes first=%s", b.frontend.Process.Pid, sid, owner, len(hb.PageToken), first)
+		must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
+		return saved.RefreshStartTime
 	}
 	old := b.frontend.Process.Pid
 	if retire != nil {
@@ -475,11 +503,12 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
+	exclude := os.Getenv("RESTORE_EXCLUDE") == "true"
 	outage := os.Getenv("RESTORE_OUTAGE") == "true"
 	if outage {
 		require.False(t, ring)
 		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "RESTORE_OVERLAP=1")
-		if side == "rust" && retire != nil {
+		if side == "rust" && (retire != nil || exclude) {
 			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=true")
 		} else if side == "rust" {
 			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_PEER=standby")
@@ -657,10 +686,23 @@ func TestRestoreTransport(t *testing.T) {
 	require.Equal(t, []string{first, identity, identity}, owners)
 	pending()
 	for _, c := range []*restoreCluster{a, b} {
-		must(awaitRestore(ctx, c.name+" completed", func(ctx context.Context) error {
+		must(awaitRestore(ctx, c.name+" final restore state", func(ctx context.Context) error {
 			ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, get)
 			if err != nil {
 				return err
+			}
+			if exclude {
+				require.Len(t, ns.ReplicationConfig.Clusters, 1)
+				require.Equal(t, a.name, ns.ReplicationConfig.Clusters[0].GetClusterName())
+				t.Logf("final %s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
+				if c == b {
+					require.Equal(t, id, ns.Info.Id)
+					require.Equal(t, job.RestoreID, ns.GetRestoreInfo().GetRestoreId())
+					require.Equal(t, enums.NAMESPACE_RESTORE_STATE_RUNNING, ns.RestoreInfo.State)
+					require.Nil(t, ns.RestoreInfo.CloseTime)
+					require.Equal(t, job.RestoreVersion+1, ns.ConfigVersion)
+					return nil
+				}
 			}
 			if ns.Info.Id != id || ns.GetRestoreInfo().GetRestoreId() != job.RestoreID || ns.GetRestoreInfo().GetState() != enums.NAMESPACE_RESTORE_STATE_COMPLETED || ns.RestoreInfo.CloseTime == nil || ns.ConfigVersion <= job.RestoreVersion {
 				return fmt.Errorf("unexpected restore %v", ns)
@@ -669,20 +711,33 @@ func TestRestoreTransport(t *testing.T) {
 		}))
 		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", c.name+"-go.log"))
 		must(err)
-		if outage && retire == nil && c == b {
+		if outage && !exclude && retire == nil && c == b {
 			recovered, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "standby-recovered.log"))
 			must(err)
 			require.Equal(t, 2, strings.Count(string(recovered), "RESTORE_RECEIVED "))
 			data = append(append(data, '\n'), recovered...)
 		}
-		var got, want []string
+		var got, want, requests []string
 		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "RESTORE_REQUEST ") {
+				requests = append(requests, strings.Replace(line, "RESTORE_REQUEST ", "RESTORE_RECEIVED ", 1))
+			}
 			if strings.HasPrefix(line, "RESTORE_RECEIVED ") {
 				got = append(got, line)
 			}
 		}
 		for rid, wid := range runs {
 			want = append(want, fmt.Sprintf("RESTORE_RECEIVED %s %s %s %d", id, wid, rid, job.RestoreVersion))
+		}
+		if exclude {
+			if c == b {
+				first, err := os.ReadFile(filepath.Join(dir, "first-receipt"))
+				must(err)
+				require.Contains(t, want, string(first))
+				want = []string{string(first)}
+			}
+			t.Logf("receiver=%s requests=%v", c.name, requests)
+			require.ElementsMatch(t, want, requests)
 		}
 		require.ElementsMatch(t, want, got)
 		t.Logf("owner=%s receiver=%s pid=%d restore=%s deliveries=%v", identity, c.name, c.frontend.Process.Pid, job.RestoreID, got)
