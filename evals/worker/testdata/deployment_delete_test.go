@@ -30,14 +30,14 @@ func deletePublicVersion(t *testing.T, ctx context.Context, cli client.Client, n
 	build, ok := strings.CutPrefix(key, name+".")
 	require.True(t, ok)
 	require.NotEmpty(t, build)
-	return requestPublicDelete(ctx,cli,ns,name,build)
+	return requestPublicDelete(ctx, cli, ns, name, build)
 }
 
-func requestPublicDelete(ctx context.Context,cli client.Client,ns,name,build string)error{
+func requestPublicDelete(ctx context.Context, cli client.Client, ns, name, build string) error {
 	resp, err := cli.WorkflowService().DeleteWorkerDeploymentVersion(ctx, &workflowservice.DeleteWorkerDeploymentVersionRequest{
 		Namespace: ns, Identity: "operator", DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: build},
 	})
-	if err == nil && resp==nil {
+	if err == nil && resp == nil {
 		return errors.New("missing public deletion response")
 	}
 	return err
@@ -53,11 +53,11 @@ func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues m
 	t.Helper()
 	require.True(t, strings.HasPrefix(ns, "evals-deployment-"))
 	const cq = "eval-delete-controller"
-	options:=worker.Options{}
-	builds:=[]string{"absent","attached"}
-	if swap!=nil{
-		options.Interceptors=[]interceptor.WorkerInterceptor{&deletionGate{}}
-		builds=[]string{"attached"}
+	options := worker.Options{}
+	builds := []string{"absent", "attached"}
+	if swap != nil {
+		options.Interceptors = []interceptor.WorkerInterceptor{&deletionGate{}}
+		builds = []string{"attached"}
 	}
 	cw := worker.New(cli, cq, options)
 	cw.RegisterWorkflowWithOptions(spareController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
@@ -90,11 +90,11 @@ func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues m
 			_, err = cli.QueryWorkflow(ctx, controllerID, cr.GetRunID(), wci.QueryDescribeWorkerControllerInstance)
 			require.NoError(t, err)
 		}
-		if swap!=nil{
-			swap.interrupt(t,ctx,cli,ns,name,build,id,cr)
-			for deadline:=time.Now().Add(45*time.Second);state().Versions[key]!=nil;{
-				require.True(t,time.Now().Before(deadline),"parent deletion stalled")
-				time.Sleep(200*time.Millisecond)
+		if swap != nil {
+			swap.interrupt(t, ctx, cli, ns, name, build, id, cr)
+			for deadline := time.Now().Add(45 * time.Second); state().Versions[key] != nil; {
+				require.True(t, time.Now().Before(deadline), "parent deletion stalled")
+				time.Sleep(200 * time.Millisecond)
 			}
 		} else {
 			require.NoError(t, remove(key))

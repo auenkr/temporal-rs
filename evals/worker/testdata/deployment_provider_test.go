@@ -62,8 +62,10 @@ func TestDeploymentProvider(t *testing.T) {
 	target := "evals-deployment-" + uuid.NewString()
 	env, err := serverEnvironment()
 	must(err)
-	interrupt:=os.Getenv("DEPLOYMENT_INTERRUPT")=="1"
-	if interrupt {require.True(t,public)}
+	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
+	if interrupt {
+		require.True(t, public)
+	}
 	if owner == cluster.Rust || interrupt {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+target)
 		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
@@ -77,7 +79,9 @@ func TestDeploymentProvider(t *testing.T) {
 	defer servers.Kill()
 	initial := servers.PIDs()
 	var swap *deletionSwap
-	if interrupt {swap=&deletionSwap{servers:servers,services:services,initial:initial}}
+	if interrupt {
+		swap = &deletionSwap{servers: servers, services: services, initial: initial}
+	}
 	dial := func(namespace string) client.Client {
 		connection, err := client.DialContext(ctx, client.Options{DataConverter: sdk.PreferProtoDataConverter, HostPort: cluster.FrontendAddress, Namespace: namespace})
 		must(err)
@@ -216,21 +220,21 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
 		protect("current or ramping")
-		if interrupt && owner==cluster.Rust {
-			for _,kind:=range []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW,e.TASK_QUEUE_TYPE_ACTIVITY}{
-				r,err:=control.WorkflowService().DescribeTaskQueue(ctx,&workflowservice.DescribeTaskQueueRequest{Namespace:other,TaskQueue:&tq.TaskQueue{Name:queue},TaskQueueType:kind})
+		if interrupt && owner == cluster.Rust {
+			for _, kind := range []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW, e.TASK_QUEUE_TYPE_ACTIVITY} {
+				r, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind})
 				must(err)
-				require.Empty(t,r.Pollers)
+				require.Empty(t, r.Pollers)
 			}
 		}
-		deleteSpares(t, ctx, selected, queues, target, nsID, name, parent, remove, state,swap)
+		deleteSpares(t, ctx, selected, queues, target, nsID, name, parent, remove, state, swap)
 		if interrupt {
 			protect("current or ramping")
-			run,err:=selected.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"dispatch-after-swap",TaskQueue:families[0]},providerTask)
+			run, err := selected.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "dispatch-after-swap", TaskQueue: families[0]}, providerTask)
 			must(err)
 			var result string
-			must(run.Get(ctx,&result))
-			require.Equal(t,families[0],result)
+			must(run.Get(ctx, &result))
+			require.Equal(t, families[0], result)
 		}
 		for _, q := range families {
 			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
@@ -261,12 +265,18 @@ func TestDeploymentProvider(t *testing.T) {
 			r, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind})
 			must(err)
 			if interrupt {
-				for _,poller:=range r.Pollers {require.NotContains(t,poller.Identity,"rust-worker-")}
-			} else {require.Empty(t, r.Pollers)}
+				for _, poller := range r.Pollers {
+					require.NotContains(t, poller.Identity, "rust-worker-")
+				}
+			} else {
+				require.Empty(t, r.Pollers)
+			}
 		}
 	}
 	if interrupt {
-		require.Equal(t,swap.replacement,servers.PIDs()["worker"])
-	} else {require.Equal(t, initial, servers.PIDs())}
+		require.Equal(t, swap.replacement, servers.PIDs()["worker"])
+	} else {
+		require.Equal(t, initial, servers.PIDs())
+	}
 	t.Logf("verified provider families=%d current=%s revision=%d", len(families), after.RoutingConfig.CurrentVersion, after.RoutingConfig.RevisionNumber)
 }
