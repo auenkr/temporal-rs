@@ -1,7 +1,5 @@
 name: Scoped global queue registration
 on:
-  push:
-    branches: [wip/dec29-restore-prepoll]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,7 +33,7 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{dlq.rs,global.rs,global/isolation.rs,global/migration.rs,global/queue_registration.rs}
           gofmt -w ../evals/scripts/worker-registration*.go.inc
-          git diff -- crates ../evals | tee "$REGISTRATION_RESULTS/format.patch"
+          git diff -- crates ../evals > "$REGISTRATION_RESULTS/format.patch"
       - name: Record pinned Go manager registrations without starting SDK pollers
         working-directory: go
         env:

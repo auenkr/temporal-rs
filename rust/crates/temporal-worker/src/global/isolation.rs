@@ -78,8 +78,9 @@ async fn global_queue_manifest_and_negative_controls() {
             .with_migration_reads(Arc::new(Offline), reads)
             .unwrap();
         let mut limited = reader.queues(true);
-        let check =
-            |q: &[(&str, Registry)]| queue_registration::validate(q, reader.migration.as_ref(), false);
+        let check = |q: &[(&str, Registry)]| {
+            queue_registration::validate(q, reader.migration.as_ref(), false)
+        };
         check(&limited).unwrap();
         assert!(check(&queues).is_err());
         limited[0].1 = bare[0].1.clone();
@@ -105,8 +106,16 @@ async fn restore_queue_manifest_and_negative_controls() {
     assert!(global.with_restore(Arc::new(Offline)).is_err());
     let mut rows = Vec::new();
     for (queue, registry) in &queues {
-        rows.extend(registry.workflow_names().map(|n| format!("{queue} workflow {n}")));
-        rows.extend(registry.activity_names().map(|n| format!("{queue} activity {n}")));
+        rows.extend(
+            registry
+                .workflow_names()
+                .map(|n| format!("{queue} workflow {n}")),
+        );
+        rows.extend(
+            registry
+                .activity_names()
+                .map(|n| format!("{queue} activity {n}")),
+        );
     }
     rows.sort();
     assert_eq!(rows.len(), 10);
@@ -118,7 +127,10 @@ async fn restore_queue_manifest_and_negative_controls() {
         .unwrap();
     }
     let bare = isolated(name).queues(false);
-    let default = bare.iter().position(|(q, _)| *q == DEFAULT_WORKER_TASK_QUEUE).unwrap();
+    let default = bare
+        .iter()
+        .position(|(q, _)| *q == DEFAULT_WORKER_TASK_QUEUE)
+        .unwrap();
     for mask in 0..8 {
         let mut changed = bare.clone();
         let registry = &mut changed[default].1;
@@ -137,13 +149,21 @@ async fn restore_queue_manifest_and_negative_controls() {
     for reserved in [WORKFLOW, REFRESH, COMPLETE] {
         let mut changed = queues.clone();
         if reserved == WORKFLOW {
-            changed[default].1.activity(reserved, |_, _| async { Ok(None) });
+            changed[default]
+                .1
+                .activity(reserved, |_, _| async { Ok(None) });
         } else {
-            changed[default].1.workflow(reserved, |_, _| async { Ok(None) });
+            changed[default]
+                .1
+                .workflow(reserved, |_, _| async { Ok(None) });
         }
         assert!(validate(&changed, true).is_err());
         for enabled in [false, true] {
-            let mut changed = if enabled { queues.clone() } else { bare.clone() };
+            let mut changed = if enabled {
+                queues.clone()
+            } else {
+                bare.clone()
+            };
             let mut other = Registry::new();
             if reserved == WORKFLOW {
                 other.workflow(reserved, |_, _| async { Ok(None) });
@@ -155,10 +175,17 @@ async fn restore_queue_manifest_and_negative_controls() {
         }
     }
     let mut shared = queues.clone();
-    shared[default].1.workflow("unrelated-workflow", |_, _| async { Ok(None) });
-    shared[default].1.activity("unrelated-activity", |_, _| async { Ok(None) });
+    shared[default]
+        .1
+        .workflow("unrelated-workflow", |_, _| async { Ok(None) });
+    shared[default]
+        .1
+        .activity("unrelated-activity", |_, _| async { Ok(None) });
     validate(&shared, true).unwrap();
-    let dlq = shared.iter_mut().find(|(q, _)| *q == DLQ_ACTIVITY_TASK_QUEUE).unwrap();
+    let dlq = shared
+        .iter_mut()
+        .find(|(q, _)| *q == DLQ_ACTIVITY_TASK_QUEUE)
+        .unwrap();
     dlq.1.activity(REFRESH, |_, _| async { Ok(None) });
     assert!(validate(&shared, true).is_err());
 }

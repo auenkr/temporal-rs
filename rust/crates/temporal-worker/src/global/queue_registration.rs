@@ -60,7 +60,9 @@ pub(super) fn validate(
     // Unlike DLQ activities, restore has no dedicated queue or compatibility copy.
     if restore_enabled {
         default.workflows.insert(restore::WORKFLOW);
-        default.activities.extend([restore::REFRESH, restore::COMPLETE]);
+        default
+            .activities
+            .extend([restore::REFRESH, restore::COMPLETE]);
     }
     if let Some(binding) = migration {
         let mut classic = Handlers::default();
