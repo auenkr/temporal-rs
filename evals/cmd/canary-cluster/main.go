@@ -2,9 +2,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,10 +37,51 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	swapHistory := os.Getenv("CANARY_SWAP_HISTORY") == "true"
+	crashCursor := os.Getenv("CANARY_CURSOR_CRASH") == "true"
+	if os.Getenv("CANARY_APPEND_FAULT") == "true" && !crashCursor {
+		return fmt.Errorf("append fixture requires cursor crash")
+	}
+	if crashCursor && !swapHistory {
+		return fmt.Errorf("cursor crash requires open History replacement")
+	}
+	if swapHistory && (os.Getenv("CANARY_OPEN_CURSOR") != "true" || os.Getenv("CANARY_RUST_HISTORY") == "true" ||
+		os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_OPEN_SQL") == "true" ||
+		(live != "history" && (live != "" || arm != "gggg"))) {
+		return fmt.Errorf("invalid History cursor transfer")
+	}
+	if os.Getenv("CANARY_OPEN_CURSOR") == "true" && (os.Getenv("CANARY_APP_LOSS") == "true" ||
+		os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" || os.Getenv("CANARY_CURSOR") == "true") {
+		return fmt.Errorf("open cursor requires a separate graceful traversal")
+	}
+	batchCancel := os.Getenv("CANARY_BATCH_CANCEL") == "true"
+	if batchCancel && (os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_LONG_HISTORY") == "true" ||
+		os.Getenv("CANARY_CURSOR") == "true" || os.Getenv("CANARY_OPEN_CURSOR") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true") {
+		return fmt.Errorf("batch cancellation requires a separate SDK mode")
+	}
+	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
+	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
+	if capped && !batchQuery {
+		return fmt.Errorf("visibility cap requires a scoped batch query")
+	}
+	if batchQuery && !batchCancel {
+		return fmt.Errorf("query requires scoped cancellation mode")
+	}
+	if batchCancel && (live != "" || (arm != "gggg" && arm != "gggr") || os.Getenv("CANARY_APP_LOSS") == "true" || os.Getenv("CANARY_CRASH") == "true") {
+		return fmt.Errorf("batch cancellation requires a static Worker-only comparison")
+	}
+	rustWorker := os.Getenv("CANARY_APP_RUST_WORKER") == "true"
+	if rustWorker && (os.Getenv("CANARY_APP_LOSS") != "true" || os.Getenv("CANARY_APP_MIXED") != "true") {
+		return fmt.Errorf("Rust worker comparison requires mixed application loss")
+	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		allowed := arm == "gggg" || arm == "rrrr"
 		if os.Getenv("CANARY_APP_MIXED") == "true" {
-			allowed = impl["worker"] == cluster.Go && os.Getenv("CANARY_APP_DEFAULTS") == "true"
+			want := cluster.Go
+			if rustWorker {
+				want = cluster.Rust
+			}
+			allowed = impl["worker"] == want && os.Getenv("CANARY_APP_DEFAULTS") == "true"
 		}
 		if live != "" || !allowed || os.Getenv("CANARY_CRASH") == "true" ||
 			os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_LONG_HISTORY") == "true" || os.Getenv("CANARY_CURSOR") == "true" {
@@ -46,7 +89,17 @@ func run() error {
 		}
 	}
 	if live != "" {
-		if arm != "gggg" || impl[live] != cluster.Go {
+		want := "gggg"
+		if crashCursor {
+			want = "rggg"
+		}
+		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
+			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
+				return fmt.Errorf("Rust History transfer requires open Frontend cursor mode")
+			}
+			want = "grgg"
+		}
+		if arm != want || impl[live] != cluster.Go {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live
@@ -56,6 +109,16 @@ func run() error {
 	config, err := filepath.Abs("config/dynamicconfig.yaml")
 	if err != nil {
 		return err
+	}
+	if capped {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		config = filepath.Join(dir, "visibility-cap.yaml")
+		settings := fmt.Sprintf("frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: %s\n", ns)
+		if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
+			return err
+		}
 	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
@@ -67,9 +130,20 @@ func run() error {
 	}
 	if impl["worker"] == cluster.Rust || live == "worker" {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
+		if batchQuery && !capped {
+			env = append(env, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
+	if live == "history" && os.Getenv("CANARY_APPEND_FAULT") == "true" {
+		listener, err := appendProxy()
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		env = append(env, fmt.Sprintf("DB_PORT=%d", listener.Addr().(*net.TCPAddr).Port))
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Impl: impl, Binaries: binaries, Env: env, LogDir: dir,
@@ -93,7 +167,25 @@ func run() error {
 			if err != nil || string(cmd) != binary+"\x00--allow-no-auth\x00start\x00--service\x00"+role+"\x00" {
 				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
 			}
-			rows[role] = map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
+			row := map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
+			if (rustWorker || batchCancel) && role == "worker" && implementation == cluster.Rust {
+				// Retain only the canary namespace from our own disposable child.
+				raw, err := os.ReadFile(base + "/environ")
+				if err != nil {
+					return err
+				}
+				var scopes []string
+				for _, entry := range bytes.Split(raw, []byte{0}) {
+					if value, ok := bytes.CutPrefix(entry, []byte("TEMPORAL_WORKER_BATCH_NAMESPACE=")); ok {
+						scopes = append(scopes, string(value))
+					}
+				}
+				if len(scopes) != 1 || scopes[0] != ns {
+					return fmt.Errorf("incorrect Rust worker batch scope")
+				}
+				row["batch_namespace"] = scopes[0]
+			}
+			rows[role] = row
 		}
 		data, err := json.Marshal(rows)
 		if err != nil {
@@ -108,13 +200,37 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if batchCancel {
+		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
+		if batchQuery {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_QUERY=true")
+		}
+	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
 		if os.Getenv("CANARY_APP_DEFAULTS") == "true" {
 			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
 		}
 	}
-	if os.Getenv("CANARY_CURSOR") == "true" {
+	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
+		target := "frontend"
+		if os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+			target = "history"
+		}
+		if (live != target && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
+			return fmt.Errorf("unsupported open cursor arm %s", arm)
+		}
+		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
+		if live == target {
+			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
+			if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+				cmd.Env = append(cmd.Env, "CANARY_CURSOR_CRASH=true")
+				if os.Getenv("CANARY_APPEND_FAULT") == "true" {
+					cmd.Env = append(cmd.Env, "CANARY_APPEND_FAULT=true")
+				}
+			}
+		}
+	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {
 			return fmt.Errorf("cursor transfer requires graceful frontend replacement")
 		}

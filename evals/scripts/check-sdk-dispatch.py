@@ -54,8 +54,10 @@ def verify(rows, pickups):
 root = Path(sys.argv[1])
 summary = {}
 arms = ['gggg', 'rrrr']
+rust_worker = os.getenv('CANARY_APP_RUST_WORKER') == 'true'
+require(not rust_worker or os.getenv('CANARY_APP_MIXED') == 'true', 'expected mixed mode')
 if os.getenv('CANARY_APP_MIXED') == 'true':
-    arms = [arm for arm in sdk['ARMS'] if arm.endswith('g')]
+    arms = [arm for arm in sdk['ARMS'] if arm.endswith('r' if rust_worker else 'g')]
     require(len(arms) == 8 and (root / 'arms.txt').read_text().splitlines() == arms, 'wrong mixed plan')
 for arm in arms:
     folder = root / arm / 'application'
@@ -93,4 +95,5 @@ for arm in arms:
         for attempt, path in enumerate(observation['activity'], 1):
             counts[f'attempt_{attempt}_{path}'] += 1
     print('Routing observed', arm, json.dumps(dict(counts), sort_keys=True))
-(root / 'dispatch.json').write_text(json.dumps(summary, indent=2) + '\n')
+output = Path(sys.argv[2]) if len(sys.argv) == 3 else root / 'dispatch.json'
+output.write_text(json.dumps(summary, indent=2) + '\n')

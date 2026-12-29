@@ -1,0 +1,31 @@
+"""Observe successful ListWorkflowExecutions exchanges on the pinned Go Frontend."""
+import json
+from pathlib import Path
+import sys
+
+tmp = Path(sys.argv[1])
+source = Path('go/service/frontend/workflow_handler.go').resolve()
+text = source.read_text()
+start = text.index('func (wh *WorkflowHandler) ListWorkflowExecutions(')
+end = text.index('\n}', start)
+method = text[start:end]
+signature, body = method.split('\n', 1)
+marker = 'return &workflowservice.ListWorkflowExecutionsResponse{'
+if body.count(marker) != 1:
+    raise ValueError('unexpected list implementation')
+observe = r'''
+    if len(request.GetNamespace()) >= 13 && request.GetNamespace()[:13] == "evals-canary-" {
+        var pairs string
+        for _, row := range persistenceResp.Executions {
+            pairs += row.GetExecution().GetWorkflowId()+"/"+row.GetExecution().GetRunId()+","
+        }
+        if requestedPageSize == 1000 && req.PageSize == 2 {
+            fmt.Printf("batch-cap %s %x %d %d %x %x %s\n", request.GetNamespace(), request.GetQuery(), requestedPageSize, req.PageSize, request.GetNextPageToken(), persistenceResp.NextPageToken, pairs)
+        }
+        fmt.Printf("batch-page %s %x %d %x %x %s\n", request.GetNamespace(), request.GetQuery(), requestedPageSize, request.GetNextPageToken(), persistenceResp.NextPageToken, pairs)
+    }
+'''
+replacement = signature + '\n requestedPageSize := request.GetPageSize()\n' + body.replace(marker, observe + marker)
+dest = tmp / 'batch-list.go'
+dest.write_text(text[:start] + replacement + text[end:])
+(tmp / 'batch-list.json').write_text(json.dumps({'Replace': {str(source): str(dest)}}))

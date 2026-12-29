@@ -47,8 +47,10 @@ def verify(root, run, events, records):
 folder = Path(sys.argv[1])
 require(not os.path.samefile(os.environ['GO_SERVER'], os.environ['RUST_SERVER']), 'same server')
 arms = ['gggg', 'rrrr']
+rust_worker = os.getenv('CANARY_APP_RUST_WORKER') == 'true'
+require(not rust_worker or os.getenv('CANARY_APP_MIXED') == 'true', 'expected mixed mode')
 if os.getenv('CANARY_APP_MIXED') == 'true':
-    arms = [arm for arm in sdk['ARMS'] if arm.endswith('g')]
+    arms = [arm for arm in sdk['ARMS'] if arm.endswith('r' if rust_worker else 'g')]
     require(len(arms) == 8 and (folder / 'arms.txt').read_text().splitlines() == arms, 'wrong mixed plan')
 require({p.name for p in folder.iterdir() if p.is_dir()} == set(arms), 'wrong arms')
 seen, namespaces = set(), set()
@@ -57,11 +59,13 @@ for arm in arms:
     runs = sdk['validate'](data, arm)
     sdk['controls'](data, arm)
     ns = data['before.json']['frontend']['namespace']
+    if rust_worker:
+        require(data['before.json']['worker']['batch_namespace'] == ns, 'worker scope')
     require(ns.startswith('evals-canary-') and ns not in namespaces and seen.isdisjoint(runs), 'shared evidence')
     namespaces.add(ns)
     seen.update(runs)
     actual = sdk['outcomes'](data, runs)
-    if arm == 'gggg':
+    if arm == arms[0]:
         baseline = actual
     require(actual == baseline, 'application outcomes diverged')
     records = sdk['read'](folder / arm / 'application')

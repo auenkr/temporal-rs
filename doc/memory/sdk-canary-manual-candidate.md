@@ -4,12 +4,12 @@ From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
 On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
 for application worker loss and **f7c0108a5** for the earlier evidence.
 On f7c0108a5 take **959031c4f**, **e6e392f02**, **0c951cf86**,
-**9a181384b**, **f314bb6b6** and this note in order. The alternative earlier
+**9a181384b**, **f314bb6b6** and **95d28418c** in order. The alternative earlier
 route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains six workflows with workflow_dispatch only. It includes the
+contains twelve workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -27,7 +27,16 @@ branches or validation triggers. No production service files changed.
 | SDK application worker crash recovery | none | Replace the Go SDK application process during attempt one and reconcile the retry and stopped SQL |
 | SDK application worker crash recovery | sdk_defaults | Trace sticky and eager SDK task delivery on both homogeneous arms |
 | SDK application worker crash recovery | mixed | Use SDK defaults across eight Frontend, History and Matching combinations with Go system Worker |
+| SDK application worker crash recovery | rust_worker | Use SDK defaults across the complementary eight combinations with Rust system Worker |
 | Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
+| Temporal SDK open cursor transfer | none | Append twice during traversal and replace Frontend with Go History held fixed |
+| Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
+| Temporal SDK open cursor across History replacements | none | Replace History gracefully behind Go Frontend after two settled appends |
+| Temporal SDK open cursor after History SIGKILL | none | Recover each History owner after abrupt loss behind Rust Frontend |
+| Temporal SDK in-flight append recovery | none | Retry identical signals interrupted before insert and after commit |
+| Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
+| Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
+| Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -39,7 +48,7 @@ The launcher keeps worker loss separate from live swaps, long histories
 and soak. Sticky caching and eager dispatch stay disabled for this
 baseline. [SDK defaults](sdk-canary-application-defaults.md) come from
 b9d02bd6d and fc023c1f0. [Mixed](sdk-canary-application-mixed.md) uses
-feee93dfe and 40b83fd8b. Both inputs default to false. Mixed implies
+feee93dfe and 40b83fd8b. All three inputs default to false. Rust Worker implies mixed mode and takes precedence over the Go Worker selection. Mixed implies
 SDK defaults. Sticky delivery records establish routing only, without
 measuring cache hits. The [cursor workflow](temporal-sdk-frontend-cursor.md)
 uses the net change through 0835a0306 including the SDK readiness probe.
@@ -213,3 +222,240 @@ rejected the opposite soak setting for each. No services or databases
 ran during replay. SQL mutation counts come from the original jobs.
 The mixed source fixes the system Worker to Go. Exclude the replay
 branch and any later Rust system Worker matrix from this evidence.
+
+## Complete recovery matrix
+
+On 95d28418c take **382681c07**, **1e0c4ecb9** and **4d5913e29**.
+The first adapts e49cc3e1d to the consolidated launcher. It preserves
+the soak, history and live exclusions. These picks include the
+[Rust Worker source notes](sdk-canary-application-rust-worker.md) from
+248830f6e. Skip the original picks and transient triggers.
+
+Use the two unpacked mixed ledgers in Go Worker then Rust Worker order.
+In an Actions checkout with GO_SERVER and RUST_SERVER set to the matching
+built binaries, run the following for the comparison and negative controls.
+
+```sh
+python3 evals/scripts/check-sdk-recovery-controls.py "$GO_LEDGER" "$RUST_LEDGER"
+```
+
+The underlying compare-sdk-workers.py accepts the same arguments for
+the positive comparison alone. Each input must contain exactly its
+eight planned arms. Role order is Frontend, History, Matching and
+system Worker. The two sources have different repository revisions
+and the same pinned Go server. The checker compares ordered application
+outcomes and reports observed routing differences separately. Each
+configuration contributes three recoveries. Comparing it with four
+neighbors does not add more independent recoveries.
+
+The combined matrix excludes the two homogeneous control ledgers,
+live server swaps and other SDK modes. The application uses the Go SDK
+throughout. Rust system Worker namespace scope does not prove batch
+job execution. Stopped SQL summaries describe the original service
+runs and provide no snapshot at application process death.
+
+[Actions 52477223974, job 162342815565](https://github.com/auenkr/temporal-rs/actions/runs/52477223974/job/162342815565)
+passed at 0e222c76d, which adds only the temporary verifier to 1e0c4ecb9.
+It built both servers and the evaluation tools, checked the six manual
+triggers and required all three loss inputs to default to false.
+It checked artifact names, IDs, source runs, revision files, archive
+digests and the Go pin before replay.
+
+| Source | Run | Artifact | Revision |
+|---|---|---|---|
+| Disabled baseline | 52469385146 | 18122438473 | 1387ed94b |
+| SDK defaults | 52470994884 | 18122958783 | bb8022cf4 |
+| Mixed Go Worker | 52472788340 | 18124404732 | 5c07e37eb |
+| Mixed Rust Worker | 52475061782 | 18124544678 | 4a1a5b806 |
+
+The two controls each passed six recoveries separately. The 16 mixed
+arms contributed 48 recoveries, 144 distinct closed runs and 16 matched
+SQL reports. All 32 single-role comparisons matched, eight per role.
+No routing differences were observed. The replay used temporary copies
+for 55 targeted rejections. These comprised 16 omitted arms, 16 missing
+roles, 16 implementation substitutions, two missing batch scopes, two
+duplicate plan entries, two unexpected live directories and reversed
+ledger order. Each had to fail for its expected reason. No services or
+databases were started for the replay.
+
+## Open cursor integration
+
+On 4d5913e29 take **a29555613** and **0d08f4276**. The code integrates the
+net change from 0835a0306 through f082af208 without the temporary triggers.
+Keep the earlier recovery and combined branches at their tested revisions.
+The launcher isolates open traversal from soak, application loss, activity
+crash and closed cursor modes. The SDK passes the growing flag explicitly
+at start and continue-as-new.
+
+Each source has its own pinned all-Go control and one Go → Rust → Go
+Frontend traversal. In the second traversal History stays on the
+implementation shown below. Go Matching and system Worker remain fixed.
+The Rust History workflow also uses Go History for its all-Go control.
+
+| History during Frontend replacement | Source run | Artifact | Revision |
+|---|---|---|---|
+| [Go](temporal-sdk-open-cursor.md) | 52474439375 | 18126430068 | 4ad99b2c9 |
+| [Rust](temporal-sdk-rust-history-cursor.md) | 52476418788 | 18126746884 | 4f5e9d7b8 |
+
+For retained history validation set CANARY_OPEN_CURSOR=true and select
+CANARY_RUST_HISTORY=false for the first source or true for the second.
+Leave CANARY_CURSOR unset. Both use page size 17. The open traversal
+ends before the finish signal. Go Frontend serves the final page.
+This does not cover History replacement, appends racing that page or
+a gap larger than a single fetch.
+
+[Actions 52478777611, job 162347880419](https://github.com/auenkr/temporal-rs/actions/runs/52478777611/job/162347880419)
+passed at c350457f0, differing from a29555613 only by a temporary
+validation workflow. It built both servers and evaluation binaries,
+checked formatting and verified all eight workflows were manual only.
+It checked artifact names, IDs, source runs, embedded revisions, Go pins
+and archive digests for both open sources, the earlier closed cursor
+source and the four application recovery sources.
+
+Each open source passed 18 closed runs and 54 public rejection controls.
+Both traversals in each source had settled lengths 328, 332 and 336,
+final open page IDs 312–336 and 361 events after closure. The handoffs
+resumed at 57 and 142. All four retained SQL summaries matched their
+namespaces and reported 15 rejected mutations each. The two swapped
+History settings failed with history fallback. Rust History with open
+mode disabled also failed for the expected reason.
+
+The closed cursor replay passed 48 public controls. The recovery replay
+again passed 32 single-role comparisons and 55 matrix rejections.
+The validation job used retained evidence without starting servers
+or querying databases. The source runs establish the service behavior.
+Exclude the temporary replay branch from integration.
+
+## Public batch cancellation with explicit targets
+
+On 0d08f4276 take **095d7fe2a**, **74e48d96f** and **28c4aef1a**.
+These adapt 9f56d4615 and c560c38fe to the existing manual suite.
+The [source comparison](worker-batch-public-cancel.md) used
+[52478162903](https://github.com/auenkr/temporal-rs/actions/runs/52478162903),
+artifact 18127211521 at 728b9b58e. The system Worker changes between
+gggg and gggr. Frontend, History and Matching stay on Go. The SDK
+application polls its own queue separately from the batch job.
+
+The launcher keeps the batch case separate from the live, recovery,
+cursor and soak cases. The ordinary SQL path still requires three runs
+and two current pointers per root, with completed current executions.
+Only the stopped batch path allows canceled current executions and the
+system job queue. It expects five workflow histories per arm, including
+the batch job and control. Held snapshots use their existing path.
+
+[Actions 52480420256, job 162353341189](https://github.com/auenkr/temporal-rs/actions/runs/52480420256/job/162353341189)
+passed at 521c5d57a, which added only a temporary verification workflow
+to 74e48d96f. The job built both servers and the evaluation programs,
+checked formatting and verified all nine manual-only triggers. The
+replayed public comparison matched the saved result. Both Workers
+canceled three requested runs with zero errors, left the control
+untouched and passed six rejection checks apiece. Both retained SQL
+logs reported five executions, current pointers, histories and visibility
+rows, with three canceled and two completed. The integrated checker
+rejected a batch invocation with held snapshot arguments.
+
+Across 15 retained sources the job also replayed the static, live, soak,
+history, cursor and recovery checks. Fourteen sampled ledgers loaded
+at their expected root count and rejected the opposite soak setting.
+This was a build and artifact replay. No new service runs or SQL reads
+were performed. Query selection is separate from this revision.
+
+## Optional visibility query follow-up
+
+On 28c4aef1a take **1bd9c4fd1**, **527b32266** and **ed29bd780**. These
+integrate f6b970303 and dd5727aa5 while keeping the launcher exclusions.
+The visibility_query input defaults to false. Its [source run](worker-batch-public-query.md)
+was 52479929192 at feaedc36e, artifact 18128585729. Retain the Go
+Frontend log, hostname, preflight pages, public records and SQL summaries.
+The query workflow uses an observation overlay on the pinned Go Frontend
+to record the Worker listing exchanges. Explicit mode builds without it.
+The query matches three namespace-prefixed targets and excludes both
+the control and the similarly named targetX-1.
+
+[Actions 52481743367, job 162357755694](https://github.com/auenkr/temporal-rs/actions/runs/52481743367/job/162357755694)
+passed at 0103c53da, which added only a temporary verifier to 527b32266.
+The job built the observer overlay and integrated programs, checked
+manual triggers and replayed both artifacts. Both public comparison
+files matched. Each Worker passed six controls per mode. Rust requested
+two rows and followed the cursor for the third. Removing the continuation
+was rejected. Go requested 1000 rows and got three at once, so this
+run does not establish Go Worker continuation. Both public replays and
+all four SQL ledger checks rejected the opposite mode before any database
+access. Each retained query SQL summary covered six executions, current
+pointers, histories and visibility rows, with three canceled and three
+completed. No services or databases ran in this replay. The later
+Frontend page-cap experiment is separate.
+
+## Namespace-capped query integration
+
+On ed29bd780 take **f85436bcc**, **b835b6a88** and **8ea94de00**. These
+include 4840830ea and 9a9a17790 once. The original explicit-target
+mode remains the default. visibility_query selects the uncapped query
+with a Rust Worker page-size override. capped_query implies query mode
+and takes precedence when both inputs are true. It leaves both Workers
+at their default request size and limits the Go Frontend to two rows
+in the disposable namespace. Keep visibility-cap.yaml and the observed
+Frontend log alongside the application evidence.
+
+The [source run](worker-batch-public-pages.md) was 52481579821 at
+3a33775c5, artifact 18128795583. The two other inputs were the explicit
+and query artifacts above. Only the system Worker changes implementation
+in each comparison. This evidence does not cover Rust Frontend pagination.
+
+[Actions 52483060193, job 162362203029](https://github.com/auenkr/temporal-rs/actions/runs/52483060193/job/162362203029)
+passed at 31ed1d55e, adding only the temporary replay workflow to
+b835b6a88. It built the evaluation tools and both servers with the
+Go Frontend observer, checked all nine manual triggers and both false
+input defaults, and verified archive digests, revisions and Go pins.
+All three comparisons reproduced the retained results and six SQL
+summaries. In capped mode both Workers requested 1000, received two
+rows and followed the exact cursor for one more row. Both rejected a
+removed continuation.
+
+All three public comparisons and six SQL ledger checks rejected the
+opposite target selection. Additional controls rejected cap without
+query, capped evidence read as uncapped, a cap from another namespace
+and missing effective-size observations. Eleven launcher invocations
+rejected invalid configurations before startup, including the prior
+mode exclusions and a non-Worker service mix. The replay ran no
+services and queried no databases. The original jobs supplied SQL
+evidence. Exclude the temporary replay branch from integration.
+
+## History ownership and append recovery
+
+On 8ea94de00 take **fb9a1319e** and this note. The first integrates
+the net change from f082af208 through c48902727. Skip the individual
+development triggers. The live launcher preserves both held SQL hooks
+and the existing activity and signal-wait checks. The new modes use
+their own cursor evidence. They exclude held SQL, ordinary crash mode
+and fixed Rust History. All three start with their own all-Go control.
+
+| Source | Run | Artifact | Revision | Frontend during History replacement |
+|---|---|---|---|---|
+| [Graceful](temporal-sdk-history-swap-cursor.md) | 52478463017 | 18127102875 | 299b331b3 | Go |
+| [SIGKILL after settlement](temporal-sdk-history-crash-cursor.md) | 52480614753 | 18127128435 | 940a906da | Rust |
+| [In-flight signal](temporal-sdk-append-boundary.md) | 52482991118 | 18129491235 | cf90f83d1 | Rust |
+
+All three use CANARY_OPEN_CURSOR and CANARY_SWAP_HISTORY. The abrupt
+cases add CANARY_CURSOR_CRASH. Only the last adds CANARY_APPEND_FAULT.
+The source fixture blocked the first Go insert before killing History.
+Rust retried with the same request ID and added one signal. The second
+fault withheld the commit reply from Rust after persistence. Go retried
+with the same request ID and added no second copy. Each settled request
+had one signal and one deduplication row. This covers one direction per
+boundary. Reverse directions and database loss are outside this revision.
+
+[Actions 52484851649, job 162368158114](https://github.com/auenkr/temporal-rs/actions/runs/52484851649/job/162368158114)
+passed at 46c38e6da, adding only the temporary verifier to fb9a1319e.
+It built the servers and tools and checked twelve manual triggers.
+The three new sources each passed 18 closed runs with 54, 62 and 70
+public or fixture rejections respectively. All six retained SQL reports
+matched the expected namespace and counts. Each traversal resumed at
+57 and 142, reached 336 open events and closed with 361. The append
+case showed 328 and 336 events before the respective retries.
+
+The 20-source replay also exercised the earlier Frontend, live, static,
+soak, application loss and batch controls, including the eleven batch
+launcher exclusions. Eight further invalid History configurations were
+rejected before startup. The job used retained artifacts only and did
+not start a cluster or query a database.
