@@ -115,3 +115,16 @@ func TestDedicatedModeWindowCrash(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedModeWindowSubmit(t *testing.T) {
+	for _, arm := range []string{"gggg", "grgg"} {
+		if mode, err := dedicatedMode(arm, "", []string{windowSubmit, windowCrash, windowHistory}); err != nil || mode != windowHistory {
+			t.Fatal(arm, mode, err)
+		}
+	}
+	for _, flags := range [][]string{{windowSubmit}, {windowHistory, windowSubmit}, {windowCrash, windowSubmit}} {
+		if _, err := dedicatedMode("gggg", "", flags); err == nil {
+			t.Fatal("accepted offline submission without a window crash", flags)
+		}
+	}
+}

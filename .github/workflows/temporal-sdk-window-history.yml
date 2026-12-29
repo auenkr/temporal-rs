@@ -2,11 +2,16 @@ name: SDK activity window across History handoff
 on:
   workflow_dispatch:
     inputs:
+      submit_offline:
+        description: Send the first 25 completions while History is down (implies crash)
+        type: boolean
+        default: false
       crash_history:
         description: Kill and reap History while the first 25 callbacks are held
         type: boolean
         default: false
 permissions:
+  actions: read
   contents: read
 jobs:
   paired:
@@ -22,7 +27,8 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_WINDOW_HISTORY: 'true'
-      CANARY_WINDOW_CRASH: ${{ inputs.crash_history && 'true' || 'false' }}
+      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline) && 'true' || 'false' }}
+      CANARY_WINDOW_SUBMIT: ${{ inputs.submit_offline && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -93,7 +99,24 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_WINDOW_CRASH == 'true' && 'sdk-window-crash' || 'sdk-window-history' }}
+          name: ${{ env.CANARY_WINDOW_SUBMIT == 'true' && 'sdk-window-submit' || env.CANARY_WINDOW_CRASH == 'true' && 'sdk-window-crash' || 'sdk-window-history' }}
           path: results
           if-no-files-found: error
           retention-days: 7
+      - name: Compare with retained SIGKILL baseline
+        if: env.CANARY_WINDOW_SUBMIT == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18148689663"
+          gh api "$api" > meta.json
+          jq -e '.name=="sdk-window-crash" and .workflow_run.id==52534517891 and .workflow_run.head_sha=="e70b29b75a3c44627043357bc7684615bf205773"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip -d baseline
+          test "$(cat baseline/revision)" = e70b29b75a3c44627043357bc7684615bf205773
+          cmp baseline/go-revision results/go-revision
+          CANARY_WINDOW_SUBMIT=false python3 evals/scripts/check-sdk-window.py baseline
+          for arm in gggg grgg; do
+            cmp "baseline/$arm/outcomes.json" "results/$arm/outcomes.json"
+          done

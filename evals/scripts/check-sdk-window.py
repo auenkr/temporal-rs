@@ -104,6 +104,20 @@ def attempts(rows, run):
     return sum(len(v)-1 for v in replies.values())
 
 
+def submissions(rows, proof):
+    release, checked = proof["release"], proof["checked"]
+    require(0 < release < checked, "outage order")
+    callbacks = {r["token"]: r["index"] for r in rows if r["kind"] == "callback"}
+    sent = [r for r in rows if r["kind"] == "sent"]
+    require({r["token"] for r in sent} == set(callbacks) and all(r["at"] >= release for r in sent),
+            "payload coverage")
+    offline = [r for r in sent if r["at"] < checked]
+    require({callbacks[r["token"]] for r in offline} == set(range(25)), "offline window")
+    require(all(r["at"] > checked for r in rows if r["kind"] == "completion" and r["status"] == "OK"),
+            "early success")
+    return len(sent), len(offline), len({r["token"] for r in sent if callbacks[r["token"]] < 25 and r["at"] > checked})
+
+
 def crash_proof(read, arm, run, peers, impl, held, starts, events):
     prefix = "live/activity-window"
     death = read(prefix+"-death")
@@ -117,6 +131,15 @@ def crash_proof(read, arm, run, peers, impl, held, starts, events):
     reject(verify_death, "wrong death", death, "pid", 0)
     require(read(prefix+"-reaped-sql") == held and read("live/reaped-starts") == starts, "reaped SQL")
     rows = [json.loads(line) for line in (root / arm / "application/dispatch.jsonl").read_text().splitlines()]
+    if submit:
+        proof = read("live/offline")
+        sent, offline, resent = submissions(rows, proof)
+        reject(lambda: submissions(rows, proof), "offline window", proof, "checked", proof["release"]+1)
+        ok = next(r for r in rows if r["kind"] == "completion" and r["status"] == "OK")
+        reject(lambda: submissions(rows, proof), "early success", ok, "at", proof["release"])
+        print(arm, "offline unique=25 payloads", offline, "total sends", sent, "extra sends", sent-250,
+              "initial tokens sent again after SQL", resent)
+        rows = [r for r in rows if r["kind"] != "sent"]
     retries = attempts(rows, run)
     reject(lambda: attempts(rows, run), "callback entry", rows[0], "attempt", 2)
     duplicate = rows + [rows[0]]
@@ -146,15 +169,17 @@ def handoff(read, arm, run, peers, events):
     require(pid > 0 and pid not in {p["pid"] for p in peers.values()} and
             after == dict(peers, history=replacement) and read(prefix+"-before") == peers and
             read(prefix+"-after") == after, "History replacement")
-    require(read(prefix+"-before-open/"+run)["events"] == read(prefix+"-after-open/"+run)["events"]
-            == events[:29], "held prefix")
+    stage = "submitted" if submit else "after"
+    require(read(prefix+"-before-open/"+run)["events"] == events[:29], "held prefix")
+    if not submit:
+        require(read(prefix+"-after-open/"+run)["events"] == events[:29], "restored prefix")
     held = read(prefix+"-before-sql")
-    require(held == read(prefix+"-after-sql") and held["Next"] == 30 and held["Run"] == run and
+    require(held == read(prefix+"-"+stage+"-sql") and held["Next"] == 30 and held["Run"] == run and
             held["Workflow"] == "activity-window" and uuid.UUID(held["Branch"]).int and
             f'branch={held["Branch"]} pending=25/25/0' in (root / arm / "sql.txt").read_text().splitlines(),
             "held branch")
     starts = read("live/before-starts")
-    require(starts == read("live/after-starts") and len(starts) == 25 and
+    require(starts == read("live/"+stage+"-starts") and len(starts) == 25 and
             read("live/callbacks") == {f"echo-{i:03d}": run for i in range(25)}, "callbacks")
     for i, start in enumerate(starts):
         require(start["ID"] == f"echo-{i:03d}" and start["Schedule"] == i+5 and start["Attempt"] == 1
@@ -168,6 +193,8 @@ root = Path(sys.argv[1])
 runs = set()
 live = os.environ.get("CANARY_WINDOW_HISTORY") == "true"
 crash = os.environ.get("CANARY_WINDOW_CRASH") == "true"
+submit = os.environ.get("CANARY_WINDOW_SUBMIT") == "true"
+require(not submit or crash, "offline submission without crash")
 require(not crash or live, "crash without handoff")
 for arm in ("gggg", "grgg" if live else "rrrr"):
     def read(name):

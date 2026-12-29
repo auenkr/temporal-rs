@@ -28,6 +28,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	signals := os.Getenv("CANARY_SIGNAL_HISTORY") == "true"
 	window := os.Getenv("CANARY_WINDOW_HISTORY") == "true"
 	crashWindow := os.Getenv("CANARY_WINDOW_CRASH") == "true"
+	submit := os.Getenv("CANARY_WINDOW_SUBMIT") == "true"
 	single := window || timer || signals || reset || local || search || children || policies
 	if single {
 		targets = []string{cluster.Rust}
@@ -176,6 +177,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			if err := openSQL(ctx, dir, id, "reaped"); err != nil {
 				return err
 			}
+			if submit {
+				if err := submitOffline(ctx, c, dir, id); err != nil {
+					return err
+				}
+			}
 		}
 		if expiry {
 			if err := waitForExpiry(ctx, c, dir, id); err != nil {
@@ -201,7 +207,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		if err := check("live/" + id + "-after"); err != nil {
 			return err
 		}
-		if !expiry {
+		if !expiry && !submit {
 			if err := openSQL(ctx, dir, id, "after"); err != nil {
 				return err
 			}

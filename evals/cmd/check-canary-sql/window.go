@@ -56,7 +56,11 @@ func checkWindow(dir string) error {
 	}
 	if live {
 		var held openProof
-		if err := read(dir, "live/activity-window-after-sql.json", &held); err != nil {
+		stage := "after"
+		if os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
+			stage = "submitted"
+		}
+		if err := read(dir, "live/activity-window-"+stage+"-sql.json", &held); err != nil {
 			return err
 		}
 		if held.Run != p.Run || held.Namespace != s.Namespace || held.Shard != s.Current[0].Shard || held.Branch != s.Nodes[p.Run][0].Branch {
@@ -114,7 +118,7 @@ func verifyWindow(dir, stage string, p openProof, h *history.History, rows []act
 	if err != nil {
 		return err
 	}
-	if stage == "after" || stage == "reaped" {
+	if stage != "before" {
 		raw, err := os.ReadFile(filepath.Join(dir, "before-starts.json"))
 		if err != nil || string(raw) != string(data) {
 			return fmt.Errorf("changed activity starts: %v", err)

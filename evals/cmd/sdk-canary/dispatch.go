@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	enum "go.temporal.io/api/enums/v1"
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
 
@@ -101,12 +103,48 @@ func traceDispatch(opts *client.Options) {
 // Separate completion RPC observations from actual callback executions.
 // Retries below the gRPC interceptor are not observable here.
 func traceWindowCompletions(opts *client.Options) {
+	if os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
+		opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithStatsHandler(windowTransport{}))
+	}
 	intercept := func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
 		err := invoke(ctx, method, req, reply, conn, options...)
 		if r, ok := req.(*api.RespondActivityTaskCompletedRequest); ok {
-			dispatchRecord(map[string]any{"kind": "completion", "token": fingerprint(r.GetTaskToken()), "status": status.Code(err).String()})
+			dispatchRecord(map[string]any{"kind": "completion", "token": fingerprint(r.GetTaskToken()), "status": status.Code(err).String(), "at": time.Now().UnixNano()})
 		}
 		return err
 	}
 	opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
+}
+
+// OutPayload counts actual gRPC payload sends independently of callback
+// executions and of the higher-level interceptor's completion statuses.
+type windowTransport struct{}
+
+func (windowTransport) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (windowTransport) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (windowTransport) HandleConn(context.Context, stats.ConnStats) {}
+
+func (windowTransport) HandleRPC(_ context.Context, event stats.RPCStats) {
+	out, ok := event.(*stats.OutPayload)
+	if !ok {
+		return
+	}
+	r, ok := out.Payload.(*api.RespondActivityTaskCompletedRequest)
+	if !ok {
+		return
+	}
+	token := fingerprint(r.GetTaskToken())
+	dispatchRecord(map[string]any{"kind": "sent", "token": token, "at": time.Now().UnixNano()})
+	dir := filepath.Join(os.Args[2], "live")
+	if _, err := os.Stat(filepath.Join(dir, "offline.json")); os.IsNotExist(err) {
+		if err := os.WriteFile(filepath.Join(dir, "sent", token), nil, 0600); err != nil {
+			panic(err)
+		}
+	}
 }

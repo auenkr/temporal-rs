@@ -220,6 +220,15 @@ func (g *windowGate) swap(ctx context.Context, c client.Client, dir, id, run str
 			if err := os.Rename(filepath.Join(live, id+".pending"), filepath.Join(live, id+".ready")); err != nil {
 				return err
 			}
+			if os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
+				if err := poll(ctx, func() error {
+					_, err := os.Stat(filepath.Join(live, "submit"))
+					return err
+				}); err != nil {
+					return err
+				}
+				break
+			}
 			if err := poll(ctx, func() error {
 				_, err := os.Stat(filepath.Join(live, id+".resume"))
 				return err

@@ -143,6 +143,9 @@ func checkOpen(dir, workflow, stage string) error {
 		valid = workflow == "policy-parent" || workflow == "policy-default" || workflow == "policy-terminate" || workflow == "policy-cancel" || workflow == "policy-abandon"
 	}
 	second := "after"
+	if workflow == "activity-window" && os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
+		second = "submitted"
+	}
 	if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
 		second = "stopped"
 	}
