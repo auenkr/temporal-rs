@@ -27,12 +27,21 @@ fn decode_update(input: Option<&Payloads>) -> Result<Update, value::DecodeError>
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode { Basic, Timers, Invoke, Resize }
+enum Mode {
+    Basic,
+    Timers,
+    Invoke,
+    Resize,
+}
 
-fn local(spec: &Value,resize:bool) -> Result<(), Error> {
+fn local(spec: &Value, resize: bool) -> Result<(), Error> {
     let provider = &spec["compute"];
     if resize {
-        if *provider != json!({"provider_type":"test-worker-set"}) || spec["scaling"] != json!({"scaling_algorithm":"rate-based"}) || !spec["region_ids"].is_null() || spec["task_types"]!=json!([1]) {
+        if *provider != json!({"provider_type":"test-worker-set"})
+            || spec["scaling"] != json!({"scaling_algorithm":"rate-based"})
+            || !spec["region_ids"].is_null()
+            || spec["task_types"] != json!([1])
+        {
             return Err(invalid("expected private rate-based workflow worker set"));
         }
         return Ok(());
@@ -47,14 +56,16 @@ fn local(spec: &Value,resize:bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate(groups: &Groups,resize:bool) -> Result<(), Error> {
-    if resize && (groups.len()!=1 || !groups.contains_key("primary")) {return Err(invalid("expected only primary worker set"));}
+fn validate(groups: &Groups, resize: bool) -> Result<(), Error> {
+    if resize && (groups.len() != 1 || !groups.contains_key("primary")) {
+        return Err(invalid("expected only primary worker set"));
+    }
     if groups.is_empty() {
         return Err(invalid("expected a scaling group"));
     }
     let mut used = BTreeSet::new();
     for (name, spec) in groups {
-        local(spec,resize)?;
+        local(spec, resize)?;
         let types = spec["task_types"]
             .as_array()
             .ok_or_else(|| invalid("missing task types"))?;
@@ -71,7 +82,7 @@ fn validate(groups: &Groups,resize:bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn updated(mut groups: Groups, args: &Update,resize:bool) -> Result<Groups, Error> {
+fn updated(mut groups: Groups, args: &Update, resize: bool) -> Result<Groups, Error> {
     for name in args.remove_scaling_groups.iter().flatten() {
         if args.upsert_scaling_groups.contains_key(name) {
             return Err(invalid("conflicting scaling group changes"));
@@ -80,7 +91,7 @@ fn updated(mut groups: Groups, args: &Update,resize:bool) -> Result<Groups, Erro
     }
     for (name, change) in &args.upsert_scaling_groups {
         let spec = &change["spec"];
-        local(spec,resize)?;
+        local(spec, resize)?;
         let mask = &change["update_mask"];
         if !groups.contains_key(name)
             || mask.is_null()
@@ -99,7 +110,7 @@ fn updated(mut groups: Groups, args: &Update,resize:bool) -> Result<Groups, Erro
             return Err(invalid("unsupported field mask"));
         }
     }
-    validate(&groups,resize)?;
+    validate(&groups, resize)?;
     Ok(groups)
 }
 
@@ -135,8 +146,12 @@ pub fn register_test_controller_actions(
 }
 
 /// Private worker-set registry. The driver supplies only a file-backed resize activity.
-pub fn register_test_controller_resize(registry:&mut Registry,namespace:String,ns_id:String)->Result<(),String>{
-    register(registry,namespace,ns_id,Mode::Resize)
+pub fn register_test_controller_resize(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    register(registry, namespace, ns_id, Mode::Resize)
 }
 
 // Fixed no-sync test settings. Dispatch-rate suppression is disabled.
@@ -146,29 +161,48 @@ fn invoke_for_backlog(backlog: i64, elapsed_ms: i64) -> bool {
 
 // One workflow queue, alpha=1, min=1, max=4 and at most two more workers per poll.
 // Time comes from the stats activity. Replay consumes the recorded response.
-fn rate_poll(prior:&Value,arrival:f64,dispatch:f64,backlog:u64,now:i64)->Result<(Value,Option<i64>),Error>{
-    let current=prior["worker_count"].as_i64().filter(|n|(1..=4).contains(n)).ok_or_else(||invalid("invalid planned count"))?;
-    let mut status=prior.clone();
-    let mut capacity=prior["ewma_per_consumer_capacity"].as_f64().unwrap_or(2.0);
-    if backlog>=50 && dispatch>0.0 {
-        capacity=dispatch/current as f64;
-        status["ewma_per_consumer_capacity"]=json!(capacity);
+fn rate_poll(
+    prior: &Value,
+    arrival: f64,
+    dispatch: f64,
+    backlog: u64,
+    now: i64,
+) -> Result<(Value, Option<i64>), Error> {
+    let current = prior["worker_count"]
+        .as_i64()
+        .filter(|n| (1..=4).contains(n))
+        .ok_or_else(|| invalid("invalid planned count"))?;
+    let mut status = prior.clone();
+    let mut capacity = prior["ewma_per_consumer_capacity"].as_f64().unwrap_or(2.0);
+    if backlog >= 50 && dispatch > 0.0 {
+        capacity = dispatch / current as f64;
+        status["ewma_per_consumer_capacity"] = json!(capacity);
     }
-    if !capacity.is_finite()||capacity<=0.0{return Err(invalid("invalid worker capacity"));}
-    status["ewma_arrival_rate"]=json!(arrival);
-    status["ewma_dispatch_rate"]=json!(dispatch);
-    let load=(arrival+if backlog>0{2.0}else{0.0})/capacity;
-    let desired=(load/0.8).ceil().max((load+0.5*load.sqrt()).ceil()).clamp(1.0,4.0) as i64;
-    let elapsed=|key:&str|now.saturating_sub(prior[key].as_i64().unwrap_or_default());
-    let planned=if desired>current && elapsed("last_scale_up_time_ms")>=2000{
-        status["last_scale_up_time_ms"]=json!(now);
-        desired.min(current+2)
-    }else if desired<current && elapsed("last_scale_down_time_ms")>=60000 && elapsed("last_no_sync_match_time_ms")>=90000{
-        status["last_scale_down_time_ms"]=json!(now);
-        current-1
-    }else{current};
-    status["worker_count"]=json!(planned);
-    Ok((status,(planned!=current).then_some(planned)))
+    if !capacity.is_finite() || capacity <= 0.0 {
+        return Err(invalid("invalid worker capacity"));
+    }
+    status["ewma_arrival_rate"] = json!(arrival);
+    status["ewma_dispatch_rate"] = json!(dispatch);
+    let load = (arrival + if backlog > 0 { 2.0 } else { 0.0 }) / capacity;
+    let desired = (load / 0.8)
+        .ceil()
+        .max((load + 0.5 * load.sqrt()).ceil())
+        .clamp(1.0, 4.0) as i64;
+    let elapsed = |key: &str| now.saturating_sub(prior[key].as_i64().unwrap_or_default());
+    let planned = if desired > current && elapsed("last_scale_up_time_ms") >= 2000 {
+        status["last_scale_up_time_ms"] = json!(now);
+        desired.min(current + 2)
+    } else if desired < current
+        && elapsed("last_scale_down_time_ms") >= 60000
+        && elapsed("last_no_sync_match_time_ms") >= 90000
+    {
+        status["last_scale_down_time_ms"] = json!(now);
+        current - 1
+    } else {
+        current
+    };
+    status["worker_count"] = json!(planned);
+    Ok((status, (planned != current).then_some(planned)))
 }
 
 fn register(
@@ -177,9 +211,9 @@ fn register(
     ns_id: String,
     mode: Mode,
 ) -> Result<(), String> {
-    let timers=mode!=Mode::Basic;
-    let actions=mode==Mode::Invoke;
-    let resize=mode==Mode::Resize;
+    let timers = mode != Mode::Basic;
+    let actions = mode == Mode::Invoke;
+    let resize = mode == Mode::Resize;
     if !namespace
         .strip_prefix("evals-deployment-")
         .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
@@ -283,13 +317,7 @@ fn register(
         });
     }
     registry.workflow(CONTROLLER, move |ctx, input| {
-        run_controller(
-            ctx,
-            input,
-            namespace.clone(),
-            ns_id.clone(),
-            mode,
-        )
+        run_controller(ctx, input, namespace.clone(), ns_id.clone(), mode)
     });
     Ok(())
 }
@@ -311,8 +339,8 @@ async fn run_controller(
     ns_id: String,
     mode: Mode,
 ) -> WorkflowResult {
-    let timers=mode!=Mode::Basic;
-    let resize=mode==Mode::Resize;
+    let timers = mode != Mode::Basic;
+    let resize = mode == Mode::Resize;
     let args: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
     let info = ctx.info();
     let name = args["deployment_name"]
@@ -357,7 +385,7 @@ async fn run_controller(
             restored.groups =
                 serde_json::from_value(carried["spec"]["scaling_group_specs"].clone())
                     .map_err(invalid)?;
-            validate(&restored.groups,resize)?;
+            validate(&restored.groups, resize)?;
             if timers && !carried["scaling_state"].is_null() {
                 restored.scaling =
                     serde_json::from_value(carried["scaling_state"].clone()).map_err(invalid)?;
@@ -521,9 +549,9 @@ async fn run_controller(
     })))
 }
 
-async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode:Mode) -> Result<i64, Error> {
-    let actions=matches!(mode,Mode::Invoke|Mode::Resize);
-    let resize=mode==Mode::Resize;
+async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode: Mode) -> Result<i64, Error> {
+    let actions = matches!(mode, Mode::Invoke | Mode::Resize);
+    let resize = mode == Mode::Resize;
     let req = {
         let data = state.lock().unwrap_or_else(PoisonError::into_inner);
         if data.groups.is_empty() {
@@ -567,13 +595,21 @@ async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode:Mode) -> Resu
                 .as_str()
                 .ok_or_else(|| invalid("missing group"))?;
             let spec = &req["scaling_group_specs"][key];
-            local(spec,resize)?;
-            if resize{
-                let size=action["count"].as_i64().filter(|n|(1..=4).contains(n)).ok_or_else(||invalid("out of range test resize"))?;
-                if !seen.insert(key) || action["action"]!="update-worker-set-size" || reply["scaling_status"][key]["worker_count"]!=size{
+            local(spec, resize)?;
+            if resize {
+                let size = action["count"]
+                    .as_i64()
+                    .filter(|n| (1..=4).contains(n))
+                    .ok_or_else(|| invalid("out of range test resize"))?;
+                if !seen.insert(key)
+                    || action["action"] != "update-worker-set-size"
+                    || reply["scaling_status"][key]["worker_count"] != size
+                {
                     return Err(invalid("unexpected worker-set action"));
                 }
-                calls.push(value::json(&json!({"compute_config":spec["compute"],"updated_size":size})));
+                calls.push(value::json(
+                    &json!({"compute_config":spec["compute"],"updated_size":size}),
+                ));
                 continue;
             }
             if !seen.insert(key)
@@ -587,9 +623,17 @@ async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode:Mode) -> Resu
         for call in calls {
             let mut options = creation::activity_options(2);
             options.start_to_close = Duration::from_secs(120);
-            ctx.execute_activity(options, if resize{"UpdateWorkerSetSize"}else{"InvokeWorker"}, [call])
-                .get()
-                .await?;
+            ctx.execute_activity(
+                options,
+                if resize {
+                    "UpdateWorkerSetSize"
+                } else {
+                    "InvokeWorker"
+                },
+                [call],
+            )
+            .get()
+            .await?;
         }
     }
     Ok(seconds)
@@ -648,13 +692,13 @@ async fn apply(
     change: Update,
     mode: Mode,
 ) -> Result<Option<Payloads>, Error> {
-    let timers=mode!=Mode::Basic;
+    let timers = mode != Mode::Basic;
     let current = state
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .groups
         .clone();
-    let next = updated(current, &change,mode==Mode::Resize)?;
+    let next = updated(current, &change, mode == Mode::Resize)?;
     let response = value::single(value::json(&json!({"spec":{"scaling_group_specs":next}})));
     {
         let now = ctx.now();
@@ -754,19 +798,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned rate-based results"]
-    fn resize_bounds(){
-        let path=std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("resize-bounds.json");
-        let cases:Vec<Value>=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(cases.len(),11);
-        let now=1_000_000;
-        for case in cases{
-            let mut prior=json!({"worker_count":case["current"]});
-            if let Some(1..=3)=case["blocked"].as_u64(){
-                prior[["","last_scale_up_time_ms","last_scale_down_time_ms","last_no_sync_match_time_ms"][case["blocked"].as_u64().unwrap() as usize]]=json!(now);
+    fn resize_bounds() {
+        let path = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap())
+            .join("resize-bounds.json");
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(cases.len(), 11);
+        let now = 1_000_000;
+        for case in cases {
+            let mut prior = json!({"worker_count":case["current"]});
+            if let Some(1..=3) = case["blocked"].as_u64() {
+                prior[[
+                    "",
+                    "last_scale_up_time_ms",
+                    "last_scale_down_time_ms",
+                    "last_no_sync_match_time_ms",
+                ][case["blocked"].as_u64().unwrap() as usize]] = json!(now);
             }
-            let (status,action)=rate_poll(&prior,case["arrival"].as_f64().unwrap(),case["dispatch"].as_f64().unwrap(),case["backlog"].as_u64().unwrap(),now).unwrap();
-            assert_eq!(status["worker_count"],case["planned"],"{case}");
-            assert_eq!(action,if case["planned"]==case["current"]{None}else{case["planned"].as_i64()});
+            let (status, action) = rate_poll(
+                &prior,
+                case["arrival"].as_f64().unwrap(),
+                case["dispatch"].as_f64().unwrap(),
+                case["backlog"].as_u64().unwrap(),
+                now,
+            )
+            .unwrap();
+            assert_eq!(status["worker_count"], case["planned"], "{case}");
+            assert_eq!(
+                action,
+                if case["planned"] == case["current"] {
+                    None
+                } else {
+                    case["planned"].as_i64()
+                }
+            );
         }
     }
     fn group(kind: i32) -> Value {
@@ -785,9 +849,12 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        assert_eq!(updated(Groups::new(), &update,false).unwrap()["primary"], spec);
+        assert_eq!(
+            updated(Groups::new(), &update, false).unwrap()["primary"],
+            spec
+        );
         let groups: Groups = [("primary".into(), group(1))].into();
-        let next = updated(groups.clone(), &update,false).unwrap();
+        let next = updated(groups.clone(), &update, false).unwrap();
         assert_eq!(next["primary"]["task_types"], json!([1]));
         assert_eq!(
             next["primary"]["compute"]["config"],
@@ -795,21 +862,27 @@ mod tests {
         );
         update.upsert_scaling_groups.get_mut("primary").unwrap()["update_mask"] =
             json!(["provider.type"]);
-        assert!(updated(groups, &update,false).is_err());
+        assert!(updated(groups, &update, false).is_err());
     }
 
     #[test]
     fn rejects_external_providers_and_conflicting_assignments() {
         let mut bad = group(1);
         bad["compute"]["provider_type"] = json!("subprocess");
-        assert!(local(&bad,false).is_err());
+        assert!(local(&bad, false).is_err());
         let mut bad = group(1);
         bad["compute"]["nexus_endpoint"] = json!("external");
-        assert!(local(&bad,false).is_err());
+        assert!(local(&bad, false).is_err());
         let mut bad = group(1);
         bad["scaling"]["scaling_algorithm"] = json!("other");
-        assert!(local(&bad,false).is_err());
-        assert!(validate(&[("a".into(), group(1)), ("b".into(), group(1))].into(),false).is_err());
+        assert!(local(&bad, false).is_err());
+        assert!(
+            validate(
+                &[("a".into(), group(1)), ("b".into(), group(1))].into(),
+                false
+            )
+            .is_err()
+        );
         assert!(
             register_test_controller(
                 &mut Registry::new(),
