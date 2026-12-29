@@ -1,6 +1,18 @@
 # History replication status, scoped Worker providers and manual canaries
 
-The candidate `wip/dec29-combined-watermarks` starts at `145cf76476de3fd521091c59344fe04162fa7b14`, which passed [full CI](https://github.com/auenkr/temporal-rs/actions/runs/52518447440). The results below belong to the source branches. Validate this combined tree separately with ci.yml and full=true.
+The candidate `wip/dec29-combined-watermarks` starts at `145cf76476de3fd521091c59344fe04162fa7b14`, which passed [full CI](https://github.com/auenkr/temporal-rs/actions/runs/52518447440). The following picks retain their source-branch evidence.
+
+## Combined validation
+
+[Checks](https://github.com/auenkr/temporal-rs/actions/runs/52532100787/job/162527966381) passed on `adf5dfe786133954aa26080f63d97e5661d03d44`. The log confirms both route tests, both scope rejection tests and cancellation during lag. The two live reads and heartbeat transport were ignored by the ordinary test runner. They require the separate disposable workflows below.
+
+[PostgreSQL evaluations](https://github.com/auenkr/temporal-rs/actions/runs/52532100787/job/162539284546) passed rendered configurations, the all-Go baseline, individual and combined swaps, unported service and production guards, and all eight isolated Worker comparisons. [Artifact 18154149877](https://github.com/auenkr/temporal-rs/actions/runs/52532100787/artifacts/18154149877) retains the output. Matching acceptance, Matching coverage and timing audit were skipped. The manual canary suite was outside this run.
+
+## Matching follow-up for the next candidate only
+
+The separate branch `wip/dec29-combined-matching` starts at the frozen revision. The Matching owner verified [arrival during shutdown](https://github.com/auenkr/temporal-rs/actions/runs/52531244831) separately. Commit `eb20fc446` takes only dispatch.rs from `4962ed0a0`. It ends poll registration after selection and before recording the task start in History. Commit `77ce69525` takes only eager.rs from `835f49249` to retain each queue's first backlog priority within a batch. See [the owner's eager comparison](https://github.com/auenkr/temporal-rs/actions/runs/52539857772).
+
+Commit `6e5c15197` takes the net comparisons from `a53f9a826..1fee6889c` under evals, doc/memory and .github/workflows separately. It preserves independent History sidecar edits in evals/cmd/evals/main.go and eight manual workflows. The Worker and SDK follow-up `cf1f2520d` builds on that branch. Neither follow-up was part of this run.
 
 ## Included changes
 
