@@ -15,7 +15,7 @@ other: a store name cannot tell `pgx` from `lib/pq`.
 | `GetClusterInfo`: `persistence_store`, `visibility_store` | `workflow_handler.go` | `workflow_handler/visibility.rs` |
 | admin `DescribeCluster`: the same fields | `admin_handler.go` | `admin_handler.rs` |
 | metrics label `visibility_plugin_name` | `visibility/factory.go` | `manager.rs` |
-| log field when a visibility manager is created | - | `factory.rs` |
+| log field when a visibility manager is created | `visibility/factory.go` | `factory.rs` |
 | `DB` in the version check request to Temporal | `version_checker.go` | Rust sends no such request |
 
 `persistence_store` is the name of the execution store. The Rust Frontend took it from the configuration
@@ -33,6 +33,9 @@ equal except for version and membership info, and the metrics label must have th
 - Actions 52603496736 at 7418cd17e, without the fix: `postgres12` passed. With `postgres12_pgx`, Rust
   reported `postgres12_pgx` in both responses and the label, Go `postgres12`.
 - Actions 52604832689 at 312062d4d, with the fix: everything matched with both plugins.
+- At the same commit: 52604832901 (checks and all eval combinations), 52604832700 (Persistence suites on
+  the three databases, with the cursor comparison per driver, Worker, Matching and Validation) and
+  52604832767 (scanner) passed.
 
 ## Limits
 
