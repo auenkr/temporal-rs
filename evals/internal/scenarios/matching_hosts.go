@@ -30,6 +30,9 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
+		if scenario == "matching_cancel_fanout" {
+			return e.matchingHosts(ctx, peer, false)
+		}
 		if scenario == "matching_eviction" {
 			return e.matchingHosts(ctx, peer, true)
 		}
@@ -142,6 +145,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			owner = parts[0].OwnerHostName
 		}
 		return owner, nil
+	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" {
+		return e.cancelFanout(ctx, id, peer.PIDs()["matching"], hosts[primary], hosts[second], route)
 	}
 	var name string
 	var owners [4]string
