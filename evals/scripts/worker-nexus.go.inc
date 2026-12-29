@@ -24,8 +24,8 @@ func TestNexusValidationRegistry(t *testing.T) {
 	const activity = "ValidateNexusEndpointsActivity"
 	type scenario struct {
 		Name, ID string
-		Bypass bool
-		Pages []string
+		Bypass   bool
+		Pages    []string
 	}
 	data, err := os.ReadFile(os.Getenv("NEXUS_CASES"))
 	require.NoError(t, err)
@@ -43,12 +43,12 @@ func TestNexusValidationRegistry(t *testing.T) {
 		page := current.Pages[i]
 		res := &persistence.ListNexusEndpointsResponse{TableVersion: 87}
 		if i+1 < len(current.Pages) {
-			res.NextPageToken = []byte{0,255,byte(i+1)}
+			res.NextPageToken = []byte{0, 255, byte(i + 1)}
 		}
-		spec := &p.NexusEndpointSpec{Name:fmt.Sprintf("endpoint-%d",i)}
+		spec := &p.NexusEndpointSpec{Name: fmt.Sprintf("endpoint-%d", i)}
 		switch page {
 		case "empty":
-			return res,nil
+			return res, nil
 		case "unavailable":
 			return nil, serviceerror.NewUnavailable("offline")
 		case "not-found":
@@ -56,20 +56,23 @@ func TestNexusValidationRegistry(t *testing.T) {
 		case "absent":
 			spec = nil
 		case "external":
-			spec.Target = &p.NexusEndpointTarget{Variant:&p.NexusEndpointTarget_External_{External:&p.NexusEndpointTarget_External{Url:"https://example.invalid"}}}
+			spec.Target = &p.NexusEndpointTarget{Variant: &p.NexusEndpointTarget_External_{External: &p.NexusEndpointTarget_External{Url: "https://example.invalid"}}}
 		case "match", "other":
 			id := "other"
-			if page=="match" { id = "wanted" }
-			spec.Target = &p.NexusEndpointTarget{Variant:&p.NexusEndpointTarget_Worker_{Worker:&p.NexusEndpointTarget_Worker{NamespaceId:id}}}
-		default: panic(page)
+			if page == "match" {
+				id = "wanted"
+			}
+			spec.Target = &p.NexusEndpointTarget{Variant: &p.NexusEndpointTarget_Worker_{Worker: &p.NexusEndpointTarget_Worker{NamespaceId: id}}}
+		default:
+			panic(page)
 		}
-		res.Entries = []*p.NexusEndpointEntry{{Endpoint:&p.NexusEndpoint{Spec:spec}}}
-		return res,nil
+		res.Entries = []*p.NexusEndpointEntry{{Endpoint: &p.NexusEndpoint{Spec: spec}}}
+		return res, nil
 	}).AnyTimes()
 	component := &deleteNamespaceComponent{
-		nexusEndpointManager:endpoints, logger:log.NewNoopLogger(),
-		allowDeleteNamespaceIfNexusEndpointTarget:func() bool {return current.Bypass},
-		nexusEndpointListDefaultPageSize:func() int {return 2+len(calls)},
+		nexusEndpointManager: endpoints, logger: log.NewNoopLogger(),
+		allowDeleteNamespaceIfNexusEndpointTarget: func() bool { return current.Bypass },
+		nexusEndpointListDefaultPageSize:          func() int { return 2 + len(calls) },
 	}
 	env.RegisterActivity(component.deleteNamespaceLocalActivities())
 	var rows [][]any
@@ -79,13 +82,13 @@ func TestNexusValidationRegistry(t *testing.T) {
 		chain := [][]any{}
 		for err != nil {
 			var app *temporal.ApplicationError
-			require.True(t,errors.As(err,&app),"%v",err)
+			require.True(t, errors.As(err, &app), "%v", err)
 			chain = append(chain, []any{app.Type(), app.NonRetryable(), app.Message()})
 			err = app.Unwrap()
 		}
-		rows = append(rows,[]any{c.Name,activity,calls,chain})
+		rows = append(rows, []any{c.Name, activity, calls, chain})
 	}
-	raw,err := json.Marshal(rows)
-	require.NoError(t,err)
-	require.NoError(t,os.WriteFile(filepath.Join(os.Getenv("RESULTS"),"go.json"),raw,0600))
+	raw, err := json.Marshal(rows)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "go.json"), raw, 0600))
 }
