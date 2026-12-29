@@ -1,0 +1,140 @@
+name: System Worker batch recovery after a failed attempt
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/claude-worker-batch-compatibility]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Observe heartbeats of the pinned Go SDK
+        working-directory: go
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          probe=../evals/worker/testdata/activityheartbeat/main.go
+          gofmt -d "$probe"
+          test -z "$(gofmt -l "$probe")"
+          go run "$probe" | grep '^heartbeat ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
+          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare the Rust runtime
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-workflow -- --check
+          cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
+          grep -oE 'heartbeat (failure|completion|refusal): .*' "$RUNNER_TEMP/rust.log" | sort > "$RUNNER_TEMP/rust.heartbeat"
+          diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
+          cargo test --locked -p temporal-workflow
+          cargo test --locked -p temporal-worker --lib batcher::
+          cargo clippy --locked -p temporal-workflow --all-targets -- -D warnings
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_worker_eval
+      VISIBILITY_DBNAME: temporal_worker_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
+      DYNAMIC_CONFIG: ${{ github.workspace }}/batch-flush.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build the SDK Core workflow worker and SDK activity worker
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build -p temporal-worker --locked --features sdk --example drainage
+          cargo build -p temporal-server --locked --features worker-batch
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go cluster and install its schema
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          batcher="$PWD/service/worker/batcher/activities.go"
+          frontend="$PWD/service/frontend/workflow_handler.go"
+          sed -E '/^\s*pageSize\s*=/s/1000$/2/' "$batcher" > "$RUNNER_TEMP/batcher.go"
+          grep -Eq '^\s*pageSize\s*= 2$' "$RUNNER_TEMP/batcher.go"
+          sed '/^func (wh \*WorkflowHandler) ListWorkflowExecutions(/a\ fmt.Printf("batch-list %s token=%x\\n", request.GetNamespace(), request.GetNextPageToken())' "$frontend" > "$RUNNER_TEMP/frontend.go"
+          test "$(grep -c 'batch-list %s' "$RUNNER_TEMP/frontend.go")" = 1
+          sed -i '/^func (wh \*WorkflowHandler) ListWorkflowExecutions(/a\ if err := batchFlushList(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
+          sed -i '/^func (wh \*WorkflowHandler) RecordActivityTaskHeartbeat(/a\ if err := batchFlushBeat(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
+          test "$(grep -cE 'batchFlush(List|Beat)\(ctx, request\)' "$RUNNER_TEMP/frontend.go")" = 2
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$batcher" "$RUNNER_TEMP/batcher.go" "$frontend" "$RUNNER_TEMP/frontend.go" \
+            "$PWD/service/frontend/eval_batch_flush.go" "$GITHUB_WORKSPACE/evals/worker/testdata/batch_flush_gate.go" > "$RUNNER_TEMP/server.json"
+          go build -overlay "$RUNNER_TEMP/server.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          # One target at a time spreads the page fetches over the heartbeats.
+          printf 'worker.batcherConcurrency:\n  - value: 1\n' > "$DYNAMIC_CONFIG"
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Fail an attempt with its checkpoint in flight and replace Worker
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+          BATCH_FLUSH_TEST: "1"
+        run: |
+          set -euo pipefail
+          gofmt -d worker/testdata/batch_flush_test.go worker/testdata/batch_flush_gate.go
+          test -z "$(gofmt -l worker/testdata/batch_flush_test.go worker/testdata/batch_flush_gate.go)"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/batch_flush_test.go" "$PWD/worker/testdata/batch_flush_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
+            "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
+            "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
+            "$PWD/cmd/evals/standalone_test.go" "$PWD/worker/testdata/standalone_test.go" \
+            "$PWD/cmd/evals/worker_cli_test.go" "$PWD/worker/testdata/worker_cli_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
+            "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 18m -run '^TestBatchFailedAttempt$' ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
+          for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
+            grep -F -- "--- PASS: TestBatchFailedAttempt/$pair (" "$RUNNER_TEMP/flush.log"
+            grep -E "batch failed attempt ${pair/-to-/->} checkpoint=kept attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
+          done
