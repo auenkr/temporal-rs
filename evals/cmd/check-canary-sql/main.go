@@ -291,6 +291,9 @@ func validateClosed(l *ledger, s *snapshot, pointers int, queue func(run) string
 	for _, c := range s.Current {
 		r, ok := l.Runs[c.ID]
 		terminal := r.Status == enum.WORKFLOW_EXECUTION_STATUS_COMPLETED || (allowCanceled && r.Status == enum.WORKFLOW_EXECUTION_STATUS_CANCELED)
+		if os.Getenv("CANARY_POLICY_HISTORY") == "true" && (r.Workflow == "policy-default" || r.Workflow == "policy-terminate") {
+			terminal = r.Status == enum.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		}
 		if !ok || seen[c.Workflow] || c.Workflow != r.Workflow || c.Shard != shards[c.ID] || c.State != int32(server.WORKFLOW_EXECUTION_STATE_COMPLETED) || !terminal || c.Status != int32(r.Status) {
 			return fmt.Errorf("current %s", c.ID)
 		}
@@ -311,6 +314,30 @@ func runCheck() error {
 	if (len(os.Args) != 2 && len(os.Args) != 4) || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
 	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_WINDOW") == "true" {
+		return checkWindow(os.Args[1])
+	}
+	if len(os.Args) == 2 && (os.Getenv("CANARY_CHILD_CANCEL") == "true" || os.Getenv("CANARY_CHILD_HISTORY") == "true" || os.Getenv("CANARY_POLICY_HISTORY") == "true") {
+		return checkChildCancel(os.Args[1])
+	}
+	if len(os.Args) == 2 && (os.Getenv("CANARY_SIGNAL_CHAIN") == "true" || os.Getenv("CANARY_SIGNAL_HISTORY") == "true") {
+		return checkSignalChain(os.Args[1])
+	}
+	if len(os.Args) == 2 && (os.Getenv("CANARY_TIMER_TIMEOUT") == "true" || os.Getenv("CANARY_TIMER_HANDOFF") == "true") {
+		return checkTimer(os.Args[1])
+	}
+	if os.Getenv("CANARY_RESET_HANDOFF") == "true" {
+		if len(os.Args) == 4 {
+			return checkOpen(os.Args[1], os.Args[2], os.Args[3])
+		}
+		return checkReset(os.Args[1])
+	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_RESET_SIGNALS") == "true" {
+		return checkReset(os.Args[1])
+	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		return checkLocal(os.Args[1])
+	}
 	if len(os.Args) == 4 {
 		if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 			return fmt.Errorf("batch cancellation requires a stopped ledger")
@@ -319,6 +346,9 @@ func runCheck() error {
 	}
 	if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 		return checkBatch(os.Args[1])
+	}
+	if os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true" {
+		return checkSearch(os.Args[1])
 	}
 	l, err := load(os.Args[1])
 	if err != nil {

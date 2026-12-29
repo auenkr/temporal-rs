@@ -12,7 +12,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains fourteen workflows with workflow_dispatch only. It includes the
+contains twenty-one workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. The cold replay adds one History runtime
 change after the thirteen-workflow suite.
@@ -20,6 +20,14 @@ change after the thirteen-workflow suite.
 | Workflow | True inputs (all others default false) | Checks |
 |---|---|---|
 | Temporal public SDK canary | none | 16 static service combinations with stopped SQL |
+| Temporal SDK reset across signals | none or mixed | Two homogeneous arms, optionally three additional Frontend and History pairs |
+| SDK local activity restart and replay | none | Odd and even decisions, retry and replay after graceful worker replacement |
+| SDK local activity restart and replay | loss | Kill the first callback before marker persistence |
+| SDK local marker History handoff | none | Hand off after the first application worker exits cleanly |
+| Temporal SDK reset after History replacement | none | Preserve both committed signals across a History handoff before reset |
+| Temporal SDK search across service replacement | none | Verify open membership and alias persistence across both Frontend and History directions |
+| Temporal SDK search attributes | none | Typed aliases, open and closed filters, SQL mapping |
+| Public SDK history and visibility archival | none | Filestore reads after primary deletion across four pairs |
 | Temporal live SDK rollback | none | Graceful signal wait with stopped SQL |
 | Temporal live SDK rollback | open_sql | Graceful plus held SQL before and after replacement |
 | Temporal live SDK rollback | crash | Signal-wait SIGKILL with stopped SQL |
@@ -589,3 +597,166 @@ Both valid launcher arms reached the missing-manifest check. Mixed
 readers, live readers, missing split or verification flags and ordinary
 static rrrr transfer were rejected before startup. This was an archive
 replay with no new services, database queries or live handoffs.
+
+## Consolidated public SDK coverage on 91ec31a0e
+
+From 145cf7647 take the coverage audit 91ec31a0e first. Then take
+**1ea79c47c**, **83aa1175a**, **53945a17c**, **48d2e3838**,
+**64f92e99f** and this documentation update. If reset through 48d2e3838
+is already present, start at 64f92e99f. That pick incorporates the
+manual trees through b5debd448 (local), 16ba44688 (search) and
+5177fc776 (archive). Skip their individual implementation and trigger
+commits. The original fourteen workflows are unchanged.
+
+The shared launcher selects one dedicated mode before starting any
+servers. It forwards CANARY_RESET_SIGNALS, CANARY_LOCAL_ACTIVITY or
+CANARY_SEARCH_ATTRIBUTES to the application. The local worker subprocess
+enters before namespace registration. Archival uses separate binaries.
+The [runbook](sdk-canary-runbook.md) lists inputs and artifact names.
+
+[Actions 52515228576, job 162470642261](https://github.com/auenkr/temporal-rs/actions/runs/52515228576/job/162470642261)
+passed at 21f7cbfde with only the temporary verification workflow added
+to 64f92e99f. The job checked 18 manual triggers, built both launchers,
+both public clients and the SQL reader, and checked the SDK dependency
+boundary. TestDedicatedMode exercised supported and invalid assignments.
+The launcher rejected conflicting reset/search, local/soak and
+search/batch flags before startup.
+
+| Retained producer | Artifact | Check on the combined tree |
+|---|---|---|
+| [Reset](temporal-sdk-reset-signals.md) 52511267057 | 18139069739 | Two homogeneous arms |
+| [Mixed reset](temporal-sdk-reset-signals.md) 52513178426 | 18142350828 | Three additional arms, five total with public and SQL identity controls |
+| [Local](sdk-local-activity.md) 52512122806 | 18140692468 | Replayed four histories with the combined SDK code and compared both result files across stacks |
+| [Search](sdk-canary-search.md) 52512927891 | 18142325748 | Four upserts and six list/count pairs per arm, retained SQL markers bound to run IDs |
+| [Archive](sdk-archive-canary.md) 52512839799 | 18141244221 | Eight archived executions, 16 mutations and three primary SQL counts of zero per arm |
+
+Each archive was checked against its producer run, SHA, name, digest,
+embedded revision and pinned Go revision. No services started and no
+SQL queries were repeated. The integrated checks do not establish a
+fresh eighteen-workflow pass. Mid-attempt local loss and live search
+and archive replacements are separate work. The [batch accounting
+failures](cadence-canary-coverage.md#proof-and-limits) remain open.
+
+## Combined live probes on 902d20460
+
+Take **c7a49e537**, **9e045fa88**, **fe471f2c8** and this note in order.
+If the live reset is already present through 9e045fa88, start at
+fe471f2c8. The latter reconciles the local loss delta through d7974388a,
+local History handoff through 7a80c18c2 and search replacement through
+e3e1b654e. Do not also apply the source picks or temporary verification
+triggers. The search cursor follow-up and archive replacement are separate.
+
+| Mode | Original run | Retained artifact |
+|---|---|---|
+| [Live reset](temporal-sdk-reset-handoff.md) | [52516042085](https://github.com/auenkr/temporal-rs/actions/runs/52516042085/job/162473382122) | 18142522332 |
+| [Local worker loss](sdk-local-loss.md) | [52513836138](https://github.com/auenkr/temporal-rs/actions/runs/52513836138/job/162465939794) | 18140824188 |
+| [Local marker handoff](sdk-local-history-handoff.md) | [52515866332](https://github.com/auenkr/temporal-rs/actions/runs/52515866332/job/162472831777) | 18141904976 |
+| [Search replacement](sdk-canary-search.md) | [52514745036](https://github.com/auenkr/temporal-rs/actions/runs/52514745036/job/162469012575) | 18143150525 |
+
+The launcher rejects CANARY_LOCAL_LOSS without CANARY_LOCAL_ACTIVITY.
+CANARY_LOCAL_HISTORY requires a clean application worker exit after the
+marker and before replacing History. It cannot combine with loss.
+CANARY_RESET_HANDOFF and CANARY_LOCAL_HISTORY each allow only gggg and
+grgg. Both use held SQL checks but require distinct task queues, workflow
+types and signal boundaries. CANARY_SEARCH_SWAP requires
+CANARY_SEARCH_ATTRIBUTES and selects Frontend for gggg and rrgg, History
+for grgg and rggg. Static and multi-step cursor flags remain separate.
+
+[Actions 52518092326, job 162480298208](https://github.com/auenkr/temporal-rs/actions/runs/52518092326/job/162480298208)
+passed at 7931f6ef9, adding only the temporary verification workflow.
+It checked 21 manual triggers, formatting, both launchers and public
+clients, SDK dependencies and the SQL reader build. TestDedicatedMode
+and TestDedicatedModeOptions passed along with three pre-start flag
+rejections. The verifier checked identities, revisions, Go pins and
+digests of the four archives above and the preceding five sources.
+
+The SDK replayed ten local histories (four graceful, four loss, two
+marker handoffs) and matched both held marker prefixes per handoff.
+Loss records showed no marker before reaping. Both reset directions
+passed the public and held identity checks. All four search replacements
+passed nine queries per arm with unchanged aliases. The job matched
+retained SQL outputs without starting servers or querying databases.
+It did not repeat the full service suite. The separate strict batch
+accounting failures remain open.
+
+## Expanded manual suite on 71d1cc65a
+
+The combined code at `715b89130` adds the following five sources to the
+previous nine. Use the net change from `71d1cc65a` when integrating.
+From `8d9adeaa1` the timer is already present. Keep the temporary
+verification workflow and intermediate push triggers out of integration.
+
+| Source | Retained artifact | Evidence used |
+|---|---|---|
+| [Terminal timeout](sdk-timer-timeout.md) 52520383717 | 18144039595 | Two SDK histories, timer links, results, SQL receipts and negative controls |
+| [Signal chain](sdk-signal-chain.md) 52519081839 | 18145010189 | Two parents, two children, structured payloads, signal links, SDK replay and SQL receipts |
+| [Stable search](sdk-canary-search.md) 52516634404 | 18143800292 | Two Frontend transfers with three unchanged rows each |
+| [Changing membership](sdk-canary-search.md) 52518403717 | 18144180895 | Go restart and both Frontend transfers with one newly matching closed row each |
+| [Archive replacement](sdk-archive-frontend-swap.md) 52518267516 | 18143946725 | Two readers on each of four arms and three zero primary counts per arm |
+
+Timer and signal chain each require an isolated homogeneous stack.
+Search pages require typed search and search swap. Stable pages use
+gggg and rrgg. Membership control uses gggg and writes to the frontend
+database pair and directory. Membership swaps use gggg and rggg. In
+particular rggg replaces Frontend for membership and History for an
+ordinary search swap. The archive launcher keeps its own optional
+`replace_frontend` input. Existing reset, local loss and local handoff
+guards remain in place.
+
+[Combined Actions check 52522067997](https://github.com/auenkr/temporal-rs/actions/runs/52522067997/job/162493732892)
+passed at `a6dcb534e`, which adds only a temporary verifier to `715b89130`.
+Actions checked 25 manual triggers, formatting, the five Go binaries,
+public SDK dependencies, all three dedicated-mode tests and five
+pre-start conflict rejections. It verified the producer run, commit,
+name, digest, revision file and Go pin for 14 artifacts. The SDK replayed
+ten local histories, four signal histories and two timer histories.
+SQL evidence came from retained producer receipts. No server or database
+ran in this check. The earlier strict batch accounting failures remain
+open. Archive cursor transfer and live signal handoff are separate work.
+
+## Consolidated handoffs and archived tokens on d0a8becae
+
+Use the net change from `d0a8becae` through the documented tip. For a
+base that already includes timer handoff and expiry through `0ad76cdc7`,
+take `d2c0c60d1` and the documentation follow-up. Exclude intermediate
+triggers and the separate verifier branch. The combined code includes
+the following eight sources in addition to the earlier 14.
+
+| Mode | Producer run | Artifact | Scope |
+|---|---|---|---|
+| [Pending timers](sdk-timer-handoff.md) | 52522949283 | 18146217196 | Two pending deadlines before and after replacement |
+| [Offline expiry](sdk-timer-handoff.md) | 52526727130 | 18147891307 | Failed final comparison, recovered by retained validation 52528696732 |
+| [Signal replacement](sdk-signal-history.md) | 52521403882 | 18144118745 | Parent and child histories and query checkpoints |
+| [Child cancellation](sdk-child-cancel.md) | 52523200036 | 18146061501 | Three typed cancellations and an unaffected control |
+| [Live child cancellation](sdk-child-history.md) | 52524920598 | 18146343307 | Five workflows across both History directions |
+| [Normal parent close](sdk-parent-close-history.md) | 52526816778 | 18147302064 | Four children below the processor threshold |
+| [Archived visibility](sdk-archive-cursor.md) | 52522585903 | 18145357065 | First list token across four Frontend replacements |
+| [Archived events](sdk-archive-history-token.md) | 52524597535 | 18146811390 | First event token across four Frontend replacements |
+
+The exclusive launcher modes use one History replacement on gggg and
+grgg. Signal SQL reads two workflows and requires the exact two parent
+signals before replacement. Child cancellation and parent close each
+read five workflows, requiring four readiness signals in the parent.
+Parent close additionally checks the pending child policies. Offline
+expiry checks the second SQL sample while History is stopped. All other
+handoffs keep their after-replacement checks. Archived visibility and
+history transfers were verified as separate inputs.
+
+The strict batch failures remain open. The first offline timer run
+52524892041 failed its event-count check. Producer 52526727130 also
+remains failed despite successful SDK replay and SQL verification.
+Its corrected checker confirms a single fire, long cancellation and
+either direct execution or explicitly linked sticky timeout recovery.
+The archive visibility quota failure 52520715775 and the earlier
+closed-client failure 52515229319 remain recorded in the source notes.
+
+[Actions check 52529460368](https://github.com/auenkr/temporal-rs/actions/runs/52529460368/job/162518857838)
+passed at `237808e48`, differing from `d2c0c60d1` only by the temporary
+verifier. It checked 30 manual-only workflows, formatting, five binaries,
+public SDK dependencies, four launcher guard tests and eight pre-start
+conflict rejections. All 22 retained archives passed producer run, commit,
+artifact ID, name, digest and Go pin checks. SDK replay covered 54
+histories including 10 local, six static signal and timer, four timer
+handoff, four live signal and 30 child-family histories. The verifier
+checked saved SQL receipts and open prefixes. No new database queries,
+server runs or service implementation changes were part of consolidation.

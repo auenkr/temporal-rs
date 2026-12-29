@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -37,6 +38,10 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	mode, err := dedicatedMode(arm, live, os.Environ())
+	if err != nil {
+		return err
+	}
 	cold := os.Getenv("CANARY_COLD_READ") == "true"
 	if cold && (live != "" || os.Getenv("CANARY_VERIFY_COLD") != "true" || os.Getenv("CANARY_SPLIT_APPEND") != "true" || (arm != "gggg" && arm != "rrrr")) {
 		return fmt.Errorf("unexpected cold reader %s", arm)
@@ -121,6 +126,10 @@ func run() error {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live
+	}
+	change := os.Getenv("CANARY_SEARCH_CHANGE")
+	if change == "control" {
+		arm = "frontend"
 	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
@@ -235,6 +244,48 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if mode != "" {
+		cmd.Env = append(cmd.Env, mode)
+	}
+	if mode == localActivity && os.Getenv("CANARY_LOCAL_LOSS") == "true" {
+		cmd.Env = append(cmd.Env, localLoss)
+	}
+	if mode == signalHistory {
+		cmd.Env = append(cmd.Env, "CANARY_SIGNAL_CHAIN=true")
+		live = "history"
+	}
+	if mode == timerHandoff {
+		if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+			cmd.Env = append(cmd.Env, timerExpiry)
+		}
+		cmd.Env = append(cmd.Env, "CANARY_TIMER_TIMEOUT=true")
+		live = "history"
+	}
+	if mode == resetHandoff {
+		cmd.Env = append(cmd.Env, "CANARY_RESET_SIGNALS=true")
+		live = "history"
+	}
+	if mode == localHistory {
+		cmd.Env = append(cmd.Env, localActivity)
+		live = "history"
+	}
+	if mode == childHistory {
+		cmd.Env = append(cmd.Env, "CANARY_CHILD_CANCEL=true")
+		live = "history"
+	}
+	if mode == policyHistory {
+		live = "history"
+	}
+	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
+		cmd.Env = append(cmd.Env, searchSwap)
+		live = searchRole(arm, change)
+		if os.Getenv("CANARY_SEARCH_PAGES") == "true" {
+			cmd.Env = append(cmd.Env, searchPages)
+			if change != "" {
+				cmd.Env = append(cmd.Env, "CANARY_SEARCH_CHANGE="+change)
+			}
+		}
+	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
 		if batchQuery {
@@ -304,4 +355,95 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+const (
+	localActivity = "CANARY_LOCAL_ACTIVITY=true"
+	localLoss     = "CANARY_LOCAL_LOSS=true"
+	localHistory  = "CANARY_LOCAL_HISTORY=true"
+	childHistory  = "CANARY_CHILD_HISTORY=true"
+	policyHistory = "CANARY_POLICY_HISTORY=true"
+	resetHandoff  = "CANARY_RESET_HANDOFF=true"
+	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
+	signalHistory = "CANARY_SIGNAL_HISTORY=true"
+	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
+	searchSwap    = "CANARY_SEARCH_SWAP=true"
+	searchPages   = "CANARY_SEARCH_PAGES=true"
+)
+
+func searchRole(arm, change string) string {
+	if change != "" {
+		return "frontend"
+	}
+	switch arm {
+	case "gggg", "rrgg":
+		return "frontend"
+	case "grgg", "rggg":
+		return "history"
+	}
+	return ""
+}
+
+// dedicatedMode validates isolated probes before any server starts. Other
+// scenarios keep their own option combinations and subprocess environment.
+func dedicatedMode(arm, live string, env []string) (string, error) {
+	const reset = "CANARY_RESET_SIGNALS=true"
+	const search = "CANARY_SEARCH_ATTRIBUTES=true"
+	var mode string
+	var swap, loss, pages, expiry bool
+	var change string
+	for _, entry := range env {
+		switch entry {
+		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, signalHistory, localHistory, childHistory, policyHistory:
+			mode = entry
+		case timerExpiry:
+			expiry = true
+		case searchSwap:
+			swap = true
+		case searchPages:
+			pages = true
+		case localLoss:
+			loss = true
+		}
+		if strings.HasPrefix(entry, "CANARY_SEARCH_CHANGE=") {
+			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
+		}
+	}
+	if change != "" && (!pages || (change != "control" && change != "swap") ||
+		(arm != "gggg" && (change != "swap" || arm != "rggg"))) {
+		return "", fmt.Errorf("invalid search membership arm")
+	}
+	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
+		return "", fmt.Errorf("search pages require Frontend replacement")
+	}
+	if expiry && mode != timerHandoff {
+		return "", fmt.Errorf("timer expiry requires History handoff")
+	}
+	if (swap && mode != search) || (loss && mode != localActivity) {
+		return "", fmt.Errorf("search swap or local loss missing its dedicated mode")
+	}
+	if mode == "" {
+		return "", nil
+	}
+	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
+	valid := arm == "gggg" || arm == "rrrr" || mixed
+	if mode == resetHandoff || mode == timerHandoff || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
+		valid = arm == "gggg" || arm == "grgg"
+	}
+	if swap {
+		valid = searchRole(arm, change) != ""
+	}
+	if live != "" || !valid {
+		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
+	}
+	for _, entry := range env {
+		if (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
+			continue
+		}
+		if entry != mode && strings.HasPrefix(entry, "CANARY_") && (mode == search || strings.HasSuffix(entry, "=true")) {
+			return "", fmt.Errorf("%s requires isolated flags", mode)
+		}
+	}
+	return mode, nil
 }

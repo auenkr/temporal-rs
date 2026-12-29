@@ -5,9 +5,12 @@ Use **Temporal public SDK canary** first for a new revision. It runs all
 narrowest matching workflow below and check for an existing run with
 the same commit and inputs before dispatching.
 
+See the [Cadence case audit](cadence-canary-coverage.md) for verified behavior,
+missing cases and the separate batch accounting failures.
+
 ## Before you run
 
-* This guide covers the 14 manual workflows at `7c41fcb58`. The previous
+* This guide covers the 31 manual workflows at `63a55f7f2`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -22,9 +25,10 @@ the same commit and inputs before dispatching.
 * Use GitHub Actions only. Each job needs an Ubuntu 24.04 runner, Docker,
   checkout access including the Go submodule and dependency downloads.
   The workflow supplies disposable PostgreSQL 17.5, builds Go and Rust
-  with Rust's `worker-batch` feature and checks Go SDK v1.51.0 and server
+  and checks Go SDK v1.51.0 and server
   pin `6f1263af4e13f70502187053004d4680d582e043`. Allow up to 45 minutes
-  per job. No external cluster, database or production credentials are needed.
+  per job. Archival uses a separate launcher and a default Rust build.
+  No external cluster, database or production credentials are needed.
 
 ## Choose a baseline and artifact
 
@@ -37,11 +41,29 @@ application worker crash exercise different processes.
 
 All inputs are booleans, initially false. Leave unlisted inputs off.
 Each workflow file is under [workflows](../../.github/workflows/) and
-uses its default artifact name plus `.yml` as the filename.
+uses its default artifact name plus `.yml` as the filename, except for
+artifacts starting with `sdk-`, whose files add the prefix `temporal-`.
 
 | GitHub Actions workflow | Default comparison | Default artifact |
 |---|---|---|
 | Temporal public SDK canary | 16 static mixes, three roots each | `temporal-sdk-canary` |
+| [Temporal SDK reset across signals](temporal-sdk-reset-signals.md) | Two homogeneous arms, forked histories and SQL pointers | `temporal-sdk-reset-signals` |
+| [Temporal SDK reset after History replacement](temporal-sdk-reset-handoff.md) | Swap History in both directions after two signals and before reset | `temporal-sdk-reset-handoff` |
+| [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
+| [SDK sliding activity window and paginated replay](sdk-activity-window.md) | 25 outstanding activities, 250 results and two history traversals | `sdk-window` |
+| [Temporal SDK terminal timeout and timers](sdk-timer-timeout.md) | Typed terminal timeout, one fired and one canceled timer | `temporal-sdk-timer` |
+| [SDK parent and child signals](sdk-signal-chain.md) | Three signal routes, structured echo and two query phases | `sdk-signal-chain` |
+| [SDK parent and child signals across History replacement](sdk-signal-history.md) | Both directions at child readiness | `sdk-signal-history` |
+| [SDK child cancellation propagation](sdk-child-cancel.md) | Three typed cancellations and a surviving sibling | `sdk-child-cancel` |
+| [SDK child cancellation across History handoff](sdk-child-history.md) | Both directions with four children ready | `sdk-child-history` |
+| [SDK parent close across History handoff](sdk-parent-close-history.md) | Default, terminate, request cancel and abandon | `sdk-policy-history` |
+| [Temporal SDK pending timers across History replacement](sdk-timer-handoff.md) | Two pending timers in both directions | `temporal-sdk-timer-handoff` |
+| [Temporal SDK filtered visibility cursor across Frontend replacement](sdk-canary-search.md) | Stable membership across both Frontend swaps | `temporal-sdk-search-pages` |
+| [Temporal SDK visibility membership changes across Frontend replacement](sdk-canary-search.md) | One new match after page one, with Go restart control | `temporal-sdk-search-membership` |
+| [Temporal SDK search across service replacement](sdk-canary-search.md) | Four Frontend or History changes with stable typed aliases | `temporal-sdk-search-swap` |
+| [SDK local activity restart and replay](sdk-local-activity.md) | Local choices, retry markers, remote echo and offline replay | `sdk-local-activity` |
+| [Temporal SDK search attributes](sdk-canary-search.md) | Typed aliases, filtered membership, counts and SQL | `temporal-sdk-search-attributes` |
+| [Public SDK history and visibility archival](sdk-archive-canary.md) | Four Frontend and History pairs, local filestore after primary deletion | `temporal-sdk-archive` or [replace_frontend](sdk-archive-frontend-swap.md) for `temporal-sdk-archive-swap` |
 | Temporal live SDK rollback | Graceful Go → Rust → Go for each role during signal wait | `temporal-sdk-live` |
 | Temporal bounded SDK soak | 120 roots per homogeneous arm, visibility pages and backlog samples | `temporal-sdk-soak` |
 | SDK application worker crash recovery | Kill attempt one, recover on a fresh application PID with sticky and eager disabled | `temporal-sdk-app-loss` |
@@ -58,11 +80,16 @@ uses its default artifact name plus `.yml` as the filename.
 
 ## Optional inputs
 
-Only the following four workflows take inputs. For each row enable the
+Only the following six workflows take inputs. For each row enable the
 named option unless the row calls for a combination.
 
 | Workflow | Input | Effect and artifact |
 |---|---|---|
+| Timer handoff | `expire_offline` | Stop through the short deadline, `temporal-sdk-timer-expiry` |
+| Archive | [transfer_cursor](sdk-archive-cursor.md) | Transfer the first archived visibility token, `temporal-sdk-archive-cursor` |
+| Archive | [transfer_history](sdk-archive-history-token.md) | Transfer the first archived event token, `temporal-sdk-archive-history` |
+| Reset across signals | `mixed` | Add grgg, rggg and rrgg to gggg and rrrr, `temporal-sdk-reset-mixed` |
+| Local activity restart | `loss` | Kill the first worker before the marker is durable, same `sdk-local-activity` artifact |
 | Live rollback | `open_sql` | Graceful held snapshots, same default artifact |
 | Live rollback | `crash` | SIGKILL during signal wait, `temporal-sdk-crash` |
 | Live rollback | `activity_crash` | SIGKILL during attempt two, implies crash, `temporal-sdk-activity-crash` |
@@ -93,7 +120,10 @@ implies `visibility_query`. Only the most specific artifact is uploaded.
    `sql-before-cold.txt` against both `sql-cold-gggg.txt` and
    `sql-cold-rrrr.txt`. The separate control uses `sql-gggg.txt`.
    PostgreSQL stays running. For held reads inspect
-   `live/`. A passed rejection control means the checker rejected altered
+   `live/`. Local activity uses per-arm logs, callback files and result files
+   without SQL for both restart options. The separate local History handoff
+   adds open snapshots and `<arm>/closed-sql.txt`. Archive SQL reports contain three zero counts per arm.
+   A passed rejection control means the checker rejected altered
    evidence. Artifact replay cannot repeat the original database reads.
 3. Record public outcomes, SQL results and strict gate failures separately.
    Keep the failing SHA, inputs, job, artifact and exact discrepancy.

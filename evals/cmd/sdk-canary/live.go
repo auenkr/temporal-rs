@@ -50,10 +50,16 @@ func handoff(ctx context.Context, c client.Client, dir, id, run, aid string) err
 		if err != nil {
 			return err
 		}
-		if _, err := collect(ctx, c, path, id, run); err != nil {
+		h, err := collect(ctx, c, path, id, run)
+		if err != nil {
 			return err
 		}
-		if err := poll(ctx, func() error {
+		if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+			// The first worker exited. No query handler can run until replacement.
+			if h.Events[len(h.Events)-1].GetMarkerRecordedEventAttributes().GetMarkerName() != "LocalActivity" {
+				return fmt.Errorf("%s missing durable decision", phase)
+			}
+		} else if err := poll(ctx, func() error {
 			answer, err := c.QueryWorkflow(ctx, id, run, "state")
 			if err != nil {
 				return err
