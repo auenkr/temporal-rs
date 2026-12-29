@@ -219,11 +219,77 @@ impl Decoder for Wire {
     }
 }
 
+// strconv.ParseInt checks the unsigned magnitude before applying signed bounds.
+fn query_integer(raw: &str, signed: bool, bits: u32) -> Result<Json, String> {
+    let error = |reason: &str| {
+        let parser = if signed { "ParseInt" } else { "ParseUint" };
+        format!(
+            "strconv.{parser}: parsing {}: {reason}",
+            strconv::quote(raw)
+        )
+    };
+    let digits = if signed {
+        raw.strip_prefix(['+', '-']).unwrap_or(raw)
+    } else {
+        raw
+    };
+    if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err(error("invalid syntax"));
+    }
+    let magnitude = if bits == 32 {
+        digits.parse::<u32>().map(u64::from)
+    } else {
+        digits.parse::<u64>()
+    }
+    .map_err(|e| match e.kind() {
+        std::num::IntErrorKind::PosOverflow => error("value out of range"),
+        _ => error("invalid syntax"),
+    })?;
+    if !signed {
+        return Ok(Json::from(magnitude));
+    }
+    let negative = raw.starts_with('-');
+    let max = (1u64 << (bits - 1)) - 1;
+    if magnitude > max + u64::from(negative) {
+        return Err(error("value out of range"));
+    }
+    Ok(Json::from(if negative {
+        (magnitude as i64).wrapping_neg()
+    } else {
+        magnitude as i64
+    }))
+}
+
+#[test]
+fn query_integer_bounds() {
+    for (signed, bits, min, max) in [
+        (true, 32, i32::MIN as i128, i32::MAX as i128),
+        (true, 64, i64::MIN as i128, i64::MAX as i128),
+        (false, 32, 0, u32::MAX as i128),
+        (false, 64, 0, u64::MAX as i128),
+    ] {
+        for n in [min, max] {
+            let value = query_integer(&n.to_string(), signed, bits).unwrap();
+            assert_eq!(value.to_string(), n.to_string());
+        }
+        for n in [min - 1, max + 1] {
+            let error = query_integer(&n.to_string(), signed, bits).unwrap_err();
+            if !signed && n < 0 {
+                assert!(error.ends_with("invalid syntax"));
+            } else {
+                assert!(error.ends_with("value out of range"));
+            }
+        }
+        assert_eq!(query_integer("+1", signed, bits).is_ok(), signed);
+    }
+}
+
 fn parameter(
     body: &mut Json,
     descriptor: MessageDescriptor,
     path: &str,
     values: &[&str],
+    query: bool,
 ) -> Result<(), Status> {
     let (key, rest) = path
         .split_once('.')
@@ -248,7 +314,7 @@ fn parameter(
         if entry.is_null() {
             *entry = json!({});
         }
-        return parameter(entry, nested, rest, values);
+        return parameter(entry, nested, rest, values, query);
     }
     if !field.is_list() && values.len() > 1 {
         return Err(Status::invalid_argument(format!(
@@ -257,16 +323,40 @@ fn parameter(
             values.join(", ")
         )));
     }
+    let invalid = |reason: String| {
+        let kind = if field.is_list() { "list" } else { "field" };
+        Status::invalid_argument(format!("parsing {kind} {:?}: {reason}", field.name()))
+    };
     let parse = |raw: &str| -> Result<Json, Status> {
         Ok(match field.kind() {
             Kind::Bool => Json::Bool(strconv::parse_bool(raw).ok_or_else(|| {
-                let kind = if field.is_list() { "list" } else { "field" };
-                Status::invalid_argument(format!(
-                    "parsing {kind} {:?}: strconv.ParseBool: parsing {}: invalid syntax",
-                    field.name(),
+                invalid(format!(
+                    "strconv.ParseBool: parsing {}: invalid syntax",
                     strconv::quote(raw)
                 ))
             })?),
+            Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 if query => {
+                query_integer(raw, true, 32).map_err(invalid)?
+            }
+            Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 if query => {
+                query_integer(raw, true, 64).map_err(invalid)?
+            }
+            Kind::Uint32 | Kind::Fixed32 if query => {
+                query_integer(raw, false, 32).map_err(invalid)?
+            }
+            Kind::Uint64 | Kind::Fixed64 if query => {
+                query_integer(raw, false, 64).map_err(invalid)?
+            }
+            Kind::Enum(descriptor) if query => {
+                // grpc-gateway converts Atoi's machine integer to an int32 enum number.
+                let number = raw.parse::<i64>().ok().map(|n| n as i32);
+                let unknown = || invalid(format!("{} is not a valid value", strconv::quote(raw)));
+                let value = descriptor
+                    .values()
+                    .find(|v| v.name() == raw || Some(v.number()) == number)
+                    .ok_or_else(unknown)?;
+                Json::from(value.number())
+            }
             Kind::Enum(_) => raw
                 .parse::<i32>()
                 .map_or_else(|_| Json::String(raw.into()), Json::from),
@@ -330,7 +420,7 @@ async fn invoke(
         }
         for (key, values) in query {
             let raw: Vec<&str> = values.iter().map(|value| value.as_ref()).collect();
-            parameter(&mut body, descriptor.clone(), &key, &raw)?;
+            parameter(&mut body, descriptor.clone(), &key, &raw, true)?;
         }
     }
     for (part, actual) in binding.parts.iter().zip(path) {
@@ -338,7 +428,7 @@ async fn invoke(
             let value = percent_encoding::percent_decode_str(actual)
                 .decode_utf8()
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            parameter(&mut body, descriptor.clone(), key, &[&value])?;
+            parameter(&mut body, descriptor.clone(), key, &[&value], false)?;
         }
     }
     if !Format::from_header(headers_in, "content-type").full {
