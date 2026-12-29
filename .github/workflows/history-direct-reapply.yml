@@ -2,7 +2,7 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reapply-callbacks]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
     inputs:
       remote_callbacks:
@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON(((inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -62,8 +62,8 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
-      REAPPLY_REMOTE_CALLBACKS: ${{ (inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') && 'true' || 'false' }}
-      REAPPLY_REMOTE_OPTIONS: ${{ ((inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') || inputs.remote_options) && 'true' || 'false' }}
+      REAPPLY_REMOTE_CALLBACKS: ${{ inputs.remote_callbacks && 'true' || 'false' }}
+      REAPPLY_REMOTE_OPTIONS: ${{ (inputs.remote_callbacks || inputs.remote_options) && 'true' || 'false' }}
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}

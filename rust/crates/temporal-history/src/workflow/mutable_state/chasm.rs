@@ -308,7 +308,9 @@ impl MutableState {
         callbacks: &[common::Callback],
     ) -> Result<()> {
         if !self.settings.chasm_callbacks || request.is_empty() {
-            return Err(Error::NotPorted("legacy or unidentified workflow callbacks"));
+            return Err(Error::NotPorted(
+                "legacy or unidentified workflow callbacks",
+            ));
         }
         let added = StartCallbacks::new(self.namespace().id(), request, time, callbacks)?;
         if self.new_chasm_root.is_some() {
@@ -352,7 +354,9 @@ impl MutableState {
             transition_count: self.next_transition_count(),
         });
         let root = self.chasm_nodes.get_mut("").ok_or_else(unsupported)?;
-        let data = state.to_blob().map_err(|err| Error::internal(err.to_string()))?;
+        let data = state
+            .to_blob()
+            .map_err(|err| Error::internal(err.to_string()))?;
         root.data = Some(data);
         root.metadata.last_update_versioned_transition = transition;
         self.chasm_updates.insert(String::new());
