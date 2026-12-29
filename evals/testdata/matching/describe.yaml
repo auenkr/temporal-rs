@@ -23,3 +23,16 @@ matching.maxTaskQueueIdleTime:
   - value: 8s
     constraints:
       taskQueueName: live-commands-rust
+  - value: 8s
+    constraints:
+      taskQueueName: waiting-go
+  - value: 8s
+    constraints:
+      taskQueueName: waiting-rust
+matching.backlogTaskForwardTimeout:
+  - value: 2s
+    constraints:
+      taskQueueName: waiting-go
+  - value: 2s
+    constraints:
+      taskQueueName: waiting-rust

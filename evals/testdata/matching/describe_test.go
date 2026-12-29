@@ -378,6 +378,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 		inspectVersionQueues(t, ctx, client, owner, namespace, id, compare)
 		inspectIdlePartitions(t, ctx, client, owner, id, compare)
 		inspectDefaultQueueActivity(t, ctx, client, owner, id, compare)
+		inspectWaitingTask(t, ctx, client, owner, id, compare)
 		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
 		check(direct.Close())
 	}
@@ -587,21 +588,8 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 	// A worker command partition has the same key as the Nexus root of its family, so whichever
 	// loads first serves both. The commands need a family without Nexus tasks.
 	family, commandFamily := "live-"+owner, "live-commands-"+owner
-	now := timestamppb.Now()
 	for _, name := range []string{family, commandFamily} {
-		_, err := client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
-			NamespaceId: id, TaskQueue: name, DeploymentName: "fleet", TaskQueueTypes: []enumspb.TaskQueueType{workflow, nexus},
-			UpdateRoutingConfig: &deploymentpb.RoutingConfig{
-				RevisionNumber: 1, CurrentVersionChangedTime: now,
-				CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
-			},
-			UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
-				"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		setCurrentVersion(t, ctx, client, id, name)
 	}
 	numbered := func(kind enumspb.TaskQueueType, number int32) *internalpb.TaskQueuePartition {
 		return &internalpb.TaskQueuePartition{
@@ -724,6 +712,100 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 	for _, probe := range probes {
 		outcome("live-"+probe.label, probe.response, probe.err)
 	}
+}
+
+// setCurrentVersion makes fleet:current the current version for workflow and Nexus tasks.
+func setCurrentVersion(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, id, name string) {
+	t.Helper()
+	now := timestamppb.Now()
+	_, err := client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+		NamespaceId: id, TaskQueue: name, DeploymentName: "fleet",
+		TaskQueueTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_NEXUS},
+		UpdateRoutingConfig: &deploymentpb.RoutingConfig{
+			RevisionNumber: 1, CurrentVersionChangedTime: now,
+			CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
+		},
+		UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
+			"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// inspectWaitingTask checks that a stored task without a poller does not keep its partition loaded.
+// The task is stored in the default queue and moved to the queue of the current version, again after
+// each attempt to forward it. describe.yaml makes these attempts much shorter than the idle time.
+func inspectWaitingTask(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, owner, id string, compare func(string, proto.Message)) {
+	t.Helper()
+	// The number of calls depends on timing.
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	family := "waiting-" + owner
+	setCurrentVersion(t, ctx, client, id, family)
+	_, err := client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+		NamespaceId: id, ScheduledEventId: 2,
+		TaskQueue: &queuepb.TaskQueue{Name: "/_sys/" + family + "/5", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Execution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	describe := func(onlyIfLoaded bool) (*matching.DescribeTaskQueuePartitionResponse, error) {
+		response, err := client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+			NamespaceId: id, OnlyIfLoaded: onlyIfLoaded, ReportStats: true,
+			TaskQueuePartition: &internalpb.TaskQueuePartition{
+				TaskQueue: family, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 5},
+			},
+			// The task counts for the current version.
+			Versions: &queuepb.TaskQueueVersionSelection{BuildIds: []string{"fleet:current"}},
+		})
+		for _, version := range response.GetVersionsInfoInternal() {
+			info := version.GetPhysicalTaskQueueInfo()
+			info.TaskQueueStats = &queuepb.TaskQueueStats{ApproximateBacklogCount: info.GetTaskQueueStats().GetApproximateBacklogCount()}
+			info.TaskQueueStatsByPriorityKey = nil
+		}
+		return response, err
+	}
+	hasTask := func(response *matching.DescribeTaskQueuePartitionResponse) bool {
+		info := response.GetVersionsInfoInternal()["fleet:current"].GetPhysicalTaskQueueInfo()
+		return info.GetTaskQueueStats().GetApproximateBacklogCount() == 1
+	}
+	loaded, err := describe(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasTask(loaded) {
+		t.Errorf("%s: waiting task is not counted for the current version: %v", owner, loaded)
+	}
+	compare("waiting-loaded", loaded)
+	for {
+		if _, err = describe(true); status.Code(err) == codes.FailedPrecondition {
+			t.Logf("%s waiting task: partition unloaded after %v", owner, time.Since(started))
+			break
+		}
+		if time.Since(started) > 30*time.Second {
+			t.Errorf("%s: a waiting task keeps the partition loaded", owner)
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	compare("waiting-unloaded", status.Convert(err).Proto())
+	// The task must still be there when the partition is loaded again.
+	reloaded, err := describe(false)
+	for deadline := time.Now().Add(5 * time.Second); (err != nil || !hasTask(reloaded)) && time.Now().Before(deadline); {
+		time.Sleep(300 * time.Millisecond)
+		reloaded, err = describe(false)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasTask(reloaded) {
+		t.Errorf("%s: lost the waiting task: %v", owner, reloaded)
+	}
+	compare("waiting-reloaded", reloaded)
 }
 
 // inspectCommand sends a worker command to a versioned worker, whose version is not used.

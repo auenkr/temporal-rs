@@ -729,13 +729,14 @@ impl QueueHost for Manager {
         {
             // A pinned activity was taken for an independent one, since no worker of its version
             // had polled for activities yet.
-            let spool = self.physical(spool.clone()).await?;
+            let spool = self.physical_unmarked(spool.clone()).await?;
             spool.spool_task(info.clone()).await?;
             task.moved();
             return Ok(());
         }
         route.apply(&mut task, Some(backlog));
-        let target = self.physical(route.queues.dispatch).await?;
+        // A waiting task gets here again and again, which must not keep an idle partition loaded.
+        let target = self.physical_unmarked(route.queues.dispatch).await?;
         target.add_task_to_matcher(&Arc::new(task))
     }
     fn count_queue(&self, _: &QueueVersion, delta: i64) {
