@@ -1,7 +1,7 @@
-name: Read-only CHASM migration listing
+name: Read-only CHASM listing with Rust History
 on:
   push:
-    branches: [wip/dec29-8fbc44-chasm-list]
+    branches: [wip/dec29-8fbc44-chasm-rust-history]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -23,6 +23,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       LIST_CHASM: ${{ matrix.kind }}
+      LIST_HISTORY: rust
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -84,7 +85,7 @@ jobs:
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" || ! grep -Fq "verified CHASM frontend=$frontend kind=$LIST_CHASM " "$RESULTS/test.log" || ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log"; then
+            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" || ! grep -Fq "verified CHASM frontend=$frontend kind=$LIST_CHASM history=rust matching=go " "$RESULTS/test.log" || ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log"; then
               failed=1
             fi
           done

@@ -99,7 +99,13 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		require.False(t, strings.HasPrefix(entry, "TEMPORAL_WORKER_MIGRATION_COUNTS="))
 	}
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_LIST=1")
-	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Go}
+	history := os.Getenv("LIST_HISTORY")
+	if history == "" {
+		history = cluster.Go
+	}
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
+	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": history, "worker": cluster.Go}
+	t.Logf("listing frontend=%s history=%s matching=%s", frontend, history, cluster.Go)
 	original := cluster.Services
 	cluster.Services = []string{"matching", "history", "frontend"}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"),
@@ -323,7 +329,7 @@ func TestReadOnlyMigrationList(t *testing.T) {
 				require.Zero(t, d.Info.ActionCount)
 			}
 		}
-		t.Logf("verified CHASM frontend=%s kind=%s archetype=%d roots=3", frontend, chasmKind, archetype)
+		t.Logf("verified CHASM frontend=%s kind=%s history=%s matching=%s archetype=%d roots=3", frontend, chasmKind, history, cluster.Go, archetype)
 	}
 	t.Logf("verified list-only frontend=%s pages=12 guards=8 counts-disabled=4", frontend)
 }
