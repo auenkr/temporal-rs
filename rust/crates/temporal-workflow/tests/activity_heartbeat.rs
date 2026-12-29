@@ -1,0 +1,284 @@
+//! What becomes of a heartbeat when the activity ends or the server refuses one. The Go SDK gives
+//! the same answers to `evals/worker/testdata/activityheartbeat`.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
+
+use temporal_proto::temporal::api::{
+    common::v1::{ActivityType, Payloads, WorkflowExecution, WorkflowType},
+    workflowservice::v1::{
+        DescribeNamespaceRequest, DescribeNamespaceResponse, GetSystemInfoRequest,
+        GetSystemInfoResponse, PollActivityTaskQueueRequest, PollActivityTaskQueueResponse,
+        RecordActivityTaskHeartbeatRequest, RecordActivityTaskHeartbeatResponse,
+        RespondActivityTaskCompletedRequest, RespondActivityTaskCompletedResponse,
+        RespondActivityTaskFailedRequest, RespondActivityTaskFailedResponse, ShutdownWorkerRequest,
+        ShutdownWorkerResponse,
+        workflow_service_server::{WorkflowService, WorkflowServiceServer},
+    },
+};
+use temporal_rpc::client::{Connection, Target};
+use temporal_workflow::{
+    Error, Registry, value,
+    worker::{self, Frontend, WorkerConfig},
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tonic::{
+    Request, Response, Status,
+    transport::{Server, server::TcpIncoming},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    /// The activity fails while the server still works on its first heartbeat.
+    FirstFailure,
+    /// The same, but the activity completes.
+    FirstCompletion,
+    /// The activity fails while the server still works on a heartbeat that was held back.
+    Failure,
+    /// The same, but the activity completes.
+    Completion,
+    /// The activity fails before its last heartbeat is sent.
+    BufferedFailure,
+    /// The activity completes before its last heartbeat is sent.
+    BufferedCompletion,
+    /// The server refuses the first heartbeat for a reason that does not end the activity.
+    Refusal,
+}
+
+/// A server with one activity task.
+struct Fake {
+    case: Case,
+    task: Mutex<Option<PollActivityTaskQueueResponse>>,
+    events: watch::Sender<Vec<String>>,
+}
+
+impl Fake {
+    fn add(&self, event: impl Into<String>) {
+        self.events.send_modify(|events| events.push(event.into()));
+    }
+
+    async fn wait_for(&self, event: &str) {
+        let mut events = self.events.subscribe();
+        let seen = events.wait_for(|events| events.iter().any(|e| e == event));
+        let seen = tokio::time::timeout(Duration::from_secs(20), seen).await;
+        assert!(seen.is_ok(), "no {event:?}");
+    }
+}
+
+struct Service(Arc<Fake>);
+
+#[tonic::async_trait]
+impl WorkflowService for Service {
+    async fn get_system_info(
+        &self,
+        _: Request<GetSystemInfoRequest>,
+    ) -> Result<Response<GetSystemInfoResponse>, Status> {
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn describe_namespace(
+        &self,
+        _: Request<DescribeNamespaceRequest>,
+    ) -> Result<Response<DescribeNamespaceResponse>, Status> {
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn shutdown_worker(
+        &self,
+        _: Request<ShutdownWorkerRequest>,
+    ) -> Result<Response<ShutdownWorkerResponse>, Status> {
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn poll_activity_task_queue(
+        &self,
+        _: Request<PollActivityTaskQueueRequest>,
+    ) -> Result<Response<PollActivityTaskQueueResponse>, Status> {
+        let task = self.0.task.lock().unwrap().take();
+        match task {
+            Some(task) => Ok(Response::new(task)),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn record_activity_task_heartbeat(
+        &self,
+        request: Request<RecordActivityTaskHeartbeatRequest>,
+    ) -> Result<Response<RecordActivityTaskHeartbeatResponse>, Status> {
+        let details = request.into_inner().details;
+        let number: u32 = value::from_json(value::first(details.as_ref())).unwrap();
+        if self.0.case == Case::Refusal && number == 1 {
+            self.0.add("refused 1");
+            return Err(Status::failed_precondition("eval"));
+        }
+        let slow = match self.0.case {
+            Case::FirstFailure | Case::FirstCompletion => 1,
+            Case::Failure | Case::Completion => 2,
+            _ => 0,
+        };
+        if number == slow {
+            self.0.add(format!("arrived {number}"));
+            // This future ends here if the worker gives the request up.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        self.0.add(format!("stored {number}"));
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn respond_activity_task_completed(
+        &self,
+        _: Request<RespondActivityTaskCompletedRequest>,
+    ) -> Result<Response<RespondActivityTaskCompletedResponse>, Status> {
+        self.0.add("ended completed");
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn respond_activity_task_failed(
+        &self,
+        _: Request<RespondActivityTaskFailedRequest>,
+    ) -> Result<Response<RespondActivityTaskFailedResponse>, Status> {
+        self.0.add("ended failed");
+        Ok(Response::new(Default::default()))
+    }
+}
+
+fn progress(number: u32) -> Option<Payloads> {
+    Some(value::single(value::json(&number)))
+}
+
+fn task(case: Case) -> PollActivityTaskQueueResponse {
+    let now = || Some(SystemTime::now().into());
+    let seconds = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+    PollActivityTaskQueueResponse {
+        task_token: "token".into(),
+        workflow_namespace: "test".to_owned(),
+        workflow_type: Some(WorkflowType {
+            name: "workflow".to_owned(),
+        }),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: "id".to_owned(),
+            run_id: "run".to_owned(),
+        }),
+        activity_type: Some(ActivityType {
+            name: "probe".to_owned(),
+        }),
+        activity_id: "5".to_owned(),
+        attempt: 1,
+        scheduled_time: now(),
+        started_time: now(),
+        current_attempt_scheduled_time: now(),
+        schedule_to_close_timeout: seconds(60),
+        start_to_close_timeout: seconds(60),
+        // Heartbeats are 0.8 or 4 seconds apart.
+        heartbeat_timeout: seconds(if case == Case::Refusal { 5 } else { 1 }),
+        ..Default::default()
+    }
+}
+
+async fn run(name: &str, case: Case) -> String {
+    let fake = Arc::new(Fake {
+        case,
+        task: Mutex::new(Some(task(case))),
+        events: watch::Sender::new(Vec::new()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(WorkflowServiceServer::new(Service(fake.clone())))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+
+    let mut registry = Registry::new();
+    let service = fake.clone();
+    registry.activity("probe", move |context, _| {
+        let service = service.clone();
+        async move {
+            context.heartbeat(progress(1));
+            if case == Case::Refusal {
+                service.wait_for("refused 1").await;
+                // Until the worker knows.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let start = Instant::now();
+                context.heartbeat(progress(2));
+                service.wait_for("stored 2").await;
+                let prompt = start.elapsed() < Duration::from_secs(2);
+                service.add(format!("prompt {prompt}"));
+                return Ok(None);
+            }
+            if matches!(case, Case::FirstFailure | Case::FirstCompletion) {
+                service.wait_for("arrived 1").await;
+                return match case {
+                    Case::FirstFailure => Err(Error::application("eval", "", false)),
+                    _ => Ok(None),
+                };
+            }
+            service.wait_for("stored 1").await;
+            context.heartbeat(progress(2));
+            if matches!(case, Case::Failure | Case::Completion) {
+                service.wait_for("arrived 2").await;
+            }
+            if matches!(case, Case::Failure | Case::BufferedFailure) {
+                return Err(Error::application("eval", "", false));
+            }
+            Ok(None)
+        }
+    });
+    let target = Target::Host(address.to_string());
+    let frontend = Frontend::new(Connection::new(target, Default::default()).unwrap());
+    let stop = CancellationToken::new();
+    let config = WorkerConfig::new("test", "queue", "me");
+    let worker = tokio::spawn(worker::run(
+        frontend,
+        config,
+        Arc::new(registry),
+        stop.clone(),
+    ));
+    let end = match case {
+        Case::FirstFailure | Case::Failure | Case::BufferedFailure => "ended failed",
+        _ => "ended completed",
+    };
+    fake.wait_for(end).await;
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+    server.abort();
+    let events = fake.events.borrow().join(", ");
+    println!("heartbeat {name}: {events}");
+    events
+}
+
+#[tokio::test]
+async fn an_attempt_ends_after_a_heartbeat_that_was_sent_at_once() {
+    let expected = "arrived 1, stored 1, ended ";
+    let events = run("first-failure", Case::FirstFailure).await;
+    assert_eq!(events, format!("{expected}failed"));
+    let events = run("first-completion", Case::FirstCompletion).await;
+    assert_eq!(events, format!("{expected}completed"));
+}
+
+/// The Go SDK sends it with the context of the activity, which ends first.
+#[tokio::test]
+async fn an_attempt_gives_up_a_heartbeat_that_was_sent_later() {
+    let expected = "stored 1, arrived 2, ended ";
+    let events = run("failure", Case::Failure).await;
+    assert_eq!(events, format!("{expected}failed"));
+    let events = run("completion", Case::Completion).await;
+    assert_eq!(events, format!("{expected}completed"));
+}
+
+#[tokio::test]
+async fn only_a_failed_attempt_sends_what_it_held_back() {
+    let events = run("buffered-failure", Case::BufferedFailure).await;
+    assert_eq!(events, "stored 1, stored 2, ended failed");
+    let events = run("buffered-completion", Case::BufferedCompletion).await;
+    assert_eq!(events, "stored 1, ended completed");
+}
+
+#[tokio::test]
+async fn a_refused_heartbeat_does_not_delay_the_next_one() {
+    let events = run("refusal", Case::Refusal).await;
+    assert_eq!(events, "refused 1, stored 2, prompt true, ended completed");
+}

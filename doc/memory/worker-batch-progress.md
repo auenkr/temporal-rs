@@ -49,3 +49,6 @@ manually to repeat. This covers accepted noncanonical JSON with service
 doubles. Normal Go writers emit canonical tokens. The [shared cancellation
 undercount](worker-batch-count-parity.md) involved successful cursor recovery
 and remains unresolved.
+
+What a failed attempt does with its latest checkpoint is in
+[worker-batch-failed-attempt.md](worker-batch-failed-attempt.md).
