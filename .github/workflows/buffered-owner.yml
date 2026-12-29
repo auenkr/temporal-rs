@@ -1,13 +1,11 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-sender-verify]
   workflow_dispatch:
     inputs:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered]
         default: rust
 permissions:
   contents: read
@@ -44,12 +42,12 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      RUST_VERIFY: ${{ (github.event_name == 'push' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_ACTIVITY: ${{ (inputs.promoted == 'mapped-activity') && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}

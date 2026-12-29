@@ -510,3 +510,60 @@ outbound ACK. No synthetic rows, direct deletes, generic CHASM enablement
 or runtime changes. No inference about Rust-originated Verify, missing
 intermediate deltas or crashes during repair. Manual dispatch restoration
 and documentation were not rerun.
+
+## Rust-originated Verify for mapped standalone activity
+
+The previous Rust snapshot replay observation is superseded for warm
+mapped standalone reads. A History handler now shares sent transition
+history across streams, keyed by replication reader and full run key.
+The host LRU takes its byte budget and TTL from the replication progress
+settings at construction. Unlike Go it does not resize on a live setting
+change. A covered transition yields eventless Verify with the original
+task ID and reference. A miss uses normal state conversion. The hint
+never advances a reader. Equal-shard behavior, forced sends, event-bearing
+tasks and successor cases do not use this optimization. Generic CHASM
+remains guarded.
+
+### Missing first delivery
+
+[52610253268](https://github.com/auenkr/temporal-rs/actions/runs/52610253268)
+at 04d0e5dc8 passed the three handler tests and both live assertions.
+The job failed at the final rustfmt gate on a single line wrap. The
+runner patch was applied before the covered-state run below. The
+[readiness workflow](https://github.com/auenkr/temporal-rs/actions/runs/52610254655)
+also passed both lifecycle and both standby checks on 04d0e5dc8.
+
+Manual selector `sender-verify` uses Rust History as source with Go
+6f1263af4e13f70502187053004d4680d582e043 or Rust receivers on the same
+4/8/2 fixture as the pinned Go source control 52607389780.
+
+| Receiver | Run | Lost Sync → Verify streams |
+| --- | --- | --- |
+| Go | 27826b7c-9768-49d8-bde0-8ffff9315a8e | 4 → 5 |
+| Rust | aa1646aa-400b-47c0-91cf-15adc0e4360d | 2 → 3 |
+
+Both received Verify for task 1048578 after the initial frame was lost.
+While the nil-base SyncWorkflowState response was pending, the receiver
+had no execution, current pointer or nodes. Its cursor stayed at 1048576
+with the task retained. All five snapshot nodes and the local Describe
+matched before releasing ACK 1048580. The following heartbeat 1048581
+persisted across all three clusters and the slow cursor reached 1048582.
+The source removed the initial task naturally. Rust logged repair at
+transition 1. These outcomes agree with the Go source control.
+
+### Already committed state
+
+[52612249617](https://github.com/auenkr/temporal-rs/actions/runs/52612249617)
+at 69114778d passed with both format patches empty. Manual selector
+`sender-covered` disconnects after delivery of heartbeat task 1048587.
+Rust replayed Verify on streams 4 → 5 to Go and 2 → 3 to Rust. Rust
+logged verification of covered transition 2. The slow cursor remained
+1048586 while both other readers reached 1048588. Prefix 1048581 was
+removed while the target survived 72.827 s and 72.845 s respectively.
+After release both arms reached 1048588 with the row still present.
+Removal was observed about 27 s later with exactly one heartbeat.
+
+The focused tests check run, reader, failover version, future transition
+and eviction boundaries. The live runs used warm sender processes.
+They do not establish restart, live resize or missing intermediate delta
+behavior. Manual selector restoration and this note were not rerun.
