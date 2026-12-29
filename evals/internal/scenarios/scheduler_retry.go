@@ -52,26 +52,26 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
+	defer func() {
+		// Either fails if the service is running. A scenario that failed must not stop the next one.
+		ctx := context.WithoutCancel(ctx)
+		_ = env.Cluster.StartService(ctx, "frontend")
+		_ = env.Cluster.RecoverHistory(ctx, from)
+	}()
 	id := "retry-" + uuid.NewString()
-	c := env.Client.WorkflowService()
-	n, err := c.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	n, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
 		return err
 	}
 	ns := n.NamespaceInfo.Id
+	if err := retryWarm(ctx, env, ns); err != nil {
+		return err
+	}
 	// Frontend must have stopped before the boundary.
 	if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < lead {
 		time.Sleep(wait + 100*time.Millisecond)
 	}
-	if err := eventually(ctx, 5*time.Second, func() error {
-		_, err := c.CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: id, Schedule: &schedulepb.Schedule{
-			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
-			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
-			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: actions},
-			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "retry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}}}},
-		}})
-		return err
-	}); err != nil {
+	if err := retrySchedule(ctx, env, id, period, actions); err != nil {
 		return err
 	}
 	_, s, err := schedulerRoot(ctx, ns, id, true)
@@ -109,7 +109,9 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 				return nil, fmt.Errorf("request changed from %v to %v", last, next)
 			}
 			last = next
-			fmt.Printf("retry %s to %s attempt %d due %s after the boundary\n", from, to, next.GetAttempt(), next.GetBackoffTime().AsTime().Sub(fire))
+			if next.GetBackoffTime() != nil {
+				fmt.Printf("retry %s to %s attempt %d due %s after the boundary\n", from, to, next.GetAttempt(), next.GetBackoffTime().AsTime().Sub(fire))
+			}
 		}
 		return starts, nil
 	}
@@ -143,6 +145,9 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 		return err
 	}
 	if limit {
+		if err := retryWarm(ctx, env, ns); err != nil {
+			return err
+		}
 		if err := env.Cluster.StopService("frontend"); err != nil {
 			return err
 		}
@@ -220,4 +225,35 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 		return fmt.Errorf("wrong schedule after the retry %v", s)
 	}
 	return schedulerTargetCount(ctx, ns, id, int(actions))
+}
+
+// retryWarm lets History start one workflow. Without a connection from before, a call of Go to a stopped
+// Frontend waits for an address and does not fail, so that no attempt is counted.
+func retryWarm(ctx context.Context, env *Env, ns string) error {
+	id := "warm-" + uuid.NewString()
+	if err := retrySchedule(ctx, env, id, time.Second, 1); err != nil {
+		return err
+	}
+	return eventually(ctx, 15*time.Second, func() error {
+		_, s, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		if s.GetInfo().GetActionCount() != 1 {
+			return fmt.Errorf("waiting for the first start %v", s)
+		}
+		return nil
+	})
+}
+
+func retrySchedule(ctx context.Context, env *Env, id string, period time.Duration, actions int64) error {
+	return eventually(ctx, 5*time.Second, func() error {
+		_, err := env.Client.WorkflowService().CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: id, Schedule: &schedulepb.Schedule{
+			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
+			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: actions},
+			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "retry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}}}},
+		}})
+		return err
+	})
 }
