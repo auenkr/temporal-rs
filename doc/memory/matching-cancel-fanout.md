@@ -67,3 +67,37 @@ and checks explicit retry and replay independently.
 This models loss of the successful response at the RPC boundary. Physical
 connection loss, dynamic rescaling, forwarded polls and SDK shutdown retry
 policy remain outside these direct Matching checks.
+
+## Rust recipient with live polls on two children
+
+[Actions 52524303639](https://github.com/auenkr/temporal-rs/actions/runs/52524303639/job/162501340140)
+passed at `337f6e81b7aff75ee26f751500dd55b2add0073a` on 2026-12-29.
+Go → Rust and Rust → Rust both exercised children 1 and 2 for workflow
+and activity queues. Each of the four cases returned **3, 0, 0** for
+shutdown, retry and replay. Both late polls returned empty and the
+unrelated worker retained both polls until its shutdown returned two,
+matching the healthy Go-peer control. No runtime change was needed.
+[Artifact 18146581365](https://github.com/auenkr/temporal-rs/actions/runs/52524303639/artifacts/18146581365)
+retains the process, routing and scenario logs for seven days. The
+temporary branch trigger was removed after verification.
+
+The [manual Rust peer workflow](../../.github/workflows/matching-cancel-rust-peer.yml)
+builds both servers without overlays and changes only the Matching root
+between arms. Frontend, History and Worker stay on pinned Go. Both
+resolvers must agree on the four owners before the [probe](../../evals/internal/scenarios/matching_cancel_recipient.go)
+opens polls on the root and two different children owned by the Rust peer.
+Only the root receives the shutdown request from the probe.
+
+The distinction between clearing calls and clearing history matters.
+The Rust recipient cancels by worker key across the host, but removes
+the identity from the history of each listed partition. A count alone
+could miss an omitted partition. The probe checks all three histories
+and requires empty successful poll replies. After retry and replay,
+both remote children must return empty within two seconds for a new
+poll from the same worker key with a fresh poller ID.
+
+The retained Go-peer runs above used one root and one child poll for
+the healthy worker. This case repeats that control unchanged. The
+three-poll target extends coverage beyond that baseline. No wire
+interceptor counts physical RPCs here. The evidence concerns observable
+shutdown behavior with forwarding disabled and no peer fault.

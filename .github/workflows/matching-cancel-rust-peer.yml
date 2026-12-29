@@ -1,9 +1,6 @@
 name: Matching grouped poll cancellation with a Rust recipient
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-rust-peer]
-    paths: [.github/workflows/matching-cancel-rust-peer.yml]
 permissions:
   contents: read
 jobs:
