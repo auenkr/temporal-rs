@@ -250,6 +250,10 @@ func run() error {
 	if mode == localActivity && os.Getenv("CANARY_LOCAL_LOSS") == "true" {
 		cmd.Env = append(cmd.Env, localLoss)
 	}
+	if mode == signalHistory {
+		cmd.Env = append(cmd.Env, "CANARY_SIGNAL_CHAIN=true")
+		live = "history"
+	}
 	if mode == timerHandoff {
 		if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
 			cmd.Env = append(cmd.Env, timerExpiry)
@@ -263,6 +267,13 @@ func run() error {
 	}
 	if mode == localHistory {
 		cmd.Env = append(cmd.Env, localActivity)
+		live = "history"
+	}
+	if mode == childHistory {
+		cmd.Env = append(cmd.Env, "CANARY_CHILD_CANCEL=true")
+		live = "history"
+	}
+	if mode == policyHistory {
 		live = "history"
 	}
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
@@ -350,8 +361,11 @@ const (
 	localActivity = "CANARY_LOCAL_ACTIVITY=true"
 	localLoss     = "CANARY_LOCAL_LOSS=true"
 	localHistory  = "CANARY_LOCAL_HISTORY=true"
+	childHistory  = "CANARY_CHILD_HISTORY=true"
+	policyHistory = "CANARY_POLICY_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
+	signalHistory = "CANARY_SIGNAL_HISTORY=true"
 	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
 	searchPages   = "CANARY_SEARCH_PAGES=true"
@@ -380,7 +394,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var change string
 	for _, entry := range env {
 		switch entry {
-		case "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, localHistory:
+		case "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
 		case timerExpiry:
 			expiry = true
@@ -413,7 +427,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
 	valid := arm == "gggg" || arm == "rrrr" || mixed
-	if mode == resetHandoff || mode == timerHandoff || mode == localHistory {
+	if mode == resetHandoff || mode == timerHandoff || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
 		valid = arm == "gggg" || arm == "grgg"
 	}
 	if swap {

@@ -11,7 +11,61 @@ import uuid
 sdk = runpy.run_path(str(Path(__file__).with_name('check-sdk-canary.py')))
 require = sdk['require']
 swap = os.getenv('CANARY_ARCHIVE_SWAP') == 'true'
+cursor = os.getenv('CANARY_ARCHIVE_CURSOR') == 'true'
+transfer = os.getenv('CANARY_ARCHIVE_HISTORY') == 'true'
+require(not transfer or swap, 'event transfer requires replacement')
+require(not cursor or swap, 'cursor requires replacement')
 names = ('archive-target', 'archive-control')
+
+
+def verify_cursor(data, namespace):
+    first = data['cursor-1.json']
+    second = data['cursor-2.json']
+    require(first['nextPageToken'] != second['nextPageToken'] and
+            base64.b64decode(first['nextPageToken'], validate=True) == data['saved_token'], 'saved token')
+    # Sequentially started workflows close in reverse listing order.
+    require(first['executions'] == data['archive-control-visibility.json']['executions']
+            and second['executions'] == data['archive-target-visibility.json']['executions'], 'reference order')
+    for stage in ('', 'replacement-'):
+        token = first['nextPageToken'] if stage else ''
+        for i in range(2 if stage else 1, 4):
+            key = f'{stage}cursor-{i}'
+            req = data[key+'-request.json']
+            require(req['namespace'] == namespace and req['pageSize'] == 1 and
+                    req['query'] == "WorkflowType = 'ArchiveEcho' AND ExecutionStatus = 'Completed'", 'cursor scope')
+            require(req.get('nextPageToken', '') == token, 'cursor input')
+            page = data[key+'.json']
+            if i == 3:
+                require(not page.get('executions') and not page.get('nextPageToken'), 'terminal page')
+            else:
+                require(page['executions'] == data[f'cursor-{i}.json']['executions'], 'resumed record')
+                token = page.get('nextPageToken')
+                require(token and token != req.get('nextPageToken'), 'cursor progress')
+
+
+def verify_events(data, ns, name):
+    execution = data[name+'-visibility.json']['executions'][0]['execution']
+    first = data[name+'-events-1.json']
+    saved = first.get('nextPageToken')
+    require(saved and base64.b64decode(saved, validate=True) == data[name+'.token'], 'saved event token')
+    for stage in ('', 'replacement-'):
+        events = list(first['history']['events']) if stage else []
+        token = saved if stage else ''
+        seen = set()
+        for i in range(2 if stage else 1, 33):
+            key = f'{stage}{name}-events-{i}'
+            req, page = data[key+'-request.json'], data[key+'.json']
+            require(req['namespace'] == ns and req['execution'] == execution
+                    and req['maximumPageSize'] == 1 and not req.get('skipArchival'), 'event scope')
+            require(req.get('nextPageToken', '') == token and token not in seen, 'event input')
+            seen.add(token)
+            require(page.get('archived') is True and page['history']['events'], 'archived page')
+            events.extend(page['history']['events'])
+            token = page.get('nextPageToken', '')
+            if not token:
+                break
+        require(not token, 'event terminal')
+        require(events == data[name+'-live.json']['events'], 'event sequence join')
 
 
 def verify(data, arm):
@@ -73,6 +127,11 @@ def verify(data, arm):
             page = data['replacement-'+name+'-visibility.json']
             require(page.get('nextPageToken') and page['executions'] == data[name+'-visibility.json']['executions'],
                     'second visibility')
+    if transfer:
+        for name in names:
+            verify_events(data, ns, name)
+    if cursor:
+        verify_cursor(data, ns)
     return ns, runs
 
 
@@ -82,6 +141,11 @@ failed = []
 for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
     try:
         data = sdk['read'](root / arm)
+        if cursor:
+            data['saved_token'] = (root / arm / 'page-one.token').read_bytes()
+        if transfer:
+            for name in names:
+                data[name+'.token'] = (root / arm / (name+'.token')).read_bytes()
         ns, runs = verify(data, arm)
         require(ns not in namespaces and runs.isdisjoint(seen), 'shared evidence')
         namespaces.add(ns)
@@ -89,6 +153,10 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
         controls = ['archive mismatch', 'archive identity', 'drain', 'peer continuity']
         if swap:
             controls.extend(['replacement', 'primary removal', 'same store', 'second history', 'second visibility'])
+        if cursor:
+            controls.extend(['saved token', 'cursor input', 'resumed record', 'terminal page', 'cursor scope'])
+        if transfer:
+            controls.extend(['saved event token', 'event scope', 'event input', 'archived page', 'event sequence join'])
         for reason in controls:
             bad = copy.deepcopy(data)
             if reason == 'archive mismatch':
@@ -108,6 +176,26 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 bad['replacement-archive-target-archived.json']['events'].pop()
             elif reason == 'second visibility':
                 bad['replacement-archive-target-visibility.json'] = bad['replacement-archive-control-visibility.json']
+            elif reason == 'saved token':
+                bad['saved_token'] = b''
+            elif reason == 'cursor input':
+                bad['replacement-cursor-2-request.json']['nextPageToken'] = ''
+            elif reason == 'resumed record':
+                bad['replacement-cursor-2.json']['executions'] = bad['cursor-1.json']['executions']
+            elif reason == 'terminal page':
+                bad['replacement-cursor-3.json']['nextPageToken'] = bad['cursor-1.json']['nextPageToken']
+            elif reason == 'cursor scope':
+                bad['replacement-cursor-2-request.json']['query'] = ''
+            elif reason == 'saved event token':
+                bad['archive-target.token'] = b''
+            elif reason == 'event scope':
+                bad['replacement-archive-target-events-2-request.json']['execution']['runId'] = 'wrong'
+            elif reason == 'event input':
+                bad['replacement-archive-target-events-2-request.json']['nextPageToken'] = ''
+            elif reason == 'archived page':
+                bad['replacement-archive-target-events-2.json']['archived'] = False
+            elif reason == 'event sequence join':
+                bad['replacement-archive-target-events-2.json']['history']['events'][0]['eventId'] = '1'
             else:
                 bad['after.json']['history']['pid'] = 0
             try:
@@ -116,6 +204,10 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 require(str(err) == reason, 'wrong rejection')
             else:
                 raise ValueError('accepted '+reason)
+        if cursor:
+            print(arm, 'archive cursor matched reference=1+1+0 replacement=1+0 unique=2')
+        if transfer:
+            print(arm, 'archive event tokens matched=2 joined=2 terminal=2')
         print(arm, f'archival.history=2 archival.visibility=2 completed=2 primary=0 controls={len(controls)} readers={1+int(swap)}')
     except (KeyError, ValueError, TypeError) as err:
         print(arm, 'archive evidence failed', err)

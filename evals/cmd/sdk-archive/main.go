@@ -165,6 +165,7 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	firstPages := map[string]*history.History{}
 	stages := []string{""}
 	if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
 		stages = append(stages, "replacement-")
@@ -218,8 +219,18 @@ func run() error {
 			return err
 		}
 		fmt.Println("primary describe=NotFound skip=NotFound visibility=0")
+		if os.Getenv("CANARY_ARCHIVE_CURSOR") == "true" {
+			if err := archiveCursor(ctx, c, ns, dir, stage, save); err != nil {
+				return err
+			}
+		}
 		for _, id := range ids {
 			e := executions[id]
+			if os.Getenv("CANARY_ARCHIVE_HISTORY") == "true" {
+				if err := historyTransfer(ctx, c, ns, dir, stage, e, firstPages, live[id], save); err != nil {
+					return err
+				}
+			}
 			h, err := read(e, true)
 			if err != nil || !proto.Equal(h, live[id]) {
 				return fmt.Errorf("archive history %s differs: %v", e, err)
@@ -233,7 +244,7 @@ func run() error {
 			e := executions[id]
 			filter := fmt.Sprintf("WorkflowId = '%s' AND (WorkflowType = 'ArchiveEcho' AND RunId = '%s') AND ExecutionStatus = 'Completed'", id, e.RunId)
 			r := &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1, Query: filter}
-			page, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+			page, err := listArchive(ctx, c, r)
 			if err != nil || len(page.GetExecutions()) != 1 || len(page.NextPageToken) == 0 || !proto.Equal(page.Executions[0].Execution, e) {
 				return fmt.Errorf("filtered visibility %s: %v %v", e, page, err)
 			}
@@ -241,19 +252,19 @@ func run() error {
 				return err
 			}
 			r.NextPageToken = page.NextPageToken
-			last, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+			last, err := listArchive(ctx, c, r)
 			if err != nil || len(last.Executions) != 0 || len(last.NextPageToken) != 0 {
 				return fmt.Errorf("terminal cursor %s: %v %v", id, last, err)
 			}
 			fmt.Printf("archival.visibility %s filtered=1 terminal=0\n", e)
 		}
 		for _, filter := range []string{"ExecutionStatus = 'Terminated'", "WorkflowId = 'archive-target' AND RunId = '" + executions["archive-control"].RunId + "'"} {
-			page, err := svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: filter, PageSize: 1})
+			page, err := listArchive(ctx, c, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: filter, PageSize: 1})
 			if err != nil || len(page.Executions) != 0 || len(page.NextPageToken) != 0 {
 				return fmt.Errorf("negative filter %s: %v %v", filter, page, err)
 			}
 		}
-		_, err = svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "ExecutionStatus = 'Running'", PageSize: 1})
+		_, err = listArchive(ctx, c, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "ExecutionStatus = 'Running'", PageSize: 1})
 		var invalid *serviceerror.InvalidArgument
 		if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
 			return fmt.Errorf("running filter: %v", err)
@@ -268,4 +279,127 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// Keep the token opaque. The replacement's first archived list starts at
+// page two, without a fresh list or a translation of the original token.
+func archiveCursor(ctx context.Context, c client.Client, ns, dir, stage string, save func(string, proto.Message) error) error {
+	r := &api.ListArchivedWorkflowExecutionsRequest{
+		Namespace: ns, PageSize: 1, Query: "WorkflowType = 'ArchiveEcho' AND ExecutionStatus = 'Completed'",
+	}
+	path := filepath.Join(dir, "page-one.token")
+	start := 1
+	if stage != "" {
+		token, err := os.ReadFile(path)
+		if err != nil || len(token) == 0 {
+			return fmt.Errorf("missing saved archive cursor: %v", err)
+		}
+		r.NextPageToken = token
+		start = 2
+	}
+	for i := start; i <= 3; i++ {
+		name := fmt.Sprintf("%scursor-%d", stage, i)
+		if err := save(name+"-request", r); err != nil {
+			return err
+		}
+		page, err := listArchive(ctx, c, r)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if err := save(name, page); err != nil {
+			return err
+		}
+		if i == 3 {
+			if len(page.Executions) != 0 || len(page.NextPageToken) != 0 {
+				return fmt.Errorf("%s expected empty terminal page", name)
+			}
+			break
+		}
+		if len(page.Executions) != 1 || len(page.NextPageToken) == 0 {
+			return fmt.Errorf("%s expected one result and cursor", name)
+		}
+		if i == 1 {
+			if err := os.WriteFile(path, page.NextPageToken, 0600); err != nil {
+				return err
+			}
+		}
+		r.NextPageToken = page.NextPageToken
+	}
+	r.NextPageToken = []byte("invalid-archive-cursor")
+	_, err := listArchive(ctx, c, r)
+	var invalid *serviceerror.InvalidArgument
+	if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
+		return fmt.Errorf("malformed archive token: %v", err)
+	}
+	fmt.Printf("archive cursor stage=%q start=%d terminal=empty malformed=InvalidArgument\n", stage, start)
+	return nil
+}
+
+// Leave namespace visibility capacity for the filter and cursor controls.
+func listArchive(ctx context.Context, c client.Client, req *api.ListArchivedWorkflowExecutionsRequest) (*api.ListArchivedWorkflowExecutionsResponse, error) {
+	if os.Getenv("CANARY_ARCHIVE_CURSOR") == "true" {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return c.WorkflowService().ListArchivedWorkflowExecutions(ctx, req)
+}
+
+// Filestore returns complete batches even when the requested size is one.
+func historyTransfer(ctx context.Context, c client.Client, ns, dir, stage string, e *common.WorkflowExecution, first map[string]*history.History, live *history.History, save func(string, proto.Message) error) error {
+	id := e.WorkflowId
+	path := filepath.Join(dir, id+".token")
+	req := &api.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: e, MaximumPageSize: 1}
+	full := &history.History{}
+	start := 1
+	if stage != "" {
+		b, err := os.ReadFile(path)
+		if err != nil || len(b) == 0 || first[id] == nil {
+			return fmt.Errorf("missing first page for %s: %v", id, err)
+		}
+		req.NextPageToken = b
+		full.Events = append(full.Events, first[id].Events...)
+		start = 2
+	}
+	seen := map[string]bool{}
+	var lengths []int
+	for i := start; i <= 32; i++ {
+		key := fmt.Sprintf("%s%s-events-%d", stage, id, i)
+		if err := save(key+"-request", req); err != nil {
+			return err
+		}
+		resp, err := c.WorkflowService().GetWorkflowExecutionHistory(ctx, req)
+		if err != nil || !resp.GetArchived() || len(resp.GetHistory().GetEvents()) == 0 {
+			return fmt.Errorf("missing archived events %s: %v", key, err)
+		}
+		if err := save(key, resp); err != nil {
+			return err
+		}
+		if i == 1 {
+			if len(resp.NextPageToken) == 0 {
+				return fmt.Errorf("no archived history continuation for %s", id)
+			}
+			first[id] = resp.History
+			if err := os.WriteFile(path, resp.NextPageToken, 0600); err != nil {
+				return err
+			}
+		}
+		lengths = append(lengths, len(resp.History.Events))
+		full.Events = append(full.Events, resp.History.Events...)
+		if len(resp.NextPageToken) == 0 {
+			if !proto.Equal(live, full) {
+				return fmt.Errorf("archive history join mismatch for %s", id)
+			}
+			fmt.Printf("archive events %s start=%d pages=%v terminal=true equal=%d\n", id, start, lengths, len(full.Events))
+			return nil
+		}
+		seen[string(req.NextPageToken)] = true
+		if seen[string(resp.NextPageToken)] {
+			return fmt.Errorf("repeated token for %s", id)
+		}
+		req.NextPageToken = resp.NextPageToken
+	}
+	return fmt.Errorf("archive history page bound for %s", id)
 }

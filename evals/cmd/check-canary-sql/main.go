@@ -291,6 +291,9 @@ func validateClosed(l *ledger, s *snapshot, pointers int, queue func(run) string
 	for _, c := range s.Current {
 		r, ok := l.Runs[c.ID]
 		terminal := r.Status == enum.WORKFLOW_EXECUTION_STATUS_COMPLETED || (allowCanceled && r.Status == enum.WORKFLOW_EXECUTION_STATUS_CANCELED)
+		if os.Getenv("CANARY_POLICY_HISTORY") == "true" && (r.Workflow == "policy-default" || r.Workflow == "policy-terminate") {
+			terminal = r.Status == enum.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		}
 		if !ok || seen[c.Workflow] || c.Workflow != r.Workflow || c.Shard != shards[c.ID] || c.State != int32(server.WORKFLOW_EXECUTION_STATE_COMPLETED) || !terminal || c.Status != int32(r.Status) {
 			return fmt.Errorf("current %s", c.ID)
 		}
@@ -311,7 +314,10 @@ func runCheck() error {
 	if (len(os.Args) != 2 && len(os.Args) != 4) || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
 	}
-	if len(os.Args) == 2 && os.Getenv("CANARY_SIGNAL_CHAIN") == "true" {
+	if len(os.Args) == 2 && (os.Getenv("CANARY_CHILD_CANCEL") == "true" || os.Getenv("CANARY_CHILD_HISTORY") == "true" || os.Getenv("CANARY_POLICY_HISTORY") == "true") {
+		return checkChildCancel(os.Args[1])
+	}
+	if len(os.Args) == 2 && (os.Getenv("CANARY_SIGNAL_CHAIN") == "true" || os.Getenv("CANARY_SIGNAL_HISTORY") == "true") {
 		return checkSignalChain(os.Args[1])
 	}
 	if len(os.Args) == 2 && (os.Getenv("CANARY_TIMER_TIMEOUT") == "true" || os.Getenv("CANARY_TIMER_HANDOFF") == "true") {

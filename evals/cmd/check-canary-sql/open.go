@@ -39,12 +39,28 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	var state persistence.WorkflowExecutionState
 	const running = enum.WORKFLOW_EXECUTION_STATUS_RUNNING
 	kind, queue := "Root", "sdk-canary"
+	signals := os.Getenv("CANARY_SIGNAL_HISTORY") == "true"
 	if workflow == "reset-signals" {
 		kind = "ResetSignals"
+	} else if signals {
+		kind, queue = "SignalHandoffParent", "sdk-signals"
+		if workflow == "signal-child" {
+			kind = "SignalChild"
+		}
 	} else if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		kind = "TimerHandoff"
 	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		kind, queue = "LocalDecision", "sdk-local"
+	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+		kind, queue = "CancelTarget", "sdk-cancel"
+		if workflow == "cancel-parent" {
+			kind = "CancelHandoffParent"
+		}
+	} else if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		kind, queue = "CancelTarget", "sdk-policy"
+		if workflow == "policy-parent" {
+			kind = "ClosePolicyParent"
+		}
 	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
 		proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
@@ -74,10 +90,30 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	if len(stored.Events) < 4 || !proto.Equal(&stored, sdk) {
 		return p, fmt.Errorf("open history")
 	}
+	started := 0
+	var received []string
+	family := kind == "CancelHandoffParent" || kind == "ClosePolicyParent"
 	for i, event := range stored.Events {
-		if event.EventId != int64(i+1) || (kind != "ResetSignals" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
+		if signals && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			received = append(received, event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName())
+		} else if family && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "started" {
+				return p, fmt.Errorf("unexpected child readiness signal")
+			}
+			started++
+		} else if kind != "ResetSignals" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
 			return p, fmt.Errorf("open sequence")
 		}
+		if event.EventId != int64(i+1) {
+			return p, fmt.Errorf("open sequence")
+		}
+	}
+	if signals && ((workflow == "signal-parent" && !reflect.DeepEqual(received, []string{"begin", "from-activity"})) ||
+		(workflow == "signal-child" && len(received) != 0)) {
+		return p, fmt.Errorf("premature or missing signals %v", received)
+	}
+	if family && started != 4 {
+		return p, fmt.Errorf("ready children=%d", started)
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(&stored)
 	if err != nil {
@@ -91,10 +127,16 @@ func checkOpen(dir, workflow, stage string) error {
 	valid := workflow == "canary-01" || workflow == "canary-02"
 	if reset {
 		valid = workflow == "reset-signals"
+	} else if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {
+		valid = workflow == "signal-parent" || workflow == "signal-child"
 	} else if os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		valid = workflow == "timer-timeout" && (filepath.Base(filepath.Dir(dir)) == "gggg" || filepath.Base(filepath.Dir(dir)) == "grgg")
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		valid = workflow == "local-42"
+	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+		valid = workflow == "cancel-parent" || workflow == "cancel-control" || workflow == "cancel-context" || workflow == "cancel-external" || workflow == "cancel-activity"
+	} else if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		valid = workflow == "policy-parent" || workflow == "policy-default" || workflow == "policy-terminate" || workflow == "policy-cancel" || workflow == "policy-abandon"
 	}
 	second := "after"
 	if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
@@ -168,6 +210,11 @@ AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 		if workflow == "timer-timeout" {
 			timers, err = readTimers(ctx, tx, s.Namespace, id)
 			if err != nil {
+				return err
+			}
+		}
+		if workflow == "policy-parent" && os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+			if err := verifyPolicyRows(ctx, tx, s.Namespace, id, &sdk); err != nil {
 				return err
 			}
 		}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"time"
 
@@ -26,17 +27,33 @@ type echoPacket struct {
 	Tags   map[string]string
 }
 
-type signalSender struct{ c client.Client }
+type signalSender struct {
+	c      client.Client
+	resume chan struct{}
+}
 
 func (s *signalSender) NotifyParent(ctx context.Context, packet echoPacket) (echoPacket, error) {
 	info := activity.GetInfo(ctx)
 	if info.Attempt != 1 {
 		return echoPacket{}, fmt.Errorf("unexpected attempt %d", info.Attempt)
 	}
-	return packet, s.c.SignalWorkflow(ctx, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, "from-activity", packet)
+	if err := s.c.SignalWorkflow(ctx, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, "from-activity", packet); err != nil {
+		return echoPacket{}, err
+	}
+	if s.resume != nil {
+		select {
+		case <-ctx.Done():
+			return echoPacket{}, ctx.Err()
+		case <-s.resume:
+		}
+	}
+	return packet, nil
 }
 
 func SignalChild(ctx workflow.Context) (echoPacket, error) {
+	if err := workflow.SetQueryHandler(ctx, "phase", func() (string, error) { return "waiting-for-parent", nil }); err != nil {
+		return echoPacket{}, err
+	}
 	var packet echoPacket
 	workflow.GetSignalChannel(ctx, "to-child").Receive(ctx, &packet)
 	parent := workflow.GetInfo(ctx).ParentWorkflowExecution
@@ -45,22 +62,49 @@ func SignalChild(ctx workflow.Context) (echoPacket, error) {
 }
 
 func SignalParent(ctx workflow.Context, packet echoPacket) (echoPacket, error) {
+	return signalParent(ctx, packet, false)
+}
+
+func SignalHandoffParent(ctx workflow.Context, packet echoPacket) (echoPacket, error) {
+	return signalParent(ctx, packet, true)
+}
+
+func signalParent(ctx workflow.Context, packet echoPacket, handoff bool) (echoPacket, error) {
 	state := "ready"
 	if err := workflow.SetQueryHandler(ctx, "phase", func() (string, error) { return state, nil }); err != nil {
 		return echoPacket{}, err
 	}
 	var gate bool
 	workflow.GetSignalChannel(ctx, "begin").Receive(ctx, &gate)
-	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	timeout := 15 * time.Second
+	if handoff {
+		timeout = 90 * time.Second
+	}
+	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: timeout, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
 	var echo, incoming, returned, result echoPacket
-	if err := workflow.ExecuteActivity(act, "NotifyParent", packet).Get(ctx, &echo); err != nil {
-		return echoPacket{}, err
+	future := workflow.ExecuteActivity(act, "NotifyParent", packet)
+	if !handoff {
+		if err := future.Get(ctx, &echo); err != nil {
+			return echoPacket{}, err
+		}
 	}
 	workflow.GetSignalChannel(ctx, "from-activity").Receive(ctx, &incoming)
-	if !reflect.DeepEqual(packet, echo) || !reflect.DeepEqual(packet, incoming) {
+	if !reflect.DeepEqual(packet, incoming) {
 		return echoPacket{}, fmt.Errorf("activity echo mismatch")
 	}
 	child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: "signal-child"}), SignalChild)
+	if handoff {
+		if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+			return echoPacket{}, err
+		}
+		state = "child-started"
+		if err := future.Get(ctx, &echo); err != nil {
+			return echoPacket{}, err
+		}
+	}
+	if !reflect.DeepEqual(packet, echo) {
+		return echoPacket{}, fmt.Errorf("activity result mismatch")
+	}
 	if err := child.SignalChildWorkflow(ctx, "to-child", incoming).Get(ctx, nil); err != nil {
 		return echoPacket{}, err
 	}
@@ -152,14 +196,20 @@ func signalChain(ctx context.Context, c client.Client, ns, dir string) error {
 	label := "café"
 	packet := echoPacket{9007199254740993, -2.75, &label, nil, []string{"one", "", "三"}, map[string]string{"region": "east", "empty": ""}}
 	w := worker.New(c, "sdk-signals", worker.Options{})
-	w.RegisterWorkflow(SignalParent)
+	parentFn := SignalParent
+	sender := &signalSender{c: c}
+	if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {
+		parentFn = SignalHandoffParent
+		sender.resume = make(chan struct{})
+	}
+	w.RegisterWorkflow(parentFn)
 	w.RegisterWorkflow(SignalChild)
-	w.RegisterActivity(&signalSender{c})
+	w.RegisterActivity(sender)
 	if err := w.Start(); err != nil {
 		return err
 	}
 	defer w.Stop()
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "sdk-signals", WorkflowExecutionTimeout: 100 * time.Second}, SignalParent, packet)
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "sdk-signals", WorkflowExecutionTimeout: 100 * time.Second}, parentFn, packet)
 	if err != nil {
 		return err
 	}
@@ -182,6 +232,12 @@ func signalChain(ctx context.Context, c client.Client, ns, dir string) error {
 		}
 		if err := c.SignalWorkflow(ctx, id, rid, []string{"begin", "finish"}[i], true); err != nil {
 			return err
+		}
+		if i == 0 && sender.resume != nil {
+			if err := signalCheckpoint(ctx, c, ns, dir, rid); err != nil {
+				return err
+			}
+			close(sender.resume)
 		}
 	}
 	var result echoPacket
@@ -212,7 +268,7 @@ func signalChain(ctx context.Context, c client.Client, ns, dir string) error {
 		return err
 	}
 	replayer := worker.NewWorkflowReplayer()
-	replayer.RegisterWorkflow(SignalParent)
+	replayer.RegisterWorkflow(parentFn)
 	replayer.RegisterWorkflow(SignalChild)
 	for _, h := range []*history.History{parent, child} {
 		if err := replayer.ReplayWorkflowHistory(nil, h); err != nil {
