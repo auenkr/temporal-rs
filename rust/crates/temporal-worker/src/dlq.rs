@@ -42,6 +42,7 @@ pub const DEFAULT_MERGE_BATCH_SIZE: i64 = 100;
 const DELETE_TASKS: &str = "dlq-delete-tasks-activity";
 const READ_TASKS: &str = "dlq-read-tasks-activity";
 const RE_ENQUEUE_TASKS: &str = "dlq-re-enqueue-tasks-activity";
+pub(crate) const ACTIVITY_NAMES: [&str; 3] = [DELETE_TASKS, READ_TASKS, RE_ENQUEUE_TASKS];
 
 const INVALID_WORKFLOW_TYPE: &str = "dlq-error-type-invalid-workflow-type";
 const INVALID_REQUEST: &str = "dlq-error-type-invalid-request";

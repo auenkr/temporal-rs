@@ -31,6 +31,7 @@ mod deletion;
 mod isolation;
 pub mod migration;
 mod parent_registration;
+mod queue_registration;
 mod scanners;
 pub use deletion::{
     ReclaimVisibility, register_cache_refresh_interval, register_namespace_lookup,
@@ -360,6 +361,7 @@ impl NamespaceRuntime for Global {
             let parent_enabled = enabled.get();
             let queues = self.queues(parent_enabled);
             parent_registration::validate(&queues, parent_enabled)?;
+            queue_registration::validate(&queues, self.migration.as_ref())?;
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();

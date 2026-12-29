@@ -14,6 +14,85 @@ use temporal_workflow::{ActivityContext, Error};
 struct Offline;
 
 #[tokio::test]
+async fn global_queue_manifest_and_negative_controls() {
+    let name = "evals-migration-manifest";
+    let global = isolated(name)
+        .with_migration(Arc::new(Offline), Arc::new(Offline))
+        .unwrap();
+    let validate = |queues: &[(&str, Registry)]| {
+        queue_registration::validate(queues, global.migration.as_ref())
+    };
+    let queues = global.queues(false);
+    validate(&queues).unwrap();
+    validate(&global.queues(true)).unwrap();
+    let mut rows = vec![];
+    for (queue, registry) in &queues {
+        rows.extend(
+            registry
+                .workflow_names()
+                .map(|n| format!("{queue} workflow {n}")),
+        );
+        rows.extend(
+            registry
+                .activity_names()
+                .map(|n| format!("{queue} activity {n}")),
+        );
+    }
+    rows.sort();
+    assert_eq!(rows.len(), 72);
+    if let Some(dir) = std::env::var_os("REGISTRATION_RESULTS") {
+        std::fs::write(
+            std::path::PathBuf::from(dir).join("rust.txt"),
+            rows.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+    for i in 0..queues.len() {
+        let mut changed = queues.clone();
+        changed.remove(i);
+        assert!(validate(&changed).is_err());
+        let mut changed = queues.clone();
+        changed.push(queues[i].clone());
+        assert!(validate(&changed).is_err());
+        let mut changed = queues.clone();
+        changed[i].1 = Registry::new();
+        assert!(validate(&changed).is_err());
+    }
+    let mut changed = queues.clone();
+    changed.push(("alias", queues[1].1.clone()));
+    assert!(validate(&changed).is_err());
+    let mut changed = queues.clone();
+    changed[0]
+        .1
+        .activity(dlq::WORKFLOW_TYPE, |_, _| async { Ok(None) });
+    assert!(validate(&changed).is_err());
+    let bare = isolated(name).queues(false);
+    queue_registration::validate(&bare, None).unwrap();
+    assert!(queue_registration::validate(&queues, None).is_err());
+    for reads in [
+        migration::Reads::Counts,
+        migration::Reads::Lists,
+        migration::Reads::CountsAndLists,
+    ] {
+        let reader = isolated(name)
+            .with_migration_reads(Arc::new(Offline), reads)
+            .unwrap();
+        let mut limited = reader.queues(true);
+        let check =
+            |q: &[(&str, Registry)]| queue_registration::validate(q, reader.migration.as_ref());
+        check(&limited).unwrap();
+        assert!(check(&queues).is_err());
+        limited[0].1 = bare[0].1.clone();
+        assert!(check(&limited).is_err());
+        let mut limited = reader.queues(false);
+        limited[0]
+            .1
+            .activity("ShardedReplicateBatch", |_, _| async { Ok(None) });
+        assert!(check(&limited).is_err());
+    }
+}
+
+#[tokio::test]
 async fn per_host_placement_preserves_parent_registration_and_migration_queues() {
     let name = "evals-migration-hosts";
     for address in ["127.0.0.1:7239", "127.0.0.1:7249"] {
