@@ -72,7 +72,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      FRONTEND_IMPL: ${{ inputs.scenario == 'nexus_inbound' && inputs.rust_inbound_frontend && 'rust' || 'go' }}
+      FRONTEND_IMPL: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.rust_inbound_frontend && 'rust' || 'go' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
       DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp') && 'config/history-eager.yaml' || (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
@@ -108,7 +108,7 @@ jobs:
                 InitialInterval: 30s
                 MaxInterval: 30s
           EOF
-      - name: Send callbacks through the disposable Go Frontend
+      - name: Send callbacks through the disposable Frontend
         if: inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor'
         run: |
           test "$DYNAMIC_CONFIG" = config/matrix.yaml

@@ -1,0 +1,60 @@
+name: Successor History HTTPS and Rust Frontend HTTP callback comparison
+on:
+  workflow_dispatch:
+    inputs:
+      verify_archive:
+        description: Also verify the original Go Frontend archive while retained
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  candidate:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_tls_successor
+      rust_inbound_frontend: true
+  compare:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERIFY_ARCHIVE: ${{ inputs.verify_archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare TLS deliveries, certificate controls and callback outcomes
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          compare() {
+            local file=$1 frontend=$2
+            for side in go rust; do
+              unzip -p "$file" "$side.json" | jq -e --arg f "$frontend" --arg h "$side" '
+                .status == "passed" and [.scenarios[].name] == ["nexus_tls_successor"] and
+                .services.frontend.impl == $f and .services.history.impl == $h and
+                .services.worker.impl == "go" and .services.matching.impl == "go"'
+              unzip -p "$file" "$side.trace" | grep -E '^Nexus (TLS control|successor HTTPS|HTTPS) ' > "$side.markers"
+            done
+            test "$(wc -l < go.markers)" = 11
+            test "$(wc -l < rust.markers)" = 33
+            cat go.markers rust.markers > "$frontend.observed"
+            diff -u evals/nexus/successor-go.txt "$frontend.observed"
+            echo "$frontend Frontend matched 24 callbacks, 16 TLS controls and 4 inherited cancellations"
+          }
+          if [[ $VERIFY_ARCHIVE == true ]]; then
+            gh api "$api/artifacts/18165969226" | jq -e '
+              .workflow_run.id == 52573126785 and .workflow_run.head_sha == "a8f8b3c07393823aa02f3556f7f4c9cff79711eb" and
+              .name == "nexus_tls_successor" and .expired == false'
+            gh api "$api/artifacts/18165969226/zip" > baseline.zip
+            echo '1a80d8758e3243b0ec02f003a8aca7f753f90e8c6edb275a212c50e38e203697  baseline.zip' | sha256sum --check
+            compare baseline.zip go
+          fi
+          candidate=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "nexus_tls_successor" and .expired == false)] | if length == 1 then .[0].id else error("expected one candidate") end')
+          gh api "$api/artifacts/$candidate/zip" > candidate.zip
+          compare candidate.zip rust
