@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueue "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -27,7 +28,12 @@ func TestGlobalWorkerLease(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
 	require.Equal(t, "temporal_lease", os.Getenv("DBNAME"))
-	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
+	turnover := os.Getenv("GLOBAL_TURNOVER") == "true"
+	timeout := 7 * time.Minute
+	if turnover {
+		timeout = 23 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	owner := os.Getenv("WORKER_IMPL")
 	require.Contains(t, []string{"go", "rust"}, owner)
@@ -105,8 +111,17 @@ func TestGlobalWorkerLease(t *testing.T) {
 	if !overlay && (owner == "rust" || replacement == "rust") {
 		require.NoError(t, register(ctx))
 	}
-	sample := observeGroup(t, ctx, svc, servers, ns, nil)
+	crashes, renewals := 0, 1
 	if replacement == "go" || replacement == "rust" {
+		crashes = 1
+	}
+	if turnover {
+		require.Equal(t, 1, crashes)
+		crashes, renewals = 3, 2
+	}
+	var retired []groupSample
+	sample := observeGroup(t, ctx, svc, servers, ns, retired, renewals)
+	for generation := 1; generation <= crashes; generation++ {
 		old := sample
 		old.crash = time.Now()
 		require.NoError(t, servers.CrashService("worker"))
@@ -120,6 +135,7 @@ func TestGlobalWorkerLease(t *testing.T) {
 			require.True(t, proto.Equal(hb, detail.GetWorkerInfo().GetWorkerHeartbeat()))
 		}
 		t.Logf("SIGKILL %s pid=%d ns=%s preserved three Running snapshots deadline=%v overlay=%t", owner, oldPID, ns, old.state.due, overlay)
+		retired = append(retired, old)
 		impl["worker"] = replacement
 		require.NoError(t, servers.StartService(ctx, "worker"))
 		initial["worker"] = servers.PIDs()["worker"]
@@ -127,11 +143,17 @@ func TestGlobalWorkerLease(t *testing.T) {
 		require.Equal(t, initial, servers.PIDs())
 		verify("worker", replacement)
 		ns = namespace(replacement)
-		sample = observeGroup(t, ctx, svc, servers, ns, &old)
-		require.Equal(t, ns == old.ns, old.id == sample.id)
-		require.Equal(t, lease{run: old.state.run}, readLease(t, ctx, old.id, old.group))
+		sample = observeGroup(t, ctx, svc, servers, ns, retired, renewals)
+		for _, previous := range retired {
+			require.Equal(t, ns == previous.ns, previous.id == sample.id)
+			require.Equal(t, lease{run: previous.state.run}, readLease(t, ctx, previous.id, previous.group))
+			if turnover {
+				checkRetiredGroup(t, ctx, svc, previous, false)
+			}
+		}
 		require.Equal(t, sample.state, readLease(t, ctx, sample.id, sample.group))
 		t.Logf("replacement %s ns=%s retained renewed run=%s after crashed run=%s expired", replacement, ns, sample.state.run, old.state.run)
+		owner, replacement = replacement, owner
 	}
 	first, state, namespaceID, group := sample.beats, sample.state, sample.id, sample.group
 	stopping := time.Now()
@@ -154,8 +176,21 @@ func TestGlobalWorkerLease(t *testing.T) {
 		require.False(t, last.HeartbeatTime.AsTime().Before(stopping))
 		require.False(t, last.HeartbeatTime.AsTime().After(stopped))
 		require.True(t, proto.Equal(prior.StartTime, last.StartTime))
+		first[queue] = last
 	}
 	awaitGroupExpiry(t, ctx, sample)
+	if turnover {
+		checkRetiredGroup(t, ctx, svc, sample, false)
+		// Pinned Go evicts five-minute registry entries on a one-minute sweep.
+		// Wait once for the youngest snapshot, then check every generation.
+		time.Sleep(time.Until(stopped.Add(6*time.Minute + 5*time.Second)))
+		for _, previous := range append(retired, sample) {
+			checkRetiredGroup(t, ctx, svc, previous, true)
+			require.Equal(t, lease{run: previous.state.run}, readLease(t, ctx, previous.id, previous.group))
+		}
+		require.Equal(t, initial, servers.PIDs())
+		t.Logf("turnover complete generations=%d renewals=%d snapshots=%d", len(retired)+1, (len(retired)+1)*renewals, (len(retired)+1)*len(first))
+	}
 	require.Equal(t, initial, servers.PIDs())
 	t.Logf("expired in place after shutdown run=%s", state.run)
 	t.Logf("verified global group=%s queues=%d", group, len(first))
@@ -168,8 +203,43 @@ type groupSample struct {
 	crash         time.Time
 }
 
-func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClient, servers *cluster.Cluster, ns string, old *groupSample) groupSample {
+func checkRetiredGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClient, previous groupSample, evicted bool) {
 	t.Helper()
+	list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: previous.ns, IncludeSystemWorkers: true, PageSize: 100})
+	require.NoError(t, err)
+	require.Empty(t, list.GetNextPageToken())
+	seen := map[string]bool{}
+	for _, item := range list.GetWorkersInfo() {
+		hb := item.GetWorkerHeartbeat()
+		prior := previous.beats[hb.GetTaskQueue()]
+		if prior == nil || hb.GetWorkerInstanceKey() != prior.WorkerInstanceKey {
+			continue
+		}
+		require.False(t, evicted)
+		require.False(t, seen[hb.TaskQueue])
+		require.True(t, proto.Equal(prior, hb))
+		seen[hb.TaskQueue] = true
+	}
+	for queue, hb := range previous.beats {
+		detail, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: previous.ns, WorkerInstanceKey: hb.WorkerInstanceKey})
+		if evicted || !seen[queue] {
+			require.GreaterOrEqual(t, time.Since(hb.HeartbeatTime.AsTime()), 5*time.Minute)
+			var missing *serviceerror.NotFound
+			require.ErrorAs(t, err, &missing)
+			continue
+		}
+		require.NoError(t, err)
+		require.True(t, proto.Equal(hb, detail.GetWorkerInfo().GetWorkerHeartbeat()))
+	}
+	t.Logf("registry group=%s retained=%d final=%t", previous.group, len(seen), evicted)
+}
+
+func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClient, servers *cluster.Cluster, ns string, retired []groupSample, renewals int) groupSample {
+	t.Helper()
+	var old *groupSample
+	if len(retired) > 0 {
+		old = &retired[len(retired)-1]
+	}
 	initial := servers.PIDs()
 	var namespaceID string
 	require.Eventually(t, func() bool {
@@ -205,21 +275,39 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 	group := ""
 	var original lease
 	expired := old == nil
+	completed := 0
 	deadline := time.Now().Add(145 * time.Second)
 	for time.Now().Before(deadline) {
 		list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
 		require.NoError(t, err)
+		require.Empty(t, list.GetNextPageToken())
+		live := map[string]bool{}
 		for _, item := range list.GetWorkersInfo() {
 			hb := item.GetWorkerHeartbeat()
 			queue := hb.GetTaskQueue()
 			if _, ok := queues[queue]; !ok {
 				continue
 			}
-			if old != nil && hb.GetHostInfo().GetProcessId() == old.beats[queue].HostInfo.ProcessId {
-				require.True(t, proto.Equal(old.beats[queue], hb))
+			cached := false
+			for _, prior := range retired {
+				if hb.GetHostInfo().GetProcessId() == prior.beats[queue].HostInfo.ProcessId {
+					require.Equal(t, prior.ns, ns)
+					require.True(t, proto.Equal(prior.beats[queue], hb))
+					cached = true
+					break
+				}
+			}
+			if cached {
 				continue
 			}
+			require.Equal(t, fmt.Sprint(initial["worker"]), hb.GetHostInfo().GetProcessId())
+			require.False(t, live[queue], "duplicate live queue %s", queue)
+			live[queue] = true
 			prev := first[queue]
+			if prev != nil {
+				require.Equal(t, prev.WorkerInstanceKey, hb.WorkerInstanceKey)
+				require.Equal(t, prev.WorkerIdentity, hb.WorkerIdentity)
+			}
 			if renewed[queue] || prev != nil && proto.Equal(prev.HeartbeatTime, hb.HeartbeatTime) {
 				continue
 			}
@@ -236,7 +324,6 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 				}
 			}
 			require.True(t, identities[queue][hb.WorkerIdentity])
-			require.Equal(t, fmt.Sprint(initial["worker"]), hb.GetHostInfo().GetProcessId())
 			require.Equal(t, enums.WORKER_STATUS_RUNNING, hb.Status)
 			require.NotEmpty(t, hb.WorkerInstanceKey)
 			require.NotNil(t, hb.HeartbeatTime)
@@ -286,14 +373,16 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 			require.WithinDuration(t, time.Now().Add(90*time.Second), original.due, 10*time.Second)
 			t.Logf("original %+v", original)
 			if old != nil {
-				require.NotEqual(t, old.group, group)
-				require.NotEqual(t, old.state.run, original.run)
 				require.True(t, time.Now().Before(old.state.due))
 				require.Equal(t, old.state, readLease(t, ctx, old.id, old.group))
-				for _, hb := range first {
-					require.False(t, hb.StartTime.AsTime().Before(old.crash))
-					for _, prior := range old.beats {
-						require.NotEqual(t, prior.WorkerInstanceKey, hb.WorkerInstanceKey)
+				for _, previous := range retired {
+					require.NotEqual(t, previous.group, group)
+					require.NotEqual(t, previous.state.run, original.run)
+					for _, hb := range first {
+						require.False(t, hb.StartTime.AsTime().Before(old.crash))
+						for _, prior := range previous.beats {
+							require.NotEqual(t, prior.WorkerInstanceKey, hb.WorkerInstanceKey)
+						}
 					}
 				}
 			}
@@ -305,22 +394,29 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 			expired = true
 		}
 		if len(renewed) == len(queues) {
-			break
+			time.Sleep(time.Second)
+			state := readLease(t, ctx, namespaceID, group)
+			require.Equal(t, original.run, state.run)
+			require.InDelta(t, 60, state.due.Sub(original.due).Seconds(), 5)
+			completed++
+			t.Logf("renewed tick=%d %+v", completed, state)
+			original = state
+			if completed == renewals {
+				break
+			}
+			clear(renewed)
+			deadline = time.Now().Add(75 * time.Second)
 		}
 		time.Sleep(time.Second)
 	}
 	require.Len(t, first, len(queues))
 	require.Len(t, renewed, len(queues))
 	require.Equal(t, initial, servers.PIDs())
-	time.Sleep(time.Second)
-	state := readLease(t, ctx, namespaceID, group)
-	require.Equal(t, original.run, state.run)
-	require.InDelta(t, 60, state.due.Sub(original.due).Seconds(), 5)
-	t.Logf("renewed %+v", state)
+	require.Equal(t, renewals, completed)
 	if !expired {
 		awaitGroupExpiry(t, ctx, *old)
 	}
-	return groupSample{ns: ns, id: namespaceID, group: group, state: state, beats: first}
+	return groupSample{ns: ns, id: namespaceID, group: group, state: original, beats: first}
 }
 
 func awaitGroupExpiry(t *testing.T, ctx context.Context, sample groupSample) {
