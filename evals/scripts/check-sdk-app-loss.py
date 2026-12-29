@@ -46,9 +46,13 @@ def verify(root, run, events, records):
 
 folder = Path(sys.argv[1])
 require(not os.path.samefile(os.environ['GO_SERVER'], os.environ['RUST_SERVER']), 'same server')
-require({p.name for p in folder.iterdir() if p.is_dir()} == {'gggg', 'rrrr'}, 'wrong arms')
+arms = ['gggg', 'rrrr']
+if os.getenv('CANARY_APP_MIXED') == 'true':
+    arms = [arm for arm in sdk['ARMS'] if arm.endswith('g')]
+    require(len(arms) == 8 and (folder / 'arms.txt').read_text().splitlines() == arms, 'wrong mixed plan')
+require({p.name for p in folder.iterdir() if p.is_dir()} == set(arms), 'wrong arms')
 seen, namespaces = set(), set()
-for arm in ('gggg', 'rrrr'):
+for arm in arms:
     data = sdk['read'](folder / arm)
     runs = sdk['validate'](data, arm)
     sdk['controls'](data, arm)
@@ -85,5 +89,6 @@ for arm in ('gggg', 'rrrr'):
                 raise ValueError('accepted ' + reason)
         print(arm, root, run, 'SIGKILL', records[root + '-1.json']['PID'],
               'StartToClose attempt=2', records[root + '-2.json']['PID'], 'controls=4')
-require(len(seen) == 18, 'wrong run count')
-print('6 SDK application worker recoveries, 18 closed runs, 52 rejection controls passed')
+require(len(seen) == 9 * len(arms), 'wrong run count')
+print(f'{3 * len(arms)} SDK application worker recoveries, {len(seen)} closed runs, '
+      f'{26 * len(arms)} rejection controls passed')

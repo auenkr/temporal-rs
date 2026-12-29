@@ -35,6 +35,16 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	if os.Getenv("CANARY_APP_LOSS") == "true" {
+		allowed := arm == "gggg" || arm == "rrrr"
+		if os.Getenv("CANARY_APP_MIXED") == "true" {
+			allowed = impl["worker"] == cluster.Go && os.Getenv("CANARY_APP_DEFAULTS") == "true"
+		}
+		if live != "" || !allowed || os.Getenv("CANARY_CRASH") == "true" ||
+			os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_LONG_HISTORY") == "true" || os.Getenv("CANARY_CURSOR") == "true" {
+			return fmt.Errorf("invalid static application loss configuration for %s", arm)
+		}
+	}
 	if live != "" {
 		if arm != "gggg" || impl[live] != cluster.Go {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
@@ -99,10 +109,6 @@ func run() error {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
-		if live != "" || (arm != "gggg" && arm != "rrrr") || os.Getenv("CANARY_CRASH") == "true" ||
-			os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_LONG_HISTORY") == "true" {
-			return fmt.Errorf("application loss requires a static homogeneous arm")
-		}
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
 		if os.Getenv("CANARY_APP_DEFAULTS") == "true" {
 			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
