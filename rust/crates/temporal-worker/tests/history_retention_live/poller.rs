@@ -129,7 +129,9 @@ pub(super) async fn run(admin: SeedOnly, namespace: String, target: String) {
         Property::fixed(false),
         &Handler::noop(),
     );
-    let persisted = env::var("SEEDED_UPDATE_NS").ok().map(|s| s.parse().unwrap());
+    let persisted = env::var("SEEDED_UPDATE_NS")
+        .ok()
+        .map(|s| s.parse().unwrap());
     let seeded = env::var("RETENTION_PERSISTED").as_deref() == Ok("1");
     assert_eq!(persisted.is_some(), seeded);
     let history = Arc::new(History {
