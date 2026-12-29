@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use temporal_common::{
@@ -21,8 +21,13 @@ use temporal_persistence::{
 };
 use temporal_proto::temporal::{
     api::common::v1::{Payloads, WorkflowExecution},
-    server::api::historyservice::v1::{
-        DescribeMutableStateRequest, history_service_server::HistoryService,
+    server::api::{
+        adminservice::v1::DeleteWorkflowExecutionRequest,
+        enums::v1::WorkflowExecutionState,
+        historyservice::v1::{
+            DescribeMutableStateRequest, DescribeMutableStateResponse,
+            history_service_server::HistoryService,
+        },
     },
 };
 use temporal_workflow::{ActivityContext, Error, Registry, value};
@@ -91,6 +96,23 @@ impl Branches for PersistentBranches {
         workflow: &str,
         run: &str,
     ) -> Result<(), ServiceError> {
+        self.describe_state(namespace, workflow, run).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
+        Ok(self.executions.delete_history_branch(&request).await?)
+    }
+}
+
+impl PersistentBranches {
+    /// Read the same database state for inventory and read-only retention assessment.
+    pub async fn describe_state(
+        &self,
+        namespace: &str,
+        workflow: &str,
+        run: &str,
+    ) -> Result<DescribeMutableStateResponse, ServiceError> {
         let mut request = tonic::Request::new(DescribeMutableStateRequest {
             namespace_id: namespace.to_owned(),
             execution: Some(WorkflowExecution {
@@ -101,13 +123,61 @@ impl Branches for PersistentBranches {
             ..Default::default()
         });
         temporal_common::headers::propagate_current(request.metadata_mut());
-        self.history.describe_mutable_state(request).await?;
-        Ok(())
+        Ok(self
+            .history
+            .describe_mutable_state(request)
+            .await?
+            .into_inner())
     }
+}
 
-    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
-        Ok(self.executions.delete_history_branch(&request).await?)
+/// Preview the Admin request Go's history scavenger would issue. This never
+/// invokes Admin or deletes a branch. A missing namespace at this stage is
+/// distinct from a missing execution during DescribeMutableState.
+pub fn retention_proposal(
+    response: &DescribeMutableStateResponse,
+    now: DateTime<Utc>,
+    buffer: TimeDelta,
+    lookup: impl FnOnce(&str) -> Result<(String, TimeDelta), ServiceError>,
+) -> Result<Option<DeleteWorkflowExecutionRequest>, ServiceError> {
+    let Some(state) = response.database_mutable_state.as_ref() else {
+        return Ok(None);
+    };
+    let Some(execution) = state.execution_state.as_ref() else {
+        return Ok(None);
+    };
+    if execution.state() != WorkflowExecutionState::Completed {
+        return Ok(None);
     }
+    let info = state
+        .execution_info
+        .as_ref()
+        .ok_or_else(|| ServiceError::internal("completed execution missing execution info"))?;
+    let (namespace, retention) = match lookup(&info.namespace_id) {
+        Ok(value) => value,
+        Err(err) if matches!(err.kind(), ErrorKind::NamespaceNotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let limit = retention
+        .checked_add(&buffer)
+        .ok_or_else(|| ServiceError::invalid_argument("retention plus buffer overflow"))?;
+    // timestamp.TimeValue(nil) in Go returns the zero time (year one).
+    let updated = info.last_update_time.as_ref().map_or(
+        DateTime::<Utc>::from_timestamp(-62_135_596_800, 0).expect("Go zero time"),
+        |time| from_proto_timestamp(Some(time)),
+    );
+    if now - updated <= limit {
+        return Ok(None);
+    }
+    Ok(Some(DeleteWorkflowExecutionRequest {
+        namespace,
+        execution: Some(WorkflowExecution {
+            workflow_id: info.workflow_id.clone(),
+            run_id: execution.run_id.clone(),
+        }),
+        archetype: "workflow.workflow".to_owned(),
+        ..Default::default()
+    }))
 }
 
 #[derive(Default, Serialize, Deserialize)]
