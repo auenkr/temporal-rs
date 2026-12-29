@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+mod parent_registration;
 #[cfg(test)]
 mod isolation;
 pub mod migration;
@@ -321,6 +322,9 @@ impl NamespaceRuntime for Global {
         let signal = wake.clone();
         let (_, _subscription) = enabled.subscribe((), move |_| signal.notify_one());
         while !stop.is_cancelled() {
+            let parent_enabled = enabled.get();
+            let queues = self.queues(parent_enabled);
+            parent_registration::validate(&queues, parent_enabled)?;
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();
@@ -350,7 +354,6 @@ impl NamespaceRuntime for Global {
                 })
             });
             let mut tasks = JoinSet::new();
-            let queues = self.queues(enabled.get());
             let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
             for (queue, registry) in queues {
                 let mut options = self.options(queue, &plan.options.identity);
