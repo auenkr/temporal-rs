@@ -1,29 +1,51 @@
 //! Isolated controller client for disposable deployment tests only.
 use super::*;
 use crate::deployment::*;
-use serde_json::{Value as Json,json};
+use serde_json::{Value as Json, json};
 use temporal_proto::temporal::{
-    api::{compute::v1::{ComputeConfigSummary,ComputeConfigScalingGroupSummary},update::v1::outcome::Value},
-    server::api::{deployment::v1::{UpdateWorkerControllerInstanceInput,DeleteWorkerControllerInstanceInput},
-        historyservice::v1::{history_service_server::HistoryService,execute_multi_operation_response::response::Response}},
+    api::{
+        compute::v1::{ComputeConfigScalingGroupSummary, ComputeConfigSummary},
+        update::v1::outcome::Value,
+    },
+    server::api::{
+        deployment::v1::{
+            DeleteWorkerControllerInstanceInput, UpdateWorkerControllerInstanceInput,
+        },
+        historyservice::v1::{
+            execute_multi_operation_response::response::Response,
+            history_service_server::HistoryService,
+        },
+    },
 };
-use temporal_worker_versioning::{version as versions,WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX};
+use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version as versions};
 
-const UPDATE:&str="UpdateWorkerControllerInstanceFromDeployment";
-const DELETE:&str="DeleteWorkerControllerInstanceFromDeployment";
+const UPDATE: &str = "UpdateWorkerControllerInstanceFromDeployment";
+const DELETE: &str = "DeleteWorkerControllerInstanceFromDeployment";
 
-fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"errInvalidComputeConfig",true)}
+fn invalid(e: impl ToString) -> Error {
+    Error::application(e.to_string(), "errInvalidComputeConfig", true)
+}
 
 /// Bind only the provisioning parent and its three activities. No server selector uses this.
-pub fn register_test_provisioning(registry:&mut Registry,history:Arc<dyn HistoryService>,namespace:String,ns_id:String)->Result<(),String>{
-    if !namespace.strip_prefix("evals-deployment-").is_some_and(|suffix|uuid::Uuid::parse_str(suffix).is_ok()) ||
-        uuid::Uuid::parse_str(&ns_id).is_err(){return Err("expected disposable deployment namespace".into())}
-    register_provisioning_parent(registry,||2);
-    creation::register_version_start(registry,history.clone(),ns_id.clone(),1000);
-    for action in [UPDATE,DELETE] {
-        let history=history.clone();
-        let namespace=namespace.clone();
-        let ns_id=ns_id.clone();
+pub fn register_test_provisioning(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    if !namespace
+        .strip_prefix("evals-deployment-")
+        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        || uuid::Uuid::parse_str(&ns_id).is_err()
+    {
+        return Err("expected disposable deployment namespace".into());
+    }
+    register_provisioning_parent(registry, || 2);
+    creation::register_version_start(registry, history.clone(), ns_id.clone(), 1000);
+    for action in [UPDATE, DELETE] {
+        let history = history.clone();
+        let namespace = namespace.clone();
+        let ns_id = ns_id.clone();
         registry.activity(action,move|ctx,input|{
             let history=history.clone();
             let namespace=namespace.clone();
@@ -91,36 +113,82 @@ pub fn register_test_provisioning(registry:&mut Registry,history:Arc<dyn History
     Ok(())
 }
 
-fn update_args(req:&UpdateWorkerControllerInstanceInput)->Result<Json,Error>{
-    if !req.remove_scaling_groups.is_empty()||req.upsert_scaling_groups.is_empty(){return Err(invalid("expected initial scaling groups"))}
-    let mut groups=BTreeMap::new();
-    for (name,update) in &req.upsert_scaling_groups{
-        let g=update.scaling_group.as_ref().ok_or_else(||invalid("missing group"))?;
-        let provider=g.provider.as_ref().ok_or_else(||invalid("missing provider"))?;
-        let scaler=g.scaler.as_ref().ok_or_else(||invalid("missing scaler"))?;
-        if update.update_mask.is_some()||provider.r#type!="test-invoke"||!provider.nexus_endpoint.is_empty()||scaler.r#type!="no-sync"||scaler.details.is_some(){return Err(invalid("expected local test provider and no-sync scaler"))}
-        let mut compute=json!({"provider_type":provider.r#type});
-        if let Some(details)=&provider.details {
-            compute["config"]=serde_json::from_slice(&temporal_persistence::serialization::json::encode(details).map_err(invalid)?).map_err(invalid)?;
+fn update_args(req: &UpdateWorkerControllerInstanceInput) -> Result<Json, Error> {
+    if !req.remove_scaling_groups.is_empty() || req.upsert_scaling_groups.is_empty() {
+        return Err(invalid("expected initial scaling groups"));
+    }
+    let mut groups = BTreeMap::new();
+    for (name, update) in &req.upsert_scaling_groups {
+        let g = update
+            .scaling_group
+            .as_ref()
+            .ok_or_else(|| invalid("missing group"))?;
+        let provider = g
+            .provider
+            .as_ref()
+            .ok_or_else(|| invalid("missing provider"))?;
+        let scaler = g.scaler.as_ref().ok_or_else(|| invalid("missing scaler"))?;
+        if update.update_mask.is_some()
+            || provider.r#type != "test-invoke"
+            || !provider.nexus_endpoint.is_empty()
+            || scaler.r#type != "no-sync"
+            || scaler.details.is_some()
+        {
+            return Err(invalid("expected local test provider and no-sync scaler"));
         }
-        let mut spec=json!({"task_types":g.task_queue_types,"compute":compute,"scaling":{"scaling_algorithm":scaler.r#type}});
-        if !g.region_ids.is_empty(){spec["region_ids"]=json!(g.region_ids);}
-        groups.insert(name,json!({"spec":spec,"update_mask":null}));
+        let mut compute = json!({"provider_type":provider.r#type});
+        if let Some(details) = &provider.details {
+            compute["config"] = serde_json::from_slice(
+                &temporal_persistence::serialization::json::encode(details).map_err(invalid)?,
+            )
+            .map_err(invalid)?;
+        }
+        let mut spec = json!({"task_types":g.task_queue_types,"compute":compute,"scaling":{"scaling_algorithm":scaler.r#type}});
+        if !g.region_ids.is_empty() {
+            spec["region_ids"] = json!(g.region_ids);
+        }
+        groups.insert(name, json!({"spec":spec,"update_mask":null}));
     }
     Ok(json!({"identity":req.identity,"upsert_scaling_groups":groups,"remove_scaling_groups":null}))
 }
 
-fn summary(payloads:&Payloads)->Result<Option<Payloads>,Error>{
-    #[derive(serde::Deserialize,Default)]
-    struct Reply{spec:Option<Spec>}
+fn summary(payloads: &Payloads) -> Result<Option<Payloads>, Error> {
+    #[derive(serde::Deserialize, Default)]
+    struct Reply {
+        spec: Option<Spec>,
+    }
     #[derive(serde::Deserialize)]
-    struct Spec{scaling_group_specs:BTreeMap<String,Group>}
+    struct Spec {
+        scaling_group_specs: BTreeMap<String, Group>,
+    }
     #[derive(serde::Deserialize)]
-    struct Group{task_types:Vec<i32>,#[serde(default)]region_ids:Vec<String>,compute:Provider}
+    struct Group {
+        task_types: Vec<i32>,
+        #[serde(default)]
+        region_ids: Vec<String>,
+        compute: Provider,
+    }
     #[derive(serde::Deserialize)]
-    struct Provider{provider_type:String}
-    let response:Reply=value::from_json(value::first(Some(payloads))).map_err(invalid)?;
-    let Some(spec)=response.spec.filter(|s|!s.scaling_group_specs.is_empty())else{return Ok(None)};
-    let scaling_groups=spec.scaling_group_specs.into_iter().map(|(k,g)|(k,ComputeConfigScalingGroupSummary{task_queue_types:g.task_types,region_ids:g.region_ids,provider_type:g.compute.provider_type})).collect();
-    Ok(Some(encode(&ComputeConfigSummary{scaling_groups})))
+    struct Provider {
+        provider_type: String,
+    }
+    let response: Reply = value::from_json(value::first(Some(payloads))).map_err(invalid)?;
+    let Some(spec) = response.spec.filter(|s| !s.scaling_group_specs.is_empty()) else {
+        return Ok(None);
+    };
+    let scaling_groups = spec
+        .scaling_group_specs
+        .into_iter()
+        .map(|(k, g)| {
+            (
+                k,
+                ComputeConfigScalingGroupSummary {
+                    task_queue_types: g.task_types,
+                    region_ids: g.region_ids,
+                    provider_type: g.compute.provider_type,
+                },
+            )
+        })
+        .collect();
+    Ok(Some(encode(&ComputeConfigSummary { scaling_groups })))
 }

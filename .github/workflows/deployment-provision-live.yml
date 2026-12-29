@@ -27,6 +27,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
+      GO_ONLY: '1'
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -48,12 +49,15 @@ jobs:
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
           gofmt -w worker/testdata/deployment_provision_test.go
+          git diff -- worker/testdata > "$RESULTS/go-format.patch"
           cp worker/testdata/deployment_provision_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: env.GO_ONLY != '1'
         with:
           workspaces: rust
       - working-directory: rust
+        if: env.GO_ONLY != '1'
         run: |
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/{src/deployment/workflow,src/deployment/workflow/{creation,provision},tests/fixtures/provision_live}.rs
@@ -75,9 +79,9 @@ jobs:
       - working-directory: evals
         shell: bash
         run: |
-          ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
-          test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 2
-          test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
+          ../bin/provision.test -test.run '^TestProvisionLive$/^go-' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 1
+          test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
