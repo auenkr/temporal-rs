@@ -1,0 +1,233 @@
+// Public SDK application for disposable Actions filestore comparisons.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enum "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	api "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func ArchiveEcho(_ workflow.Context, id string) (string, error) {
+	return "archived-" + id, nil
+}
+
+func wait(ctx context.Context, check func() error) error {
+	deadline := time.Now().Add(110 * time.Second)
+	for {
+		err := check()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func run() error {
+	tmp := os.Getenv("RUNNER_TEMP")
+	if len(os.Args) != 3 || !filepath.IsAbs(tmp) || os.Getenv("GITHUB_ACTIONS") != "true" {
+		return fmt.Errorf("requires isolated Actions runner")
+	}
+	ns, dir := os.Args[1], os.Args[2]
+	if !strings.HasPrefix(ns, "evals-archive-") || uuid.Validate(strings.TrimPrefix(ns, "evals-archive-")) != nil {
+		return fmt.Errorf("unexpected namespace")
+	}
+	root, err := os.MkdirTemp(tmp, "sdk-archive-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	c, err := client.DialContext(ctx, client.Options{HostPort: "127.0.0.1:7233", Namespace: ns})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	svc := c.WorkflowService()
+	req := &api.RegisterNamespaceRequest{
+		Namespace:                        ns,
+		WorkflowExecutionRetentionPeriod: durationpb.New(20 * time.Second),
+		HistoryArchivalState:             enum.ARCHIVAL_STATE_ENABLED,
+		HistoryArchivalUri:               "file://" + filepath.Join(root, "history"),
+		VisibilityArchivalState:          enum.ARCHIVAL_STATE_ENABLED,
+		VisibilityArchivalUri:            "file://" + filepath.Join(root, "visibility"),
+	}
+	if _, err := svc.RegisterNamespace(ctx, req); err != nil {
+		return err
+	}
+	save := func(name string, m proto.Message) error {
+		b, err := protojson.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, name+".json"), b, 0600)
+	}
+	if err := wait(ctx, func() error {
+		entry, err := svc.DescribeNamespace(ctx, &api.DescribeNamespaceRequest{Namespace: ns})
+		conf := entry.GetConfig()
+		if err != nil || conf.GetHistoryArchivalState() != req.HistoryArchivalState || conf.GetVisibilityArchivalState() != req.VisibilityArchivalState ||
+			conf.GetHistoryArchivalUri() != req.HistoryArchivalUri || conf.GetVisibilityArchivalUri() != req.VisibilityArchivalUri {
+			return fmt.Errorf("namespace archival config: %v %v", conf, err)
+		}
+		if _, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns}); err != nil {
+			return err
+		}
+		return save("config", conf)
+	}); err != nil {
+		return err
+	}
+	w := worker.New(c, "archive-sdk", worker.Options{})
+	w.RegisterWorkflow(ArchiveEcho)
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	read := func(e *common.WorkflowExecution, archived bool) (*history.History, error) {
+		r := &api.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: e, SkipArchival: !archived, MaximumPageSize: 1}
+		out := &history.History{}
+		for range 32 {
+			page, err := svc.GetWorkflowExecutionHistory(ctx, r)
+			if err != nil || page.GetArchived() != archived {
+				return nil, fmt.Errorf("history %s archived=%t: %v", e, archived, err)
+			}
+			out.Events = append(out.Events, page.GetHistory().GetEvents()...)
+			r.NextPageToken = page.NextPageToken
+			if len(r.NextPageToken) == 0 {
+				return out, nil
+			}
+		}
+		return nil, fmt.Errorf("history pagination exceeded bound")
+	}
+	ids := []string{"archive-target", "archive-control"}
+	executions := map[string]*common.WorkflowExecution{}
+	live := map[string]*history.History{}
+	for _, id := range ids {
+		r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: id, TaskQueue: "archive-sdk", WorkflowExecutionTimeout: time.Minute, Memo: map[string]any{"fixture": id},
+		}, ArchiveEcho, id)
+		if err != nil {
+			return err
+		}
+		var result string
+		if err := r.Get(ctx, &result); err != nil || result != "archived-"+id || uuid.Validate(r.GetRunID()) != nil {
+			return fmt.Errorf("SDK result %s %q: %v", id, result, err)
+		}
+		e := &common.WorkflowExecution{WorkflowId: id, RunId: r.GetRunID()}
+		h, err := read(e, false)
+		if err != nil {
+			return err
+		}
+		if err := save(id+"-live", h); err != nil {
+			return err
+		}
+		executions[id], live[id] = e, h
+	}
+	if err := wait(ctx, func() error {
+		page, err := c.ListWorkflow(ctx, &api.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 10})
+		if err != nil || len(page.GetExecutions()) != 2 || len(page.NextPageToken) != 0 {
+			return fmt.Errorf("expected two live visibility records: %v", err)
+		}
+		for _, row := range page.Executions {
+			if !proto.Equal(row.Execution, executions[row.Execution.WorkflowId]) || row.Status != enum.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+				return fmt.Errorf("live visibility mismatch: %s", row)
+			}
+		}
+		return save("visible", page)
+	}); err != nil {
+		return err
+	}
+	if err := wait(ctx, func() error {
+		for _, id := range ids {
+			e := executions[id]
+			_, err := svc.DescribeWorkflowExecution(ctx, &api.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: e})
+			var missing *serviceerror.NotFound
+			if !errors.As(err, &missing) && status.Code(err) != codes.NotFound {
+				return fmt.Errorf("waiting for primary removal of %s: %v", id, err)
+			}
+			_, err = svc.GetWorkflowExecutionHistory(ctx, &api.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: e, SkipArchival: true})
+			if !errors.As(err, &missing) && status.Code(err) != codes.NotFound {
+				return fmt.Errorf("skip archival %s: %v", id, err)
+			}
+		}
+		n, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns})
+		if err != nil || n.GetCount() != 0 {
+			return fmt.Errorf("live visibility not drained: %v %v", n, err)
+		}
+		return save("drained", n)
+	}); err != nil {
+		return err
+	}
+	fmt.Println("primary describe=NotFound skip=NotFound visibility=0")
+	for _, id := range ids {
+		e := executions[id]
+		h, err := read(e, true)
+		if err != nil || !proto.Equal(h, live[id]) {
+			return fmt.Errorf("archive history %s differs: %v", e, err)
+		}
+		if err := save(id+"-archived", h); err != nil {
+			return err
+		}
+		fmt.Printf("archival.history %s events=%d archived=true equal=true\n", e, len(h.Events))
+	}
+	for _, id := range ids {
+		e := executions[id]
+		filter := fmt.Sprintf("WorkflowId = '%s' AND (WorkflowType = 'ArchiveEcho' AND RunId = '%s') AND ExecutionStatus = 'Completed'", id, e.RunId)
+		r := &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1, Query: filter}
+		page, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+		if err != nil || len(page.GetExecutions()) != 1 || len(page.NextPageToken) == 0 || !proto.Equal(page.Executions[0].Execution, e) {
+			return fmt.Errorf("filtered visibility %s: %v %v", e, page, err)
+		}
+		if err := save(id+"-visibility", page); err != nil {
+			return err
+		}
+		r.NextPageToken = page.NextPageToken
+		last, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+		if err != nil || len(last.Executions) != 0 || len(last.NextPageToken) != 0 {
+			return fmt.Errorf("terminal cursor %s: %v %v", id, last, err)
+		}
+		fmt.Printf("archival.visibility %s filtered=1 terminal=0\n", e)
+	}
+	for _, filter := range []string{"ExecutionStatus = 'Terminated'", "WorkflowId = 'archive-target' AND RunId = '" + executions["archive-control"].RunId + "'"} {
+		page, err := svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: filter, PageSize: 1})
+		if err != nil || len(page.Executions) != 0 || len(page.NextPageToken) != 0 {
+			return fmt.Errorf("negative filter %s: %v %v", filter, page, err)
+		}
+	}
+	_, err = svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "ExecutionStatus = 'Running'", PageSize: 1})
+	var invalid *serviceerror.InvalidArgument
+	if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
+		return fmt.Errorf("running filter: %v", err)
+	}
+	fmt.Println("archive filters wrong-status=0 crossed-run=0 running=InvalidArgument")
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
