@@ -80,8 +80,13 @@ func (p gatewayPoll) stopped(label string) error {
 	return nil
 }
 
-func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, events []*historypb.HistoryEvent) error {
-	for _, filter := range []enums.HistoryEventFilterType{enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT} {
+func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, events []*historypb.HistoryEvent, checkClose bool) error {
+	filters := []enums.HistoryEventFilterType{enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT}
+	if checkClose {
+		filters = append(filters, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	}
+	for _, filter := range filters {
+		started := time.Now()
 		page, err := sdk.WorkflowService().GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
 			Namespace: gatewayHistoryNamespace, Execution: &commonpb.WorkflowExecution{WorkflowId: r.id, RunId: r.run},
 			HistoryEventFilterType: filter, MaximumPageSize: 100,
@@ -94,6 +99,7 @@ func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, ev
 			want = nil
 		}
 		got := page.GetHistory().GetEvents()
+		fmt.Printf("gateway-poll open SDK filter=%s events=%d elapsed-ms=%d\n", filter, len(got), time.Since(started).Milliseconds())
 		if len(page.NextPageToken) != 0 || len(got) != len(want) {
 			return fmt.Errorf("open SDK %s got %d events, want %d", filter, len(got), len(want))
 		}
@@ -118,7 +124,7 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	if len(prefix) == 0 || len(fullToken) == 0 {
 		return errors.New("missing open history prefix or continuation")
 	}
-	if err := r.checkOpen(ctx, sdk, prefix); err != nil {
+	if err := r.checkOpen(ctx, sdk, prefix, true); err != nil {
 		return err
 	}
 	start := time.Now()
@@ -153,7 +159,7 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		return err
 	}
 	defer peer.Close()
-	if err := r.checkOpen(ctx, peer, prefix); err != nil {
+	if err := r.checkOpen(ctx, peer, prefix, true); err != nil {
 		return err
 	}
 	full, err := r.beginPoll(ctx, fullToken, false)
@@ -194,7 +200,9 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		return errors.New("expected six more signals and a live cursor")
 	}
 	open := append(append(prefix, first...), more.History.Events...)
-	if err := r.checkOpen(ctx, peer, open); err != nil {
+	// Even without WaitNewEvent, a fresh close-only query on this open run
+	// waits for EndEventID. Keep that control outside the active HTTP poll.
+	if err := r.checkOpen(ctx, peer, open, false); err != nil {
 		return err
 	}
 	last, err := r.beginPoll(ctx, more.NextPageToken, false)
