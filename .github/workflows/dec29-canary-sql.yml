@@ -42,8 +42,7 @@ jobs:
       - name: Build public application and separate process launcher
         run: |
           mkdir -p bin results
-          gofmt -w evals/cmd/check-canary-sql/*.go
-          git diff -- evals/cmd/check-canary-sql > results/checker.patch
+          test -z "$(gofmt -l evals/cmd/check-canary-sql/*.go)"
           go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
@@ -57,15 +56,17 @@ jobs:
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           sha256sum bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
-      - name: Run all-Go baseline
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+      - name: Run isolated Rust History arm
         working-directory: evals
         run: |
-          bash scripts/setup-postgres.sh canary_gggg canary_visibility_gggg
-          ../bin/canary-cluster gggg
-      - name: Reconcile stopped Go canary
-        run: DBNAME=canary_gggg VISIBILITY_DBNAME=canary_visibility_gggg bin/check-canary-sql "$RESULTS/gggg"
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: checker-format
-          path: results/checker.patch
+          bash scripts/setup-postgres.sh canary_grgg canary_visibility_grgg
+          ../bin/canary-cluster grgg
+      - name: Reconcile stopped Rust History arm
+        run: DBNAME=canary_grgg VISIBILITY_DBNAME=canary_visibility_grgg bin/check-canary-sql "$RESULTS/grgg"
