@@ -36,3 +36,30 @@ their SQL rows, inventory branches and identical database mutable-state
 protobufs. This distinguishes a registry miss after successful describe
 from missing History state. It covers neither wall-clock expiry nor a
 concurrent namespace deletion. Rust History was not exercised in this run.
+
+## Rust History and Rust Admin together
+
+[Actions 52599091154](https://github.com/auenkr/temporal-rs/actions/runs/52599091154/job/162760020171)
+passed at eac39cd20 above 5b06a4b08. Select poller=true, history=rust
+and frontend=rust. The existing Go result above was reused. The harness
+verified executable paths, single-service arguments and unchanged PIDs
+before seeding and after every pass. Rust Frontend PID 20476 owned the sole
+listener on port 7233 serving Admin. Rust History PID 20475 owned 7234.
+Matching and the cluster Worker stayed on pinned Go.
+
+* ada22196-b247-4d88-b01b-19a9058c84e4 saw all three states in History.
+  A registry miss left the target execution and inventory tree/node intact.
+* 8b510c46-3670-49a3-a9cd-3aa518fc18d3 resolved the real namespace.
+  Rust Admin returned no warnings for 42cd763e-51ae-439b-bf59-87727b4244fd.
+  The primary execution, history and visibility cleared, while inventory
+  still had one tree and one node.
+* 06207254-ccdb-4550-9ca7-4efdad851af8 observed the missing target in
+  Rust History. Only this pass removed the inventory tree and node.
+
+The same-ID running successor 377c59dc-d069-4f2c-b7d9-a1a43f385900 and
+recent closed control 64a53474-4864-434c-a5e5-72239668f399 kept all five
+SQL indicators, inventory rows and equal database mutable-state protobufs.
+Each scanner activity ran once on its expected poller. The test aged only
+the returned target timestamp in memory. This run covers a static Rust
+pair on disposable PostgreSQL. It did not replace either service mid-scan
+or change stock activation.
