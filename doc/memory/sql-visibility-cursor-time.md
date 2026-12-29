@@ -22,18 +22,21 @@ Go does not normalize the times of a token, unlike those of a row. Each driver s
 | Driver | Sent | Effect |
 | --- | --- | --- |
 | `lib/pq` | text with the offset | `timestamp` ignores the offset, rounds to microseconds, rejects 16 hours or more |
+| `pgx` | binary, the clock reading in microseconds | drops any offset, truncates |
 | `go-sql-driver/mysql` | text in UTC, up to nine digits | same instant; the server rounds; the zero time is `0000-00-00` |
 | `modernc.org/sqlite` | text with the offset, up to nine digits | compared as text |
 
 So the same instant with another offset can select another page on PostgreSQL and SQLite. Rust keeps the
-clock reading and the offset (`CursorTime`) for that. QueryTime is converted to UTC in both.
+clock reading and the offset (`CursorTime`) for that. `Driver` selects the row of the table: `lib/pq` for
+the plugin `postgres12`, `pgx` for `postgres12_pgx`. QueryTime is converted to UTC in both.
 
 ## Comparison
 
 `TestRustVisibilityCamelCursor` in `evals/history/testdata/persistence` runs on all three databases in the
 Persistence workflow and is required by `evals/scripts/compare-persistence.sh`. It covers the rejected
-tokens with their exact text, sixteen spellings of the times after each of ten rows, and admin listing
-of two namespaces with one cursor.
+tokens with their exact text, eighteen spellings of the times after each of ten rows, and admin listing
+of two namespaces with one cursor. On PostgreSQL all of it runs once per plugin, and `postgres12_pgx` also
+runs `visibilityQueries` over rows whose times had nanoseconds.
 
 ## Evidence
 
@@ -46,10 +49,19 @@ of two namespaces with one cursor.
 - 52581767293 passed for the first version, b87b54bf0. 52581767271 failed only in `check`, for formatting
   and a clippy error of `nexus_cancel.rs` on main. The branch has 80e1864a9 for that.
 
+### pgx
+
+- Actions 52594533922 at ed40d9023, the comparison without the fix: `postgres12` passed, `postgres12_pgx`
+  failed for 201 of 540 cursors. Rust, still binding like `lib/pq`, moved with 501 and 999 extra
+  nanoseconds where Go did not (30 each), did not move with -1, -499 and -500 where Go did (17 each), and
+  failed for `+16:00`, `+23:60` and `-24:00` where Go did not (30 each). Nothing else differed.
+
 ## Limits
 
 - Errors of the database have the text of the driver. Only their status code is compared.
-- `lib/pq` (plugin `postgres12`) is the reference. `pgx` truncates to microseconds where the server
-  would round; Rust does not distinguish the two.
+- `pgx` is compared in its default mode. With `default_query_exec_mode` `exec` or `simple_protocol` it
+  sends text instead; Rust rejects that attribute.
+- Go's stores call themselves `postgres12` with either plugin (`postgresql/db.go`). Rust's are called
+  `postgres12_pgx` with that plugin. Found by reading, not changed or compared.
 - RunID with invalid UTF-8 or a lone surrogate is an error in Rust. Go replaces it with U+FFFD.
 - A QueryTime that is outside the years 0 to 9999 in UTC is not covered.
