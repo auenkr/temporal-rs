@@ -576,7 +576,11 @@ async fn mutable_state_poll_returns_snapshot_when_shard_stops() {
         execution: Some(run.execution.clone()),
         ..Default::default()
     };
-    let snapshot = run.api.get_mutable_state(request.clone(), None).await.unwrap();
+    let snapshot = run
+        .api
+        .get_mutable_state(request.clone(), None)
+        .await
+        .unwrap();
     let poll = run.api.get_mutable_state(
         api::GetMutableStateRequest {
             expected_next_event_id: snapshot.next_event_id,
