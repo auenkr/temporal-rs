@@ -1,12 +1,17 @@
-name: Offline synchronous deployment ramp batches
+name: Offline deployment ramp batches
 on:
   workflow_dispatch:
+    inputs:
+      asynchronous:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   compare:
     env:
       DEPLOY_BATCH: '1'
+      DEPLOY_ASYNC: ${{ inputs.asynchronous && '1' || '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -37,7 +42,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/{parent,parent/ramp}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/{parent,parent/ramp,version/routing}.rs
           git diff -- crates > "$DEPLOY_DIR/format.patch"
 
           cp crates/temporal-worker/tests/{fixtures/,}deployment_parent.rs
@@ -46,8 +51,16 @@ jobs:
           sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
           sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
           cargo test --locked -p temporal-worker --lib synchronous_ramp_scope
-          cargo test --locked -p temporal-worker --test deployment_parent batched_ramps -- --ignored --nocapture | tee "$DEPLOY_DIR/compare.log"
-          test "$(grep -c '^replayed batch_' "$DEPLOY_DIR/compare.log")" = 9
+          selector=batched_ramps
+          prefix=batch_
+          count=9
+          if [[ "$DEPLOY_ASYNC" == 1 ]]; then
+            selector=asynchronous_ramps
+            prefix='(async_|version_)'
+            count=10
+          fi
+          cargo test --locked -p temporal-worker --test deployment_parent "$selector" -- --ignored --nocapture | tee "$DEPLOY_DIR/compare.log"
+          test "$(grep -Ec "^replayed $prefix" "$DEPLOY_DIR/compare.log")" = "$count"
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

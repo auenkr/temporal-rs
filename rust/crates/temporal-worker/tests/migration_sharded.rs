@@ -126,6 +126,8 @@ async fn paired() {
                         }
                         assert_eq!(a.execution, b.execution);
                         assert_eq!(a.signal_name, b.signal_name);
+                        assert_eq!(a.header, b.header, "{name}");
+                        println!("paired signal header {name}");
                         assert_eq!(a.input, b.input);
                     }
                     (
