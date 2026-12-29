@@ -13,7 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 prost.workspace = true
 serde.workspace = true
 # Go reads and writes the shortest text of a floating-point number.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }

@@ -1,15 +1,44 @@
 # SQL visibility cursor timestamps
 
-The SQL list continuation contains CloseTime, StartTime and QueryTime. Go
-time.Time.UnmarshalJSON falls back to time.Parse for a comma fraction or a
-one-digit hour. Chrono's default deserializer rejects comma fractions and
-accepts a space separator and leap seconds that Go rejects. Use the same
-Go-compatible parser as visibility datetime predicates for all three fields.
-Keep null and duplicate key handling in the cursor visitor.
+The SQL list continuation is JSON with CloseTime, StartTime, RunID and QueryTime. Both servers write UTC,
+and row times have microseconds, so the tokens they hand out do not depend on most of what follows. A
+client can send any other text that Go accepts. `sql/cursor_time.rs` treats it as Go does.
 
-TestRustVisibilityCamelCursor rewrites fractional seconds on every continuation
-and supplies a fixed one-digit-hour QueryTime. The following page compares
-the clock and row with Go. The pair also covers closed rows and ties. This
-tests alternate input accepted by Go, not the canonical format Go emits.
-Exact invalid timestamp diagnostics and offsets of 24 hours remain outside
-coverage. The shared search attribute parser rejects those offsets.
+## Decoding
+
+Go 1.27 runs `encoding/json` on jsonv2. The string is unescaped, then `time.Time` parses it.
+
+- A comma before the fraction, a one digit hour, and offsets of 24 hours or 60 minutes are accepted.
+  Space separators, leap seconds and a missing zone are not. `chrono` disagrees on most of these.
+- The error is the text of `time.ParseError`. For another JSON type it is
+  `json: cannot unmarshal number into Go struct field .runID of type string`: no struct name before the
+  dot, because Go decodes into a pointer to a pointer, and the key as the client wrote it.
+- Go reads on after such a value and reports the first one, but a later syntax error replaces it.
+
+## Binding
+
+Go does not normalize the times of a token, unlike those of a row. Each driver sends them differently:
+
+| Driver | Sent | Effect |
+| --- | --- | --- |
+| `lib/pq` | text with the offset | `timestamp` ignores the offset, rounds to microseconds, rejects 16 hours or more |
+| `go-sql-driver/mysql` | text in UTC, up to nine digits | same instant; the server rounds; the zero time is `0000-00-00` |
+| `modernc.org/sqlite` | text with the offset, up to nine digits | compared as text |
+
+So the same instant with another offset can select another page on PostgreSQL and SQLite. Rust keeps the
+clock reading and the offset (`CursorTime`) for that. QueryTime is converted to UTC in both.
+
+## Comparison
+
+`TestRustVisibilityCamelCursor` in `evals/history/testdata/persistence` runs on all three databases in the
+Persistence workflow and is required by `evals/scripts/compare-persistence.sh`. It covers the rejected
+tokens with their exact text, sixteen spellings of the times after each of ten rows, and admin listing
+of two namespaces with one cursor.
+
+## Limits
+
+- Errors of the database have the text of the driver. Only their status code is compared.
+- `lib/pq` (plugin `postgres12`) is the reference. `pgx` truncates to microseconds where the server
+  would round; Rust does not distinguish the two.
+- RunID with invalid UTF-8 or a lone surrogate is an error in Rust. Go replaces it with U+FFFD.
+- A QueryTime that is outside the years 0 to 9999 in UTC is not covered.
