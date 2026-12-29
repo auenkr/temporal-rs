@@ -20,3 +20,18 @@ Both jobs passed on `9e99000d2817a19994d42afd54f7f3c334edce91` against Go `6f126
 - [Isolated dispatch](https://github.com/auenkr/temporal-rs/actions/runs/52446983266/job/162243502126), artifact 18115410420. Eleven component/global tests and targeted Clippy passed. The same checksum-verified fixture binary ran deployment and restore sequentially. Four deployment startup cases, thirteen reads, four typed failures, 21 untouched tasks and six restore cases passed. The injected providers are mocks confined to the runner.
 
 The initial `365bfca3d` runs 52445436111 and 52445436032 failed at compilation because count.rs lacked the temporal_workflow::value import. The same error affected automatically triggered runs 52445435987, 52445436034, 52445436051, 52445436075, 52445436081 and 52445436121. The corrected Worker jobs above passed. The unrelated History and Matching suites were not repeated on this branch.
+
+## Mid-task Worker replacement
+
+Follow-up branch `wip/dec29-8fbc44-count-handoff` starts at `0ebf0f7dd`. [Run 52450869262, job 162256379785](https://github.com/auenkr/temporal-rs/actions/runs/52450869262/job/162256379785) passed on `bdbb7d3c1f3152787354799be0b42334ac7c5d12`. The [count-handoff artifact](https://github.com/auenkr/temporal-rs/actions/runs/52450869262/artifacts/18116815241) contains the logs for each case. The earlier run 52450391207 on `d6699d70d` stopped during Go compilation because require.NoFile was unavailable. The corrected test requires os.ErrNotExist.
+
+| History | Worker direction | Classic PIDs | Sharded PIDs |
+| --- | --- | --- | --- |
+| Go | Go → Rust | 28258 → 28425 | 28631 → 28818 |
+| Go | Rust → Go | 29020 → 29179 | 29406 → 29570 |
+| Rust | Go → Rust | 29774 → 29956 | 30160 → 30329 |
+| Rust | Rust → Go | 30555 → 30719 | 30940 → 31109 |
+
+Each case used separate disposable PostgreSQL databases. A Go Frontend overlay held the first matching reply after visibility returned one record. Describe showed attempt 1 started under the expected owner. The test killed and reaped only that Worker and waited for History to report the same activity scheduled for attempt 2 with a start-to-close timeout. No retry read had occurred. Only then did the replacement start. The three other service PIDs stayed fixed. The retry repeated the same namespace and query, returned one record and completed once with the expected JSON. History retained one schedule and the linked attempt 2 start and completion. The namespace stayed registered under the original ID.
+
+The pinned Go Worker's dedicated migration pollers normally use temporal-system. An Actions-only overlay points just those pollers to the fresh evals-migration UUID namespace using the existing SDK factory. Go activity logic and the Rust binary are unmodified. The test keeps Go Frontend and Matching fixed. It covers the two dedicated count queues and a lost reply to a read-only request. It does not establish safe retries for writes, default-queue takeover or production namespace switching. The fresh 16-combination suite was not repeated.
