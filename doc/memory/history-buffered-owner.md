@@ -316,3 +316,42 @@ This covers a delayed acknowledgement on one of two equal-shard-count
 peers, without a sender restart, peer removal, or topology change.
 No synthetic writes, range deletes by the eval, or timer changes.
 The manual dispatch restoration and documentation were not rerun.
+
+## Unequal shard counts and a lagging mapped reader
+
+[Actions 52591957663](https://github.com/auenkr/temporal-rs/actions/runs/52591957663)
+passed at 783ed735c on 5ae827dcc. Manual selector `unequal-cleanup`.
+The format patch was empty. Each arm used its own disposable PostgreSQL
+instance, with active 4, standby 8 and replica 2 History shards. Go
+6f1263af4e13f70502187053004d4680d582e043 handled all live streams.
+
+Source shard 1 maps to standby shards 1 and 5 and replica shard 1. Both
+starts hashed to standby shard 5. Only that reader's covering ACK was
+withheld. Both recipients had applied both starts. In each arm the
+sibling and replica cursors reached 1048592 while standby shard 5
+remained at 1048584. A single SQL snapshot sampled all three durable
+cursors and the two source rows. Earlier work was reclaimed while the
+pending target retained its exact bytes.
+
+| Cleanup owner | Prefix removed | Target retained | Hold | Target first observed absent after observed ACK |
+| --- | --- | --- | --- | --- |
+| Go throughout | 1048580 | 1048588 | 72.329 s | 32.013 s |
+| Rust at ranges 2 and 4 | 1048582 | 1048590 | 72.306 s | 56.055 s |
+
+The Rust arm started with Go source PID 19605. Rust PID 20098 acquired
+range 2 with both rows present and removed only the prefix. Go PID
+21810 reacquired range 3 with the target still present, then the relay
+released real acknowledgements. Rust PID 21986 acquired range 4 with
+all three cursors at 3145728 and the target still present. Rust removed
+it naturally. Both workflows matched across all three clusters after
+cleanup. Times include sampling delay and, in the Rust arm, the final
+handoff. They do not compare cleanup throughput.
+
+Live unequal-shard replication remains unsupported in Rust. The receiver
+in temporal-server/src/services/history/replication.rs logged
+`replication requires equal shard counts` for both peers. The sender
+in temporal-history/src/handler/replication.rs also requires equal shard
+counts and IDs. The test preserved these checks and used real persisted
+Go checkpoints for the Rust cleanup observations. It did not exercise
+Rust stream routing, synthesize progress, tune cleanup or delete rows.
+Manual dispatch restoration and this note were not rerun.

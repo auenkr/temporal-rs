@@ -1,7 +1,5 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-unequal-cleanup]
   workflow_dispatch:
     inputs:
       promoted:
@@ -44,8 +42,8 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'unequal-cleanup') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ inputs.promoted == 'unequal-cleanup' && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
       BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
