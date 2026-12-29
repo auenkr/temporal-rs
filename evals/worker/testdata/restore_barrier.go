@@ -23,7 +23,7 @@ type evalVisibility struct {
 	dir     string
 	targets map[string]string
 	resume  bool
-	lateID func() string
+	lateID  func() string
 }
 
 func (v *evalVisibility) target(id string) string {
