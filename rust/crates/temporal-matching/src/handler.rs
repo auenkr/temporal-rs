@@ -173,9 +173,14 @@ impl MatchingService for Handler {
                 versions.insert(QueueVersion::Unversioned);
             }
             for id in selection.build_ids {
+                // A loaded V2 build ID can contain ':' and still name its own backlog.
+                // Match active queues before interpreting an unknown ID as a V32 version.
                 let existing = active.iter().find(|v| {
-                    v.to_deployment_version()
-                        .is_some_and(|d| version::to_string_v31(Some(&d)) == id)
+                    matches!(v, QueueVersion::BuildId(build) if build.as_ref() == id)
+                        || v.to_deployment_version().is_some_and(|d| {
+                            version::to_string_v32(Some(&d)) == id
+                                || version::to_string_v31(Some(&d)) == id
+                        })
                 });
                 let queue = if let Some(v) = existing {
                     v.clone()
