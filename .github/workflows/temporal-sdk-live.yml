@@ -6,6 +6,10 @@ on:
         type: boolean
         description: Kill during started application activity attempt two and hold until recovery
         default: false
+      crash_open_sql:
+        description: Check held SQL snapshots before SIGKILL and after restart
+        type: boolean
+        default: false
       crash:
         type: boolean
         description: Kill and reap the selected service instead of graceful shutdown
@@ -27,6 +31,7 @@ jobs:
     env:
       CANARY_CRASH: ${{ (inputs.activity_crash || inputs.crash) && 'true' || 'false' }}
       CANARY_ACTIVITY_CRASH: ${{ inputs.activity_crash && 'true' || 'false' }}
+      CANARY_OPEN_SQL: ${{ inputs.crash_open_sql && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -38,6 +43,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
+      - name: Require crash mode for held SQL
+        run: test "$CANARY_OPEN_SQL" != true || test "$CANARY_CRASH" = true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
@@ -85,10 +92,14 @@ jobs:
             echo "::group::$arm Go to Rust to Go"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
-            (cd evals && CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
+            (cd evals && DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
+      - name: Link held SQL snapshots to SIGKILL evidence and SDK releases
+        if: always() && !cancelled() && env.CANARY_OPEN_SQL == 'true'
+        shell: bash
+        run: python3 evals/scripts/check-open-canary-sql.py "$RESULTS" | tee "$RESULTS/open-sql.txt"
       - name: Check each stopped database pair against its SDK ledger
         if: always() && !cancelled()
         shell: bash

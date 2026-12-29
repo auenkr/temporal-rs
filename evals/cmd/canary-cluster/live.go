@@ -52,6 +52,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			return err
 		}
 		if os.Getenv("CANARY_CRASH") == "true" {
+			if err := openSQL(ctx, dir, id, "before"); err != nil {
+				return err
+			}
 			var open []string
 			raw, err := os.ReadFile(ready)
 			if err != nil {
@@ -97,6 +100,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		}
 		if err := check("live/" + id + "-after"); err != nil {
 			return err
+		}
+		if os.Getenv("CANARY_CRASH") == "true" {
+			if err := openSQL(ctx, dir, id, "after"); err != nil {
+				return err
+			}
 		}
 		if err := os.Rename(ready, filepath.Join(dir, id+".resume")); err != nil {
 			return err
