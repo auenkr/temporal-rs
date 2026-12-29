@@ -2,7 +2,7 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-child-redirect]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
     inputs:
       child_redirect:
@@ -59,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON(((inputs.child_redirect || github.ref_name == 'wip/dec30-6d9c48-child-redirect') || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -88,7 +88,7 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
-      REAPPLY_CHILD_REDIRECT: ${{ (inputs.child_redirect || github.ref_name == 'wip/dec30-6d9c48-child-redirect') && 'true' || 'false' }}
+      REAPPLY_CHILD_REDIRECT: ${{ inputs.child_redirect && 'true' || 'false' }}
       REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}

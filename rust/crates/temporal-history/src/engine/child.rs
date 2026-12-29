@@ -526,7 +526,9 @@ impl WorkflowApi {
                 return Err(Error::not_found("workflow execution already completed"));
             }
             if redirects >= 100 {
-                return Err(Error::internal("The chain of resets is too long to iterate."));
+                return Err(Error::internal(
+                    "The chain of resets is too long to iterate.",
+                ));
             }
             parent.run_id.clone_from(next);
             lease.release()?;
