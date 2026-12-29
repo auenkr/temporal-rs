@@ -74,7 +74,9 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global,global/migration,global/migration/count,global/migration/list}.rs crates/temporal-server/src/services/worker.rs
           cargo test --locked -p temporal-worker --lib -- global:: batcher::
-          cargo build --locked -p temporal-server --features worker-batch
+          features=worker-batch
+          if [[ "$LIST_CHASM" == scheduler ]]; then features+=,eval-scheduler-chain; fi
+          cargo build --locked -p temporal-server --features "$features"
       - name: Compare pinned Go pages to Rust over the same data
         working-directory: evals
         run: |
@@ -87,6 +89,9 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" || ! grep -Fq "verified CHASM frontend=$frontend kind=$LIST_CHASM history=rust matching=go " "$RESULTS/test.log" || ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log"; then
               failed=1
+              PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
+                psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
+                -c 'SELECT namespace_id, workflow_id, run_id, TemporalNamespaceDivision FROM executions_visibility LIMIT 10' | tee "$RESULTS/visibility.log"
             fi
           done
           exit "$failed"

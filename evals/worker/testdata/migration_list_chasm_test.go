@@ -58,6 +58,7 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 			seeds[id] = listChasmRoot(t, ctx, nsID, id)
 			require.Equal(t, started.RunId, seeds[id])
 		case "scheduler":
+			id = "eval-paused-" + id
 			_, err := api.CreateSchedule(ctx, &ws.CreateScheduleRequest{
 				Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(),
 				Schedule: &schedule.Schedule{
