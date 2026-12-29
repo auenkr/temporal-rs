@@ -6,6 +6,9 @@ have partial coverage. Batch accounting after Worker loss remains failed.
 
 ## What was compared
 
+See [archive coverage and limits](sdk-canary-archive-coverage.md) for the
+strict byte failure and successful reads that can omit records during overwrite.
+
 The [strategy](cadence-canary-strategy.md) pins Cadence Rust
 [299022cdd](https://github.com/auenkr/cadence-rust/blob/299022cddd2c19a57335a9a58871443a2250fa66/evals/e2e/docker-drop-in/check_canary.py), whose Go
 submodule pins [1942827eb](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/sanity.go). The linked case names below

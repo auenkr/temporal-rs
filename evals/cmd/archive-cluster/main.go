@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -104,7 +105,15 @@ func run() error {
 		}
 		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_CURSOR=true")
 	}
-	if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
+	if os.Getenv("CANARY_PREARCHIVE") == "true" {
+		if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
+			return fmt.Errorf("pre-publication swap requires fixed Frontend")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_PREARCHIVE=true")
+		if err := replace(ctx, cmd, c, impl, dir, arm, ns, check); err != nil {
+			return err
+		}
+	} else if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_SWAP=true")
 		if err := replace(ctx, cmd, c, impl, dir, arm, ns, check); err != nil {
 			return err
@@ -140,6 +149,12 @@ func replace(ctx context.Context, cmd *exec.Cmd, c *cluster.Cluster, impl map[st
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+	if os.Getenv("CANARY_PREARCHIVE") == "true" {
+		if err := replaceWriter(ctx, c, impl, dir, arm, ns, check); err != nil {
+			return err
+		}
+		return <-done
 	}
 	if err := check("drained-peers"); err != nil {
 		return err
@@ -188,4 +203,67 @@ func replace(ctx context.Context, cmd *exec.Cmd, c *cluster.Cluster, impl map[st
 		return err
 	}
 	return <-done
+}
+
+func replaceWriter(ctx context.Context, c *cluster.Cluster, impl map[string]string, dir, arm, ns string, check func(string) error) error {
+	if err := check("completed-peers"); err != nil {
+		return err
+	}
+	pid, err := c.CrashCanaryService("history")
+	if err != nil {
+		return err
+	}
+	// Match category 5 archive tasks by the workflow and run strings in
+	// ArchivalTaskInfo. Both application IDs are fixed by the SDK plan.
+	for _, visibility := range []bool{false, true} {
+		db, name := "canary_"+arm, "pending"
+		query := `SELECT e.workflow_id, encode(e.run_id,'hex')::uuid
+FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
+JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
+AND position(convert_to(encode(e.run_id,'hex')::uuid::text,'UTF8') in t.data)>0
+AND position(convert_to(e.workflow_id,'UTF8') in t.data)>0
+WHERE e.workflow_id IN ('archive-target','archive-control') ORDER BY 1`
+		if visibility {
+			db, name = "canary_visibility_"+arm, "closed"
+			query = `SELECT workflow_id,rtrim(run_id::text)::uuid FROM executions_visibility
+WHERE workflow_id IN ('archive-target','archive-control')
+AND close_time > (now() AT TIME ZONE 'UTC') - interval '60 seconds' ORDER BY 1`
+		}
+		sql := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", db, "-c", query)
+		b, err := sql.CombinedOutput()
+		if err != nil || strings.Count(string(b), "\n") != 2 {
+			return fmt.Errorf("History down %s rows=%q: %v", name, b, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".txt"), b, 0600); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reaped"), []byte(ns), 0600); err != nil {
+		return err
+	}
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "released")); err == nil && string(b) == ns {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	next := cluster.Rust
+	if impl["history"] == cluster.Rust {
+		next = cluster.Go
+	}
+	if err := c.RecoverHistory(ctx, next); err != nil {
+		return err
+	}
+	if c.PIDs()["history"] == pid {
+		return fmt.Errorf("reused History PID")
+	}
+	if err := check("replacement"); err != nil {
+		return err
+	}
+	fmt.Printf("%s prearchive history=%d->%d pending=2 closed=2\n", arm, pid, c.PIDs()["history"])
+	return os.WriteFile(filepath.Join(dir, "resume"), []byte(ns), 0600)
 }

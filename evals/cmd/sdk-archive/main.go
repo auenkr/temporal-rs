@@ -77,6 +77,10 @@ func run() error {
 		VisibilityArchivalState:          enum.ARCHIVAL_STATE_ENABLED,
 		VisibilityArchivalUri:            "file://" + filepath.Join(root, "visibility"),
 	}
+	prearchive := os.Getenv("CANARY_PREARCHIVE") == "true"
+	if prearchive {
+		req.WorkflowExecutionRetentionPeriod = durationpb.New(60 * time.Second)
+	}
 	if _, err := svc.RegisterNamespace(ctx, req); err != nil {
 		return err
 	}
@@ -103,6 +107,17 @@ func run() error {
 	}
 	if err := checkConfig(""); err != nil {
 		return err
+	}
+	if prearchive {
+		for _, name := range []string{"history", "visibility"} {
+			f, err := os.OpenFile(filepath.Join(root, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			if err := f.Close(); err != nil {
+				return err
+			}
+		}
 	}
 	w := worker.New(c, "archive-sdk", worker.Options{})
 	w.RegisterWorkflow(ArchiveEcho)
@@ -164,6 +179,43 @@ func run() error {
 		return save("visible", page)
 	}); err != nil {
 		return err
+	}
+	if prearchive {
+		stop()
+		if err := os.WriteFile(filepath.Join(dir, "ready"), []byte(ns), 0600); err != nil {
+			return err
+		}
+		if err := wait(ctx, func() error {
+			b, err := os.ReadFile(filepath.Join(dir, "reaped"))
+			if err != nil || string(b) != ns {
+				return fmt.Errorf("waiting for History exit: %v", err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, name := range []string{"history", "visibility"} {
+			path := filepath.Join(root, name)
+			fi, err := os.Lstat(path)
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
+				return fmt.Errorf("archive barrier changed: %s", path)
+			}
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "released"), []byte(ns), 0600); err != nil {
+			return err
+		}
+		if err := wait(ctx, func() error {
+			b, err := os.ReadFile(filepath.Join(dir, "resume"))
+			if err != nil || string(b) != ns {
+				return fmt.Errorf("waiting for new History: %v", err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	firstPages := map[string]*history.History{}
 	stages := []string{""}
@@ -270,6 +322,15 @@ func run() error {
 			return fmt.Errorf("running filter: %v", err)
 		}
 		fmt.Println("archive filters wrong-status=0 crossed-run=0 running=InvalidArgument")
+	}
+	if prearchive {
+		for _, pattern := range []string{"history/*.history", "visibility/*/*.visibility"} {
+			files, err := filepath.Glob(filepath.Join(root, pattern))
+			if err != nil || len(files) != len(ids) {
+				return fmt.Errorf("expected two %s files: %v %v", pattern, files, err)
+			}
+			fmt.Printf("published %s files=%d\n", pattern, len(files))
+		}
 	}
 	return nil
 }

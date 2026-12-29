@@ -2,6 +2,10 @@ name: Public SDK history and visibility archival
 on:
   workflow_dispatch:
     inputs:
+      replace_history:
+        description: Replace History after workflow completion and before publishing both archives
+        type: boolean
+        default: false
       transfer_history:
         description: Resume archived event histories with the original Frontend tokens
         type: boolean
@@ -29,6 +33,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      CANARY_PREARCHIVE: ${{ inputs.replace_history && 'true' || 'false' }}
       CANARY_ARCHIVE_HISTORY: ${{ inputs.transfer_history && 'true' || 'false' }}
       CANARY_ARCHIVE_CURSOR: ${{ inputs.transfer_cursor && 'true' || 'false' }}
       CANARY_ARCHIVE_SWAP: ${{ (inputs.transfer_history || inputs.transfer_cursor || inputs.replace_frontend) && 'true' || 'false' }}
@@ -105,7 +110,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_ARCHIVE_HISTORY == 'true' && 'temporal-sdk-archive-history' || env.CANARY_ARCHIVE_CURSOR == 'true' && 'temporal-sdk-archive-cursor' || env.CANARY_ARCHIVE_SWAP == 'true' && 'temporal-sdk-archive-swap' || 'temporal-sdk-archive' }}
+          name: ${{ env.CANARY_PREARCHIVE == 'true' && 'temporal-sdk-prearchive' || env.CANARY_ARCHIVE_HISTORY == 'true' && 'temporal-sdk-archive-history' || env.CANARY_ARCHIVE_CURSOR == 'true' && 'temporal-sdk-archive-cursor' || env.CANARY_ARCHIVE_SWAP == 'true' && 'temporal-sdk-archive-swap' || 'temporal-sdk-archive' }}
           path: results
           if-no-files-found: error
           retention-days: 7

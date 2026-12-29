@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,6 +63,9 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		kind, queue = "CancelTarget", "sdk-policy"
 		if workflow == "policy-parent" {
 			kind = "ClosePolicyParent"
+			if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+				kind = "CloseProcessorParent"
+			}
 		}
 	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
@@ -94,7 +98,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	}
 	started := 0
 	var received []string
-	family := kind == "CancelHandoffParent" || kind == "ClosePolicyParent"
+	family := kind == "CancelHandoffParent" || kind == "ClosePolicyParent" || kind == "CloseProcessorParent"
 	for i, event := range stored.Events {
 		if signals && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
 			received = append(received, event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName())
@@ -114,7 +118,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		(workflow == "signal-child" && len(received) != 0)) {
 		return p, fmt.Errorf("premature or missing signals %v", received)
 	}
-	if family && started != 4 {
+	if (family && kind != "CloseProcessorParent" && started != 4) || (kind == "CloseProcessorParent" && started != 11) {
 		return p, fmt.Errorf("ready children=%d", started)
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(&stored)
@@ -140,7 +144,7 @@ func checkOpen(dir, workflow, stage string) error {
 	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
 		valid = workflow == "cancel-parent" || workflow == "cancel-control" || workflow == "cancel-context" || workflow == "cancel-external" || workflow == "cancel-activity"
 	} else if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
-		valid = workflow == "policy-parent" || workflow == "policy-default" || workflow == "policy-terminate" || workflow == "policy-cancel" || workflow == "policy-abandon"
+		valid = slices.Contains(policyNames(), workflow)
 	}
 	second := "after"
 	if workflow == "activity-window" && os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
@@ -191,6 +195,11 @@ func checkOpen(dir, workflow, stage string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	s := &snapshot{Nodes: map[string][]node{}}
+	batchLimit := 64
+	if workflow == "policy-parent" && os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+		// Every accepted batch must contribute at least one public event.
+		batchLimit = min(128, len(sdk.Events))
+	}
 	var activities []activityRow
 	var timers []timerRow
 	err := inspect(ctx, db, func(tx pgx.Tx) error {
@@ -233,13 +242,13 @@ AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 				return err
 			}
 		}
-		s.Nodes[id], err = query[node](ctx, tx, historyNodesSQL+" LIMIT 65", id)
+		s.Nodes[id], err = query[node](ctx, tx, historyNodesSQL+" LIMIT $2", id, batchLimit+1)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	if len(s.Nodes[id]) > 64 {
+	if len(s.Nodes[id]) > batchLimit {
 		return fmt.Errorf("open history exceeds batch limit")
 	}
 	// Visibility is asynchronous. The SDK already observed this run open.

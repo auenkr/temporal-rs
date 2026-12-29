@@ -13,6 +13,8 @@ require = sdk['require']
 swap = os.getenv('CANARY_ARCHIVE_SWAP') == 'true'
 cursor = os.getenv('CANARY_ARCHIVE_CURSOR') == 'true'
 transfer = os.getenv('CANARY_ARCHIVE_HISTORY') == 'true'
+writer = os.getenv('CANARY_PREARCHIVE') == 'true'
+require(not writer or not swap, 'fixed Frontend required')
 require(not transfer or swap, 'event transfer requires replacement')
 require(not cursor or swap, 'cursor requires replacement')
 names = ('archive-target', 'archive-control')
@@ -70,7 +72,7 @@ def verify_events(data, ns, name):
 
 def verify(data, arm):
     peers = data['before.json']
-    end = 'drained-peers.json' if swap else 'after.json'
+    end = 'completed-peers.json' if writer else 'drained-peers.json' if swap else 'after.json'
     require(peers == data[end] and set(peers) == set(sdk['ROLES']), 'peer continuity')
     ns = peers['history']['namespace']
     require(ns.startswith('evals-archive-') and len({p['pid'] for p in peers.values()}) == 4, 'namespace')
@@ -109,6 +111,18 @@ def verify(data, arm):
         require(row['type']['name'] == 'ArchiveEcho' and int(row['historyLength']) == len(live)
                 and row['status'] == 'WORKFLOW_EXECUTION_STATUS_COMPLETED' and row['closeTime'], 'closed record')
         require(json.loads(base64.b64decode(row['memo']['fields']['fixture']['data'])) == name, 'memo')
+    if writer:
+        after = data['after.json']
+        replacement = after['history']
+        other = 'rust' if arm[1] == 'g' else 'go'
+        require(after == data['replacement.json'] == dict(peers, history=replacement), 'peer continuity')
+        require(replacement['pid'] > 0 and replacement['pid'] not in {p['pid'] for p in peers.values()}
+                and replacement['impl'] == other and replacement['namespace'] == ns
+                and replacement['path'] == os.environ[other.upper()+'_SERVER'], 'writer identity')
+        expected = sorted(r['execution']['workflowId']+'|'+r['execution']['runId'] for r in visible)
+        require(data['pending'] == data['closed'] == expected, 'pending runs')
+        require(data['markers'] == [ns]*4, 'release order')
+        require(config['workflowExecutionRetentionTtl'] == '60s', 'retention')
     if swap:
         after = data['after.json']
         replacement = after['frontend']
@@ -146,6 +160,10 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
         if transfer:
             for name in names:
                 data[name+'.token'] = (root / arm / (name+'.token')).read_bytes()
+        if writer:
+            for key in ('pending', 'closed'):
+                data[key] = (root / arm / (key+'.txt')).read_text().splitlines()
+            data['markers'] = [(root / arm / key).read_text() for key in ('ready', 'reaped', 'released', 'resume')]
         ns, runs = verify(data, arm)
         require(ns not in namespaces and runs.isdisjoint(seen), 'shared evidence')
         namespaces.add(ns)
@@ -157,6 +175,8 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
             controls.extend(['saved token', 'cursor input', 'resumed record', 'terminal page', 'cursor scope'])
         if transfer:
             controls.extend(['saved event token', 'event scope', 'event input', 'archived page', 'event sequence join'])
+        if writer:
+            controls.extend(['writer identity', 'pending runs', 'release order'])
         for reason in controls:
             bad = copy.deepcopy(data)
             if reason == 'archive mismatch':
@@ -196,6 +216,13 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 bad['replacement-archive-target-events-2.json']['archived'] = False
             elif reason == 'event sequence join':
                 bad['replacement-archive-target-events-2.json']['history']['events'][0]['eventId'] = '1'
+            elif reason == 'writer identity':
+                for key in ('replacement.json', 'after.json'):
+                    bad[key]['history'] = bad['before.json']['history']
+            elif reason == 'pending runs':
+                bad['pending'].pop()
+            elif reason == 'release order':
+                bad['markers'].pop()
             else:
                 bad['after.json']['history']['pid'] = 0
             try:
@@ -209,7 +236,7 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
         if transfer:
             print(arm, 'archive event tokens matched=2 joined=2 terminal=2')
         print(arm, f'archival.history=2 archival.visibility=2 completed=2 primary=0 controls={len(controls)} readers={1+int(swap)}')
-    except (KeyError, ValueError, TypeError) as err:
+    except (KeyError, ValueError, TypeError, OSError) as err:
         print(arm, 'archive evidence failed', err)
         failed.append(arm)
 require(not failed, f'failed arms {failed}')
