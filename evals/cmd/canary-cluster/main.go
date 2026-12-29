@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -35,10 +36,18 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	rustWorker := os.Getenv("CANARY_APP_RUST_WORKER") == "true"
+	if rustWorker && (os.Getenv("CANARY_APP_LOSS") != "true" || os.Getenv("CANARY_APP_MIXED") != "true") {
+		return fmt.Errorf("Rust worker comparison requires mixed application loss")
+	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		allowed := arm == "gggg" || arm == "rrrr"
 		if os.Getenv("CANARY_APP_MIXED") == "true" {
-			allowed = impl["worker"] == cluster.Go && os.Getenv("CANARY_APP_DEFAULTS") == "true"
+			want := cluster.Go
+			if rustWorker {
+				want = cluster.Rust
+			}
+			allowed = impl["worker"] == want && os.Getenv("CANARY_APP_DEFAULTS") == "true"
 		}
 		if live != "" || !allowed || os.Getenv("CANARY_CRASH") == "true" {
 			return fmt.Errorf("invalid static application loss configuration for %s", arm)
@@ -92,7 +101,25 @@ func run() error {
 			if err != nil || string(cmd) != binary+"\x00--allow-no-auth\x00start\x00--service\x00"+role+"\x00" {
 				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
 			}
-			rows[role] = map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
+			row := map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
+			if rustWorker && role == "worker" {
+				// Retain only the canary namespace from our own disposable child.
+				raw, err := os.ReadFile(base + "/environ")
+				if err != nil {
+					return err
+				}
+				var scopes []string
+				for _, entry := range bytes.Split(raw, []byte{0}) {
+					if value, ok := bytes.CutPrefix(entry, []byte("TEMPORAL_WORKER_BATCH_NAMESPACE=")); ok {
+						scopes = append(scopes, string(value))
+					}
+				}
+				if len(scopes) != 1 || scopes[0] != ns {
+					return fmt.Errorf("incorrect Rust worker batch scope")
+				}
+				row["batch_namespace"] = scopes[0]
+			}
+			rows[role] = row
 		}
 		data, err := json.Marshal(rows)
 		if err != nil {
