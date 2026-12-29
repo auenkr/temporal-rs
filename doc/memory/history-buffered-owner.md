@@ -284,3 +284,35 @@ Go logged a stream liveness timeout while the ACK was withheld. The
 cleanup probe now verifies exact pre-kill reconnects while continuing
 to withhold the ACK and requires another exact delivery after exit.
 Manual trigger restoration and this note were not rerun.
+
+## Live cleanup with two remote readers
+
+[Actions 52587598561](https://github.com/auenkr/temporal-rs/actions/runs/52587598561)
+passed at ff09154bb on 64f86f8ec with an empty Go format patch. Select
+`multi-cleanup` for this case. The existing two-cluster controls remain
+separate. Each sender had its own disposable PostgreSQL instance with
+three cluster database pairs. Go was pinned to 6f1263af4e13f70502187053004d4680d582e043.
+Both remote History services ran Rust. Replica (cluster 3) connected
+directly. The standby (cluster 2) relay forwarded tasks unchanged and
+withheld only ACKs covering the second workflow start on shard 1.
+
+| Sender | Earlier task removed | Target retained | Hold observed | First observed absence after both durable ACKs |
+| --- | --- | --- | --- | --- |
+| Go | 1048582 | 1048590 | 72.011 s | 26.737 s |
+| Rust | 1048581 | 1048589 | 73.022 s | 38.047 s |
+
+A single read-only SQL statement sampled both task rows and the shard
+checkpoint. Both rows were initially present. With both starts already
+applied at both receivers, replica advanced to 1048592 and standby
+remained at 1048584. The earlier row disappeared while the target
+retained its original bytes. This demonstrates active cleanup behind
+the slower reader. After releasing the relay, both durable cursors
+reached 1048592 while the target was still present. The target then
+disappeared naturally. Both workflows still had matching two-event
+histories on all three clusters with frontend redirection disabled.
+
+Times are observations sampled about once a second, not cleanup SLAs.
+This covers a delayed acknowledgement on one of two equal-shard-count
+peers, without a sender restart, peer removal, or topology change.
+No synthetic writes, range deletes by the eval, or timer changes.
+The manual dispatch restoration and documentation were not rerun.

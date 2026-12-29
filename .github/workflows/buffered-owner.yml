@@ -5,7 +5,7 @@ on:
       promoted:
         description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup]
         default: rust
 permissions:
   contents: read
@@ -42,6 +42,7 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
+      MULTI_PEER_CLEANUP: ${{ inputs.promoted == 'multi-cleanup' && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
       BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
@@ -66,7 +67,7 @@ jobs:
         run: |
           mkdir -p bin results
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill}.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup}.go | tee results/format.patch
           go -C evals build -o ../bin/evals ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
           go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -103,7 +104,16 @@ jobs:
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
             scripts/setup-postgres.sh global_standby visibility_standby
+            if [[ "$MULTI_PEER_CLEANUP" == true ]]; then
+              scripts/setup-postgres.sh global_replica visibility_replica
+            fi
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
+            if [[ "$MULTI_PEER_CLEANUP" == true ]]; then
+              grep -F 'cleanup retained prefix=' "$RESULTS/control.log" || failed=1
+              grep -F 'cleanup both acknowledged target=' "$RESULTS/control.log" || failed=1
+              grep -F 'cleanup verified target=' "$RESULTS/control.log" || failed=1
+              continue
+            fi
             if [[ "$BUFFERED_SENDER_RESTART" == true ]]; then
               sender_binary="$GO_SERVER"
               if [[ "$owner" == sender-rust ]]; then sender_binary="$RUST_SERVER"; fi
