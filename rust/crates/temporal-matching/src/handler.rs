@@ -143,7 +143,6 @@ impl MatchingService for Handler {
     ) -> Result<Response<DescribeTaskQueuePartitionResponse>, Status> {
         use crate::{physical_queue::PartitionStats, queue_key::QueueVersion};
         use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueueVersionInfoInternal;
-        use temporal_worker_versioning::version;
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
             let selection = r.versions.ok_or_else(|| {
@@ -167,29 +166,13 @@ impl MatchingService for Handler {
             let active = m.active_versions();
             let mut versions = std::collections::HashSet::new();
             if selection.all_active {
-                versions.extend(active.iter().cloned());
+                versions.extend(active.iter().map(QueueVersion::described));
             }
             if selection.unversioned {
                 versions.insert(QueueVersion::Unversioned);
             }
             for id in selection.build_ids {
-                // A loaded V2 build ID can contain ':' and still name its own backlog.
-                // Match active queues before interpreting an unknown ID as a V32 version.
-                let existing = active.iter().find(|v| {
-                    matches!(v, QueueVersion::BuildId(build) if build.as_ref() == id)
-                        || v.to_deployment_version().is_some_and(|d| {
-                            version::to_string_v32(Some(&d)) == id
-                                || version::to_string_v31(Some(&d)) == id
-                        })
-                });
-                let queue = if let Some(v) = existing {
-                    v.clone()
-                } else if let Ok(Some(d)) = version::from_string_v32(&id) {
-                    QueueVersion::deployment(&d.deployment_name, &d.build_id)
-                } else {
-                    QueueVersion::build_id(&id)
-                };
-                versions.insert(queue);
+                versions.insert(QueueVersion::from_describe_id(&id, &active));
             }
             let stats = r
                 .report_stats
@@ -201,7 +184,8 @@ impl MatchingService for Handler {
             };
             for v in versions {
                 let key = v.describe_key();
-                let q = m.physical(v).await?;
+                // Reporting must not keep the partition loaded, only the described queues.
+                let q = m.physical_unmarked(v).await?;
                 if !r.only_if_loaded {
                     q.mark_alive();
                 }
@@ -923,8 +907,7 @@ impl MatchingService for Handler {
             &r.task_queue_partition.unwrap_or_default(),
             &r.namespace_id,
         );
-        let (manager, was_unloaded) = self.engine.load(&p).await?;
-        manager.queue().mark_alive();
+        let (_, was_unloaded) = self.engine.load(&p).await?;
         Ok(Response::new(ForceLoadTaskQueuePartitionResponse {
             was_unloaded,
         }))

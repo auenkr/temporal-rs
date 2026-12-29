@@ -205,7 +205,12 @@ impl Manager {
         let shares = PartitionStats::capture(self.queue())?;
         let mut all = BTreeMap::new();
         for queue in self.all_queues() {
-            let key = queue.key().version.describe_key();
+            let version = &queue.key().version;
+            // Would overwrite the unversioned queue, which has the tasks of version sets.
+            if version.described() != *version {
+                continue;
+            }
+            let key = version.describe_key();
             // Otherwise all versions have the same tag, and would overwrite each other.
             if !key.is_empty() && !self.config.breakdown_metrics_by_build_id() {
                 continue;

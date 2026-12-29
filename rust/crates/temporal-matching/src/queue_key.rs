@@ -8,7 +8,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use temporal_common::tqid::{Partition, PartitionKind};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersion;
-use temporal_worker_versioning::version::to_string_v32;
+use temporal_worker_versioning::version::{from_string_v32, to_string_v31, to_string_v32};
 
 /// Starts all names that are not the plain name of a queue.
 const PREFIX: &str = "/_sys/";
@@ -104,6 +104,38 @@ impl QueueVersion {
         match self.to_deployment_version() {
             Some(version) => to_string_v32(Some(&version)),
             None => self.v2_build_id().into(),
+        }
+    }
+
+    /// The queue that DescribeTaskQueuePartition reports for this one. As in Go, version sets are
+    /// not reported: their tasks are stored in the unversioned queue, whose name they share.
+    pub fn described(&self) -> Self {
+        match self {
+            Self::VersionSet(_) => Self::Unversioned,
+            version => version.clone(),
+        }
+    }
+
+    /// The queue that a build ID in a request of DescribeTaskQueuePartition selects.
+    ///
+    /// The names of the `loaded` queues come first, since a second generation build ID may look like
+    /// a deployment version. As in Go, a loaded queue without a deployment is also `__unversioned__`.
+    pub fn from_describe_id(id: &str, loaded: &[Self]) -> Self {
+        if id.is_empty() {
+            return Self::Unversioned;
+        }
+        let is_named = |version: &&Self| {
+            let deployment = version.to_deployment_version();
+            version.v2_build_id() == id
+                || to_string_v32(deployment.as_ref()) == id
+                || to_string_v31(deployment.as_ref()) == id
+        };
+        if let Some(version) = loaded.iter().find(is_named) {
+            return version.described();
+        }
+        match from_string_v32(id) {
+            Ok(Some(version)) => Self::deployment(&version.deployment_name, &version.build_id),
+            _ => Self::build_id(id),
         }
     }
 
@@ -225,5 +257,28 @@ mod tests {
 
         assert_eq!(QueueVersion::deployment("", ""), QueueVersion::Unversioned);
         assert!(!QueueVersion::Unversioned.is_versioned());
+    }
+
+    #[test]
+    fn describe_ids() {
+        let build = QueueVersion::build_id("my_app:abc");
+        let deployment = QueueVersion::deployment("my_app", "abc");
+        let set = QueueVersion::version_set("abc3");
+        let select = QueueVersion::from_describe_id;
+
+        assert_eq!(select("my_app:abc", &[]), deployment);
+        assert_eq!(select("abc", &[]), QueueVersion::build_id("abc"));
+        assert_eq!(select("my_app:abc", &[set.clone(), build.clone()]), build);
+        assert_eq!(select("my_app.abc", &[deployment.clone()]), deployment);
+        assert_eq!(select("", &[build.clone()]), QueueVersion::Unversioned);
+
+        let name = "__unversioned__";
+        assert_eq!(select(name, &[]), QueueVersion::build_id(name));
+        assert_eq!(select(name, &[deployment.clone(), build.clone()]), build);
+        assert_eq!(select(name, &[set.clone()]), QueueVersion::Unversioned);
+
+        assert_eq!(set.described(), QueueVersion::Unversioned);
+        assert_eq!(build.described(), build);
+        assert_eq!(deployment.described(), deployment);
     }
 }
