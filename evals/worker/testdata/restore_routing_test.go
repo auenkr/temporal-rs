@@ -38,7 +38,8 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	before := make([]*admin.GetNamespaceResponse, len(names))
 	jobs := make([]restore.RestoreJobInput, len(names))
 	counts := []int64{1, 3, 2}
-	overlap := os.Getenv("RESTORE_CASE") == "overlap"
+	shared := os.Getenv("RESTORE_CASE") == "shared"
+	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared
 	if overlap {
 		counts = []int64{3, 5, 2}
 	}
@@ -115,6 +116,7 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 				require.Equal(t, owner, a.Identity)
 			}
 			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+				require.Equal(t, "default-worker-tq", a.TaskQueue.Name)
 				var got restore.RestoreJobInput
 				must(dc.FromPayloads(a.Input, &got))
 				require.Equal(t, job, got)
@@ -162,6 +164,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 			runs[i] = submit(names[i], jobs[i])
 		}
 		checkpoints, advance = restoreOverlap(t, ctx, owner, runs, counts)
+		if shared {
+			checkSharedRestoreQueue(t, ctx, scoped, owner)
+		}
 		for j := range jobs {
 			unchanged(j)
 		}

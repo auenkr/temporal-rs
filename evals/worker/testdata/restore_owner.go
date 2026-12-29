@@ -42,8 +42,33 @@ func (wm *workerManager) startRestoreEval(options sdkworker.Options) bool {
 			component.RegisterWorkflow(w)
 			component.RegisterActivities(w)
 			wm.workers = []sdkworker.Worker{w}
-			if err := w.Start(); err != nil {
-				panic(err)
+			if os.Getenv("RESTORE_SHARED") == "1" {
+				// Mirror the pinned workerManager's compatibility copy on the
+				// default queue and activity-only registration on DLQActivityTQ.
+				for _, peer := range wm.workerComponents {
+					opts := peer.DedicatedActivityWorkerOptions()
+					if opts == nil || opts.TaskQueue != primitives.DLQActivityTQ {
+						continue
+					}
+					if peer.DedicatedWorkflowWorkerOptions() != nil || len(wm.workers) != 1 {
+						panic("unexpected DLQ registration")
+					}
+					peer.RegisterWorkflow(w)
+					peer.RegisterActivities(w)
+					opts.Options.DisableWorkflowWorker = true
+					opts.Options.Identity = options.Identity
+					dedicated := wm.sdkClientFactory.NewWorker(cl, opts.TaskQueue, opts.Options)
+					peer.RegisterActivities(dedicated)
+					wm.workers = append(wm.workers, dedicated)
+				}
+				if len(wm.workers) != 2 {
+					panic("missing DLQ component")
+				}
+			}
+			for _, registered := range wm.workers {
+				if err := registered.Start(); err != nil {
+					panic(err)
+				}
 			}
 			return true
 		}
