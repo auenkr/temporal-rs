@@ -1,0 +1,62 @@
+"""Correlate ordinary child_workflow completions without altering the strict inventory."""
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+
+def read(folder, name):
+    return [json.loads(line) for line in (folder / name).read_text().splitlines()]
+
+
+def key(row):
+    return json.dumps(row, sort_keys=True)
+
+
+def check(folder, side):
+    method = '/temporal.server.api.historyservice.v1.HistoryService/RespondWorkflowTaskCompleted'
+    calls = [r for r in read(folder, 'calls.jsonl')
+             if r['scenario'] == 'child_workflow' and r['method'] == method]
+    tasks = read(folder, 'child-tasks.jsonl')
+    children = read(folder, 'child-events.jsonl')
+    assert calls and children
+    assert Counter(map(key, calls)) == Counter(key(t['call']) for t in tasks)
+    by_run = {child['run']: child for child in children}
+    assert len(by_run) == len(children)
+    for task in tasks:
+        assert set(task) == {'workflow', 'run', 'scheduled', 'started', 'attempt', 'call', 'service_code'}
+        call = task['call']
+        assert call['caller'] == 'frontend' and call['peer'] == '127.0.0.1:7234'
+        assert task['run'] and task['workflow']
+        if call['code'] != 'OK':
+            assert task['run'] in by_run, task
+            assert call['message'] == 'Workflow task not found.' and task['service_code'] == 'NotFound', task
+        else:
+            assert task['service_code'] == 'OK'
+    for run, child in by_run.items():
+        events = child['events']
+        assert [e['id'] for e in events] == list(range(1, child['close'] + 1)), child
+        assert events[-1]['type'] == 'WorkflowExecutionTerminated' and events[-1]['parent_close']
+        assert [e['type'] for e in events[:2]] == ['WorkflowExecutionStarted', 'WorkflowTaskScheduled']
+        replies = [t for t in tasks if t['run'] == run]
+        middle = events[2:-1]
+        if not middle:
+            assert not replies
+            outcome = 'closed before pickup'
+        else:
+            start, result = middle
+            assert start['type'] == 'WorkflowTaskStarted' and start['scheduled'] == 2
+            assert (result['scheduled'], result['started']) == (2, 3)
+            outcome = result['type']
+            assert outcome in ('WorkflowTaskCompleted', 'WorkflowTaskFailed')
+            assert len(replies) == 1, (child, replies)
+            task = replies[0]
+            assert task['workflow'] == child['workflow']
+            assert (task['scheduled'], task['started'], task['attempt']) == (2, 3, 1)
+            assert (task['call']['code'] == 'OK') == (outcome == 'WorkflowTaskCompleted')
+        print('child identity', side, run, outcome, 'close', child['close'], 'replies', len(replies))
+
+
+if __name__ == '__main__':
+    for owner in ('go', 'rust'):
+        check(Path(sys.argv[1]) / 'history-peers' / owner, owner)
