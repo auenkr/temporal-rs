@@ -26,6 +26,17 @@ impl MutableState {
         attributes: WorkflowExecutionOptionsUpdatedEventAttributes,
         links: Vec<Link>,
     ) -> Result<HistoryEvent> {
+        if !attributes.attached_completion_callbacks.is_empty() {
+            return Err(Error::NotPorted("completion callbacks of workflows"));
+        }
+        self.record_options(attributes, links)
+    }
+
+    pub(super) fn record_options(
+        &mut self,
+        attributes: WorkflowExecutionOptionsUpdatedEventAttributes,
+        links: Vec<Link>,
+    ) -> Result<HistoryEvent> {
         self.check_mutability(OPTIONS_UPDATED)?;
         let mut event = self.history.create(attributes, self.now());
         event.links = links;
@@ -37,13 +48,17 @@ impl MutableState {
 
     pub fn apply_workflow_execution_options_updated(&mut self, event: &HistoryEvent) -> Result<()> {
         let attributes = WorkflowExecutionOptionsUpdatedEventAttributes::of(event)?;
-        if !attributes.attached_completion_callbacks.is_empty() {
-            return Err(Error::NotPorted("completion callbacks of workflows"));
-        }
         if attributes.time_skipping_config_updated {
             return Err(Error::NotPorted("time skipping"));
         }
 
+        if !attributes.attached_completion_callbacks.is_empty() {
+            self.attach_reapplied_callbacks(
+                &attributes.attached_request_id,
+                event.event_time,
+                &attributes.attached_completion_callbacks,
+            )?;
+        }
         let mut reschedule = false;
         if attributes.unset_versioning_override {
             reschedule = self.update_versioning_override(None)?;

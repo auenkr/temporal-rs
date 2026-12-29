@@ -76,6 +76,7 @@ impl WorkflowApi {
         // Validate before mutating the cached run. Registry lookups see the target
         // branch, while this set also covers earlier admissions in the same batch.
         let mut admissions = BTreeSet::new();
+        let mut attachments = BTreeSet::new();
         let mut selected = Vec::new();
         let mut cancel_requested = state.execution_info().cancel_requested;
         let mut ids = BTreeSet::new();
@@ -102,16 +103,22 @@ impl WorkflowApi {
                 EventType::WorkflowExecutionOptionsUpdated => {
                     let options = WorkflowExecutionOptionsUpdatedEventAttributes::of(&event)?;
                     // Reject unsupported attachments before applying any earlier batch member.
-                    if !options.attached_completion_callbacks.is_empty()
-                        || options
-                            .workflow_update_options
-                            .iter()
-                            .any(|update| !update.attached_completion_callbacks.is_empty())
+                    if options
+                        .workflow_update_options
+                        .iter()
+                        .any(|update| !update.attached_completion_callbacks.is_empty())
                     {
-                        return Err(Error::NotPorted("reapplication of completion callbacks"));
+                        return Err(Error::NotPorted("reapplication of update callbacks"));
                     }
                     if options.time_skipping_config_updated {
                         return Err(Error::NotPorted("time skipping"));
+                    }
+                    let request = &options.attached_request_id;
+                    if state.is_running() && !request.is_empty() {
+                        let repeated = !attachments.insert(request.clone());
+                        if state.skip_attached_options(options, repeated)? {
+                            continue;
+                        }
                     }
                 }
                 EventType::WorkflowExecutionUpdateAdmitted

@@ -211,7 +211,9 @@ impl MutableState {
         Ok(result)
     }
 
-    fn checked_callbacks(&self) -> Result<BTreeMap<String, Stored<CallbackState>>> {
+    pub(in crate::workflow::mutable_state) fn checked_callbacks(
+        &self,
+    ) -> Result<BTreeMap<String, Stored<CallbackState>>> {
         if self.chasm_nodes.contains_key("Updates") {
             return self.checked_update_callbacks();
         }

@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reapply-callbacks]
   workflow_dispatch:
     inputs:
+      remote_callbacks:
+        type: boolean
+        description: Attach standby workflow callbacks to remote option events
+        default: false
       remote_options:
         type: boolean
         description: Verify remote priority and request IDs on running and reset branches
@@ -38,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(((inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -58,7 +62,8 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
-      REAPPLY_REMOTE_OPTIONS: ${{ inputs.remote_options && 'true' || 'false' }}
+      REAPPLY_REMOTE_CALLBACKS: ${{ (inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') && 'true' || 'false' }}
+      REAPPLY_REMOTE_OPTIONS: ${{ ((inputs.remote_callbacks || github.ref_name == 'wip/dec30-6d9c48-reapply-callbacks') || inputs.remote_options) && 'true' || 'false' }}
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
@@ -110,8 +115,14 @@ jobs:
           fi
           if [[ "$REAPPLY_REMOTE_OPTIONS" == true ]]; then
             expected=$((expected+13))
+            options=14
+            if [[ "$REAPPLY_REMOTE_CALLBACKS" == true ]]; then
+              expected=$((expected+4))
+              options=18
+              test "$(grep -c '^callback SQL ' "$RESULTS/reapply.trace")" = 14
+            fi
             test "$(grep -c '^remote options verified$' "$RESULTS/reapply.trace")" = 2
-            test "$(grep -c '^options SQL ' "$RESULTS/reapply.trace")" = 14
+            test "$(grep -c '^options SQL ' "$RESULTS/reapply.trace")" = "$options"
             test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=2 code=Unimplemented ' "$RESULTS/reapply.trace")" = 1
           fi
           if [[ "$REAPPLY_ACCEPTED_CRASH" == true ]]; then
@@ -142,8 +153,8 @@ jobs:
       - name: Check formatting of direct reapplication
         if: env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
-          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/engine/reset/reapply.rs)
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
+          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset}}.rs)
           test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

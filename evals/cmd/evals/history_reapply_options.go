@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -26,10 +27,15 @@ func unsupportedReapplyOptions() *history.HistoryEvent {
 }
 
 func reapplyRemoteOptions(ctx context.Context, active *restoreCluster, db *workerCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error, rust bool) error {
+	callbacks := os.Getenv("REAPPLY_REMOTE_CALLBACKS") == "true"
 	option := func(id int64, priority int32) *history.HistoryEvent {
-		return remoteOptions(id, &history.WorkflowExecutionOptionsUpdatedEventAttributes{
+		attr := &history.WorkflowExecutionOptionsUpdatedEventAttributes{
 			Identity: "remote-options", AttachedRequestId: uuid.NewString(), Priority: &common.Priority{PriorityKey: priority},
-		})
+		}
+		if callbacks {
+			attr.AttachedCompletionCallbacks = optionCallbacks(id)
+		}
+		return remoteOptions(id, attr)
 	}
 	start := smokeStartRequest(name)
 	resp, err := active.workflow.StartWorkflowExecution(ctx, start)
@@ -80,6 +86,11 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=%d AND c.status=1`, key[:]
 		if !proto.Equal(info.Priority, priority) {
 			return 0, 0, fmt.Errorf("SQL priority %v want %v", info.Priority, priority)
 		}
+		if callbacks && len(want) > 0 {
+			if err := checkOptionCallbacks(ctx, db, key, h.Events[first-1:first-1+len(want)]); err != nil {
+				return 0, 0, err
+			}
+		}
 		fmt.Printf("options SQL run=%s version=%d task=%d stamp=%d priority=%d requests=%d\n", run, version, task, info.WorkflowTaskStamp, priority.GetPriorityKey(), len(want))
 		return version, info.WorkflowTaskStamp, nil
 	}
@@ -114,6 +125,15 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=%d AND c.status=1`, key[:]
 			return fmt.Errorf("options version=%d stamp=%d: %v", got, current, err)
 		}
 	}
+	if callbacks {
+		retry := remoteOptions(12, changed.GetWorkflowExecutionOptionsUpdatedEventAttributes())
+		if err := send(start.WorkflowId, codes.OK, retry); err != nil {
+			return err
+		}
+		if got, current, err := check(resp.RunId, 2, first, same, changed); err != nil || got != version+3 || current != stamp+2 {
+			return fmt.Errorf("running callback duplicate version=%d stamp=%d: %v", got, current, err)
+		}
+	}
 	start = smokeStartRequest(name)
 	resp, err = active.workflow.StartWorkflowExecution(ctx, start)
 	if err != nil {
@@ -139,8 +159,18 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=%d AND c.status=1`, key[:]
 	if _, err := uuid.Parse(reset); err != nil || reset == base.RunId {
 		return fmt.Errorf("invalid options reset run %q", reset)
 	}
-	if _, _, err := check(reset, 6, resetOption); err != nil {
+	resetVersion, resetStamp, err := check(reset, 6, resetOption)
+	if err != nil {
 		return err
+	}
+	if callbacks {
+		retry := remoteOptions(13, resetOption.GetWorkflowExecutionOptionsUpdatedEventAttributes())
+		if err := send(start.WorkflowId, codes.OK, retry); err != nil {
+			return err
+		}
+		if got, current, err := check(reset, 6, resetOption); err != nil || got != resetVersion || current != resetStamp {
+			return fmt.Errorf("reset callback duplicate version=%d stamp=%d: %v", got, current, err)
+		}
 	}
 	if after, err := fullLocalHistory(ctx, active.workflow, name, base); err != nil || !proto.Equal(before, after) {
 		return fmt.Errorf("options reset changed base %v: %v", after, err)

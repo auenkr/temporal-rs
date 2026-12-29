@@ -270,23 +270,35 @@ impl MutableState {
         Ok(())
     }
 
-    /// Go also drops callbacks of updates that are attached already. Those are in CHASM trees,
-    /// which a rebuilt run does not have.
-    fn reapply_options(&mut self, event: &HistoryEvent) -> Result<()> {
-        let options = WorkflowExecutionOptionsUpdatedEventAttributes::of(event)?;
+    pub(crate) fn skip_attached_options(
+        &self,
+        options: &WorkflowExecutionOptionsUpdatedEventAttributes,
+        attached_in_batch: bool,
+    ) -> Result<bool> {
         let callbacks = options.attached_completion_callbacks.len();
-        let request_id = &options.attached_request_id;
-        if callbacks > 0 && !request_id.is_empty() && self.has_request_id(request_id) {
-            if options.versioning_override.is_none() && !options.unset_versioning_override {
-                return Ok(());
-            }
+        let request = &options.attached_request_id;
+        if callbacks == 0 || request.is_empty() {
+            return Ok(false);
+        }
+        if !attached_in_batch && !self.has_request_id(request) {
+            return Ok(false);
+        }
+        if options.versioning_override.is_some() || options.unset_versioning_override {
             return Err(Error::internal(format!(
                 "unable to reapply WorkflowExecutionOptionsUpdated event: {callbacks} completion \
                  callbacks are already attached but the event contains additional workflow option \
                  updates"
             )));
         }
-        self.add_workflow_execution_options_updated(options.clone(), event.links.clone())
+        Ok(true)
+    }
+
+    fn reapply_options(&mut self, event: &HistoryEvent) -> Result<()> {
+        let options = WorkflowExecutionOptionsUpdatedEventAttributes::of(event)?;
+        if self.skip_attached_options(options, false)? {
+            return Ok(());
+        }
+        self.record_options(options.clone(), event.links.clone())
             .map(drop)
     }
 
