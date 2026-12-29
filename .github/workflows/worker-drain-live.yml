@@ -1,0 +1,90 @@
+name: Scoped Worker in-flight graceful drain
+on:
+  push:
+    branches: [wip/dec29-worker-drain-live]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: migration_poll
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare scoped drain comparison
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          cd ../evals
+          gofmt -w scripts/worker-drain-live.go.inc worker/testdata/drain_live_test.go
+          git diff -- . > "$RESULTS/format.patch"
+      - name: Build pinned peers and isolated SDK driver
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cd go
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          cp scripts/worker-drain-scanner.go.inc ../go/service/worker/scanner/eval_idle.go
+          cp scripts/worker-drain-live.go.inc ../go/service/worker/eval_live_drain.go
+          gofmt scripts/migration-dedicated.go.inc > ../go/service/worker/migration/eval_routes.go
+          cp worker/testdata/drain_live_test.go cmd/evals/
+          go test -mod=mod -tags migrationpoll -c -o ../bin/live.test ./cmd/evals
+      - name: Build scoped Rust Worker and History
+        working-directory: rust
+        run: cargo build --locked -p temporal-server --features eval-migration-catchup
+      - name: Drain both SDK workers and verify durable cross-language retries
+        working-directory: evals
+        run: |
+          PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d postgres -X -v ON_ERROR_STOP=1 -c "CREATE ROLE drain_reader LOGIN PASSWORD 'reader' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+          root=$RESULTS
+          for kind in go rust; do
+            export HISTORY_KIND=$kind DBNAME=temporal_drain_$kind VISIBILITY_DBNAME=temporal_visibility_drain_$kind RESULTS=$root/$kind
+            mkdir "$RESULTS"
+            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d "$DBNAME" -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON activity_info_maps,replication_tasks,replication_tasks_dlq TO drain_reader'
+            ../bin/live.test -test.v -test.timeout=5m -test.run '^TestLiveDrain$' 2>&1 | tee "$RESULTS/live.log"
+            test "$(grep -c 'verified drain history=' "$RESULTS/live.log")" = 2
+            test "$(PGUSER=drain_reader PGPASSWORD=reader PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
+          done
+          cmp "$root/go/trace.json" "$root/rust/trace.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-drain-live
+          path: results
