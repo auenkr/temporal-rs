@@ -2,6 +2,24 @@ matching.numTaskqueueWritePartitions:
   - value: 2
   - value: 1
     constraints:
+      taskQueueName: parked-crash-go
+  - value: 1
+    constraints:
+      taskQueueName: parked-crash-rust
+  - value: 1
+    constraints:
+      taskQueueName: crash-go
+  - value: 1
+    constraints:
+      taskQueueName: crash-rust
+  - value: 1
+    constraints:
+      taskQueueName: crash-late-go
+  - value: 1
+    constraints:
+      taskQueueName: crash-late-rust
+  - value: 1
+    constraints:
       taskQueueName: parked-go
   - value: 1
     constraints:
@@ -20,6 +38,24 @@ matching.numTaskqueueWritePartitions:
       taskQueueName: handover-rust
 matching.numTaskqueueReadPartitions:
   - value: 3
+  - value: 1
+    constraints:
+      taskQueueName: parked-crash-go
+  - value: 1
+    constraints:
+      taskQueueName: parked-crash-rust
+  - value: 1
+    constraints:
+      taskQueueName: crash-go
+  - value: 1
+    constraints:
+      taskQueueName: crash-rust
+  - value: 1
+    constraints:
+      taskQueueName: crash-late-go
+  - value: 1
+    constraints:
+      taskQueueName: crash-late-rust
   - value: 1
     constraints:
       taskQueueName: parked-go
@@ -96,3 +132,15 @@ matching.backlogTaskForwardTimeout:
   - value: 2s
     constraints:
       taskQueueName: handover-rust
+  - value: 2s
+    constraints:
+      taskQueueName: crash-go
+  - value: 2s
+    constraints:
+      taskQueueName: crash-rust
+  - value: 2s
+    constraints:
+      taskQueueName: crash-late-go
+  - value: 2s
+    constraints:
+      taskQueueName: crash-late-rust
