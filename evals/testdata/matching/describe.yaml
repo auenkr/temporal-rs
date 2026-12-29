@@ -2,3 +2,12 @@ matching.numTaskqueueWritePartitions:
   - value: 2
 matching.numTaskqueueReadPartitions:
   - value: 3
+matching.backlogMetricsEmitInterval:
+  - value: 1s
+matching.maxTaskQueueIdleTime:
+  - value: 8s
+    constraints:
+      taskQueueName: idle-go
+  - value: 8s
+    constraints:
+      taskQueueName: idle-rust

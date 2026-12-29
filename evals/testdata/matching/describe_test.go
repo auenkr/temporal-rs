@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	"github.com/prometheus/common/expfmt"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	queuepb "go.temporal.io/api/taskqueue/v1"
@@ -42,6 +45,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("EVALS_SCENARIO", "matching_describe") // Matching serves its metrics on 9097.
 	environment, err := serverEnvironment()
 	check(err)
 	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": cluster.Go}
@@ -366,9 +370,199 @@ func TestMatchingDescribeParity(t *testing.T) {
 			normalizeDescribeStats(stats)
 		}
 		compare("loaded-build-partition", legacyBuild)
+		inspectVersionQueues(t, ctx, client, owner, namespace, id, compare)
+		inspectIdlePartitions(t, ctx, client, owner, id, compare)
 		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
 		check(direct.Close())
 	}
+}
+
+// inspectVersionQueues covers loaded queues whose report is not simply their own backlog.
+func inspectVersionQueues(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, owner, namespace, id string, compare func(string, proto.Message)) {
+	t.Helper()
+	const workflow = enumspb.TASK_QUEUE_TYPE_WORKFLOW
+	describe := func(label string, partition *internalpb.TaskQueuePartition, versions *queuepb.TaskQueueVersionSelection, key string) {
+		t.Helper()
+		response, err := client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+			NamespaceId: id, TaskQueuePartition: partition, Versions: versions,
+			OnlyIfLoaded: true, ReportStats: true, ReportInternalTaskQueueStatus: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		info := response.VersionsInfoInternal[key].GetPhysicalTaskQueueInfo()
+		if len(response.VersionsInfoInternal) != 1 || info.GetTaskQueueStats().GetApproximateBacklogCount() != 1 {
+			t.Errorf("%s %s: expected one task under %q: %v", owner, label, key, response)
+		}
+		for _, version := range response.VersionsInfoInternal {
+			normalizeDescribeStats(version.GetPhysicalTaskQueueInfo().GetTaskQueueStats())
+			for _, stats := range version.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
+				normalizeDescribeStats(stats)
+			}
+		}
+		compare(label, response)
+	}
+	// The name of the unversioned queue selects a loaded queue without a deployment.
+	unversioned := &queuepb.TaskQueueVersionSelection{BuildIds: []string{"__unversioned__"}}
+	describe("unversioned-name-build", &internalpb.TaskQueuePartition{
+		TaskQueue: "legacy-" + owner, TaskQueueType: workflow,
+		PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 1},
+	}, unversioned, "legacy:blue")
+
+	// A task of a version set is stored in the default queue and only matched in the queue of the set.
+	family := "set-" + owner
+	_, err := client.UpdateWorkerBuildIdCompatibility(ctx, &matching.UpdateWorkerBuildIdCompatibilityRequest{
+		NamespaceId: id, TaskQueue: family,
+		Operation: &matching.UpdateWorkerBuildIdCompatibilityRequest_ApplyPublicRequest_{
+			ApplyPublicRequest: &matching.UpdateWorkerBuildIdCompatibilityRequest_ApplyPublicRequest{
+				Request: &wf.UpdateWorkerBuildIdCompatibilityRequest{
+					Namespace: namespace, TaskQueue: family,
+					Operation: &wf.UpdateWorkerBuildIdCompatibilityRequest_AddNewBuildIdInNewDefaultSet{AddNewBuildIdInNewDefaultSet: "set-build"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+		NamespaceId: id, ScheduledEventId: 2,
+		VersionDirective: &internalpb.TaskVersionDirective{
+			BuildId: &internalpb.TaskVersionDirective_AssignedBuildId{AssignedBuildId: "set-build"},
+		},
+		TaskQueue: &queuepb.TaskQueue{Name: family, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Execution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	root := &internalpb.TaskQueuePartition{TaskQueue: family, TaskQueueType: workflow}
+	describe("version-set-active", root, &queuepb.TaskQueueVersionSelection{AllActive: true}, "")
+	describe("version-set-scaler", root, &queuepb.TaskQueueVersionSelection{AllActive: true, Unversioned: true}, "")
+	describe("unversioned-name-set", root, unversioned, "")
+
+	want := map[string]float64{"__unversioned__/3": 1}
+	var got map[string]float64
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+		got, err = logicalBacklog(ctx, family)
+		if err == nil && maps.Equal(got, want) {
+			break
+		}
+	}
+	t.Logf("%s version set backlog gauge: %v %v", owner, got, err)
+	if err != nil || !maps.Equal(got, want) {
+		t.Errorf("%s version set backlog gauge: got=%v want=%v err=%v", owner, got, want, err)
+	}
+
+	// Sticky partitions only have the default queue. A second one would share its database row.
+	sticky := &matching.DescribeTaskQueuePartitionRequest{
+		NamespaceId: id, ReportStats: true,
+		TaskQueuePartition: &internalpb.TaskQueuePartition{
+			TaskQueue: family, TaskQueueType: workflow,
+			PartitionId: &internalpb.TaskQueuePartition_StickyName{StickyName: "sticky-" + owner},
+		},
+	}
+	for _, build := range []string{"build", "deploy:v1"} {
+		sticky.Versions = &queuepb.TaskQueueVersionSelection{BuildIds: []string{build}}
+		_, err = client.DescribeTaskQueuePartition(ctx, sticky)
+		compare("sticky-"+build, status.Convert(err).Proto())
+	}
+	sticky.Versions = &queuepb.TaskQueueVersionSelection{AllActive: true, Unversioned: true}
+	loaded, err := client.DescribeTaskQueuePartition(ctx, sticky)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare("sticky-default", loaded)
+}
+
+// logicalBacklog reads the backlog gauge of the root workflow partition by version and priority.
+func logicalBacklog(ctx context.Context, queue string) (map[string]float64, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var parser expfmt.TextParser
+	families, err := parser.TextToMetricFamilies(response.Body)
+	if err != nil {
+		return nil, err
+	}
+	backlog := map[string]float64{}
+	for _, sample := range families["approximate_backlog_count"].GetMetric() {
+		labels := map[string]string{}
+		for _, label := range sample.GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if labels["taskqueue"] == queue && labels["partition"] == "0" && labels["task_type"] == "Workflow" {
+			backlog[labels["worker_version"]+"/"+labels["task_priority"]] = sample.GetGauge().GetValue()
+		}
+	}
+	return backlog, nil
+}
+
+// inspectIdlePartitions checks that looking at a loaded partition does not keep it loaded. The
+// partition scaler looks at all partitions this way. Partitions 5 and 6 are above the read count,
+// so that a root that is loaded again does not load them. describe.yaml sets the idle time.
+func inspectIdlePartitions(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, owner, id string, compare func(string, proto.Message)) {
+	t.Helper()
+	// The number of calls and errors while a partition closes depend on timing.
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	partition := func(number int32) *internalpb.TaskQueuePartition {
+		return &internalpb.TaskQueuePartition{
+			TaskQueue: "idle-" + owner, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: number},
+		}
+	}
+	request := &matching.DescribeTaskQueuePartitionRequest{
+		NamespaceId: id, TaskQueuePartition: partition(5),
+		Versions: &queuepb.TaskQueueVersionSelection{Unversioned: true},
+	}
+	if _, err := client.DescribeTaskQueuePartition(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	force := &matching.ForceLoadTaskQueuePartitionRequest{NamespaceId: id, TaskQueuePartition: partition(6)}
+	forced, err := client.ForceLoadTaskQueuePartition(ctx, force)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare("idle-force-load", forced)
+	request.OnlyIfLoaded = true
+	request.Versions = &queuepb.TaskQueueVersionSelection{BuildIds: []string{"deploy:v1"}}
+	started := time.Now()
+	var described, reloaded time.Duration
+	var unloaded error
+	for time.Since(started) < 30*time.Second && (described == 0 || reloaded == 0) {
+		time.Sleep(500 * time.Millisecond)
+		if described == 0 {
+			_, err := client.DescribeTaskQueuePartition(ctx, request)
+			if status.Code(err) == codes.FailedPrecondition {
+				described, unloaded = time.Since(started), err
+			} else if err != nil {
+				t.Logf("%s describe while unloading: %v", owner, err)
+			}
+		}
+		if reloaded == 0 {
+			forced, err := client.ForceLoadTaskQueuePartition(ctx, force)
+			if err != nil {
+				t.Logf("%s force load while unloading: %v", owner, err)
+			} else if forced.WasUnloaded {
+				reloaded = time.Since(started)
+			}
+		}
+	}
+	t.Logf("%s idle partitions: described one unloaded after %v, forced one after %v", owner, described, reloaded)
+	if described == 0 {
+		t.Errorf("%s: DescribeTaskQueuePartition with OnlyIfLoaded keeps the partition loaded", owner)
+	}
+	if reloaded == 0 {
+		t.Errorf("%s: ForceLoadTaskQueuePartition keeps the partition loaded", owner)
+	}
+	compare("idle-unloaded", status.Convert(unloaded).Proto())
 }
 
 func inspectTransfer(t *testing.T, ctx context.Context, servers *cluster.Cluster, frontend admin.AdminServiceClient, direct *grpc.ClientConn, namespace, id string, compare func(string, proto.Message)) {
