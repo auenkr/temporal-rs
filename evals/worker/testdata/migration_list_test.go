@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
@@ -30,8 +32,9 @@ type listProbeInput struct {
 
 type listProbePage struct {
 	Executions []struct {
-		ID  string `json:"business_id"`
-		Run string `json:"run_id"`
+		ID        string `json:"business_id"`
+		Run       string `json:"run_id"`
+		Archetype uint32 `json:"archetype_id"`
 	}
 	NextPageToken                []byte
 	LastStartTime, LastCloseTime time.Time
@@ -109,11 +112,19 @@ func TestReadOnlyMigrationList(t *testing.T) {
 	defer cli.Close()
 	_, err = cli.WorkflowService().RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 	require.NoError(t, err)
-	const query = "WorkflowType = 'listSeed' AND ExecutionStatus = 'Completed'"
+	chasmKind := os.Getenv("LIST_CHASM")
+	require.Contains(t, []string{"", "activity", "scheduler"}, chasmKind)
+	query := "WorkflowType = 'listSeed' AND ExecutionStatus = 'Completed'"
+	var archetype uint32
+	if chasmKind != "" {
+		archetype = farm.Fingerprint32([]byte(chasmKind + "." + chasmKind))
+		query = fmt.Sprintf("TemporalNamespaceDivision = '%d'", archetype)
+	}
 	wait := func(n int64) {
-		require.Eventually(t, func() bool {
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
 			r, err := cli.CountWorkflow(ctx, &ws.CountWorkflowExecutionsRequest{Namespace: ns, Query: query})
-			return err == nil && r.Count == n
+			require.NoError(check, err)
+			require.Equal(check, n, r.Count, "%s", query)
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	wait(0)
@@ -127,11 +138,15 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		return client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: time.Minute}
 	}
 	seeds := map[string]string{}
-	for range 3 {
-		run, err := cli.ExecuteWorkflow(ctx, options(), listSeed)
-		require.NoError(t, err)
-		require.NoError(t, run.Get(ctx, nil))
-		seeds[run.GetID()] = run.GetRunID()
+	if chasmKind != "" {
+		seeds = seedListChasm(t, ctx, cli.WorkflowService(), ns, chasmKind)
+	} else {
+		for range 3 {
+			run, err := cli.ExecuteWorkflow(ctx, options(), listSeed)
+			require.NoError(t, err)
+			require.NoError(t, run.Get(ctx, nil))
+			seeds[run.GetID()] = run.GetRunID()
+		}
 	}
 	wait(3)
 	since := time.Now()
@@ -247,16 +262,17 @@ func TestReadOnlyMigrationList(t *testing.T) {
 					pages = append(pages, reference{in, data})
 					require.Len(t, page.Executions, size)
 					for _, e := range page.Executions {
+						require.Equal(t, archetype, e.Archetype)
 						seen[e.ID] = e.Run
 					}
 					require.Equal(t, size == 0, page.LastStartTime.IsZero())
-					require.Equal(t, size == 0, page.LastCloseTime.IsZero())
+					require.Equal(t, size == 0 || archetype != 0, page.LastCloseTime.IsZero())
 					if size == 2 {
 						require.NotEmpty(t, page.NextPageToken)
 						in.Token = page.NextPageToken
 					} else {
 						require.Empty(t, page.NextPageToken)
-						in.Query = "WorkflowId = 'absent'"
+						in.Query = query + " AND WorkflowId = 'absent'"
 						in.Token = nil
 					}
 				}
@@ -295,5 +311,21 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}
 	}
 	wait(3)
+	if chasmKind != "" {
+		desc, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+		require.NoError(t, err)
+		require.Equal(t, enums.NAMESPACE_STATE_REGISTERED, desc.NamespaceInfo.State)
+		for id, run := range seeds {
+			require.Equal(t, run, listChasmRoot(t, ctx, desc.NamespaceInfo.Id, id))
+			if chasmKind == "scheduler" {
+				d, err := cli.WorkflowService().DescribeSchedule(ctx, &ws.DescribeScheduleRequest{Namespace: ns, ScheduleId: id})
+				require.NoError(t, err)
+				require.True(t, d.GetSchedule().GetState().GetPaused())
+				require.NotNil(t, d.Info)
+				require.Zero(t, d.Info.ActionCount)
+			}
+		}
+		t.Logf("verified CHASM frontend=%s kind=%s archetype=%d roots=3", frontend, chasmKind, archetype)
+	}
 	t.Logf("verified list-only frontend=%s pages=12 guards=8 counts-disabled=4", frontend)
 }
