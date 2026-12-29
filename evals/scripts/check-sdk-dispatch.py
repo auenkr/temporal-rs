@@ -2,6 +2,7 @@
 from collections import Counter
 import copy
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -52,7 +53,11 @@ def verify(rows, pickups):
 
 root = Path(sys.argv[1])
 summary = {}
-for arm in ('gggg', 'rrrr'):
+arms = ['gggg', 'rrrr']
+if os.getenv('CANARY_APP_MIXED') == 'true':
+    arms = [arm for arm in sdk['ARMS'] if arm.endswith('g')]
+    require(len(arms) == 8 and (root / 'arms.txt').read_text().splitlines() == arms, 'wrong mixed plan')
+for arm in arms:
     folder = root / arm / 'application'
     rows = [json.loads(line, object_pairs_hook=sdk['unique']) for line in (folder / 'dispatch.jsonl').read_text().splitlines()]
     require(Counter(r['kind'] for r in rows)['activity'] == 6 and
@@ -80,4 +85,12 @@ for arm in ('gggg', 'rrrr'):
                 raise ValueError('accepted ' + reason)
         summary[arm][name] = result
         print('SDK defaults', arm, name, json.dumps(result, sort_keys=True), 'controls=3')
+    counts = Counter()
+    for observation in summary[arm].values():
+        counts.update(observation['workflow'])
+        counts['sticky_requested'] += observation['sticky_requested']
+        counts['eager_requested'] += observation['eager_requested']
+        for attempt, path in enumerate(observation['activity'], 1):
+            counts[f'attempt_{attempt}_{path}'] += 1
+    print('Routing observed', arm, json.dumps(dict(counts), sort_keys=True))
 (root / 'dispatch.json').write_text(json.dumps(summary, indent=2) + '\n')
