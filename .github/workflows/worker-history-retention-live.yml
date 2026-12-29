@@ -7,9 +7,6 @@ on:
         type: choice
         options: [go, rust]
         default: go
-  push:
-    branches: [wip/dec29-scanner-rust-history]
-    paths: [.github/workflows/worker-history-retention-live.yml]
 permissions:
   contents: read
 jobs:
@@ -34,7 +31,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RETENTION_HISTORY: ${{ inputs.history || 'rust' }}
+      RETENTION_HISTORY: ${{ inputs.history }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
