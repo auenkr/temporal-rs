@@ -6,9 +6,6 @@ on:
         type: boolean
         description: Kill and reap the selected service instead of graceful shutdown
         default: false
-  push:
-    branches: [wip/dec29-acb703-crash-sql]
-    paths: [.github/workflows/temporal-sdk-live.yml]
 permissions:
   contents: read
 jobs:
@@ -24,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_CRASH: ${{ github.event_name == 'push' || inputs.crash }}
+      CANARY_CRASH: ${{ inputs.crash && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
