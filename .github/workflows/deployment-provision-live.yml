@@ -1,7 +1,13 @@
 name: Isolated controller provisioning
 on:
+  push:
+    branches: [wip/dec30-controller-actions]
   workflow_dispatch:
     inputs:
+      controller_actions:
+        description: Exercise bounded no-sync scaling decisions on the private timer queue
+        type: boolean
+        default: false
       controller_timers:
         description: Fire private controller timers across both replacements
         type: boolean
@@ -46,11 +52,12 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      CONTROLLER_TIMERS: ${{ inputs.controller_timers && '1' || '0' }}
+      CONTROLLER_ACTIONS: ${{ (github.event_name == 'push' || inputs.controller_actions) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (github.event_name == 'push' || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (github.event_name == 'push' || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (github.event_name == 'push' || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (github.event_name == 'push' || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -72,10 +79,78 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers}_test.go
+          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go
           git diff -- worker/testdata > "$RESULTS/go-format.patch"
-          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers}_test.go cmd/evals/
+          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
+          if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+            ../bin/provision.test -test.run '^TestControllerBounds/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/{src/deployment/workflow,src/deployment/workflow/{controller,creation,provision,version,version/compute},tests/fixtures/provision_live}.rs
+          git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
+          cp crates/temporal-worker/{tests/fixtures,examples}/provision_live.rs
+          cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
+          cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests
+          if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+            cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests::pinned_bounds -- --ignored
+          fi
+          cargo build --locked -p temporal-worker --features sdk --example provision_live
+          cargo clippy --locked -p temporal-worker --lib -- -D warnings
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          # Refuse just the test version start, after the real controller has accepted the update.
+          sed -i '/logger.Info("starting worker deployment version workflow"/i\    if input.BuildId == "rollback" \&\& input.DeploymentName == "eval-go-rollback" { return errors.New("fixture version start refused") }' service/worker/workerdeployment/activities.go
+          git diff > "$RESULTS/go-fault.patch"
+          grep -F 'fixture version start refused' "$RESULTS/go-fault.patch"
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        shell: bash
+        run: |
+          ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          if [[ "$CONTROLLER_SWITCH" == 1 ]]; then
+            test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
+            if [[ "$CONTROLLER_TIMERS" == 1 ]]; then
+              test "$(grep -c 'verified fired timers ' "$RESULTS/live.log")" = 2
+            fi
+            if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+              test "$(grep -c 'verified bounded invocation ' "$RESULTS/live.log")" = 2
+              test "$(find "$RESULTS" -name '*.invoke' | wc -l)" = 2
+            fi
+            expected=4
+            if [[ "$CONTROLLER_INTERRUPT" == 1 ]]; then
+              expected=6
+              test "$(grep -c 'verified interrupted ' "$RESULTS/live.log")" = 2
+              test "$(grep -c 'provider delivery ' "$RESULTS/live.log")" = 4
+            fi
+            test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = "$expected"
+            test "$(grep -c 'verified scaling ' "$RESULTS/live.log")" = 3
+            exit 0
+          fi
+          test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 2
+          if [[ "$PROVISION_SCALING" == 1 ]]; then
+            if [[ "$PROVISION_RUST_CONTROLLER" == 1 ]]; then
+              grep -F 'verified private Rust controller' "$RESULTS/live.log"
+            fi
+            grep -o 'verified scaling .*' "$RESULTS/live.log" > "$RESULTS/scaling"
+            test "$(wc -l < "$RESULTS/scaling")" = 6
+            diff -u <(head -3 "$RESULTS/scaling") <(tail -3 "$RESULTS/scaling")
+          else
+            test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: provision-live
+          path: results -test.v
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
