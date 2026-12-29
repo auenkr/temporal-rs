@@ -45,6 +45,7 @@ func TestScannerInFlight(t *testing.T) {
 		require.EqualValues(t, 48, count)
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "inflight-" + id, TaskQueue: scannerQueue}, scannerWorkflow)
 		require.NoError(t, err)
+		var observed time.Time
 		blocked := func() {
 			t.Helper()
 			require.Eventually(t, func() bool {
@@ -60,6 +61,7 @@ func TestScannerInFlight(t *testing.T) {
 				a := d.PendingActivities[0]
 				return a.LastHeartbeatTime != nil && a.Attempt == 1 && a.LastWorkerIdentity == owner
 			}, time.Minute, 100*time.Millisecond)
+			observed = time.Now()
 			t.Logf("blocked run=%s attempt=1 owner=%s locker=%d", run.GetRunID(), owner, locker)
 		}
 		blocked()
@@ -78,6 +80,10 @@ func TestScannerInFlight(t *testing.T) {
 				require.NoError(t, err)
 				if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 					require.Equal(t, 5*time.Minute, a.HeartbeatTimeout.AsDuration())
+					require.Equal(t, 10*time.Second, a.RetryPolicy.GetInitialInterval().AsDuration())
+					require.Equal(t, 1.7, a.RetryPolicy.GetBackoffCoefficient())
+					require.Equal(t, 5*time.Minute, a.RetryPolicy.GetMaximumInterval().AsDuration())
+					require.Zero(t, a.RetryPolicy.GetMaximumAttempts())
 					require.Equal(t, scannerQueue, a.TaskQueue.Name)
 					scheduled++
 				}
@@ -85,6 +91,15 @@ func TestScannerInFlight(t *testing.T) {
 					require.EqualValues(t, 2, a.Attempt)
 					require.Equal(t, survivor, a.Identity)
 					require.NotNil(t, a.LastFailure)
+					switch os.Getenv("SCANNER_HOSTS") {
+					case "go-rust":
+						require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+					case "rust-go":
+						require.NotNil(t, a.LastFailure.GetCause().GetCanceledFailureInfo())
+						require.NotNil(t, a.LastFailure.GetApplicationFailureInfo())
+						require.False(t, a.LastFailure.GetApplicationFailureInfo().GetNonRetryable())
+					}
+					t.Logf("since final lock observation start_event=%s completed_history_read=%s", e.EventTime.AsTime().Sub(observed), time.Since(observed))
 					t.Logf("retry run=%s attempt=%d owner=%s previous=%v", run.GetRunID(), a.Attempt, survivor, a.LastFailure)
 					started++
 				}

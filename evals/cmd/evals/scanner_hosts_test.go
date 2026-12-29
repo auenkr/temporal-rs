@@ -53,7 +53,11 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	if mode == "" {
 		t.Skip("disposable SQL scanner comparison")
 	}
-	require.Contains(t, []string{"go", "rust", "ring"}, mode)
+	require.Contains(t, []string{"go", "rust", "ring", "go-rust", "rust-go"}, mode)
+	mixed := mode == "go-rust" || mode == "rust-go"
+	if mixed {
+		require.NotNil(t, interrupt)
+	}
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "postgres12", os.Getenv("SQL_PLUGIN"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
@@ -72,13 +76,23 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	if mode != "go" {
 		ns, kind = "evals-scanners-"+uuid.NewString(), cluster.Rust
 		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1", "TEMPORAL_WORKER_SCANNER_EVAL=1")
-		if mode == "rust" {
+		if mode == "rust" || mixed {
 			env = append(env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 		}
 	}
 	dir := filepath.Join(os.Getenv("SCANNER_RESULTS"), mode)
 	require.NoError(t, os.MkdirAll(dir, 0700))
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	workers := []string{kind, kind}
+	if mixed {
+		bins["scoped"] = os.Getenv("SCOPED_GO_SERVER")
+		require.NotEmpty(t, bins["scoped"])
+		if mode == "go-rust" {
+			workers[0] = "scoped"
+		} else {
+			workers[1] = "scoped"
+		}
+	}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": kind}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins})
 	require.NoError(t, err)
@@ -111,7 +125,7 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	log, err := os.Create(filepath.Join(dir, "second.log"))
 	require.NoError(t, err)
 	defer log.Close()
-	cmd := exec.CommandContext(ctx, bins[kind], "--allow-no-auth", "start", "--service", "worker")
+	cmd := exec.CommandContext(ctx, bins[workers[1]], "--allow-no-auth", "start", "--service", "worker")
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.Env = append(env, "WORKER_GRPC_PORT=7249", "WORKER_MEMBERSHIP_PORT=6949")
 	startSecond := func() {
@@ -139,8 +153,20 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	svc := cli.WorkflowService()
 	leaving := 0
 	if kind == cluster.Rust {
+		// Go SDK workers require the namespace at startup. Stop the bootstrap
+		// Worker before registering it so it cannot take the first scan.
+		if mode == "go-rust" {
+			require.NoError(t, c.StopService("worker"))
+			members()
+		}
 		_, err = svc.RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 		require.NoError(t, err)
+		if mode == "go-rust" {
+			impl["worker"] = workers[0]
+			require.NoError(t, c.StartService(ctx, "worker"))
+			pids[0] = c.PIDs()["worker"]
+			require.NotEqual(t, initial["worker"], pids[0])
+		}
 		if mode == "ring" {
 			desc, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
 			require.NoError(t, err)
@@ -245,7 +271,7 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	var recoverRun func(string)
 	if mode != "ring" {
 		members(addresses[0])
-		_, err = verifiedExecutable(pids[0], kind)
+		_, err = verifyBinary(pids[0], bins[workers[0]])
 		require.NoError(t, err)
 		for _, scan := range scans {
 			runs[scan] = cron(scan)
@@ -261,7 +287,7 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	}
 	require.NotEqual(t, pids[0], pids[1])
 	for i, pid := range pids {
-		path, err := verifiedExecutable(pid, kind)
+		path, err := verifyBinary(pid, bins[workers[i]])
 		require.NoError(t, err)
 		t.Logf("pid=%d exe=%s address=%s identity=%s", pid, path, addresses[i], owners[i])
 	}
@@ -289,7 +315,7 @@ func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 		require.NoError(t, cmd.Wait())
 	}
 	members(addresses[remaining])
-	_, err = verifiedExecutable(pids[remaining], kind)
+	_, err = verifyBinary(pids[remaining], bins[workers[remaining]])
 	require.NoError(t, err)
 	if recoverRun != nil {
 		recoverRun(owners[remaining])
