@@ -684,31 +684,8 @@ func TestRestoreTransport(t *testing.T) {
 	require.Equal(t, 2, started)
 	require.Equal(t, 2, completed)
 	require.Equal(t, []string{first, identity, identity}, owners)
-	pending()
-	for _, c := range []*restoreCluster{a, b} {
-		must(awaitRestore(ctx, c.name+" final restore state", func(ctx context.Context) error {
-			ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, get)
-			if err != nil {
-				return err
-			}
-			if exclude {
-				require.Len(t, ns.ReplicationConfig.Clusters, 1)
-				require.Equal(t, a.name, ns.ReplicationConfig.Clusters[0].GetClusterName())
-				t.Logf("final %s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
-				if c == b {
-					require.Equal(t, id, ns.Info.Id)
-					require.Equal(t, job.RestoreID, ns.GetRestoreInfo().GetRestoreId())
-					require.Equal(t, enums.NAMESPACE_RESTORE_STATE_RUNNING, ns.RestoreInfo.State)
-					require.Nil(t, ns.RestoreInfo.CloseTime)
-					require.Equal(t, job.RestoreVersion+1, ns.ConfigVersion)
-					return nil
-				}
-			}
-			if ns.Info.Id != id || ns.GetRestoreInfo().GetRestoreId() != job.RestoreID || ns.GetRestoreInfo().GetState() != enums.NAMESPACE_RESTORE_STATE_COMPLETED || ns.RestoreInfo.CloseTime == nil || ns.ConfigVersion <= job.RestoreVersion {
-				return fmt.Errorf("unexpected restore %v", ns)
-			}
-			return nil
-		}))
+	checkReceiver := func(c *restoreCluster) {
+		t.Helper()
 		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", c.name+"-go.log"))
 		must(err)
 		if outage && !exclude && retire == nil && c == b {
@@ -741,5 +718,97 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		require.ElementsMatch(t, want, got)
 		t.Logf("owner=%s receiver=%s pid=%d restore=%s deliveries=%v", identity, c.name, c.frontend.Process.Pid, job.RestoreID, got)
+	}
+	pending()
+	for _, c := range []*restoreCluster{a, b} {
+		must(awaitRestore(ctx, c.name+" final restore state", func(ctx context.Context) error {
+			ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, get)
+			if err != nil {
+				return err
+			}
+			if exclude {
+				require.Len(t, ns.ReplicationConfig.Clusters, 1)
+				require.Equal(t, a.name, ns.ReplicationConfig.Clusters[0].GetClusterName())
+				t.Logf("final %s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
+				if c == b {
+					require.Equal(t, id, ns.Info.Id)
+					require.Equal(t, job.RestoreID, ns.GetRestoreInfo().GetRestoreId())
+					require.Equal(t, enums.NAMESPACE_RESTORE_STATE_RUNNING, ns.RestoreInfo.State)
+					require.Nil(t, ns.RestoreInfo.CloseTime)
+					require.Equal(t, job.RestoreVersion+1, ns.ConfigVersion)
+					return nil
+				}
+			}
+			if ns.Info.Id != id || ns.GetRestoreInfo().GetRestoreId() != job.RestoreID || ns.GetRestoreInfo().GetState() != enums.NAMESPACE_RESTORE_STATE_COMPLETED || ns.RestoreInfo.CloseTime == nil || ns.ConfigVersion <= job.RestoreVersion {
+				return fmt.Errorf("unexpected restore %v", ns)
+			}
+			return nil
+		}))
+		checkReceiver(c)
+	}
+	if os.Getenv("RESTORE_REJOIN") != "true" {
+		return
+	}
+	require.True(t, exclude)
+	db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
+	must(err)
+	defer db.Close(ctx)
+	checkClosed := func() int64 {
+		t.Helper()
+		var rows int
+		must(db.QueryRow(ctx, "SELECT count(*) FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)", run.GetRunID()).Scan(&rows))
+		require.Zero(t, rows)
+		closed, err := scoped.DescribeWorkflowExecution(ctx, run.GetID(), "")
+		must(err)
+		info := closed.WorkflowExecutionInfo
+		require.Equal(t, run.GetRunID(), info.Execution.RunId)
+		require.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, info.Status)
+		require.Empty(t, closed.PendingActivities)
+		require.Positive(t, info.HistoryLength)
+		return info.HistoryLength
+	}
+	length := checkClosed()
+	closedNamespace, err := admin.NewAdminServiceClient(a.conn).GetNamespace(ctx, get)
+	must(err)
+	require.Equal(t, job.RestoreVersion+2, closedNamespace.ConfigVersion)
+	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, closedNamespace.RestoreInfo.State)
+	rejoin := time.Now()
+	_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
+	must(err)
+	checkReplica := func(ctx context.Context, c *restoreCluster) error {
+		ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, get)
+		if err != nil {
+			return err
+		}
+		if ns.ConfigVersion != closedNamespace.ConfigVersion+1 || !proto.Equal(ns.RestoreInfo, closedNamespace.RestoreInfo) {
+			return fmt.Errorf("%s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
+		}
+		require.Equal(t, id, ns.Info.Id)
+		require.Equal(t, a.name, ns.ReplicationConfig.ActiveClusterName)
+		var names []string
+		for _, replica := range ns.ReplicationConfig.Clusters {
+			names = append(names, replica.ClusterName)
+		}
+		require.ElementsMatch(t, []string{a.name, b.name}, names)
+		return nil
+	}
+	for _, c := range []*restoreCluster{a, b} {
+		must(awaitRestore(ctx, c.name+" rejoined", func(ctx context.Context) error {
+			return checkReplica(ctx, c)
+		}))
+		t.Logf("%s converged version=%d restore=%v elapsed=%s", c.name, closedNamespace.ConfigVersion+1, closedNamespace.RestoreInfo, time.Since(rejoin))
+	}
+	// Keep both receivers and the scoped Worker alive beyond convergence.
+	for sample := 0; sample < 3; sample++ {
+		if sample > 0 {
+			time.Sleep(5 * time.Second)
+		}
+		require.Equal(t, length, checkClosed())
+		pending()
+		for _, c := range []*restoreCluster{a, b} {
+			must(checkReplica(ctx, c))
+			checkReceiver(c)
+		}
+		t.Logf("sample=%d closed run=%s history=%d SQL activity rows=0 elapsed=%s", sample, run.GetRunID(), length, time.Since(rejoin))
 	}
 }
