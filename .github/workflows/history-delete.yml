@@ -119,8 +119,35 @@ jobs:
           system.forceNexusEndpointRefreshOnRead:
             - value: true
           EOF
+      - name: Issue test-only loopback certificates for outbound History
+        if: inputs.scenario == 'nexus_external_tls'
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/nexus-history-tls"
+          cd "$RUNNER_TEMP/nexus-history-tls"
+          for ca in local other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Fixture-$ca" \
+              -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+              -keyout "$ca.key" -out "$ca.pem"
+          done
+          for role in trusted wrong foreign; do
+            ca=local
+            ip=127.0.0.1
+            if [[ $role == wrong ]]; then ip=127.0.0.2; fi
+            if [[ $role == foreign ]]; then ca=other; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=Fixture-$role" -keyout "$role.key" -out "$role.csr"
+            printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$ip" > extensions
+            openssl x509 -req -days 1 -in "$role.csr" -CA "$ca.pem" -CAkey "$ca.key" -CAcreateserial -extfile extensions -out "$role.pem"
+            openssl verify -purpose sslserver -verify_ip "$ip" -CAfile "$ca.pem" "$role.pem"
+          done
+          cat /etc/ssl/certs/ca-certificates.crt local.pem > roots.pem
+          for role in wrong foreign; do
+            if openssl verify -purpose sslserver -verify_ip 127.0.0.1 -CAfile roots.pem "$role.pem"; then exit 1; fi
+          done
+          rm local.key other.key
       - name: Set the external callback template on this disposable runner
-        if: inputs.scenario == 'nexus_external'
+        if: inputs.scenario == 'nexus_external' || inputs.scenario == 'nexus_external_tls'
         run: |
           test "$DYNAMIC_CONFIG" = config/matrix.yaml
           cat >> evals/config/matrix.yaml <<'EOF'
@@ -391,13 +418,16 @@ jobs:
             done
           done
       - name: Verify standalone Nexus Describe across History replacement
-        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external'
+        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external' || inputs.scenario == 'nexus_external_tls'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           for pair in go:go rust:go rust:rust go:rust; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
-            if [[ $EVALS_SCENARIO == nexus_external ]]; then
+            if [[ $EVALS_SCENARIO == nexus_external_tls ]]; then
+              test "$(grep -Fxc "Nexus TLS ${pair%:*}->${pair#*:} trusted=4 wrong=blocked foreign=blocked" "$trace")" = 1
+            fi
+            if [[ $EVALS_SCENARIO == nexus_external || $EVALS_SCENARIO == nexus_external_tls ]]; then
               test "$(grep -Fxc "Nexus external ${pair%:*}->${pair#*:} async=1 cancel=1 sync=1 redirect=1 followed=0 replay=0" "$trace")" = 1
             fi
             if [[ $EVALS_SCENARIO == nexus_cross_namespace ]]; then
@@ -413,6 +443,9 @@ jobs:
               test "$(grep -c "^Nexus Describe wake matched explicit=$flag " results/$side.trace)" = "$((2*pairs))"
             done
           done
+      - name: Remove disposable History TLS materials
+        if: always() && inputs.scenario == 'nexus_external_tls'
+        run: rm -rf "${RUNNER_TEMP:?}/nexus-history-tls"
       - name: Compare standalone Nexus terminate replay and deletion
         if: inputs.scenario == 'nexus_operation_close'
         run: |

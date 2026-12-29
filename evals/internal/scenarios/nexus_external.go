@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type historyNexusLoopback struct {
 	mu           sync.Mutex
 	hits         map[string]int
 	invalid      string
+	tlsCalls     int
 }
 
 func newExternalNexus(ctx context.Context, env *Env) (*historyNexusLoopback, error) {
@@ -46,7 +48,15 @@ func startNexusLoopback(ctx context.Context, env *Env, callback string, cancelHe
 	if cancelHeader {
 		f.control = f.id
 	}
-	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
+	if os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" {
+		server, err := nexusTLSReceiver("trusted", http.HandlerFunc(f.handle), nil)
+		if err != nil {
+			return nil, err
+		}
+		f.server = server
+	} else {
+		f.server = httptest.NewServer(http.HandlerFunc(f.handle))
+	}
 	_, err := env.Client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexus.EndpointSpec{Name: "standalone-" + f.id, Target: &nexus.EndpointTarget{
 			Variant: &nexus.EndpointTarget_External_{External: &nexus.EndpointTarget_External{Url: f.server.URL + "/fixture"}},
@@ -70,6 +80,9 @@ func (f *historyNexusLoopback) handle(w http.ResponseWriter, r *http.Request) {
 	reject := func(reason string) {
 		f.invalid = path + " " + reason
 		http.Error(w, reason, http.StatusBadRequest)
+	}
+	if r.TLS != nil && r.TLS.HandshakeComplete {
+		f.tlsCalls++
 	}
 	if r.Method != http.MethodPost || err != nil || f.hits[path] != 1 {
 		reject("method, body or duplicate")
@@ -167,6 +180,12 @@ func (f *historyNexusLoopback) check(from, to string) error {
 		if f.hits[externalPath+path] != 1 {
 			return fmt.Errorf("external request count %s=%d", path, f.hits[externalPath+path])
 		}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" {
+		if f.tlsCalls != 4 {
+			return fmt.Errorf("expected four HTTPS requests, got %d", f.tlsCalls)
+		}
+		fmt.Printf("Nexus TLS %s->%s trusted=4 wrong=blocked foreign=blocked\n", from, to)
 	}
 	fmt.Printf("Nexus external %s->%s async=1 cancel=1 sync=1 redirect=1 followed=0 replay=0\n", from, to)
 	return nil

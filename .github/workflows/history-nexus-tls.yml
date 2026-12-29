@@ -1,0 +1,10 @@
+name: Outbound standalone Nexus TLS interoperability
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_external_tls

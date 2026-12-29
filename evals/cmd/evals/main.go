@@ -814,7 +814,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "nexus_inbound" {
 		selected = []scenarios.Scenario{scenarios.NexusInbound(impl["history"])}
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_cancel_swap" || focus == "nexus_cross_namespace" || focus == "nexus_external" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_cancel_swap" || focus == "nexus_cross_namespace" || focus == "nexus_external" || focus == "nexus_external_tls" {
 		selected = []scenarios.Scenario{scenarios.NexusCancelSwap(impl["history"], focus)}
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_backoff" || focus == "nexus_overdue" || focus == "nexus_cancel_pending" {
