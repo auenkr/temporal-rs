@@ -1,9 +1,6 @@
 name: Scanner range takeover
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-scanner-range-takeover]
-    paths: [.github/workflows/scanner-range-takeover.yml]
 permissions:
   contents: read
 jobs:
