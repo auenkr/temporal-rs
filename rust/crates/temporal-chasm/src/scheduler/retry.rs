@@ -418,7 +418,7 @@ mod tests {
                 let updated = tree.close(&mut backend, None).unwrap().updated;
                 backend.commit();
                 let (deferred, _) = state(&tree, &backend);
-                assert_eq!(starts(&deferred), [rust.clone()], "{row}");
+                assert_eq!(starts(&deferred), std::slice::from_ref(&rust), "{row}");
                 let root = deferred.scheduler_state.as_ref().unwrap();
                 assert_eq!(root, after.scheduler_state.as_ref().unwrap(), "{row}");
                 if active::fresh(root.schedule.as_ref().unwrap()) {
