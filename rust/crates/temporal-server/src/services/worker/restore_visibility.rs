@@ -205,7 +205,11 @@ async fn build(
                 .insert(ns.id().to_owned(), target.to_owned())
                 .is_some()
         {
-            return Err("restore needs distinct registered local targets".into());
+            return Err(if remote.is_some() {
+                "restore needs a registered global target active here with the named peer".into()
+            } else {
+                "restore needs distinct registered local targets".into()
+            });
         }
     }
     let manager = schedule_invariants::store(

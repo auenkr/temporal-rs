@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-remote-startup]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-remote]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +37,8 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ inputs.path == 'startup-remote' && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'transport' }}
+      RESTORE_REMOTE_STARTUP: ${{ github.event_name == 'push' || inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
     steps:
@@ -110,7 +113,10 @@ jobs:
               grep -F 'TRANSFER control=' "$runtime"
             fi
           fi
-          if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+          if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then
+            git diff --exit-code HEAD -- crates
+            rustfmt --check --edition 2024 --config skip_children=true "$worker"
+          elif [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    restore_visibility::build_replicated(shared, "evals-restore-target", "standby").await' "$worker"
             grep -F 'restore_visibility::build_replicated' "$worker"
           elif [[ "$RESTORE_CASE" == discovery ]]; then
@@ -139,8 +145,10 @@ jobs:
           if [[ "$RESTORE_CASE" == startup || "$RESTORE_CASE" == startup-routing ]]; then
             git diff --exit-code HEAD -- service
           elif [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
-            cp ../evals/worker/testdata/restore_owner.go service/worker/
-            cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
+            if [[ "$RESTORE_REMOTE_STARTUP" != true ]]; then
+              cp ../evals/worker/testdata/restore_owner.go service/worker/
+              cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
+            fi
             if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
               # Park only the original Operator job while bootstrap Workers replicate.
               sed -i 's/primitives.DefaultWorkerTaskQueue/primitives.DefaultWorkerTaskQueue + "-parked"/' service/frontend/operator_handler_restore.go
@@ -148,7 +156,9 @@ jobs:
               sed -i '/return \&adminservice.RefreshWorkflowTasksResponse{}, nil/i\    println("RESTORE_RECEIVED", request.NamespaceId, request.Execution.WorkflowId, request.Execution.RunId, request.MinNamespaceConfigVersion)' service/frontend/admin_handler.go
               grep -F 'RESTORE_RECEIVED' service/frontend/admin_handler.go
               # Use the real Go Bean and visibility manager without the local page barrier.
-              sed -i 's/temporal_restore_live_visibility/visibility_active/g;s/temporal_restore_live/global_active/g;s/if r, ok := component/if _, ok := component/;/r.BindRestoreEval(dir, id)/d' service/worker/restore_owner.go
+              if [[ "$RESTORE_REMOTE_STARTUP" != true ]]; then
+                sed -i 's/temporal_restore_live_visibility/visibility_active/g;s/temporal_restore_live/global_active/g;s/if r, ok := component/if _, ok := component/;/r.BindRestoreEval(dir, id)/d' service/worker/restore_owner.go
+              fi
               if [[ "$RESTORE_MIXED" == true ]]; then
                 cp ../evals/worker/testdata/restore_ring.go service/worker/
                 test -z "$(gofmt -l service/worker/restore_ring.go)"
@@ -161,9 +171,14 @@ jobs:
                 grep -F 'TRANSFER control=' service/worker/pernamespaceworker.go
               fi
             fi
-            sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
-            grep -F 'wm.startRestoreEval' service/worker/worker.go
-            test -z "$(gofmt -l service/worker/{restore_owner.go,restorenamespace/restore_barrier.go})"
+            if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then
+              test -z "$(git status --porcelain -- service/worker)"
+              git diff HEAD -- service/frontend > "$RESULTS/receiver.patch"
+            else
+              sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
+              grep -F 'wm.startRestoreEval' service/worker/worker.go
+              test -z "$(gofmt -l service/worker/{restore_owner.go,restorenamespace/restore_barrier.go})"
+            fi
           fi
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -175,6 +190,7 @@ jobs:
             root="$RESULTS"
             failed=0
             sides=(go rust)
+            if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then sides=(rust); fi
             if [[ "$RESTORE_CASE" == ring && "$RESTORE_MIXED" != true ]]; then sides=(rust); fi
             for side in "${sides[@]}"; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
