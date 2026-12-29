@@ -1,4 +1,5 @@
 """Verify the public batch result, individual effects and actual Worker ownership."""
+import base64
 import copy
 import json
 import os
@@ -10,6 +11,8 @@ import uuid
 sdk = runpy.run_path(str(Path(__file__).with_name('check-sdk-canary.py')))
 require = sdk['require']
 chain = os.getenv('CANARY_BATCH_CHAIN') == 'true'
+swap = os.getenv('CANARY_BATCH_SWAP') == 'true'
+require(not swap or chain, 'swap requires chain')
 count = 11 if chain else 3
 targets = [f'target-{i}' for i in range(1, count + 1)]
 query_mode = os.getenv('CANARY_BATCH_QUERY') == 'true'
@@ -17,6 +20,77 @@ capped = os.getenv('CANARY_BATCH_CAP') == 'true'
 require(not chain or capped, 'chain requires cap')
 require(not capped or query_mode, 'cap requires query')
 controls = ['control', 'targetX-1'] if query_mode else ['control']
+
+
+def handoff(data, arm, hostname):
+    first, last = data['before.json'], data['after.json']
+    ns = first['worker']['namespace']
+    old, new = first['worker'], last['worker']
+    require(last == data['replacement.json'] and last == dict(first, worker=new), 'peer change')
+    require(old['pid'] == data['reaped.json'] and new['pid'] > 0 and
+            new['pid'] not in [p['pid'] for p in first.values()], 'worker PID')
+    impl = 'rust' if arm == 'gggg' else 'go'
+    require(new['namespace'] == ns and new['impl'] == impl and
+            new['path'] == os.environ[impl.upper() + '_SERVER'], 'replacement binary')
+
+    def identity(worker):
+        host = hostname
+        if worker['impl'] == 'rust':
+            require(worker['batch_namespace'] == ns, 'replacement scope')
+            host = 'rust-worker-' + str(worker['pid'])
+        return f'temporal-system@{host}@{ns}'
+
+    partial, stopped = data['partial.json'], data['stopped.json']
+    run = data['runs.json']['cancel-job']
+    for p in (partial, stopped):
+        require(p['Run'] == run and p['Owner'] == identity(old) and p['Attempt'] == 1
+                and p['TotalEstimate'] == count and p['ErrorCount'] == 0 and p['PageToken']
+                and 0 < p['SuccessCount'] == 2*p['CurrentPage'] < count, 'partial heartbeat')
+    require(0 < stopped['Visible'] < count and partial['CurrentPage'] <= stopped['CurrentPage'], 'stopped progress')
+    events = data[run + '.json']['events']
+    activity, = [e['activityTaskStartedEventAttributes'] for e in events if 'activityTaskStartedEventAttributes' in e]
+    query = data['preflight.json']['query']
+    key = f"({query}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')".encode().hex()
+    groups = []
+    for tag in ('batch-page', 'batch-cap', 'batch-at'):
+        prefix = f'{tag} {ns} {key} '
+        groups.append([line for line in data['trace'] if line.startswith(prefix)])
+    pages, caps, stamps = groups
+    rows = [line.split(' ')[3:] for line in pages]
+    require(len(pages) == len(stamps) == len(caps) and
+            [line.split(' ')[3:] for line in caps] == [[r[0], '2', *r[1:]] for r in rows], 'raw cap')
+    times = [int(line.split()[3]) for line in stamps]
+    require(times == sorted(set(times)) and [line.split()[4] for line in stamps] ==
+            ['in=' + r[1] for r in rows], 'raw times')
+    split = sum(t < stopped['At'] for t in times)
+    cut = stopped['CurrentPage']
+    require(cut <= split < len(rows), 'missing replacement fetch')
+    for p in (partial, stopped):
+        require(rows[p['CurrentPage']-1][2] == base64.b64decode(p['PageToken']).hex(), 'heartbeat cursor')
+    matched = rows[split][1] == rows[cut-1][2]
+    print(arm, 'first=', stopped['Owner'], 'second=', activity['identity'], 'attempt=', activity['attempt'],
+          'saved=', stopped['SuccessCount'], 'visible=', stopped['Visible'], 'resumed=', matched,
+          'reported=', data['batch.json'].get('completeOperationCount', 0), 'raw_pages=', len(rows))
+    require(matched, 'resume token')
+    require(activity['identity'] == identity(new) and activity['attempt'] == 2, 'retry owner')
+    for name in targets + controls:
+        history = data[data['runs.json'][name] + '.json']['events']
+        require(sum('workflowExecutionCancelRequestedEventAttributes' in e for e in history) == int(name in targets),
+                'handoff cancel count')
+        status = 'CANCELED' if name in targets else 'COMPLETED'
+        require(history[-1]['eventType'] == 'EVENT_TYPE_WORKFLOW_EXECUTION_' + status, 'handoff terminal')
+    print(arm, 'retry owner verified, exact 11 target cancellations and two exclusions, retry rows=',
+          [len(r[3].rstrip(',').split(',')) if r[3] else 0 for r in rows[split:]])
+    issued = []
+    for i, (size, incoming, outgoing, items) in enumerate(rows[:split]):
+        require(size == '1000' and incoming == (rows[i-1][2] if i else ''), 'first cursor')
+        issued.extend(items.rstrip(',').split(','))
+    expected = {f'{ns}-{t}/{data["runs.json"][t]}' for t in targets}
+    require(len(set(issued)) == len(issued) and set(issued) <= expected, 'first selection')
+    # Discard only speculative reads after the durable checkpoint. The
+    # committed prefix plus retry must still account for all eleven targets.
+    data['trace'] = [line for group in groups for line in group[:cut] + group[split:]]
+    data['second'] = identity(new)
 
 
 def verify_pages(arm, ns, query, ids, data):
@@ -67,7 +141,7 @@ def verify_pages(arm, ns, query, ids, data):
 
 def check(data, arm, hostname):
     peers = data['before.json']
-    require(peers == data['after.json'] and set(peers) == set(sdk['ROLES']), 'service set')
+    require((swap or peers == data['after.json']) and set(peers) == set(sdk['ROLES']), 'service set')
     ns = peers['worker']['namespace']
     require(ns.startswith('evals-canary-') and len({p['pid'] for p in peers.values()}) == 4, 'namespace')
     for role, letter in zip(sdk['ROLES'], arm, strict=True):
@@ -125,11 +199,13 @@ def check(data, arm, hostname):
             require(cancels[0]['identity'] == job['identity'] and cancels[0]['cause'] == job['reason'], 'cancel source')
         if name == 'cancel-job':
             tasks = [e['workflowTaskStartedEventAttributes'] for e in events if 'workflowTaskStartedEventAttributes' in e]
-            require(len(tasks) >= 2 and all(t['identity'] == owner for t in tasks), 'workflow owner')
+            second = data['second'] if swap else owner
+            require(len(tasks) >= 2 and tasks[0]['identity'] == owner and tasks[-1]['identity'] == second
+                    and all(t['identity'] in (owner, second) for t in tasks), 'workflow owner')
             start, = [e for e in events if 'activityTaskStartedEventAttributes' in e]
             activity = start['activityTaskStartedEventAttributes']
             end, = [e['activityTaskCompletedEventAttributes'] for e in events if 'activityTaskCompletedEventAttributes' in e]
-            require(activity['identity'] == owner and activity['attempt'] == 1 and end['identity'] == owner
+            require(activity['identity'] == second and activity['attempt'] == (2 if swap else 1) and end['identity'] == second
                     and end['startedEventId'] == start['eventId']
                     and end['scheduledEventId'] == activity['scheduledEventId'], 'activity owner')
         else:
@@ -143,6 +219,8 @@ def check(data, arm, hostname):
 root = Path(sys.argv[1])
 hostname = (root / 'hostname.txt').read_text().strip()
 seen, namespaces = set(), set()
+failures = []
+baseline = None
 for arm in ('gggg', 'gggr'):
     data = sdk['read'](root / arm)
     if query_mode:
@@ -154,13 +232,22 @@ for arm in ('gggg', 'gggr'):
                     f'frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: {namespace}\n' +
                     (f'worker.batcherConcurrency:\n  - value: 1\n    constraints:\n      namespace: {namespace}\n' if chain else ''),
                     'wrong namespace cap')
-    result, owner = check(data, arm, hostname)
+    if swap:
+        try:
+            handoff(data, arm, hostname)
+            result, owner = check(data, arm, hostname)
+        except (ValueError, KeyError, IndexError) as err:
+            print(arm, 'handoff failed', err)
+            failures.append(arm)
+            continue
+    else:
+        result, owner = check(data, arm, hostname)
     ids = data['runs.json']
     ns = data['before.json']['worker']['namespace']
     require(ns not in namespaces and seen.isdisjoint(ids.values()), 'shared evidence')
     namespaces.add(ns)
     seen.update(ids.values())
-    if arm == 'gggg':
+    if baseline is None:
         baseline = result
     require(result == baseline, 'different outcomes')
     for reason in ('job result', 'targets', 'cancel source', 'cancel count', 'terminal', 'activity owner'):
@@ -237,4 +324,5 @@ for arm in ('gggg', 'gggr'):
                   'worker_size=1000 effective=2 rows=2+2+2+2+2+1 cursor=matched')
             continue
         print(arm, 'untargeted=2 preflight_all=2+2+1 preflight_selected=2+1', observed)
+require(not failures, f'failed arms {failures}')
 (root / 'comparison.json').write_text(json.dumps(baseline, indent=2) + '\n')

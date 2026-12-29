@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 )
 
 // A cancellation is submitted only after both independent listings agree
@@ -80,12 +83,52 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string, count int) error {
 	filter := "(" + query + ") AND ExecutionStatus = 'Canceled'"
 	var samples [][2]int64
+	pending := os.Getenv("CANARY_BATCH_SWAP") == "true"
 	err := poll(ctx, func() error {
 		resp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})
 		if err != nil {
 			return err
 		}
 		samples = append(samples, [2]int64{time.Now().UnixNano(), resp.Count})
+		if pending {
+			point, err := readCheckpoint(ctx, c, ns, count)
+			if err != nil {
+				return err
+			}
+			if resp.Count < 1 || resp.Count >= int64(count) {
+				return fmt.Errorf("no partial cancellations at heartbeat")
+			}
+			if err := write(dir, "partial.json", point); err != nil {
+				return err
+			}
+			if err := poll(ctx, func() error {
+				_, err := os.Stat(filepath.Join(dir, "reaped.json"))
+				return err
+			}); err != nil {
+				return err
+			}
+			stopped, err := readCheckpoint(ctx, c, ns, count)
+			if err != nil {
+				return err
+			}
+			if stopped.Run != point.Run || stopped.Owner != point.Owner || stopped.CurrentPage < point.CurrentPage {
+				return fmt.Errorf("checkpoint regressed")
+			}
+			visible, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})
+			if err != nil {
+				return err
+			}
+			stopped.Visible = visible.Count
+			stopped.At = time.Now().UnixNano()
+			fmt.Printf("stopped owner=%s attempt=%d page=%d success=%d visible=%d total=%d token=%x\n", stopped.Owner, stopped.Attempt, stopped.CurrentPage, stopped.SuccessCount, stopped.Visible, stopped.TotalEstimate, stopped.PageToken)
+			if stopped.Visible < 1 || stopped.Visible >= int64(count) {
+				return fmt.Errorf("batch no longer partial")
+			}
+			if err := write(dir, "stopped.json", stopped); err != nil {
+				return err
+			}
+			pending = false
+		}
 		if resp.Count != int64(count) {
 			return fmt.Errorf("visible cancellations %d, want %d", resp.Count, count)
 		}
@@ -95,4 +138,41 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 		return saveErr
 	}
 	return err
+}
+
+type batchCheckpoint struct {
+	PageToken     []byte
+	CurrentPage   int
+	SuccessCount  int
+	ErrorCount    int
+	TotalEstimate int
+	Attempt       int32
+	Owner         string
+	Run           string
+	Visible       int64
+	At            int64
+}
+
+func readCheckpoint(ctx context.Context, c client.Client, ns string, count int) (batchCheckpoint, error) {
+	var p batchCheckpoint
+	desc, err := c.DescribeWorkflowExecution(ctx, ns+"-cancel-job", "")
+	if err != nil {
+		return p, err
+	}
+	if len(desc.PendingActivities) != 1 || desc.GetWorkflowExecutionInfo().GetStatus() != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return p, fmt.Errorf("expected one pending batch activity")
+	}
+	a := desc.PendingActivities[0]
+	if a.HeartbeatDetails == nil || a.LastHeartbeatTime == nil {
+		return p, fmt.Errorf("waiting for batch heartbeat")
+	}
+	if err := converter.GetDefaultDataConverter().FromPayloads(a.HeartbeatDetails, &p); err != nil {
+		return p, err
+	}
+	p.Attempt, p.Owner, p.Run = a.Attempt, a.LastWorkerIdentity, desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+	if p.Attempt != 1 || p.Owner == "" || p.Run == "" || p.CurrentPage < 1 || len(p.PageToken) == 0 ||
+		p.SuccessCount != 2*p.CurrentPage || p.SuccessCount >= count || p.ErrorCount != 0 || p.TotalEstimate != count {
+		return p, fmt.Errorf("invalid partial progress %+v", p)
+	}
+	return p, nil
 }

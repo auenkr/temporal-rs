@@ -131,9 +131,13 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	if err != nil {
 		return err
 	}
+	var resultErr error
 	if desc.JobId != job || desc.State != enum.BATCH_OPERATION_STATE_COMPLETED || desc.OperationType != enum.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW ||
 		desc.Identity != identity || desc.Reason != reason || desc.Query != query || desc.CompleteOperationCount != int64(count) || desc.FailureOperationCount != 0 || len(desc.Executions) != len(targets) {
-		return fmt.Errorf("unexpected batch result %v", desc)
+		resultErr = fmt.Errorf("unexpected batch result %v", desc)
+		if os.Getenv("CANARY_BATCH_SWAP") != "true" {
+			return resultErr
+		}
 	}
 	for i, target := range targets {
 		if !proto.Equal(target, desc.Executions[i]) {
@@ -187,7 +191,7 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	if err := write(dir, "runs.json", ids); err != nil {
 		return err
 	}
-	return poll(ctx, func() error {
+	err = poll(ctx, func() error {
 		list, err := svc.ListBatchOperations(ctx, &api.ListBatchOperationsRequest{Namespace: ns})
 		if err != nil {
 			return err
@@ -229,4 +233,8 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		}
 		return save("visibility", page)
 	})
+	if err != nil {
+		return err
+	}
+	return resultErr
 }

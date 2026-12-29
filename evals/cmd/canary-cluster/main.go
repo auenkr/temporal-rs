@@ -40,6 +40,10 @@ func run() error {
 	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
 	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
 	chain := os.Getenv("CANARY_BATCH_CHAIN") == "true"
+	swap := os.Getenv("CANARY_BATCH_SWAP") == "true"
+	if swap && !chain {
+		return fmt.Errorf("handoff requires capped batch chain")
+	}
 	if chain && !capped {
 		return fmt.Errorf("successive continuations require scoped visibility cap")
 	}
@@ -102,7 +106,7 @@ func run() error {
 		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
 	}
-	if impl["worker"] == cluster.Rust || live == "worker" {
+	if impl["worker"] == cluster.Rust || live == "worker" || swap {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
 		if batchQuery && !capped {
 			env = append(env, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
@@ -187,6 +191,9 @@ func run() error {
 		}
 		return check("after")
 	}
+	if swap {
+		return swapBatch(ctx, c, impl, dir, cmd, check)
+	}
 	if err := cmd.Run(); err != nil {
 		return err
 	}
@@ -198,4 +205,63 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func swapBatch(ctx context.Context, c *cluster.Cluster, impl map[string]string, dir string, cmd *exec.Cmd, check func(string) error) error {
+	cmd.Env = append(cmd.Env, "CANARY_BATCH_SWAP=true")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer cmd.Process.Kill()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	wait := func(name string) error {
+		for {
+			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				return nil
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			select {
+			case err := <-done:
+				return fmt.Errorf("SDK exited before %s: %v", name, err)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	if err := wait("partial.json"); err != nil {
+		return err
+	}
+	pid, err := c.CrashCanaryService("worker")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("SIGKILL worker %d reaped\n", pid)
+	if err := os.WriteFile(filepath.Join(dir, "reaped.json"), []byte(fmt.Sprint(pid)), 0600); err != nil {
+		return err
+	}
+	if err := wait("stopped.json"); err != nil {
+		return err
+	}
+	next := cluster.Rust
+	if impl["worker"] == cluster.Rust {
+		next = cluster.Go
+	}
+	impl["worker"] = next
+	if err := c.StartService(ctx, "worker"); err != nil {
+		return err
+	}
+	if c.PIDs()["worker"] == pid {
+		return fmt.Errorf("reused Worker PID")
+	}
+	if err := check("replacement"); err != nil {
+		return err
+	}
+	err = <-done
+	if after := check("after"); after != nil {
+		return after
+	}
+	return err
 }
