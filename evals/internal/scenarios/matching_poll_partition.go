@@ -128,3 +128,50 @@ func (probe pollProbe) grants(ctx context.Context) error {
 	fmt.Println("verified eager partition/count validation and ordered grants 2/1")
 	return nil
 }
+
+// Each fresh partition has two initial tokens at one dispatch per second.
+func (probe pollProbe) eagerBudget(ctx context.Context) error {
+	type item = matching.GrantEagerDispatchRequest_Item
+	for _, test := range []struct {
+		name string
+		keys []int32
+		want []int32
+	}{
+		{"priority", []int32{5, 1, 1}, []int32{0, 1, 1}},
+		{"stable", []int32{2, 2, 2}, []int32{2, 0, 0}},
+		{"default", []int32{0, 1, 5}, []int32{1, 1, 0}},
+	} {
+		partition := probe.partition(false)
+		partition.TaskQueue = "eager-" + uuid.NewString()
+		req := &matching.GrantEagerDispatchRequest{NamespaceId: probe.ns, TaskQueuePartition: partition}
+		for i, key := range test.keys {
+			count := int32(1)
+			if i == 0 {
+				count = 4
+			}
+			req.Items = append(req.Items, &item{Count: count, Priority: &common.Priority{PriorityKey: key}})
+		}
+		req.Items[2].Count = 0
+		_, err := probe.service.GrantEagerDispatch(ctx, req)
+		if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "eager dispatch count must be greater than zero" {
+			return fmt.Errorf("%s invalid batch: %v", test.name, err)
+		}
+		req.Items[2].Count = 1
+		start := time.Now()
+		for _, counts := range [][]int32{test.want, {0, 0, 0}} {
+			want := &matching.GrantEagerDispatchResponse{}
+			for _, count := range counts {
+				want.Items = append(want.Items, &matching.GrantEagerDispatchResponse_Item{GrantedCount: count})
+			}
+			got, err := probe.service.GrantEagerDispatch(ctx, req)
+			if err != nil || !proto.Equal(got, want) {
+				return fmt.Errorf("%s got %v want %v after %s: %v", test.name, got, counts, time.Since(start), err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			return fmt.Errorf("%s exceeded refill interval: %s", test.name, elapsed)
+		}
+		fmt.Printf("verified eager %s grants=%v exhausted=[0 0 0]\n", test.name, test.want)
+	}
+	return nil
+}

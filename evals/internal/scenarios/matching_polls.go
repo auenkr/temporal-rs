@@ -19,7 +19,15 @@ import (
 )
 
 func MatchingPolls() Scenario {
-	return Scenario{Name: "matching_polls", Run: func(ctx context.Context, env *Env) error {
+	return matchingPollScenario("matching_polls", false)
+}
+
+func MatchingEagerBudget() Scenario {
+	return matchingPollScenario("matching_eager_budget", true)
+}
+
+func matchingPollScenario(name string, eagerOnly bool) Scenario {
+	return Scenario{Name: name, Run: func(ctx context.Context, env *Env) error {
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil {
 			return err
@@ -36,6 +44,12 @@ func MatchingPolls() Scenario {
 				queue: &tq.TaskQueue{Name: "poll-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}, kind: kind,
 			}
 			checks := []func(context.Context) error{probe.deadlines, probe.cancellation, probe.disconnect, probe.cancelPartition}
+			if eagerOnly {
+				if kind == enums.TASK_QUEUE_TYPE_ACTIVITY {
+					return probe.eagerBudget(ctx)
+				}
+				continue
+			}
 			if kind == enums.TASK_QUEUE_TYPE_ACTIVITY {
 				checks = append(checks, probe.drain, probe.grants)
 			}
