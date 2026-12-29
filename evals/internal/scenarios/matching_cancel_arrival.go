@@ -1,0 +1,196 @@
+package scenarios
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/google/uuid"
+	cmd "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	enum "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	matching "go.temporal.io/server/api/matchingservice/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	dir, err := os.MkdirTemp("/tmp", "arrival-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	target := filepath.Base(dir)
+	if err := os.WriteFile(dir+"/armed", nil, 0600); err != nil {
+		return err
+	}
+	first, err := child.start(ctx, uuid.NewString(), target)
+	if err != nil {
+		return err
+	}
+	if err := forwardedRegistration(ctx, root, target, 1); err != nil {
+		return err
+	}
+	activity := root.kind == enum.TASK_QUEUE_TYPE_ACTIVITY
+	queue, scheduled := root.queue.Name, 2
+	if activity {
+		queue, scheduled = "driver-"+uuid.NewString(), 5
+	}
+	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: uuid.NewString(), TaskQueue: queue, WorkflowTaskTimeout: 6 * time.Second, WorkflowExecutionTimeout: time.Minute,
+	}, "cancel-arrival")
+	if err != nil {
+		return err
+	}
+	svc := e.Client.WorkflowService()
+	complete := func(token []byte, command *cmd.Command) error {
+		_, err := svc.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: e.Namespace, TaskToken: token, Commands: []*cmd.Command{command},
+		})
+		return err
+	}
+	payload, err := converter.GetDefaultDataConverter().ToPayloads(run.GetID())
+	if err != nil {
+		return err
+	}
+	if activity {
+		task, err := e.pollWorkflow(ctx, queue)
+		if err != nil {
+			return err
+		}
+		if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
+			return err
+		}
+		err = complete(task.TaskToken, &cmd.Command{
+			CommandType: enum.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &cmd.ScheduleActivityTaskCommandAttributes{
+				ActivityId: "arrival", ActivityType: &common.ActivityType{Name: "arrival"}, TaskQueue: root.queue, Input: payload,
+				StartToCloseTimeout: durationpb.New(6 * time.Second), ScheduleToCloseTimeout: durationpb.New(35 * time.Second),
+				RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 1, MaximumAttempts: 2},
+			}},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	witness := fmt.Sprintf("%s %s %d", run.GetID(), run.GetRunID(), scheduled)
+	wait := func(stage string) error {
+		return eventually(ctx, 8*time.Second, func() error {
+			data, err := os.ReadFile(dir + "/" + stage)
+			if err != nil || string(data) != witness {
+				return fmt.Errorf("%s expected %s got %s: %v", stage, witness, data, err)
+			}
+			return nil
+		})
+	}
+	if err := wait("started"); err != nil {
+		return err
+	}
+	select {
+	case err := <-first:
+		return fmt.Errorf("poll returned before shutdown: %v", err)
+	default:
+	}
+	// Retain a count mismatch while independently checking recovery.
+	countErr := root.shutdown(ctx, target, 1)
+	fmt.Printf("arrival %s held=%s worker=%s shutdown=%v\n", root.kind, witness, target, countErr)
+	pollErr := awaitEmptyPoll(first)
+	if err := os.WriteFile(dir+"/release", nil, 0600); err != nil {
+		return err
+	}
+	if err := errors.Join(pollErr, wait("released"), child.history(ctx, target, false), root.history(ctx, target, false), root.shutdown(ctx, target, 0)); err != nil {
+		return errors.Join(countErr, err)
+	}
+	retry := uuid.NewString()
+	var token []byte
+	done := make(chan error, 1)
+	go func() {
+		if activity {
+			t, err := child.service.PollActivityTaskQueue(ctx, &matching.PollActivityTaskQueueRequest{
+				NamespaceId: child.ns, PollerId: uuid.NewString(), PollRequest: &wf.PollActivityTaskQueueRequest{
+					Namespace: e.Namespace, TaskQueue: child.queue, Identity: retry, WorkerInstanceKey: retry,
+				},
+			})
+			if err != nil || t.GetAttempt() != 2 || t.GetActivityId() != "arrival" || !proto.Equal(t.GetInput(), payload) ||
+				t.GetWorkflowExecution().GetRunId() != run.GetRunID() || t.GetWorkflowExecution().GetWorkflowId() != run.GetID() || len(t.GetTaskToken()) == 0 {
+				done <- fmt.Errorf("activity retry %v: %v", t, err)
+				return
+			}
+			_, err = svc.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: e.Namespace, TaskToken: t.TaskToken, Result: payload, Identity: retry})
+			done <- err
+			return
+		}
+		t, err := child.service.PollWorkflowTaskQueue(ctx, &matching.PollWorkflowTaskQueueRequest{
+			NamespaceId: child.ns, PollerId: uuid.NewString(), PollRequest: &wf.PollWorkflowTaskQueueRequest{
+				Namespace: e.Namespace, TaskQueue: child.queue, Identity: retry, WorkerInstanceKey: retry,
+			},
+		})
+		if err != nil || t.GetAttempt() != 2 || t.GetWorkflowExecution().GetRunId() != run.GetRunID() ||
+			t.GetWorkflowExecution().GetWorkflowId() != run.GetID() || len(t.GetTaskToken()) == 0 {
+			done <- fmt.Errorf("workflow retry %v: %v", t, err)
+			return
+		}
+		token = t.TaskToken
+		done <- nil
+	}()
+	if err := forwardedRegistration(ctx, root, retry, 2); err != nil {
+		return errors.Join(countErr, err)
+	}
+	if err := <-done; err != nil {
+		return errors.Join(countErr, err)
+	}
+	if activity {
+		task, err := e.pollWorkflow(ctx, queue)
+		if err != nil {
+			return err
+		}
+		if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
+			return err
+		}
+		token = task.TaskToken
+	}
+	if err := complete(token, &cmd.Command{
+		CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes:  &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{Result: payload}},
+	}); err != nil {
+		return err
+	}
+	if err := wantResult(ctx, run, run.GetID()); err != nil {
+		return err
+	}
+	events, err := (resetWorkflow{env: e, id: run.GetID()}).history(ctx, run.GetRunID())
+	if err != nil {
+		return err
+	}
+	raw, err := protojson.Marshal(&history.History{Events: events})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(os.Getenv("RESULTS"), run.GetRunID()+".json"), raw, 0600); err != nil {
+		return err
+	}
+	if activity {
+		if len(events) != 11 || events[5].GetActivityTaskStartedEventAttributes().GetAttempt() != 2 ||
+			events[5].GetActivityTaskStartedEventAttributes().GetIdentity() != retry || events[6].GetActivityTaskCompletedEventAttributes().GetStartedEventId() != 6 {
+			return fmt.Errorf("unexpected activity history %s", raw)
+		}
+	} else if len(events) != 8 || events[2].GetWorkflowTaskStartedEventAttributes().GetIdentity() != target ||
+		events[3].GetWorkflowTaskTimedOutEventAttributes().GetStartedEventId() != 3 || events[5].GetWorkflowTaskStartedEventAttributes().GetIdentity() != retry {
+		return fmt.Errorf("unexpected workflow history %s", raw)
+	}
+	if events[len(events)-1].GetWorkflowExecutionCompletedEventAttributes() == nil {
+		return fmt.Errorf("missing completion %s", raw)
+	}
+	fmt.Printf("arrival %s recovered=%s retry=%s attempt=2 events=%d\n", root.kind, witness, retry, len(events))
+	return countErr
+}

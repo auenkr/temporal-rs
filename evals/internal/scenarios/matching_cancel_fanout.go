@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, pee
 		((rustPeer || forward) && os.Getenv("MATCHING_CANCEL_LOST_REPLY") == "true") {
 		return fmt.Errorf("requires disposable Actions %s peer", expected)
 	}
+	var arrivals error
 	for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
 		var name string
 		var remote []*queue.TaskQueuePartition
@@ -53,7 +55,11 @@ func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, pee
 		child := root
 		child.service = peer
 		child.queue = &tq.TaskQueue{Name: "/_sys/" + name + "/1"}
-		if forward {
+		if forward && os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" {
+			if err := e.cancelArrival(ctx, root, child); err != nil {
+				arrivals = errors.Join(arrivals, fmt.Errorf("%s arrival: %w", kind, err))
+			}
+		} else if forward {
 			if err := checkForwardedShutdown(ctx, root, child, pid, remote[1].GetNormalPartitionId()); err != nil {
 				return fmt.Errorf("%s forwarded shutdown: %w", kind, err)
 			}
@@ -65,7 +71,7 @@ func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, pee
 			return fmt.Errorf("%s: %w", kind, err)
 		}
 	}
-	return nil
+	return arrivals
 }
 
 func checkFanout(ctx context.Context, root, child pollProbe, pid int, remote []*queue.TaskQueuePartition) error {

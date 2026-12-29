@@ -139,7 +139,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			if len(parts) > 0 {
 				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
 			}
-			if len(parts) != 4 || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
+			writes := 4
+			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" {
+				writes = 1
+			}
+			if len(parts) != writes || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
 				return "", fmt.Errorf("%s resolver for %s disagrees with %q: %v", addr, key, owner, parts)
 			}
 			owner = parts[0].OwnerHostName
