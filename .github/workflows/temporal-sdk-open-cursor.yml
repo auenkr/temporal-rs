@@ -1,7 +1,5 @@
 name: Temporal SDK open cursor transfer
 on:
-  push:
-    branches: [wip/dec29-sdk-open-cursor]
   workflow_dispatch:
 permissions:
   contents: read
