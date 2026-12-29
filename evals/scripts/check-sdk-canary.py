@@ -32,7 +32,7 @@ def read(directory):
     return {p.name: load(p) for p in directory.iterdir() if p.suffix in (".result", ".json")}
 
 
-def validate(data, arm, replaced=None, *, count=3):
+def validate(data, arm, replaced=None, *, count=3, long_history=False):
     plan = [f"canary-{n:02}" for n in range(1, count + 1)]
     require(data["plan.json"] == plan, "unexpected plan")
     services = data["before.json"]
@@ -81,8 +81,9 @@ def validate(data, arm, replaced=None, *, count=3):
             if run == first:
                 signal = one("WORKFLOW_EXECUTION_SIGNALED")["workflowExecutionSignaledEventAttributes"]
                 require(signal["signalName"] == "release", "signal name")
-                one("TIMER_STARTED")
-                one("TIMER_FIRED")
+                timers = 65 if long_history and root == "canary-01" else 1
+                for event in ("TIMER_STARTED", "TIMER_FIRED"):
+                    require(types.count("EVENT_TYPE_" + event) == timers, "wrong timer count")
                 one("ACTIVITY_TASK_SCHEDULED")
                 activity = one("ACTIVITY_TASK_STARTED")["activityTaskStartedEventAttributes"]
                 require(activity["attempt"] == 2, "retry attempt")
@@ -115,7 +116,7 @@ def validate(data, arm, replaced=None, *, count=3):
     return expected
 
 
-def controls(data, arm, replaced=None, *, count=3):
+def controls(data, arm, replaced=None, *, count=3, long_history=False):
     first = data["canary-01.result"][1]
     for label, mutate in {
         "empty": lambda d: d["plan.json"].clear(),
@@ -132,7 +133,7 @@ def controls(data, arm, replaced=None, *, count=3):
         bad = copy.deepcopy(data)
         mutate(bad)
         try:
-            validate(bad, arm, replaced, count=count)
+            validate(bad, arm, replaced, count=count, long_history=long_history)
         except (ValueError, KeyError):
             continue
         raise ValueError(f"accepted {label} evidence")
@@ -142,7 +143,7 @@ def controls(data, arm, replaced=None, *, count=3):
         for stage in ("before.json", "after.json"):
             bad[stage][role].update(impl=other, path=os.environ[other.upper() + "_SERVER"])
         try:
-            validate(bad, arm, replaced, count=count)
+            validate(bad, arm, replaced, count=count, long_history=long_history)
         except ValueError as err:
             require(str(err) == f"{role} fallback", "wrong rejection")
             continue
