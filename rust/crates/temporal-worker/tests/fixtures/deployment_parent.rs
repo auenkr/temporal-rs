@@ -58,6 +58,27 @@ scenario!(duplicate);
 scenario!(summary);
 scenario!(force);
 
+#[tokio::test]
+#[ignore = "requires pinned synchronous ramp histories"]
+async fn batched_ramps() {
+    if std::env::var("DEPLOY_BATCH").as_deref() != Ok("1") {
+        return;
+    }
+    for case in [
+        "batch_set",
+        "batch_change",
+        "batch_clear",
+        "batch_empty",
+        "batch_zero",
+        "batch_nowait",
+        "batch_describe_failed",
+        "batch_sync_failed",
+        "batch_wait_failed",
+    ] {
+        compare_parent(case).await;
+    }
+}
+
 async fn compare_parent(case: &str) {
     let root = std::env::var_os("DEPLOY_DIR").unwrap();
     let dir = Path::new(&root);
@@ -75,10 +96,12 @@ async fn compare_parent(case: &str) {
     .await
     .unwrap();
     println!("replayed {case}");
-    let turns = if matches!(case, "create" | "failed") {
-        3
-    } else {
-        2
+    let turns = match case {
+        "batch_set" | "batch_change" | "batch_clear" => 7,
+        "batch_nowait" | "batch_sync_failed" => 6,
+        "batch_zero" | "batch_wait_failed" => 5,
+        "batch_empty" | "batch_describe_failed" | "create" | "failed" => 3,
+        _ => 2,
     };
     for turn in 0..turns {
         let key = format!("{case}-{turn}");
@@ -91,7 +114,12 @@ async fn compare_parent(case: &str) {
         let mut options = WorkerOptions::default();
         options.supports_sdk_metadata = true;
         options.namespace = "fixture".into();
-        let mut run = Run::new(Arc::new(parent_registry(|| 2)), Arc::new(options));
+        let revision: fn() -> i64 = if case.starts_with("batch_") {
+            || 0
+        } else {
+            || 2
+        };
+        let mut run = Run::new(Arc::new(parent_registry(revision)), Arc::new(options));
         let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
         else {
             panic!("no completion")
@@ -117,7 +145,7 @@ async fn compare_parent(case: &str) {
                     Acceptance::decode(a).unwrap(),
                     Acceptance::decode(b).unwrap()
                 ),
-                "u/complete" if case == "failed" => compare_failure(a, b),
+                "u/complete" if case.ends_with("failed") => compare_failure(a, b),
                 "u/complete" => {
                     assert_eq!(Response::decode(a).unwrap(), Response::decode(b).unwrap())
                 }
@@ -130,6 +158,25 @@ async fn compare_parent(case: &str) {
             assert_eq!(a.event_group_markers, b.event_group_markers, "{key}");
             assert_eq!(a.user_metadata, b.user_metadata, "{key}");
             match (a.attributes.unwrap(), b.attributes.unwrap()) {
+                (
+                    Command::ScheduleActivityTaskCommandAttributes(mut a),
+                    Command::ScheduleActivityTaskCommandAttributes(mut b),
+                ) if b.activity_type.as_ref().unwrap().name
+                    == "CheckUnversionedRampUserDataPropagation" =>
+                {
+                    // Go protobuf map entry order is unspecified. Keep metadata
+                    // and every other command attribute in the comparison.
+                    use temporal_proto::temporal::server::api::deployment::v1::CheckWorkerDeploymentUserDataPropagationRequest as Check;
+                    let decode = |p: &mut temporal_proto::temporal::api::common::v1::Payloads| {
+                        assert_eq!(p.payloads.len(), 1);
+                        Check::decode(std::mem::take(&mut p.payloads[0].data)).unwrap()
+                    };
+                    assert_eq!(
+                        decode(a.input.as_mut().unwrap()),
+                        decode(b.input.as_mut().unwrap())
+                    );
+                    assert_eq!(a, b, "{key}");
+                }
                 (
                     Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut a),
                     Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut b),

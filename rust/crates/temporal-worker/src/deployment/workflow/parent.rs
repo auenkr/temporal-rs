@@ -14,6 +14,8 @@ use temporal_proto::temporal::{
 };
 use temporal_worker_versioning::version as versions;
 
+mod ramp;
+
 const UNVERSIONED: &str = "__unversioned__";
 fn unsupported() -> Error {
     Error::application("unsupported deployment transition", "Unimplemented", true)
@@ -139,7 +141,10 @@ impl Route {
         }
     }
     fn validate(&self, s: &State) -> Result<(), Error> {
-        ready(s)?;
+        let batched = self.batched_ramp(s);
+        if !batched || s.deleted {
+            ready(s)?;
+        }
         let d = &s.data;
         let r = d.routing_config.as_ref().ok_or_else(unsupported)?;
         if self.unchanged(r) && self.identity == d.last_modifier_identity {
@@ -170,6 +175,9 @@ impl Route {
                 false,
             ));
         }
+        if batched {
+            return self.validate_manager(d);
+        }
         let demoting = self.key == UNVERSIONED
             && self.percentage.is_none()
             && r.current_version != UNVERSIONED
@@ -196,6 +204,18 @@ impl Route {
                 false,
             ));
         };
+        self.validate_manager(d)?;
+        if summary.compute_config.is_some()
+            || (!demoting
+                && !self.unchanged(r)
+                && (r.current_version != UNVERSIONED
+                    || (!r.ramping_version.is_empty() && r.ramping_version != self.key)))
+        {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+    fn validate_manager(&self, d: &WorkerDeploymentLocalState) -> Result<(), Error> {
         if !d.manager_identity.is_empty() && d.manager_identity != self.identity {
             return Err(Error::application(
                 format!(
@@ -205,14 +225,6 @@ impl Route {
                 "FailedPrecondition",
                 false,
             ));
-        }
-        if summary.compute_config.is_some()
-            || (!demoting
-                && !self.unchanged(r)
-                && (r.current_version != UNVERSIONED
-                    || (!r.ramping_version.is_empty() && r.ramping_version != self.key)))
-        {
-            return Err(unsupported());
         }
         Ok(())
     }
@@ -248,7 +260,14 @@ impl Route {
                 conflict_token: next.clone(),
             })
         };
-        if !self.unchanged(&r) {
+        let batch_size = {
+            let s = read(state);
+            self.batched_ramp(&s).then_some(s.data.sync_batch_size)
+        };
+        if let Some(size) = batch_size {
+            self.sync_ramp(ctx, name, &mut r, size).await?;
+            read(state).data.routing_config = Some(r);
+        } else if !self.unchanged(&r) {
             let now = Some(to_proto_timestamp(ctx.now()));
             let demoting = self.key == UNVERSIONED;
             let key = if demoting {
