@@ -1,7 +1,5 @@
 name: Scoped global queue registration
 on:
-  push:
-    branches: [wip/dec29-global-registration]
   workflow_dispatch:
 permissions:
   contents: read
