@@ -692,7 +692,8 @@ func TestRestoreTransport(t *testing.T) {
 				return err
 			}
 			if exclude {
-				require.Equal(t, []string{a.name}, ns.ReplicationConfig.Clusters)
+				require.Len(t, ns.ReplicationConfig.Clusters, 1)
+				require.Equal(t, a.name, ns.ReplicationConfig.Clusters[0].GetClusterName())
 				t.Logf("final %s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
 				if c == b {
 					require.Equal(t, id, ns.Info.Id)
