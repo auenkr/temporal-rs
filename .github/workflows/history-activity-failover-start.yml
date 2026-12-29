@@ -1,0 +1,100 @@
+name: History activity starts across failover
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: history-activity-failover-start-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      ACTIVITY_FAILOVER: 'true'
+      ACTIVITY_INACTIVE_START: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Go harness
+        working-directory: evals
+        run: |
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          test -z "$(gofmt -d cmd | tee /dev/stderr)"
+          go vet ./cmd/evals
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build once
+        run: |
+          mkdir -p bin results
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
+          (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server --bin temporal-server) &
+          rust=$!
+          (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
+          (cd evals && go build -o ../bin/evals ./cmd/evals)
+          wait "$rust"
+      - name: All Go, then Rust History on the first, second and both clusters
+        working-directory: evals
+        shell: bash
+        env:
+          PGPASSWORD: temporal
+        run: |
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          failed=0
+          for peers in go sender receiver history; do
+            export RESTORE_RUST_PEERS="$peers" RESULTS="$GITHUB_WORKSPACE/results/$peers"
+            mkdir -p "$RESULTS"
+            for db in global_active visibility_active global_standby visibility_standby; do
+              psql -h "$SQL_HOST" -U "$SQL_USER" -d postgres -qc "DROP DATABASE IF EXISTS $db WITH (FORCE)"
+            done
+            for cluster in active standby; do
+              scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
+            done
+            echo "::group::$peers"
+            if ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log"; then outcome=passed; else outcome=failed; failed=1; fi
+            echo "::endgroup::"
+            case "$peers" in go) want=0 ;; history) want=2 ;; *) want=1 ;; esac
+            test "$(grep -c ' Rust history pid=' "$RESULTS/control.log")" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
+            echo "- $peers: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: history-activity-failover-start
+          path: |
+            results/revision.txt
+            results/*/*.log
+            results/*/namespace-logs/*.log
+          if-no-files-found: warn

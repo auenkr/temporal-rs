@@ -15,7 +15,36 @@ Paired scenario: `history_activity_inactive`. It has one cluster and no replicat
 because `active` owns it and versions of unknown clusters are treated differently. Both
 sides must reject the valid start and the replay, prefer the errors about obsolete tasks,
 leave the activities unchanged, and accept both requests once the namespace is active again.
-It does not cover a real failover.
+The next section covers a real failover.
+
+## Start across a real failover: no divergence
+
+`ACTIVITY_INACTIVE_START=true` with `evals global-restore` (`activity_inactive_start.go`,
+workflow `history-activity-failover-start.yml`, manual) runs two clusters with their own
+databases and real replication. It calls `RecordActivityTaskStarted` directly on both
+History services, before and after a failover (version 1 to 2) and after failing back (11).
+The modes are all Go, Rust History on the first, on the second, and on both clusters.
+Frontend, Matching and Worker are Go. Go and Rust agree that:
+
+- the inactive cluster rejects valid starts and replays with NamespaceNotActive, but first
+  reports closed, finished, future, obsolete and already started tasks. The stored
+  activities and the next event ID do not change;
+- the request ID of a start is not replicated (`UpdateActivityInfo` does not copy it). A
+  replay on the other cluster is therefore "already started", before and after the
+  failover. Back on the cluster that accepted it, the replay succeeds again;
+- the old owner accepts nothing after its first rejection, and the new owner rejects
+  nothing after its first start. The start is stored once, with the version of the new owner.
+
+For a moment both or neither may accept, because each History refreshes its registry on
+its own. During that moment the new owner can answer NamespaceNotActive with the namespace
+**ID** instead of the name. The workflow was loaded with the old version, then the namespace
+check passed, and the version check at the end of the transaction failed
+(`closeTransactionWithPolicyCheck`, in Rust `check_active`). This is not a Rust defect: Go
+gave the same answer in both failovers of the run below. Comparisons must allow for it.
+
+Limits: `history.enableTransitionHistory` is off, as in the other failover comparisons, so
+state-based replication is not covered. Neither are starts through Matching, standalone
+activities, retried attempts or a lost cluster.
 
 ## Timeout loop: no change
 
@@ -40,3 +69,8 @@ Run `52595241205` on `df0326e94` passed: format, Clippy and tests of `temporal-h
 and the `history_activity_start` and `history_activity_inactive` comparisons. All six
 answers while inactive matched on all-Go and with Rust History. The force, metrics, by-ID
 and terminal comparisons were not repeated; they last passed in `52592487896`.
+
+Real failover: run `52598321058` on `5b2dc4efc` passed except with Rust on the second
+cluster, where the probe did not yet allow the namespace ID described above. Run
+`52599919087` on `c2a2e1294` passed in all four modes, with 25 rejections checked in each. No
+Rust code changed for it, so the checks of `temporal-history` were not repeated.
