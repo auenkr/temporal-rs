@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func reapplyRemoteUpdates(ctx context.Context, active *restoreCluster, db *workerCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error) error {
+func reapplyRemoteUpdates(ctx context.Context, active *restoreCluster, db *workerCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error, swap *resetSwap) error {
 	request := func(id string) *update.Request {
 		return &update.Request{Meta: &update.Meta{UpdateId: id, Identity: "remote"}, Input: &update.Input{Name: "set", Args: &common.Payloads{Payloads: []*common.Payload{{Data: []byte(id)}}}}}
 	}
@@ -107,6 +107,9 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 	if err != nil {
 		return err
 	}
+	if swap != nil {
+		b.Input.Args = swap.args
+	}
 	base := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: resp.RunId}
 	if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: base, Reason: "before update"}); err != nil {
 		return err
@@ -126,10 +129,20 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 	if _, err := uuid.Parse(reset); err != nil || reset == base.RunId {
 		return fmt.Errorf("reset identity %q", reset)
 	}
-	if _, err := check(reset, 6, 7, map[int64]*update.Request{5: b}); err != nil {
+	version, err := check(reset, 6, 7, map[int64]*update.Request{5: b})
+	if err != nil {
 		return err
 	}
-	if os.Getenv("REAPPLY_RESET_DELIVERY") == "true" {
+	if swap != nil {
+		if err := swap.replace(ctx, active, db, start, reset, version); err != nil {
+			return err
+		}
+		if err := verifyResetSDK(ctx, active, db, start, reset, b, func(n int64) error {
+			return send(start.WorkflowId, codes.OK, accept(n, "accepted", b))
+		}); err != nil {
+			return err
+		}
+	} else if os.Getenv("REAPPLY_RESET_DELIVERY") == "true" {
 		if err := verifyResetDelivery(ctx, active, db, start, reset, b, func(n int64) error {
 			return send(start.WorkflowId, codes.OK, accept(n, "accepted", b))
 		}); err != nil {

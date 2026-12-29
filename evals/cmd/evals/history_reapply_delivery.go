@@ -56,6 +56,11 @@ func verifyResetDelivery(ctx context.Context, active *restoreCluster, db *worker
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, response); err != nil {
 		return fmt.Errorf("complete reset task: %w", err)
 	}
+	return checkResetOutcome(ctx, active, db, start, run, req, outcome, duplicate)
+}
+
+func checkResetOutcome(ctx context.Context, active *restoreCluster, db *workerCluster, start *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, req *update.Request, outcome *update.Outcome, duplicate func(int64) error) error {
+	id, reset := req.Meta.UpdateId, run.RunId
 	check := func() (*history.History, int64, error) {
 		h, err := fullLocalHistory(ctx, active.workflow, start.Namespace, run)
 		if err != nil || len(h.GetEvents()) != 10 || h.Events[7].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 7 {

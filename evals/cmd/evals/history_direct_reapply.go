@@ -142,13 +142,13 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return err
 			}
 		}
-		conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		history := historyservice.NewHistoryServiceClient(conn)
 		send := func(id string, code codes.Code, events ...*historypb.HistoryEvent) error {
+			conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			history := historyservice.NewHistoryServiceClient(conn)
 			data, err := proto.Marshal(&historypb.History{Events: events})
 			if err != nil {
 				return err
@@ -173,7 +173,7 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			return nil
 		}
 		if os.Getenv("REAPPLY_REMOTE_UPDATES") == "true" {
-			if err := reapplyRemoteUpdates(ctx, active, db, name, send); err != nil {
+			if err := reapplyRemoteUpdates(ctx, active, db, name, send, nil); err != nil {
 				return fmt.Errorf("phase %d updates: %w", phase, err)
 			}
 		}
@@ -202,6 +202,21 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			lastVersion, lastEpoch, err = check(int64(phase + 1))
 			if err != nil || lastVersion != version+1 || lastEpoch != epoch {
 				return fmt.Errorf("expected one committed mutation for phase %d: %v", phase, err)
+			}
+		}
+		if phase == 1 && os.Getenv("REAPPLY_SDK_SWAP") == "true" {
+			if mode != "sender" || active.address != "127.0.0.1:7233" {
+				return fmt.Errorf("SDK swap requires isolated Rust and Go peers")
+			}
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				swap, err := newResetSwap(target)
+				if err != nil {
+					return err
+				}
+				err = reapplyRemoteUpdates(ctx, active, db, name, send, swap)
+				if err != nil {
+					return fmt.Errorf("SDK reset to %s: %w", target, err)
+				}
 			}
 		}
 		if phase == 0 {
