@@ -50,7 +50,7 @@ def retry_pages(folder, ns, query, stopped, expected):
     return lengths
 
 
-def measure(root, arm, restart):
+def measure(root, arm, mode):
     folder = root / arm
     stopped = load(folder / 'stopped.json')
     ids = load(folder / 'runs.json')
@@ -59,14 +59,19 @@ def measure(root, arm, restart):
     after = load(folder / 'after.json')['worker']
     ns = before['namespace']
     first = 'go' if arm == 'gggg' else 'rust'
-    require(before['impl'] == first and (first == after['impl']) == restart, 'wrong direction')
+    require(before['impl'] == first and (first == after['impl']) == (mode == 'restart'), 'wrong direction')
     targets = {f'target-{i}' for i in range(1, 12)}
     require(set(ids) == targets | {'cancel-job', 'control', 'targetX-1'} and
             len(set(ids.values())) == 14, 'wrong run set')
     selected = {f'{ns}-{name}/{ids[name]}' for name in targets}
     proof = load(folder / 'preflight.json')
     pairs = [f'{key}/{value}' for page in proof['selected'] for key, value in page.items()]
-    require(len(pairs) == 11 and set(pairs) == selected and job['query'] == proof['query'], 'selection')
+    require(len(pairs) == 11 and set(pairs) == selected, 'selection')
+    if mode == 'explicit':
+        executions = [f"{e['businessId']}/{e['runId']}" for e in job['executions']]
+        require(not job.get('query') and len(executions) == 11 and set(executions) == selected, 'explicit IDs')
+    else:
+        require(job['query'] == proof['query'], 'query mismatch')
     require(job['state'] == 'BATCH_OPERATION_STATE_COMPLETED' and
             job['jobId'] == ns + '-cancel-job' and int(job.get('failureOperationCount', 0)) == 0,
             'job identity or errors')
@@ -82,21 +87,54 @@ def measure(root, arm, restart):
     sql = (root / f'sql-{arm}.txt').read_text().splitlines()
     require(sql.count(f'{arm} SQL verified executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3') == 1,
             'missing stopped SQL')
-    lengths = retry_pages(folder, ns, job['query'], stopped, selected)
+    lengths = None
+    if mode != 'explicit':
+        lengths = retry_pages(folder, ns, job['query'], stopped, selected)
+        retried = sum(lengths)
+    extra = {}
+    if mode in ('aligned', 'aligned_rust', 'explicit'):
+        log, = folder.glob('*-frontend-go.log')
+        calls = [line.split() for line in log.read_text().splitlines() if line.startswith('batch-forward ')]
+        early = [c for c in calls if int(c[4]) < stopped['At']]
+        late = [c for c in calls if int(c[4]) > stopped['At']]
+        require(len(early) + len(late) == len(calls), 'ambiguous stop time')
+        extra = dict(forwarded=[len(early), len(late)], held_aborted=len(list(folder.glob('aborted-*'))))
+        if mode == 'explicit':
+            repeated = {(c[3], c[5]) for c in early} & {(c[3], c[5]) for c in late}
+            require(len(repeated) == 3 and len(late) == 11, 'explicit request replay')
+            extra['stable_ids'] = len(repeated)
+            retried = len(late)
+        else:
+            require(len(late) == retried, 'query retry mismatch')
     saved, visible = stopped['SuccessCount'], stopped['Visible']
     reported = int(job['completeOperationCount'])
     return dict(direction=first + ' → ' + after['impl'], saved=saved, visible=visible,
-                retry_pages=lengths, retried=sum(lengths), reported=reported, canceled=canceled,
-                gap=canceled-reported, namespace=ns, runs=list(ids.values()))
+                retry_pages=lengths, retried=retried,
+                reported=reported, canceled=canceled, gap=canceled-reported,
+                namespace=ns, runs=list(ids.values()), **extra)
+
+
+def retained_go(root):
+    prior = root.parent / 'aligned'
+    meta = load(prior.with_suffix('.json'))
+    ref = load(root / 'retained-meta.json')
+    require((ref['id'], ref['digest'], ref['workflow_run']['id'], ref['workflow_run']['head_sha']) ==
+            (meta['artifact'], meta['digest'], meta['id'], meta['head_sha']), 'wrong retained Go archive')
+    require((prior / 'hostname.txt').read_bytes() == (root / 'hostname.txt').read_bytes(), 'hostname mismatch')
+    require(not (root / 'gggg').exists(), 'ambiguous Go producer')
+    return prior / 'gggg'
 
 
 def replay(root, mode, meta):
     env = dict(os.environ, CANARY_BATCH_RESTART=str(mode == 'restart').lower(),
-               CANARY_BATCH_ALIGNED=str(mode == 'aligned').lower())
+               CANARY_BATCH_ALIGNED=str(mode in ('aligned', 'aligned_rust', 'explicit')).lower(),
+               CANARY_BATCH_EXPLICIT_SWAP=str(mode == 'explicit').lower())
     for flag in ('SWAP', 'CHAIN', 'CAP', 'QUERY'):
         env['CANARY_BATCH_' + flag] = 'true'
     # The original checker writes comparison.json on success. Use a private output directory.
     with tempfile.TemporaryDirectory() as tmp:
+        if mode == 'aligned_rust':
+            (Path(tmp) / 'gggg').symlink_to(retained_go(root).resolve())
         for source in root.iterdir():
             if source.name != 'comparison.json':
                 (Path(tmp) / source.name).symlink_to(source.resolve())
@@ -114,14 +152,19 @@ def replay(root, mode, meta):
             require(reasons in (['job result'], ["'after.json'"]), 'unexpected strict failure')
             failed[arm] = reasons[0]
         else:
-            require(any(line.startswith(arm + ' ') and 'chain_rejections=9' in line for line in original),
-                    'missing original success evidence')
+            marker = 'wrong explicit run rejected exclusions=2' if mode == 'explicit' else 'chain_rejections=9'
+            for lines in (original, result.stdout.splitlines()):
+                require(any(line.startswith(arm + ' ') and marker in line for line in lines),
+                        'missing success evidence')
     require((result.returncode == 0 and not failed) or
             (result.returncode == 1 and failed and
              result.stderr.rstrip().endswith(f"ValueError: failed arms {sorted(failed)}")),
             f'{mode} incomplete or unexpected strict result, inspect strict log')
     require(meta['conclusion'] == ('failure' if failed else 'success'), 'source/replay mismatch')
     for arm in ('gggg', 'gggr'):
+        if mode == 'aligned_rust' and arm == 'gggg':
+            require(arm not in failed, 'retained Go arm failed')
+            continue  # Already counted under the original producer.
         source = dict(mode=mode, source=meta['id'], revision=meta['head_sha'], artifact=meta['artifact'],
                       conclusion=meta['conclusion'], arm=arm)
         if failed.get(arm) == "'after.json'":
@@ -131,7 +174,7 @@ def replay(root, mode, meta):
                        saved=None, visible=None, retry_pages=None, retried=None, reported=None,
                        canceled=None, gap=None)
             continue
-        row = measure(root, arm, mode == 'restart')
+        row = measure(root, arm, mode)
         require((row['reported'] != 11) == (arm in failed), 'strict result mismatch')
         yield dict(**source, strict='FAIL — job result' if arm in failed else 'PASS', **row)
 
@@ -141,19 +184,21 @@ if __name__ == '__main__':
     BASE, OUT = map(Path, sys.argv[1:])
     OUT.mkdir(exist_ok=True)
     rows, seen, namespaces = [], set(), set()
-    for mode in ('handoff', 'restart', 'aligned'):
+    for mode in ('handoff', 'restart', 'aligned', 'aligned_rust', 'explicit'):
         meta = load(BASE / (mode + '.json'))
         for row in replay(BASE / mode, mode, meta):
-            if row['retry_pages'] is not None:
+            if row['reported'] is not None:
                 require(row['namespace'] not in namespaces and seen.isdisjoint(row['runs']), 'reused evidence')
                 namespaces.add(row.pop('namespace'))
                 seen.update(row.pop('runs'))
             rows.append(row)
     (OUT / 'counts.json').write_text(json.dumps(rows, indent=2) + '\n')
-    print('| Source | Worker | Saved | Visible | Retry pages | Retried | Reported | Canceled | Shortfall | Strict |')
-    print('|---|---|---:|---:|---|---:|---:|---:|---:|---|')
+    print('| Source | Worker | Saved | Visible | Retry pages | Retried | Forwarded | Held/aborted | Stable IDs | Reported | Canceled | Shortfall | Strict |')
+    print('|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|')
     for r in rows:
         pages = '+'.join(map(str, r['retry_pages'] or [])) or '—'
+        forwarded = '+'.join(map(str, r.get('forwarded', []))) or '—'
         r = {k: '—' if v is None else v for k, v in r.items()}
         print(f"| {r['mode']} {r['source']} ({r['conclusion']}) | {r['direction']} | {r['saved']} | {r['visible']} | "
-              f"{pages} | {r['retried']} | {r['reported']} | {r['canceled']} | {r['gap']} | {r['strict']} |")
+              f"{pages} | {r['retried']} | {forwarded} | {r.get('held_aborted', '—')} | {r.get('stable_ids', '—')} | "
+              f"{r['reported']} | {r['canceled']} | {r['gap']} | {r['strict']} |")
