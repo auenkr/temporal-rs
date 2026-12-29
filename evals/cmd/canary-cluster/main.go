@@ -40,8 +40,8 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	reset := os.Getenv("CANARY_RESET_SIGNALS") == "true"
 	if reset {
-		if live != "" || (arm != "gggg" && arm != "rrrr") {
-			return fmt.Errorf("reset requires static Go or Rust")
+		if live != "" || (arm != "gggg" && arm != "rrrr" && arm != "rggg" && arm != "grgg" && arm != "rrgg") {
+			return fmt.Errorf("reset requires static homogeneous or Frontend/History comparison")
 		}
 		for _, key := range os.Environ() {
 			if strings.HasPrefix(key, "CANARY_") && strings.HasSuffix(key, "=true") && key != "CANARY_RESET_SIGNALS=true" {

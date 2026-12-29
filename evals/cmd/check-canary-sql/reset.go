@@ -18,7 +18,7 @@ import (
 
 func checkReset(dir string) error {
 	arm := filepath.Base(dir)
-	if (arm != "gggg" && arm != "rrrr") || os.Getenv("DBNAME") != "canary_"+arm {
+	if (arm != "gggg" && arm != "rrrr" && arm != "rggg" && arm != "grgg" && arm != "rrgg") || os.Getenv("DBNAME") != "canary_"+arm {
 		return fmt.Errorf("wrong reset database")
 	}
 	var ids map[string]string

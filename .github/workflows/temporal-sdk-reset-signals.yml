@@ -1,6 +1,11 @@
 name: Temporal SDK reset across signals
 on:
   workflow_dispatch:
+    inputs:
+      mixed:
+        type: boolean
+        description: Add all Frontend and History pairs with Go Matching and Worker
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,6 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_RESET_SIGNALS: "true"
+      RESET_ARMS: ${{ inputs.mixed && 'gggg rrrr grgg rggg rrgg' || 'gggg rrrr' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -63,37 +69,37 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Compare reset across signals in two fresh namespaces
+      - name: Compare reset across signals in separate fresh namespaces
         shell: bash
         run: |
           failed=0
-          for arm in gggg rrrr; do
+          for arm in $RESET_ARMS; do
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
             (cd evals && ../bin/canary-cluster "$arm") || failed=1
           done
           exit "$failed"
-      - name: Verify public reset point, signal order and results
-        if: always() && !cancelled()
-        shell: bash
-        run: |
-          python3 evals/scripts/check-sdk-reset.py "$RESULTS" | tee "$RESULTS/summary.txt"
-          cat "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Reconcile stopped execution IDs, current pointer, branch events and visibility
         if: always() && !cancelled()
         shell: bash
         run: |
           failed=0
-          for arm in gggg rrrr; do
+          for arm in $RESET_ARMS; do
             DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" \
               bin/check-canary-sql "$RESULTS/$arm" 2>&1 | tee "$RESULTS/sql-$arm.txt" || failed=1
           done
           test "$failed" = 0
           test ! -s "$RESULTS/format.patch"
+      - name: Verify public histories, signal order, results and SQL identities
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          python3 evals/scripts/check-sdk-reset.py "$RESULTS" ${{ inputs.mixed && '--mixed' || '' }} | tee "$RESULTS/summary.txt"
+          cat "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-reset-signals
+          name: ${{ inputs.mixed && 'temporal-sdk-reset-mixed' || 'temporal-sdk-reset-signals' }}
           path: results
           if-no-files-found: error
           retention-days: 7

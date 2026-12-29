@@ -1,11 +1,11 @@
 """Reconcile both public histories at the recorded reset boundary."""
+import argparse
 import base64
 import copy
 import json
 import os
 from pathlib import Path
 import runpy
-import sys
 import uuid
 
 sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
@@ -91,17 +91,49 @@ def controls(d, arm, old, new):
             raise ValueError(f"accepted {reason}")
 
 
+def sql_identity(summary, arm, old, new):
+    fields = summary.split()
+    require(len(fields) == 10 and fields[:2] == [arm, "SQL"] and
+            fields[2].startswith("namespace=") and fields[3:] == [
+                f"base={old}", f"reset={new}", f"current={new}", "fork=8",
+                "executions=2", "visibility=2", "controls=2"], "SQL identity")
+    namespace = uuid.UUID(fields[2].split("=", 1)[1])
+    require(namespace.int != 0, "empty SQL namespace")
+    return namespace
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--homogeneous", type=Path, help="separate verified baseline archive")
+    args = parser.parse_args()
+    require(args.mixed or not args.homogeneous, "separate baseline requires mixed mode")
     seen = set()
     failures = []
-    for arm in ("gggg", "rrrr"):
+    arms = ["gggg", "rrrr"]
+    if args.mixed:
+        arms.extend(["grgg", "rggg", "rrgg"])
+    for arm in arms:
         try:
-            data = sdk["read"](Path(sys.argv[1]) / arm)
+            root = args.directory
+            if args.homogeneous and arm in ("gggg", "rrrr"):
+                require(not (root / arm).exists(), "ambiguous baseline")
+                root = args.homogeneous
+            data = sdk["read"](root / arm)
             ns, old, new = check(data, arm)
-            require(seen.isdisjoint((ns, old, new)), "shared evidence")
-            seen.update((ns, old, new))
+            summary = (root / f"sql-{arm}.txt").read_text()
+            sql_ns = sql_identity(summary, arm, old, new)
+            require(seen.isdisjoint((ns, old, new, sql_ns)), "shared evidence")
+            seen.update((ns, old, new, sql_ns))
             controls(data, arm, old, new)
-            print(arm, ns, old, new, "point=8 prefix=7 reapplied=after base=13 reset=17 result=ready/A/B/C controls=8")
+            try:
+                sql_identity(summary.replace(f"current={new}", f"current={old}"), arm, old, new)
+            except ValueError as error:
+                require(str(error) == "SQL identity", "wrong SQL rejection")
+            else:
+                raise ValueError("accepted stale current ID")
+            print(arm, ns, old, new, "point=8 prefix=7 reapplied=after base=13 reset=17 result=ready/A/B/C controls=8 sql_binding_controls=1")
         except (ValueError, KeyError, OSError) as error:
             failures.append(arm)
             print(arm, "failed", error)
