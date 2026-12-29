@@ -40,7 +40,11 @@ func switchWorkflow() func(workflow.Context, *wci.WorkerControllerInstanceWorkfl
 func assignments(spec wci.WorkerControllerInstanceSpec) (map[string][]e.TaskQueueType, error) {
 	result := map[string][]e.TaskQueueType{}
 	for name, g := range spec.ScalingGroupSpecs {
-		if g.Compute.ProviderType != "test-invoke" || g.Compute.NexusEndpoint != "" || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "no-sync" || len(g.RegionIds) > 0 {
+		if resizeMode() {
+			if name != "primary" || g.Compute.ProviderType != "test-worker-set" || g.Compute.NexusEndpoint != "" || g.Compute.Config != nil || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "rate-based" || g.Scaling.Config != nil || len(g.RegionIds) > 0 || len(g.TaskTypes) != 1 || g.TaskTypes[0] != e.TASK_QUEUE_TYPE_WORKFLOW {
+				return nil, os.ErrPermission
+			}
+		} else if g.Compute.ProviderType != "test-invoke" || g.Compute.NexusEndpoint != "" || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "no-sync" || len(g.RegionIds) > 0 {
 			return nil, os.ErrPermission
 		}
 		result[name] = g.TaskTypes
@@ -97,6 +101,9 @@ func (s *controllerSwitch) runGo(identity string) {
 				if prior := r.ScalingStatus[name]; prior != nil {
 					scaling[name] = prior
 				}
+			}
+			if resizeMode() && scaling["primary"] == nil {
+				scaling["primary"] = wci.ScalingAlgorithmStatus{"worker_count": 1, "polls": 0}
 			}
 			return map[string]any{"assignments": receipt, "scaling_status": scaling}, err
 		}
