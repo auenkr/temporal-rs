@@ -43,9 +43,9 @@ func (s *resetSwap) replace(ctx context.Context, active *restoreCluster, db *wor
 	nextID := 7
 	if s.nextID != 0 {
 		nextID = s.nextID
-	}
 	} else if s.crash {
 		nextID = 10
+	}
 	snapshot := func() (int64, string, error) {
 		row, err := db.sql(ctx, fmt.Sprintf(`SELECT s.range_id,encode(e.data,'hex')
 FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
