@@ -1,0 +1,11 @@
+# Scoped deployment controller validation across Worker restart
+
+Integrate the delta from `b4d3a0548` on `wip/dec29-deployment-controller-main`. The earlier `b628176fd` push is the CI source only. All five affected files matched across transfer from base `350408d1f` to updated main before applying runner formatting and removing the temporary push trigger. No second run on the integrated tree.
+
+[Actions 52579190159](https://github.com/auenkr/temporal-rs/actions/runs/52579190159/job/162691314278) passed on `b628176fd` with [artifact 18169547898](https://github.com/auenkr/temporal-rs/actions/runs/52579190159/artifacts/18169547898). The manual deployment provider workflow builds the normal scoped server and runs SDK-enabled component tests. The Go pin is `6f1263af4e13f70502187053004d4680d582e043`.
+
+The namespace manager binds DescribeWorkerControllerInstanceStatus through its existing Frontend client. The SDK and server paths share the controller query, cancellation, NotFound handling and validation projection. Existing exact deployment namespace selection and revision guards remain in force. No server startup, restore or global registration changes.
+
+The fixture uses two SDK registrations and promotion, then starts the Go controller workflow with failed validation on a separate SDK queue. A forced version continuation supplies an existing compute configuration. Both Go and Rust server Workers read the failure and published it to the deployment parent. With only the Worker stopped, the fixture sent success to the exact version run. A new Worker PID recovered that status, then processed a second failure. Version and parent agreed on timestamps, error text and configuration. Both original chains survived and the version run stayed fixed across restart. Its history contained exactly one scheduled and completed status activity and two validation signals, with no failed workflow or activity tasks. Both Matching families retained current revision one.
+
+This covers graceful same-implementation replacement with Go Frontend, Matching and History on disposable PostgreSQL. It does not cover an in-flight crash, controller provisioning, scaling, deletion, Rust controller hosting or stock activation. The signal inputs are fixture-driven. A missing controller maps to an empty result by source inspection and was not a live trial.
