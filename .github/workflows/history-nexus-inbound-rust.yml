@@ -1,7 +1,5 @@
 name: Rust Frontend inbound Nexus callback parity
 on:
-  push:
-    branches: [wip/dec29-acb703-nexus-golden]
   workflow_dispatch:
     inputs:
       replay:
@@ -12,14 +10,14 @@ permissions:
   contents: read
 jobs:
   candidate:
-    if: ${{ github.event_name != 'push' && !inputs.replay }}
+    if: ${{ !inputs.replay }}
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: nexus_inbound
       rust_inbound_frontend: true
   compare:
     needs: candidate
-    if: ${{ always() && (needs.candidate.result == 'success' || ((github.event_name == 'push' || inputs.replay) && needs.candidate.result == 'skipped')) }}
+    if: ${{ always() && (needs.candidate.result == 'success' || (inputs.replay && needs.candidate.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -27,7 +25,7 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
-      REPLAY: ${{ github.event_name == 'push' || inputs.replay }}
+      REPLAY: ${{ inputs.replay }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
