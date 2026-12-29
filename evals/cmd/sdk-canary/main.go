@@ -251,6 +251,9 @@ func run() error {
 	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns}
 	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
 		opts.Identity = appIdentity(os.Getpid())
+		if appDefaults() {
+			traceDispatch(&opts)
+		}
 	}
 	c, err := client.DialContext(ctx, opts)
 	if err != nil {

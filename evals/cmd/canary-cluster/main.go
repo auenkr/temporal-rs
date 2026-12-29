@@ -103,6 +103,9 @@ func run() error {
 			return fmt.Errorf("application loss requires a static homogeneous arm")
 		}
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
+		if os.Getenv("CANARY_APP_DEFAULTS") == "true" {
+			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
+		}
 	}
 	if live != "" {
 		if err := replace(ctx, c, impl, live, dir, cmd, check); err != nil {
