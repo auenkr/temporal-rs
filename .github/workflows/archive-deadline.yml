@@ -1,5 +1,7 @@
 name: Disabled archive caller deadline
 on:
+  push:
+    branches: [wip/dec29-acb703-archive-deadline]
   workflow_dispatch:
 permissions:
   contents: read
