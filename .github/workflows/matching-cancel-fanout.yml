@@ -1,9 +1,6 @@
 name: Matching worker poll cancellation across a failed peer RPC
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-fanout]
-    paths: [.github/workflows/matching-cancel-fanout.yml]
 permissions:
   contents: read
 jobs:

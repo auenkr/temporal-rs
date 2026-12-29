@@ -28,7 +28,7 @@ Go line numbers are in `go/service/matching/handler.go`. Rust lines are in `rust
 | `RespondNexusTaskCompleted` | 591 | 266 | by_id | `nexus.deliver` | late response and bad token open |
 | `RespondNexusTaskFailed` | 604 | 285 | by_id | `nexus.deliver` | handler error vs failure open |
 | `CancelOutstandingPoll` | 337 | 666 | by_id | `polls.cancel` | lose_frontend_while_polling, exact cancellation open |
-| `CancelOutstandingWorkerPolls` | 345 | 674 | by_id | `worker_polls::cancel_worker_polls` | fanout partial failure open |
+| `CancelOutstandingWorkerPolls` | 345 | 674 | by_id | `worker_polls::cancel_worker_polls` | [grouped peer rejection and retry](matching-cancel-fanout.md) |
 | `CancelOutstandingWorkerPollsPartition` | 352 | 691 | by_id | `worker_polls::cancel_worker_polls_here` | local cancellation count open |
 | `DescribeTaskQueue` | 361 | 76 | by_id | `describe, reachability` | reference stats_split, enhanced pagination open |
 | `DescribeTaskQueuePartition` | 409 | 138 | by_id | `partition stats, physical_queue` | reference stats_split, unloaded queue open |
