@@ -10,6 +10,9 @@ on:
       child_matching_pair:
         type: boolean
         default: false
+      child_matching_swap:
+        type: boolean
+        default: false
       scheduler_target_start_fault:
         type: boolean
         default: false
@@ -251,6 +254,7 @@ jobs:
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
       CHILD_BEFORE_PICKUP: ${{ inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
       CHILD_MATCHING_PAIR: ${{ inputs.child_matching_pair && inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
+      CHILD_MATCHING_SWAP: ${{ inputs.child_matching_swap && inputs.child_matching_pair && inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
       SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}

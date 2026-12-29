@@ -33,6 +33,14 @@ def check(folder, side, matching='go'):
             assert target['matching_listener']['inode'] != target['listener']['inode']
         for service, impl in dict(history=side, frontend='go', matching=matching, worker='go').items():
             assert target['services'][service]['impl'] == impl
+        if os.getenv('CHILD_MATCHING_SWAP') == 'true':
+            new = json.loads((folder / 'child_workflow' / 'history-baseline' / side / 'replacement.json').read_text())
+            receiver = {'go': 'rust', 'rust': 'go'}[matching]
+            assert new['services']['matching']['impl'] == receiver
+            assert new['services']['matching']['pid'] != target['services']['matching']['pid']
+            assert new['matching_listener']['address'] == '127.0.0.1:7235'
+            assert new['listener'] == target['listener']
+            print('child takeover history', side, 'matching', matching, 'to', receiver)
         assert len(children) == int(os.environ['ITERATIONS'])
         for child in children:
             assert child['close'] == 3 and child['run'] and child['workflow'].startswith('unpolled-')
@@ -75,7 +83,10 @@ if __name__ == '__main__':
     root = Path(sys.argv[1]) / 'history-peers'
     if '--matching-pair' in sys.argv:
         assert '--before-pickup' in sys.argv
-        for owner, matching in [('go', 'go'), ('go', 'rust'), ('rust', 'rust')]:
+        pairs = [('go', 'go'), ('go', 'rust'), ('rust', 'rust')]
+        if os.getenv('CHILD_MATCHING_SWAP') == 'true':
+            pairs.append(('rust', 'go'))
+        for owner, matching in pairs:
             check(root / f'{owner}-matching-{matching}', owner, matching)
     else:
         for owner in ('go', 'rust'):

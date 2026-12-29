@@ -894,7 +894,29 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && os.Getenv("CHILD_BEFORE_PICKUP") == "true" {
-		selected = []scenarios.Scenario{{Name: "child_workflow", Run: scenarios.ChildBeforePickup}}
+		var replace func(context.Context) error
+		if os.Getenv("CHILD_MATCHING_SWAP") == "true" {
+			dir := os.Getenv("HISTORY_PEERS")
+			if iterations != 1 || dir == "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+				return errors.New("child replacement requires one isolated Actions iteration")
+			}
+			next := cluster.Rust
+			if impl["matching"] == cluster.Rust {
+				next = cluster.Go
+			}
+			replace = func(ctx context.Context) error {
+				if err := historyPeerProof(ctx, dir, "child_workflow", impl["history"], "pre-swap", c.PIDs()); err != nil {
+					return err
+				}
+				if err := c.SwapMatching(ctx, next); err != nil {
+					return err
+				}
+				return historyPeerProof(ctx, dir, "child_workflow", impl["history"], "replacement", c.PIDs())
+			}
+		}
+		selected = []scenarios.Scenario{{Name: "child_workflow", Run: func(ctx context.Context, e *scenarios.Env) error {
+			return scenarios.ChildBeforePickup(ctx, e, replace)
+		}}}
 	}
 	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && scenario.Name != "queue_executors" && scenario.Name != "child_workflow" {

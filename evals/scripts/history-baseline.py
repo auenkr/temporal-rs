@@ -15,7 +15,7 @@ if pin != '6f1263af4e13f70502187053004d4680d582e043':
     raise RuntimeError(pin)
 
 
-def identity(side, pids):
+def identity(side, pids, replacement=None):
     if set(pids) != {'frontend', 'matching', 'history', 'worker'}:
         raise RuntimeError(pids)
     proof = {'commit': os.environ['GITHUB_SHA'], 'go': pin, 'services': {}}
@@ -25,7 +25,7 @@ def identity(side, pids):
         exe = (proc / 'exe').resolve(strict=True)
         impl = side if service == 'history' else 'go'
         if child_pair and service == 'matching':
-            impl = os.getenv('MATCHING_IMPL', 'go')
+            impl = replacement or os.getenv('MATCHING_IMPL', 'go')
         args = (proc / 'cmdline').read_bytes().split(b'\0')[1:]
         prefix = [b'--config-file', config.encode()] if config else []
         if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or args != prefix + [
@@ -185,8 +185,21 @@ elif sys.argv[1] in ('reapply-before', 'reapply-after'):
 else:
     phase, side, raw = sys.argv[1:]
     target = out / side / 'target.json'
-    proof = identity(side, json.loads(raw))
+    replacement = None
+    if os.getenv('CHILD_MATCHING_SWAP') == 'true' and phase in ('replacement', 'after'):
+        original = json.loads(target.read_text())
+        old = original['services']['matching']
+        replacement = {'go': 'rust', 'rust': 'go'}[old['impl']]
+        target = out / side / 'replacement.json'
+    proof = identity(side, json.loads(raw), replacement)
     if phase == 'before':
+        target.write_text(json.dumps(proof, indent=2))
+    elif phase == 'replacement' and replacement:
+        assert proof['services']['matching']['pid'] != old['pid']
+        assert proof['matching_listener']['inode'] != original['matching_listener']['inode']
+        assert proof['listener'] == original['listener']
+        for service in ('history', 'frontend', 'worker'):
+            assert proof['services'][service] == original['services'][service]
         target.write_text(json.dumps(proof, indent=2))
     elif proof != json.loads(target.read_text()):
         raise RuntimeError('service identity changed during direct trace')

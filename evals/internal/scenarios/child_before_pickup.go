@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc/codes"
 )
@@ -27,7 +28,7 @@ func unpolledChildParent(ctx workflow.Context, id string) (string, error) {
 	return execution.RunID, err
 }
 
-func ChildBeforePickup(ctx context.Context, e *Env) error {
+func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context) error) error {
 	id := "unpolled-" + uuid.NewString()
 	parent, err := e.start(ctx, unpolledChildParent, id)
 	if err != nil {
@@ -86,6 +87,12 @@ func ChildBeforePickup(ctx context.Context, e *Env) error {
 		}
 	}
 	e.terminated = append(e.terminated, childClose{id, run, 3})
+	if replace != nil {
+		fmt.Printf("child %s run=%s terminated at event 3 before Matching replacement\n", id, run)
+		if err := replace(ctx); err != nil {
+			return err
+		}
+	}
 
 	// Keep a long RPC deadline and cancel the outstanding poll at the observation boundary.
 	quiet, cancel := context.WithTimeout(ctx, 65*time.Second)
@@ -107,5 +114,29 @@ func ChildBeforePickup(ctx context.Context, e *Env) error {
 		return fmt.Errorf("interrupted post-close poll: %v", quiet.Err())
 	}
 	fmt.Printf("parent=%s initiated=%d started=%d child=%s run=%s closed before pickup no delivery for 5s\n", parent.GetRunID(), initiated, started, id, run)
+	if replace != nil {
+		return checkReplacementQueue(ctx, e, id)
+	}
 	return nil
+}
+
+// A silent poll alone cannot prove the replacement is serving this queue.
+func checkReplacementQueue(ctx context.Context, e *Env, queue string) error {
+	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
+	defer cancel()
+	probe, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: "probe-" + queue, TaskQueue: queue, WorkflowExecutionTimeout: 2 * time.Minute,
+	}, completeWorkflow, "probe")
+	if err != nil {
+		return err
+	}
+	task, err := e.Client.WorkflowService().PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+		Namespace: e.Namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Identity: "replacement-probe",
+	})
+	execution := task.GetWorkflowExecution()
+	if err != nil || len(task.GetTaskToken()) == 0 || execution.GetWorkflowId() != probe.GetID() || execution.GetRunId() != probe.GetRunID() || task.GetStartedEventId() != 3 {
+		return fmt.Errorf("replacement queue %s expected probe %s, received %v: %v", queue, probe.GetRunID(), execution, err)
+	}
+	fmt.Printf("replacement queue=%s delivered fresh run=%s started=3\n", queue, probe.GetRunID())
+	return e.Client.TerminateWorkflow(ctx, probe.GetID(), probe.GetRunID(), "replacement probe finished")
 }

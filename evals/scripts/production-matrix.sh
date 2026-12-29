@@ -128,6 +128,9 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_update_handoff || ${EVALS_SCENARIO:-} == 
 fi
 if [[ ${HISTORY_TRACE:-} == true ]]; then
   if [[ ${CHILD_MATCHING_PAIR:-} == true && ${CHILD_BEFORE_PICKUP:-} == true && ${EVALS_SCENARIO:-} == history_peer_sidecars ]]; then
+    if [[ ${CHILD_MATCHING_SWAP:-} == true ]]; then
+      run_candidate rust_history history
+    fi
     run_candidate rust_matching matching
     run_candidate rust_history_matching history matching
     python3 scripts/history-child-check.py "$RESULTS" --before-pickup --matching-pair
