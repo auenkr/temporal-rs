@@ -2,6 +2,8 @@
 
 The [heartbeat candidate](https://github.com/auenkr/temporal-rs/actions/runs/52593974667/job/162758599924) at `a979f5e05` and the [activity and visibility candidate](https://github.com/auenkr/temporal-rs/actions/runs/52594946654/job/162769519401) at `62883fa44` each passed all 13 jobs. These runs preceded the later RPC retry and pgx changes.
 
+The [combined revision](https://github.com/auenkr/temporal-rs/actions/runs/52598296933/job/162776580939) at `cb796a2ab` also passed all 13 jobs. It descends directly from the corrected schedule and batch revision. The later transfer candidate, including mapped SyncActivity, requires separate validation.
+
 ## Focused comparisons
 
 - [Activity retries](https://github.com/auenkr/temporal-rs/actions/runs/52595048235/job/162746121162) passed on the activity candidate with a disposable trigger. [Artifact 18175953044](https://github.com/auenkr/temporal-rs/actions/runs/52595048235/artifacts/18175953044) contains the paired evidence.
@@ -20,3 +22,5 @@ The [heartbeat candidate](https://github.com/auenkr/temporal-rs/actions/runs/525
 | evals-rust_frontend_matching | 18177488109 | 18178281717 |
 | evals-rust_history_matching | 18178046613 | 18177493596 |
 | evals-rust_together | 18177142106 | 18176359644 |
+
+The third run retained baseline 18180620183, Frontend 18179496395, History 18178628185, Matching 18180275522, Frontend and History 18178239519, Frontend and Matching 18179394025, History and Matching 18179592945, and all Rust 18180456176. Each artifact was nonempty and unexpired at inspection.
