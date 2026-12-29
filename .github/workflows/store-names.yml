@@ -1,5 +1,5 @@
 name: Store names
-# Compares the store names that Go and Rust Frontends report with each PostgreSQL plugin.
+# Compares the store names and store metrics that Go and Rust Frontends report with each SQL plugin.
 on:
   push:
     branches: [worker/pgx-store-name]
@@ -13,9 +13,13 @@ jobs:
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [postgres12, postgres12_pgx, mysql8, sqlite]
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ startsWith(matrix.store, 'postgres12') && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -23,10 +27,22 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U temporal"
           --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s --health-timeout 5s --health-retries 40
     env:
+      STORE_PLUGIN: ${{ matrix.store }}
+      DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names.db', github.workspace) || 'store_names' }}
+      VISIBILITY_DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names_visibility.db', github.workspace) || 'store_names_visibility' }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
+      SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -61,9 +77,19 @@ jobs:
           (cd rust && env -u CGO_ENABLED cargo build --locked -p temporal-server) &
           rust=$!
           (cd go && go build -o "$GO_SERVER" ./cmd/server && go build -o "$SQL_TOOL" ./cmd/tools/sql)
-          for plugin in postgres12 postgres12_pgx; do
-            evals/scripts/setup-postgres.sh "store_names_$plugin" "store_names_${plugin}_visibility"
-          done
+          case "$STORE_PLUGIN" in
+            postgres12*) evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" ;;
+            mysql8)
+              export SQL_PLUGIN=mysql8
+              for kind in temporal visibility; do
+                db=$DBNAME
+                if [[ $kind == visibility ]]; then db=$VISIBILITY_DBNAME; fi
+                "$SQL_TOOL" --db "$db" create
+                "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+                "$SQL_TOOL" --db "$db" update-schema -d "$PWD/go/schema/mysql/v8/$kind/versioned"
+              done ;;
+            sqlite) ;; # The first server creates the tables.
+          esac
           wait "$rust"
       - name: Compare store names
         working-directory: evals
@@ -75,6 +101,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: store-names-${{ github.run_id }}-${{ github.run_attempt }}
+          name: store-names-${{ matrix.store }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/store-names
           if-no-files-found: error

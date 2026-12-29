@@ -153,7 +153,7 @@ func (c *Cluster) launch(service string) error {
 	if config := os.Getenv("LEGACY_DLQ_CONFIG"); config != "" && os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("GITHUB_ACTIONS") == "true" {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
-	cmd.Env = append(append([]string{}, c.cfg.Env...), c.cfg.ServiceEnv[service]...)
+	cmd.Env = c.cfg.Env
 	if service == "history" && (os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" || os.Getenv("EVALS_SCENARIO") == "nexus_tls_successor") {
 		dir := os.Getenv("RUNNER_TEMP")
 		db := os.Getenv("DBNAME")
@@ -206,6 +206,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
+	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
