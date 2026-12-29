@@ -1,7 +1,5 @@
 name: Cross-namespace Nexus History replacement
 on:
-  push:
-    branches: [wip/dec29-acb703-nexus-history]
   workflow_dispatch:
 permissions:
   contents: read
