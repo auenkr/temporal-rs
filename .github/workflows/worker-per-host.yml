@@ -81,11 +81,7 @@ jobs:
             export DBNAME="temporal_per_host_$kind" VISIBILITY_DBNAME="temporal_visibility_per_host_$kind"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/live.test -test.v -test.timeout=5m -test.run '^TestPerHostLive@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: worker-per-host
-          path: results 2>&1 | tee "$RESULTS/live.log"
+            ../bin/live.test -test.v -test.timeout=5m -test.run '^TestPerHostLive$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestPerHostLive' "$RESULTS/live.log"
             sed -n 's/^.*per_host_test.go:[0-9]*: queue=/queue=/p' "$RESULTS/live.log" | sort > "$RESULTS/pollers"
             test "$(wc -l < "$RESULTS/pollers")" = 4
