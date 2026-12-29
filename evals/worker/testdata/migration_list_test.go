@@ -104,8 +104,16 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		history = cluster.Go
 	}
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
-	if os.Getenv("LIST_VISIBILITY_PREACK") == "1" {
-		require.Equal(t, "1", os.Getenv("LIST_PENDING_TERMINAL"))
+	if os.Getenv("LIST_VISIBILITY_PREACK") == "1" || os.Getenv("LIST_PAUSED_PREACK") == "1" {
+		if os.Getenv("LIST_PAUSED_PREACK") == "1" {
+			require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+			require.Equal(t, "scheduler", os.Getenv("LIST_CHASM"))
+			require.Equal(t, "1", os.Getenv("LIST_HISTORY_SWAP"))
+			require.Equal(t, "1", os.Getenv("LIST_PAUSED_CRASH"))
+			require.Empty(t, os.Getenv("LIST_PAUSED_PENDING"))
+		} else {
+			require.Equal(t, "1", os.Getenv("LIST_PENDING_TERMINAL"))
+		}
 		dir, err := os.MkdirTemp(os.Getenv("RESULTS"), "preack-")
 		require.NoError(t, err)
 		t.Setenv("EVAL_VISIBILITY_ACK_DIR", dir)

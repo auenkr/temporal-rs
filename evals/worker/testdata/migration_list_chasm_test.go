@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -175,11 +176,23 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	}
 	original := map[string]*ws.DescribeScheduleResponse{}
 	crash := os.Getenv("LIST_PAUSED_CRASH") == "1"
+	preack := os.Getenv("LIST_PAUSED_PREACK") == "1"
+	var verifyReplay func(int)
 	for _, owner := range []string{source, target} {
 		if owner == target {
 			if crash {
+				if preack {
+					runs := map[string]string{}
+					for _, s := range seeds {
+						runs[s.req.ScheduleId] = s.run
+					}
+					verifyReplay = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
+				}
 				require.NoError(t, c.CrashService("history"))
 				require.NotContains(t, c.PIDs(), "history")
+				if preack {
+					verifyReplay(0)
+				}
 				for _, s := range seeds {
 					checkPausedWithoutOwner(t, ctx, nsID, s.req.ScheduleId, s.run, original[s.req.ScheduleId])
 				}
@@ -225,6 +238,9 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 			require.NotEqual(t, before["history"], after["history"])
 			require.Equal(t, before["matching"], after["matching"])
 			require.Equal(t, before["frontend"], after["frontend"])
+			if preack {
+				verifyReplay(after["history"])
+			}
 		}
 		for i, s := range seeds {
 			id := s.req.ScheduleId
@@ -271,6 +287,10 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 			continue
 		}
 		wait(3)
+		if preack && owner == target {
+			verifyReplay(c.PIDs()["history"])
+			t.Log("paused preack replay rows=3 unchanged")
+		}
 		if gate != nil {
 			for _, s := range seeds {
 				var count int
@@ -281,6 +301,79 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 		}
 	}
 	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
+}
+
+func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) func(int) {
+	t.Helper()
+	require.Len(t, runs, 3)
+	require.Equal(t, "temporal_list_"+frontend, os.Getenv("DBNAME"))
+	require.Equal(t, "temporal_visibility_list_"+frontend, os.Getenv("VISIBILITY_DBNAME"))
+	store := pausedObserver(t, ctx)
+	cfg := store.Config()
+	cfg.Database = os.Getenv("VISIBILITY_DBNAME")
+	vis, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		vis.Close(context.Background())
+		store.Close(context.Background())
+	})
+	tasks := map[string]visibilityCheckpointTask{}
+	for id, run := range runs {
+		var key int64
+		require.NoError(t, vis.QueryRow(ctx, "SELECT _version FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3 AND close_time IS NULL", nsID, id, run).Scan(&key))
+		require.Positive(t, key)
+		var shard int32
+		var data []byte
+		rows, err := store.Query(ctx, "SELECT shard_id,data FROM visibility_tasks WHERE task_id=$1", key)
+		require.NoError(t, err)
+		for rows.Next() {
+			require.NoError(t, rows.Scan(&shard, &data))
+			var task persistence.VisibilityTaskInfo
+			require.NoError(t, proto.Unmarshal(data, &task))
+			if task.RunId != run {
+				continue
+			}
+			require.Equal(t, nsID, task.NamespaceId)
+			require.Equal(t, id, task.WorkflowId)
+			require.Equal(t, key, task.TaskId)
+			info := task.GetChasmTaskInfo()
+			require.Equal(t, farm.Fingerprint32([]byte("scheduler.scheduler")), info.GetArchetypeId())
+			require.Equal(t, farm.Fingerprint32([]byte("core.visTask")), info.GetTypeId())
+			tasks[run] = visibilityCheckpointTask{shard, &task}
+		}
+		require.NoError(t, rows.Err())
+	}
+	require.Len(t, tasks, 3)
+	snapshot := func() string {
+		var records string
+		var count int
+		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*), jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&count, &records))
+		require.Equal(t, 3, count)
+		return records
+	}
+	original := snapshot()
+	check := func(pid int) {
+		t.Helper()
+		for run, task := range tasks {
+			if pid == 0 {
+				acked, present, high := task.observe(t, ctx, store)
+				require.False(t, acked)
+				require.True(t, present)
+				t.Logf("owner absent run=%s task=%d high=%d acked=false present=true", run, task.task.TaskId, high)
+				continue
+			}
+			path := filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, task.task.TaskId))
+			require.EventuallyWithT(t, func(check *assert.CollectT) {
+				data, err := os.ReadFile(path)
+				require.NoError(check, err)
+				require.Equal(check, "committed", string(data))
+			}, 45*time.Second, 250*time.Millisecond)
+			t.Logf("visibility success pid=%d run=%s task=%d", pid, run, task.task.TaskId)
+		}
+		require.Equal(t, original, snapshot())
+	}
+	check(source)
+	return check
 }
 
 func checkPausedWithoutOwner(t *testing.T, ctx context.Context, nsID, id, run string, original *ws.DescribeScheduleResponse) {

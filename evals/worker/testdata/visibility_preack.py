@@ -11,9 +11,17 @@ tmp = Path(os.environ["RUNNER_TEMP"])
 go = root / "go/service/history/visibility_queue_task_executor.go"
 source = go.read_text()
 anchor = "return t.visibilityMgr.RecordWorkflowExecutionClosed(ctx, closedRequest)"
+paused = os.environ.get("LIST_PAUSED_PREACK") == "1"
+if paused:
+    anchor = """return t.visibilityMgr.UpsertWorkflowExecution(
+			ctx,
+			&manager.UpsertWorkflowExecutionRequest{
+				VisibilityRequestBase: requestBase,
+			},
+		)"""
 assert source.count(anchor) == 1
 source = source.replace('import (', 'import (\n\t"os"', 1)
-source = source.replace(anchor, r'''if err := t.visibilityMgr.RecordWorkflowExecutionClosed(ctx, closedRequest); err != nil {
+source = source.replace(anchor, 'if err := ' + anchor.removeprefix("return ") + r'''; err != nil {
         return err
     }
     dir := os.Getenv("EVAL_VISIBILITY_ACK_DIR")
@@ -32,9 +40,16 @@ overlay.write_text(source)
 rust = root / "rust/crates/temporal-history/src/engine/background.rs"
 source = rust.read_text()
 anchor = "        } else if matches!(task.kind, TaskKind::StartVisibility { .. }) {"
+if paused:
+    anchor = """        }
+        Ok(())
+    }
+}
+
+pub(crate) fn visibility_base("""
 assert source.count(anchor) == 1
 source = source.replace(anchor, """            if activity {
                 eval_visibility_committed(&task.workflow_key.run_id, task.task_id).await;
             }
-""" + anchor)
+""".replace("if activity", "if chasm.is_some()" if paused else "if activity") + anchor)
 rust.write_text(source + "\n" + (root / "rust/evals/visibility_preack.rs").read_text())

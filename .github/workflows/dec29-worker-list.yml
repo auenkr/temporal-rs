@@ -1,7 +1,7 @@
-name: Paused schedule History loss before publication
+name: Paused schedule History loss after visibility commit
 on:
   push:
-    branches: [wip/dec29-8fbc44-paused-pending]
+    branches: [wip/dec29-8fbc44-paused-preack]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
       LIST_ORDINARY_PAUSED: '1'
       LIST_HISTORY_SWAP: '1'
       LIST_PAUSED_CRASH: '1'
-      LIST_PAUSED_PENDING: '1'
+      LIST_PAUSED_PREACK: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -64,8 +64,9 @@ jobs:
           git diff --exit-code -- worker/testdata
           cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
+          python3 worker/testdata/visibility_preack.py
           cd ../go
-          go build -o "$GO_SERVER" ./cmd/server
+          go build -overlay "$RUNNER_TEMP/visibility.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build isolated paused creation without the scheduler chain
         working-directory: rust
@@ -86,7 +87,7 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
                ! grep -Fq "verified paused handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=3 crash=true" "$RESULTS/test.log" ||
-               ! grep -Fq 'paused publication recovered rows=3' "$RESULTS/test.log" ||
+               ! grep -Fq 'paused preack replay rows=3 unchanged' "$RESULTS/test.log" ||
                [[ $(grep -c 'owner absent id=.*targets=0' "$RESULTS/test.log") != 3 ]] ||
                [[ $(grep -c 'paused owner=.*targets=0' "$RESULTS/test.log") != 6 ]]; then
               failed=1
