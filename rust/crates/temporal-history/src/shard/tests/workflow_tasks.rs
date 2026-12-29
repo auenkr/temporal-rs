@@ -569,6 +569,30 @@ async fn upsert_stores_sql_fields_and_replays_aliases() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn mutable_state_poll_returns_snapshot_when_shard_stops() {
+    let run = Run::start(None).await;
+    let request = api::GetMutableStateRequest {
+        namespace_id: LOCAL_NS.into(),
+        execution: Some(run.execution.clone()),
+        ..Default::default()
+    };
+    let snapshot = run.api.get_mutable_state(request.clone(), None).await.unwrap();
+    let poll = run.api.get_mutable_state(
+        api::GetMutableStateRequest {
+            expected_next_event_id: snapshot.next_event_id,
+            ..request
+        },
+        None,
+    );
+    tokio::pin!(poll);
+    let tick = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(tick, &mut poll).await.is_err());
+    run._shard.unload_for_ownership_lost();
+    let result = tokio::time::timeout(tick, poll).await.unwrap().unwrap();
+    assert_eq!(result, snapshot);
+}
+
+#[tokio::test(start_paused = true)]
 async fn mutable_state_poll_reserves_the_callers_last_second() {
     let run = Run::start(None).await;
     let request = api::GetMutableStateRequest {

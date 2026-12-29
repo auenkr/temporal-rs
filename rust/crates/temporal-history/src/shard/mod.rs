@@ -193,6 +193,8 @@ pub trait ShardContext: Shard {
     fn range_id(&self) -> i64;
     /// Whether the shard is owned, or may become so. Never turns true again.
     fn is_valid(&self) -> bool;
+    /// Resolves when shutdown or loss of ownership starts.
+    async fn wait_for_shutdown(&self);
     fn services(&self) -> &ShardServices;
     fn event_cache(&self) -> &Arc<EventCache>;
     /// Runs when the shard stops.

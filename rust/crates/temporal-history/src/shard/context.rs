@@ -669,6 +669,10 @@ pub(super) fn status_unknown() -> Error {
 
 #[async_trait]
 impl ShardContext for ShardImpl {
+    async fn wait_for_shutdown(&self) {
+        self.lifecycle.cancelled().await;
+    }
+
     fn shard_id(&self) -> i32 {
         self.id
     }
