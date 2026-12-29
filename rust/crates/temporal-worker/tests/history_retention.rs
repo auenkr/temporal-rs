@@ -86,7 +86,11 @@ async fn history_retention_matches_go() {
             DeleteWorkflowExecutionRequest::decode(fs::read(expected).unwrap().as_slice()).unwrap()
         });
         assert_eq!(result.unwrap(), want, "{name}");
-        assert_eq!(admin.0.lock().unwrap().as_slice(), want.as_slice(), "{name}");
+        assert_eq!(
+            admin.0.lock().unwrap().as_slice(),
+            want.as_slice(),
+            "{name}"
+        );
         proposals += usize::from(want.is_some());
         if name == "expired" {
             let boundary = now - TimeDelta::hours(1);
