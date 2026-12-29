@@ -71,7 +71,11 @@ where
             memory: None,
             stopped: CancellationToken::new(),
             workers: TaskTracker::new(),
-            failover: on_failover(&namespaces, services.clusters.current_cluster_name(), &queues),
+            failover: on_failover(
+                &namespaces,
+                services.clusters.current_cluster_name(),
+                &queues,
+            ),
             namespaces,
         };
         for (category, options) in queues {
