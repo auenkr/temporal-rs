@@ -43,7 +43,8 @@ def check_cleanup(folder, child):
         matching = next(logs.glob('05-matching-*.log')).read_text().splitlines()
         name = child['workflow']
         physical = f'/_sys/{name}/1'
-        probe = physical if folder.name.endswith('-same') else f'/_sys/{name}/2'
+        ack_first = os.getenv('CHILD_ACK_FIRST') == 'true'
+        probe = physical if ack_first or folder.name.endswith('-same') else f'/_sys/{name}/2'
         assert first['partition'] == physical
         assert f"child-route {name} {child['run']} {physical}" in history
         fresh = [line.split() for line in history if line.startswith(f'child-route probe-{name} ')]
@@ -51,6 +52,8 @@ def check_cleanup(folder, child):
         explicit = [line.split() for line in matching if line.startswith(f"child-ack {child['run']} ")]
         print('explicit task acknowledgement', explicit, 'fresh placement', fresh)
         assert len(explicit) == 1 and explicit[0][2:5] == [physical, str(first['task']), '1'], explicit
+        if ack_first:
+            assert explicit[0][5:] == ['1', 'false'], explicit
     assert acked is not None and deleted is not None and max(acked, deleted) <= rows[-2]['elapsed_ms'], rows[-1]
 
 
@@ -127,7 +130,7 @@ if __name__ == '__main__':
         assert '--before-pickup' in sys.argv
         if '--ack-control' in sys.argv:
             failures = []
-            for suffix in ('', '-same'):
+            for suffix in (('',) if os.getenv('CHILD_ACK_FIRST') == 'true' else ('', '-same')):
                 for matching in ('go', 'rust'):
                     folder = root / f'go-matching-{matching}{suffix}'
                     try:

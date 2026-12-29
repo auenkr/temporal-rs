@@ -130,9 +130,11 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
   if [[ ${CHILD_MATCHING_PAIR:-} == true && ${CHILD_BEFORE_PICKUP:-} == true && ${EVALS_SCENARIO:-} == history_peer_sidecars ]]; then
     if [[ ${CHILD_ACK_CONTROL:-} == true ]]; then
       run_candidate rust_matching matching
-      export CHILD_PROBE_SAME=true
-      run_candidate go_same
-      run_candidate rust_same matching
+      if [[ ${CHILD_ACK_FIRST:-} != true ]]; then
+        export CHILD_PROBE_SAME=true
+        run_candidate go_same
+        run_candidate rust_same matching
+      fi
       python3 scripts/history-child-check.py "$RESULTS" --before-pickup --matching-pair --ack-control
       exit 0
     fi

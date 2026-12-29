@@ -22,6 +22,9 @@ on:
       child_ack_control:
         type: boolean
         default: false
+      child_ack_first:
+        type: boolean
+        default: false
       scheduler_target_start_fault:
         type: boolean
         default: false
@@ -267,6 +270,7 @@ jobs:
       CHILD_MATCHING_CRASH: ${{ inputs.child_matching_crash && inputs.child_matching_swap && inputs.child_matching_pair && inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
       CHILD_CRASH_CLEANUP: ${{ inputs.child_crash_cleanup && inputs.child_matching_crash && inputs.child_matching_swap && inputs.child_matching_pair && inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
       CHILD_ACK_CONTROL: ${{ inputs.child_ack_control && inputs.child_crash_cleanup && inputs.scenario == 'history_peer_sidecars' }}
+      CHILD_ACK_FIRST: ${{ inputs.child_ack_first && inputs.child_ack_control && inputs.child_crash_cleanup && inputs.scenario == 'history_peer_sidecars' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
       SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
