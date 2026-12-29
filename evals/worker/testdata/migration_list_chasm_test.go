@@ -178,6 +178,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	crash := os.Getenv("LIST_PAUSED_CRASH") == "1"
 	preack := os.Getenv("LIST_PAUSED_PREACK") == "1"
 	var verifyReplay func(int)
+	var crashInGap func(*cluster.Cluster)
 	var checkpoint func(context.Context)
 	for _, owner := range []string{source, target} {
 		if owner == target {
@@ -187,7 +188,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 					for _, s := range seeds {
 						runs[s.req.ScheduleId] = s.run
 					}
-					verifyReplay, checkpoint = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
+					verifyReplay, crashInGap, checkpoint = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
 				}
 				require.NoError(t, c.CrashService("history"))
 				require.NotContains(t, c.PIDs(), "history")
@@ -243,6 +244,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 				verifyReplay(after["history"])
 			}
 		}
+		var reread []func()
 		for i, s := range seeds {
 			id := s.req.ScheduleId
 			require.Equal(t, s.run, listChasmRoot(t, ctx, nsID, id))
@@ -265,6 +267,11 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 				return d
 			}
 			d := read(owner == target && i == 0)
+			if owner == target {
+				reread = append(reread, func() {
+					require.True(t, proto.Equal(original[id], read(i == 0)), "changed after second crash for %s", id)
+				})
+			}
 			if owner == source {
 				original[id] = d
 			} else {
@@ -293,6 +300,22 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 			t.Log("paused preack replay rows=3 unchanged")
 			if os.Getenv("LIST_PAUSED_CHECKPOINT") == "1" {
 				pid := c.PIDs()["history"]
+				if os.Getenv("LIST_PAUSED_SECOND_CRASH") == "1" {
+					crashInGap(c)
+					require.NoError(t, c.StartStoppedHistory(ctx, target))
+					recovered := c.PIDs()
+					require.NotEqual(t, pid, recovered["history"])
+					require.NotEqual(t, before["history"], recovered["history"])
+					require.Equal(t, before["frontend"], recovered["frontend"])
+					require.Equal(t, before["matching"], recovered["matching"])
+					pid = recovered["history"]
+					_, err := verifiedExecutable(pid, target)
+					require.NoError(t, err)
+					for _, read := range reread {
+						read()
+					}
+					wait(3)
+				}
 				observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 				defer cancel()
 				checkpoint(observe)
@@ -312,7 +335,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
 }
 
-func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) (func(int), func(context.Context)) {
+func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) (func(int), func(*cluster.Cluster), func(context.Context)) {
 	t.Helper()
 	require.Len(t, runs, 3)
 	require.Equal(t, "temporal_list_"+frontend, os.Getenv("DBNAME"))
@@ -382,7 +405,21 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 		require.Equal(t, original, snapshot(ctx))
 	}
 	check(source)
-	return check, func(observe context.Context) {
+	crashInGap := func(c *cluster.Cluster) {
+		t.Helper()
+		gap := waitVisibilityCleanupGap(t, ctx, store, tasks, 3)
+		require.Len(t, gap, 3)
+		require.NoError(t, c.CrashService("history"))
+		require.NotContains(t, c.PIDs(), "history")
+		for run, task := range tasks {
+			acked, present, high := task.observe(t, ctx, store)
+			require.False(t, present)
+			require.False(t, acked)
+			t.Logf("second crash run=%s shard=%d task=%d high=%d acked=false present=false", run, task.shard, task.task.TaskId, high)
+		}
+		require.Equal(t, original, snapshot(ctx))
+	}
+	return check, crashInGap, func(observe context.Context) {
 		waitVisibilityCheckpoint(t, observe, store, tasks, 3)
 		require.Equal(t, original, snapshot(observe))
 		for id, run := range runs {

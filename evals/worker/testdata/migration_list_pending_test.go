@@ -348,7 +348,7 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 		if checkpoint != "" {
 			restart := os.Getenv("LIST_RESTART_AFTER_CLEANUP") == "1"
 			if restart {
-				gap := waitVisibilityCleanupGap(t, ctx, store, tracked)
+				gap := waitVisibilityCleanupGap(t, ctx, store, tracked, 2)
 				require.NoError(t, c.CrashService("history"))
 				for run, task := range tracked {
 					acked, present, high := task.observe(t, ctx, store)
@@ -434,9 +434,9 @@ func (v visibilityCheckpointTask) observe(t *testing.T, ctx context.Context, db 
 
 // Do not use an elapsed-time guess. The first checkpoint can also flush a
 // shard, so only claim the gap for runs still unacknowledged after cleanup.
-func waitVisibilityCleanupGap(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask) map[string]bool {
+func waitVisibilityCleanupGap(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask, expected int) map[string]bool {
 	t.Helper()
-	require.Len(t, tracked, 2)
+	require.Len(t, tracked, expected)
 	start := time.Now()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
