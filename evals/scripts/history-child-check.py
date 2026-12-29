@@ -14,6 +14,30 @@ def key(row):
     return json.dumps(row, sort_keys=True)
 
 
+def check_cleanup(folder, child):
+    rows = read(folder, 'child-cleanup.jsonl')
+    assert len(rows) >= 2
+    first = rows[0]
+    assert first['run'] == child['run'] and first['task'] > 0
+    identity = ('run', 'partition', 'store', 'key', 'subqueue', 'pass', 'task', 'digest')
+    level = (first['pass'], first['task'])
+    acked = deleted = None
+    for row in rows:
+        assert all(row[k] == first[k] for k in identity), row
+        if (row['ack_pass'], row['ack']) >= level:
+            if acked is None:
+                acked = row['elapsed_ms']
+        else:
+            assert acked is None, row
+        if not row['present']:
+            if deleted is None:
+                deleted = row['elapsed_ms']
+        else:
+            assert deleted is None, row
+    print('child cleanup observations', folder.name, first['partition'], 'ack_ms', acked, 'absent_ms', deleted)
+    assert acked is not None and deleted is not None and max(acked, deleted) <= rows[-2]['elapsed_ms'], rows[-1]
+
+
 def check(folder, side, matching='go'):
     method = '/temporal.server.api.historyservice.v1.HistoryService/RespondWorkflowTaskCompleted'
     calls = [r for r in read(folder, 'calls.jsonl')
@@ -45,6 +69,8 @@ def check(folder, side, matching='go'):
         for child in children:
             assert child['close'] == 3 and child['run'] and child['workflow'].startswith('unpolled-')
             assert not any(t['workflow'] == child['workflow'] for t in tasks)
+            if os.getenv('CHILD_CRASH_CLEANUP') == 'true':
+                check_cleanup(folder, child)
     for task in tasks:
         assert set(task) == {'workflow', 'run', 'scheduled', 'started', 'attempt', 'call', 'service_code'}
         call = task['call']

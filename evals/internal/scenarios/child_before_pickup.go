@@ -145,7 +145,12 @@ func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context
 	}
 	fmt.Printf("parent=%s initiated=%d started=%d child=%s run=%s closed before pickup no delivery for 5s\n", parent.GetRunID(), initiated, started, id, run)
 	if replace != nil {
-		return checkReplacementQueue(ctx, e, id)
+		if err := checkReplacementQueue(ctx, e, id); err != nil {
+			return err
+		}
+		if crash && os.Getenv("CHILD_CRASH_CLEANUP") == "true" {
+			e.cleanup = &queued
+		}
 	}
 	return nil
 }

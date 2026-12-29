@@ -40,6 +40,7 @@ type Env struct {
 	worker     worker.Worker
 	observed   *[]client.WorkflowRun
 	terminated []childClose
+	cleanup    *childQueueProof
 }
 
 type Scenario struct {

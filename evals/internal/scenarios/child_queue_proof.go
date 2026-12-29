@@ -19,6 +19,8 @@ import (
 
 type childQueueProof struct {
 	namespace, run, name, store string
+	key, base                   string
+	sub                         uint64
 	pass, task                  int64
 	digest                      [32]byte
 }
@@ -87,16 +89,31 @@ COMMIT;`)
 	if err != nil || len(raw) == 0 || proto.Unmarshal(raw, &queue) != nil {
 		return proof, fmt.Errorf("invalid %s metadata for %s", table, name)
 	}
-	ack := childLevel{id: queue.GetAckLevel()}
-	if f[0] == "fair" {
-		if sub >= uint64(len(queue.Subqueues)) {
-			return proof, fmt.Errorf("missing fair subqueue %d for %s", sub, name)
-		}
-		fair := queue.Subqueues[sub].GetFairAckLevel()
-		ack = childLevel{fair.GetTaskPass(), fair.GetTaskId()}
+	proof = childQueueProof{
+		namespace: namespace, run: info.GetRunId(), name: name, store: f[0],
+		key: f[1], base: hex.EncodeToString(base), sub: sub,
+		pass: level.pass, task: level.id, digest: sha256.Sum256([]byte(rows)),
+	}
+	ack, err := proof.ack(&queue)
+	if err != nil {
+		return proof, err
 	}
 	if !ack.less(level) {
 		return proof, fmt.Errorf("child task %v already acknowledged at %v", level, ack)
 	}
-	return childQueueProof{namespace, info.GetRunId(), name, f[0], level.pass, level.id, sha256.Sum256([]byte(rows))}, nil
+	return proof, nil
+}
+
+func (q childQueueProof) ack(queue *persistence.TaskQueueInfo) (childLevel, error) {
+	if q.store == "priority" && q.sub == 0 {
+		return childLevel{id: queue.GetAckLevel()}, nil
+	}
+	if q.sub >= uint64(len(queue.Subqueues)) {
+		return childLevel{}, fmt.Errorf("missing subqueue %d for %s", q.sub, q.name)
+	}
+	if q.store == "fair" {
+		fair := queue.Subqueues[q.sub].GetFairAckLevel()
+		return childLevel{fair.GetTaskPass(), fair.GetTaskId()}, nil
+	}
+	return childLevel{id: queue.Subqueues[q.sub].GetAckLevel()}, nil
 }
