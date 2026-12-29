@@ -38,8 +38,24 @@ schedule with one is dispatched by Rust. That guard is unchanged.
 By reading only, V1 in `temporal-worker` agrees with its column above, and so
 does the isolated handler in `reservation/schedule.rs`.
 
+## Evidence
+
+| Commit | Actions run | Result |
+| --- | --- | --- |
+| 5b290c0cd | [52581933156](https://github.com/auenkr/temporal-rs/actions/runs/52581933156) | 44,816 V1 overlap rows, worker SDK and Matching jobs passed |
+| 47b5802b0 | [52585190455](https://github.com/auenkr/temporal-rs/actions/runs/52585190455) | 51 CHASM policies match Go's Describe after a reload |
+| 47b5802b0 | [52585198511](https://github.com/auenkr/temporal-rs/actions/runs/52585198511) | 9.5s stored by Go is described as 10s by Rust, and the reverse; one iteration on PostgreSQL |
+
+The live run also checked formatting, one start after activation and no second
+start after the next boundary, in both directions.
+
 ## Limits
 
 The tests use the default tweakables; Rust CHASM does not read the dynamic
 settings for the default and the minimum. The generator is not compared for
 fractional windows, because the guard keeps them out.
+
+The live check calls the scheduler service directly. No V1 workflow with a
+stored fractional, zero or negative window was run or replayed. Also untested:
+a negative stored `remaining_actions` in V1, where Go's preview by reading would
+panic on a negative slice capacity and Rust returns no times.
