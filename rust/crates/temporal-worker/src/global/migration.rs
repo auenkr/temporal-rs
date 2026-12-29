@@ -4,6 +4,8 @@ mod count;
 mod list;
 pub use catchup::Catchup;
 mod metadata;
+pub mod wait_replication;
+pub mod watermarks;
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};
 use async_trait::async_trait;
 pub use metadata::{Metadata, TargetCluster};
