@@ -6,6 +6,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 };
 use temporal_workflow::{ActivityInfo, Duration};
 use tonic::{Response, Status};
+mod heartbeat;
 mod live;
 
 const NS: &str = "evals-migration-wait";

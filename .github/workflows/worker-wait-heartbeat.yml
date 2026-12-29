@@ -1,0 +1,97 @@
+name: WaitReplication simulated progress with live heartbeat transport
+on:
+  push:
+    branches: [wip/dec29-wait-heartbeat]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_PROBE: ${{ github.workspace }}/bin/wait-go.test
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixture sources on runner
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/migration/wait_replication/tests{,/heartbeat}.rs
+          gofmt -w ../evals/scripts/worker-wait-heartbeat.go.inc ../evals/worker/testdata/wait_heartbeat_test.go
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          test "$(cat "$RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
+      - name: Build pinned services and read probes
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cd go
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cp ../evals/scripts/worker-wait-replication.go.inc service/worker/migration/eval_wait_test.go
+          cp ../evals/scripts/worker-wait-heartbeat.go.inc service/worker/migration/eval_wait_live_test.go
+          go test -c -o "$GO_PROBE" -tags disable_grpc_modules,test_dep -vet=off ./service/worker/migration
+          cd ../evals
+          cp worker/testdata/wait_heartbeat_test.go cmd/evals/
+          go test -mod=mod -c -o ../bin/live.test ./cmd/evals
+      - name: Build Rust History and registered reader
+        working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-worker --lib --no-run --message-format=json > ../build.json
+          probe=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' ../build.json)
+          test -x "$probe"
+          echo "RUST_PROBE=$probe" >> "$GITHUB_ENV"
+      - name: Require durable heartbeat before simulated progress on each fresh database
+        working-directory: evals
+        run: |
+          PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d postgres -X -v ON_ERROR_STOP=1 -c "CREATE ROLE wait_reader LOGIN PASSWORD 'reader' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+          root=$RESULTS
+          for kind in go rust; do
+            export HISTORY_KIND=$kind DBNAME=temporal_wait_$kind VISIBILITY_DBNAME=temporal_visibility_wait_$kind RESULTS=$root/$kind
+            mkdir "$RESULTS"
+            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d "$DBNAME" -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON activity_info_maps,replication_tasks,replication_tasks_dlq TO wait_reader'
+            ../bin/live.test -test.v -test.timeout=5m -test.run '^TestWaitHeartbeat$' 2>&1 | tee "$RESULTS/live.log"
+            test "$(grep -c 'live heartbeat=' "$RESULTS/live.log")" = 8
+            test "$(PGUSER=wait_reader PGPASSWORD=reader PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
+            jq -e 'length == 4' "$RESULTS/go.json"
+            cmp "$RESULTS/go.json" "$RESULTS/rust.json"
+          done
+          cmp "$root/go/go.json" "$root/rust/go.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: wait-heartbeat
+          path: results
