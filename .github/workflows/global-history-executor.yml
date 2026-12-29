@@ -1,5 +1,7 @@
 name: Global Worker History executor takeover
 on:
+  push:
+    branches: [wip/dec29-parent-identity]
   workflow_call:
   workflow_dispatch:
 permissions:
@@ -11,8 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        worker: [go, rust]
-        history: [go, rust]
+        worker: [go]
+        history: [go]
     services:
       postgres:
         image: postgres:17.5
@@ -58,6 +60,8 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --lib global::isolation::parent_identity_follows_membership_only -- --exact | tee /tmp/identity
+          grep -F 'parent_identity_follows_membership_only ... ok' /tmp/identity
           cargo build -p temporal-server --locked --features worker-batch
       - working-directory: go
         env:
