@@ -112,7 +112,21 @@ impl HistoryService for LiveHistory {
 }
 
 pub async fn loopback_history() -> anyhow::Result<std::sync::Arc<dyn HistoryService>> {
+    let address = if std::env::var("SCANNER_TRANSIENT").as_deref() == Ok("1") {
+        anyhow::ensure!(
+            std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("SQL_PLUGIN").as_deref() == Ok("postgres12")
+                && matches!(
+                    std::env::var("SCENARIO").as_deref(),
+                    Ok("history-kill-go-rust" | "history-kill-rust-go")
+                ),
+            "transient proxy requires disposable PostgreSQL crash fixture"
+        );
+        "http://127.0.0.1:17234"
+    } else {
+        "http://127.0.0.1:7234"
+    };
     Ok(std::sync::Arc::new(LiveHistory(
-        HistoryServiceClient::connect("http://127.0.0.1:7234").await?,
+        HistoryServiceClient::connect(address).await?,
     )))
 }
