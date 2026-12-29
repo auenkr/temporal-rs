@@ -1,0 +1,58 @@
+
+func (s *healthCheckerSuite) TestPairedAdminHealth() {
+	up, down := enumsspb.HEALTH_STATE_SERVING, enumsspb.HEALTH_STATE_NOT_SERVING
+	for _, tc := range []struct {
+		name, kinds string
+		state, all  enumsspb.HealthState
+	}{
+		{"empty", "", down, down},
+		{"healthy", "hhhh", up, up},
+		{"below", "hdhh", up, up},
+		{"equal", "hddh", down, down},
+		{"above", "hddd", down, down},
+		{"soft-below", "hshh", up, up},
+		{"soft-equal", "hssh", up, down},
+		{"soft-above", "hsss", up, down},
+		{"mixed", "hdsh", up, down},
+		{"unreachable", "hehh", up, up},
+		{"unreachable-equal", "heeh", down, down},
+		{"unreachable-soft", "hesh", up, down},
+	} {
+		var members []membership.HostInfo
+		for i, kind := range tc.kinds {
+			members = append(members, membership.NewHostInfoFromAddress(fmt.Sprintf("%d-%c", i, kind)))
+		}
+		s.resolver.EXPECT().AvailableMembers().Return(members)
+		checker := NewHealthChecker(primitives.HistoryService, s.membershipMonitor,
+			func() float64 { return 0.5 },
+			func(ctx context.Context, address string) (*historyservice.DeepHealthCheckResponse, error) {
+				if address[0] == '0' {
+					time.Sleep(80 * time.Millisecond)
+				}
+				if address[2] == 'e' {
+					return nil, errors.New("peer unavailable")
+				}
+				state, all := up, up
+				if address[2] == 'd' {
+					state, all = down, down
+				} else if address[2] == 's' {
+					all = down
+				}
+				return &historyservice.DeepHealthCheckResponse{
+					State: state, UnenforcedState: all,
+					Checks: []*healthspb.HealthCheck{{CheckType: "probe", Message: address, State: state, Enforced: address[2] != 's'}},
+				}, nil
+			}, log.NewNoopLogger())
+		handler := &AdminHandler{historyHealthChecker: checker, logger: log.NewNoopLogger()}
+		got, err := handler.DeepHealthCheck(context.Background(), &adminservice.DeepHealthCheckRequest{})
+		s.Require().NoError(err)
+		s.Require().Equal(tc.state, got.State)
+		s.Require().Equal(tc.all, got.UnenforcedState)
+		s.Require().Len(got.Services, 1)
+		s.Require().Len(got.Services[0].Hosts, len(members))
+		data, err := proto.Marshal(got)
+		s.Require().NoError(err)
+		s.Require().NoError(os.WriteFile(os.Getenv("HEALTH_DIR")+"/"+tc.name+".pb", data, 0600))
+		s.T().Logf("GO_HEALTH %s %s %s", tc.name, got.State, got.UnenforcedState)
+	}
+}

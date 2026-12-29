@@ -1,0 +1,45 @@
+name: Admin multi-host deep health comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Capture pinned Go Admin responses
+        shell: bash
+        run: |
+          export HEALTH_DIR="$RUNNER_TEMP/health"
+          mkdir "$HEALTH_DIR"
+          echo "HEALTH_DIR=$HEALTH_DIR" >> "$GITHUB_ENV"
+          testfile=go/service/frontend/health_check_test.go
+          sed -i '/^import ($/a "fmt"\n"os"\n"time"\n"go.temporal.io/server/api/adminservice/v1"\n"google.golang.org/protobuf/proto"' "$testfile"
+          cat evals/admin-health/paired.go.txt >> "$testfile"
+          (cd go && go test -count=1 -v -run '^TestHealthCheckerSuite$/^TestPairedAdminHealth$' ./service/frontend) | tee "$HEALTH_DIR/go.log"
+          test "$(grep -c 'GO_HEALTH ' "$HEALTH_DIR/go.log")" = 12
+      - name: Compare Rust Admin responses with Go
+        shell: bash
+        run: |
+          cat rust/evals/admin-health/paired.rs >> rust/crates/temporal-frontend/src/admin_handler/tests.rs
+          (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-frontend --lib paired_admin_health -- --nocapture) | tee "$HEALTH_DIR/rust.log"
+          test "$(grep -c '^PAIR ' "$HEALTH_DIR/rust.log")" = 12
+          grep '^ORDER_DIFFERENCES ' "$HEALTH_DIR/rust.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: admin-health
+          path: ${{ runner.temp }}/health
+          retention-days: 7
