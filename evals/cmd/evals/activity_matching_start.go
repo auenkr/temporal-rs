@@ -40,7 +40,8 @@ type retriedActivity struct {
 // fails over, and its third attempt in Matching of the second owner when it fails back. The
 // moves come long after these attempts were due, when the inactive cluster looks at its timer
 // only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
-// "waiting" ends after the failover, and its second attempt outlasts the failback.
+// "waiting" ends after the failover, and its second attempt outlasts the failback. That attempt
+// starts before its backoff ends, in Go as well: see dispatches.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
 	r := smokeStartRequest(name)
@@ -280,6 +281,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			created := task.GetData().GetCreateTime().AsTime()
 			fmt.Printf("task %d of %s on %s: %v after the move, %v after it was due\n", task.TaskId, a.id, cells[cell].name, created.Sub(moving), created.Sub(due))
 		}
+		if first := tasks[0].GetData().GetCreateTime().AsTime(); a == waiting && !first.Before(due) {
+			return fmt.Errorf("the transfer task of %s did not survive until the failover", a.id)
+		}
 		return nil
 	}
 	// Polls the cluster that lost the namespace while its Matching still has an unstarted attempt.
@@ -342,17 +346,19 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err != nil {
 		return err
 	}
-	if err := fail(0, moved); err != nil {
-		return err
+	// Both fail before the inactive cluster looks at the transfer tasks of their first attempts
+	// again, after 2.4 to 3 seconds. A transfer task that finds its activity started goes away;
+	// one that finds it waiting for the next attempt stays until the failover.
+	for _, a := range both {
+		if err := fail(0, a); err != nil {
+			return err
+		}
 	}
 	tasks, err := newer(0, moved, mark)
 	if err != nil {
 		return err
 	}
 	mark = tasks[len(tasks)-1].TaskId
-	if err := fail(0, waiting); err != nil {
-		return err
-	}
 	due := map[*retriedActivity]time.Time{}
 	for _, a := range both {
 		var source *pb.ActivityInfo

@@ -105,7 +105,7 @@ jobs:
             if ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log"; then outcome=passed; else outcome=failed; failed=1; fi
             echo "::endgroup::"
             case "$peers" in go) want='0 0' ;; matching) want='0 2' ;; history) want='2 0' ;; both) want='2 2' ;; *) want='1 0' ;; esac
-            rust="$(grep -c ' Rust history pid=' "$RESULTS/control.log") $(grep -c ' Rust matching pid=' "$RESULTS/control.log")"
+            rust="$(grep -c ' Rust history pid=' "$RESULTS/control.log") $(grep -c ' Rust matching pid=' "$RESULTS/control.log" || true)"
             test "$rust" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
             echo "- $peers: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
           done
