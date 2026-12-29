@@ -652,6 +652,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_eager_live" {
 		selected = []scenarios.Scenario{scenarios.MatchingEagerLive()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_eager_ramp" {
+		selected = []scenarios.Scenario{scenarios.MatchingEagerRamp()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_poll_restart" {
 		selected = []scenarios.Scenario{scenarios.MatchingPollRestart()}
 	}
