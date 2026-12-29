@@ -68,6 +68,11 @@ jobs:
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
           fi
+          if [[ "$RESTORE_LAG" == true ]]; then
+            sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
+            grep -F RESTORE_HOLD_CACHE cmd/evals/global_restore.go
+            git diff -- cmd/evals/global_restore.go > "$RESULTS/lag-launch.patch"
+          fi
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
@@ -183,6 +188,11 @@ jobs:
                 sed -i '/^func (adh \*AdminHandler) RefreshWorkflowTasks(/,/^}/ { /defer log.CapturePanic/a\    defer func() { if err != nil { println("RESTORE_REJECT", request.GetExecution().GetRunId(), err.Error()) } }()
                 }' service/frontend/admin_handler.go
                 grep -F 'RESTORE_REJECT' service/frontend/admin_handler.go
+                registry=common/namespace/nsregistry/registry.go
+                sed -i '/^import (/a\    "os"
+                /for _, aNamespace := range namespacesDb {/a\        if path := os.Getenv("RESTORE_HOLD_CACHE"); path != "" \&\& aNamespace.Name().String() == "evals-restore-target" { if id, err := os.ReadFile(path); err == nil \&\& string(id) == aNamespace.ID().String() { if prior := newIDToNamespace[aNamespace.ID()]; prior != nil { println("RESTORE_LAG", string(id), prior.ConfigVersion(), aNamespace.ConfigVersion()); continue } } }' "$registry"
+                grep -F RESTORE_HOLD_CACHE "$registry"
+                git diff -- "$registry" > "$RESULTS/lag-registry.patch"
               fi
               # Use the real Go Bean and visibility manager without the local page barrier.
               if [[ "$RESTORE_OUTAGE" == true ]]; then
