@@ -1,8 +1,5 @@
 name: Temporal live SDK rollback
 on:
-  push:
-    branches: [wip/dec29-6d9c48-graceful-sql]
-    paths: [.github/workflows/temporal-sdk-live.yml]
   workflow_dispatch:
 permissions:
   contents: read
