@@ -1,0 +1,110 @@
+name: Frontend gateway numeric regression
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec30-acb703-gateway-numbers]
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EVALS_UNMODIFIED_GO: '1'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      EVALS_SCENARIO: frontend_gateway
+      HISTORY_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      DYNAMIC_CONFIG: config/matrix.yaml
+      RESULTS: ${{ github.workspace }}/results/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned Go and paired client
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p bin "$RESULTS"
+          cd go
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          go build -o ../bin/evals ./cmd/evals
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build both parsers
+        working-directory: rust
+        run: |
+          file=crates/temporal-server/src/services/frontend/http_api.rs
+          cp "$file" "$RUNNER_TEMP/fixed.rs"
+          git show 3b85d72348d396606d06998451eeb3a7e55eab25:rust/"$file" > "$file"
+          cargo build --locked -p temporal-server
+          cp "$RUST_SERVER" "$RUNNER_TEMP/original"
+          cp "$RUNNER_TEMP/fixed.rs" "$file"
+          cargo build --locked -p temporal-server
+      - name: Compare Go, original Rust and fixed Rust
+        working-directory: evals
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          for arm in go original rust; do
+            export FRONTEND_IMPL=rust
+            if [[ $arm == go ]]; then export FRONTEND_IMPL=go; fi
+            frontend_databases "gateway_$arm" "$FRONTEND_IMPL"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            args=(run -label "$arm" -iterations 1 -out "$RESULTS/$arm.json" -logs "$RUNNER_TEMP/log-$arm")
+            if [[ $arm == original ]]; then
+              if RUST_SERVER="$RUNNER_TEMP/original" ../bin/evals "${args[@]}" 2>&1 | tee "$RESULTS/$arm.trace"; then exit 1; fi
+              grep -F "gateway rust int-0 " "$RESULTS/$arm.trace"
+              grep -F "gateway rust enum-0 " "$RESULTS/$arm.trace"
+              grep -F "int-0: got" "$RESULTS/$arm.json"
+              grep -F "enum-0: got" "$RESULTS/$arm.json"
+            else
+              ../bin/evals "${args[@]}" 2>&1 | tee "$RESULTS/$arm.trace"
+              jq -e '[.scenarios[].name]==["frontend_gateway"]' "$RESULTS/$arm.json"
+            fi
+          done
+          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
+      - name: Check signed and unsigned bounds
+        working-directory: rust
+        run: cargo test --locked -p temporal-server --lib query_integer_bounds
+      - name: Check formatting
+        if: always()
+        working-directory: rust
+        run: |
+          gofmt -d ../evals/cmd/evals/frontend_gateway.go | tee "$RUNNER_TEMP/gateway.diff"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/frontend/http_api.rs
+          test ! -s "$RUNNER_TEMP/gateway.diff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: gateway-numeric
+          path: results/frontend
