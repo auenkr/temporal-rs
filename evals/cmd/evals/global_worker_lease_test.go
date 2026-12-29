@@ -42,8 +42,13 @@ func TestGlobalWorkerLease(t *testing.T) {
 	if peers == "" {
 		peers = "go"
 	}
-	require.Contains(t, []string{"go", "rust"}, peers)
-	impl := map[string]string{"frontend": peers, "history": os.Getenv("INITIAL_HISTORY"), "matching": peers, "worker": owner}
+	frontend, matching, split := strings.Cut(peers, "-")
+	if !split {
+		matching = frontend
+	}
+	require.Contains(t, []string{"go", "rust"}, frontend)
+	require.Contains(t, []string{"go", "rust"}, matching)
+	impl := map[string]string{"frontend": frontend, "history": os.Getenv("INITIAL_HISTORY"), "matching": matching, "worker": owner}
 	servers, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
 	require.NoError(t, err)
 	defer servers.Kill()

@@ -1,14 +1,14 @@
 name: Global Worker lease aggregation
 on:
   push:
-    branches: [wip/dec29-global-rust-peers]
+    branches: [wip/dec29-global-split-peers]
     paths: ['rust/**', 'evals/**', '.github/workflows/global-worker-lease.yml']
   workflow_dispatch:
     inputs:
       peers:
-        description: Frontend and Matching implementation
+        description: Frontend and Matching (split runs both mixed pairs)
         type: choice
-        options: [go, rust]
+        options: [go, rust, split]
         default: go
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
       matrix:
         worker: [go, rust]
         history: [go, rust]
-        peers: ["${{ inputs.peers || 'rust' }}"]
+        peers: ${{ fromJSON(inputs.peers == 'go' && '["go"]' || inputs.peers == 'rust' && '["rust"]' || '["go-rust","rust-go"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -67,11 +67,11 @@ jobs:
           mkdir -p ../bin
           go test -c -o ../bin/executor.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: matrix.peers == 'rust' || matrix.worker == 'rust' || matrix.history == 'rust'
+        if: matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
         with:
           workspaces: rust
       - working-directory: rust
-        if: matrix.peers == 'rust' || matrix.worker == 'rust' || matrix.history == 'rust'
+        if: matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-workflow -p temporal-worker -- --check
