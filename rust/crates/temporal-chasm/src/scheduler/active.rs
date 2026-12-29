@@ -577,7 +577,7 @@ pub(super) mod tests {
             backend.scheduler = Tweakables::default();
             backend.now = fire;
             let created = to_proto_timestamp(fire - chrono::Duration::seconds(7));
-            let state = every_seven_seconds(policies.clone(), Some(created));
+            let state = every_seven_seconds(policies, Some(created));
             let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, state).unwrap();
             tree.update::<Scheduler, _>(
                 &mut backend,
@@ -614,7 +614,7 @@ pub(super) mod tests {
                     Ok((starts, valid, request(ctx, root)))
                 })
                 .unwrap();
-            assert_eq!(starts, [start.clone()], "{row}");
+            assert_eq!(starts.as_slice(), std::slice::from_ref(&start), "{row}");
 
             if start.attempt > 0 {
                 assert_eq!(after.buffered_starts, starts, "{row}");
