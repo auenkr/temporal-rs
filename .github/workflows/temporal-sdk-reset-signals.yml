@@ -1,5 +1,8 @@
 name: Temporal SDK reset across signals
 on:
+  push:
+    branches: [wip/dec29-6d9c48-sdk-reset-check]
+    paths: [.github/workflows/temporal-sdk-reset-signals.yml]
   workflow_dispatch:
 permissions:
   contents: read
