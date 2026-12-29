@@ -120,6 +120,37 @@ one third of a second elapsed. No runtime change was needed. This tests
 grant eligibility at fixed revisions. Mid-batch routing changes,
 workflow hashing and activity execution through History remain separate.
 
+### Deployment routing changes inside one eager batch
+
+[Actions 52546810087](https://github.com/auenkr/temporal-rs/actions/runs/52546810087/job/162578558862)
+passed six cases at `cecf03a70`. The [manual workflow](../../.github/workflows/matching-eager-routing.yml)
+reuses the disposable first-decision barrier with pinned Go and Rust
+Matching and Go peers. The fixed-revision comparison remains separate.
+[Artifact 18155324074](https://github.com/auenkr/temporal-rs/actions/runs/52546810087/artifacts/18155324074)
+retains the six queue IDs, grants, logs and binary hashes for seven days.
+
+A priority-3 default backlog blocked the first equal-priority item.
+While paused, SyncDeploymentUserData advanced routing from revision 1 to
+2. The loaded activity partition had to return the new routing and both
+version records before a concurrent grant ran. The held order was default,
+original current, original ramping, unrelated. The concurrent order omitted
+default. Build labels stayed fixed during the role swap.
+
+| Change | Held grants on both servers | Concurrent grants on both servers |
+|---|---|---|
+| Start ramp from 0% to 50% | 0/0/1/3 | 0/0/4 |
+| Stop ramp from 50% to 0% | 0/0/0/4 | 0/1/3 |
+| Swap current and ramping at 0% | 0/0/1/3 | 1/0/3 |
+
+The pending priority-4 items kept revision 1 eligibility. Concurrent
+requests used revision 2. The priority-5 unrelated item requested five
+and received the remainder of four shared tokens. After the concurrent
+request, two seconds allowed a full refill at three per second before
+release. The post-release grant returned zero within one refill interval.
+This covers changes after the first decision with a stable default backlog.
+It leaves changes during target resolution and simultaneous backlog
+mutation open. No runtime change was needed.
+
 ## Runtime evidence
 
 Main CI 51923683157, artifact 17905079949, records `baseline.json` and `rust_matching.json`. Both passed 22 scenarios. Matching PID 10163 used temporal-server-go in the baseline. Candidate PID 16628 used rust/target/release/temporal-server alongside Go Frontend 16645, History 16644 and Worker 16646. Fresh databases isolate each run. Neither the mixed swaps nor the opt-in Rust Worker count here.

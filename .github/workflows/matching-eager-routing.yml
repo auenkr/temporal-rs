@@ -1,9 +1,6 @@
 name: Matching eager routing changes
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-eager-routing]
-    paths: [.github/workflows/matching-eager-routing.yml]
 permissions:
   contents: read
 jobs:
