@@ -1,8 +1,6 @@
 name: Original parent-close system delivery with isolated Rust fixture
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-unrelayed-parent]
 permissions:
   contents: read
 jobs:

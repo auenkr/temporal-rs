@@ -27,7 +27,12 @@ impl Services for Fixture {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         assert_eq!(shared.name, ServiceName::Worker);
         assert_eq!(shared.host.address(), "127.0.0.1:7239");
-        namespace_service(shared, "parent-only".into(), Arc::new(Processor(shared.clone()))).await
+        namespace_service(
+            shared,
+            "parent-only".into(),
+            Arc::new(Processor(shared.clone())),
+        )
+        .await
     }
 }
 
@@ -53,9 +58,13 @@ impl NamespaceRuntime for Processor {
             || components != [TASK_QUEUE]
             || plan.namespace != SYSTEM_LOCAL_NAMESPACE
             || plan.allocation.local != 1
-            || !keys::ENABLE_PARENT_CLOSE_POLICY_WORKER.get(&shared.dynamic_config).get()
+            || !keys::ENABLE_PARENT_CLOSE_POLICY_WORKER
+                .get(&shared.dynamic_config)
+                .get()
         {
-            return Err(RuntimeError::Fatal("unexpected parent-only placement".into()));
+            return Err(RuntimeError::Fatal(
+                "unexpected parent-only placement".into(),
+            ));
         }
         let registry = parent_registration::registry(
             shared.clients.history(),
@@ -95,8 +104,8 @@ fn main() -> Result<(), String> {
     ] {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    let mut config = temporal_config::load(&temporal_config::Source::Embedded)
-        .map_err(|e| e.to_string())?;
+    let mut config =
+        temporal_config::load(&temporal_config::Source::Embedded).map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
     startup::run(config, &[ServiceName::Worker], true, &Fixture)
 }
