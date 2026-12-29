@@ -17,6 +17,10 @@ on:
         type: boolean
         description: Compare disabled and cleared time-skipping options with pinned Go History
         default: false
+      child_retention:
+        type: boolean
+        description: Delete the recorded parent before child completion and check unrelated reuse
+        default: false
       child_redirect:
         type: boolean
         description: Verify pending child completion across two parent resets
@@ -71,7 +75,7 @@ jobs:
       fail-fast: false
       matrix:
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -103,7 +107,8 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
-      REAPPLY_CHILD_REDIRECT: ${{ inputs.child_redirect && 'true' || 'false' }}
+      REAPPLY_CHILD_RETENTION: ${{ inputs.child_retention && 'true' || 'false' }}
+      REAPPLY_CHILD_REDIRECT: ${{ (inputs.child_retention || inputs.child_redirect) && 'true' || 'false' }}
       REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
@@ -153,6 +158,10 @@ jobs:
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           expected=8
+          if [[ "$REAPPLY_CHILD_RETENTION" == true ]]; then
+            test "$(grep -c "^removed recorded parent=" "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c "^unrelated current protected " "$RESULTS/reapply.trace")" = 2
+          fi
           if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then
             test "$(grep -c "^child reset hop=" "$RESULTS/reapply.trace")" = 4
             test "$(grep -c "^child redirect verified " "$RESULTS/reapply.trace")" = 2

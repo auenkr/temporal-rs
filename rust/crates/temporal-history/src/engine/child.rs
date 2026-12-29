@@ -3,6 +3,7 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::event_loader::EventLoader;
+use temporal_persistence::manager::execution::is_workflow_execution_not_found;
 use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
@@ -511,13 +512,65 @@ impl WorkflowApi {
     ) -> Result<api::RecordChildExecutionCompletedResponse> {
         validate_namespace(&req.namespace_id)?;
         let shard = self.shard()?;
-        // A child keeps its original parent ID across resets. Follow only
-        // persisted successors, releasing each run before acquiring the next.
+        // A child keeps its original parent ID across resets. Release each
+        // run before loading the next. Retention can remove a link entirely.
         let mut parent = key(req.namespace_id, req.parent_execution)?;
+        let recorded = !parent.run_id.is_empty();
+        let mut missing = None;
         let mut redirects = 0;
         let mut lease = loop {
-            let mut lease = self.located(&shard, parent.clone(), req.clock).await?;
+            let mut lease = match self.located(&shard, parent.clone(), req.clock).await {
+                Ok(lease) => lease,
+                Err(Error::Persistence(err))
+                    if recorded
+                        && missing.is_none()
+                        && !req.child_first_execution_run_id.is_empty()
+                        && is_workflow_execution_not_found(
+                            &err,
+                            &parent.workflow_id,
+                            &parent.run_id,
+                        ) =>
+                {
+                    let pointer = WorkflowKey::new(&parent.namespace_id, &parent.workflow_id, "");
+                    let current = self
+                        .cache
+                        .current_run_id(
+                            shard.as_ref(),
+                            pointer,
+                            workflow_archetype_id(),
+                            Priority::High,
+                        )
+                        .await?;
+                    if current.is_empty() || current == parent.run_id {
+                        return Err(err.into());
+                    }
+                    missing = Some(Error::Persistence(err));
+                    parent.run_id = current;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let state = lease.state().expect("loaded");
+            if let Some(err) = missing {
+                // An unrelated run may reuse both workflow IDs and the same
+                // initiation ID. Never synthesize a start to prove linkage.
+                let Some(pending) = state.pending().child(req.parent_initiated_id) else {
+                    return Err(err);
+                };
+                let Some(child) = req.child_execution.as_ref() else {
+                    return Err(err);
+                };
+                let linked = completion_start(
+                    pending,
+                    child,
+                    &req.child_first_execution_run_id,
+                    req.parent_initiated_version,
+                );
+                if !state.is_running() || !matches!(linked, Ok(None)) {
+                    return Err(err);
+                }
+                break lease;
+            }
             if state.is_running() {
                 break lease;
             }
