@@ -1,5 +1,7 @@
 name: Inbound standalone Nexus callbacks across History replacement
 on:
+  push:
+    branches: [wip/dec29-acb703-nexus-inbound]
   workflow_dispatch:
 permissions:
   contents: read
