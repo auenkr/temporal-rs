@@ -126,3 +126,37 @@ It does not exercise a Rust sender, process death during the commit,
 or a changed duplicate payload. The manual selector adds duplicate
 alongside the two earlier modes. The tested push trigger was removed
 without another dispatch.
+
+## Forced duplicate from Rust History
+
+[Run 52570828972](https://github.com/auenkr/temporal-rs/actions/runs/52570828972)
+at 0d37dabd5 on ce5cc5135 passed on separate disposable PostgreSQL
+instances using one build. The Go revision was unchanged. The two
+previous Go sender arms were not repeated. No service code changed.
+The buffered-owner artifact contains sender/control.log for the Go
+receiver and sender-rust/control.log for the Rust receiver.
+
+The fixture checks both History executable paths and restarts the
+promoted process using its original binary. The former restart selector
+would have launched Rust for a promoted Go receiver in sender mode.
+
+| Promoted receiver | Run | Rust sender PID | Receiver PIDs | SQL before | SQL after |
+| --- | --- | --- | --- | --- | --- |
+| Go | 9cc734d7-b96b-4076-83f0-964147b1ca3d | 28614 | 28710 → 28991 | 1048591 | 1048606 |
+| Rust | ae7bf906-be3c-4ef8-abc7-928d4c4fe0ae | 29405 | 29506 → 29760 | 1048590 | 1048598 |
+
+In both runs the relay withheld 1048606 on stream 1. The durable
+reader stayed behind task 1048597 through receiver shutdown. Stream 2
+delivered that task again with identical HistoryTaskAttributes and
+matching payload digest within each run. The forwarded ACK was 1048606.
+Both durable inclusive minima passed the task. The Rust receiver sample
+covered it by one even though later wire progress was already visible.
+
+Both history trees matched their pre-restart SQL snapshots byte for
+byte including physical row identities. The canonical seven events,
+old signal positions 5 and 6, new positions 6 and 7, original request
+IDs and payloads, empty buffers and current pointers survived replay.
+This covers graceful receiver replacement after commit. It leaves
+sender restart, changed payloads and mid-transaction crashes untested.
+The final manual selector is duplicate-rust. The tested push trigger
+was removed without repeating the comparison.
