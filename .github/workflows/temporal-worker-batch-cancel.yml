@@ -1,5 +1,8 @@
 name: Public workflow batch cancellation
 on:
+  push:
+    branches: [wip/dec29-acb703-batch-pages]
+    paths: [.github/workflows/temporal-worker-batch-cancel.yml]
   workflow_dispatch:
     inputs:
       capped_query:
@@ -26,8 +29,8 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_BATCH_CANCEL: 'true'
-      CANARY_BATCH_QUERY: ${{ (inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
-      CANARY_BATCH_CAP: ${{ inputs.capped_query && 'true' || 'false' }}
+      CANARY_BATCH_QUERY: ${{ (github.event_name == 'push' || inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
+      CANARY_BATCH_CAP: ${{ (github.event_name == 'push' || inputs.capped_query) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
