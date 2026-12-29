@@ -36,6 +36,8 @@ type mappedColdProbe struct {
 	outageStart      atomic.Pointer[time.Time]
 	failures         atomic.Int32
 	verifyStream     atomic.Int32
+	pendingWatermark atomic.Bool
+	lastCursor       atomic.Int64
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -55,6 +57,9 @@ func (p *mappedColdProbe) fail(reason string) error {
 }
 
 func (p *mappedColdProbe) hold(ack int64) bool {
+	if ack > 0 && ack == p.tasks[3].Load() && p.pendingWatermark.CompareAndSwap(false, true) {
+		fmt.Printf("repair inclusive pending watermark=%d\n", ack)
+	}
 	for step := int64(3); step >= 2; step-- {
 		if task := p.tasks[step].Load(); task > 0 && ack > task && p.released.Load() < step {
 			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load() && !(deliverMappedDelta() && p.deltaBytes.Load() > 0)) {
@@ -204,8 +209,11 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 			// Only the receiver retries. Check retention even on rejected replies.
 			firstFailure := p.failedRepair.CompareAndSwap(nil, &s)
 			before := p.failedRepair.Load()
-			if s.task != before.task || s.slow != before.slow || s.epoch != before.epoch {
-				return p.fail("retained task, reader or shard changed across repair failure")
+			// Go's tracker may advance to the first pending ID, never past it.
+			// Require that exact inclusive watermark on the relay before allowing it.
+			advancedToPending := s.slow == task && p.pendingWatermark.Load()
+			if s.task != before.task || s.epoch != before.epoch || s.slow < p.lastCursor.Swap(s.slow) || (s.slow != before.slow && !advancedToPending) {
+				return p.fail("retained task, reader or shard violated repair bounds")
 			}
 			now := time.Now()
 			p.outageStart.CompareAndSwap(nil, &now)
