@@ -43,6 +43,13 @@ func read(dir, name string, dst any) error {
 	return json.Unmarshal(b, dst)
 }
 
+func expectedRoots() int {
+	if os.Getenv("CANARY_SOAK") == "true" {
+		return 120
+	}
+	return 3
+}
+
 func load(dir string) (*ledger, error) {
 	var peers map[string]struct{ Namespace string }
 	if err := read(dir, "before.json", &peers); err != nil {
@@ -57,7 +64,7 @@ func load(dir string) (*ledger, error) {
 		return nil, err
 	}
 	results, err := filepath.Glob(filepath.Join(dir, "*.result"))
-	if err != nil || len(plan) != 3 || len(results) != 3 {
+	if err != nil || len(plan) != expectedRoots() || len(results) != expectedRoots() {
 		return nil, fmt.Errorf("incomplete plan or results")
 	}
 	for i, root := range plan {
@@ -230,7 +237,7 @@ func collect(ctx context.Context, l *ledger) (*snapshot, error) {
 }
 
 func validate(l *ledger, s *snapshot) error {
-	if len(s.Executions) != len(l.Runs) || len(s.Current) != 6 || len(s.Visibility) != len(l.Runs) {
+	if len(l.Runs) != expectedRoots()*3 || len(s.Executions) != len(l.Runs) || len(s.Current) != expectedRoots()*2 || len(s.Visibility) != len(l.Runs) {
 		return fmt.Errorf("row counts")
 	}
 	shards := map[string]int32{}
@@ -303,7 +310,8 @@ func runCheck() error {
 	if err := validate(l, s); err != nil {
 		return err
 	}
-	fmt.Printf("%s verified executions=9 current=6 histories=9 visibility=9\n", l.Namespace)
+	fmt.Printf("%s verified executions=%d current=%d histories=%d visibility=%d\n",
+		l.Namespace, len(s.Executions), len(s.Current), len(s.Nodes), len(s.Visibility))
 	return controls(l, s)
 }
 
