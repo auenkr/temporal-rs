@@ -1,5 +1,7 @@
 name: Nexus sender SIGKILL after target commit and before response
 on:
+  push:
+    branches: [wip/dec30-acb703-nexus-lost-ack]
   workflow_dispatch:
 permissions:
   contents: read
