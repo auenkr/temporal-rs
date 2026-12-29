@@ -2,7 +2,7 @@ name: Persistence
 
 on:
   push:
-    branches: [wip/dec30-check-pgx]
+    branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
@@ -82,14 +82,15 @@ jobs:
       crates: temporal-persistence temporal-persistence-interop
 
   suites:
-    if: github.event_name == 'push'
+    needs: affected
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        database: [postgresql]
+        database: [postgresql, mysql, sqlite]
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
