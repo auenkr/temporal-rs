@@ -306,6 +306,9 @@ macro_rules! workflow_methods {
 
             async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {
                 self.deep.observe("GetReplicationStatusRequest", false, async {
+                    if !self.controller.services().clusters.is_global_namespace_enabled() {
+                        return Err(Status::unavailable("The cluster has global namespace disabled. The operation is not supported."));
+                    }
                     self.replication_status(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
                 }).await
             }
