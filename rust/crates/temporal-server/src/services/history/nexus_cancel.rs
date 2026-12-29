@@ -89,6 +89,7 @@ pub(super) async fn dispatch(
     source: &temporal_namespace::Namespace,
     shard: &dyn temporal_history::shard::ShardContext,
     authorizer: &dyn Authorizer,
+    http: &reqwest::Client,
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
     let starting = matches!(delivery.variant, request::Variant::StartOperation(_));
@@ -108,19 +109,8 @@ pub(super) async fn dispatch(
         return failed(CallError::endpoint_not_registered());
     };
     let target = spec.target.as_ref().and_then(|target| target.variant.as_ref());
-    let Some(Variant::Worker(worker)) = target else {
-        return Err(Error::NotPorted("external Nexus delivery").into());
-    };
-    if spec.name.is_empty() || worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
+    if spec.name.is_empty() {
         return failed(CallError::endpoint_not_registered());
-    }
-    // Re-resolve on every attempt. The endpoint can change after the operation starts.
-    let services = shard.services();
-    let target = services.namespaces.by_id(&worker.namespace_id).await?;
-    if target.state() != temporal_proto::temporal::api::enums::v1::NamespaceState::Registered
-        || !target.is_active_in(services.clusters.current_cluster_name())
-    {
-        return failed(CallError::Other("Nexus target namespace unavailable".into()));
     }
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)
@@ -147,9 +137,30 @@ pub(super) async fn dispatch(
         )
     };
     let timeout = match timeout {
-        Ok(timeout) => timeout.to_std(),
+        Ok(timeout) => timeout,
         Err(error) => return failed(error),
     };
+    let worker = match target {
+        Some(Variant::External(external)) => {
+            return match external_request(http, config, source, &external.url, delivery, timeout)
+                .await?
+            {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => failed(error),
+            };
+        }
+        Some(Variant::Worker(worker))
+            if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty() => worker,
+        _ => return failed(CallError::endpoint_not_registered()),
+    };
+    let timeout = timeout.to_std();
+    let services = shard.services();
+    let target = services.namespaces.by_id(&worker.namespace_id).await?;
+    if target.state() != temporal_proto::temporal::api::enums::v1::NamespaceState::Registered
+        || !target.is_active_in(services.clusters.current_cluster_name())
+    {
+        return failed(CallError::Other("Nexus target namespace unavailable".into()));
+    }
     let mut request = tonic::Request::new(DispatchNexusTaskRequest {
         namespace_id: worker.namespace_id.clone(),
         task_queue: Some(TaskQueue {
@@ -247,4 +258,134 @@ pub(super) async fn dispatch(
     failed(CallError::Handler(Box::new(
         WireError::from_failure(failure).map_err(Error::internal)?,
     )))
+}
+
+// Only registered external targets use this transport. Never forward the internal
+// temporal://system callback URL or follow a redirect with callback credentials.
+async fn external_request(
+    http: &reqwest::Client,
+    config: &Arc<Collection>,
+    source: &temporal_namespace::Namespace,
+    base: &str,
+    mut delivery: Delivery,
+    timeout: Duration,
+) -> Result<Result<Outcome, CallError>, TaskError> {
+    use temporal_nexus::client::{self, Service, StartRequest};
+
+    let namespace = source.name();
+    if nexus_operation::USE_NEW_FAILURE_WIRE_FORMAT
+        .get(config)
+        .value(namespace)
+    {
+        client::add_failure_support(&mut delivery.header);
+    }
+    let service = |name| Service::new(base, name).map_err(CallError::Other);
+    let start = matches!(delivery.variant, request::Variant::StartOperation(_));
+    let request = match delivery.variant {
+        request::Variant::StartOperation(op) => {
+            let template = nexus_operation::CALLBACK_URL_TEMPLATE
+                .get(config)
+                .get()
+                .ok_or(TaskError::DependencyNotCompleted)?;
+            let callback = template
+                .execute(&[("NamespaceName", namespace), ("NamespaceID", source.id())])
+                .map_err(|_| TaskError::DependencyNotCompleted)?;
+            let token = op
+                .callback_header
+                .get(temporal_nexus::CALLBACK_TOKEN_HEADER)
+                .ok_or(TaskError::DependencyNotCompleted)?;
+            service(&op.service).and_then(|service| {
+                service.start(&StartRequest {
+                    operation: &op.operation,
+                    input: op.payload.as_ref(),
+                    request_id: &op.request_id,
+                    callback_url: &callback,
+                    callback_token: token,
+                    link: None,
+                    header: &delivery.header,
+                    timeout,
+                })
+            })
+        }
+        request::Variant::CancelOperation(op) => service(&op.service).and_then(|service| {
+            service.cancel(
+                &op.operation,
+                &op.operation_token,
+                &delivery.header,
+                timeout,
+            )
+        }),
+    };
+    Ok(match request {
+        Ok(request) => send_external(http, config, namespace, request, timeout, start).await,
+        Err(error) => Err(error),
+    })
+}
+
+async fn send_external(
+    http: &reqwest::Client,
+    config: &Arc<Collection>,
+    namespace: &str,
+    request: temporal_nexus::client::HttpRequest,
+    timeout: Duration,
+    start: bool,
+) -> Result<Outcome, CallError> {
+    use temporal_dynamicconfig::keys::BLOB_SIZE_LIMIT_ERROR;
+    use temporal_nexus::client::{self, HttpResponse, StartResponse};
+    use temporal_nexus::link::to_links;
+
+    let url = &request.url;
+    if url.user.is_some() || url.host.is_empty() || !url.opaque.is_empty() {
+        return Err(CallError::Other("invalid external Nexus endpoint".into()));
+    }
+    let transport = |error: reqwest::Error| {
+        if error.is_timeout() {
+            CallError::timed_out(url)
+        } else {
+            CallError::of_request(url, error.without_url())
+        }
+    };
+    let mut response = http
+        .post(url.to_string())
+        .headers(request.headers)
+        .body(request.body)
+        .timeout(timeout.to_std())
+        .send()
+        .await
+        .map_err(transport)?;
+    let status = response.status();
+    let mut body = Vec::new();
+    if !status.is_redirection() {
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            if chunk.len() > client::MAX_BODY_SIZE - body.len() {
+                return Err(CallError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+    let response = HttpResponse {
+        url,
+        status: status.as_u16(),
+        status_text: &status.to_string(),
+        headers: response.headers(),
+        body: Ok(body.into()),
+    };
+    if !start {
+        client::read_cancel(response)?;
+        return Ok(Outcome::Cancel(CancelResult::Succeeded));
+    }
+    let token_limit = nexus_operation::MAX_OPERATION_TOKEN_LENGTH
+        .get(config)
+        .value(namespace);
+    let result_limit = BLOB_SIZE_LIMIT_ERROR.get(config).value(namespace);
+    Ok(Outcome::Start(match client::read_start(response, token_limit, result_limit)? {
+        StartResponse::Started { operation_token, links } => InvocationResult::Started {
+            token: operation_token,
+            links: to_links(&links),
+        },
+        StartResponse::Succeeded { result, links } => InvocationResult::Succeeded {
+            result: Some(result),
+            links: to_links(&links),
+        },
+    }))
 }

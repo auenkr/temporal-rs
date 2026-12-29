@@ -109,7 +109,7 @@ impl Recorded {
             request_id: "request-id",
             callback_url: "http://localhost/ns name/callback?a=b",
             callback_token: &tokens.next().unwrap().1,
-            link: &decode(&self.link),
+            link: Some(&decode(&self.link)),
             header: &header,
             timeout,
         })

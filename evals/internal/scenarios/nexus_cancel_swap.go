@@ -43,7 +43,7 @@ func NexusCancelSwap(owner, scenario string) Scenario {
 			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
 		}
 		for _, pair := range pairs {
-			if err := cancelSwapRound(ctx, env, target, pair[0], pair[1]); err != nil {
+			if err := cancelSwapRound(ctx, env, target, pair[0], pair[1], scenario == "nexus_external"); err != nil {
 				return fmt.Errorf("cancel swap %s->%s: %w", pair[0], pair[1], err)
 			}
 		}
@@ -51,7 +51,7 @@ func NexusCancelSwap(owner, scenario string) Scenario {
 	}}
 }
 
-func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) error {
+func cancelSwapRound(ctx context.Context, env, target *Env, from, to string, external bool) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -72,7 +72,19 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 			return err
 		}
 	}
-	completion, err := standaloneTarget(ctx, env, target, canceled, nil, nil, true)
+	var fixture *historyNexusLoopback
+	var completion *h.CompleteNexusOperationChasmRequest
+	var err error
+	if external {
+		fixture, err = newExternalNexus(ctx, env)
+		if err != nil {
+			return err
+		}
+		defer fixture.server.Close()
+		completion, err = standaloneCapture(ctx, env, canceled, nil, nil, true, fixture.id, fixture.tokens)
+	} else {
+		completion, err = standaloneTarget(ctx, env, target, canceled, nil, nil, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -80,7 +92,7 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	if err != nil {
 		return err
 	}
-	if target != env {
+	if target != env || fixture != nil {
 		source, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil || ns != source.GetNamespaceInfo().GetId() || ns == controlKey.ns {
 			return fmt.Errorf("completion namespace source=%s token=%s target=%s: %v", source.GetNamespaceInfo().GetId(), ns, controlKey.ns, err)
@@ -90,6 +102,11 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	list, err := env.Client.OperatorService().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{Name: queue})
 	if err != nil || len(list.GetEndpoints()) != 1 {
 		return fmt.Errorf("endpoint lookup: %v", err)
+	}
+	if fixture != nil {
+		if err := fixture.controls(ctx, env); err != nil {
+			return err
+		}
 	}
 	var renamed string
 	if target != env {
@@ -125,7 +142,12 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	if _, err := op.NewNexusOperationServiceClient(first).RequestCancelNexusOperation(ctx, request); err != nil {
 		return err
 	}
-	if err := answerCancelEndpoint(ctx, target, id, 1, false, renamed); err != nil {
+	if fixture == nil {
+		err = answerCancelEndpoint(ctx, target, id, 1, false, renamed)
+	} else {
+		err = fixture.waitCancel(ctx)
+	}
+	if err != nil {
 		return err
 	}
 	if err := persistedCancellation(ctx, ns, id, run, list.Endpoints[0].Id); err != nil {
@@ -294,6 +316,11 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 			return fmt.Errorf("unexpected target execution count %q: %v", count, err)
 		}
 		fmt.Printf("Nexus cross %s->%s start=target cancel=target name=updated completion=source target_rows=0 control=unchanged\n", from, to)
+	}
+	if fixture != nil {
+		if err := fixture.check(from, to); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("Nexus cancel swap %s->%s pid=%d->%d db=%d->%d->%d->%d transitions=%d->%d->%d->%d attempts=1 canceled\n", from, to, old, next, started.Version, accepted.Version, replayed.Version, end.Version, started.transition.TransitionCount, accepted.transition.TransitionCount, replayed.transition.TransitionCount, end.transition.TransitionCount)
 	return nil
