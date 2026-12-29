@@ -10,6 +10,7 @@ use temporal_chasm::type_id::generate_type_id;
 use temporal_persistence::blob::DataBlob;
 use temporal_persistence::serialization::decode;
 use temporal_proto::temporal::api::common::v1 as common;
+use temporal_proto::temporal::api::workflow::v1::{CallbackInfo, callback_info};
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmTaskInfo, chasm_node_metadata::Attributes,
 };
@@ -38,6 +39,44 @@ fn task_blob(data: Option<&common::DataBlob>) -> Result<DataBlob> {
 }
 
 impl MutableState {
+    /// Describe only workflow-close registrations. Update callbacks have a different
+    /// trigger, and scheduler completion credentials must stay internal.
+    pub(crate) fn describe_workflow_callbacks(&self) -> Result<Vec<CallbackInfo>> {
+        if !self.chasm_nodes.contains_key("Callbacks") {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        for (path, cb) in self.checked_callbacks()? {
+            if !path.starts_with("Callbacks#")
+                || destination(&cb)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+            {
+                continue;
+            }
+            let (status, reason) = temporal_chasm::callback::api_state(&cb, |_| false)?;
+            result.push(CallbackInfo {
+                callback: cb
+                    .callback
+                    .as_ref()
+                    .map(temporal_chasm::callback::to_api)
+                    .transpose()?,
+                trigger: Some(callback_info::Trigger {
+                    variant: Some(callback_info::trigger::Variant::WorkflowClosed(
+                        callback_info::WorkflowClosed {},
+                    )),
+                }),
+                registration_time: cb.registration_time,
+                state: status.into(),
+                blocked_reason: reason.into(),
+                request_id: cb.request_id.clone(),
+                attempt: cb.attempt,
+                last_attempt_complete_time: cb.last_attempt_complete_time,
+                last_attempt_failure: cb.last_attempt_failure.clone(),
+                next_attempt_schedule_time: cb.next_attempt_schedule_time,
+            });
+        }
+        Ok(result)
+    }
+
     /// An explicit lookup can distinguish an absent callback from a future component type.
     /// The original blob, including all unknown fields, stays in the mutable state.
     pub fn workflow_callback(&self, key: &str) -> Result<Option<Stored<CallbackState>>> {
