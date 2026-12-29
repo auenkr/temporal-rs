@@ -1,0 +1,29 @@
+name: Inspect pinned controller scaling actions
+on:
+  push:
+    branches: [wip/dec30-controller-actions]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
+          cd "$src/wci/workflow"
+          sed -n '755,965p' workflow.go
+          sed -n '1,139p;604,770p' activities.go
+          cd "$src"
+          find . -path '*scalingalgorithm*' -name '*.go' | head -100
+          grep -r -n -A45 'ScalingAction struct' --include='*.go' . | head -100
+          grep -r -n -A85 -E 'func .*NoSync.*(Pull|Stats)|func .*OnStats' --include='*.go' . | head -280 || true
