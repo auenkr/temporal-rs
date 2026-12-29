@@ -33,6 +33,25 @@ retention, a two-hour buffer and separate running successors.
 
 The fixture submits two immediate workflows on the registered scanner queue.
 It does not wait for cron expiry. The original three-pass poller mode retains
-the missing-registry control. This run covers injected server lifecycle with
-Go peers only. It does not authorize scanning arbitrary inventories or enable
-retention through the stock CLI.
+the missing-registry control. Neither fixture authorizes scanning arbitrary
+inventories or enables retention through the stock CLI.
+
+## Rust History and Frontend
+
+[Run 52611162846](https://github.com/auenkr/temporal-rs/actions/runs/52611162846/job/162801463443)
+passed at 28f8037cb with server=true, history=rust and frontend=rust.
+Matching and the original cluster Worker stayed on the pinned Go revision.
+The harness verified Rust History PID 19019 and Frontend PID 19020 before
+and after both scans. Injected Worker PID 19176 owned port 7249 throughout
+the scans and shut down after exactly one warning-free Admin deletion.
+Both startup guard tests passed.
+
+Scan a455c025-da7a-48a0-a846-5a88b97764ae removed the selected execution
+07b9f017-62d7-437e-98df-53be7e2073e6 while retaining its inventory tree
+and node. Repeat 62b158bb-a7bf-422f-ab9e-73f5bb017e75 removed that pair.
+The independent expired run c91a6cfb-4606-4a6e-8b63-3c86608eb189 retained
+its execution, history, visibility, mutable state and inventory on both reads.
+Both running successors, the recent execution and the young branch survived.
+Each pass matched the Go control with three successes, one scope error and
+one age skip. Both observed cron run 0f5db9a1-97bc-4e6a-8018-865fc7921e61.
+This comparison changes both peers together and uses immediate scans.
