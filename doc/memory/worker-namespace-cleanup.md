@@ -1,5 +1,7 @@
 # System Worker namespace replication cleanup
 
+The December combined branch keeps this fixture in `evals/worker/testdata/namespace_cleanup_test.go`. It uses unexported methods on Go's Replicator. Full CI overlays it into the pinned Go package and compares all five rows with the Rust test output. Compiling the fixture alone under the evals module leaves Replicator undefined.
+
 Base b11f702fd. Pick 5612901ce then a5dac28a1 together (the second preserves persistence errors). Skip branch-specific CI 62861ecb5 and cd4625eca. No startup or History edits. Existing worker-batch wiring calls replicator::run when TEMPORAL_WORKER_NAMESPACE_REPLICATION=true with global namespaces enabled. All Worker ring members need the consumer. No new dependency or registration.
 
 Pinned Go 6f1263af4e13f70502187053004d4680d582e043 service/worker/replicator/replicator.go returns the attempted cutoff even when DeleteMessagesBefore fails. Rust previously retained the old cutoff on every error, retrying deletion on equal or regressing acknowledgments. The per-loop watermark now advances on a delete attempt but not an ACK read error. It is neither durable nor confirmation of deletion; cleanup can wait for another advance or restart.

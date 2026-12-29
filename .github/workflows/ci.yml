@@ -109,6 +109,19 @@ jobs:
           test -z "$(gofmt -l . | tee /dev/stderr)"
           go vet ./...
           go test -v ./...
+      - name: Compare namespace cleanup with the pinned Go replicator
+        if: ${{ !cancelled() && inputs.full }}
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/go/service/worker/replicator/worker_cleanup_eval_test.go" "$PWD/evals/worker/testdata/namespace_cleanup_test.go" > "$RUNNER_TEMP/cleanup.json"
+          go -C go test -overlay "$RUNNER_TEMP/cleanup.json" -count=1 -v ./service/worker/replicator -run '^TestCleanup' | tee "$RUNNER_TEMP/cleanup-go.log"
+          (cd rust && cargo test --locked -p temporal-worker --lib replicator::tests:: -- --nocapture --test-threads=1) | tee "$RUNNER_TEMP/cleanup-rust.log"
+          grep '^cleanup ' "$RUNNER_TEMP/cleanup-go.log" > "$RUNNER_TEMP/expected"
+          grep -o 'cleanup [0-9]* [a-z]* [0-9]*$' "$RUNNER_TEMP/cleanup-rust.log" > "$RUNNER_TEMP/actual"
+          test "$(wc -l < "$RUNNER_TEMP/expected")" = 5
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
       - name: Compare protobuf encodings with Go
         if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
         run: |
