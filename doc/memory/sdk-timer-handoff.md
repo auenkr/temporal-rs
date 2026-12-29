@@ -84,3 +84,24 @@ check prevented replay and closed SQL verification.
 The offline checker accepts the direct 18-event path or that exact
 20-event fallback, including task queue kinds, timeout type and event
 references. The default and static cases still require 18 events.
+
+[Live producer 52526727130](https://github.com/auenkr/temporal-rs/actions/runs/52526727130/job/162509584641)
+at `2e789161c` passed both live scenarios, both SDK replays and open and
+closed SQL checks. Its final Python comparison failed because it still
+enumerated the direct sequence even when it selected the fallback.
+[Corrected retained verification 52528696732](https://github.com/auenkr/temporal-rs/actions/runs/52528696732/job/162516253492)
+at `2e78eb12b` passed on [artifact 18147891307](https://github.com/auenkr/temporal-rs/actions/runs/52526727130/artifacts/18147891307)
+and the two earlier static and pending-handoff artifacts. It checked
+producer IDs, revisions, digests, Go pin, both task sequences, manual
+dispatch and negative controls including missing and duplicate fires.
+The live producer remains red. No further service run was used.
+
+| History | Run | Events | Stopped | Short deadline | Stopped SQL complete | Fire |
+|---|---|---:|---:|---:|---:|---:|
+| Go → Rust | `01a2c1ef-03df-7569-8576-cef75f06457d` | 18 | 1798549999189095748 | 1798550058559643075 | 1798550059596336639 | 1798550060068245883 |
+| Rust → Go | `e6353a93-681a-490f-bb53-d45a5936226f` | 20 | 1798550075323002857 | 1798550134712389264 | 1798550135756743742 | 1798550135897887901 |
+
+Both histories had one short fire, one long cancellation, the expected
+result and no remaining timer rows. The first experiment observed sticky
+fallback in both directions, so the event count is not owner-specific.
+Take the net change from `3f4aafcf6`. Exclude intermediate triggers.
