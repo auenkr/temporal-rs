@@ -1,41 +1,216 @@
-name: Retained pending child verification
+name: History direct ReapplyEvents
 on:
+  workflow_call:
   push:
-    branches: [wip/dec30-6d9c48-child-retention]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+  workflow_dispatch:
+    inputs:
+      child_retention:
+        type: boolean
+        description: Delete the recorded parent before child completion and check unrelated reuse
+        default: false
+      child_redirect:
+        type: boolean
+        description: Verify pending child completion across two parent resets
+        default: false
+      current_reset:
+        type: boolean
+        description: Repeat resets without a run ID on each Frontend across History swaps
+        default: false
+      public_reset:
+        type: boolean
+        description: Repeat public reset requests before and after both History swaps
+        default: false
+      reset_ids:
+        type: boolean
+        description: Compare default and disabled reset request ID deduplication
+        default: false
+      remote_callbacks:
+        type: boolean
+        description: Attach standby workflow callbacks to remote option events
+        default: false
+      remote_options:
+        type: boolean
+        description: Verify remote priority and request IDs on running and reset branches
+        default: false
+      accepted_crash:
+        type: boolean
+        description: Replace the graceful SDK handoff with SIGKILL after durable acceptance
+        default: false
+      sdk_swap:
+        type: boolean
+        description: Check SDK delivery after replacing History in both directions following admission
+        default: false
+      reset_delivery:
+        type: boolean
+        description: Include remote updates and verify reset worker delivery and duplicate outcomes
+        default: false
+      remote_updates:
+        type: boolean
+        description: Compare update admission and closed reset on Rust then fresh Go History
+        default: false
+      remote_close:
+        type: boolean
+        description: Compare remote cancellation and termination on Rust then fresh Go History
+        default: false
 permissions:
   contents: read
-  actions: read
 jobs:
-  verify:
+  reapply:
     runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
+        history: ${{ fromJSON((inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_PLUGIN: postgres12
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: history_direct_reapply
+      REAPPLY_REMOTE_CALLBACKS: ${{ inputs.remote_callbacks && 'true' || 'false' }}
+      REAPPLY_REMOTE_OPTIONS: ${{ (inputs.remote_callbacks || inputs.remote_options) && 'true' || 'false' }}
+      REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
+      REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
+      REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_RESET_ID: ${{ matrix.reset_id }}
+      REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
+      REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
+      REAPPLY_CHILD_RETENTION: ${{ inputs.child_retention && 'true' || 'false' }}
+      REAPPLY_CHILD_REDIRECT: ${{ (inputs.child_retention || inputs.child_redirect) && 'true' || 'false' }}
+      REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
+      ACTIVE_REAPPLY_RESTART: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
-          cache: false
-      - env:
-          GH_TOKEN: ${{ github.token }}
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Compile direct fixture then pinned Go peers
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir -p bin results
+          go -C evals build -o ../bin/evals ./cmd/evals
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.history == 'rust'
+        with:
+          workspaces: rust
+      - if: matrix.history == 'rust'
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare active History with its fresh Go successor
+        working-directory: evals
         run: |
           set -euo pipefail
-          mkdir results
-          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/18190737129/zip > proof.zip
-          echo '9f58ae9a34d4028a2e208804ad5b386dfd33c88628e391fc274b78f7a74fa55d  proof.zip' | sha256sum -c
-          unzip -p proof.zip reapply.trace > trace
-          test "$(grep -c '^child reset hop=' trace)" = 4
-          test "$(grep -c '^child redirect verified ' trace)" = 2
-          test "$(grep -c "^removed recorded parent=" trace)" = 2
-          test "$(grep -c "^unrelated current protected " trace)" = 2
-          git diff --exit-code 0c88957fadc20ec73f20f845bce11e9d54fa51d4 -- evals
-          cd rust
-          rustup toolchain install --no-self-update
-          file=crates/temporal-history/src/engine/child.rs
-          git show 0c88957fadc20ec73f20f845bce11e9d54fa51d4:rust/$file | sed "647d" | cmp - "$file"
-          cd ..
+          bash scripts/setup-postgres.sh global_active visibility_active
+          bash scripts/setup-postgres.sh global_standby visibility_standby
+          if [[ "$REAPPLY_RESET_ID" == rollback ]]; then
+            printf '\nhistory.enableResetWorkflowRequestIdDeduplication:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          fi
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
+          expected=8
+          if [[ "$REAPPLY_CHILD_RETENTION" == true ]]; then
+            test "$(grep -c "^removed recorded parent=" "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c "^unrelated current protected " "$RESULTS/reapply.trace")" = 2
+          fi
+          if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then
+            test "$(grep -c "^child reset hop=" "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c "^child redirect verified " "$RESULTS/reapply.trace")" = 2
+          fi
+          if [[ "$REAPPLY_REMOTE_CLOSE" == true ]]; then
+            expected=18
+            test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
+          fi
+          if [[ "$REAPPLY_REMOTE_OPTIONS" == true ]]; then
+            expected=$((expected+13))
+            options=14
+            if [[ "$REAPPLY_REMOTE_CALLBACKS" == true ]]; then
+              expected=$((expected+4))
+              options=18
+              test "$(grep -c '^callback SQL ' "$RESULTS/reapply.trace")" = 14
+            fi
+            test "$(grep -c '^remote options verified$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^options SQL ' "$RESULTS/reapply.trace")" = "$options"
+            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=2 code=Unimplemented ' "$RESULTS/reapply.trace")" = 1
+          fi
+          if [[ "$REAPPLY_ACCEPTED_CRASH" == true ]]; then
+            expected=$((expected+2))
+            test "$(grep -c '^reset SIGKILL source=GO_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset SIGKILL source=RUST_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset accepted SQL ' "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c '^reset completion SQL .* event=14 batch=13$' "$RESULTS/reapply.trace")" = 4
+          fi
+          owners=2
+          if [[ "$REAPPLY_SDK_SWAP" == true ]]; then
+            owners=4
+            test "$(grep -c '^SDK reset swap GO_SERVER -> RUST_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^SDK reset swap RUST_SERVER -> GO_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^SDK reset replay verified ' "$RESULTS/reapply.trace")" = 2
+          fi
+          if [[ "$REAPPLY_CURRENT_RESET" == true ]]; then
+            test "$(grep -c "^public reset mode=$REAPPLY_RESET_ID .* omitted=true$" "$RESULTS/reapply.trace")" = 12
+            for frontend in GO_SERVER RUST_SERVER; do
+              test "$(grep -c "^current reset verified frontend=$frontend " "$RESULTS/reapply.trace")" = 2
+            done
+          fi
+          if [[ "$REAPPLY_PUBLIC_RESET" == true ]]; then
+            test "$(grep -c "^public reset mode=$REAPPLY_RESET_ID .* omitted=false$" "$RESULTS/reapply.trace")" = 6
+          fi
+          if [[ -n "$REAPPLY_RESET_ID" && "$REAPPLY_REMOTE_UPDATES" == true ]]; then
+            test "$(grep -c "^reset ID mode=$REAPPLY_RESET_ID " "$RESULTS/reapply.trace")" -eq $((2*owners))
+          fi
+          if [[ "$REAPPLY_REMOTE_UPDATES" == true ]]; then
+            expected=$((expected+4*owners))
+            test "$(grep -c '^remote updates verified$' "$RESULTS/reapply.trace")" -eq $((1*owners))
+            test "$(grep -c '^update SQL ' "$RESULTS/reapply.trace")" -eq $((5*owners))
+          fi
+          if [[ "$REAPPLY_RESET_DELIVERY" == true ]]; then
+            expected=$((expected+2*owners))
+            test "$(grep -c '^reset worker delivery verified$' "$RESULTS/reapply.trace")" -eq $((1*owners))
+            test "$(grep -c '^reset completion SQL ' "$RESULTS/reapply.trace")" -eq $((2*owners))
+          fi
+          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
+      - name: Check formatting of direct reapplication
+        if: env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        run: |
+          set -eo pipefail
           gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_child,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/child,engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset}}.rs)
           test ! -s results/format.patch
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-direct-reapply-${{ matrix.history }}${{ matrix.reset_id && format('-{0}', matrix.reset_id) || '' }}
+          path: |
+            results/reapply.trace
+            results/reapply-target.json
+          retention-days: 7
