@@ -229,6 +229,16 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return fmt.Errorf("wrong divergent source %v: %v", committed, err)
 			}
 		} else {
+			if flush {
+				// Hold both the start and completion so failover queue scans
+				// cannot close the started task before stream delivery.
+				if err := awaitRestore(ctx, "replicated signal prefix", func(ctx context.Context) error {
+					return checkFlushRow(ctx, a, first.RunId, false)
+				}); err != nil {
+					return err
+				}
+				r.gate.Store(true)
+			}
 			poll, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
 			var task *wf.PollWorkflowTaskQueueResponse
@@ -244,14 +254,6 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			committed, err = fullLocalHistory(local, b.workflow, name, first)
 			if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
 				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
-			}
-			if flush {
-				if err := awaitRestore(ctx, "replicated started task", func(ctx context.Context) error {
-					return checkFlushRow(ctx, a, first.RunId, false)
-				}); err != nil {
-					return err
-				}
-				r.gate.Store(true)
 			}
 			if completion {
 				commands := make([]*commandpb.Command, 0, len(markers)+1)
@@ -336,7 +338,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	if flush {
 		if err := checkFlushRow(ctx, a, first.RunId, false); err != nil {
-			return fmt.Errorf("started task changed before release: %w", err)
+			return fmt.Errorf("signal prefix changed before release: %w", err)
 		}
 	}
 	close(r.release)
@@ -405,15 +407,12 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if r.disconnect != nil && (r.retryStream.Load() <= r.originalStream.Load() || r.markerStream.Load() < r.retryStream.Load()) {
 			return fmt.Errorf("missing replacement stream retry or marker")
 		}
-		validRange := r.mixedLast.Load() > r.firstID.Load()
 		if flush {
-			// Only the completion batch is held. Signals and start have crossed.
-			validRange = r.mixedLast.Load() == r.firstID.Load() && r.firstID.Load() > 0
 			if err := checkFlushRow(ctx, a, first.RunId, true); err != nil {
 				return err
 			}
 		}
-		if mode == "stream" && (r.attempt.Load() < 2+resetProbes() || r.unsafeAck.Load() || !validRange || r.resetID.Load() <= r.mixedLast.Load()) {
+		if mode == "stream" && (r.attempt.Load() < 2+resetProbes() || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
 			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
 		}
 		if formerNegative() && (r.unsafeAck.Load() || r.attempt.Load() < 4) {

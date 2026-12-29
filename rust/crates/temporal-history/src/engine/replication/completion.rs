@@ -109,7 +109,11 @@ pub(super) async fn validate_flush(
         page_size: 2,
         next_page_token: Vec::new(),
     };
-    let page = shard.services().execution_manager.read_history_branch(&read).await?;
+    let page = shard
+        .services()
+        .execution_manager
+        .read_history_branch(&read)
+        .await?;
     let [started] = page.history_events.as_slice() else {
         return Err(Error::unavailable("missing persisted failover task start"));
     };

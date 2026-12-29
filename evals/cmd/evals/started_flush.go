@@ -32,16 +32,18 @@ func checkFlushRow(ctx context.Context, cell *restoreCluster, run string, flushe
 		return fmt.Errorf("invalid execution row")
 	}
 	h := info.GetVersionHistories()
-	wantNext, scheduled, started, branches := int64(6), int64(2), int64(5), 1
+	wantNext, scheduled, started, branches := int64(5), int64(2), int64(0), 1
+	prefix := int64(4)
 	if flushed {
 		wantNext, scheduled, started, branches = 8, 7, 0, 2
+		prefix = 5
 	}
 	if next != wantNext || info.WorkflowTaskScheduledEventId != scheduled || info.WorkflowTaskStartedEventId != started ||
 		info.SignalCount != 2 || len(h.GetHistories()) != branches || h.CurrentVersionHistoryIndex < 0 || int(h.CurrentVersionHistoryIndex) >= branches {
 		return fmt.Errorf("flush=%t next=%d schedule=%d start=%d signals=%d branches=%d", flushed, next, info.WorkflowTaskScheduledEventId, info.WorkflowTaskStartedEventId, info.SignalCount, len(h.GetHistories()))
 	}
 	items := h.Histories[h.CurrentVersionHistoryIndex].Items
-	if len(items) != branches || items[0].EventId != 5 || items[0].Version != 2 || (flushed && (items[1].EventId != 7 || items[1].Version != 11)) {
+	if len(items) != branches || items[0].EventId != prefix || items[0].Version != 2 || (flushed && (items[1].EventId != 7 || items[1].Version != 11)) {
 		return fmt.Errorf("wrong current history %v", items)
 	}
 	fmt.Printf("flush SQL run=%s record=%d next=%d scheduled=%d started=%d branches=%d\n", run, version, next, scheduled, started, branches)
