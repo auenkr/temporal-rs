@@ -152,7 +152,7 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
-	if service == "history" && os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" {
+	if service == "history" && (os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" || os.Getenv("EVALS_SCENARIO") == "nexus_tls_successor") {
 		dir := os.Getenv("RUNNER_TEMP")
 		db := os.Getenv("DBNAME")
 		if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(dir) || os.Getenv("SQL_HOST") != "127.0.0.1" ||

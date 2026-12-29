@@ -109,7 +109,7 @@ jobs:
                 MaxInterval: 30s
           EOF
       - name: Send callbacks through the disposable Go Frontend
-        if: inputs.scenario == 'nexus_inbound'
+        if: inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor'
         run: |
           test "$DYNAMIC_CONFIG" = config/matrix.yaml
           cat >> evals/config/matrix.yaml <<'EOF'
@@ -120,7 +120,7 @@ jobs:
             - value: true
           EOF
       - name: Issue test-only loopback certificates for outbound History
-        if: inputs.scenario == 'nexus_external_tls'
+        if: inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor'
         run: |
           set -euo pipefail
           umask 077
@@ -406,6 +406,30 @@ jobs:
           cd rust
           cargo test --locked -p temporal-server --lib chasm_deadline_precedence | tee ../results/precedence.trace
           grep -F 'chasm_deadline_precedence ... ok' ../results/precedence.trace
+      - name: Verify successor HTTPS, certificate controls and HTTP completion
+        if: inputs.scenario == 'nexus_tls_successor'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for side in go rust; do
+            pairs=1
+            if [[ $side == rust ]]; then pairs=3; fi
+            trace=results/$side.trace
+            for role in wrong foreign; do
+              test "$(grep -Ec "^Nexus TLS control $role hellos=[1-9][0-9]* requests=0 backoff=1$" "$trace")" = "$((2*pairs))"
+            done
+            test "$(grep -Fxc 'Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4' "$trace")" = "$pairs"
+          done
+          for pair in go:go rust:go rust:rust go:rust; do
+            trace=results/rust.trace
+            if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            for phase in original successor; do
+              for state in succeeded failed canceled; do
+                expected='db=4 transition=3'
+                if [[ $phase == original && $state == canceled ]]; then expected='db=6 transition=5'; fi
+                test "$(grep -Fxc "Nexus HTTPS ${pair%:*}->${pair#*:} $phase $state callback=200 rejected=4 $expected cold=equal" "$trace")" = 1
+              done
+            done
+          done
       - name: Verify inbound Nexus callbacks across History replacement
         if: inputs.scenario == 'nexus_inbound'
         run: |
@@ -444,7 +468,7 @@ jobs:
             done
           done
       - name: Remove disposable History TLS materials
-        if: always() && inputs.scenario == 'nexus_external_tls'
+        if: always() && (inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor')
         run: rm -rf "${RUNNER_TEMP:?}/nexus-history-tls"
       - name: Compare standalone Nexus terminate replay and deletion
         if: inputs.scenario == 'nexus_operation_close'

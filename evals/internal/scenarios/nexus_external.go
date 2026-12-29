@@ -30,6 +30,7 @@ type historyNexusLoopback struct {
 	hits         map[string]int
 	invalid      string
 	tlsCalls     int
+	endpointID   string
 }
 
 func newExternalNexus(ctx context.Context, env *Env) (*historyNexusLoopback, error) {
@@ -48,7 +49,7 @@ func startNexusLoopback(ctx context.Context, env *Env, callback string, cancelHe
 	if cancelHeader {
 		f.control = f.id
 	}
-	if os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" {
+	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "nexus_external_tls" || scenario == "nexus_tls_successor" {
 		server, err := nexusTLSReceiver("trusted", http.HandlerFunc(f.handle), nil)
 		if err != nil {
 			return nil, err
@@ -57,7 +58,7 @@ func startNexusLoopback(ctx context.Context, env *Env, callback string, cancelHe
 	} else {
 		f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	}
-	_, err := env.Client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+	created, err := env.Client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexus.EndpointSpec{Name: "standalone-" + f.id, Target: &nexus.EndpointTarget{
 			Variant: &nexus.EndpointTarget_External_{External: &nexus.EndpointTarget_External{Url: f.server.URL + "/fixture"}},
 		}},
@@ -66,6 +67,7 @@ func startNexusLoopback(ctx context.Context, env *Env, callback string, cancelHe
 		f.server.Close()
 		return nil, err
 	}
+	f.endpointID = created.GetEndpoint().GetId()
 	return f, nil
 }
 
