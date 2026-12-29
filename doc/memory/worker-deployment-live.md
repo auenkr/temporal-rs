@@ -47,6 +47,16 @@ After registration Rust promoted the build. Both families delivered work and the
 
 These are sequential workflow polls on isolated namespaces. Concurrent first polls, activity polling, stock Worker discovery and ownership, public deployment mutation APIs, Rust Frontend and Rust History remain outside this result. No server startup, namespace guards or production registrations changed.
 
+## Concurrent first registration and recovery
+
+Take the net wip/dec29-deployment-concurrent delta over 0ca6a0143. Select concurrent in the manual deployment-live workflow. The auto option retains sequential registration. [Actions 52573430280](https://github.com/auenkr/temporal-rs/actions/runs/52573430280/job/162671237988) at 78340bc61 passed all four combinations of Go and Rust Matching and recovery Worker. Artifact 18167881133 contains 76 closed histories, four logs and the four identical 13-line comparisons. Each case used its own disposable databases and evals-* namespace with the stock background Worker stopped before namespace creation.
+
+Two pinned SDK workflow pollers start from one barrier. No deployment Worker polls until both registration IDs are ADMITTED on the same original parent with no outcome. A direct poll verifies both protocol messages on attempt one and leaves that task unanswered. This simulates loss after receipt. History must record exactly one start-to-close timeout tied to that task, schedule attempt two, then record one successful completion per registration ID in the original parent run. Each family must have exactly one acceptance and one RegisterWorkerInVersion activity. The selected Go or Rust Worker owns the recovered workflow completions and first-attempt activities.
+
+In all four cases live-a won creation, with request _auto_create_10833596585003541936-11383520720025178838-1. The gate accepts either validated family as creator. The raw log retains the winner, while the paired comparison removes the variable creator and verified Worker identity. Both SDK queues delivered after promotion. Rust, Go and Rust ramp changes settled before demotion and drainage at routing revision 5 and version revision 3.
+
+Each side replayed 12 closed parent and seven closed version runs with both runtimes. The first-run IDs survived recovery. Listing the complete deployment namespace division through visibility yielded the exact two continuation chains, including their two open tails, for 21 runs with no duplicates or extras per case. This is an end-of-test visibility check. The exercise does not cover a killed SDK process, History restart, loss after update acceptance, competing deployment Workers, activity pollers or both possible race winners. No production or guard changes.
+
 ## Other external signal callers
 
 Integration's [52560410199](https://github.com/auenkr/temporal-rs/actions/runs/52560410199/job/162625864928) checked the shared header change on the combined base with retained Go artifacts from 52266663308 (18038161791 sharded and 18038132228 user data). Eight sharded and six user-data histories passed, with 39 and 18 paired commands, exact header matches on one and six signals respectively, and the guarded dispatch checks. These migration checks use retained synthetic histories. No live replication was started.

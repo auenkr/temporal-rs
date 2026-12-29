@@ -1,7 +1,5 @@
 name: Disposable deployment Matching handoff
 on:
-  push:
-    branches: [wip/dec29-deployment-concurrent]
   workflow_dispatch:
     inputs:
       matching:
@@ -37,7 +35,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'concurrent' }}
+      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
