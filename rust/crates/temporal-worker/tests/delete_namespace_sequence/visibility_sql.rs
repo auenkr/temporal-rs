@@ -1,4 +1,6 @@
 use super::*;
+#[path = "ensure_sql.rs"]
+mod ensure;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use temporal_common::{go::Duration as GoDuration, metrics::Handler};
 use temporal_config::{DataStore, Persistence, Sql};

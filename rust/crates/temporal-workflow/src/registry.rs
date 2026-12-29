@@ -99,6 +99,17 @@ impl Registry {
             .ok_or_else(|| missing("workflow", name, &self.workflows))
     }
 
+    /// Dispatch a synthetic task through the worker's lookup without polling.
+    #[cfg(feature = "test-dispatch")]
+    pub async fn dispatch_for_test(
+        &self,
+        context: ActivityContext,
+        input: Option<Payloads>,
+    ) -> Result<Result<Option<Payloads>, Error>, String> {
+        let activity = self.find_activity(&context.info.activity_type)?;
+        Ok(activity(context, input).await)
+    }
+
     pub(crate) fn find_activity(&self, name: &str) -> Result<Activity, String> {
         let activity = self.activities.get(name).cloned();
         let activity = activity.ok_or_else(|| missing("activity", name, &self.activities))?;

@@ -44,6 +44,7 @@ tracing.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+temporal-workflow = { path = "../temporal-workflow", features = ["test-dispatch"] }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-client = { path = "../temporal-client" }

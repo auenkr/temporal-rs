@@ -1,0 +1,63 @@
+use super::*;
+use temporal_common::headers::scope;
+use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_workflow::{ActivityContext, ActivityInfo};
+
+const ENSURE:&str="EnsureNoExecutionsAdvVisibilityActivity";
+struct Traced(Reads, Mutex<Vec<Value>>);
+
+#[async_trait]
+impl WorkflowCounter for Traced {
+    async fn count_workflows(&self,id:&str,name:&str,query:&str)->Result<i64,ServiceError>{
+        let caller=scope::current_caller();
+        let count=self.0.count_workflows(id,name,query).await?;
+        self.1.lock().unwrap().push(json!([id,name,query,caller.name,caller.kind,count]));
+        Ok(count)
+    }
+}
+
+#[tokio::test]
+#[ignore="isolated Actions PostgreSQL"]
+async fn registered(){
+    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(),"true");
+    let cases:Vec<(i64,i64,i32,Option<i64>)>=serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../../evals/scripts/worker-ensure-sql.json"))).unwrap();
+    assert_eq!(cases.len(),9);
+    let counter=Arc::new(Traced(Reads(manager().await,Mutex::default()),Mutex::default()));
+    let mut rows=Vec::new();
+    for (expected,remaining,attempt,previous) in cases{
+        let (ns,id)=if expected==0{("evals-reclaim-empty","22222222-2222-4222-8222-222222222222")}else{("evals-reclaim-full","11111111-1111-4111-8111-111111111111")};
+        let (queue,registry)=ReclaimVisibility::new(ns,id,counter.clone()).unwrap().ensure_registry();
+        let (tx,rx)=tokio::sync::watch::channel(None);
+        let mut ctx=ActivityContext{
+            cancel:Default::default(),heartbeat:Some(tx),
+            info:ActivityInfo{
+                activity_id:"1".into(),activity_type:"DeleteExecutionsActivity".into(),namespace:ns.into(),task_queue:queue.into(),
+                attempt,workflow_type:"fixture".into(),workflow_execution:Default::default(),
+                scheduled_time:Default::default(),started_time:Default::default(),deadline:Default::default(),
+                heartbeat_timeout:Duration::from_secs(10),is_local:false,
+                heartbeat_details:previous.map(|n|value::single(value::json(&n))),
+            }
+        };
+        let missing=registry.dispatch_for_test(ctx.clone(),None).await.unwrap_err();
+        assert!(missing.contains("unable to find activity type: DeleteExecutionsActivity"));
+        assert!(counter.1.lock().unwrap().is_empty());
+        ctx.info.activity_type=ENSURE.into();
+        let args=Payloads{payloads:vec![value::json(id),value::json(ns),value::json(&remaining)]};
+        let outcome=match registry.dispatch_for_test(ctx,Some(args)).await.unwrap(){
+            Ok(None)=>Value::Null,
+            Ok(Some(_))=>panic!("unexpected payload"),
+            Err(e)=>{
+                let app=e.application_info().unwrap();
+                let details:i64=value::from_json(value::first(app.details.as_ref())).unwrap();
+                json!([app.r#type,app.non_retryable,e.failure().message,details])
+            }
+        };
+        let beats:Vec<i64>=rx.borrow().iter().map(|d|value::from_json(value::first(Some(d))).unwrap()).collect();
+        let calls=std::mem::take(&mut *counter.1.lock().unwrap());
+        assert_eq!(calls.len(),1);
+        assert_eq!(calls[0][5],expected);
+        rows.push(json!([queue,ENSURE,calls,beats,outcome]));
+    }
+    let dir=std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
+    std::fs::write(dir.join("rust.json"),serde_json::to_vec(&rows).unwrap()).unwrap();
+}
