@@ -49,7 +49,7 @@ The next section covers retried attempts through Matching.
 ## Retried attempts through Matching: waiting tasks now run at once after a failover
 
 `ACTIVITY_MATCHING_START=true` (`activity_matching_start.go`, probe `matching` of the same
-workflow) polls Go Matching in both clusters while retried activities fail over and back.
+workflow) polls Matching in both clusters while retried activities fail over and back.
 
 **Divergence, fixed.** A queue task of an inactive namespace waits with a growing backoff of up
 to 3 minutes. When a namespace becomes active, Go makes all its waiting tasks due
@@ -77,7 +77,7 @@ Seconds in runs `52613645097`, `52618234670` and `52620687737`:
 
 | Rust services, in both clusters | Failover | Failback |
 |---|---|---|
-| none | 1.00, 1.03, 1.69 | 0.77, 0.77, 0.19 |
+| none | 1.00, 1.03, 1.69 | 0.78, 0.77, 0.19 |
 | Matching | 0.78, 0.83, 1.46 | 0.59, 0.60, 0.08 |
 | History | 1.26, 1.20, 1.64 | 0.03, 0.94, 0.42 |
 | History and Matching | 1.30, 1.13, 0.74 | 0.87, not reached, 0.53 |
