@@ -1,0 +1,170 @@
+name: Manual canary retained controls
+on:
+  push:
+    branches: [wip/dec29-6d9c48-loss-history-replay]
+    paths: [.github/workflows/dec29-canary-replay.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go evals/internal/cluster/canary_crash.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Check manual triggers and replay only retained ledger evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test ! -s results/format.patch
+          sha256sum -c results/binaries.sha256
+          ruby -ryaml -e 'ARGV.each { |path| abort path unless YAML.load_file(path).fetch(true).keys == ["workflow_dispatch"] }' .github/workflows/temporal-sdk-{canary,live,soak,app-loss,long-history}.yml
+          while read -r mode source artifact sha; do
+            dir="$RUNNER_TEMP/$mode"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > meta.json
+            test "$(jq -r .workflow_run.id meta.json)" = "$source"
+            test "$(jq -r .workflow_run.head_sha meta.json)" = "$sha"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            echo "$(jq -r .digest meta.json | cut -d: -f2)  source.zip" | sha256sum -c
+            unzip -q source.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            export CANARY_CRASH=false CANARY_ACTIVITY_CRASH=false
+            if [[ "$mode" == app || "$mode" == long ]]; then
+              if [[ "$mode" == app ]]; then
+                python3 evals/scripts/check-sdk-app-loss.py "$dir"
+              else
+                python3 evals/scripts/check-sdk-history.py "$dir"
+              fi
+              for arm in gggg rrrr; do
+                log="$dir/sql-$arm.txt"
+                if [[ "$mode" == app ]]; then log="$dir/$arm/sql-check.txt"; fi
+                namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+                grep -Fx "$namespace verified executions=9 current=6 histories=9 visibility=9" "$log"
+                grep -Fx '15 SQL rejection controls passed' "$log"
+              done
+              continue
+            fi
+            if [[ "$mode" == soak ]]; then
+              python3 evals/scripts/check-sdk-soak.py "$dir"
+              for arm in gggg rrrr; do
+                namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+                grep -Fx "$namespace verified executions=360 current=240 histories=360 visibility=360" "$dir/sql-$arm.txt"
+                grep -Fx '15 SQL rejection controls passed' "$dir/sql-$arm.txt"
+              done
+              continue
+            fi
+            if [[ "$mode" == static ]]; then
+              python3 evals/scripts/check-sdk-canary.py "$dir" | tail -1
+              logs=("$dir"/*/sql-check.txt)
+              test "${#logs[@]}" = 16
+            else
+              if [[ "$mode" != graceful ]]; then export CANARY_CRASH=true; fi
+              if [[ "$mode" == activity || "$mode" == pending ]]; then export CANARY_ACTIVITY_CRASH=true; fi
+              python3 evals/scripts/check-sdk-live.py "$dir" | tail -1
+              logs=("$dir"/sql-*.txt)
+              test "${#logs[@]}" = 5
+              if [[ "$mode" == graceful || "$mode" == kill ]]; then
+                python3 evals/scripts/check-open-canary-sql.py "$dir" | tail -1
+                if CANARY_CRASH=$([[ "$mode" == graceful ]] && echo true || echo false) python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -E 'unexpected SIGKILL evidence|FileNotFoundError: .*death.json' wrong
+              elif [[ "$mode" == pending ]]; then
+                python3 evals/scripts/check-open-canary-sql.py "$dir" | tee pending.txt
+                grep -F '16 open SQL snapshots across 8 SIGKILL pending activity handoffs verified' pending.txt
+                if CANARY_ACTIVITY_CRASH=false python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'wrong pending activity mode' wrong
+                if CANARY_CRASH=false python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'activity barrier without crash' wrong
+                for stage in before after; do
+                  sample="$dir/frontend/live/canary-01-$stage-sql.json"
+                  jq '.Pending.Attempt=1' "$sample" > altered.json
+                  mv altered.json "$sample"
+                done
+                if python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'pending activity SQL mismatch' wrong
+              fi
+            fi
+            for log in "${logs[@]}"; do
+              grep -q ' verified executions=9 current=6 histories=9 visibility=9$' "$log"
+              grep -Fxq '15 SQL rejection controls passed' "$log"
+            done
+            echo "$mode verified ${#logs[@]} retained SQL summaries"
+          done <<'PAIRS'
+          static 52462119529 18119334100 17703eb963fe69866d74c29ef0b0b3a877d8c4f7
+          graceful 52464399335 18121081936 dd326c5e7aef3a5b285e2923b64205d3a7dea974
+          kill 52465909915 18122370814 057ddf6148a506b949008fe0fcf59548d0197cab
+          activity 52465557893 18121249552 dbf32f0416d0cba63cc088601480eef672a5fd07
+          pending 52467355944 18123365136 dda3b5539c43740f110f677ae9b855e4da49b479
+          soak 52467564017 18121439283 e939aa3e3822544b1404da7d25f44c49cf42dc92
+          app 52469385146 18122438473 1387ed94bc481be74760e28ecb0b10ef8220a23f
+          long 52469548891 18123427416 996ffc13f57cb8dbee5967c1c02c437fab77fde7
+          PAIRS
+          cat > evals/cmd/check-canary-sql/replay_test.go <<'GO'
+          package main
+          import ("os"; "testing"; "path/filepath")
+          func TestLedgerSize(t *testing.T) {
+            for _, mode := range []string{"static","graceful","kill","activity","pending","soak","app","long"} {
+              for _, arm := range []string{"gggg","rrrr"} {
+                if arm=="rrrr" && mode!="static" && mode!="soak" && mode!="app" && mode!="long" { arm="history" }
+                dir:=filepath.Join(os.Getenv("RUNNER_TEMP"),mode,arm)
+                for _, flag:=range []string{"false","true"} {
+                  t.Setenv("CANARY_SOAK",flag)
+                  ledger,err:=load(dir)
+                  if (flag=="true")!=(mode=="soak") {
+                    if err==nil || err.Error()!="incomplete plan or results" { t.Fatalf("wrong count accepted %s %s: %v",mode,arm,err) }
+                    continue
+                  }
+                  want:=9
+                  if mode=="soak" { want=360 }
+                  if err!=nil || len(ledger.Runs)!=want { t.Fatalf("%s %s: %v",mode,arm,err) }
+                  t.Log(mode,arm,want)
+                }
+              }
+            }
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/check-canary-sql
