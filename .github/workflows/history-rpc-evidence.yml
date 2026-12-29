@@ -5,6 +5,9 @@ on:
     paths: [.github/workflows/history-rpc-evidence.yml, evals/scripts/history-rpc-evidence.py]
   workflow_dispatch:
     inputs:
+      saved_union:
+        type: boolean
+        default: false
       supplemental:
         description: Run only the seven supplemental History comparisons on this ref
         type: boolean
@@ -29,11 +32,26 @@ permissions:
   contents: read
   actions: read
 jobs:
+  saved-union:
+    if: github.event_name == 'workflow_dispatch' && inputs.saved_union
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 evals/scripts/history-saved-union.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-saved-union
+          path: union.json
+          if-no-files-found: error
   supplemental:
     if: github.event_name == 'workflow_dispatch' && inputs.supplemental
     uses: ./.github/workflows/history-seven-supplemental.yml
   evidence:
-    if: ${{ !inputs.supplemental }}
+    if: ${{ !inputs.supplemental && !inputs.saved_union }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
