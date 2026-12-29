@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,7 +18,7 @@ import (
 )
 
 // No worker listens on the child's unique queue while its parent is open.
-func unpolledChildParent(ctx workflow.Context, id string) (string, error) {
+func unpolledChildParent(ctx workflow.Context, id string, hold bool) (string, error) {
 	ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
 		WorkflowID:        id,
 		TaskQueue:         id,
@@ -25,14 +26,36 @@ func unpolledChildParent(ctx workflow.Context, id string) (string, error) {
 	})
 	var execution workflow.Execution
 	err := workflow.ExecuteChildWorkflow(ctx, policyChild, false).GetChildWorkflowExecution().Get(ctx, &execution)
+	if err == nil && hold {
+		var release bool
+		workflow.GetSignalChannel(ctx, finishSignal).Receive(ctx, &release)
+	}
 	return execution.RunID, err
 }
 
-func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context) error) error {
+func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context, func(string) error) error) error {
 	id := "unpolled-" + uuid.NewString()
-	parent, err := e.start(ctx, unpolledChildParent, id)
+	crash := os.Getenv("CHILD_MATCHING_CRASH") == "true"
+	parent, err := e.start(ctx, unpolledChildParent, id, crash)
 	if err != nil {
 		return err
+	}
+	var queued childQueueProof
+	if crash {
+		ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
+		if err != nil {
+			return err
+		}
+		if err := eventually(ctx, 30*time.Second, func() error {
+			var err error
+			queued, err = readChildQueue(ctx, id, ns.GetNamespaceInfo().GetId())
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := e.Client.SignalWorkflow(ctx, parent.GetID(), parent.GetRunID(), finishSignal, true); err != nil {
+			return err
+		}
 	}
 	var run string
 	if err := parent.Get(ctx, &run); err != nil || run == "" {
@@ -89,7 +112,14 @@ func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context
 	e.terminated = append(e.terminated, childClose{id, run, 3})
 	if replace != nil {
 		fmt.Printf("child %s run=%s terminated at event 3 before Matching replacement\n", id, run)
-		if err := replace(ctx); err != nil {
+		if err := replace(ctx, func(phase string) error {
+			got, err := readChildQueue(ctx, id, queued.namespace)
+			if err != nil || got != queued || got.run != run {
+				return fmt.Errorf("%s child queue changed for %s: %v", phase, run, err)
+			}
+			fmt.Printf("child queue %s run=%s scheduled=2 physical=%s store=%s pass=%d task=%d sha256=%x\n", phase, run, got.name, got.store, got.pass, got.task, got.digest)
+			return nil
+		}); err != nil {
 			return err
 		}
 	}

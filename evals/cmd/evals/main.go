@@ -894,7 +894,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && os.Getenv("CHILD_BEFORE_PICKUP") == "true" {
-		var replace func(context.Context) error
+		var replace func(context.Context, func(string) error) error
 		if os.Getenv("CHILD_MATCHING_SWAP") == "true" {
 			dir := os.Getenv("HISTORY_PEERS")
 			if iterations != 1 || dir == "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
@@ -904,11 +904,25 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			if impl["matching"] == cluster.Rust {
 				next = cluster.Go
 			}
-			replace = func(ctx context.Context) error {
+			replace = func(ctx context.Context, verify func(string) error) error {
 				if err := historyPeerProof(ctx, dir, "child_workflow", impl["history"], "pre-swap", c.PIDs()); err != nil {
 					return err
 				}
-				if err := c.SwapMatching(ctx, next); err != nil {
+				if os.Getenv("CHILD_MATCHING_CRASH") == "true" {
+					previous := c.PIDs()["matching"]
+					if err := verify("before-kill"); err != nil {
+						return err
+					}
+					if err := c.CrashService("matching"); err != nil {
+						return err
+					}
+					if err := verify("after-reap"); err != nil {
+						return err
+					}
+					if err := c.StartMatchingReplacement(ctx, next, previous); err != nil {
+						return err
+					}
+				} else if err := c.SwapMatching(ctx, next); err != nil {
 					return err
 				}
 				return historyPeerProof(ctx, dir, "child_workflow", impl["history"], "replacement", c.PIDs())
