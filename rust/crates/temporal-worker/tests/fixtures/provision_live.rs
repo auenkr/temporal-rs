@@ -102,16 +102,14 @@ async fn main() -> anyhow::Result<()> {
         && (!switching || controller.is_some())
     {
         anyhow::ensure!(env::var("PROVISION_SCALING")? == "1");
-        let register=if env::var("CONTROLLER_TIMERS").as_deref()==Ok("1"){
-            anyhow::ensure!(switching && env::var("CONTROLLER_INTERRUPT").as_deref()!=Ok("1"));
+        let register = if env::var("CONTROLLER_TIMERS").as_deref() == Ok("1") {
+            anyhow::ensure!(switching && env::var("CONTROLLER_INTERRUPT").as_deref() != Ok("1"));
             temporal_worker::deployment::workflow::register_test_controller_timers
-        }else{temporal_worker::deployment::workflow::register_test_controller};
-        register(
-            &mut registry,
-            namespace.clone(),
-            env::var("PROVISION_ID")?,
-        )
-        .map_err(anyhow::Error::msg)?;
+        } else {
+            temporal_worker::deployment::workflow::register_test_controller
+        };
+        register(&mut registry, namespace.clone(), env::var("PROVISION_ID")?)
+            .map_err(anyhow::Error::msg)?;
     }
     if let Some(identity) = controller {
         if identity == "replay" {
