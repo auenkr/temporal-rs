@@ -7,41 +7,61 @@ use temporal_proto::temporal::api::deployment::v1::{
 
 const DESCRIBE: &str = "DescribeWorkerControllerInstanceStatus";
 
-pub(super) async fn install_scaling(ctx:&Context,handle:&Handle) {
-    use temporal_proto::temporal::server::api::deployment::v1::{UpdateComputeConfigArgs,UpdateComputeConfigResponse,UpdateWorkerControllerInstanceInput};
-    let check=handle.clone();
-    let apply=handle.clone();
-    let lock=temporal_workflow::Lock::new();
-    ctx.set_update_handler("update-version-compute-config",decode::<UpdateComputeConfigArgs>,move |_|lifecycle::live(&state(&check)),move |ctx,args|{
-        let handle=apply.clone();
-        let lock=lock.clone();
-        async move {
-            lifecycle::live(&state(&handle))?;
-            check_history(&ctx)?;
-            lock.lock(&ctx).await?;
-            let request = UpdateWorkerControllerInstanceInput {
-                version:state(&handle).data.version.as_ref().map(temporal_worker_versioning::version::to_external),
-                identity:args.identity.clone(),
-                upsert_scaling_groups:args.upsert_scaling_groups,
-                remove_scaling_groups:args.remove_scaling_groups,
-            };
-            let result=ctx.execute_activity(creation::activity_options(5),provision::SCALE,[value::message(&request)]).get().await;
-            let result=async {
-                let payloads=result.map_err(creation::controller_error)?;
-                let config=creation::compute_summary(payloads.as_ref())?;
-                {
-                    let mut v=state(&handle);
-                    v.data.compute_config=config;
-                    v.data.last_modifier_identity=args.identity;
-                    v.dirty=true;
+pub(super) async fn install_scaling(ctx: &Context, handle: &Handle) {
+    use temporal_proto::temporal::server::api::deployment::v1::{
+        UpdateComputeConfigArgs, UpdateComputeConfigResponse, UpdateWorkerControllerInstanceInput,
+    };
+    let check = handle.clone();
+    let apply = handle.clone();
+    let lock = temporal_workflow::Lock::new();
+    ctx.set_update_handler(
+        "update-version-compute-config",
+        decode::<UpdateComputeConfigArgs>,
+        move |_| lifecycle::live(&state(&check)),
+        move |ctx, args| {
+            let handle = apply.clone();
+            let lock = lock.clone();
+            async move {
+                lifecycle::live(&state(&handle))?;
+                check_history(&ctx)?;
+                lock.lock(&ctx).await?;
+                let request = UpdateWorkerControllerInstanceInput {
+                    version: state(&handle)
+                        .data
+                        .version
+                        .as_ref()
+                        .map(temporal_worker_versioning::version::to_external),
+                    identity: args.identity.clone(),
+                    upsert_scaling_groups: args.upsert_scaling_groups,
+                    remove_scaling_groups: args.remove_scaling_groups,
+                };
+                let result = ctx
+                    .execute_activity(
+                        creation::activity_options(5),
+                        provision::SCALE,
+                        [value::message(&request)],
+                    )
+                    .get()
+                    .await;
+                let result = async {
+                    let payloads = result.map_err(creation::controller_error)?;
+                    let config = creation::compute_summary(payloads.as_ref())?;
+                    {
+                        let mut v = state(&handle);
+                        v.data.compute_config = config;
+                        v.data.last_modifier_identity = args.identity;
+                        v.dirty = true;
+                    }
+                    lifecycle::notify(&ctx, &handle).await;
+                    Ok(Some(encode(&UpdateComputeConfigResponse {})))
                 }
-                lifecycle::notify(&ctx,&handle).await;
-                Ok(Some(encode(&UpdateComputeConfigResponse{})))
-            }.await;
-            lock.unlock();
-            result
-        }
-    }).await;
+                .await;
+                lock.unlock();
+                result
+            }
+        },
+    )
+    .await;
 }
 
 #[derive(Default, serde::Deserialize)]

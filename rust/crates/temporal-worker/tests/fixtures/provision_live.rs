@@ -39,9 +39,14 @@ impl HistoryService for History {
         {
             return Err(Status::invalid_argument("fixture version start refused"));
         }
-        if env::var("PROVISION_SCALING").as_deref()==Ok("1") {
-            let queue=request.get_mut().start_request.as_mut().and_then(|r|r.task_queue.as_mut()).ok_or_else(||Status::invalid_argument("missing version queue"))?;
-            queue.name="eval-provision-parent".into();
+        if env::var("PROVISION_SCALING").as_deref() == Ok("1") {
+            let queue = request
+                .get_mut()
+                .start_request
+                .as_mut()
+                .and_then(|r| r.task_queue.as_mut())
+                .ok_or_else(|| Status::invalid_argument("missing version queue"))?;
+            queue.name = "eval-provision-parent".into();
         }
         self.0.clone().start_workflow_execution(request).await
     }
@@ -57,18 +62,32 @@ async fn main() -> anyhow::Result<()> {
     let namespace = env::var("PROVISION_NAMESPACE")?;
     let history = History(HistoryServiceClient::connect("http://127.0.0.1:7234").await?);
     let mut registry = Registry::new();
-    if env::var("PROVISION_SCALING").as_deref()==Ok("1") {
-        let options=temporalio_client::ConnectionOptions::new(temporalio_client::Url::parse("http://127.0.0.1:7233")?).identity("rust-provision".to_string()).build();
-        let client=temporalio_client::Client::new(temporalio_client::Connection::connect(options).await?,temporalio_client::ClientOptions::new(namespace.clone()).build())?;
-        temporal_worker::deployment::workflow::register_test_scaling(&mut registry,Arc::new(history),namespace.clone(),env::var("PROVISION_ID")?,client).map_err(anyhow::Error::msg)?;
+    if env::var("PROVISION_SCALING").as_deref() == Ok("1") {
+        let options = temporalio_client::ConnectionOptions::new(temporalio_client::Url::parse(
+            "http://127.0.0.1:7233",
+        )?)
+        .identity("rust-provision".to_string())
+        .build();
+        let client = temporalio_client::Client::new(
+            temporalio_client::Connection::connect(options).await?,
+            temporalio_client::ClientOptions::new(namespace.clone()).build(),
+        )?;
+        temporal_worker::deployment::workflow::register_test_scaling(
+            &mut registry,
+            Arc::new(history),
+            namespace.clone(),
+            env::var("PROVISION_ID")?,
+            client,
+        )
+        .map_err(anyhow::Error::msg)?;
     } else {
-    temporal_worker::deployment::workflow::register_test_provisioning(
-        &mut registry,
-        Arc::new(history),
-        namespace.clone(),
-        env::var("PROVISION_ID")?,
-    )
-    .map_err(anyhow::Error::msg)?;
+        temporal_worker::deployment::workflow::register_test_provisioning(
+            &mut registry,
+            Arc::new(history),
+            namespace.clone(),
+            env::var("PROVISION_ID")?,
+        )
+        .map_err(anyhow::Error::msg)?;
     }
     let conn = Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default())
         .map_err(anyhow::Error::msg)?;

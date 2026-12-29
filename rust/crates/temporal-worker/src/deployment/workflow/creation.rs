@@ -245,24 +245,26 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
     Ok(())
 }
 
-pub(super) fn compute_summary(result:Option<&Payloads>)->Result<Option<ComputeConfigSummary>,Error>{
+pub(super) fn compute_summary(
+    result: Option<&Payloads>,
+) -> Result<Option<ComputeConfigSummary>, Error> {
     Ok(match value::first(result) {
-            None => None,
-            Some(payload)
-                if payload
-                    .metadata
-                    .get(temporal_common::payload::ENCODING)
-                    .is_some_and(|encoding| {
-                        &encoding[..] == temporal_common::payload::encoding::NIL.as_bytes()
-                    }) =>
-            {
-                None
-            }
-            Some(payload) => Some(
-                value::to_message::<ComputeConfigSummary>(Some(payload))
-                    .map_err(|e| Error::application(e.to_string(), "Internal", false))?,
-            ),
-        })
+        None => None,
+        Some(payload)
+            if payload
+                .metadata
+                .get(temporal_common::payload::ENCODING)
+                .is_some_and(|encoding| {
+                    &encoding[..] == temporal_common::payload::encoding::NIL.as_bytes()
+                }) =>
+        {
+            None
+        }
+        Some(payload) => Some(
+            value::to_message::<ComputeConfigSummary>(Some(payload))
+                .map_err(|e| Error::application(e.to_string(), "Internal", false))?,
+        ),
+    })
 }
 
 pub(super) fn controller_error(error: Error) -> Error {

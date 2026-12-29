@@ -19,7 +19,7 @@ use temporal_proto::temporal::{
 };
 use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version as versions};
 
-pub(super) const SCALE:&str="UpdateWorkerControllerInstance";
+pub(super) const SCALE: &str = "UpdateWorkerControllerInstance";
 const UPDATE: &str = "UpdateWorkerControllerInstanceFromDeployment";
 const DELETE: &str = "DeleteWorkerControllerInstanceFromDeployment";
 
@@ -62,14 +62,39 @@ pub fn register_test_provisioning(
 }
 
 /// Also bind the isolated version workflow. The controller remains on the Go worker.
-#[cfg(feature="sdk")]
-pub fn register_test_scaling(registry:&mut Registry,history:Arc<dyn HistoryService>,namespace:String,ns_id:String,client:temporalio_client::Client)->Result<(),String>{
-    register_test_provisioning(registry,history.clone(),namespace.clone(),ns_id.clone())?;
-    register_status(registry,client);
-    registry.workflow(VERSION_WORKFLOW_TYPE,|ctx,input|{
-        super::version::run(ctx,input,||2,DrainageSettings{signal_demotion:false,grace_ns:||180_000_000_000,refresh_ns:||300_000_000_000},super::version::Mode::TestScaling)
+#[cfg(feature = "sdk")]
+pub fn register_test_scaling(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace: String,
+    ns_id: String,
+    client: temporalio_client::Client,
+) -> Result<(), String> {
+    register_test_provisioning(registry, history.clone(), namespace.clone(), ns_id.clone())?;
+    register_status(registry, client);
+    registry.workflow(VERSION_WORKFLOW_TYPE, |ctx, input| {
+        super::version::run(
+            ctx,
+            input,
+            || 2,
+            DrainageSettings {
+                signal_demotion: false,
+                grace_ns: || 180_000_000_000,
+                refresh_ns: || 300_000_000_000,
+            },
+            super::version::Mode::TestScaling,
+        )
     });
-    registry.activity(SCALE,move |ctx,input|dispatch(ctx,input,SCALE,history.clone(),namespace.clone(),ns_id.clone()));
+    registry.activity(SCALE, move |ctx, input| {
+        dispatch(
+            ctx,
+            input,
+            SCALE,
+            history.clone(),
+            namespace.clone(),
+            ns_id.clone(),
+        )
+    });
     Ok(())
 }
 
@@ -86,7 +111,11 @@ async fn dispatch(
     }
     let (version, identity, method, args) = if action == UPDATE || action == SCALE {
         let req = decode::<UpdateWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
-        let args = if action==SCALE{scaling_args(&req)?}else{update_args(&req)?};
+        let args = if action == SCALE {
+            scaling_args(&req)?
+        } else {
+            update_args(&req)?
+        };
         (
             req.version,
             req.identity,
@@ -104,10 +133,22 @@ async fn dispatch(
         )
     };
     let v = version.ok_or_else(|| invalid("missing controller version"))?;
-    let expected=if action==SCALE{
-        format!("{}:{}:{}",temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,v.deployment_name,v.build_id)
-    }else{format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",v.deployment_name)};
-    if ctx.info.workflow_execution.workflow_id!=expected{return Err(invalid("unexpected deployment workflow"))}
+    let expected = if action == SCALE {
+        format!(
+            "{}:{}:{}",
+            temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,
+            v.deployment_name,
+            v.build_id
+        )
+    } else {
+        format!(
+            "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
+            v.deployment_name
+        )
+    };
+    if ctx.info.workflow_execution.workflow_id != expected {
+        return Err(invalid("unexpected deployment workflow"));
+    }
     versions::validate_field(versions::DEPLOYMENT_NAME_FIELD, &v.deployment_name, 1000)
         .map_err(invalid)?;
     versions::validate_field(versions::BUILD_ID_FIELD, &v.build_id, 1000).map_err(invalid)?;
@@ -199,22 +240,32 @@ async fn dispatch(
     }
 }
 
-fn scaling_args(req:&UpdateWorkerControllerInstanceInput)->Result<Json,Error>{
-    let mut unmasked=req.clone();
-    for group in unmasked.upsert_scaling_groups.values_mut(){
-        if let Some(mask)=group.update_mask.take() && mask.paths!=["provider.details"]{
+fn scaling_args(req: &UpdateWorkerControllerInstanceInput) -> Result<Json, Error> {
+    let mut unmasked = req.clone();
+    for group in unmasked.upsert_scaling_groups.values_mut() {
+        if let Some(mask) = group.update_mask.take()
+            && mask.paths != ["provider.details"]
+        {
             return Err(invalid("only test provider details can be changed"));
         }
     }
     unmasked.remove_scaling_groups.clear();
-    let mut args=if unmasked.upsert_scaling_groups.is_empty(){
-        if req.remove_scaling_groups.is_empty(){return Err(invalid("missing scaling update"))}
+    let mut args = if unmasked.upsert_scaling_groups.is_empty() {
+        if req.remove_scaling_groups.is_empty() {
+            return Err(invalid("missing scaling update"));
+        }
         json!({"identity":req.identity,"upsert_scaling_groups":{},"remove_scaling_groups":null})
-    }else{update_args(&unmasked)?};
-    for (name,group) in &req.upsert_scaling_groups{
-        if let Some(mask)=&group.update_mask{args["upsert_scaling_groups"][name]["update_mask"]=json!(mask.paths);}
+    } else {
+        update_args(&unmasked)?
+    };
+    for (name, group) in &req.upsert_scaling_groups {
+        if let Some(mask) = &group.update_mask {
+            args["upsert_scaling_groups"][name]["update_mask"] = json!(mask.paths);
+        }
     }
-    if !req.remove_scaling_groups.is_empty(){args["remove_scaling_groups"]=json!(req.remove_scaling_groups);}
+    if !req.remove_scaling_groups.is_empty() {
+        args["remove_scaling_groups"] = json!(req.remove_scaling_groups);
+    }
     Ok(args)
 }
 
@@ -346,18 +397,32 @@ mod tests {
     }
 
     #[test]
-    fn scaling_preserves_masks_and_limits_providers(){
-        let mut req=input("test-invoke","","no-sync");
-        let mut mask=prost_types::FieldMask{paths:vec!["provider.details".into()]};
-        req.upsert_scaling_groups.get_mut("primary").unwrap().update_mask=Some(mask.clone());
-        assert_eq!(scaling_args(&req).unwrap()["upsert_scaling_groups"]["primary"]["update_mask"],json!(["provider.details"]));
+    fn scaling_preserves_masks_and_limits_providers() {
+        let mut req = input("test-invoke", "", "no-sync");
+        let mut mask = prost_types::FieldMask {
+            paths: vec!["provider.details".into()],
+        };
+        req.upsert_scaling_groups
+            .get_mut("primary")
+            .unwrap()
+            .update_mask = Some(mask.clone());
+        assert_eq!(
+            scaling_args(&req).unwrap()["upsert_scaling_groups"]["primary"]["update_mask"],
+            json!(["provider.details"])
+        );
         mask.paths.push("provider.type".into());
-        req.upsert_scaling_groups.get_mut("primary").unwrap().update_mask=Some(mask);
+        req.upsert_scaling_groups
+            .get_mut("primary")
+            .unwrap()
+            .update_mask = Some(mask);
         assert!(scaling_args(&req).is_err());
-        assert!(scaling_args(&input("other","","no-sync")).is_err());
+        assert!(scaling_args(&input("other", "", "no-sync")).is_err());
         req.upsert_scaling_groups.clear();
         req.remove_scaling_groups.push("secondary".into());
-        assert_eq!(scaling_args(&req).unwrap()["remove_scaling_groups"],json!(["secondary"]));
+        assert_eq!(
+            scaling_args(&req).unwrap()["remove_scaling_groups"],
+            json!(["secondary"])
+        );
     }
 
     #[test]

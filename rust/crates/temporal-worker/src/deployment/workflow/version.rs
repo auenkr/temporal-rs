@@ -223,7 +223,11 @@ async fn handlers(ctx: &Context, handle: &Handle) {
 }
 
 #[derive(PartialEq)]
-pub(super) enum Mode { Standard, Legacy, TestScaling }
+pub(super) enum Mode {
+    Standard,
+    Legacy,
+    TestScaling,
+}
 
 #[allow(deprecated)]
 pub(super) async fn run(
