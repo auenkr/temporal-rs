@@ -1,0 +1,33 @@
+name: Worker parent-close registration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Check scoped queue topology before polling
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          files=(crates/temporal-worker/src/global{,/isolation,/parent_registration}.rs crates/temporal-workflow/src/registry.rs)
+          rustfmt --edition 2024 --config skip_children=true "${files[@]}"
+          git diff -- crates
+          cargo test --locked -p temporal-worker --lib global:: | tee /tmp/tests
+          grep -F 'parent_registration_tracks_enablement_and_rejects_queue_aliases ... ok' /tmp/tests
+          grep -F 'parent_registration_requires_exact_handlers_by_poll_kind ... ok' /tmp/tests
+          grep -F 'shared_namespaces_are_not_enabled ... ok' /tmp/tests
+          git diff --exit-code -- crates
+        shell: bash

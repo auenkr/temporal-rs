@@ -166,6 +166,7 @@ async fn build_global(
     );
     let global = temporal_worker::global::Global::isolated(
         namespace,
+        shared.host.address(),
         Frontend::new(shared.rpc.local_frontend()),
         shared.dynamic_config.clone(),
         shared.metrics.clone(),

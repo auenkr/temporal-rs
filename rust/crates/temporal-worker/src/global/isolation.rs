@@ -13,6 +13,46 @@ use temporal_workflow::{ActivityContext, Error};
 
 struct Offline;
 
+#[tokio::test]
+async fn parent_registration_tracks_enablement_and_rejects_queue_aliases() {
+    let global = isolated("evals-parent-registration");
+    let mut queues = global.queues(false);
+    let check = parent_registration::validate;
+    check(&queues, false).unwrap();
+    assert!(check(&queues, true).is_err());
+    queues = global.queues(true);
+    check(&queues, true).unwrap();
+    assert!(check(&queues, false).is_err());
+    let parent = queues
+        .iter()
+        .find(|(name, _)| *name == parent_close::TASK_QUEUE)
+        .unwrap()
+        .clone();
+    queues.push(parent.clone());
+    assert!(check(&queues, true).is_err());
+    queues.pop();
+    queues.push(("another-queue", parent.1));
+    assert!(check(&queues, true).is_err());
+}
+
+#[test]
+fn parent_registration_requires_exact_handlers_by_poll_kind() {
+    let queue = parent_close::TASK_QUEUE;
+    let mut registry = Registry::new();
+    let check = |r: &Registry| parent_registration::validate(&[(queue, r.clone())], true);
+    assert!(check(&registry).is_err());
+    parent_close::register_workflow(&mut registry);
+    assert!(check(&registry).is_err());
+    registry.activity(parent_close::ACTIVITY, |_, _| async { Ok(None) });
+    check(&registry).unwrap();
+    registry.activity("alias", |_, _| async { Ok(None) });
+    assert!(check(&registry).is_err());
+    let mut swapped = Registry::new();
+    swapped.workflow(parent_close::ACTIVITY, |_, _| async { Ok(None) });
+    swapped.activity(parent_close::WORKFLOW, |_, _| async { Ok(None) });
+    assert!(check(&swapped).is_err());
+}
+
 #[async_trait]
 impl temporal_worker_versioning::search_attributes::WorkflowCounter for Offline {
     async fn count_workflows(
@@ -98,11 +138,34 @@ impl RestoreActivities for Offline {
 }
 
 fn isolated(name: &str) -> Global {
+    isolated_at(name, "127.0.0.1:7239")
+}
+
+#[tokio::test]
+async fn parent_identity_follows_membership_only() {
+    for address in ["127.0.0.1:7239", "[::1]:8240"] {
+        for name in ["evals-one", "evals-two"] {
+            let global = isolated_at(name, address);
+            let parent = global.options(parent_close::TASK_QUEUE, "namespace-owner");
+            assert_eq!(parent.identity, format!("temporal-system@{address}"));
+            assert_eq!(parent.namespace, name);
+            for queue in [DEFAULT_WORKER_TASK_QUEUE, DLQ_ACTIVITY_TASK_QUEUE] {
+                assert_eq!(
+                    global.options(queue, "namespace-owner").identity,
+                    "namespace-owner"
+                );
+            }
+        }
+    }
+}
+
+fn isolated_at(name: &str, address: &str) -> Global {
     let config = Collection::noop();
     let connection =
         Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap();
     Global::isolated(
         name.into(),
+        address,
         Frontend::new(connection),
         config.clone(),
         Handler::noop(),
