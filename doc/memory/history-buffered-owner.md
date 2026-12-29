@@ -355,3 +355,49 @@ counts and IDs. The test preserved these checks and used real persisted
 Go checkpoints for the Rust cleanup observations. It did not exercise
 Rust stream routing, synthesize progress, tune cleanup or delete rows.
 Manual dispatch restoration and this note were not rerun.
+
+## Live mapped HistoryV2 streams with pinned Go
+
+The earlier unequal-shard limitation is lifted for compatible HistoryV2
+streams in this change. The manual `mapped-live` selector runs Go to
+Rust and Rust to Go without changing owners. Each arm uses its own
+disposable PostgreSQL instance, four source shards, eight standby shards
+and two replica shards. Go is pinned at 6f1263af4e13f70502187053004d4680d582e043.
+
+[52594940192](https://github.com/auenkr/temporal-rs/actions/runs/52594940192)
+at ba0d6d082 passed both handler tests and both live comparisons, then
+failed the final format gate. The Go patch was empty. The Rust patch
+wrapped one workflow_shard call. Applied that patch verbatim and
+[52597378862](https://github.com/auenkr/temporal-rs/actions/runs/52597378862)
+at 5af5b1dc7 passed rustfmt with the live job skipped. No repeated live
+matrix. The final change restores manual dispatch and records results.
+
+The receiver maintains a stream per local and remote shard pair. It
+checks source and destination hashes before applying HistoryV2 events
+and sends progress only after the batch commits. The sender checks both
+IDs against the configured counts and maps each workflow to its target
+shard before sending payloads. Sibling readers advance over filtered
+tasks independently. Nonpositive or nondivisible counts, invalid pairs,
+unsupported unequal-shard task types and unsupported ACK modes remain
+guarded. The focused tests cover invalid pairs, rewinds and unsent ACKs.
+
+| Source → receivers | Prefix 1 → 1 | Held 1 → 5 | Independent 3 → 7 | Hold | Observed removal after ACK |
+| --- | --- | --- | --- | --- | --- |
+| Go → Rust | 1048582 | 1048588 | 1048581 | 72.381 s | 18.616 s |
+| Rust → Go | 1048581 | 1048589 | 1048581 | 72.322 s | 28.936 s |
+
+IDs are local to each source shard. The relay matched standby stream
+headers to workflow hashes. Replica shard 1 received work from source
+shards 1 and 3. Source shard 3 persisted progress beyond its task for
+standby readers 3 and 7 and replica reader 1 during the hold. Source
+shard 1 retained cursor 1048584 for standby 5 while standby 1 and replica
+1 reached 1048592. The prefix disappeared and the target remained
+byte-identical. After release the slow reader reached 1048592 with the
+target still present. Both targets disappeared on later samples. All
+three workflow histories matched across the three clusters with
+redirection disabled. The Go sender also redelivered its target after
+a reconnect. These are sampled intervals, not latency guarantees.
+
+This verifies workflow starts with transition history disabled. It does
+not establish unequal-shard activity sync, CHASM state transfer, recovery
+from missing history, tiered sender ACKs or dynamic topology changes.

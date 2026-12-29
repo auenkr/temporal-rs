@@ -1,30 +1,16 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-unequal-live]
   workflow_dispatch:
     inputs:
       promoted:
-        description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
+        description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
         options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live]
         default: rust
 permissions:
   contents: read
 jobs:
-  mapped-format:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-common/src/shard.rs crates/temporal-history/src/handler/replication.rs crates/temporal-server/src/services/history/replication.rs
   conflict:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     services:
