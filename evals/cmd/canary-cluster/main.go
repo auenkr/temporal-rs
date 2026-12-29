@@ -98,6 +98,13 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if os.Getenv("CANARY_APP_LOSS") == "true" {
+		if live != "" || (arm != "gggg" && arm != "rrrr") || os.Getenv("CANARY_CRASH") == "true" ||
+			os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_LONG_HISTORY") == "true" {
+			return fmt.Errorf("application loss requires a static homogeneous arm")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
+	}
 	if os.Getenv("CANARY_LONG_HISTORY") == "true" {
 		if live != "" || os.Getenv("CANARY_SOAK") == "true" || (arm != "gggg" && arm != "rrrr") {
 			return fmt.Errorf("unsupported history arm %s", arm)
