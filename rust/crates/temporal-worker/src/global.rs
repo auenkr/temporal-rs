@@ -32,7 +32,7 @@ pub use reclaim_pages::VisibilityPages;
 #[cfg(test)]
 mod isolation;
 pub mod migration;
-mod parent_registration;
+pub mod parent_registration;
 mod scanners;
 pub use deletion::{
     ReclaimVisibility, register_cache_refresh_interval, register_namespace_lookup,
@@ -251,10 +251,7 @@ impl Global {
         }
         result.extend(self.bound_scanners());
         if parent_enabled {
-            let mut parent = Registry::new();
-            parent_close::register_workflow(&mut parent);
-            parent_close::register_activity_with_forwarding(
-                &mut parent,
+            let parent = parent_registration::registry(
                 self.dlq.history.clone(),
                 self.metrics.clone(),
                 self.forwarding.clone(),
@@ -265,6 +262,13 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
+        if queue == parent_close::TASK_QUEUE {
+            return parent_registration::options(
+                &self.namespace,
+                &self.parent_identity,
+                &self.config,
+            );
+        }
         let mut options = if queue == scanner::TASK_QUEUE
             || queue == scanner::history::TASK_QUEUE
             || self.bound_scanners.contains_key(queue)
@@ -277,31 +281,6 @@ impl Global {
         };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
-        if queue == parent_close::TASK_QUEUE {
-            // Go binds this processor to membership, independently of namespace allocation.
-            options.identity.clone_from(&self.parent_identity);
-            let positive = |v: i64| v.max(1) as usize;
-            options.workflow_pollers = positive(
-                keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS
-                    .get(&self.config)
-                    .get(),
-            );
-            options.activity_pollers = positive(
-                keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_ACTIVITY_TASK_POLLERS
-                    .get(&self.config)
-                    .get(),
-            );
-            options.concurrent_workflow_tasks = positive(
-                keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_WORKFLOW_TASK_EXECUTION_SIZE
-                    .get(&self.config)
-                    .get(),
-            );
-            options.concurrent_activities = positive(
-                keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE
-                    .get(&self.config)
-                    .get(),
-            );
-        }
         options
     }
 }
