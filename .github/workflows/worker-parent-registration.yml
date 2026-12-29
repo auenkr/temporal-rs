@@ -1,8 +1,6 @@
 name: Worker parent-close registration
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-parent-registration]
 permissions:
   contents: read
 jobs:
