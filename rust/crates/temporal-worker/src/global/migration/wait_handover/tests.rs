@@ -2,11 +2,12 @@ use super::*;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use temporal_proto::temporal::server::api::historyservice::v1::{
-    GetReplicationStatusRequest,HandoverNamespaceInfo,GetReplicationStatusResponse, ShardReplicationStatusPerCluster,
+    GetReplicationStatusRequest, GetReplicationStatusResponse, HandoverNamespaceInfo,
+    ShardReplicationStatusPerCluster,
 };
 use temporal_workflow::{ActivityInfo, Duration};
-use tonic::{Response, Status};
 use tonic::Request;
+use tonic::{Response, Status};
 
 const NS: &str = "evals-migration-handover";
 #[derive(Default)]
@@ -35,32 +36,53 @@ impl HistoryService for History {
             return Err(Status::unavailable("offline"));
         }
 
- let report=|shard_id,acked_task_id,goal:Option<i64>|ShardReplicationStatus{
- shard_id,
- remote_clusters:[("remote".to_owned(),ShardReplicationStatusPerCluster{acked_task_id,..Default::default()})].into_iter().collect(),
- handover_namespaces:goal.map(|handover_replication_task_id|(NS.to_owned(),HandoverNamespaceInfo{handover_replication_task_id})).into_iter().collect(),
- ..Default::default()
- };
- let ready=report(1,10,Some(10));
- let lag=report(1,9,Some(10));
- let missing=|shard_id|ShardReplicationStatus{shard_id,..Default::default()};
- let shards=match (mode,n){
- ("multi",1)=>vec![ready,report(2,7,Some(8))],
- ("multi",_)=>vec![ready,report(2,8,Some(8))],
- (_,2)=>vec![ready],
- ("ahead",_)=>vec![report(1,11,Some(10))],
- ("lag"|"late-error",_)=>vec![lag],
- ("refresh",_)=>vec![report(1,12,None)],
- ("newer",_)=>vec![lag,ready],
- ("older"|"count",_)=>vec![ready,lag],
- ("tie",_)=>vec![report(1,10,None),ready],
- ("tie-ready",_)=>vec![ready,report(1,10,None)],
- ("missing",_)=>vec![missing(3),missing(2)],
- ("duplicate-missing",_)=>vec![ready,missing(1)],
- _=>vec![ready],
- };
- Ok(Response::new(GetReplicationStatusResponse{shards}))
- }
+        let report = |shard_id, acked_task_id, goal: Option<i64>| ShardReplicationStatus {
+            shard_id,
+            remote_clusters: [(
+                "remote".to_owned(),
+                ShardReplicationStatusPerCluster {
+                    acked_task_id,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            handover_namespaces: goal
+                .map(|handover_replication_task_id| {
+                    (
+                        NS.to_owned(),
+                        HandoverNamespaceInfo {
+                            handover_replication_task_id,
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let ready = report(1, 10, Some(10));
+        let lag = report(1, 9, Some(10));
+        let missing = |shard_id| ShardReplicationStatus {
+            shard_id,
+            ..Default::default()
+        };
+        let shards = match (mode, n) {
+            ("multi", 1) => vec![ready, report(2, 7, Some(8))],
+            ("multi", _) => vec![ready, report(2, 8, Some(8))],
+            (_, 2) => vec![ready],
+            ("ahead", _) => vec![report(1, 11, Some(10))],
+            ("lag" | "late-error", _) => vec![lag],
+            ("refresh", _) => vec![report(1, 12, None)],
+            ("newer", _) => vec![lag, ready],
+            ("older" | "count", _) => vec![ready, lag],
+            ("tie", _) => vec![report(1, 10, None), ready],
+            ("tie-ready", _) => vec![ready, report(1, 10, None)],
+            ("missing", _) => vec![missing(3), missing(2)],
+            ("duplicate-missing", _) => vec![ready, missing(1)],
+            _ => vec![ready],
+        };
+        Ok(Response::new(GetReplicationStatusResponse { shards }))
+    }
 }
 fn context(queue: &str, name: &str) -> ActivityContext {
     ActivityContext {
@@ -84,10 +106,15 @@ fn context(queue: &str, name: &str) -> ActivityContext {
     }
 }
 
-
-fn input(mode:&str)->Option<Payloads>{
- let count=if matches!(mode,"multi"|"count"){2}else{1};
- Some(value::single(value::json(&json!({"Namespace":NS,"RemoteCluster":"remote","ShardCount":count}))))
+fn input(mode: &str) -> Option<Payloads> {
+    let count = if matches!(mode, "multi" | "count") {
+        2
+    } else {
+        1
+    };
+    Some(value::single(value::json(
+        &json!({"Namespace":NS,"RemoteCluster":"remote","ShardCount":count}),
+    )))
 }
 #[tokio::test(start_paused = true)]
 async fn routes() {
@@ -96,7 +123,22 @@ async fn routes() {
     let mut rows = Vec::new();
     for (index, name) in [(0, CLASSIC), (0, SHARDED), (1, CLASSIC), (2, SHARDED)] {
         let (queue, registry) = &queues[index];
-        for mode in ["equal","ahead","lag","refresh","multi","newer","older","tie","tie-ready","missing","duplicate-missing","count","offline","late-error"] {
+        for mode in [
+            "equal",
+            "ahead",
+            "lag",
+            "refresh",
+            "multi",
+            "newer",
+            "older",
+            "tie",
+            "tie-ready",
+            "missing",
+            "duplicate-missing",
+            "count",
+            "offline",
+            "late-error",
+        ] {
             *history.0.lock().unwrap() = (mode, 0);
             let mut ctx = context(queue, name);
             let (tx, rx) = tokio::sync::watch::channel(None);
@@ -130,7 +172,8 @@ async fn routes() {
 
 #[tokio::test(start_paused = true)]
 async fn cancel_during_lag() {
-    let history = Arc::new(History::default());
+    let history = Arc::new(History(Mutex::new(("lag", 0))));
+    let start = tokio::time::Instant::now();
     let queues = registries(NS, history.clone()).unwrap();
     let (queue, registry) = &queues[2];
     let ctx = context(queue, SHARDED);
@@ -140,7 +183,8 @@ async fn cancel_during_lag() {
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(registry.dispatch_for_test(ctx, input("lag")), stop);
-    assert!(result.unwrap().is_err());
+    assert_eq!(result.unwrap().unwrap_err().failure().message, "context canceled");
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(500));
     assert_eq!(history.0.lock().unwrap().1, 1);
 }
 
@@ -186,8 +230,12 @@ async fn rejects_out_of_scope() {
             0 => ctx.info.namespace = "temporal-system".into(),
             1 => ctx.info.task_queue = MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE.into(),
             2 => ctx.info.is_local = true,
-            3=>input=Some(value::single(value::json(&json!({"Namespace":"temporal-system"})))),
-_ => input = None,
+            3 => {
+                input = Some(value::single(value::json(
+                    &json!({"Namespace":"temporal-system"}),
+                )))
+            }
+            _ => input = None,
         }
         let error = queues[0]
             .1

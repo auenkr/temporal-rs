@@ -8,7 +8,6 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 };
 use temporal_workflow::value;
 
-
 const CLASSIC: &str = "WaitHandover";
 const SHARDED: &str = "ShardedWaitHandover";
 
@@ -27,33 +26,51 @@ pub fn registries(
 struct Params {
     shard_count: i32,
     remote_cluster: String,
-    namespace:String,
+    namespace: String,
 }
 
-impl Params{
- fn ready(&self,shards:Vec<ShardReplicationStatus>)->Result<bool,Error>{
- // Shard movement can produce conflicting reports. Validate every report
- // before deduplication and keep the first one on equal acknowledgement.
- let mut latest=BTreeMap::new();
- for shard in shards{
- let id=shard.shard_id;
- let Some(progress)=shard.remote_clusters.get(&self.remote_cluster) else {
- return Err(Error::application(format!(
- "GetReplicationStatus response for shard {id} does not contains remote cluster {}",self.remote_cluster
- ),"",false));
- };
- let ack=progress.acked_task_id;
- if latest.get(&id).is_none_or(|(prev,_)|ack>*prev){
- let target=shard.handover_namespaces.get(&self.namespace).map(|info|info.handover_replication_task_id);
- latest.insert(id,(ack,target));
- }
- }
- if usize::try_from(self.shard_count).ok()!=Some(latest.len()){
- return Err(Error::application(format!("GetReplicationStatus returns {} shards, expecting {}",latest.len(),self.shard_count),"",false));
- }
- // Missing namespace information can be transient until the cache refreshes.
- Ok(latest.into_values().all(|(ack,target)|target.is_some_and(|id|id.wrapping_sub(ack)<=0)))
- }
+impl Params {
+    fn ready(&self, shards: Vec<ShardReplicationStatus>) -> Result<bool, Error> {
+        // Shard movement can produce conflicting reports. Validate every report
+        // before deduplication and keep the first one on equal acknowledgement.
+        let mut latest = BTreeMap::new();
+        for shard in shards {
+            let id = shard.shard_id;
+            let Some(progress) = shard.remote_clusters.get(&self.remote_cluster) else {
+                return Err(Error::application(
+                    format!(
+                        "GetReplicationStatus response for shard {id} does not contains remote cluster {}",
+                        self.remote_cluster
+                    ),
+                    "",
+                    false,
+                ));
+            };
+            let ack = progress.acked_task_id;
+            if latest.get(&id).is_none_or(|(prev, _)| ack > *prev) {
+                let target = shard
+                    .handover_namespaces
+                    .get(&self.namespace)
+                    .map(|info| info.handover_replication_task_id);
+                latest.insert(id, (ack, target));
+            }
+        }
+        if usize::try_from(self.shard_count).ok() != Some(latest.len()) {
+            return Err(Error::application(
+                format!(
+                    "GetReplicationStatus returns {} shards, expecting {}",
+                    latest.len(),
+                    self.shard_count
+                ),
+                "",
+                false,
+            ));
+        }
+        // Missing namespace information can be transient until the cache refreshes.
+        Ok(latest
+            .into_values()
+            .all(|(ack, target)| target.is_some_and(|id| id.wrapping_sub(ack) <= 0)))
+    }
 }
 
 #[async_trait]
@@ -90,12 +107,23 @@ impl Activities for Wait {
         let params: Params = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
 
- // The isolated reader may only issue API-priority calls for its own namespace.
- if params.namespace!=ctx.info.namespace{
- return Err(Error::application("handover namespace mismatch","InvalidArgument",true));
- }
- wait_replication::poll_status(&ctx,self.0.as_ref(),&params.remote_cluster,CallerInfo::new(params.namespace.clone(),caller_type::API,""),|shards|params.ready(shards)).await
- }
+        // The isolated reader may only issue API-priority calls for its own namespace.
+        if params.namespace != ctx.info.namespace {
+            return Err(Error::application(
+                "handover namespace mismatch",
+                "InvalidArgument",
+                true,
+            ));
+        }
+        wait_replication::poll_status(
+            &ctx,
+            self.0.as_ref(),
+            &params.remote_cluster,
+            CallerInfo::new(params.namespace.clone(), caller_type::API, ""),
+            |shards| params.ready(shards),
+        )
+        .await
+    }
 }
 #[cfg(test)]
 mod tests;
