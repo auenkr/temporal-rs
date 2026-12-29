@@ -337,6 +337,20 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return nil
 	}
 
+	// The inactive cluster looks at the transfer tasks of the first attempts as soon as it has
+	// them, and again after 2.4 to 3 seconds. A transfer task that finds its activity started
+	// goes away; one that finds it unstarted, in any attempt, stays until the failover. So let it
+	// look once before the attempts start, and let them fail before it looks again.
+	for _, a := range both {
+		if _, err := settled(1, a, 1, false, 1); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(500 * time.Millisecond):
+	}
 	for _, a := range both {
 		if err := take(0, a, 1, 1); err != nil {
 			return err
@@ -346,9 +360,6 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err != nil {
 		return err
 	}
-	// Both fail before the inactive cluster looks at the transfer tasks of their first attempts
-	// again, after 2.4 to 3 seconds. A transfer task that finds its activity started goes away;
-	// one that finds it waiting for the next attempt stays until the failover.
 	for _, a := range both {
 		if err := fail(0, a); err != nil {
 			return err
