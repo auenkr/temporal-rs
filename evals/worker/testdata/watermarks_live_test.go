@@ -17,6 +17,14 @@ import (
 )
 
 func TestWatermarksLive(t *testing.T) {
+	runMigrationReads(t,false)
+}
+
+func TestWaitReplicationLive(t *testing.T) {
+	runMigrationReads(t,true)
+}
+
+func runMigrationReads(t *testing.T,wait bool) {
 	history := os.Getenv("HISTORY_KIND")
 	disabled := os.Getenv("CHECK_DISABLED") == "1"
 	suffix := history
@@ -50,23 +58,28 @@ func TestWatermarksLive(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	client := hs.NewHistoryServiceClient(conn)
-	if disabled {
-		resp, err := client.GetReplicationStatus(ctx, &hs.GetReplicationStatusRequest{})
+	filter:=&hs.GetReplicationStatusRequest{}
+	if wait {filter.RemoteClusters=[]string{"evals-absent"}}
+	checkDisabled:=func(){
+		resp, err := client.GetReplicationStatus(ctx, filter)
 		t.Logf("disabled history=%s status=%s shards=%d", history, status.Code(err), len(resp.GetShards()))
 		require.EqualError(t, err, "rpc error: code = Unavailable desc = The cluster has global namespace disabled. The operation is not supported.")
+	}
+	if disabled && !wait {
+		checkDisabled()
 		return
 	}
 	read := func() map[int32]int64 {
 		call, stop := context.WithTimeout(ctx, 4*time.Second)
 		defer stop()
-		resp, err := client.GetReplicationStatus(call, &hs.GetReplicationStatusRequest{})
+		resp, err := client.GetReplicationStatus(call, filter)
 		if err != nil || len(resp.Shards) != 4 {
 			t.Logf("waiting for complete shard snapshot: %v, shards=%d", err, len(resp.GetShards()))
 			return nil
 		}
 		ids := map[int32]int64{}
 		for _, s := range resp.Shards {
-			if s.ShardId < 1 || s.ShardId > 4 {
+			if s.ShardId < 1 || s.ShardId > 4 || (wait && len(s.RemoteClusters)!=0) {
 				return nil
 			}
 			ids[s.ShardId] = s.MaxReplicationTaskId
@@ -74,11 +87,18 @@ func TestWatermarksLive(t *testing.T) {
 		return ids
 	}
 	var baseline map[int32]int64
-	require.Eventually(t, func() bool { baseline = read(); return len(baseline) == 4 }, 45*time.Second, time.Second)
+	if !disabled { require.Eventually(t, func() bool { baseline = read(); return len(baseline) == 4 }, 45*time.Second, time.Second) }
 	snapshot := func(label string) {
-		ids := read()
-		require.Equal(t, baseline, ids)
-		b, err := json.Marshal(map[string]any{"MaxReplicationTaskIds": ids})
+		var result any
+		if disabled {
+			checkDisabled()
+			result="Unavailable"
+		}else{
+			ids:=read()
+			require.Equal(t,baseline,ids)
+			result=map[string]any{"MaxReplicationTaskIds":ids}
+		}
+		b, err := json.Marshal(result)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, label+".json"), b, 0600))
 		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "wm_reader", "-d", os.Getenv("DBNAME"), "-c", "SHOW transaction_read_only; SELECT (SELECT count(*) FROM executions),(SELECT count(*) FROM current_executions),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq);")
@@ -89,10 +109,12 @@ func TestWatermarksLive(t *testing.T) {
 		t.Logf("%s history=%s direct=%s executions/current/replication/dlq=0/0/0/0", label, history, b)
 	}
 	snapshot("before")
+	goTest,rustTest:="^TestWatermarkLive$","global::migration::watermarks::tests::live::read"
+	if wait {goTest,rustTest="^TestWaitLive$","global::migration::wait_replication::tests::live::read"}
 	for _, side := range []string{"go", "rust"} {
-		cmd := exec.CommandContext(ctx, os.Getenv("GO_PROBE"), "-test.v", "-test.run", "^TestWatermarkLive$")
+		cmd := exec.CommandContext(ctx, os.Getenv("GO_PROBE"), "-test.v", "-test.run", goTest)
 		if side == "rust" {
-			cmd = exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "global::migration::watermarks::tests::live::read", "--nocapture")
+			cmd = exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", rustTest, "--nocapture")
 		}
 		out, err := cmd.CombinedOutput()
 		t.Log(string(out))
@@ -100,6 +122,20 @@ func TestWatermarksLive(t *testing.T) {
 		snapshot("after-" + side)
 		data, err := os.ReadFile(filepath.Join(dir, side+".json"))
 		require.NoError(t, err)
+		if wait {
+			var rows [][]any
+			require.NoError(t,json.Unmarshal(data,&rows))
+			want:=8
+			if disabled {want=4}
+			require.Len(t,rows,want)
+			for i,row:=range rows{
+				require.Len(t,row,6)
+				kind,msg,count:="","GetReplicationStatus response for shard 1 does not contains remote cluster evals-absent",4
+				if disabled {kind,msg="Unavailable","The cluster has global namespace disabled. The operation is not supported."} else if i%2==1{count,msg=5,"GetReplicationStatus returns 4 shards, expecting 5"}
+				require.Equal(t,[]any{float64(count),kind,false,msg},row[2:])
+			}
+			continue
+		}
 		var rows [][]string
 		require.NoError(t, json.Unmarshal(data, &rows))
 		require.Len(t, rows, 4)
