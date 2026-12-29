@@ -1,10 +1,12 @@
 """Bind each pair of held SQL snapshots to the released and completed SDK run."""
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
 
 root = Path(sys.argv[1])
+held = os.environ.get('CANARY_ACTIVITY_CRASH') == 'true'
 seen = set()
 for arm in ('frontend', 'history', 'matching', 'worker'):
     live = root / arm / 'live'
@@ -27,9 +29,26 @@ for arm in ('frontend', 'history', 'matching', 'worker'):
             if str(uuid.UUID(before[key])) != before[key]:
                 raise ValueError(f'{arm}/{workflow}: invalid {key}')
         for stage in ('before', 'after'):
-            events = json.loads((live / f'{workflow}-{stage}-open' / f'{run}.json').read_text())['events']
+            path = live / f'{workflow}-{stage}-open'
+            events = json.loads((path / f'{run}.json').read_text())['events']
             if len(events) < 4 or len(events) + 1 != before['Next']:
                 raise ValueError(f'{arm}/{workflow}: SDK prefix mismatch')
+            if held:
+                activity = before['Pending']
+                desc = json.loads((path / 'describe.json').read_text())
+                pending, = desc['pendingActivities']
+                schedule, = [e for e in events if 'activityTaskScheduledEventAttributes' in e]
+                attrs = schedule['activityTaskScheduledEventAttributes']
+                callback = json.loads((live / f'{workflow}-attempt-2.json').read_text())
+                if not (activity['ID'] == pending['activityId'] == attrs['activityId']
+                        and activity['Type'] == pending['activityType']['name'] == 'Retry'
+                        and activity['Attempt'] == pending['attempt'] == 2
+                        and pending['state'] == 'PENDING_ACTIVITY_STATE_STARTED'
+                        and activity['Started'] == -124 and activity['StartNanos'] > 0
+                        and activity['Schedule'] == int(schedule['eventId'])
+                        and callback == [workflow, run, activity['ID'], 2]):
+                    raise ValueError(f'{arm}/{workflow}: pending activity SQL mismatch')
         seen.add(run)
         print(arm, workflow, run, 'unchanged SQL snapshots linked to SDK release and ledger')
-print('16 open SQL snapshots across 8 signal-wait SIGKILL recoveries verified')
+mode = 'pending activity' if held else 'signal-wait'
+print(f'16 open SQL snapshots across 8 {mode} SIGKILL recoveries verified')
