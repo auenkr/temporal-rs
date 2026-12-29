@@ -16,8 +16,14 @@ import (
 )
 
 func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, peer matching.MatchingServiceClient, route func(string, int, enums.TaskQueueType) (string, error)) error {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || pid <= 0 || os.Getenv("MATCHING_PEER") != "go" {
-		return fmt.Errorf("requires disposable Actions Go peer")
+	rustPeer := os.Getenv("MATCHING_CANCEL_RUST_PEER") == "true"
+	expected := "go"
+	if rustPeer {
+		expected = "rust"
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || pid <= 0 || os.Getenv("MATCHING_PEER") != expected ||
+		(rustPeer && os.Getenv("MATCHING_CANCEL_LOST_REPLY") == "true") {
+		return fmt.Errorf("requires disposable Actions %s peer", expected)
 	}
 	for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
 		var name string
@@ -46,7 +52,11 @@ func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, pee
 		child := root
 		child.service = peer
 		child.queue = &tq.TaskQueue{Name: "/_sys/" + name + "/1"}
-		if err := checkFanout(ctx, root, child, pid, remote); err != nil {
+		if rustPeer {
+			if err := checkRustRecipient(ctx, root, child, pid, remote); err != nil {
+				return fmt.Errorf("%s Rust peer: %w", kind, err)
+			}
+		} else if err := checkFanout(ctx, root, child, pid, remote); err != nil {
 			return fmt.Errorf("%s: %w", kind, err)
 		}
 	}
