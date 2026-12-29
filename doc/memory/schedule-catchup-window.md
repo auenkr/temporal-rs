@@ -41,6 +41,30 @@ days and 0.5s, 9.5s as 10.5s and -0.5s as 365 days less 0.5s. Go replies 10s,
 `active::period` still refuses windows with nanoseconds or below zero, so no
 schedule with one is dispatched by Rust. That guard is unchanged.
 
+## When a buffered start expires
+
+Go's `startWorkflowDeadline` (`chasm/lib/scheduler/invoker_tasks.go`) is the
+actual time plus the larger of the resolved catch-up window and 5 seconds. A
+start is late if the time is strictly after that. A manual start is never late.
+
+Only `ProcessBuffer` checks it, when it readies a start with attempt 0, or with
+attempt -1 under BUFFER_ONE. A late start is dropped before it takes a limited
+action, and `missed_catchup_window` grows only if the schedule could still act
+(not paused, not exhausted). `Execute` never checks it. The Go comment that the
+deadline bounds retries is misleading: a start with attempt 1 or more is
+limited by 10 attempts, not by time.
+
+Go runs the generator and `ProcessBuffer` in one transaction, so an action that
+the generator kept cannot be late there. The deadline matters only for starts
+that wait for an earlier one (the BUFFER policies), and for attempt 0 starts
+that a migration brings.
+
+Rust has no expiry, on purpose. Its generator stores attempt 1 directly, and
+the guards refuse every start that could expire in Go. Do not add a check to
+the dispatch: after an outage Go still runs a ready start whose window has
+passed. Port the rule above to a `ProcessBuffer` before a guard admits BUFFER
+policies or attempt 0 starts.
+
 ## Comparisons
 
 * `evals/chasm/scheduler_invoker_test.go.txt` records 17 raw windows with three
@@ -60,6 +84,17 @@ schedule with one is dispatched by Rust. That guard is unchanged.
   `config/scheduler-catchup.yaml` decides that one boundary is missed during
   the outage. With the built-in default none would be.
 
+* The same file runs Go's `ProcessBuffer` on starts with attempt 0, 1 and 2
+  around each deadline, 2,025 rows. The test in `active.rs` reloads the same
+  start. With attempt 1 it must give its request at any age. With attempt 0
+  Rust must refuse it, and Go must drop it exactly by the rule above.
+  `recordCatchup` also requires that `ProcessBuffer` keeps all that
+  `ProcessTimeRange` just made.
+* `scheduler_once_late`, part of the untraced `scheduler_once`, stops Frontend
+  before a boundary and starts it 12 seconds after it, with a window of 10
+  seconds. The start must be pending meanwhile, run later and not count as
+  missed.
+
 Dispatch `scheduler_*` evals of one commit from separate branches. They share a
 concurrency group per branch, and the later one cancels the earlier one.
 
@@ -76,6 +111,8 @@ does the isolated handler in `reservation/schedule.rs`.
 | 2ef516a7c | [52589093039](https://github.com/auenkr/temporal-rs/actions/runs/52589093039) | 255 described policies and 4,100 generator rows match Go under five pairs of settings |
 | 2ef516a7c | [52589200830](https://github.com/auenkr/temporal-rs/actions/runs/52589200830) | Go and Rust History describe 9.5s as 11.5s and an unset window as 2h, across swaps in both directions; one iteration on PostgreSQL |
 | 2ef516a7c | [52589104057](https://github.com/auenkr/temporal-rs/actions/runs/52589104057) | Configured 12s default: one boundary missed and one recovered after the outage, on Go and on Rust; one iteration on PostgreSQL |
+| a42a0dee6 | [52593527165](https://github.com/auenkr/temporal-rs/actions/runs/52593527165) | 2,025 `ProcessBuffer` rows: Rust keeps each start that Go keeps with attempt 1, and refuses attempt 0 |
+| a42a0dee6 | [52593533888](https://github.com/auenkr/temporal-rs/actions/runs/52593533888) | A start with a 10s window ran 14 to 31 seconds late and was not missed, on Go and in all seven Rust swaps; one iteration each on PostgreSQL |
 
 The update handoff runs also checked formatting, one start after activation and no second
 start after the next boundary, in both directions.
@@ -84,11 +121,15 @@ start after the next boundary, in both directions.
 
 Only the two catch-up fields of `scheduler.tweakables` are ported. Other fields
 have no effect on Rust CHASM. The generator is not compared for stored
-fractional windows, because the guard keeps them out. Go also expires a
-buffered start after the window (`startWorkflowDeadline` in the invoker); Rust
-has no such check. The live configurations are global: selection by namespace
+fractional windows, because the guard keeps them out. The live configurations are global: selection by namespace
 relies on the shared settings code and was not run live, nor was a change of
 the setting while the servers run.
+
+The deadline of BUFFER_ONE starts with attempt -1 and of manual starts was read,
+not compared. Rust refuses a start that Go has already retried (attempt 2 or
+more), so one in backoff is not dispatched after a handover to Rust. Rust
+retries through the transfer queue, without Go's attempt count, backoff fields
+and limit of 10.
 
 The live check calls the scheduler service directly. No V1 workflow with a
 stored fractional, zero or negative window was run or replayed. Also untested:
