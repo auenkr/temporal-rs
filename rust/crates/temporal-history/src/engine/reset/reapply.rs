@@ -105,7 +105,10 @@ impl WorkflowApi {
                         continue;
                     }
                     let attrs = WorkflowExecutionTerminatedEventAttributes::of(&event)?;
-                    if matches!(attrs.identity.as_str(), "history-service" | "history-resetter") {
+                    if matches!(
+                        attrs.identity.as_str(),
+                        "history-service" | "history-resetter"
+                    ) {
                         continue;
                     }
                 }
