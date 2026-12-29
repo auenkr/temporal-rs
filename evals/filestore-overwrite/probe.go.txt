@@ -79,6 +79,9 @@ func TestCursorProbe(t *testing.T) {
 	store := &visibilityArchiver{logger: log.NewNoopLogger(), queryParser: NewQueryParser()}
 	token, err := os.ReadFile(os.Getenv("INPUT"))
 	require.NoError(t, err)
+	if len(token) == 0 {
+		token = nil
+	}
 	size := 2
 	if os.Getenv("SIZE") == "3" {
 		size = 3

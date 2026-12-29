@@ -27,8 +27,7 @@ def compare(tmp):
         Path(env["INPUT"]).write_bytes(token)
         for key in ("IDS", "OUTPUT"):
             Path(env[key]).unlink(missing_ok=True)
-        subprocess.run(commands[reader], env=dict(env, SIZE=str(size)), check=True,
-                       timeout=15, stdout=subprocess.DEVNULL)
+        subprocess.run(commands[reader], env=dict(env, SIZE=str(size)), check=True, timeout=15)
         ids = json.loads(Path(env["IDS"]).read_bytes())
         out = Path(env["OUTPUT"]).read_bytes()
         assert len(ids) <= size and bool(out) == (len(ids) == size)
