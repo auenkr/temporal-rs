@@ -31,14 +31,14 @@ def verify(pages, size, ns, run, successor, expected):
     require(events == expected, "iterator mismatch")
 
 
-def verify_transfer(previous, before, after, proof, identity, target, used):
+def verify_transfer(previous, before, after, proof, identity, target, used, role):
     require(before == previous, "changed processes before handoff")
     require(proof == identity and proof[-1], "wrong cursor at handoff")
-    pid = after["frontend"]["pid"]
-    require(type(pid) is int and pid > 0 and pid not in used, "reused frontend PID")
-    replacement = dict(before["frontend"], impl=target, pid=pid,
+    pid = after[role]["pid"]
+    require(type(pid) is int and pid > 0 and pid not in used, "reused owner PID")
+    replacement = dict(before[role], impl=target, pid=pid,
                        path=os.environ[target.upper() + "_SERVER"])
-    require(after == dict(before, frontend=replacement), "wrong replacement or changed peer")
+    require(after == {**before, role: replacement}, "wrong replacement or changed peer")
 
 
 def event_sequence(events):
@@ -75,16 +75,19 @@ growing = os.getenv("CANARY_OPEN_CURSOR") == "true"
 rust_history = os.getenv("CANARY_RUST_HISTORY") == "true"
 require(not rust_history or growing, "Rust History requires open cursor comparison")
 closed_transfer = os.getenv("CANARY_CURSOR") == "true"
-arms = ("gggg", "frontend") if growing else (("frontend",) if closed_transfer else ("gggg", "rrrr"))
+swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
+require(not swap_history or (growing and not rust_history), "invalid History transfer")
+role = "history" if swap_history else "frontend"
+arms = ("gggg", role) if growing else (("frontend",) if closed_transfer else ("gggg", "rrrr"))
 root = Path(sys.argv[1])
 require(not os.path.samefile(os.environ["GO_SERVER"], os.environ["RUST_SERVER"]), "same binary")
 require({p.name for p in root.iterdir() if p.is_dir()} == set(arms), "arm set")
 ids, namespaces = set(), set()
 for arm in arms:
-    cursor = arm == "frontend"
+    cursor = arm == role
     directory = root / arm
     data = sdk["read"](directory)
-    args = ("grgg" if rust_history else "gggg", "frontend") if cursor else (arm, None)
+    args = ("grgg" if rust_history else "gggg", role) if cursor else (arm, None)
     runs = sdk["validate"](data, *args, long_history=True, growing=growing)
     sdk["controls"](data, *args, long_history=True, growing=growing)
     previous = data["before.json"]
@@ -105,7 +108,7 @@ for arm in arms:
     for size in ((17,) if growing else (3, 17)):
         pages = sdk["load"](directory / "history-pages" / f"{size}.json")
         if growing:
-            if rust_history:
+            if rust_history or swap_history:
                 sequence = event_sequence(expected)
                 boundaries = [len(r["history"]["events"]) for _, r in pages]
                 if arm == "gggg":
@@ -131,27 +134,27 @@ for arm in arms:
                 after = sdk["load"](live / (name + "-after.json"))
                 proof = sdk["load"](live / (name + ".resume"))
                 identity = ["canary-01", run, size, cut, pages[cut][0]["nextPageToken"]]
-                verify_transfer(previous, before, after, proof, identity, target, used)
+                verify_transfer(previous, before, after, proof, identity, target, used, role)
                 for field in ("cursor", "pid", "peer", "impl"):
                     bad, row = copy.deepcopy(after), proof.copy()
                     if field == "cursor":
                         row[-1] = ""
                     elif field == "pid":
-                        bad["frontend"]["pid"] = before["frontend"]["pid"]
+                        bad[role]["pid"] = before[role]["pid"]
                     elif field == "peer":
-                        bad["history"]["pid"] = -1
+                        bad["frontend" if swap_history else "history"]["pid"] = -1
                     else:
-                        bad["frontend"]["impl"] = before["frontend"]["impl"]
+                        bad[role]["impl"] = before[role]["impl"]
                     try:
-                        verify_transfer(previous, before, bad, row, identity, target, used)
+                        verify_transfer(previous, before, bad, row, identity, target, used, role)
                     except ValueError:
                         continue
                     raise ValueError("accepted incorrect " + field)
-                print(size, "page", cut, "frontend", before["frontend"]["pid"], "to",
-                      target, after["frontend"]["pid"], "resumed event",
+                print(size, "page", cut, role, before[role]["pid"], "to",
+                      target, after[role]["pid"], "resumed event",
                       pages[cut][1]["history"]["events"][0]["eventId"])
                 previous = after
-                used.add(after["frontend"]["pid"])
+                used.add(after[role]["pid"])
         for change in ("drop", "duplicate", "reverse", "token", "repeat", "extra", "run", "link", "payload"):
             bad = copy.deepcopy(pages)
             batch = bad[1][1]["history"]["events"]

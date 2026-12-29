@@ -106,11 +106,15 @@ func run() error {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
 	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
-		if (live != "frontend" && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
+		target := "frontend"
+		if os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+			target = "history"
+		}
+		if (live != target && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
 			return fmt.Errorf("unsupported open cursor arm %s", arm)
 		}
 		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
-		if live == "frontend" {
+		if live == target {
 			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
 		}
 	} else if os.Getenv("CANARY_CURSOR") == "true" {

@@ -95,10 +95,17 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
-		// The launcher owns the implementation map passed to cluster.Start.
-		impl[role] = next
-		if err := c.StartService(ctx, role); err != nil {
-			return err
+		if role == "history" && os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+			// Wait for the old History host to leave the ring before reusing its address.
+			if err := c.StartStoppedHistory(ctx, next); err != nil {
+				return err
+			}
+		} else {
+			// The launcher owns the implementation map passed to cluster.Start.
+			impl[role] = next
+			if err := c.StartService(ctx, role); err != nil {
+				return err
+			}
 		}
 		if err := check("live/" + id + "-after"); err != nil {
 			return err
