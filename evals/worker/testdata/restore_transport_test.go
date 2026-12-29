@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+	"github.com/temporalio/ringpop-go/hashring"
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replication "go.temporal.io/api/replication/v1"
@@ -19,15 +22,117 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	admin "go.temporal.io/server/api/adminservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	restore "go.temporal.io/server/service/worker/restorenamespace"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+type restoreRingHost string
+
+func (h restoreRingHost) GetAddress() string          { return string(h) }
+func (h restoreRingHost) Identity() string            { return string(h) }
+func (h restoreRingHost) Label(string) (string, bool) { return "", false }
+
+// Match pinned Go's serviceResolver with default replica points and worker count.
+func restoreOwnerFor(id string, port int) string {
+	ring := hashring.New(farm.Fingerprint32, 100)
+	ring.AddMembers(restoreRingHost("127.0.0.1:7239"), restoreRingHost(fmt.Sprintf("127.0.0.1:%d", port)))
+	return ring.LookupN(id, 1)[0]
+}
+
+// Select addresses where both scoped hosts outrank the replication-only host.
+func transferPorts(t *testing.T, key string) (int, int) {
+	t.Helper()
+	first := 0
+	for port := 9239; port < 9739; port++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		if restoreOwnerFor(key, port) != addr {
+			continue
+		}
+		if first == 0 {
+			first = port
+			continue
+		}
+		r := hashring.New(farm.Fingerprint32, 100)
+		r.AddMembers(restoreRingHost("127.0.0.1:7239"), restoreRingHost(fmt.Sprintf("127.0.0.1:%d", first)), restoreRingHost(addr))
+		owners := r.LookupN(key, 3)
+		require.Equal(t, "127.0.0.1:7239", owners[2])
+		t.Logf("pinned Go control=%s order=%v", key, owners)
+		if owners[0] == addr {
+			return port, first
+		}
+		return first, port
+	}
+	t.Fatal("no eligible Worker pair")
+	return 0, 0
+}
+
+func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner *exec.Cmd, initial, port int, key, id, runID string) (string, int64, time.Time) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	dir := os.Getenv("RESULTS")
+	const token = "evals-restore-target.token"
+	db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
+	must(err)
+	defer db.Close(ctx)
+	const where = " FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)"
+	var schedule int64
+	var hb restore.RefreshHeartbeat
+	var raw []byte
+	require.Eventually(t, func() bool {
+		blocked, err := os.ReadFile(filepath.Join(dir, token))
+		if err != nil || len(blocked) == 0 || db.QueryRow(ctx, "SELECT schedule_id,data"+where, runID).Scan(&schedule, &raw) != nil {
+			return false
+		}
+		var info persistence.ActivityInfo
+		return proto.Unmarshal(raw, &info) == nil && info.Attempt == 1 && info.StartedIdentity == id && info.LastHeartbeatUpdateTime != nil &&
+			converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb) == nil && string(blocked) == string(hb.PageToken)
+	}, 90*time.Second, 250*time.Millisecond)
+	require.False(t, hb.ListingDone)
+	require.False(t, hb.RefreshStartTime.IsZero())
+	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: hb.RefreshStartTime}, hb.RefreshStats)
+	must(os.WriteFile(filepath.Join(dir, "attempt-one.pb"), raw, 0600))
+	t.Logf("owner=%s SQL schedule=%d checkpoint=1/3 token=%d bytes", id, schedule, len(hb.PageToken))
+	nextDir := filepath.Join(dir, "successor")
+	must(os.Mkdir(nextDir, 0700))
+	a.env = append(a.env, fmt.Sprintf("WORKER_GRPC_PORT=%d", port), "WORKER_MEMBERSHIP_PORT=8938", "RESTORE_DIR="+nextDir)
+	next, err := a.launch(ctx, os.Getenv("RUST_SERVER"), "scoped-next", "worker")
+	must(err)
+	a.peers = append(a.peers, next)
+	_, err = verifiedExecutable(next.Process.Pid, "rust")
+	must(err)
+	require.NotEqual(t, owner.Process.Pid, next.Process.Pid)
+	wait := func(label string, localPort int, hosts, allocation int) {
+		want := fmt.Sprintf("TRANSFER control=%s local=127.0.0.1:%d members=%d count=1 allocation=%d", key, localPort, hosts, allocation)
+		require.Eventually(t, func() bool {
+			data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-"+label+".log"))
+			return err == nil && strings.Contains(string(data), want)
+		}, 75*time.Second, 250*time.Millisecond, want)
+		t.Log(want)
+	}
+	wait("next", port, 3, 0)
+	wait("rust", initial, 3, 1)
+	must(owner.Process.Kill())
+	require.Error(t, owner.Wait())
+	wait("next", port, 2, 1)
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(nextDir, token))
+		return err == nil && string(data) == string(hb.PageToken)
+	}, 100*time.Second, 250*time.Millisecond)
+	nextID := fmt.Sprintf("temporal-system@rust-global-%d@evals-restore-control", next.Process.Pid)
+	t.Logf("successor=%s resumed exact token", nextID)
+	must(os.WriteFile(filepath.Join(nextDir, "evals-restore-target.release"), nil, 0600))
+	return nextID, schedule, hb.RefreshStartTime
+}
 
 // Only the scoped restore owner changes. Bootstrap Workers keep namespace replication live.
 func TestRestoreTransport(t *testing.T) {
 	const target = "evals-restore-target"
 	const control = "evals-restore-control"
-	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "RESTORE_CASE": "transport", "EVALS_SCENARIO": "restore_live"} {
+	ring := os.Getenv("RESTORE_CASE") == "ring"
+	require.Contains(t, []string{"transport", "ring"}, os.Getenv("RESTORE_CASE"))
+	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "EVALS_SCENARIO": "restore_live"} {
 		require.Equal(t, want, os.Getenv(key), key)
 	}
 	side := os.Getenv("RESTORE_PATH")
@@ -120,7 +225,36 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
-	if side == "rust" {
+	var ringEvidence string
+	transfer := os.Getenv("RESTORE_TRANSFER") == "true"
+	var selected, successor int
+	var controlID string
+	if ring {
+		require.Equal(t, "rust", side)
+		const previous = "cfc74345-164e-48a2-b5dc-0716377ce845"
+		oldOwner := restoreOwnerFor(previous, 9239)
+		t.Logf("52592925705 control=%s pinned Go owner=%s", previous, oldOwner)
+		ns, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: control})
+		must(err)
+		key := ns.NamespaceInfo.Id
+		controlID = key
+		if transfer {
+			selected, successor = transferPorts(t, key)
+		}
+		for port := 9239; port < 9739; port++ {
+			if selected != 0 && port != selected {
+				continue
+			}
+			address := fmt.Sprintf("127.0.0.1:%d", port)
+			if restoreOwnerFor(key, port) == address {
+				a.env = append(a.env, fmt.Sprintf("WORKER_GRPC_PORT=%d", port))
+				ringEvidence = fmt.Sprintf("RESTORE_RING previous=%s control=%s local=%s count=1 allocation=1", oldOwner, key, address)
+				break
+			}
+		}
+		require.NotEmpty(t, ringEvidence)
+		t.Logf("expected %s", ringEvidence)
+	} else if side == "rust" {
 		// The bootstrap Go host serves replication but never polls the control queue.
 		a.env = append(a.env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
@@ -132,6 +266,9 @@ func TestRestoreTransport(t *testing.T) {
 		host, err := os.Hostname()
 		must(err)
 		identity = "temporal-system@" + host
+		if ring {
+			identity = fmt.Sprintf("temporal-system@rust-global-%d@%s", owner.Process.Pid, control)
+		}
 		_, err = verifiedExecutable(owner.Process.Pid, side)
 		must(err)
 		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
@@ -142,28 +279,56 @@ func TestRestoreTransport(t *testing.T) {
 			t.Logf("scoped poller pid=%d kind=%s identity=%s", owner.Process.Pid, kind, identity)
 		}
 	}
-	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "restore-transport", TaskQueue: "default-worker-tq", WorkflowExecutionTimeout: 90 * time.Second}, restore.WorkflowName, job)
+	if ring {
+		log, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-rust.log"))
+		must(err)
+		require.Contains(t, string(log), ringEvidence)
+		require.Contains(t, string(log), "127.0.0.1:7239")
+		t.Logf("confirmed Rust %s", ringEvidence)
+	}
+	timeout := 90 * time.Second
+	if transfer {
+		require.True(t, ring)
+		timeout = 5 * time.Minute
+	}
+	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "restore-transport", TaskQueue: "default-worker-tq", WorkflowExecutionTimeout: timeout}, restore.WorkflowName, job)
 	must(err)
+	first := identity
+	var schedule int64
+	var start time.Time
+	if transfer {
+		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
+	}
 	var result restore.RefreshStats
 	must(run.Get(ctx, &result))
+	if transfer {
+		require.Equal(t, start, result.RefreshStartTime)
+	}
 	require.False(t, result.RefreshStartTime.IsZero())
 	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 3, RefreshStartTime: result.RefreshStartTime}, result)
 	h := scoped.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var activities []string
 	started, completed := 0, 0
+	var owners []string
 	for h.HasNext() {
 		e, err := h.Next()
 		must(err)
 		require.Nil(t, e.GetWorkflowTaskFailedEventAttributes())
 		if x := e.GetWorkflowTaskCompletedEventAttributes(); x != nil {
-			require.Equal(t, identity, x.Identity)
+			owners = append(owners, x.Identity)
 		}
 		if x := e.GetActivityTaskScheduledEventAttributes(); x != nil {
 			activities = append(activities, x.ActivityType.Name)
 		}
 		if x := e.GetActivityTaskStartedEventAttributes(); x != nil {
 			require.Equal(t, identity, x.Identity)
-			require.Equal(t, int32(1), x.Attempt)
+			if transfer && started == 0 {
+				require.Equal(t, schedule, x.ScheduledEventId)
+				require.Equal(t, int32(2), x.Attempt)
+				require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+			} else {
+				require.Equal(t, int32(1), x.Attempt)
+			}
 			started++
 		}
 		if e.GetActivityTaskCompletedEventAttributes() != nil {
@@ -173,6 +338,7 @@ func TestRestoreTransport(t *testing.T) {
 	require.Equal(t, []string{restore.RefreshExecutionsActivityName, restore.CompleteRestoreActivityName}, activities)
 	require.Equal(t, 2, started)
 	require.Equal(t, 2, completed)
+	require.Equal(t, []string{first, identity, identity}, owners)
 	pending()
 	for _, c := range []*restoreCluster{a, b} {
 		must(awaitRestore(ctx, c.name+" completed", func(ctx context.Context) error {
