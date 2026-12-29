@@ -60,7 +60,7 @@ func Child(ctx workflow.Context, value string) (string, error) {
 	return value + "/child", nil
 }
 
-func Root(ctx workflow.Context, id, previous string, held, long bool) (string, error) {
+func Root(ctx workflow.Context, id, previous string, held, long, growing bool) (string, error) {
 	if previous != "" {
 		return previous + "/continued", nil
 	}
@@ -75,6 +75,15 @@ func Root(ctx workflow.Context, id, previous string, held, long bool) (string, e
 		for range 64 {
 			if err := workflow.Sleep(ctx, 100*time.Millisecond); err != nil {
 				return "", err
+			}
+		}
+	}
+	if growing {
+		for _, name := range []string{"append-1", "append-2", "finish"} {
+			var marker string
+			workflow.GetSignalChannel(ctx, name).Receive(ctx, &marker)
+			if marker != id {
+				return "", errors.New("wrong cursor signal")
 			}
 		}
 	}
@@ -100,7 +109,7 @@ func Root(ctx workflow.Context, id, previous string, held, long bool) (string, e
 	if err := workflow.ExecuteChildWorkflow(child, Child, echoed).Get(ctx, &result); err != nil {
 		return "", err
 	}
-	return "", workflow.NewContinueAsNewError(ctx, Root, id, result, held, long)
+	return "", workflow.NewContinueAsNewError(ctx, Root, id, result, held, long, growing)
 }
 
 func write(dir, name string, value any) error {
@@ -153,6 +162,7 @@ func collect(ctx context.Context, c client.Client, dir, id, run string) (*histor
 
 func round(ctx context.Context, c client.Client, dir, id string) error {
 	long := os.Getenv("CANARY_LONG_HISTORY") == "true" && id == "canary-01"
+	growing := long && os.Getenv("CANARY_OPEN_CURSOR") == "true"
 	timeout := 90 * time.Second
 	if long {
 		timeout = 180 * time.Second
@@ -162,7 +172,7 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: timeout,
 		WorkflowIDReusePolicy: enum.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, Root, id, "", inFlight(id), long)
+	}, Root, id, "", inFlight(id), long, growing)
 	if err != nil {
 		return err
 	}
@@ -186,6 +196,14 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	}
 	if err := c.SignalWorkflow(ctx, id, first, "release", id); err != nil {
 		return err
+	}
+	if growing {
+		if err := historyPages(ctx, c, dir, id, first); err != nil {
+			return err
+		}
+		if err := c.SignalWorkflow(ctx, id, first, "finish", id); err != nil {
+			return err
+		}
 	}
 	if inFlight(id) {
 		select {
@@ -217,7 +235,7 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 		return err
 	}
 	next := h.Events[len(h.Events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
-	if long {
+	if long && !growing {
 		if err := historyPages(ctx, c, dir, id, first); err != nil {
 			return err
 		}

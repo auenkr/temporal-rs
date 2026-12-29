@@ -98,7 +98,15 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
-	if os.Getenv("CANARY_CURSOR") == "true" {
+	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
+		if (live != "frontend" && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
+			return fmt.Errorf("unsupported open cursor arm %s", arm)
+		}
+		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
+		if live == "frontend" {
+			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
+		}
+	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {
 			return fmt.Errorf("cursor transfer requires graceful frontend replacement")
 		}
