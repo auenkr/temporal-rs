@@ -242,7 +242,8 @@ Limits:
 
 - One Matching host on PostgreSQL. Tasks are added and polled directly in Matching.
   Frontend, History and Worker are Go.
-- The crash happens between polls. A crash after History records a start but before the
-  worker gets the reply was not tested. Neither was one during a write or a move.
+- The crash happens between polls. For a crash after History records a start but before
+  the worker gets the reply, see `matching-start-loss.md`. A crash during a write or a
+  move was not tested.
 - Pinned workflow tasks, ramping versions, sticky queues and the fair backlog were
   not run.
