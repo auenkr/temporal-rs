@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [scheduler]
+        kind: [activity, scheduler]
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     services:
@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for frontend in rust; do
+          for frontend in go rust; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
