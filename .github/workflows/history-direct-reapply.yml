@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reset-accepted-crash]
   workflow_dispatch:
     inputs:
+      accepted_crash:
+        type: boolean
+        description: Replace the graceful SDK handoff with SIGKILL after durable acceptance
+        default: false
       sdk_swap:
         type: boolean
         description: Check SDK delivery after replacing History in both directions following admission
@@ -30,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || (inputs.accepted_crash || github.ref_name == 'wip/dec30-6d9c48-reset-accepted-crash')) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -51,9 +55,10 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
-      REAPPLY_SDK_SWAP: ${{ inputs.sdk_swap && 'true' || 'false' }}
-      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap) && 'true' || 'false' }}
-      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap) && 'true' || 'false' }}
+      REAPPLY_ACCEPTED_CRASH: ${{ (inputs.accepted_crash || github.ref_name == 'wip/dec30-6d9c48-reset-accepted-crash') && 'true' || 'false' }}
+      REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || (inputs.accepted_crash || github.ref_name == 'wip/dec30-6d9c48-reset-accepted-crash')) && 'true' || 'false' }}
+      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || (inputs.accepted_crash || github.ref_name == 'wip/dec30-6d9c48-reset-accepted-crash')) && 'true' || 'false' }}
+      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || (inputs.accepted_crash || github.ref_name == 'wip/dec30-6d9c48-reset-accepted-crash')) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
@@ -97,6 +102,13 @@ jobs:
             expected=18
             test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
+          fi
+          if [[ "$REAPPLY_ACCEPTED_CRASH" == true ]]; then
+            expected=$((expected+2))
+            test "$(grep -c '^reset SIGKILL source=GO_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset SIGKILL source=RUST_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset accepted SQL ' "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c '^reset completion SQL .* event=14 batch=13$' "$RESULTS/reapply.trace")" = 4
           fi
           owners=2
           if [[ "$REAPPLY_SDK_SWAP" == true ]]; then

@@ -56,14 +56,18 @@ func verifyResetDelivery(ctx context.Context, active *restoreCluster, db *worker
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, response); err != nil {
 		return fmt.Errorf("complete reset task: %w", err)
 	}
-	return checkResetOutcome(ctx, active, db, start, run, req, outcome, duplicate)
+	return checkResetOutcome(ctx, active, db, start, run, req, outcome, duplicate, false)
 }
 
-func checkResetOutcome(ctx context.Context, active *restoreCluster, db *workerCluster, start *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, req *update.Request, outcome *update.Outcome, duplicate func(int64) error) error {
+func checkResetOutcome(ctx context.Context, active *restoreCluster, db *workerCluster, start *wf.StartWorkflowExecutionRequest, run *common.WorkflowExecution, req *update.Request, outcome *update.Outcome, duplicate func(int64) error, crash bool) error {
+	event, batch := int64(10), int64(8)
+	if crash {
+		event, batch = 14, 13
+	}
 	id, reset := req.Meta.UpdateId, run.RunId
 	check := func() (*history.History, int64, error) {
 		h, err := fullLocalHistory(ctx, active.workflow, start.Namespace, run)
-		if err != nil || len(h.GetEvents()) != 10 || h.Events[7].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 7 {
+		if err != nil || int64(len(h.GetEvents())) != event || h.Events[7].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 7 {
 			return nil, 0, fmt.Errorf("worker completion history %v: %v", h, err)
 		}
 		for i, e := range h.Events {
@@ -72,14 +76,20 @@ func checkResetOutcome(ctx context.Context, active *restoreCluster, db *workerCl
 			}
 		}
 		a := h.Events[8].GetWorkflowExecutionUpdateAcceptedEventAttributes()
-		c := h.Events[9].GetWorkflowExecutionUpdateCompletedEventAttributes()
+		if crash {
+			signal := h.Events[9].GetWorkflowExecutionSignaledEventAttributes()
+			if signal.GetSignalName() != "release" || !proto.Equal(signal.GetInput(), req.Input.Args) || h.Events[10].GetWorkflowTaskScheduledEventAttributes() == nil || h.Events[11].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 11 || h.Events[12].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 12 {
+				return nil, 0, fmt.Errorf("invalid release history %v", h.Events[9:])
+			}
+		}
+		c := h.Events[event-1].GetWorkflowExecutionUpdateCompletedEventAttributes()
 		if a.GetProtocolInstanceId() != id || a.GetAcceptedRequest() != nil || a.GetAcceptedRequestMessageId() != id+"/request" || a.GetAcceptedRequestSequencingEventId() != 5 || c.GetAcceptedEventId() != 9 || c.GetMeta().GetUpdateId() != id || !proto.Equal(c.GetOutcome(), outcome) {
 			return nil, 0, fmt.Errorf("reset update acceptance=%v completion=%v", a, c)
 		}
 		key := uuid.MustParse(reset)
 		row, err := db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,encode(e.data,'hex')
 FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
-WHERE e.run_id=decode('%x','hex') AND e.next_event_id=11 AND c.status=1`, key[:]))
+WHERE e.run_id=decode('%x','hex') AND e.next_event_id=%d AND c.status=1`, key[:], event+1))
 		if err != nil {
 			return nil, 0, err
 		}
@@ -94,10 +104,10 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=11 AND c.status=1`, key[:]
 			return nil, 0, fmt.Errorf("invalid reset execution data")
 		}
 		ptr := info.UpdateInfos[id].GetCompletion()
-		if len(info.UpdateInfos) != 1 || info.UpdateCount != 1 || ptr.GetEventId() != 10 || ptr.GetEventBatchId() != 8 || info.WorkflowTaskScheduledEventId != 0 {
+		if len(info.UpdateInfos) != 1 || info.UpdateCount != 1 || ptr.GetEventId() != event || ptr.GetEventBatchId() != batch || info.WorkflowTaskScheduledEventId != 0 {
 			return nil, 0, fmt.Errorf("reset SQL updates=%v count=%d pending=%d", info.UpdateInfos, info.UpdateCount, info.WorkflowTaskScheduledEventId)
 		}
-		fmt.Printf("reset completion SQL run=%s version=%d event=10 batch=8\n", reset, version)
+		fmt.Printf("reset completion SQL run=%s version=%d event=%d batch=%d\n", reset, version, event, batch)
 		return h, version, nil
 	}
 	before, version, err := check()

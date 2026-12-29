@@ -134,10 +134,12 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 		return err
 	}
 	if swap != nil {
-		if err := swap.replace(ctx, active, db, start, reset, version); err != nil {
-			return err
+		if !swap.crash {
+			if err := swap.replace(ctx, active, db, start, reset, version); err != nil {
+				return err
+			}
 		}
-		if err := verifyResetSDK(ctx, active, db, start, reset, b, func(n int64) error {
+		if err := swap.verifyResetSDK(ctx, active, db, start, reset, b, func(n int64) error {
 			return send(start.WorkflowId, codes.OK, accept(n, "accepted", b))
 		}); err != nil {
 			return err
