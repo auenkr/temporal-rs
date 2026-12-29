@@ -1,7 +1,5 @@
 name: Temporal SDK in-flight append recovery
 on:
-  push:
-    branches: [wip/dec29-sdk-append-reverse]
   workflow_dispatch:
     inputs:
       reverse:
@@ -23,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_REVERSE_APPEND: ${{ (github.event_name == 'push' || inputs.reverse) && 'true' || 'false' }}
+      CANARY_REVERSE_APPEND: ${{ inputs.reverse && 'true' || 'false' }}
       CANARY_APPEND_FAULT: 'true'
       CANARY_CURSOR_CRASH: 'true'
       CANARY_SWAP_HISTORY: 'true'
