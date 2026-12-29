@@ -435,10 +435,11 @@ impl Service for History {
         if let Err(error) = self.monitor.evict_self().await {
             tracing::warn!(%error, "history membership eviction failed");
         }
+        // Wake shard-bound long polls before waiting for gRPC to drain.
+        self.controller.stop().await;
     }
 
     async fn stop(&self) {
-        self.controller.stop().await;
         self.schedulers.stop().await;
         self.visibility.close().await;
     }

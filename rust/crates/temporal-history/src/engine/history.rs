@@ -291,20 +291,6 @@ impl WorkflowApi {
                 // Keep the original branch reference across notifier wakeups.
                 item = Some(version_history::last_item(current)?);
             }
-            if req.expected_next_event_id >= state.next_event_id()
-                && execution.status()
-                    == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
-            {
-                let end = *deadline.get_or_insert_with(|| {
-                    self.history_poll_deadline(state.namespace().name(), caller_deadline)
-                });
-                if tokio::time::Instant::now() < end {
-                    let mut watch = self.cache.notifier.watch(key.clone());
-                    lease.release()?;
-                    let _ = tokio::time::timeout_at(end, watch.next()).await;
-                    continue;
-                }
-            }
             let transient = state
                 .pending_workflow_task()
                 .filter(|task| {
@@ -313,8 +299,8 @@ impl WorkflowApi {
                 .map(|task| state.transient_workflow_task_info(&task, ""));
             let response = api::GetMutableStateResponse {
                 execution: Some(WorkflowExecution {
-                    workflow_id: key.workflow_id,
-                    run_id: key.run_id,
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: key.run_id.clone(),
                 }),
                 workflow_type: Some(WorkflowType {
                     name: info.workflow_type_name.clone(),
@@ -349,6 +335,24 @@ impl WorkflowApi {
                 nexus_serialization_context: info.propagated_nexus_serialization_context.clone(),
                 session_state: info.session_state,
             };
+            if req.expected_next_event_id >= state.next_event_id()
+                && execution.status()
+                    == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
+            {
+                let end = *deadline.get_or_insert_with(|| {
+                    self.history_poll_deadline(state.namespace().name(), caller_deadline)
+                });
+                if tokio::time::Instant::now() < end {
+                    let mut watch = self.cache.notifier.watch(key.clone());
+                    lease.release()?;
+                    // Like Go, return the last validated snapshot without reopening a closing shard.
+                    tokio::select! {
+                        biased;
+                        () = shard.wait_for_shutdown() => return Ok(response),
+                        _ = tokio::time::timeout_at(end, watch.next()) => continue,
+                    }
+                }
+            }
             lease.release()?;
             return Ok(response);
         }
