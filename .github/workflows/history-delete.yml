@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      rust_callback_sender:
+        type: boolean
+        default: false
       automatic_callback:
         type: boolean
         default: false
@@ -84,6 +87,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      NEXUS_RUST_SENDER: ${{ inputs.rust_callback_sender && 'true' || 'false' }}
       NEXUS_AUTOMATIC: ${{ inputs.automatic_callback && 'true' || 'false' }}
       NEXUS_STOPPED_CALLBACK: ${{ inputs.stopped_callback && 'true' || 'false' }}
       NEXUS_CONTINUOUS_TLS: ${{ inputs.continuous_tls && 'true' || 'false' }}
@@ -312,8 +316,10 @@ jobs:
           if [[ $NEXUS_AUTOMATIC == true ]]; then
             test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             dir="$RUNNER_TEMP/nexus-history-tls"
-            python3 ../evals/nexus/observe-sender.py "$dir"
-            go build -overlay "$dir/sender.json" -o "$dir/sender" ./cmd/server
+            if [[ $NEXUS_RUST_SENDER != true ]]; then
+              python3 ../evals/nexus/observe-sender.py "$dir"
+              go build -overlay "$dir/sender.json" -o "$dir/sender" ./cmd/server
+            fi
           fi
       - name: Check pinned Go heartbeat capture assertions without the Matching overlay
         if: inputs.scenario == 'history_heartbeat_dispatch'
@@ -343,6 +349,10 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
+      - name: Instrument only the independent Rust callback sender
+        if: inputs.rust_callback_sender
+        working-directory: rust
+        run: bash ../evals/nexus/build-rust-sender.sh
       - name: Check Nexus client serialization and response handling
         if: inputs.scenario == 'nexus_external'
         working-directory: rust

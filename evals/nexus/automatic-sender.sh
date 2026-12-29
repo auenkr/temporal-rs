@@ -16,6 +16,10 @@ cleanup_nexus_sender() {
     kill "$sender_pid" 2>/dev/null || true
     wait "$sender_pid" || true
   fi
+  if [[ -n ${companion_pid:-} ]]; then
+    kill "$companion_pid" 2>/dev/null || true
+    wait "$companion_pid" || true
+  fi
   docker rm -f "$sender_db" >/dev/null
 }
 trap cleanup_nexus_sender EXIT
@@ -33,10 +37,24 @@ callback.retryPolicy.maxInterval:
   - value: 15s
 YAML
 : > "$dir/responses"
-env -i PATH="$PATH" HOME="$HOME" DB=postgres12 POSTGRES_SEEDS=127.0.0.1 DB_PORT=15432 \
-  POSTGRES_USER="$SQL_USER" POSTGRES_PWD="$SQL_PASSWORD" NUM_HISTORY_SHARDS=4 \
-  DBNAME="${DBNAME}_sender" VISIBILITY_DBNAME="${VISIBILITY_DBNAME}_sender" \
-  BIND_ON_IP=127.0.0.2 TEMPORAL_BROADCAST_ADDRESS=127.0.0.2 \
-  DYNAMIC_CONFIG_FILE_PATH="$dir/sender.yaml" SSL_CERT_FILE="$dir/roots.pem" \
-  RESPONSE_FILE="$dir/responses" "$dir/sender" --allow-no-auth start > "$dir/sender.log" 2>&1 &
+sender_env=(env -i PATH="$PATH" HOME="$HOME" DB=postgres12 POSTGRES_SEEDS=127.0.0.1 DB_PORT=15432
+  POSTGRES_USER="$SQL_USER" POSTGRES_PWD="$SQL_PASSWORD" NUM_HISTORY_SHARDS=4
+  DBNAME="${DBNAME}_sender" VISIBILITY_DBNAME="${VISIBILITY_DBNAME}_sender"
+  BIND_ON_IP=127.0.0.2 TEMPORAL_BROADCAST_ADDRESS=127.0.0.2
+  DYNAMIC_CONFIG_FILE_PATH="$dir/sender.yaml" SSL_CERT_FILE="$dir/roots.pem")
+roles=()
+if [[ ${NEXUS_RUST_SENDER:-false} == true ]]; then
+  "${sender_env[@]}" "$GO_SERVER" --allow-no-auth start --service matching --service frontend --service worker > "$dir/companion.log" 2>&1 &
+  companion_pid=$!
+  timeout 60 bash -c 'until (echo >/dev/tcp/127.0.0.2/7235) 2>/dev/null; do sleep 1; done'
+  roles=(--service history)
+fi
+"${sender_env[@]}" RESPONSE_FILE="$dir/responses" "$dir/sender" --allow-no-auth start "${roles[@]}" > "$dir/sender.log" 2>&1 &
 sender_pid=$!
+if [[ ${NEXUS_RUST_SENDER:-false} == true ]]; then
+  timeout 60 bash -c 'until (echo >/dev/tcp/127.0.0.2/7234) 2>/dev/null; do sleep 1; done'
+  test "/proc/$sender_pid/exe" -ef "$dir/sender"
+  test "/proc/$companion_pid/exe" -ef "$GO_SERVER"
+  ss -lntp | grep -F '127.0.0.2:7234 ' | grep -F "pid=$sender_pid,"
+  echo "Native sender History=rust pid=$sender_pid companion=go pid=$companion_pid"
+fi
