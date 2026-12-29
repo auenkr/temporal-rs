@@ -239,50 +239,7 @@ func testWorkerLease(t *testing.T, frontend, matching string, public bool) {
 		}
 		t.Logf("heartbeat owner=%s peer=%s", owner, target.Addr)
 	}
-	type lease struct {
-		run string
-		due time.Time
-	}
-	read := func(key string) lease {
-		t.Helper()
-		query := fmt.Sprintf(`SELECT encode(c.run_id,'hex'), encode(n.metadata,'hex'), encode(n.data,'hex'), c.state, c.status
-FROM current_chasm_executions c JOIN chasm_node_maps n USING (shard_id,namespace_id,run_id)
-WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetype_id=%d AND n.workflow_id=c.business_id`, uuid.MustParse(id), key, farm.Fingerprint32([]byte("worker.group")))
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-h", "127.0.0.1", "-U", "temporal", "-d", "temporal_lease", "-c", query)
-		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-		raw, err := cmd.Output()
-		must(err)
-		fields := strings.Split(strings.TrimSpace(string(raw)), "|")
-		if len(fields) != 5 {
-			t.Fatalf("expected one worker root, got %q", raw)
-		}
-		var meta pb.ChasmNodeMetadata
-		var group worker.WorkerGroupState
-		for i, msg := range []proto.Message{&meta, &group} {
-			data, err := hex.DecodeString(fields[i+1])
-			must(err)
-			must(proto.Unmarshal(data, msg))
-		}
-		a := meta.GetComponentAttributes()
-		if a.GetTypeId() != farm.Fingerprint32([]byte("worker.group")) {
-			t.Fatal("wrong archetype")
-		}
-		state := lease{run: fields[0]}
-		switch group.Status {
-		case worker.WORKER_GROUP_STATUS_ACTIVE:
-			if len(a.PureTasks) != 1 || a.PureTasks[0].TypeId != farm.Fingerprint32([]byte("worker.expiry")) || fields[3] != "2" || fields[4] != "1" {
-				t.Fatalf("invalid active group %v %v", fields[3:], a)
-			}
-			state.due = a.PureTasks[0].ScheduledTime.AsTime()
-		case worker.WORKER_GROUP_STATUS_INACTIVE:
-			if len(a.PureTasks) != 0 || fields[3] != "3" || fields[4] != "2" {
-				t.Fatalf("invalid inactive group %v %v", fields[3:], a)
-			}
-		default:
-			t.Fatal(group.Status)
-		}
-		return state
-	}
+	read := func(key string) lease { return readLease(t, ctx, id, key) }
 	if automatic {
 		desc, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
 		must(err)
@@ -328,6 +285,52 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 					t.Fatalf("unexpected heartbeat recurrence %v", gap)
 				}
 				verify(first)
+				stopping := time.Now()
+				must(c.StopService("worker"))
+				stopped := time.Now()
+				checkPeers := func() {
+					t.Helper()
+					pids := c.PIDs()
+					if len(pids) != 3 || pids["worker"] != 0 {
+						t.Fatalf("unexpected services after stop %v", pids)
+					}
+					for service, pid := range pids {
+						if initial[service] != pid {
+							t.Fatalf("%s changed during Worker shutdown", service)
+						}
+					}
+				}
+				checkPeers()
+				final, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: hb.WorkerInstanceKey})
+				must(err)
+				last := final.GetWorkerInfo().GetWorkerHeartbeat()
+				at := last.GetHeartbeatTime().AsTime()
+				persisted := read(group)
+				t.Logf("shutdown status=%s stop=%v final delta=%v unchanged lease=%t", last.GetStatus(), stopped.Sub(stopping), at.Sub(stopping), persisted == state)
+				if last.GetStatus() != enums.WORKER_STATUS_SHUTTING_DOWN || at.Before(stopping) || at.After(stopped) ||
+					last.GetWorkerInstanceKey() != hb.WorkerInstanceKey || last.GetWorkerIdentity() != want || last.GetTaskQueue() != hb.TaskQueue ||
+					last.GetHostInfo().GetProcessId() != hb.HostInfo.ProcessId || last.GetHostInfo().GetWorkerGroupingKey() != group || !proto.Equal(last.GetStartTime(), hb.GetStartTime()) {
+					t.Fatal("missing or mismatched final Worker heartbeat")
+				}
+				if persisted != state || !stopped.Before(state.due) {
+					t.Fatal("shutdown changed the active durable lease")
+				}
+				time.Sleep(time.Until(state.due))
+				for {
+					current := read(group)
+					if current.run != state.run || time.Now().After(state.due.Add(30*time.Second)) {
+						t.Fatal("lease did not expire in place after shutdown")
+					}
+					if current.due.IsZero() {
+						break
+					}
+					if current != state {
+						t.Fatal("lease was renewed after shutdown")
+					}
+					time.Sleep(300 * time.Millisecond)
+				}
+				checkPeers()
+				t.Logf("shutdown expired in place run=%s", state.run)
 				return
 			}
 			time.Sleep(time.Second)
@@ -386,4 +389,56 @@ WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetyp
 	}
 	t.Logf("expired=%s new=%s", renewed.run, reused.run)
 	verify(second)
+}
+
+type lease struct {
+	run string
+	due time.Time
+}
+
+func readLease(t *testing.T, ctx context.Context, id, key string) lease {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := fmt.Sprintf(`SELECT encode(c.run_id,'hex'), encode(n.metadata,'hex'), encode(n.data,'hex'), c.state, c.status
+FROM current_chasm_executions c JOIN chasm_node_maps n USING (shard_id,namespace_id,run_id)
+WHERE c.namespace_id=uuid_send('%s'::uuid) AND c.business_id='%s' AND c.archetype_id=%d AND n.workflow_id=c.business_id`, uuid.MustParse(id), key, farm.Fingerprint32([]byte("worker.group")))
+	cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-h", "127.0.0.1", "-U", "temporal", "-d", "temporal_lease", "-c", query)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	raw, err := cmd.Output()
+	must(err)
+	fields := strings.Split(strings.TrimSpace(string(raw)), "|")
+	if len(fields) != 5 {
+		t.Fatalf("expected one worker root, got %q", raw)
+	}
+	var meta pb.ChasmNodeMetadata
+	var group worker.WorkerGroupState
+	for i, msg := range []proto.Message{&meta, &group} {
+		data, err := hex.DecodeString(fields[i+1])
+		must(err)
+		must(proto.Unmarshal(data, msg))
+	}
+	a := meta.GetComponentAttributes()
+	if a.GetTypeId() != farm.Fingerprint32([]byte("worker.group")) {
+		t.Fatal("wrong archetype")
+	}
+	state := lease{run: fields[0]}
+	switch group.Status {
+	case worker.WORKER_GROUP_STATUS_ACTIVE:
+		if len(a.PureTasks) != 1 || a.PureTasks[0].TypeId != farm.Fingerprint32([]byte("worker.expiry")) || fields[3] != "2" || fields[4] != "1" {
+			t.Fatalf("invalid active group %v %v", fields[3:], a)
+		}
+		state.due = a.PureTasks[0].ScheduledTime.AsTime()
+	case worker.WORKER_GROUP_STATUS_INACTIVE:
+		if len(a.PureTasks) != 0 || fields[3] != "3" || fields[4] != "2" {
+			t.Fatalf("invalid inactive group %v %v", fields[3:], a)
+		}
+	default:
+		t.Fatal(group.Status)
+	}
+	return state
 }
