@@ -88,6 +88,26 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Set distinct outbound Nexus budgets on disposable namespaces
+        if: inputs.scenario == 'nexus_deadlines'
+        run: |
+          test "$DYNAMIC_CONFIG" = config/matrix.yaml
+          cat >> evals/config/matrix.yaml <<'EOF'
+
+          nexusoperation.callback.endpoint.template:
+            - value: "http://127.0.0.1:7243/namespaces/{{.NamespaceName}}/nexus/callback"
+          system.forceNexusEndpointRefreshOnRead:
+            - value: true
+          nexusoperation.request.stateAccessBuffer:
+            - value: 10s
+              constraints:
+                namespace: evals-deadline-short
+            - value: 7s
+          nexusoperation.retryPolicy:
+            - value:
+                InitialInterval: 30s
+                MaxInterval: 30s
+          EOF
       - name: Send callbacks through the disposable Go Frontend
         if: inputs.scenario == 'nexus_inbound'
         run: |
@@ -344,6 +364,21 @@ jobs:
                 done ;;
             esac
           done
+      - name: Require matching Nexus deadline outcomes and persisted transitions
+        if: inputs.scenario == 'nexus_deadlines'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for side in go rust; do
+            for name in buffer operation short-task both-short stall; do
+              test "$(grep -Fxc "Nexus deadline $name verified" results/$side.trace)" = 1
+            done
+            sed -nE 's/^Nexus budgets ([a-z-]+) requests=.* (version=[0-9]+ transition=[0-9]+)$/\1 \2/p' results/$side.trace > results/$side.deadline
+            test "$(wc -l < results/$side.deadline)" = 5
+          done
+          diff -u results/go.deadline results/rust.deadline
+          cd rust
+          cargo test --locked -p temporal-server --lib chasm_deadline_precedence | tee ../results/precedence.trace
+          grep -F 'chasm_deadline_precedence ... ok' ../results/precedence.trace
       - name: Verify inbound Nexus callbacks across History replacement
         if: inputs.scenario == 'nexus_inbound'
         run: |

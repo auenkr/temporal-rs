@@ -808,6 +808,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "nexus_operation_close" {
 		selected = []scenarios.Scenario{scenarios.NexusOperationClose(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_deadlines" {
+		selected = []scenarios.Scenario{scenarios.NexusDeadlines()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_inbound" {
 		selected = []scenarios.Scenario{scenarios.NexusInbound(impl["history"])}
 	}
