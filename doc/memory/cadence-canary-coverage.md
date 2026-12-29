@@ -1,6 +1,6 @@
 # Temporal manual canaries against the Cadence case list
 
-**2026-12-29.** The 32 manual workflows cover all 15 reference
+**2026-12-29.** The 33 manual workflows cover all 15 reference
 families to some degree. Eleven have equivalent observable checks and four
 have partial coverage. Batch accounting after Worker loss remains failed.
 
@@ -16,8 +16,8 @@ open that implementation. Its checker needs at least one completion per
 enabled type, permits continued predecessors and rejects other required
 closes. Expected cancellation or termination of nested targets is separate.
 
-The Temporal snapshot is [54cd99bf4](https://github.com/auenkr/temporal-rs/tree/54cd99bf4902f5945819230b099273ade2a0e18c/evals/cmd/sdk-canary)
-with [32 manual workflows](sdk-canary-runbook.md), Go server
+The Temporal snapshot is [02466d9b7](https://github.com/auenkr/temporal-rs/tree/02466d9b71bfaf564520237ccf94e68b6403085b/evals/cmd/sdk-canary)
+with [33 manual workflows](sdk-canary-runbook.md), Go server
 `6f1263af4e13f70502187053004d4680d582e043`, Go SDK v1.51.0 and disposable
 PostgreSQL. The [root](../../evals/cmd/sdk-canary/main.go) combines
 several behaviors. The [checker](../../evals/scripts/check-sdk-canary.py)
@@ -34,6 +34,7 @@ The [expanded launcher check](https://github.com/auenkr/temporal-rs/actions/runs
 verified 25 manual triggers, 14 archives and 16 offline SDK replays.
 The [consolidated launcher check](https://github.com/auenkr/temporal-rs/actions/runs/52529460368/job/162518857838)
 verified 30 manual triggers, 22 artifacts and 54 offline SDK replays.
+The [latest combined check](https://github.com/auenkr/temporal-rs/actions/runs/52541403226/job/162559877594) verified 33 manual triggers, 29 retained artifacts and 88 SDK histories without starting services.
 See [integration details](sdk-canary-manual-candidate.md#consolidated-public-sdk-coverage-on-91ec31a0e).
 
 **Equivalent** means the main observable behavior was checked with the
@@ -80,6 +81,12 @@ identify artifacts and checks beyond the seven-day retention window.
 | Evidence | Tested SHA | Record |
 |---|---|---|
 | [Activity window](https://github.com/auenkr/temporal-rs/actions/runs/52530420321/job/162522130257) | `5e8434654` | [Two cursor traversals and SQL](sdk-activity-window.md) |
+| [Graceful window](https://github.com/auenkr/temporal-rs/actions/runs/52532273593/job/162528515829) | `247fb481f` | [25 held callbacks](sdk-activity-window.md) |
+| [Abrupt window](https://github.com/auenkr/temporal-rs/actions/runs/52534517891/job/162536219923) | `e70b29b75` | [SIGKILL baseline](sdk-activity-window.md) |
+| [Offline completions](https://github.com/auenkr/temporal-rs/actions/runs/52536479368/job/162542938005) | `bb040719d` | [Completion submissions](sdk-activity-window.md) |
+| [Lost reply](https://github.com/auenkr/temporal-rs/actions/runs/52539114751/job/162551983937) | `c5a4421f2` | [Automatic SDK retry](sdk-activity-window.md) |
+| [Above threshold](https://github.com/auenkr/temporal-rs/actions/runs/52530823545/job/162523542767) | `9e3e6c34e` | [Go system Worker](sdk-parent-close-threshold.md) |
+| [Before publication](https://github.com/auenkr/temporal-rs/actions/runs/52528105273/job/162514250108) | `8fd2f1115` | [History replacement](sdk-history-prearchive.md) |
 | [Pending timers](https://github.com/auenkr/temporal-rs/actions/runs/52522949283/job/162496729064) | `215ff150a` | [Two timer IDs and deadlines](sdk-timer-handoff.md) |
 | [Offline expiry producer](https://github.com/auenkr/temporal-rs/actions/runs/52526727130/job/162509584641) | `2e789161c` | Failed final comparison. [Corrected retained check](https://github.com/auenkr/temporal-rs/actions/runs/52528696732/job/162516253492) passed both recovery paths. |
 | [Signal replacement](https://github.com/auenkr/temporal-rs/actions/runs/52521403882/job/162491485731) | `3691168ab` | [Parent and child checkpoints](sdk-signal-history.md) |
@@ -130,9 +137,7 @@ The batch still reported 10 while histories and SQL confirmed 11.
 3. **Exercise activity failure paths.** Combine failure and heartbeat timeout retries in one
    workflow and restore heartbeat progress
    on retry. Check typed errors, paginated replay and each result.
-4. **Extend parent close.** Exercise automatic enforcement above the
-   processor threshold with both system Worker implementations. Check the
-   resulting child outcomes and preserve the abandoned control.
+4. **Extend parent close.** The [eleven-child case](sdk-parent-close-threshold.md) verifies automatic dispatch with a Go system Worker. Prove automatic consumption by the Rust system Worker without copying the signal to another namespace.
 5. **Extend advanced coverage.** Check custom time filters and large
    multi-page archived histories. Validate provider-specific behavior
    separately before extending the local filestore claim.
