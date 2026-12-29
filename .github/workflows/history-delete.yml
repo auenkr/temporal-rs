@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      stopped_callback:
+        type: boolean
+        default: false
       continuous_tls:
         type: boolean
         default: false
@@ -78,6 +81,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      NEXUS_STOPPED_CALLBACK: ${{ inputs.stopped_callback && 'true' || 'false' }}
       NEXUS_CONTINUOUS_TLS: ${{ inputs.continuous_tls && 'true' || 'false' }}
       NEXUS_NATIVE_HTTPS: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.native_https && 'true' || 'false' }}
       FRONTEND_IMPL: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.rust_inbound_frontend && 'rust' || 'go' }}
@@ -447,6 +451,10 @@ jobs:
             if [[ $NEXUS_CONTINUOUS_TLS == true ]]; then
               pid=$(jq -er '.services.frontend.pid' "${trace%.trace}.json")
               test "$(grep -Fxc "Continuous HTTPS ${pair%:*}->${pair#*:} pid=$pid held=before,stopped,after fresh=3 leaf=stable" "$trace")" = 1
+            fi
+            if [[ $NEXUS_STOPPED_CALLBACK == true ]]; then
+              test "$(grep -Fxc "Recovered callback ${pair%:*}->${pair#*:} retry=200 duplicate=400 db=3->4 transition=2->3 cold=equal" "$trace")" = 1
+              test "$(grep -Ec "^Stopped callback ${pair%:*}->${pair#*:} http=5[0-9]{2} retryable=(absent|true) sql=unchanged$" "$trace")" = 1
             fi
             for phase in original successor; do
               for state in succeeded failed canceled; do
