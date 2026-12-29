@@ -1,7 +1,5 @@
 name: Restore refresh and completion against pinned Go
 on:
-  push:
-    branches: [wip/dec30-check-restore-remote-metrics]
   workflow_dispatch:
 permissions:
   contents: read
