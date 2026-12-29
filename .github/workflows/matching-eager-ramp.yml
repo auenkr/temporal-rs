@@ -1,9 +1,6 @@
 name: Matching eager deployment ramp
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-eager-ramp]
-    paths: [.github/workflows/matching-eager-ramp.yml]
 permissions:
   contents: read
 jobs:

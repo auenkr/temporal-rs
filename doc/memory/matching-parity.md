@@ -89,6 +89,37 @@ independently when first reached. The version was outside current and
 ramping deployments. Shared default backlog during ramping, actual History
 activity execution and the pre-fix live behavior remain untested.
 
+### Eager dispatch during deployment ramping
+
+[Actions 52544404143](https://github.com/auenkr/temporal-rs/actions/runs/52544404143/job/162570239455)
+passed all 18 cases at `2975a58ab`. The [manual comparison](../../.github/workflows/matching-eager-ramp.yml)
+uses unmodified pinned Go and Rust Matching in separate PostgreSQL fixtures
+with Go peers. [Artifact 18153908198](https://github.com/auenkr/temporal-rs/actions/runs/52544404143/artifacts/18153908198)
+retains logs, binary hashes and queue IDs for seven days.
+
+Each fresh queue received a routing config and both version records via
+SyncDeploymentUserData. The test checked revision and protobuf readback,
+then enqueued a priority-3 activity on the default or specified pinned
+queue. After six seconds against the five-second threshold, one batch
+requested default, current, ramping and unrelated grants at priority 3
+with counts 1/1/1/4, then one ramping grant at priority 1.
+
+| Backlog | Ramp | Both implementations in request order |
+|---|---|---|
+| Default | 0% | 0/0/1/2/1 |
+| Default | 50%, 100% | 0/0/0/3/1 |
+| Current | 0%, 50%, 100% | 1/0/1/1/1 |
+| Ramping | 0%, 50%, 100% | 1/1/0/1/1 |
+
+Current always checked default backlog, even at 100% ramp. Ramping
+checked default only at positive percentages. Pinned backlog blocked
+only the matching version at equal priority. The final high-priority
+item always won capacity. All versions shared four initial tokens at
+three dispatches per second. Every repeat returned five zeros before
+one third of a second elapsed. No runtime change was needed. This tests
+grant eligibility at fixed revisions. Mid-batch routing changes,
+workflow hashing and activity execution through History remain separate.
+
 ## Runtime evidence
 
 Main CI 51923683157, artifact 17905079949, records `baseline.json` and `rust_matching.json`. Both passed 22 scenarios. Matching PID 10163 used temporal-server-go in the baseline. Candidate PID 16628 used rust/target/release/temporal-server alongside Go Frontend 16645, History 16644 and Worker 16646. Fresh databases isolate each run. Neither the mixed swaps nor the opt-in Rust Worker count here.
