@@ -223,7 +223,15 @@ async fn inspection_pool_drains_or_cancels_without_advancing_the_checkpoint() {
     }
 }
 
+#[derive(PartialEq)]
+enum Trial {
+    Normal,
+    TransientSender,
+    HealthyReceiver,
+}
+
 struct Paged {
+    trial: Trial,
     reads: Mutex<Vec<Vec<u8>>>,
     inspected: Mutex<Vec<usize>>,
     release: tokio::sync::Semaphore,
@@ -249,8 +257,12 @@ impl history::Branches for Paged {
             _ => panic!("bad cursor"),
         };
         self.reads.lock().unwrap().push(token);
+        if start == 200 && self.trial == Trial::TransientSender {
+            return std::future::pending().await;
+        }
+        let end = if self.trial == Trial::Normal { 200 } else { 201 };
         Ok(GetAllHistoryTreeBranchesResponse {
-            branches: (start..(start + 100).min(200))
+            branches: (start..(start + 100).min(end))
                 .map(|i| HistoryBranchDetail {
                     info: format!("ns:row-{i}:run"),
                     fork_time: Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(72))),
@@ -272,6 +284,9 @@ impl history::Branches for Paged {
             .parse::<usize>()
             .unwrap();
         self.inspected.lock().unwrap().push(row);
+        if row == 0 && self.trial == Trial::TransientSender {
+            return Err(ServiceError::unavailable("transient"));
+        }
         if row == 99 {
             self.release.acquire().await.unwrap().forget();
         }
@@ -292,6 +307,7 @@ async fn cross_page_inspection_resumes_from_the_completed_prefix() {
 
     for cancel in [false, true] {
         let inventory = Arc::new(Paged {
+            trial: Trial::Normal,
             reads: Mutex::default(),
             inspected: Mutex::default(),
             release: tokio::sync::Semaphore::new(0),
@@ -350,5 +366,103 @@ async fn cross_page_inspection_resumes_from_the_completed_prefix() {
         tokio::time::timeout(StdDuration::from_secs(10), run)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "paired with pinned Go heartbeat files on disposable Actions"]
+async fn transient_handoff() {
+    use std::{fs, path::PathBuf, time::Duration as StdDuration};
+
+    let dir = PathBuf::from(std::env::var_os("RETENTION_DIR").unwrap());
+    let namespace = "evals-transient";
+    for phase in ["open", "closed"] {
+        for source in ["send", "go", "rust"] {
+            let sender = source == "send";
+            let inventory = Arc::new(Paged {
+                trial: if sender {
+                    Trial::TransientSender
+                } else {
+                    Trial::HealthyReceiver
+                },
+                reads: Mutex::default(),
+                inspected: Mutex::default(),
+                release: tokio::sync::Semaphore::new(usize::from(!sender)),
+                second: tokio::sync::Notify::new(),
+            });
+            let mut registry = Registry::new();
+            history::register_activities(
+                &mut registry,
+                inventory.clone(),
+                4.try_into().unwrap(),
+                StdDuration::ZERO,
+            );
+            let mut context = history_context(namespace);
+            let stop = context.cancel.clone();
+            let (tx, mut rx) = tokio::sync::watch::channel(None);
+            context.heartbeat = Some(tx);
+            if !sender {
+                let data = fs::read(dir.join(format!("{source}-{phase}.json"))).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                context.info.heartbeat_details = Some(value::single(value::json(&saved)));
+                context.info.attempt = 2;
+            }
+            let task = tokio::spawn(async move { registry.dispatch_for_test(context, None).await });
+            let run = async {
+                let (start, end) = if sender {
+                    inventory.second.notified().await;
+                    if phase == "closed" {
+                        inventory.release.add_permits(1);
+                    }
+                    let page = if phase == "closed" { 2 } else { 0 };
+                    let snapshot = rx
+                        .wait_for(|payload| {
+                            let Some(payload) = payload else {
+                                return false;
+                            };
+                            let saved: serde_json::Value =
+                                value::from_json(value::first(Some(payload))).unwrap();
+                            saved["CurrentPage"] == page
+                        })
+                        .await
+                        .unwrap()
+                        .clone();
+                    let saved: serde_json::Value =
+                        value::from_json(value::first(snapshot.as_ref())).unwrap();
+                    if phase == "closed" {
+                        assert_eq!(saved["SuccessCount"], 199);
+                        assert_eq!(saved["ErrorCount"], 1);
+                        assert_eq!(saved["NextPageToken"], "Ag==");
+                    } else {
+                        assert_eq!(saved["SuccessCount"], 0);
+                        assert_eq!(saved["ErrorCount"], 0);
+                        assert!(saved["NextPageToken"].is_null());
+                    }
+                    stop.cancel();
+                    assert!(task.await.unwrap().unwrap().unwrap_err().is_canceled());
+                    fs::write(dir.join(format!("rust-{phase}.json")), saved.to_string()).unwrap();
+                    println!("Rust {phase} snapshot {saved}");
+                    (0, 200)
+                } else {
+                    let payload = task.await.unwrap().unwrap().unwrap();
+                    let counts: serde_json::Value =
+                        value::from_json(value::first(payload.as_ref())).unwrap();
+                    let start = if phase == "closed" { 200 } else { 0 };
+                    assert_eq!(counts["CurrentPage"], 3);
+                    assert_eq!(counts["SuccessCount"], if start == 0 { 201 } else { 200 });
+                    assert_eq!(counts["ErrorCount"], i32::from(start != 0));
+                    assert_eq!(counts["SkipCount"], 0);
+                    assert!(counts["NextPageToken"].is_null());
+                    println!("{source}-{phase} -> Rust inspected [{start},201), totals {counts}");
+                    (start, 201)
+                };
+                let mut actual = inventory.inspected.lock().unwrap().clone();
+                actual.sort_unstable();
+                assert_eq!(actual, (start..end).collect::<Vec<_>>());
+            };
+            tokio::time::timeout(StdDuration::from_secs(10), run)
+                .await
+                .unwrap();
+        }
     }
 }
