@@ -64,6 +64,24 @@ func run() error {
 	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
+	cold := os.Getenv("CANARY_COLD_READ") == "true"
+	if cold {
+		if live != "" || os.Getenv("CANARY_SPLIT_APPEND") != "true" || (arm != "gggg" && arm != "rrrr") {
+			return fmt.Errorf("unexpected cold reader %s", arm)
+		}
+		parent := filepath.Join(os.Getenv("RESULTS"), "history")
+		raw, err := os.ReadFile(filepath.Join(parent, "after.json"))
+		if err != nil {
+			return err
+		}
+		var peers map[string]struct{ Namespace string }
+		if err := json.Unmarshal(raw, &peers); err != nil {
+			return err
+		}
+		ns = peers["frontend"].Namespace
+		dir = filepath.Join(parent, "cold-"+arm)
+		arm = "history"
+	}
 	config, err := filepath.Abs("config/dynamicconfig.yaml")
 	if err != nil {
 		return err
@@ -130,7 +148,9 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
-	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
+	if cold {
+		cmd.Env = append(cmd.Env, "CANARY_COLD_READ=true")
+	} else if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
 		target := "frontend"
 		if os.Getenv("CANARY_SWAP_HISTORY") == "true" {
 			target = "history"

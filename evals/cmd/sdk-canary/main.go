@@ -267,6 +267,9 @@ func run() error {
 		return err
 	}
 	defer c.Close()
+	if os.Getenv("CANARY_COLD_READ") == "true" {
+		return coldReplay(ctx, c, dir)
+	}
 	_, err = c.WorkflowService().RegisterNamespace(ctx, &api.RegisterNamespaceRequest{
 		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 	})

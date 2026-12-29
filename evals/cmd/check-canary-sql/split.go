@@ -25,6 +25,7 @@ func splitPair(prior, current, stale, following, witness node, step int) bool {
 	}
 	signal := a.Events[0].GetWorkflowExecutionSignaledEventAttributes()
 	return a.Events[0].EventId == current.First && a.Events[1].EventId == current.First+1 &&
+		!proto.Equal(&a, &b) &&
 		a.Events[1].GetWorkflowTaskScheduledEventAttributes() != nil &&
 		signal.GetSignalName() == fmt.Sprintf("append-%d", step) &&
 		proto.Equal(signal, b.Events[0].GetWorkflowExecutionSignaledEventAttributes())
