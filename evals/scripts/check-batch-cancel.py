@@ -11,6 +11,8 @@ sdk = runpy.run_path(str(Path(__file__).with_name('check-sdk-canary.py')))
 require = sdk['require']
 targets = ['target-1', 'target-2', 'target-3']
 query_mode = os.getenv('CANARY_BATCH_QUERY') == 'true'
+capped = os.getenv('CANARY_BATCH_CAP') == 'true'
+require(not capped or query_mode, 'cap requires query')
 controls = ['control', 'targetX-1'] if query_mode else ['control']
 
 
@@ -19,6 +21,8 @@ def verify_pages(arm, ns, query, ids, lines):
     marker = f'batch-page {ns} {adjusted.encode().hex()} '
     pages = [line[len(marker):].split(' ') for line in lines if line.startswith(marker)]
     size, lengths = (2, [2, 1]) if arm == 'gggr' else (1000, [3])
+    if capped:
+        size, lengths = 1000, [2, 1]
     require(len(pages) == len(lengths), f'wrong worker pages {arm}: {pages}')
     cursor, pairs = '', []
     for index, (requested, incoming, outgoing, rows) in enumerate(pages):
@@ -29,6 +33,10 @@ def verify_pages(arm, ns, query, ids, lines):
         require(len(items) == lengths[index], 'worker page length')
         pairs.extend(items)
     require(sorted(pairs) == sorted(f'{ns}-{t}/{ids[t]}' for t in targets), 'worker targets')
+    if capped:
+        cap = f'batch-cap {ns} {adjusted.encode().hex()} '
+        observed = [line[len(cap):].split(' ') for line in lines if line.startswith(cap)]
+        require(observed == [[requested, '2', *rest] for requested, *rest in pages], 'effective worker cap')
 
 
 def check(data, arm, hostname):
@@ -113,7 +121,12 @@ for arm in ('gggg', 'gggr'):
     data = sdk['read'](root / arm)
     if query_mode:
         log, = (root / arm).glob('*-frontend-go.log')
-        data['trace'] = [line for line in log.read_text().splitlines() if line.startswith('batch-page ')]
+        data['trace'] = [line for line in log.read_text().splitlines() if line.startswith(('batch-page ', 'batch-cap '))]
+        if capped:
+            namespace = data['before.json']['worker']['namespace']
+            require((root / arm / 'visibility-cap.yaml').read_text() ==
+                    f'frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: {namespace}\n',
+                    'wrong namespace cap')
     result, owner = check(data, arm, hostname)
     ids = data['runs.json']
     ns = data['before.json']['worker']['namespace']
@@ -153,7 +166,7 @@ for arm in ('gggg', 'gggr'):
             raise ValueError('accepted ' + reason)
     print(arm, owner, 'batch=completed success=3 errors=0 requested=3 canceled=3 control=untouched controls=6')
     if query_mode:
-        if arm == 'gggr':
+        if arm == 'gggr' or capped:
             bad = copy.deepcopy(data)
             adjusted = f"({data['batch.json']['query']}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"
             marker = f'batch-page {ns} {adjusted.encode().hex()} '
@@ -168,6 +181,8 @@ for arm in ('gggg', 'gggr'):
             else:
                 raise ValueError('accepted missing continuation')
             print(arm, 'missing worker continuation rejected')
-        print(arm, 'untargeted=2 preflight_all=2+2+1 preflight_selected=2+1',
-              'worker_size=2 rows=2+1 cursor=matched' if arm == 'gggr' else 'worker_size=1000 rows=3')
+        observed = 'worker_size=2 rows=2+1 cursor=matched' if arm == 'gggr' else 'worker_size=1000 rows=3'
+        if capped:
+            observed = 'worker_size=1000 effective=2 rows=2+1 cursor=matched'
+        print(arm, 'untargeted=2 preflight_all=2+2+1 preflight_selected=2+1', observed)
 (root / 'comparison.json').write_text(json.dumps(baseline, indent=2) + '\n')
