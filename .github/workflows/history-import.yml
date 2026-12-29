@@ -152,6 +152,8 @@ jobs:
           path: tested
           submodules: true
           persist-credentials: false
+      - name: Confirm the corrected paused schedule Rust tree
+        run: test "$(git -C tested rev-parse HEAD:rust)" = 1ec552f7e1c754a594f3cf5ec953e6de55fb5c2d
       - run: python3 tested/evals/scripts/history-isolated-evidence.py
         env:
           GH_TOKEN: ${{ github.token }}
