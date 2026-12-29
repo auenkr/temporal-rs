@@ -1,7 +1,5 @@
 name: Isolated deployment provider
 on:
-  push:
-    branches: [wip/dec29-deployment-public]
   workflow_dispatch:
     inputs:
       public_delete:
@@ -34,7 +32,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_DELETE: '1'
-      DEPLOYMENT_PUBLIC_DELETE: ${{ (github.event_name == 'push' || inputs.public_delete) && '1' || '0' }}
+      DEPLOYMENT_PUBLIC_DELETE: ${{ inputs.public_delete && '1' || '0' }}
       EVALS_SCENARIO: deployment_provider
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:

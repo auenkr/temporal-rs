@@ -37,12 +37,12 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	public := os.Getenv("DEPLOYMENT_PUBLIC_DELETE") == "1"
 	frontend := cluster.Go
-	db := "temporal_deployment_provider_"+os.Getenv("WORKER_IMPL")
+	db := "temporal_deployment_provider_" + os.Getenv("WORKER_IMPL")
 	if public {
 		frontend = os.Getenv("FRONTEND_IMPL")
-		require.Contains(t, []string{cluster.Go,cluster.Rust},frontend)
-		require.Equal(t,"1",os.Getenv("DEPLOYMENT_DELETE"))
-		db += "_"+frontend
+		require.Contains(t, []string{cluster.Go, cluster.Rust}, frontend)
+		require.Equal(t, "1", os.Getenv("DEPLOYMENT_DELETE"))
+		db += "_" + frontend
 	}
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != db {
 		t.Fatal("requires disposable Actions PostgreSQL")
@@ -162,7 +162,7 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	remove := func(v string) error {
 		if public {
-			return deletePublicVersion(t,ctx,selected,target,name,v)
+			return deletePublicVersion(t, ctx, selected, target, name, v)
 		}
 		u, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, Args: []any{&d.DeleteVersionArgs{Identity: "operator", Version: v}}, WaitForStage: client.WorkflowUpdateStageCompleted})
 		if err != nil {
@@ -170,19 +170,19 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 		return u.Get(ctx, nil)
 	}
-	protect:=func(reason string){
+	protect := func(reason string) {
 		t.Helper()
-		err:=remove(key)
-		require.ErrorContains(t,err,reason)
+		err := remove(key)
+		require.ErrorContains(t, err, reason)
 		if public {
 			var denied *serviceerror.FailedPrecondition
-			require.ErrorAs(t,err,&denied)
-			require.NotNil(t,state().Versions[key])
-			info,err:=selected.DescribeWorkflowExecution(ctx,version,"")
+			require.ErrorAs(t, err, &denied)
+			require.NotNil(t, state().Versions[key])
+			info, err := selected.DescribeWorkflowExecution(ctx, version, "")
 			must(err)
-			require.Equal(t,first[version],info.WorkflowExecutionInfo.FirstRunId)
-			require.Equal(t,e.WORKFLOW_EXECUTION_STATUS_RUNNING,info.WorkflowExecutionInfo.Status)
-			t.Logf("verified public FailedPrecondition %s",denied.Message)
+			require.Equal(t, first[version], info.WorkflowExecutionInfo.FirstRunId)
+			require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_RUNNING, info.WorkflowExecutionInfo.Status)
+			t.Logf("verified public FailedPrecondition %s", denied.Message)
 		}
 	}
 	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
