@@ -49,8 +49,10 @@ type Config struct {
 	// Impl maps a service to its implementation.
 	Impl map[string]string
 	// Env is the complete environment of the server processes.
-	Env    []string
-	LogDir string
+	Env []string
+	// ServiceEnv is added to Env for one service.
+	ServiceEnv map[string][]string
+	LogDir     string
 }
 
 // ExitError reports a server process that stopped when it should be running.
@@ -151,7 +153,7 @@ func (c *Cluster) launch(service string) error {
 	if config := os.Getenv("LEGACY_DLQ_CONFIG"); config != "" && os.Getenv("EVALS_SCENARIO") == "history_handoff" && os.Getenv("GITHUB_ACTIONS") == "true" {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
-	cmd.Env = c.cfg.Env
+	cmd.Env = append(append([]string{}, c.cfg.Env...), c.cfg.ServiceEnv[service]...)
 	if service == "history" && (os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" || os.Getenv("EVALS_SCENARIO") == "nexus_tls_successor") {
 		dir := os.Getenv("RUNNER_TEMP")
 		db := os.Getenv("DBNAME")
