@@ -77,15 +77,21 @@ jobs:
         run: |
           PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d postgres -X -v ON_ERROR_STOP=1 -c "CREATE ROLE wm_reader LOGIN PASSWORD 'reader' NOSUPERUSER NOCREATEDB NOCREATEROLE"
           root=$RESULTS
-          for kind in go rust; do
-            export HISTORY_KIND=$kind DBNAME=temporal_watermark_$kind VISIBILITY_DBNAME=temporal_visibility_watermark_$kind RESULTS=$root/$kind
+          sed 's/enableGlobalNamespace: false/enableGlobalNamespace: true/' ../rust/crates/temporal-config/src/config_template_embedded.yaml > "$RUNNER_TEMP/single.yaml"
+          grep -q 'enableGlobalNamespace: true' "$RUNNER_TEMP/single.yaml"
+          for kind in go rust go_disabled rust_disabled; do
+            export HISTORY_KIND=${kind%_disabled} DBNAME=temporal_watermark_$kind VISIBILITY_DBNAME=temporal_visibility_watermark_$kind RESULTS=$root/$kind
+            export CHECK_DISABLED=0 LEGACY_DLQ_CONFIG=$RUNNER_TEMP/single.yaml EVALS_SCENARIO=history_handoff
+            if [[ $kind == *_disabled ]]; then
+              export CHECK_DISABLED=1 LEGACY_DLQ_CONFIG=
+            fi
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d "$DBNAME" -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON executions,current_executions,replication_tasks,replication_tasks_dlq TO wm_reader'
             ../bin/live.test -test.v -test.timeout=4m -test.run '^TestWatermarksLive$' 2>&1 | tee "$RESULTS/live.log"
-            cmp "$RESULTS/go.json" "$RESULTS/rust.json"
+            if [[ $CHECK_DISABLED == 0 ]]; then cmp "$RESULTS/go.json" "$RESULTS/rust.json"; fi
+            if [[ $kind == rust ]]; then diff -u "$root/go/go.json" "$root/rust/go.json"; fi
           done
-          diff -u "$root/go/go.json" "$root/rust/go.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
