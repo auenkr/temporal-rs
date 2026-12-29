@@ -1,8 +1,6 @@
 name: Started task flush during History failback
 on:
-  push:
-    branches: [wip/dec29-8fbc44-failover-flush]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -71,8 +69,7 @@ jobs:
       - name: Build Rust History
         working-directory: rust
         run: |
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/engine/replication{.rs,/completion.rs}
-          git diff > "$RESULTS/rustfmt.patch"
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/engine/replication{.rs,/completion.rs}
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare branch retention and cold redelivery
         run: |
