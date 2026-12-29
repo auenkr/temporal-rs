@@ -6,17 +6,38 @@ helpers and tools.
 
 Strategy: replace one service at a time and test it against the remaining Go services.
 
+Status on 2026-12-29, at `4c4ff3482`. That commit is about 1,200 commits ahead of `main`. "Works" means that
+the evals or the named comparison passed on GitHub Actions. It does not mean full parity.
+
 | # | Milestone | Done when (on GitHub Actions) | Status |
 |---|---|---|---|
 | M0 | Workspace, protobuf codegen, CI, eval harness | Rust workspace is green; harness passes on an all-Go cluster running as four separate processes | done, see [ci-and-evals.md](ci-and-evals.md) |
 | M1 | Membership (TChannel + ringpop) | A Rust node joins a Go ring; both report the same members and owners | done, see [membership.md](membership.md) |
-| M2 | Config, dynamic config, RPC, errors, logging, metrics, auth | Differential tests against Go pass | todo |
-| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | in progress: SQL stores, managers and SQL visibility done; Elasticsearch and Cassandra missing, see [persistence.md](persistence.md) |
-| M4 | Matching | Go cluster with Rust matching passes evals and Go functional tests | todo |
-| M5 | Frontend | Same, with Rust frontend | todo |
-| M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | in progress: `temporal-server` runs History alone and with Frontend and Matching for the workflows of the eval matrix; most RPCs, commands and queues are open, see [history.md](history.md) |
-| M7 | Worker (system workflows) | Same, plus cross-replay of Go and Rust histories | todo |
-| M8 | Tools (`tdbg`, schema tools) and full matrix | All 16 Go/Rust service combinations and mixed-version multi-cluster pass; performance compared | todo |
+| M2 | Config, dynamic config, RPC, errors, logging, metrics, auth | Differential tests against Go pass | in use by all Rust services; the evals require identical `render-config` output. Open: metrics that History does not emit yet. See [common.md](common.md) |
+| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | SQL stores, managers and SQL visibility done. Elasticsearch only on `wip/m3-elasticsearch`, Cassandra not ported. See [persistence.md](persistence.md) |
+| M4 | Matching | Go cluster with Rust matching passes evals and Go functional tests | evals pass. Open: Go functional tests, sustained throttling, live metrics. See [matching-parity.md](matching-parity.md) |
+| M5 | Frontend | Same, with Rust frontend | evals pass; the last inventory has paired outcomes for all 190 methods, 181 of them OK. Open: Go functional tests, namespace DLQ merge difference. See [frontend-trace.md](frontend-trace.md) |
+| M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | evals pass; 70 of 79 methods have paired successes in the strict join and seven more were captured separately. Open: the `NotPorted` paths below. See [dec29-combined-history.md](dec29-combined-history.md) |
+| M7 | Worker (system workflows) | Same, plus cross-replay of Go and Rust histories | **not usable in production**: the server does not register it. Only an isolated namespace Worker works, behind the feature `worker-batch`. See [system-worker-inventory.md](system-worker-inventory.md) |
+| M8 | Tools (`tdbg`, schema tools) and full matrix | All 16 Go/Rust service combinations and mixed-version multi-cluster pass; performance compared | all 16 combinations pass with the isolated Worker on PostgreSQL. Open: `tdbg` and schema tools (not started), multi-cluster as a regular check, load and performance comparison |
+
+## Blockers, most important first
+
+1. **Work does not reach `main`.** Lanes start from different `wip/` commits and conflict later: on 2026-12-29
+   test merges of single branches into `4c4ff3482` gave up to 57 conflicts. See "Landing" below. The user
+   decides on the first landing; nobody lands the checkpoint without that decision.
+2. **The Rust Worker cannot replace the Go Worker.** A Worker that polls a shared system queue must handle
+   every type registered there. Order: deployment workflows, migration activities, namespace deletion and
+   restore, scanners, namespace replication. Then add Worker to `IMPLEMENTED`.
+3. **History has about 230 places that return `NotPorted`** in non-test code. Count them with
+   `grep -rn 'NotPorted(' rust/crates --include=*.rs`. Most are in `engine/replication*`,
+   `engine/standalone.rs`, and `workflow/mutable_state/{scheduler,standalone,callbacks}.rs`. Go first through those
+   that a Go peer or an SDK can reach with default settings, then those that need a second cluster. Some may
+   be unreachable or match a Go error: write that down instead of porting them.
+4. **Cassandra and Elasticsearch.** Undecided: the user has been asked whether the first version needs them.
+   Until then no worker starts on them. `wip/m3-elasticsearch` is about 2,000 commits behind `main`, so
+   port its 11 commits to the current code instead of merging it.
+5. **Not measured yet:** Go's functional tests against Rust services, load, long soak runs, performance.
 
 ## Rules
 
@@ -29,7 +50,22 @@ Strategy: replace one service at a time and test it against the remaining Go ser
   fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
-## Landing on main when main has moved
+## Landing
+
+`main` is the only base. Small and frequent landings replace the large combined branches.
+
+- Start each lane from `origin/main`, or from the current checkpoint `4c4ff3482` until that has landed.
+- Land a lane as soon as it is green, at the latest after two days or about 30 commits. If it is not
+  finished, land the finished part with the rest failing loudly.
+- One integration branch at a time. A new one starts only after the previous one is on `main` or abandoned.
+- Before new work on a file that another lane changes, land one of the two first.
+- Merge main into a lane every day. Do not import old `wip/` branches wholesale: take the commits you need.
+- `ci.yml`, `evals.yml`, `evals-matrix.yml`, `evals/scripts/production-matrix.sh` and this file have one owner at
+  a time, named by the orchestrator. The branches `wip/dec29-child-idle-reload`, `-child-second-ack`,
+  `-child-cleanup-bounds`, `-6d9c48-exit` and `-6d9c48-sql-report` have old changes to them. Leave those out.
+- Notes for the checkpoint and its follow-ups: `doc/memory/dec29-landing-risks.md` on `wip/dec29-landing-worker`.
+
+### When main has moved
 
 A branch needs a complete green run of its own first. If main moved after that run:
 
@@ -40,7 +76,7 @@ A branch needs a complete green run of its own first. If main moved after that r
    `temporal-server` never count as independent. Changes under `doc/` always do. Exception: a workflow
    file that tests only one component (such as `persistence.yml`, `matching.yml`, `validation.yml` or
    `searchattribute-compat.yml`) counts as part of the crates it tests, also when it is new.
-   `ci.yml`, `evals.yml`, `lock.yml` and `affected.yml` with its script stay shared.
+   `ci.yml`, `evals.yml`, `evals-matrix.yml`, `lock.yml` and `affected.yml` with its script stay shared.
 3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it. If the two sides are
    independent (rule 2) and the new lock file only adds packages compared with main, land as soon as
    the lock workflow is green; the run on main checks the build. If it changes the version of a package
@@ -81,40 +117,31 @@ keep a smaller trait of its own, with one adapter from the generated trait.
 
 ## Work queue
 
-Six workers run in parallel. The orchestrator checks a finished worker's CI logs, then assigns the
-first item whose dependencies are met. If none is ready, split a running milestone by crate.
+The user sets the number of workers. The orchestrator checks a finished worker's CI logs, then assigns the
+first item whose dependencies are met.
 
-1. History, split between workers (see "Before the engine can start" in history.md):
-   - workflow context, workflow cache, update and query registries, then engine and API handlers: M6
-   - shard context and controller (`service/history/shard`), after SQL visibility: M3
-   - CHASM framework (`go/chasm/*.go`) and HSM (`service/history/hsm`), after `temporal-client`: M1.
-     Until this is on main, Rust cannot load runs that Go created, so nothing can be interchanged.
-   - queue processing (`service/history/queues`) and the executors, after the shared startup: M2
-2. History: compare mutable state with Go on generated event sequences: M6, before the engine
-3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework
-4. M7 worker: evaluate the Rust SDK for system workflows and replay of Go histories, then port them
-5. M8 tools: schema tools and `tdbg`
-6. History: NDC and replication, then multi-cluster evals
-7. Archivers (`go/common/archiver`)
-8. Full 16-combination matrix, Go functional tests, load and failure tests, performance comparison
+1. Land the checkpoint, once the user has chosen it, and then its follow-ups one by one.
+2. Worker: the families of blocker 2, in that order. One lane per family, as they share no workflow code.
+3. History: the `NotPorted` paths of blocker 3 that are reachable with default settings.
+4. History: replication paths, together with a multi-cluster eval that runs regularly.
+5. Go functional tests (`go/tests`) against each Rust service.
+6. `tdbg` and the schema tools. The Go tools work against Rust services meanwhile, as in the evals.
+7. Load, soak and performance comparison.
+8. Cassandra and Elasticsearch, if the user wants them.
 
 ## Known gaps
 
-- The shard controller uses a test engine until the history engine is ready. The Go comparison
-  for task assignment and watermarks runs in `shard-compat.yml`. See [shards.md](shards.md)
-  for what the comparison and ownership tests cover.
-
-Everything from M2 onward. In addition, from M0:
-
-- `temporal-server` implements no service. `start` does not load the configuration, and
-  `render-config` and `validate-dynamic-config` fail with "not implemented".
-- The two tests in `rust/crates/temporal-proto/tests/go_compat.rs` are ignored in a plain
-  `cargo test` because they need files generated by Go. The CI step "Compare protobuf encodings with Go" runs them.
+- `temporal-server` registers Frontend, internal Frontend, History and Matching. Starting the worker service
+  fails with "not implemented" unless the server is built with `worker-batch` and that mode is turned on.
+- The evals cover PostgreSQL only, with one process per service.
+- Namespace DLQ: after a merge by Go or a purge by either side, refilled messages with recycled IDs are hidden from every
+  reader. Go alone does this too. See [m5-frontend-admin-dlq.md](m5-frontend-admin-dlq.md).
+- Early activity retry timing differs in some runs and is under investigation in both implementations.
+- `rust/crates/temporal-proto/tests/go_compat.rs` is ignored in a plain `cargo test` because it needs files
+  generated by Go. The CI step "Compare protobuf encodings with Go" runs it.
 - Rust drops unknown protobuf fields, see [protobuf.md](protobuf.md). The persistence managers keep them
   with `Stored<T>`, see [persistence.md](persistence.md#unknown-fields). Other places still drop them.
 - M3 skips in the Go persistence suites: `TestListConcreteExecutions` (Go's SQL stores do not implement it) and `TestRenameNamespaceCassandra` (Cassandra only). Suites that do not run at all are in [persistence.md](persistence.md).
-- Protobuf compatibility is tested on encoded messages, not yet with gRPC calls between Go and Rust.
-- Evals cover PostgreSQL only, with one process per service.
 - `temporal-namespace` always polls. The watch mode of Go's registry (`WatchNamespaces`) is not ported.
   Behavior is the same as Go today: `metadataManagerImpl.WatchNamespaces`
   (`go/common/persistence/metadata_manager.go:265`) always returns `ErrWatchNotSupported`, so Go polls too.
