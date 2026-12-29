@@ -1,0 +1,40 @@
+name: Inspect retained SDK post-publication files
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRODUCER: 50b51ff3cd807b68bee8bb0118b0538fcf62006d
+      DIGEST: 6323be94067c5242dc6a81c87c4cef2cc7cdaf6d85dea1a527a9325fd5e26ba5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify pinned producer and artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir report
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18148832934"
+          gh api "$api" > report/source.json
+          jq -e '.workflow_run.id == 52530634539 and .workflow_run.head_sha == env.PRODUCER and .name == "temporal-sdk-postarchive" and .expired == false and .digest == ("sha256:" + env.DIGEST)' report/source.json
+          gh api "$api/zip" > source.zip
+          echo "$DIGEST  source.zip" | sha256sum -c -
+          unzip -q source.zip -d retained
+          test "$(cat retained/revision)" = "$PRODUCER"
+      - name: Compare snapshots and SQL evidence without launching services
+        shell: bash
+        run: python3 evals/scripts/diagnose-postarchive.py retained report | tee report/deltas.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: postarchive-file-deltas
+          path: report
+          retention-days: 7
+          if-no-files-found: error
