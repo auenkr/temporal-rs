@@ -1,5 +1,7 @@
 name: Rust workflow callback sender against pinned Go
 on:
+  push:
+    branches: [wip/dec30-acb703-nexus-rust-sender]
   workflow_dispatch:
 permissions:
   contents: read
