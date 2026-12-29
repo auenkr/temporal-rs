@@ -1,9 +1,6 @@
 name: Matching poll re-registration after rejected task starts
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-reject]
-    paths: [.github/workflows/matching-cancel-reject.yml]
 permissions:
   contents: read
 jobs:

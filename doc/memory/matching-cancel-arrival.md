@@ -58,3 +58,6 @@ Workflow timeout and retry produce eight events. Activity retry produces
 eleven because History persists the successful activity start on completion.
 This covers the specified in-flight boundary on PostgreSQL, without a peer
 outage, process death or a claim about every ordering of shutdown and delivery.
+
+The [rejected-start follow-up](matching-cancel-reject.md) verifies that
+the original poll can be canceled again when History rejects a closed run.
