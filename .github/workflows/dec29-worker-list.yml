@@ -1,7 +1,7 @@
-name: Paused schedule second History crash before durable ACK
+name: Uninterrupted paused schedule hourly refresh
 on:
   push:
-    branches: [wip/dec29-8fbc44-paused-second-crash]
+    branches: [wip/dec29-8fbc44-paused-hour]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go]
+        history: [go, rust]
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 85
     services:
       postgres:
         image: postgres:17.5
@@ -25,12 +25,7 @@ jobs:
       LIST_CHASM: scheduler
       LIST_HISTORY: ${{ matrix.history }}
       LIST_ORDINARY_PAUSED: '1'
-      LIST_HISTORY_SWAP: '1'
-      LIST_PAUSED_CRASH: '1'
-      LIST_PAUSED_PREACK: '1'
-      LIST_PAUSED_CHECKPOINT: '1'
-      LIST_PAUSED_SECOND_CRASH: '1'
-      LIST_PAUSED_ONE_SHARD: '1'
+      LIST_PAUSED_HOUR: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -67,35 +62,29 @@ jobs:
           git diff --exit-code -- worker/testdata
           cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
-          python3 worker/testdata/visibility_preack.py
           cd ../go
-          go build -overlay "$RUNNER_TEMP/visibility.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build isolated paused creation without the scheduler chain
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features temporal-history/eval-paused-create
-      - name: Verify Describe and Create replay across History replacement
+      - name: Observe one natural UTC hour boundary without replacement
         working-directory: evals
         run: |
           set -euo pipefail
           failed=0
-          target=rust
-          if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
-          # Remaining Go to Rust case with Rust Frontend.
-          for frontend in "$target"; do
+          for frontend in rust; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            if ! ../bin/list.test -test.v -test.timeout=12m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq 'paused checkpoint acked=3 removed=3 unchanged targets=0' "$RESULTS/test.log" ||
-               [[ $(grep -c 'second crash .*acked=false present=false' "$RESULTS/test.log") != 3 ]] ||
-               ! grep -Fq "verified paused handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=3 crash=true" "$RESULTS/test.log" ||
-               ! grep -Fq 'paused preack replay rows=3 unchanged' "$RESULTS/test.log" ||
-               [[ $(grep -c 'owner absent id=.*targets=0' "$RESULTS/test.log") != 3 ]] ||
-               [[ $(grep -c 'paused owner=.*targets=0' "$RESULTS/test.log") != 6 ]]; then
+            delay=$(( (3600 - $(date +%s) % 3600 - 110 + 3600) % 3600 ))
+            echo "Waiting $delay seconds before fixture startup"
+            sleep "$delay"
+            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
+               [[ $(grep -c 'hourly refresh .*targets=0' "$RESULTS/test.log") != 3 ]]; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \

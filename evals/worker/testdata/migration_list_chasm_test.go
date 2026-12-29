@@ -112,6 +112,103 @@ func pausedListRequest(ns, id string, queue *tq.TaskQueue) *ws.CreateScheduleReq
 	}
 }
 
+func checkPausedHour(t *testing.T, ctx context.Context, c *cluster.Cluster, api ws.WorkflowServiceClient, ns, frontend, history string, wait func(int64)) {
+	t.Helper()
+	require.Equal(t, "1", os.Getenv("LIST_ORDINARY_PAUSED"))
+	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
+	require.Empty(t, os.Getenv("LIST_PAUSED_PREACK"))
+	before := c.PIDs()
+	for svc, lang := range map[string]string{"history": history, "frontend": frontend, "matching": cluster.Go} {
+		_, err := verifiedExecutable(before[svc], lang)
+		require.NoError(t, err)
+	}
+	desc, err := api.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	nsID := desc.GetNamespaceInfo().GetId()
+	store := pausedObserver(t, ctx)
+	defer store.Close(ctx)
+	cfg := store.Config()
+	cfg.Database = os.Getenv("VISIBILITY_DBNAME")
+	vis, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer vis.Close(ctx)
+	boundary := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+	require.Less(t, time.Until(boundary), 2*time.Minute)
+	seeds := seedListChasm(t, ctx, api, ns, "scheduler")
+	wait(3)
+	type row struct {
+		version int64
+		next    string
+		xmin    string
+		memo    []byte
+	}
+	read := func(id string) row {
+		t.Helper()
+		var r row
+		require.NoError(t, vis.QueryRow(ctx, `SELECT _version, search_attributes->>'TemporalDatetime01', xmin::text, memo
+FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3
+AND close_time IS NULL AND (search_attributes->>'TemporalSchedulePaused')::boolean`, nsID, id, seeds[id]).Scan(&r.version, &r.next, &r.xmin, &r.memo))
+		return r
+	}
+	describe := func(id string) *ws.DescribeScheduleResponse {
+		t.Helper()
+		r, err := api.DescribeSchedule(ctx, &ws.DescribeScheduleRequest{Namespace: ns, ScheduleId: id})
+		require.NoError(t, err)
+		require.True(t, r.GetSchedule().GetState().GetPaused())
+		require.Zero(t, r.GetInfo().GetActionCount())
+		return r
+	}
+	initial := map[string]row{}
+	original := map[string]*ws.DescribeScheduleResponse{}
+	for id := range seeds {
+		d := describe(id)
+		checkOrdinaryPaused(t, ctx, nsID, id, d)
+		original[id] = d
+		initial[id] = read(id)
+		require.Equal(t, boundary.Format(time.RFC3339), initial[id].next)
+	}
+	early := boundary.Add(-5 * time.Second)
+	deadline := boundary.Add(45 * time.Second)
+	require.True(t, time.Now().Before(early))
+	time.Sleep(time.Until(early))
+	for id := range seeds {
+		require.Equal(t, initial[id], read(id))
+	}
+	require.True(t, time.Now().Before(boundary))
+	time.Sleep(time.Until(boundary))
+	for id, run := range seeds {
+		old := initial[id]
+		var updated row
+		for {
+			updated = read(id)
+			if updated.version > old.version {
+				break
+			}
+			require.True(t, time.Now().Before(deadline), "no refresh for %s", id)
+			time.Sleep(250 * time.Millisecond)
+		}
+		require.NotEqual(t, old.xmin, updated.xmin)
+		require.NotEqual(t, old.memo, updated.memo)
+		require.Equal(t, boundary.Add(time.Hour).Format(time.RFC3339), updated.next)
+		d := describe(id)
+		require.Equal(t, original[id].ConflictToken, d.ConflictToken)
+		require.True(t, proto.Equal(original[id].Schedule, d.Schedule))
+		require.True(t, proto.Equal(original[id].Info.CreateTime, d.Info.CreateTime))
+		require.Empty(t, d.Info.RunningWorkflows)
+		require.Len(t, d.Info.FutureActionTimes, 10)
+		for i, at := range d.Info.FutureActionTimes {
+			require.Equal(t, boundary.Add(time.Duration(i+1)*time.Hour), at.AsTime())
+		}
+		require.Equal(t, run, listChasmRoot(t, ctx, nsID, id))
+		var targets int
+		require.NoError(t, store.QueryRow(ctx, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2", nsID, id+"-target").Scan(&targets))
+		require.Zero(t, targets)
+		t.Logf("hourly refresh history=%s pid=%d run=%s version=%d->%d next=%s->%s token=1 targets=0", history, before["history"], run, old.version, updated.version, old.next, updated.next)
+	}
+	wait(3)
+	require.Equal(t, before, c.PIDs())
+}
+
 func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, api ws.WorkflowServiceClient, ns, frontend, source string, wait func(int64)) {
 	t.Helper()
 	require.Equal(t, "1", os.Getenv("LIST_ORDINARY_PAUSED"))

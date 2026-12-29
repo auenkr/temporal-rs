@@ -149,6 +149,10 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	wait(0)
+	if chasmKind == "scheduler" && os.Getenv("LIST_PAUSED_HOUR") == "1" {
+		checkPausedHour(t, ctx, c, cli.WorkflowService(), ns, frontend, history, wait)
+		return
+	}
 	if chasmKind == "scheduler" && os.Getenv("LIST_HISTORY_SWAP") == "1" {
 		checkPausedHandoff(t, ctx, c, cli.WorkflowService(), ns, frontend, history, wait)
 		return
