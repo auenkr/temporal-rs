@@ -1,5 +1,7 @@
 name: Frontend namespace DLQ refill with prior acknowledgment
 on:
+  push:
+    branches: [wip/dec29-acb703-frontend-audit]
   workflow_dispatch:
 permissions:
   contents: read
