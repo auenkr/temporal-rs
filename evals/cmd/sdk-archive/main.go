@@ -176,6 +176,21 @@ func run() error {
 			if err := os.WriteFile(filepath.Join(dir, "ready"), []byte(ns), 0600); err != nil {
 				return err
 			}
+			if err := wait(ctx, func() error {
+				b, err := os.ReadFile(filepath.Join(dir, "resume"))
+				if err != nil || string(b) != ns {
+					return fmt.Errorf("waiting for verified replacement in %s: %v", ns, err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			c, err = client.DialContext(ctx, client.Options{HostPort: "127.0.0.1:7233", Namespace: ns})
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			svc = c.WorkflowService()
 			if err := checkConfig(stage); err != nil {
 				return err
 			}
