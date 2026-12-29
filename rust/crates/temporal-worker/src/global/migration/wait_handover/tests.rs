@@ -183,7 +183,10 @@ async fn cancel_during_lag() {
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(registry.dispatch_for_test(ctx, input("lag")), stop);
-    assert_eq!(result.unwrap().unwrap_err().failure().message, "context canceled");
+    assert_eq!(
+        result.unwrap().unwrap_err().failure().message,
+        "context canceled"
+    );
     assert_eq!(start.elapsed(), std::time::Duration::from_millis(500));
     assert_eq!(history.0.lock().unwrap().1, 1);
 }
