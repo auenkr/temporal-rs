@@ -111,7 +111,7 @@ impl WorkflowApi {
                         return Err(Error::NotPorted("reapplication of update callbacks"));
                     }
                     if options.time_skipping_config_updated {
-                        return Err(Error::NotPorted("time skipping"));
+                        state.validate_remote_clock(options.time_skipping_config.as_ref())?;
                     }
                     let request = &options.attached_request_id;
                     if state.is_running() && !request.is_empty() {

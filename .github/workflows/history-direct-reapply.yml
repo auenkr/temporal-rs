@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reapply-skip]
   workflow_dispatch:
     inputs:
+      remote_clock:
+        type: boolean
+        description: Compare disabled and cleared time-skipping options with pinned Go History
+        default: false
       remote_callbacks:
         type: boolean
         description: Attach standby workflow callbacks to remote option events
@@ -42,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(((inputs.remote_clock || github.ref_name == 'wip/dec30-6d9c48-reapply-skip') || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -62,8 +66,9 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
+      REAPPLY_REMOTE_CLOCK: ${{ (inputs.remote_clock || github.ref_name == 'wip/dec30-6d9c48-reapply-skip') && 'true' || 'false' }}
       REAPPLY_REMOTE_CALLBACKS: ${{ inputs.remote_callbacks && 'true' || 'false' }}
-      REAPPLY_REMOTE_OPTIONS: ${{ (inputs.remote_callbacks || inputs.remote_options) && 'true' || 'false' }}
+      REAPPLY_REMOTE_OPTIONS: ${{ ((inputs.remote_clock || github.ref_name == 'wip/dec30-6d9c48-reapply-skip') || inputs.remote_callbacks || inputs.remote_options) && 'true' || 'false' }}
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
@@ -113,6 +118,12 @@ jobs:
             test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
           fi
+          if [[ "$REAPPLY_REMOTE_CLOCK" == true ]]; then
+            expected=$((expected+13))
+            test "$(grep -c '^remote clock verified$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^clock SQL ' "$RESULTS/reapply.trace")" = 14
+            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented ' "$RESULTS/reapply.trace")" = 1
+          fi
           if [[ "$REAPPLY_REMOTE_OPTIONS" == true ]]; then
             expected=$((expected+13))
             options=14
@@ -153,8 +164,9 @@ jobs:
       - name: Check formatting of direct reapplication
         if: env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
-          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset}}.rs)
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
+          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset,time_skipping}}.rs)
+          (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/workflow/mutable_state/mod.rs)
           test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

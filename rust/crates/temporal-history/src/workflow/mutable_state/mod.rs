@@ -949,6 +949,9 @@ fn check_ported(
 ) -> Result<()> {
     let info = &record.execution_info;
     if let Some(ts) = &info.time_skipping_info {
+        if namespace.is_global() && time_skipping::inert(ts) {
+            return Ok(());
+        }
         if settings.time_skipping_enabled
             && !namespace.is_global()
             && !info.first_execution_run_id.is_empty()

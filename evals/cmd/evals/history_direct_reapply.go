@@ -172,6 +172,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 			return nil
 		}
+		if os.Getenv("REAPPLY_REMOTE_CLOCK") == "true" {
+			if err := reapplyRemoteClock(ctx, active, db, name, send, phase == 0 && mode == "sender"); err != nil {
+				return fmt.Errorf("phase %d clock: %w", phase, err)
+			}
+		}
 		if os.Getenv("REAPPLY_REMOTE_OPTIONS") == "true" {
 			if err := reapplyRemoteOptions(ctx, active, db, name, send, phase == 0 && mode == "sender"); err != nil {
 				return fmt.Errorf("phase %d options: %w", phase, err)

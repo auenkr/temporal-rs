@@ -23,7 +23,9 @@ func remoteOptions(id int64, attrs *history.WorkflowExecutionOptionsUpdatedEvent
 }
 
 func unsupportedReapplyOptions() *history.HistoryEvent {
-	return remoteOptions(8, &history.WorkflowExecutionOptionsUpdatedEventAttributes{TimeSkippingConfigUpdated: true})
+	return remoteOptions(8, &history.WorkflowExecutionOptionsUpdatedEventAttributes{
+		TimeSkippingConfigUpdated: true, TimeSkippingConfig: &common.TimeSkippingConfig{Enabled: true},
+	})
 }
 
 func reapplyRemoteOptions(ctx context.Context, active *restoreCluster, db *workerCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error, rust bool) error {
