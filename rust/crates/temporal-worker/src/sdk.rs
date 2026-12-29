@@ -13,14 +13,12 @@ use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::api::{
     deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
 };
-use temporal_proto::temporal::{
-    server::api::{
-        deployment::v1::{
-            CheckTaskQueuesHavePollersActivityArgs,
-            CheckWorkerDeploymentUserDataPropagationRequest, SyncDeploymentVersionUserDataRequest,
-        },
-        matchingservice::v1::matching_service_server::MatchingService,
+use temporal_proto::temporal::server::api::{
+    deployment::v1::{
+        CheckTaskQueuesHavePollersActivityArgs, CheckWorkerDeploymentUserDataPropagationRequest,
+        SyncDeploymentVersionUserDataRequest,
     },
+    matchingservice::v1::matching_service_server::MatchingService,
 };
 use temporal_worker_versioning::{Version, version};
 use temporalio_client::Client;
@@ -97,7 +95,14 @@ impl NamespaceMatching {
     #[allow(deprecated)]
     async fn has_pollers(&self, input: RawValue) -> anyhow::Result<bool> {
         let args = decode::<CheckTaskQueuesHavePollersActivityArgs>(input)?;
-        crate::deployment::workflow::pollers::has_pollers(self.service.as_ref(), &self.id, &self.name, args).await.map_err(anyhow::Error::msg)
+        crate::deployment::workflow::pollers::has_pollers(
+            self.service.as_ref(),
+            &self.id,
+            &self.name,
+            args,
+        )
+        .await
+        .map_err(anyhow::Error::msg)
     }
 }
 

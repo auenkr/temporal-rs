@@ -69,8 +69,11 @@ pub(crate) async fn has_pollers(
     Ok(false)
 }
 
-
-pub(crate) fn register(registry:&mut Registry,matching:Arc<dyn MatchingService>,namespace_id:String){
+pub(crate) fn register(
+    registry: &mut Registry,
+    matching: Arc<dyn MatchingService>,
+    namespace_id: String,
+) {
     registry.activity("CheckIfTaskQueuesHavePollers", move |ctx,input| {
         let matching=matching.clone();
         let id=namespace_id.clone();

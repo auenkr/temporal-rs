@@ -101,7 +101,9 @@ impl Components {
     /// Allow version cleanup only alongside live registration in the same disposable namespace.
     pub fn with_deployment_deletion(mut self, namespace: &str) -> Result<Self, String> {
         deployment::validate(namespace)?;
-        if namespace != self.dependencies.namespace || !matches!(self.deployment, Some(Deployment::Registration(_))) {
+        if namespace != self.dependencies.namespace
+            || !matches!(self.deployment, Some(Deployment::Registration(_)))
+        {
             return Err("deployment deletion requires matching deployment registration".into());
         }
         self.deployment_deletion = true;
@@ -328,7 +330,11 @@ impl NamespaceRuntime for Components {
                                 self.deployment_deletion,
                             );
                             if self.deployment_deletion {
-                                workflow::pollers::register(&mut registry, matching.clone(), namespace.id().to_owned());
+                                workflow::pollers::register(
+                                    &mut registry,
+                                    matching.clone(),
+                                    namespace.id().to_owned(),
+                                );
                             }
                             workflow::register_matching(
                                 &mut registry,

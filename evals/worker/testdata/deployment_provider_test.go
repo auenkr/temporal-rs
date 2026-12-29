@@ -55,7 +55,9 @@ func TestDeploymentProvider(t *testing.T) {
 	must(err)
 	if owner == cluster.Rust {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+target)
-        if os.Getenv("DEPLOYMENT_DELETE")=="1" { env=append(env,"TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target) }
+		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
+			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
+		}
 	}
 	services := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
 	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, Env: env, LogDir: os.Getenv("RESULTS"),
@@ -149,16 +151,20 @@ func TestDeploymentProvider(t *testing.T) {
 		must(r.Get(&resp))
 		return resp.State
 	}
-	remove:=func(v string) error {
-u,err:=selected.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:parent,UpdateName:wd.DeleteVersion,Args:[]any{&d.DeleteVersionArgs{Identity:"operator",Version:v}},WaitForStage:client.WorkflowUpdateStageCompleted})
-if err!=nil{return err}
-return u.Get(ctx,nil)
-}
-if os.Getenv("DEPLOYMENT_DELETE")=="1" {
-require.ErrorContains(t,remove(key),"active pollers")
-for _,q:=range families{ check(q,e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE,0) }
-}
-before := state()
+	remove := func(v string) error {
+		u, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, Args: []any{&d.DeleteVersionArgs{Identity: "operator", Version: v}}, WaitForStage: client.WorkflowUpdateStageCompleted})
+		if err != nil {
+			return err
+		}
+		return u.Get(ctx, nil)
+	}
+	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
+		require.ErrorContains(t, remove(key), "active pollers")
+		for _, q := range families {
+			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, 0)
+		}
+	}
+	before := state()
 	require.Len(t, before.Versions, 1)
 	require.Equal(t, "__unversioned__", before.RoutingConfig.CurrentVersion)
 	require.NotEmpty(t, before.ConflictToken)
@@ -177,12 +183,14 @@ before := state()
 		must(run.Get(ctx, &result))
 		require.Equal(t, q, result)
 	}
-	if os.Getenv("DEPLOYMENT_DELETE")=="1" {
-require.ErrorContains(t,remove(key),"current or ramping")
-deleteSpares(t,ctx,selected,queues,target,nsID,name,parent,remove,state)
-for _,q:=range families{check(q,e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,1)}
-}
-after := state()
+	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
+		require.ErrorContains(t, remove(key), "current or ramping")
+		deleteSpares(t, ctx, selected, queues, target, nsID, name, parent, remove, state)
+		for _, q := range families {
+			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
+		}
+	}
+	after := state()
 	require.Equal(t, key, after.RoutingConfig.CurrentVersion)
 	require.Equal(t, int64(1), after.RoutingConfig.RevisionNumber)
 	for _, id := range ids {
