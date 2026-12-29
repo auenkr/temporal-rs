@@ -1,7 +1,7 @@
 # Temporal manual canaries against the Cadence case list
 
-**2026-12-29.** The 25 manual workflows cover all 15 reference
-families to some degree. Nine have equivalent observable checks and six
+**2026-12-29.** The 30 manual workflows cover all 15 reference
+families to some degree. Ten have equivalent observable checks and five
 have partial coverage. Batch accounting after Worker loss remains failed.
 
 ## What was compared
@@ -13,8 +13,8 @@ open that implementation. Its checker needs at least one completion per
 enabled type, permits continued predecessors and rejects other required
 closes. Expected cancellation or termination of nested targets is separate.
 
-The Temporal snapshot is [715b89130](https://github.com/auenkr/temporal-rs/tree/715b8913033e3b7b60f0e334c54082bdb84aa217/evals/cmd/sdk-canary)
-with [25 manual workflows](sdk-canary-runbook.md), Go server
+The Temporal snapshot is [d2c0c60d1](https://github.com/auenkr/temporal-rs/tree/d2c0c60d117137335b07e0463d7df175f8ced79c/evals/cmd/sdk-canary)
+with [30 manual workflows](sdk-canary-runbook.md), Go server
 `6f1263af4e13f70502187053004d4680d582e043`, Go SDK v1.51.0 and disposable
 PostgreSQL. The [root](../../evals/cmd/sdk-canary/main.go) combines
 several behaviors. The [checker](../../evals/scripts/check-sdk-canary.py)
@@ -29,6 +29,8 @@ The [live consolidation check](https://github.com/auenkr/temporal-rs/actions/run
 verified 21 manual triggers and nine archives without new service runs.
 The [expanded launcher check](https://github.com/auenkr/temporal-rs/actions/runs/52522067997/job/162493732892)
 verified 25 manual triggers, 14 archives and 16 offline SDK replays.
+The [consolidated launcher check](https://github.com/auenkr/temporal-rs/actions/runs/52529460368/job/162518857838)
+verified 30 manual triggers, 22 artifacts and 54 offline SDK replays.
 See [integration details](sdk-canary-manual-candidate.md#consolidated-public-sdk-coverage-on-91ec31a0e).
 
 **Equivalent** means the main observable behavior was checked with the
@@ -42,13 +44,13 @@ Other repository tests and Cadence's completion totals do not count here.
 |---|---|---|
 | [sanity](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/sanity.go) | Partial · [Static matrix][static] checked 48 rounds and 144 closed runs across all 16 server mixes. Each round includes a named child and completed successor. | No parent fans out to the full set of probes and verifies each required type. |
 | [echo](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/echo.go) | Equivalent · [Structured echo](sdk-signal-chain.md) returns a large integer, float, pointers, slice, Unicode and map through activity and child. | One packet on each homogeneous stack. |
-| [signal](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/signal.go) | Equivalent · [Signal chain](sdk-signal-chain.md) checks activity to parent, child handle delivery and external child to parent signaling. | One parent and child per stack, with stable owners. |
+| [signal](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/signal.go) | Equivalent · [Signal chain](sdk-signal-chain.md) checks activity to parent, child handle delivery and external child to parent signaling. | [History replacement](sdk-signal-history.md) also passed with one open child. No cross-namespace delivery. |
 | [visibility](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/visibility.go) | Equivalent · [Live handoffs][live] list the running ID, verify its run and read history before and after eight replacements. [Soak][soak] checks four closed pages per arm and SQL rows. | The SDK client makes these calls outside the activity. The observations sample specific instants. |
 | [concurrent-execution](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/concurrentExec.go) | Partial · [Soak][soak] reached three open Go roots and four Rust roots. [Cold replay][cold] reconstructed 361 events with matching public pages. | These are separate tests. No sliding window of concurrent activities within one paginated workflow. |
 | [query](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/query.go) | Equivalent · [Reset][reset] queries ready, ready/A and ready/A/B on one open run, then ready/A/B on its successor. | The client issues the queries directly. Cadence uses activities. |
-| [timeout](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/timeout.go) | Equivalent · [Timer probe](sdk-timer-timeout.md) catches terminal StartToClose and rejects spurious success. [Application loss][loss] checks a successful retry. | Single terminal attempt, no cron recurrence. |
+| [timeout](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/timeout.go) | Equivalent · [Timer probe](sdk-timer-timeout.md) catches terminal StartToClose and rejects spurious success. [Application loss][loss] checks a successful retry. | [Timer handoff](sdk-timer-handoff.md) covers pending and offline expiry. The terminal activity timeout precedes replacement. |
 | [localactivity](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/localactivity.go) | Equivalent · [Local decisions][local] select odd and even remote echoes. The even case retries locally. The replacement worker and offline replay reuse persisted markers. | [Loss before persistence](sdk-local-loss.md) repeats local work. [History replacement](sdk-local-history-handoff.md) preserves the stored marker. These are separate windows. |
-| [cancellation](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/cancellation.go) | Equivalent · [Child cancellation](sdk-child-cancel.md) checks context, activity and external requests, typed errors in the parent and an unaffected sibling. [Explicit cancellation][cancel] covers batch targets. | The parent remains live. Parent closure and server replacement are outside this case. |
+| [cancellation](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/cancellation.go) | Equivalent · [Child cancellation](sdk-child-cancel.md) checks context, activity and external requests, typed errors in the parent and an unaffected sibling. [Explicit cancellation][cancel] covers batch targets. | [Live cancellation](sdk-child-history.md) and [parent close](sdk-parent-close-history.md) cover both History directions with four children below the processor threshold. |
 | [retry](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/retry.go) | Partial · [Static matrix][static] forces failure then attempt two. [Application loss][loss] covers timeout recovery across 16 mixes in two source runs. | No parallel failure and heartbeat-timeout retries carrying durable progress through multiple attempts. |
 | [reset](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/reset.go) | Partial · [Reset][reset] and [mixed reset][mixed] verify the saved task, shared prefix, reapplied signal, new current ID and terminal histories. | [History replacement](temporal-sdk-reset-handoff.md) also passed on an open top-level run. The Cadence child and pending-activity sequence remains open. |
 
@@ -58,8 +60,8 @@ Other repository tests and Cadence's completion totals do not count here.
 |---|---|---|
 | [searchAttributes](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/searchAttributes.go) | Equivalent · [Typed search][search] checks keyword and integer aliases, four upserts per arm, filtered membership, counts and persisted values. | [Cursor tests](sdk-canary-search.md) cover stable results and one newly matching closed row after Frontend replacement. No Elasticsearch or Cadence time-window predicate. |
 | [batch](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/batch.go) | Partial · [Explicit cancellation][cancel] and [six-page selection][chain] exercised Go and Rust system Workers with Go Frontend, History and Matching. Eleven selected targets and two exclusions were checked in the chain. | Cadence terminates a nested population and checks counts. Cancellation of independent roots has different terminal and parent effects. Recovery failures remain below. |
-| [archival.history](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/historyArchival.go) | Equivalent · [Filestore][archive] returned eight archived histories identical to the live originals after primary deletion. | [Both Frontend readers](sdk-archive-frontend-swap.md) checked short histories on local files. No large-result stress or remote provider. |
-| [archival.visibility](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/visibilityArchival.go) | Equivalent · [Filestore][archive] checks filtered identities, memo, status and length after live visibility drained and SQL rows disappeared. | [Both readers](sdk-archive-frontend-swap.md) checked one matching row per filter. No multi-page archive traversal. |
+| [archival.history](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/historyArchival.go) | Equivalent · [Filestore][archive] returned eight archived histories identical to the live originals after primary deletion. | [First token transfer](sdk-archive-history-token.md) resumed five-event filestore histories. No large-result stress or remote provider. |
+| [archival.visibility](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/visibilityArchival.go) | Equivalent · [Filestore][archive] checks filtered identities, memo, status and length after live visibility drained and SQL rows disappeared. | [First visibility token](sdk-archive-cursor.md) resumed at the second record and reached an empty page. Local filestore only. |
 
 The [advanced Cadence job](https://github.com/auenkr/cadence-rust/blob/299022cddd2c19a57335a9a58871443a2250fa66/.github/workflows/canary-advanced.yml)
 provisions Elasticsearch, Kafka and filestore archival. Record the
@@ -74,6 +76,14 @@ identify artifacts and checks beyond the seven-day retention window.
 
 | Evidence | Tested SHA | Record |
 |---|---|---|
+| [Pending timers](https://github.com/auenkr/temporal-rs/actions/runs/52522949283/job/162496729064) | `215ff150a` | [Two timer IDs and deadlines](sdk-timer-handoff.md) |
+| [Offline expiry producer](https://github.com/auenkr/temporal-rs/actions/runs/52526727130/job/162509584641) | `2e789161c` | Failed final comparison. [Corrected retained check](https://github.com/auenkr/temporal-rs/actions/runs/52528696732/job/162516253492) passed both recovery paths. |
+| [Signal replacement](https://github.com/auenkr/temporal-rs/actions/runs/52521403882/job/162491485731) | `3691168ab` | [Parent and child checkpoints](sdk-signal-history.md) |
+| [Child cancellation](https://github.com/auenkr/temporal-rs/actions/runs/52523200036/job/162497581465) | `3a345359a` | [Three routes](sdk-child-cancel.md) |
+| [Live cancellation](https://github.com/auenkr/temporal-rs/actions/runs/52524920598/job/162503450280) | `bc68b5fb2` | [Four open children](sdk-child-history.md) |
+| [Parent close](https://github.com/auenkr/temporal-rs/actions/runs/52526816778/job/162509871462) | `4f1e5207a` | [Four policies](sdk-parent-close-history.md) |
+| [Archived visibility transfer](https://github.com/auenkr/temporal-rs/actions/runs/52522585903/job/162495502039) | `cb6421f0f` | [Visibility cursor](sdk-archive-cursor.md) |
+| [Archived event transfer](https://github.com/auenkr/temporal-rs/actions/runs/52524597535/job/162502343971) | `87cf9c4f8` | [Event cursor](sdk-archive-history-token.md) |
 | [Terminal timeout](https://github.com/auenkr/temporal-rs/actions/runs/52520383717/job/162488050680) | `3cf1be701` | [18 events per arm](sdk-timer-timeout.md) |
 | [Signal chain](https://github.com/auenkr/temporal-rs/actions/runs/52519081839/job/162483635612) | `f5ce0943d` | [Echo, signals and query](sdk-signal-chain.md) |
 | [Stable pages](https://github.com/auenkr/temporal-rs/actions/runs/52516634404/job/162475375069) | `8eb7db669` | [Frontend cursor](sdk-canary-search.md) |
@@ -116,9 +126,9 @@ The batch still reported 10 while histories and SQL confirmed 11.
 3. **Exercise activity failure paths.** Fan out activities in one
    workflow and restore heartbeat progress
    on retry. Check typed errors, paginated replay and each result.
-4. **Complete workflow interactions.** Route cancellation
-   through child and external handles. Require the parent to observe the
-   intended child outcome and distinguish required from nested closes.
+4. **Extend parent close.** Exercise automatic enforcement above the
+   processor threshold with both system Worker implementations. Check the
+   resulting child outcomes and preserve the abandoned control.
 5. **Extend advanced coverage.** Check custom time filters and large
    multi-page archived histories. Validate provider-specific behavior
    separately before extending the local filestore claim.

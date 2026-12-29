@@ -713,3 +713,50 @@ ten local histories, four signal histories and two timer histories.
 SQL evidence came from retained producer receipts. No server or database
 ran in this check. The earlier strict batch accounting failures remain
 open. Archive cursor transfer and live signal handoff are separate work.
+
+## Consolidated handoffs and archived tokens on d0a8becae
+
+Use the net change from `d0a8becae` through the documented tip. For a
+base that already includes timer handoff and expiry through `0ad76cdc7`,
+take `d2c0c60d1` and the documentation follow-up. Exclude intermediate
+triggers and the separate verifier branch. The combined code includes
+the following eight sources in addition to the earlier 14.
+
+| Mode | Producer run | Artifact | Scope |
+|---|---|---|---|
+| [Pending timers](sdk-timer-handoff.md) | 52522949283 | 18146217196 | Two pending deadlines before and after replacement |
+| [Offline expiry](sdk-timer-handoff.md) | 52526727130 | 18147891307 | Failed final comparison, recovered by retained validation 52528696732 |
+| [Signal replacement](sdk-signal-history.md) | 52521403882 | 18144118745 | Parent and child histories and query checkpoints |
+| [Child cancellation](sdk-child-cancel.md) | 52523200036 | 18146061501 | Three typed cancellations and an unaffected control |
+| [Live child cancellation](sdk-child-history.md) | 52524920598 | 18146343307 | Five workflows across both History directions |
+| [Normal parent close](sdk-parent-close-history.md) | 52526816778 | 18147302064 | Four children below the processor threshold |
+| [Archived visibility](sdk-archive-cursor.md) | 52522585903 | 18145357065 | First list token across four Frontend replacements |
+| [Archived events](sdk-archive-history-token.md) | 52524597535 | 18146811390 | First event token across four Frontend replacements |
+
+The exclusive launcher modes use one History replacement on gggg and
+grgg. Signal SQL reads two workflows and requires the exact two parent
+signals before replacement. Child cancellation and parent close each
+read five workflows, requiring four readiness signals in the parent.
+Parent close additionally checks the pending child policies. Offline
+expiry checks the second SQL sample while History is stopped. All other
+handoffs keep their after-replacement checks. Archived visibility and
+history transfers were verified as separate inputs.
+
+The strict batch failures remain open. The first offline timer run
+52524892041 failed its event-count check. Producer 52526727130 also
+remains failed despite successful SDK replay and SQL verification.
+Its corrected checker confirms a single fire, long cancellation and
+either direct execution or explicitly linked sticky timeout recovery.
+The archive visibility quota failure 52520715775 and the earlier
+closed-client failure 52515229319 remain recorded in the source notes.
+
+[Actions check 52529460368](https://github.com/auenkr/temporal-rs/actions/runs/52529460368/job/162518857838)
+passed at `237808e48`, differing from `d2c0c60d1` only by the temporary
+verifier. It checked 30 manual-only workflows, formatting, five binaries,
+public SDK dependencies, four launcher guard tests and eight pre-start
+conflict rejections. All 22 retained archives passed producer run, commit,
+artifact ID, name, digest and Go pin checks. SDK replay covered 54
+histories including 10 local, six static signal and timer, four timer
+handoff, four live signal and 30 child-family histories. The verifier
+checked saved SQL receipts and open prefixes. No new database queries,
+server runs or service implementation changes were part of consolidation.

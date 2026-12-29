@@ -10,7 +10,7 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
-* This guide covers the 25 manual workflows at `715b89130`. The previous
+* This guide covers the 30 manual workflows at `d2c0c60d1`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -42,7 +42,7 @@ application worker crash exercise different processes.
 All inputs are booleans, initially false. Leave unlisted inputs off.
 Each workflow file is under [workflows](../../.github/workflows/) and
 uses its default artifact name plus `.yml` as the filename, except for
-`temporal-sdk-local-activity.yml` and `temporal-sdk-local-history.yml`.
+artifacts starting with `sdk-`, whose files add the prefix `temporal-`.
 
 | GitHub Actions workflow | Default comparison | Default artifact |
 |---|---|---|
@@ -52,6 +52,11 @@ uses its default artifact name plus `.yml` as the filename, except for
 | [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
 | [Temporal SDK terminal timeout and timers](sdk-timer-timeout.md) | Typed terminal timeout, one fired and one canceled timer | `temporal-sdk-timer` |
 | [SDK parent and child signals](sdk-signal-chain.md) | Three signal routes, structured echo and two query phases | `sdk-signal-chain` |
+| [SDK parent and child signals across History replacement](sdk-signal-history.md) | Both directions at child readiness | `sdk-signal-history` |
+| [SDK child cancellation propagation](sdk-child-cancel.md) | Three typed cancellations and a surviving sibling | `sdk-child-cancel` |
+| [SDK child cancellation across History handoff](sdk-child-history.md) | Both directions with four children ready | `sdk-child-history` |
+| [SDK parent close across History handoff](sdk-parent-close-history.md) | Default, terminate, request cancel and abandon | `sdk-policy-history` |
+| [Temporal SDK pending timers across History replacement](sdk-timer-handoff.md) | Two pending timers in both directions | `temporal-sdk-timer-handoff` |
 | [Temporal SDK filtered visibility cursor across Frontend replacement](sdk-canary-search.md) | Stable membership across both Frontend swaps | `temporal-sdk-search-pages` |
 | [Temporal SDK visibility membership changes across Frontend replacement](sdk-canary-search.md) | One new match after page one, with Go restart control | `temporal-sdk-search-membership` |
 | [Temporal SDK search across service replacement](sdk-canary-search.md) | Four Frontend or History changes with stable typed aliases | `temporal-sdk-search-swap` |
@@ -79,6 +84,9 @@ named option unless the row calls for a combination.
 
 | Workflow | Input | Effect and artifact |
 |---|---|---|
+| Timer handoff | `expire_offline` | Stop through the short deadline, `temporal-sdk-timer-expiry` |
+| Archive | [transfer_cursor](sdk-archive-cursor.md) | Transfer the first archived visibility token, `temporal-sdk-archive-cursor` |
+| Archive | [transfer_history](sdk-archive-history-token.md) | Transfer the first archived event token, `temporal-sdk-archive-history` |
 | Reset across signals | `mixed` | Add grgg, rggg and rrgg to gggg and rrrr, `temporal-sdk-reset-mixed` |
 | Local activity restart | `loss` | Kill the first worker before the marker is durable, same `sdk-local-activity` artifact |
 | Live rollback | `open_sql` | Graceful held snapshots, same default artifact |
