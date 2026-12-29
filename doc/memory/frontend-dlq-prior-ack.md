@@ -1,5 +1,8 @@
 # Frontend namespace DLQ refill after a prior acknowledgment
 
+See [ordinary Worker ingress](frontend-dlq-ingress.md) for the independent
+PostgreSQL collision test, both allocators and recovery limits.
+
 ## Why this case
 
 The [Frontend audit](frontend-trace.md#remaining-incompatibility) identifies
