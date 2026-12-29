@@ -1,0 +1,252 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	deployment "go.temporal.io/api/deployment/v1"
+	e "go.temporal.io/api/enums/v1"
+	h "go.temporal.io/api/history/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	d "go.temporal.io/server/api/deployment/v1"
+	m "go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/sdk"
+	wd "go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestDeploymentLive(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Fatal("disposable Actions only")
+	}
+	runTakeover(t, func(ctx context.Context, p deploymentProbe) {
+		if !strings.HasPrefix(p.namespace, "evals-") {
+			t.Fatal(p.namespace)
+		}
+		const name, build, key = "live-ramp", "build", "live-ramp.build"
+		parent, version := wd.GenerateDeploymentWorkflowID(name), wd.GenerateVersionWorkflowID(name, build)
+		cli := p.client
+		stop := p.startGo()
+		defer func() { stop() }()
+		switchTo := func(start func() func()) { stop(); stop = func() {}; stop = start() }
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := func(id, typ string, input any) string {
+			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: p.queue}, typ, input)
+			must(err)
+			return run.GetRunID()
+		}
+		current := func(id string) string {
+			r, err := cli.DescribeWorkflowExecution(ctx, id, "")
+			must(err)
+			return r.WorkflowExecutionInfo.Execution.RunId
+		}
+		await := func(what string, ok func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(40 * time.Second)
+			for !ok() {
+				if time.Now().After(deadline) {
+					t.Fatalf("timeout waiting for %s", what)
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+		update := func(id, op string, in, out any) {
+			t.Helper()
+			u, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: id, UpdateName: op, Args: []any{in}, WaitForStage: client.WorkflowUpdateStageCompleted})
+			must(err)
+			must(u.Get(ctx, out))
+		}
+		state := func() *d.WorkerDeploymentLocalState {
+			r, err := cli.QueryWorkflow(ctx, parent, "", wd.QueryDescribeDeployment)
+			must(err)
+			var resp d.QueryDescribeWorkerDeploymentResponse
+			must(r.Get(&resp))
+			return resp.State
+		}
+		since := timestamppb.Now()
+		const active = e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
+		cfg := &deployment.RoutingConfig{CurrentVersion: key, CurrentDeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CurrentVersionChangedTime: since, RevisionNumber: 7}
+		token := []byte("initial")
+		first := map[string]string{}
+		first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name, State: &d.WorkerDeploymentLocalState{RoutingConfig: cfg, CreateTime: since, ConflictToken: token, Versions: map[string]*d.WorkerDeploymentVersionSummary{key: {Version: key, Status: active, CreateTime: since, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since}}}})
+		first[version] = start(version, wd.WorkerDeploymentVersionWorkflowType, &d.WorkerDeploymentVersionWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, VersionState: &d.VersionLocalState{Version: &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CreateTime: since, Status: active, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since, RevisionNumber: 4, SyncBatchSize: 1}})
+		families := []string{"live-z", "live-a"}
+		for _, q := range families {
+			old := current(version)
+			update(version, wd.RegisterWorkerInDeploymentVersion, &d.RegisterWorkerInVersionArgs{Version: key, TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, RoutingConfig: cfg}, nil)
+			await("registration", func() bool { return current(version) != old })
+		}
+		check := func(rev int64, status e.WorkerDeploymentVersionStatus, versionRev int64) {
+			t.Helper()
+			await("settled routing", func() bool {
+				s := state()
+				if s.RoutingConfig.RevisionNumber != rev || len(s.PropagatingRevisions) != 0 || s.Versions[key].Status != status {
+					return false
+				}
+				for _, q := range families {
+					r, err := p.matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: p.namespaceID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+					must(err)
+					stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+					v := stored.GetVersions()[build]
+					if !proto.Equal(stored.GetRoutingConfig(), s.RoutingConfig) || v.GetStatus() != status || v.GetRevisionNumber() != versionRev {
+						return false
+					}
+				}
+				return true
+			})
+			t.Logf("settled two families routing=%d version=%d status=%v", rev, versionRev, status)
+		}
+		check(7, active, 4)
+		for i, percent := range []float32{25, 50, 0} {
+			if i == 1 {
+				switchTo(p.startGo)
+			} else {
+				switchTo(p.startRust)
+			}
+			target := "__unversioned__"
+			if percent == 0 {
+				target = ""
+			}
+			old := current(version)
+			var out d.SetRampingVersionResponse
+			update(parent, wd.SetRampingVersion, &d.SetRampingVersionArgs{Identity: "operator", Version: target, Percentage: percent, ConflictToken: token}, &out)
+			if len(out.ConflictToken) == 0 || bytes.Equal(token, out.ConflictToken) || out.PreviousPercentage != []float32{0, 25, 50}[i] {
+				t.Fatalf("unexpected ramp response %v", &out)
+			}
+			token = out.ConflictToken
+			await("propagation continuation", func() bool { return current(version) != old })
+			check(int64(i+8), active, 4)
+			s := state()
+			if !bytes.Equal(s.ConflictToken, token) || s.RoutingConfig.RampingVersion != target || s.RoutingConfig.RampingVersionPercentage != percent || s.RoutingConfig.CurrentVersion != key {
+				t.Fatalf("bad routing %v", s)
+			}
+		}
+		var out d.SetCurrentVersionResponse
+		update(parent, wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Identity: "operator", Version: "__unversioned__", ConflictToken: token}, &out)
+		check(11, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, 6)
+		// The parent can publish Drained before the version receives its signal acknowledgement.
+		// Follow the chain until the run that sent the summary has continued.
+		cursor := first[version]
+		await("closed summary sender", func() bool {
+			for cursor != current(version) {
+				events := cli.GetWorkflowHistory(ctx, version, cursor, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				sent := false
+				next := ""
+				for events.HasNext() {
+					event, err := events.Next()
+					must(err)
+					if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName() == "sync-version-summary" {
+						sent = true
+					}
+					if a := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+						next = a.NewExecutionRunId
+					}
+				}
+				if next == "" || next == cursor {
+					t.Fatal("broken version chain", cursor)
+				}
+				cursor = next
+				if sent {
+					return true
+				}
+			}
+			return false
+		})
+		stop()
+		stop = func() {}
+		signals := map[string]int{}
+		writes := map[int64][]string{}
+		completed := map[int64]int{}
+		for id, run := range first {
+			last := current(id)
+			count := 0
+			for run != last {
+				if run == "" || count >= 25 {
+					t.Fatal("invalid chain", id)
+				}
+				events := cli.GetWorkflowHistory(ctx, id, run, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				history := &h.History{}
+				owners := map[int64]int64{}
+				run = ""
+				for events.HasNext() {
+					event, err := events.Next()
+					must(err)
+					history.Events = append(history.Events, event)
+					if event.GetWorkflowTaskFailedEventAttributes() != nil || event.GetActivityTaskFailedEventAttributes() != nil || event.GetSignalExternalWorkflowExecutionFailedEventAttributes() != nil {
+						t.Fatal(event)
+					}
+					if a := event.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().GetName() == "SyncDeploymentVersionUserData" {
+						var req d.SyncDeploymentVersionUserDataRequest
+						must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						rev := req.GetUpdateRoutingConfig().GetRevisionNumber()
+						if rev >= 8 && rev <= 10 {
+							if len(req.Sync) != 1 {
+								t.Fatal(&req)
+							}
+							writes[rev] = append(writes[rev], req.Sync[0].Name)
+							owners[event.EventId] = rev
+						}
+					}
+					if done := event.GetActivityTaskCompletedEventAttributes(); done != nil {
+						if rev, ok := owners[done.ScheduledEventId]; ok {
+							want := rustScheduler
+							if rev == 9 {
+								want = goScheduler
+							}
+							if done.Identity != want {
+								t.Fatalf("revision %d unexpected writer %q", rev, done.Identity)
+							}
+							completed[rev]++
+						}
+					}
+					if a := event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
+						if a.Header == nil || len(a.Header.Fields) != 0 {
+							t.Fatal("external signal header", a)
+						}
+						signals[a.SignalName]++
+					}
+					if a := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+						run = a.NewExecutionRunId
+					}
+				}
+				replayer := worker.NewWorkflowReplayer()
+				replayer.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: wd.WorkerDeploymentWorkflowType})
+				replayer.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: wd.WorkerDeploymentVersionWorkflowType})
+				must(replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history))
+				data, err := proto.Marshal(history)
+				must(err)
+				cmd := p.command("--replay")
+				cmd.Stdin = bytes.NewReader(data)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Rust replay %s %d: %v %s", id, count, err, output)
+				}
+				must(os.WriteFile(fmt.Sprintf("%s/%s-%02d.pb", os.Getenv("RESULTS"), strings.ReplaceAll(id, ":", "_"), count), data, 0600))
+				count++
+			}
+			t.Logf("dual replay %s %d closed histories", id, count)
+		}
+		for rev := int64(8); rev <= 10; rev++ {
+			if strings.Join(writes[rev], ",") != "live-a,live-z" || completed[rev] != 2 {
+				t.Fatal(writes, completed)
+			}
+		}
+		if signals["propagation-complete"] != 4 || signals["demote-version"] != 1 || signals["sync-version-summary"] != 1 {
+			t.Fatal(signals)
+		}
+		t.Log("verified external signal headers", signals, writes)
+	})
+}

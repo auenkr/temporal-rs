@@ -62,6 +62,18 @@ func takeoverTarget(ctx workflow.Context) (string, error) {
 // A schedule that never rests goes back and forth between Go and Rust workers, also in the middle
 // of runs and across continue-as-new. Then both sides replay every run.
 func TestScheduleTakeover(t *testing.T) {
+	runTakeover(t, nil)
+}
+
+type deploymentProbe struct {
+	namespace, namespaceID, queue string
+	client                        client.Client
+	matching                      matchingservice.MatchingServiceClient
+	startGo, startRust            func() func()
+	command                       func(...string) *exec.Cmd
+}
+
+func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
@@ -177,6 +189,11 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 	}
 
+	if probe != nil {
+		signalMode = true
+		probe(ctx, deploymentProbe{env.Namespace, namespaceID, queue, cli, matching, startGo, func() func() { return startRust(false) }, rustCommand})
+		return
+	}
 	t.Run("namespace-restore", func(t *testing.T) { verifyRestore(t, ctx, cli, env.Namespace, namespaceID, rustCommand) })
 
 	schedule := func(interval time.Duration, notes string) *schedulepb.Schedule {
