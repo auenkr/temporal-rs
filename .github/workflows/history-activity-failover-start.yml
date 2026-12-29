@@ -7,6 +7,12 @@ on:
         type: choice
         options: [matching, history]
         default: matching
+      modes:
+        description: Which services are Rust, out of go, sender, receiver, history, matching and both
+        default: go matching history both
+  push:
+    branches: [t3/claude-history-activity-retries]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
@@ -42,6 +48,7 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      MODES: ${{ inputs.modes || 'go matching history both' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -71,7 +78,7 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           wait "$rust"
-      - name: All Go, then Rust History on the first, second and both clusters
+      - name: Rust History and Matching in turn
         working-directory: evals
         shell: bash
         env:
@@ -82,7 +89,7 @@ jobs:
             printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
           fi
           failed=0
-          for peers in go sender receiver history; do
+          for peers in $MODES; do
             export RESTORE_RUST_PEERS="$peers" RESULTS="$GITHUB_WORKSPACE/results/$peers"
             mkdir -p "$RESULTS"
             for db in global_active visibility_active global_standby visibility_standby; do
@@ -94,8 +101,9 @@ jobs:
             echo "::group::$peers"
             if ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log"; then outcome=passed; else outcome=failed; failed=1; fi
             echo "::endgroup::"
-            case "$peers" in go) want=0 ;; history) want=2 ;; *) want=1 ;; esac
-            test "$(grep -c ' Rust history pid=' "$RESULTS/control.log")" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
+            case "$peers" in go) want='0 0' ;; matching) want='0 2' ;; history) want='2 0' ;; both) want='2 2' ;; *) want='1 0' ;; esac
+            rust="$(grep -c ' Rust history pid=' "$RESULTS/control.log") $(grep -c ' Rust matching pid=' "$RESULTS/control.log")"
+            test "$rust" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
             echo "- $peers: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"
