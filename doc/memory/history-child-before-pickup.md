@@ -29,3 +29,35 @@ This control establishes the before-pickup ordering with bounded
 post-close polling. It cannot estimate natural race frequency or exclude
 delivery beyond that window. No broad inventory ran, and the original
 strict totals and unmatched rows are unchanged.
+
+## Rust Matching with both History implementations
+
+[Actions 52464559937](https://github.com/auenkr/temporal-rs/actions/runs/52464559937/job/162301298693)
+passed at `fecb6b0df97121aa0d379665f47d6851dea7847b` on
+`wip/dec29-child-matching-pickup`, artifact 18121916412. The focused
+fixture sets both `child_before_pickup` and `child_matching_pair` on
+`history_peer_sidecars`. The temporary caller was removed afterward.
+Each combination used separate databases and trace directories, with
+Go Frontend and Worker. The probe verified executable paths, service
+arguments, PIDs and socket ownership on History 7234 and Matching 7235
+before and after each pair of iterations.
+
+| History | Matching | Passed | Actions run |
+| --- | --- | --- | --- |
+| Go | Go | 2/2 | 52464559937 |
+| Go | Rust | 2/2 | 52464559937 |
+| Rust | Rust | 2/2 | 52464559937 |
+| Rust | Go | 2/2 | 52462162813 (prior evidence) |
+
+The six fresh executions linked parent initiation 5 and child start 6
+to the expected workflow, queue and run. All six histories ended at
+parent-policy termination 3 after schedule 2. The checker found zero
+child completion replies and no worker received a task during any
+five-second post-close poll. Rust Matching examples were Go History run
+`01a2c089-2d0c-72b3-b0d3-65dd0047dc5a` and Rust History run
+`ed5d172c-5d01-4425-93e4-03f225d3e716`.
+
+The Go client overlay observes Frontend completion calls. It does not
+instrument Rust Matching internals. The delivery evidence comes from
+worker polls and persisted histories. These bounded checks leave the
+strict inventory and unmatched rows unchanged.
