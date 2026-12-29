@@ -97,6 +97,9 @@ func (v *evalVisibility) ListWorkflowExecutions(ctx context.Context, req *manage
 			}
 			base := filepath.Join(v.dir, string(req.Namespace))
 			if len(req.NextPageToken) > 0 {
+				if _, err := os.Stat(base + ".midjoin"); err == nil {
+					base += ".second"
+				}
 				if _, err := os.Stat(base + ".release"); os.IsNotExist(err) {
 					if err := os.WriteFile(base+".token", req.NextPageToken, 0600); err != nil {
 						return nil, err

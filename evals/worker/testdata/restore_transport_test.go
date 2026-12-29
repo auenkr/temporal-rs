@@ -252,7 +252,59 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		require.Equal(t, int32(1), info.Attempt)
 		must(os.WriteFile(filepath.Join(dir, "excluded.pb"), raw, 0600))
 		t.Logf("excluded standby still live pid=%d checkpoint=1/3 schedule=%d owner=%s token=%d bytes first=%s", b.frontend.Process.Pid, sid, owner, len(hb.PageToken), first)
-		must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
+		base := filepath.Join(dir, "evals-restore-target")
+		if os.Getenv("RESTORE_MIDJOIN") != "true" {
+			must(os.WriteFile(base+".release", nil, 0600))
+			return saved.RefreshStartTime
+		}
+		// The blocked call already captured its release path. Arm the next page first.
+		must(os.WriteFile(base+".midjoin", nil, 0600))
+		must(os.WriteFile(base+".release", nil, 0600))
+		require.Eventually(t, func() bool {
+			token, err := os.ReadFile(base + ".second.token")
+			return err == nil && len(token) > 0 && read() && string(token) == string(hb.PageToken)
+		}, 75*time.Second, 250*time.Millisecond)
+		require.NotEqual(t, saved.PageToken, hb.PageToken)
+		require.False(t, hb.ListingDone)
+		require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 2, RefreshStartTime: saved.RefreshStartTime}, hb.RefreshStats)
+		second := hb
+		checkSecond := func() {
+			t.Helper()
+			require.Equal(t, second, hb)
+			require.Equal(t, sid, schedule)
+			require.Equal(t, owner, info.StartedIdentity)
+			require.Equal(t, int32(1), info.Attempt)
+			require.Equal(t, 2, strings.Count(logs("active-go"), "RESTORE_RECEIVED "))
+			require.Equal(t, 1, strings.Count(logs("standby-go"), "RESTORE_REQUEST "))
+		}
+		checkSecond()
+		must(os.WriteFile(filepath.Join(dir, "second.pb"), raw, 0600))
+		var missed string
+		for _, line := range strings.Split(logs("active-go"), "\n") {
+			if strings.HasPrefix(line, "RESTORE_RECEIVED ") && line != first {
+				missed = line
+			}
+		}
+		require.NotEmpty(t, missed)
+		must(os.WriteFile(filepath.Join(dir, "missed-receipt"), []byte(missed), 0600))
+		const target = "evals-restore-target"
+		clusters := []*replication.ClusterReplicationConfig{{ClusterName: a.name}, {ClusterName: b.name}}
+		_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
+		must(err)
+		for _, c := range []*restoreCluster{a, b} {
+			require.Eventually(t, func() bool {
+				ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: target}})
+				return err == nil && ns.Info.Id == job.NamespaceID && ns.ConfigVersion == job.RestoreVersion+2 && ns.GetRestoreInfo().GetRestoreId() == job.RestoreID && ns.RestoreInfo.State == enums.NAMESPACE_RESTORE_STATE_RUNNING && len(ns.ReplicationConfig.Clusters) == 2
+			}, 30*time.Second, 250*time.Millisecond)
+		}
+		joined := time.Now()
+		require.Eventually(t, func() bool {
+			return read() && info.LastHeartbeatUpdateTime.AsTime().After(joined)
+		}, 75*time.Second, 250*time.Millisecond)
+		checkSecond()
+		must(os.WriteFile(filepath.Join(dir, "rejoined.pb"), raw, 0600))
+		t.Logf("rejoined while running checkpoint=2/3 schedule=%d token=%d bytes excluded=%s", schedule, len(hb.PageToken), missed)
+		must(os.WriteFile(base+".second.release", nil, 0600))
 		return saved.RefreshStartTime
 	}
 	old := b.frontend.Process.Pid
@@ -503,6 +555,7 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
+	midjoin := os.Getenv("RESTORE_MIDJOIN") == "true"
 	exclude := os.Getenv("RESTORE_EXCLUDE") == "true"
 	outage := os.Getenv("RESTORE_OUTAGE") == "true"
 	if outage {
@@ -711,7 +764,21 @@ func TestRestoreTransport(t *testing.T) {
 				first, err := os.ReadFile(filepath.Join(dir, "first-receipt"))
 				must(err)
 				require.Contains(t, want, string(first))
-				want = []string{string(first)}
+				if midjoin {
+					missed, err := os.ReadFile(filepath.Join(dir, "missed-receipt"))
+					must(err)
+					require.Contains(t, want, string(missed))
+					require.NotEqual(t, string(first), string(missed))
+					for i, line := range want {
+						if line == string(missed) {
+							want = append(want[:i], want[i+1:]...)
+							break
+						}
+					}
+					require.Len(t, want, 2)
+				} else {
+					want = []string{string(first)}
+				}
 			}
 			t.Logf("receiver=%s requests=%v", c.name, requests)
 			require.ElementsMatch(t, want, requests)
@@ -726,7 +793,7 @@ func TestRestoreTransport(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if exclude {
+			if exclude && !midjoin {
 				require.Len(t, ns.ReplicationConfig.Clusters, 1)
 				require.Equal(t, a.name, ns.ReplicationConfig.Clusters[0].GetClusterName())
 				t.Logf("final %s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
@@ -746,7 +813,7 @@ func TestRestoreTransport(t *testing.T) {
 		}))
 		checkReceiver(c)
 	}
-	if os.Getenv("RESTORE_REJOIN") != "true" {
+	if !midjoin && os.Getenv("RESTORE_REJOIN") != "true" {
 		return
 	}
 	require.True(t, exclude)
@@ -770,17 +837,22 @@ func TestRestoreTransport(t *testing.T) {
 	length := checkClosed()
 	closedNamespace, err := admin.NewAdminServiceClient(a.conn).GetNamespace(ctx, get)
 	must(err)
-	require.Equal(t, job.RestoreVersion+2, closedNamespace.ConfigVersion)
+	finalVersion := job.RestoreVersion + 3
 	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, closedNamespace.RestoreInfo.State)
 	rejoin := time.Now()
-	_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
-	must(err)
+	if midjoin {
+		require.Equal(t, finalVersion, closedNamespace.ConfigVersion)
+	} else {
+		require.Equal(t, job.RestoreVersion+2, closedNamespace.ConfigVersion)
+		_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
+		must(err)
+	}
 	checkReplica := func(ctx context.Context, c *restoreCluster) error {
 		ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, get)
 		if err != nil {
 			return err
 		}
-		if ns.ConfigVersion != closedNamespace.ConfigVersion+1 || !proto.Equal(ns.RestoreInfo, closedNamespace.RestoreInfo) {
+		if ns.ConfigVersion != finalVersion || !proto.Equal(ns.RestoreInfo, closedNamespace.RestoreInfo) {
 			return fmt.Errorf("%s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
 		}
 		require.Equal(t, id, ns.Info.Id)
@@ -796,7 +868,7 @@ func TestRestoreTransport(t *testing.T) {
 		must(awaitRestore(ctx, c.name+" rejoined", func(ctx context.Context) error {
 			return checkReplica(ctx, c)
 		}))
-		t.Logf("%s converged version=%d restore=%v elapsed=%s", c.name, closedNamespace.ConfigVersion+1, closedNamespace.RestoreInfo, time.Since(rejoin))
+		t.Logf("%s converged version=%d restore=%v elapsed=%s", c.name, finalVersion, closedNamespace.RestoreInfo, time.Since(rejoin))
 	}
 	// Keep both receivers and the scoped Worker alive beyond convergence.
 	for sample := 0; sample < 3; sample++ {
