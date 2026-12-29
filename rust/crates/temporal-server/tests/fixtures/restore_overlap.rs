@@ -8,9 +8,14 @@ async fn overlap_page_size(name: &str, token: &[u8], requested: i32) -> i32 {
         _ => panic!("unexpected restore namespace"),
     };
     let dir = std::path::PathBuf::from(std::env::var("RESTORE_DIR").unwrap());
-    let release = dir.join(format!("{name}.release"));
+    let suffix = if dir.join(format!("{name}.midjoin")).exists() {
+        ".second"
+    } else {
+        ""
+    };
+    let release = dir.join(format!("{name}{suffix}.release"));
     if !token.is_empty() && !release.exists() {
-        std::fs::write(dir.join(format!("{name}.token")), token).unwrap();
+        std::fs::write(dir.join(format!("{name}{suffix}.token")), token).unwrap();
         while !release.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
