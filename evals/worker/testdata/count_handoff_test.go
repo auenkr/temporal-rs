@@ -36,11 +36,15 @@ func countHandoff(ctx workflow.Context, in migrationCountInput) (int64, error) {
 func TestCountHandoff(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
+	frontend, matching := os.Getenv("COUNT_FRONTEND"), os.Getenv("COUNT_MATCHING")
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, frontend)
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, matching)
+	require.True(t, frontend == cluster.Rust || matching == cluster.Rust)
 	h, first, mode := os.Getenv("COUNT_HISTORY"), os.Getenv("COUNT_FIRST"), os.Getenv("COUNT_MODE")
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, h)
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, first)
 	require.Contains(t, []string{"classic", "sharded"}, mode)
-	suffix := h + "_" + first + "_" + mode
+	suffix := frontend + "_" + matching + "_" + h + "_" + first + "_" + mode
 	require.Equal(t, "temporal_handoff_"+suffix, os.Getenv("DBNAME"))
 	require.Equal(t, "temporal_visibility_handoff_"+suffix, os.Getenv("VISIBILITY_DBNAME"))
 	second := cluster.Rust
@@ -54,7 +58,8 @@ func TestCountHandoff(t *testing.T) {
 	env, err := serverEnvironment()
 	require.NoError(t, err)
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "COUNT_GATE="+gate)
-	impl := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": h, "worker": first}
+	impl := map[string]string{"frontend": frontend, "matching": matching, "history": h, "worker": first}
+	t.Logf("handoff case=%s services=%v", suffix, impl)
 	// Register the isolated namespace before either dedicated poller starts.
 	original := cluster.Services
 	cluster.Services = []string{"matching", "history", "frontend"}
@@ -207,5 +212,5 @@ func TestCountHandoff(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, reg.NamespaceInfo.Id, desc.NamespaceInfo.Id)
 	require.Equal(t, enums.NAMESPACE_STATE_REGISTERED, desc.NamespaceInfo.State)
-	t.Logf("verified handoff %s history=%s worker=%s->%s pid=%d->%d reads=2 completed=1", mode, h, first, second, before["worker"], after["worker"])
+	t.Logf("verified handoff %s history=%s worker=%s->%s frontend=%s matching=%s pid=%d->%d reads=2 completed=1", mode, h, first, second, frontend, matching, before["worker"], after["worker"])
 }

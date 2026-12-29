@@ -65,31 +65,45 @@ jobs:
             '{Replace:{($w):($tmp+"/worker.go"),($f):($tmp+"/frontend.go"),($go+"/service/worker/eval_count.go"):($src+"/count_handoff_worker.go"),($go+"/service/frontend/eval_count.go"):($src+"/count_handoff_gate.go")}}' > "$RUNNER_TEMP/count.json"
           go build -overlay "$RUNNER_TEMP/count.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - name: Build the unmodified opt-in Rust service
+      - name: Hold the Rust Frontend reply after visibility returns in this checkout only
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check evals/count_handoff_gate.rs
+          frontend=crates/temporal-frontend/src/workflow_handler/visibility.rs
+          test "$(grep -Fc 'Ok(CountWorkflowExecutionsResponse {' "$frontend")" = 1
+          sed -i '/Ok(CountWorkflowExecutionsResponse {/i\        hold_count_reply(\&request.namespace, \&request.query, count.count).await?;' "$frontend"
+          cat evals/count_handoff_gate.rs >> "$frontend"
+          test "$(grep -Fc 'hold_count_reply(&request.namespace, &request.query, count.count).await?;' "$frontend")" = 1
           cargo build --locked -p temporal-server --features worker-batch
       - name: Replace only the Worker after a held read
         working-directory: evals
         run: |
           set -euo pipefail
           failed=0
-          for history in go rust; do
-            for first in go rust; do
-              for mode in classic sharded; do
-                suffix="${history}_${first}_$mode"
-                export COUNT_HISTORY="$history" COUNT_FIRST="$first" COUNT_MODE="$mode"
-                export DBNAME="temporal_handoff_$suffix" VISIBILITY_DBNAME="temporal_visibility_handoff_$suffix"
-                export RESULTS="$GITHUB_WORKSPACE/results/$suffix"
-                mkdir "$RESULTS"
-                scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-                if ! ../bin/count.test -test.v -test.timeout=4m -test.run '^TestCountHandoff$' | tee "$RESULTS/test.log" || ! grep -Fq "verified handoff $mode history=$history worker=$first->" "$RESULTS/test.log"; then
-                  failed=1
-                fi
+          passed=0
+          for pair in rust_go go_rust rust_rust; do
+            export COUNT_FRONTEND="${pair%_*}" COUNT_MATCHING="${pair#*_}"
+            for history in go rust; do
+              for first in go rust; do
+                for mode in classic sharded; do
+                  suffix="${pair}_${history}_${first}_$mode"
+                  export COUNT_HISTORY="$history" COUNT_FIRST="$first" COUNT_MODE="$mode"
+                  export DBNAME="temporal_handoff_$suffix" VISIBILITY_DBNAME="temporal_visibility_handoff_$suffix"
+                  export RESULTS="$GITHUB_WORKSPACE/results/$suffix"
+                  mkdir "$RESULTS"
+                  scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
+                  if ! ../bin/count.test -test.v -test.timeout=4m -test.run '^TestCountHandoff$' | tee "$RESULTS/test.log" || ! grep -Fq "verified handoff $mode history=$history worker=$first->" "$RESULTS/test.log"; then
+                    failed=1
+                    echo "::error::Failed handoff $suffix"
+                  else
+                    passed=$((passed+1))
+                  fi
+                done
               done
             done
           done
+          test "$passed" = 24
           exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
