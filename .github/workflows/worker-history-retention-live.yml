@@ -1,5 +1,8 @@
 name: History retention against disposable Admin
 on:
+  push:
+    branches: [wip/dec30-retention-rust-admin]
+    paths: [.github/workflows/worker-history-retention-live.yml]
   workflow_dispatch:
     inputs:
       poller:
@@ -7,7 +10,12 @@ on:
         type: boolean
         default: false
       history:
-        description: History implementation with Go peers
+        description: History implementation
+        type: choice
+        options: [go, rust]
+        default: go
+      frontend:
+        description: Frontend serving the Admin endpoint
         type: choice
         options: [go, rust]
         default: go
@@ -36,8 +44,9 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RETENTION_HISTORY: ${{ inputs.history }}
-      RETENTION_POLLER: ${{ inputs.poller && '1' || '0' }}
+      RETENTION_HISTORY: ${{ inputs.history || 'rust' }}
+      RETENTION_FRONTEND: ${{ inputs.frontend || 'rust' }}
+      RETENTION_POLLER: ${{ (github.event_name == 'push' || inputs.poller) && '1' || '0' }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -61,7 +70,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          if [[ "$RETENTION_HISTORY" == rust ]]; then
+          if [[ "$RETENTION_HISTORY" == rust || "$RETENTION_FRONTEND" == rust ]]; then
             cargo build --locked -p temporal-server
           fi
           cargo test --locked -p temporal-worker --test history_retention_live --no-run --message-format=json > "$RUNNER_TEMP/build.json"
@@ -92,9 +101,11 @@ jobs:
           if [[ "$RETENTION_POLLER" == 1 ]]; then
             test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = 3
             test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 4
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 4
           else
             test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
             test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 3
           fi
           gofmt -d "$fixture"
           cd ../rust

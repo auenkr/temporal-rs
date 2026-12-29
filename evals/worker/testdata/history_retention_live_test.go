@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,11 +54,15 @@ func TestHistoryRetentionLive(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
-	switch owner := os.Getenv("RETENTION_HISTORY"); owner {
-	case cluster.Go, cluster.Rust:
-		impl["history"] = owner
-	default:
-		t.Fatalf("unknown History implementation %q", owner)
+	for _, role := range []string{"frontend", "history"} {
+		owner := os.Getenv("RETENTION_" + strings.ToUpper(role))
+		if owner == "" && role == "frontend" {
+			owner = cluster.Go
+		}
+		if owner != cluster.Go && owner != cluster.Rust {
+			t.Fatalf("unknown %s implementation %q", role, owner)
+		}
+		impl[role] = owner
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
@@ -65,7 +70,33 @@ func TestHistoryRetentionLive(t *testing.T) {
 	})
 	must(err)
 	defer c.Kill()
-	owners := serviceOwners(t, c, "history", 7234, impl["history"], nil, false)
+	owners := c.PIDs()
+	verifyOwners := func() {
+		t.Helper()
+		current := c.PIDs()
+		for _, role := range cluster.Services {
+			pid := current[role]
+			path, err := verifiedExecutable(pid, impl[role])
+			must(err)
+			cmd, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+			must(err)
+			args := strings.Split(strings.TrimSuffix(string(cmd), "\x00"), "\x00")
+			if pid != owners[role] || !slices.Equal(args[1:], []string{"--allow-no-auth", "start", "--service", role}) {
+				t.Fatalf("unexpected %s process pid=%d args=%q", role, pid, args)
+			}
+			t.Logf("%s %s pid=%d executable=%s", role, impl[role], pid, path)
+		}
+		for role, port := range map[string]int{"frontend": 7233, "history": 7234} {
+			out, err := exec.Command("ss", "-H", "-ltnp", fmt.Sprintf("sport = :%d", port)).CombinedOutput()
+			must(err)
+			listener := strings.TrimSpace(string(out))
+			if strings.Contains(listener, "\n") || strings.Count(listener, "pid=") != 1 || !strings.Contains(listener, fmt.Sprintf("pid=%d,", owners[role])) {
+				t.Fatalf("unexpected %s listener on %d: %s", role, port, listener)
+			}
+			t.Log(listener)
+		}
+	}
+	verifyOwners()
 	env, err := scenarios.Setup(ctx, c)
 	must(err)
 	defer env.Close()
@@ -241,7 +272,7 @@ func TestHistoryRetentionLive(t *testing.T) {
 				t.Logf("pass=%d %s inventory=%d/%d", pass, label, branches, nodes)
 			}
 			check(pass - 1)
-			serviceOwners(t, c, "history", 7234, impl["history"], owners, false)
+			verifyOwners()
 			t.Logf("verified scoped pass=%d run=%s owner=%s", pass, scan.GetRunID(), owner)
 		}
 		return
@@ -257,6 +288,6 @@ func TestHistoryRetentionLive(t *testing.T) {
 			t.Fatal("Rust adapter did not run")
 		}
 		check(pass)
-		serviceOwners(t, c, "history", 7234, impl["history"], owners, false)
+		verifyOwners()
 	}
 }
