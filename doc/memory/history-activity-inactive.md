@@ -100,6 +100,8 @@ overdue attempt gets two tasks at the same moment, from the transfer task and th
 Matching starts one and drops the other. All four modes do this in run `52620687737`, and the
 probe now requires it.
 
+The earlier Go Matching comparison saw starts about 42 s early with either Go or Rust
+as the new History owner. It measured overdue dispatch only on the first failover.
 Whether the transfer task survives is a race. In earlier runs the early start was missing with
 Rust History in both clusters (`52607825187`, `52613645097`, and `52618234670` with Rust Matching
 as well), because the activity was seen as started at one of these looks. That looked like a
