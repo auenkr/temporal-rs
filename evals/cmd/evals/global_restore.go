@@ -446,6 +446,9 @@ func globalRestore() (err error) {
 	}
 	if multi {
 		relay = &gapRelay{source: active.conn, cleanup: &cleanupGate{}}
+		if mappedStandalone() && os.Getenv("MAPPED_COLD") == "true" {
+			relay.cleanup.cold = &mappedColdProbe{source: active, receiver: standby, offline: make(chan struct{})}
+		}
 		if mappedRepair() {
 			relay.cleanup.repair = &repairProbe{source: active, receiver: standby}
 		}

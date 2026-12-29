@@ -1,11 +1,13 @@
 name: Buffered signals from former History owner
 on:
+  push:
+    branches: [wip/dec29-8fbc44-mapped-cold]
   workflow_dispatch:
     inputs:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold]
         default: rust
 permissions:
   contents: read
@@ -42,10 +44,11 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_ACTIVITY: ${{ (inputs.promoted == 'mapped-activity') && 'true' || 'false' }}
@@ -73,7 +76,7 @@ jobs:
         run: |
           mkdir -p bin results
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup,mapped_activity,mapped_standalone,mapped_repair,activity_failover}.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup,mapped_activity,mapped_standalone,mapped_repair,mapped_cold,activity_failover}.go | tee results/format.patch
           go -C evals build -o ../bin/evals ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
           go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
@@ -122,6 +125,14 @@ jobs:
               scripts/setup-postgres.sh global_replica visibility_replica
             fi
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
+            if [[ "$MAPPED_COLD" == true ]]; then
+              grep -F 'cold intermediate requestBase=1' "$RESULTS/control.log" || failed=1
+              grep -F 'cold offline task=' "$RESULTS/control.log" || failed=1
+              grep -F 'cold sender reacquired' "$RESULTS/control.log" || failed=1
+              grep -F 'cold durable step=4' "$RESULTS/control.log" || failed=1
+              grep -F 'cold cleanup verified' "$RESULTS/control.log" || failed=1
+              continue
+            fi
             if [[ "$MAPPED_REPAIR" == true ]]; then
               grep -F 'repair withheld before delivery' "$RESULTS/control.log" || failed=1
               grep -F 'repair Verify run=' "$RESULTS/control.log" || failed=1

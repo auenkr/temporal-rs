@@ -106,6 +106,10 @@ func startMappedStandalone(ctx context.Context, r *wf.StartWorkflowExecutionRequ
 }
 
 func checkMappedStandalone(ctx context.Context, name, ns string, run *common.WorkflowExecution, cells ...*restoreCluster) error {
+	return checkMappedBeat(ctx, name, ns, run, 1, mappedBeat(run.RunId), cells...)
+}
+
+func checkMappedBeat(ctx context.Context, name, ns string, run *common.WorkflowExecution, count int64, details *common.Payloads, cells ...*restoreCluster) error {
 	hash := farm.Fingerprint32([]byte(ns + "_" + run.WorkflowId))
 	id := uuid.MustParse(run.RunId)
 	query := fmt.Sprintf("SELECT shard_id,encode(metadata,'hex'),encode(data,'hex') FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('LastHeartbeat','UTF8')", id[:])
@@ -118,21 +122,21 @@ func checkMappedStandalone(ctx context.Context, name, ns string, run *common.Wor
 		}
 		var meta pb.ChasmNodeMetadata
 		raw, err := hex.DecodeString(fields[1])
-		if err != nil || proto.Unmarshal(raw, &meta) != nil || meta.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 || meta.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 {
+		if err != nil || proto.Unmarshal(raw, &meta) != nil || meta.GetLastUpdateVersionedTransition().GetTransitionCount() != count+1 || meta.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 {
 			return fmt.Errorf("invalid standalone transition on %s", cell.name)
 		}
 		beat := &activity.ActivityHeartbeatState{}
 		raw, err = hex.DecodeString(fields[2])
-		if err != nil || proto.Unmarshal(raw, beat) != nil || beat.TotalHeartbeatCount != 1 || beat.RecordedTime == nil || !proto.Equal(beat.Details, mappedBeat(run.RunId)) || (original != nil && !proto.Equal(original, beat)) {
+		if err != nil || proto.Unmarshal(raw, beat) != nil || beat.TotalHeartbeatCount != count || beat.RecordedTime == nil || !proto.Equal(beat.Details, details) || (original != nil && !proto.Equal(original, beat)) {
 			return fmt.Errorf("standalone heartbeat mismatch on %s", cell.name)
 		}
 		original = beat
 		desc, err := cell.workflow.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{Namespace: name, ActivityId: run.WorkflowId, RunId: run.RunId, IncludeHeartbeatDetails: true})
 		info := desc.GetInfo()
-		if err != nil || info.GetRunId() != run.RunId || info.GetTotalHeartbeatCount() != 1 || !proto.Equal(info.GetHeartbeatDetails(), beat.Details) || !proto.Equal(info.GetLastHeartbeatTime(), beat.RecordedTime) {
+		if err != nil || info.GetRunId() != run.RunId || info.GetTotalHeartbeatCount() != count || !proto.Equal(info.GetHeartbeatDetails(), beat.Details) || !proto.Equal(info.GetLastHeartbeatTime(), beat.RecordedTime) {
 			return fmt.Errorf("standalone describe mismatch on %s: %v", cell.name, err)
 		}
 	}
-	fmt.Printf("mapped standalone durable run=%s source=%d standby=%d replica=%d transition=2\n", run.RunId, hash%4+1, hash%8+1, hash%2+1)
+	fmt.Printf("mapped standalone durable run=%s source=%d standby=%d replica=%d transition=%d\n", run.RunId, hash%4+1, hash%8+1, hash%2+1, count+1)
 	return nil
 }

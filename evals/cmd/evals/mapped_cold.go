@@ -1,0 +1,274 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	rep "go.temporal.io/server/api/replication/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// Transitions 1 and 4 are controls. Lose 2 before delivery on a warm
+// sender, then stop History while 3 is withheld before SendMsg.
+type mappedColdProbe struct {
+	source, receiver *restoreCluster
+	offline          chan struct{}
+	tasks            [5]atomic.Int64
+	streams          [5]atomic.Int32
+	held             [5]atomic.Int64
+	released         atomic.Int64
+	initial          atomic.Pointer[rep.SyncVersionedTransitionTaskAttributes]
+	verify           atomic.Bool
+	repaired         atomic.Bool
+	restarted        atomic.Bool
+	replayed         atomic.Bool
+	unsafe           atomic.Bool
+}
+
+func (p *mappedColdProbe) fail(reason string) error {
+	fmt.Printf("cold invariant failed: %s\n", reason)
+	p.unsafe.Store(true)
+	return fmt.Errorf("mapped cold: %s", reason)
+}
+
+func (p *mappedColdProbe) hold(ack int64) bool {
+	for step := int64(3); step >= 2; step-- {
+		if task := p.tasks[step].Load(); task > 0 && ack > task && p.released.Load() < step {
+			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load()) {
+				p.unsafe.Store(true)
+			}
+			p.held[step].Store(ack)
+			return true
+		}
+	}
+	return false
+}
+
+func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, source, target string, stream int32) error {
+	s, v := task.GetSyncVersionedTransitionTaskAttributes(), task.GetVerifyVersionedTransitionTaskAttributes()
+	if !strings.HasPrefix(s.GetWorkflowId(), "cold-") && !strings.HasPrefix(v.GetWorkflowId(), "cold-") {
+		return nil
+	}
+	vt := task.GetVersionedTransition()
+	step := vt.GetTransitionCount()
+	if source != "1" || target != "5" || stream <= 0 || vt.GetNamespaceFailoverVersion() != 1 || step < 1 || step > 4 || task.SourceTaskId <= 0 {
+		return p.fail("unexpected route or transition")
+	}
+	if step == 1 && s != nil {
+		p.initial.CompareAndSwap(nil, s)
+	}
+	first := p.initial.Load()
+	if first == nil || (s != nil && (s.ArchetypeId != standaloneType() || s.RunId != first.RunId || s.WorkflowId != first.WorkflowId || s.NamespaceId != first.NamespaceId)) || (v != nil && (v.ArchetypeId != standaloneType() || v.RunId != first.RunId || v.WorkflowId != first.WorkflowId || v.NamespaceId != first.NamespaceId)) {
+		return p.fail("wrong activity identity")
+	}
+	artifact := s.GetVersionedTransitionArtifact()
+	base := artifact.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
+	full := artifact.GetSyncWorkflowStateSnapshotAttributes().GetState()
+	fmt.Printf("cold frame step=%d stream=%d task=%d verify=%t snapshot=%t base=%v\n", step, stream, task.SourceTaskId, v != nil, full != nil, base)
+	if p.tasks[step].CompareAndSwap(0, task.SourceTaskId) {
+		p.streams[step].Store(stream)
+		if artifact == nil || task.SourceTaskId <= p.tasks[step-1].Load() {
+			return p.fail("expected increasing Sync tasks")
+		}
+		switch step {
+		case 2:
+			return fmt.Errorf("fixture disconnected before intermediate heartbeat delivery")
+		case 3:
+			select {
+			case <-p.offline:
+			case <-ctx.Done():
+			}
+			return fmt.Errorf("fixture withheld heartbeat across sender stop")
+		}
+		return nil
+	}
+	if stream <= p.streams[step].Load() || task.SourceTaskId != p.tasks[step].Load() {
+		return p.fail("replay changed source task or stream did not reconnect")
+	}
+	switch step {
+	case 2:
+		if v == nil {
+			return p.fail("warm replay did not Verify")
+		}
+		p.verify.Store(true)
+	case 3:
+		if !p.restarted.Load() || full.GetExecutionState().GetRunId() != first.RunId || full.GetChasmNodes()["LastHeartbeat"] == nil {
+			return p.fail("cold replay missing complete activity snapshot")
+		}
+		p.replayed.Store(true)
+	default:
+		return p.fail("unexpected control task replay")
+	}
+	return nil
+}
+
+func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) error {
+	req := new(admin.SyncWorkflowStateRequest)
+	if err := down.RecvMsg(req); err != nil {
+		return err
+	}
+	first := p.initial.Load()
+	if first == nil || !p.verify.Load() || req.TargetClusterId != 2 || req.NamespaceId != first.NamespaceId || req.GetExecution().GetRunId() != first.RunId || req.GetExecution().GetWorkflowId() != first.WorkflowId || req.ArchetypeId != standaloneType() || req.VersionedTransition.GetTransitionCount() != 1 || req.VersionedTransition.GetNamespaceFailoverVersion() != 1 {
+		return p.fail("unexpected intermediate repair request")
+	}
+	resp, err := admin.NewAdminServiceClient(p.source.conn).SyncWorkflowState(ctx, req)
+	if err != nil {
+		return err
+	}
+	art := resp.GetVersionedTransitionArtifact()
+	delta := art.GetSyncWorkflowStateMutationAttributes()
+	base := delta.GetExclusiveStartVersionedTransition()
+	nodes := delta.GetStateMutation().GetUpdatedChasmNodes()
+	if full := art.GetSyncWorkflowStateSnapshotAttributes().GetState(); full != nil {
+		nodes = full.ChasmNodes
+	} else if base.GetTransitionCount() != 1 || base.GetNamespaceFailoverVersion() != 1 {
+		return p.fail("incorrect repair base")
+	}
+	if nodes["LastHeartbeat"].GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
+		return p.fail("missing intermediate heartbeat")
+	}
+	id := uuid.MustParse(first.RunId)
+	row, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, fmt.Sprintf("SELECT count(*), count(*) FILTER (WHERE chasm_path=convert_to('LastHeartbeat','UTF8')) FROM chasm_node_maps WHERE shard_id=5 AND run_id=decode('%x','hex') AND (octet_length(chasm_path)=0 OR chasm_path=convert_to('LastHeartbeat','UTF8'))", id[:]))
+	if err != nil || row != "1|0" {
+		return p.fail("expected existing root and absent heartbeat before repair")
+	}
+	task := p.tasks[2].Load()
+	s, err := cleanupRead(ctx, &workerCluster{restoreCluster: p.source}, 0, task)
+	if err != nil || s.task == "absent" || s.slow <= p.tasks[1].Load() || s.slow > task || p.held[2].Load() != 0 {
+		return p.fail("unsafe progress before intermediate repair")
+	}
+	fmt.Printf("cold intermediate requestBase=1 snapshot=%t task=%d cursor=%d rows=%s\n", delta == nil, task, s.slow, row)
+	p.repaired.Store(true)
+	return down.SendMsg(resp)
+}
+
+func (p *mappedColdProbe) restart(ctx context.Context, a *restoreCluster, db *workerCluster, key uuid.UUID) error {
+	var before cleanupSample
+	if err := awaitRestore(ctx, "cold pre-delivery stop ready", func(ctx context.Context) error {
+		task := p.tasks[3].Load()
+		s, err := cleanupRead(ctx, db, 0, task)
+		if err != nil || task <= 0 || s.task == "absent" || s.slow <= p.tasks[2].Load() || s.slow > task || s.fast <= task || s.sibling <= task || p.unsafe.Load() {
+			return fmt.Errorf("task=%d cursor=%d sibling=%d fast=%d err=%v", task, s.slow, s.sibling, s.fast, err)
+		}
+		before = s
+		return nil
+	}); err != nil {
+		return err
+	}
+	old := a.peers[0]
+	if os.Getenv("GITHUB_ACTIONS") != "true" || a.name != "active" || len(a.peers) != 2 || old.Process.Pid == p.receiver.peers[0].Process.Pid {
+		return fmt.Errorf("expected isolated sender")
+	}
+	if err := stopRestoreServer(old); err != nil {
+		return err
+	}
+	a.peers[0] = nil
+	close(p.offline)
+	s, err := cleanupRead(ctx, db, 0, p.tasks[3].Load())
+	if err != nil || s.epoch != before.epoch || s.slow != before.slow || s.task != before.task || p.held[3].Load() != 0 {
+		return fmt.Errorf("offline task or cursor changed: %v", err)
+	}
+	rows, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, fmt.Sprintf("SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE shard_id=5 AND run_id=decode('%x','hex') AND chasm_path=convert_to('LastHeartbeat','UTF8')", key[:]))
+	if err != nil || rows == "" {
+		return fmt.Errorf("missing prior standby heartbeat: %v", err)
+	}
+	raw, err := hex.DecodeString(rows)
+	var meta pb.ChasmNodeMetadata
+	if err != nil || proto.Unmarshal(raw, &meta) != nil || meta.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 || meta.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 {
+		return fmt.Errorf("unexpected offline standby heartbeat transition")
+	}
+	p.restarted.Store(true)
+	a.peers[0], err = a.launch(ctx, old.Path, "mapped-cold", "history")
+	if err != nil {
+		return err
+	}
+	if a.peers[0].Process.Pid == old.Process.Pid {
+		return fmt.Errorf("sender PID unchanged")
+	}
+	fmt.Printf("cold offline task=%d cursor=%d range=%d old=%d new=%d binary=%s\n", p.tasks[3].Load(), s.slow, s.epoch, old.Process.Pid, a.peers[0].Process.Pid, old.Path)
+	return awaitRestore(ctx, "cold sender reacquired", func(ctx context.Context) error {
+		after, err := cleanupRead(ctx, db, 0, p.tasks[3].Load())
+		if err != nil || after.epoch <= s.epoch || after.task != s.task || after.slow > p.tasks[3].Load() || !p.replayed.Load() {
+			return fmt.Errorf("range=%d cursor=%d replay=%t unsafe=%t err=%v", after.epoch, after.slow, p.replayed.Load(), p.unsafe.Load(), err)
+		}
+		return nil
+	})
+}
+
+func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name, ns string) error {
+	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	r := smokeStartRequest(name)
+	id := "cold-" + uuid.NewString()
+	for farm.Fingerprint32([]byte(ns+"_"+id))%8 != 4 {
+		id = "cold-" + uuid.NewString()
+	}
+	res, err := a.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
+		Namespace: name, ActivityId: id, RequestId: r.RequestId, Identity: r.Identity,
+		ActivityType: &common.ActivityType{Name: "cold"}, TaskQueue: r.TaskQueue,
+		StartToCloseTimeout: durationpb.New(8 * time.Minute), RequestEagerExecution: true,
+	})
+	t := res.GetEagerActivityTask()
+	if err != nil || t.GetActivityId() != id || t.GetActivityRunId() != res.GetRunId() || t.GetAttempt() != 1 || len(t.GetTaskToken()) == 0 {
+		return fmt.Errorf("mapped cold eager activity: %v", err)
+	}
+	run := &common.WorkflowExecution{WorkflowId: id, RunId: res.RunId}
+	db := &workerCluster{restoreCluster: a}
+	for step := int64(1); step <= 4; step++ {
+		details := mappedBeat(fmt.Sprintf("%s-%d", run.RunId, step))
+		if step > 1 {
+			if _, err := a.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: t.TaskToken, Identity: r.Identity, Details: details}); err != nil {
+				return err
+			}
+		}
+		if step == 3 {
+			if err := p.restart(ctx, a, db, uuid.MustParse(run.RunId)); err != nil {
+				return err
+			}
+		}
+		if step == 2 || step == 3 {
+			if err := awaitRestore(ctx, "cold recovery before ACK release", func(ctx context.Context) error {
+				task := p.tasks[step].Load()
+				s, err := cleanupRead(ctx, db, 0, task)
+				if err != nil || p.unsafe.Load() || task <= 0 || p.held[step].Load() <= task || s.slow > task || s.slow <= p.tasks[step-1].Load() || s.task == "absent" {
+					return fmt.Errorf("step=%d task=%d held=%d cursor=%d unsafe=%t err=%v", step, task, p.held[step].Load(), s.slow, p.unsafe.Load(), err)
+				}
+				return checkMappedBeat(ctx, name, ns, run, step-1, details, a, b, c)
+			}); err != nil {
+				return err
+			}
+			p.released.Store(step)
+		}
+		if err := awaitRestore(ctx, "cold cursor durable", func(ctx context.Context) error {
+			task := p.tasks[step].Load()
+			s, err := cleanupRead(ctx, db, 0, task)
+			if err != nil || task <= 0 || p.unsafe.Load() || s.slow <= task || s.sibling <= task || s.fast <= task {
+				return fmt.Errorf("step=%d task=%d cursor=%d sibling=%d fast=%d unsafe=%t err=%v", step, task, s.slow, s.sibling, s.fast, p.unsafe.Load(), err)
+			}
+			fmt.Printf("cold durable step=%d task=%d cursor=%d range=%d\n", step, task, s.slow, s.epoch)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return awaitRestoreFor(ctx, 150*time.Second, "cold cleanup verified", func(ctx context.Context) error {
+		s, err := cleanupRead(ctx, db, p.tasks[2].Load(), p.tasks[3].Load())
+		if err != nil || s.prefix || s.task != "absent" || s.slow <= p.tasks[4].Load() || p.unsafe.Load() {
+			return fmt.Errorf("waiting for natural cleanup: %v", err)
+		}
+		return checkMappedBeat(ctx, name, ns, run, 3, mappedBeat(run.RunId+"-4"), a, b, c)
+	})
+}
