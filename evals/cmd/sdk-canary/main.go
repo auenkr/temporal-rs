@@ -295,6 +295,9 @@ func run() error {
 		return err
 	}
 	defer c.Close()
+	if os.Getenv("CANARY_LOCAL_ACTIVITY") == "true" && os.Getenv("CANARY_APP_ROUND") != "" {
+		return localWorker(c)
+	}
 	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
 		return runApp(c)
 	}
@@ -312,6 +315,9 @@ func run() error {
 		return err
 	}); err != nil {
 		return err
+	}
+	if os.Getenv("CANARY_LOCAL_ACTIVITY") == "true" {
+		return localCanary(ctx, c, dir)
 	}
 	if appLoss() {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {

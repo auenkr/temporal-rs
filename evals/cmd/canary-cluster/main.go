@@ -235,6 +235,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if os.Getenv("CANARY_LOCAL_ACTIVITY") == "true" {
+		if live != "" || (arm != "gggg" && arm != "rrrr") || batchCancel || cold || os.Getenv("CANARY_APP_LOSS") == "true" {
+			return fmt.Errorf("local activity requires a dedicated static arm")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_LOCAL_ACTIVITY=true")
+	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
 		if batchQuery {
