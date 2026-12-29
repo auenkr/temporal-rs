@@ -93,3 +93,38 @@ events and zero completion replies. This covers graceful replacement
 and bounded worker delivery. It does not prove that a stale queue row
 was present at shutdown, simulate a crash or exclude later delivery.
 The strict inventory and original unmatched rows remain unchanged.
+
+## Abrupt Matching death with a pending child task
+
+[Actions 52470579704](https://github.com/auenkr/temporal-rs/actions/runs/52470579704/job/162321003352)
+passed all four cases at `98dd5b6178d48221b512aedeb65dd37f8797733a`
+on `wip/dec29-child-matching-crash`. Artifact 18124662988 contains
+the service proofs and child histories. The job log retains the full
+before-kill and after-reap digests. The temporary caller was removed.
+
+Enable `child_matching_crash` alongside the live swap inputs. The parent
+waits for a signal while the runner reads both PostgreSQL task stores
+in a read-only transaction. Exactly one allocated workflow task must
+match the namespace UUID, physical partition, child ID, run, schedule 2,
+pass and task ID. A separate read-only query checks its level is ahead
+of the persisted acknowledgement. The runner releases the parent and
+checks the resulting child identity and termination at event 3. The
+same task must still be pending immediately before SIGKILL and after
+reaping the outgoing process, before starting its replacement. The
+digest covers the store, physical key, range hash, pass, task ID and
+serialized task. Lease metadata is checked separately.
+
+| History | Matching | Old and new PIDs | Partition | Matching SHA-256 prefix across death |
+| --- | --- | --- | --- | --- |
+| Go | Go to Rust | 35081 → 35266 | 3 | b360a6a5abcf |
+| Rust | Go to Rust | 35493 → 35680 | 3 | 04b25c0f7f63 |
+| Go | Rust to Go | 35862 → 36049 | root | f31a40752834 |
+| Rust | Rust to Go | 36221 → 36405 | 1 | a91e8844b443 |
+
+All four were priority tasks with pass 0 and task ID 1. Each verified
+replacement served a fresh run on the same logical queue after five
+seconds without stale delivery. Each terminated child retained exactly
+three events and zero completion replies. These observations do not
+establish fair-store behavior, physical partition selection for the fresh
+probe, eventual deletion of the stale row or indefinite non-delivery.
+The strict inventory was unchanged.
