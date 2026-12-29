@@ -11,6 +11,30 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
 
+pub(crate) fn paused_create(
+    namespace: &str,
+    schedule: &temporal_proto::temporal::api::schedule::v1::Schedule,
+) -> bool {
+    use temporal_proto::temporal::api::schedule::v1::schedule_action::Action;
+    if !cfg!(feature = "eval-paused-create")
+        || !namespace.strip_prefix("evals-migration-").is_some_and(|suffix| {
+            uuid::Uuid::parse_str(suffix).is_ok_and(|id| !id.is_nil() && id.to_string() == suffix)
+        })
+        || !temporal_chasm::scheduler::isolated_hourly(schedule)
+        || schedule.state.as_ref().is_none_or(|s| s.remaining_actions != 0)
+        || schedule.policies.as_ref().is_some_and(|p| *p != Default::default())
+    {
+        return false;
+    }
+    let Some(Action::StartWorkflow(target)) = schedule.action.as_ref().and_then(|a| a.action.as_ref()) else {
+        return false;
+    };
+    !target.workflow_id.is_empty()
+        && target.workflow_type.as_ref().is_some_and(|t| !t.name.is_empty())
+        && target.task_queue.as_ref().is_some_and(|q| !q.name.is_empty())
+        && target.versioning_override.is_none()
+}
+
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
@@ -40,6 +64,15 @@ impl WorkflowApi {
         }
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(namespace).await?;
+        // Do not trust a caller-provided eval namespace name for another ID.
+        if let Operation::Create(input, _) = &op
+            && let Some(state) = &input.scheduler_state
+            && let Some(schedule) = &state.schedule
+            && paused_create(&state.namespace, schedule)
+            && state.namespace != ns.name()
+        {
+            return Err(Error::invalid_argument("scheduler namespace mismatch"));
+        }
         let cluster = shard.current_cluster_name();
         if !ns.is_active_in(&cluster) {
             return Err(ServiceError::namespace_not_active(
@@ -537,5 +570,55 @@ impl WorkflowApi {
             )
             .await?
             .release()
+    }
+}
+
+#[cfg(test)]
+mod paused_create_tests {
+    use super::paused_create;
+    use temporal_proto::temporal::api::{
+        common::v1::WorkflowType,
+        schedule::v1::{IntervalSpec, Schedule, ScheduleAction, ScheduleSpec, ScheduleState, schedule_action::Action},
+        taskqueue::v1::TaskQueue,
+        workflow::v1::NewWorkflowExecutionInfo,
+    };
+
+    #[test]
+    fn paused_create_requires_opt_in_namespace_and_inert_hourly_shape() {
+        let ns = "evals-migration-a61785a6-9192-4dfb-a5f6-f551196b8e53";
+        let mut schedule = Schedule {
+            state: Some(ScheduleState { paused: true, ..Default::default() }),
+            spec: Some(ScheduleSpec {
+                interval: vec![IntervalSpec {
+                    interval: Some(prost_types::Duration { seconds: 3600, nanos: 0 }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            action: Some(ScheduleAction {
+                action: Some(Action::StartWorkflow(NewWorkflowExecutionInfo {
+                    workflow_id: "target".into(),
+                    workflow_type: Some(WorkflowType { name: "waiting".into() }),
+                    task_queue: Some(TaskQueue { name: "unpolled".into(), ..Default::default() }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(paused_create(ns, &schedule), cfg!(feature = "eval-paused-create"));
+        for other in ["default", "evals-migration-", "evals-migration-invalid", "evals-migration-00000000-0000-0000-0000-000000000000"] {
+            assert!(!paused_create(other, &schedule));
+        }
+        schedule.state.as_mut().unwrap().paused = false;
+        assert!(!paused_create(ns, &schedule));
+        schedule.state.as_mut().unwrap().paused = true;
+        schedule.state.as_mut().unwrap().limited_actions = true;
+        assert!(!paused_create(ns, &schedule));
+        schedule.state.as_mut().unwrap().limited_actions = false;
+        schedule.spec.as_mut().unwrap().interval[0].interval.as_mut().unwrap().seconds = 60;
+        assert!(!paused_create(ns, &schedule));
+        schedule.spec.as_mut().unwrap().interval[0].interval.as_mut().unwrap().seconds = 3600;
+        schedule.action = None;
+        assert!(!paused_create(ns, &schedule));
     }
 }

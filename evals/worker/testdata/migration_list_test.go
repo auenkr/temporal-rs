@@ -371,6 +371,9 @@ func TestReadOnlyMigrationList(t *testing.T) {
 				require.True(t, d.GetSchedule().GetState().GetPaused())
 				require.NotNil(t, d.Info)
 				require.Zero(t, d.Info.ActionCount)
+				if os.Getenv("LIST_ORDINARY_PAUSED") == "1" {
+					checkOrdinaryPaused(t, ctx, desc.NamespaceInfo.Id, id, d)
+				}
 			}
 		}
 		t.Logf("verified CHASM frontend=%s kind=%s history=%s matching=%s archetype=%d roots=3", frontend, chasmKind, history, cluster.Go, archetype)

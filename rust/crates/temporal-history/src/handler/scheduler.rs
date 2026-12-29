@@ -94,7 +94,9 @@ impl SchedulerService for HistoryHandler {
         let paused_fixture = cfg!(feature = "eval-scheduler-chain")
             && f.schedule_id.starts_with("eval-paused-")
             && temporal_chasm::scheduler::isolated_hourly(&schedule);
-        if !(paused_fixture || temporal_chasm::scheduler::active::fresh(&schedule))
+        if !(paused_fixture
+            || crate::engine::scheduler::paused_create(&f.namespace, &schedule)
+            || temporal_chasm::scheduler::active::fresh(&schedule))
             || f.request_id.is_empty()
             || f.initial_patch.is_some()
             || f.memo.is_some()

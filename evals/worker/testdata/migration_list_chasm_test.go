@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -9,14 +10,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	schedule "go.temporal.io/api/schedule/v1"
+	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflow/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -60,8 +64,11 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 			seeds[id] = listChasmRoot(t, ctx, nsID, id)
 			require.Equal(t, started.RunId, seeds[id])
 		case "scheduler":
-			id = "eval-paused-" + id
-			_, err := api.CreateSchedule(ctx, &ws.CreateScheduleRequest{
+			ordinary := os.Getenv("LIST_ORDINARY_PAUSED") == "1"
+			if !ordinary {
+				id = "eval-paused-" + id
+			}
+			req := &ws.CreateScheduleRequest{
 				Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(),
 				Schedule: &schedule.Schedule{
 					State: &schedule.ScheduleState{Paused: true},
@@ -70,15 +77,55 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 						WorkflowId: id + "-target", WorkflowType: &common.WorkflowType{Name: "UnstartedListSeed"}, TaskQueue: queue,
 					}}},
 				},
-			})
+			}
+			created, err := api.CreateSchedule(ctx, req)
 			require.NoError(t, err)
 			seeds[id] = listChasmRoot(t, ctx, nsID, id)
+			if ordinary {
+				require.Equal(t, []byte{1, 0, 0, 0, 0, 0, 0, 0}, created.ConflictToken)
+				replay, err := api.CreateSchedule(ctx, req)
+				require.NoError(t, err)
+				require.Equal(t, created.ConflictToken, replay.ConflictToken)
+				req.RequestId = uuid.NewString()
+				_, err = api.CreateSchedule(ctx, req)
+				require.Error(t, err)
+				require.Equal(t, codes.AlreadyExists, serviceerror.ToStatus(err).Code())
+				require.Equal(t, fmt.Sprintf("schedule %q is already registered", id), serviceerror.ToStatus(err).Message())
+				require.Equal(t, seeds[id], listChasmRoot(t, ctx, nsID, id))
+			}
 		default:
 			t.Fatal("unsupported CHASM fixture")
 		}
 		t.Logf("persisted CHASM kind=%s id=%s run=%s", kind, id, seeds[id])
 	}
 	return seeds
+}
+
+func checkOrdinaryPaused(t *testing.T, ctx context.Context, nsID, id string, d *ws.DescribeScheduleResponse) {
+	t.Helper()
+	require.False(t, strings.HasPrefix(id, "eval-paused-"))
+	require.Equal(t, []byte{1, 0, 0, 0, 0, 0, 0, 0}, d.ConflictToken)
+	require.Equal(t, id+"-target", d.Schedule.GetAction().GetStartWorkflow().GetWorkflowId())
+	require.Equal(t, enums.SCHEDULE_OVERLAP_POLICY_SKIP, d.Schedule.GetPolicies().GetOverlapPolicy())
+	require.Equal(t, 365*24*time.Hour, d.Schedule.GetPolicies().GetCatchupWindow().AsDuration())
+	require.Empty(t, d.Info.RunningWorkflows)
+	require.Positive(t, d.Info.StateSizeBytes)
+	require.NotNil(t, d.Info.CreateTime)
+	require.Len(t, d.Info.FutureActionTimes, 10)
+	for i, at := range d.Info.FutureActionTimes {
+		require.Equal(t, d.Info.CreateTime.AsTime().Truncate(time.Hour).Add(time.Duration(i+1)*time.Hour), at.AsTime())
+	}
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=temporal sslmode=disable")
+	require.NoError(t, err)
+	cfg.Database, cfg.Password = os.Getenv("DBNAME"), os.Getenv("SQL_PASSWORD")
+	cfg.RuntimeParams["default_transaction_read_only"] = "on"
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	var targets int
+	require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2", nsID, id+"-target").Scan(&targets))
+	require.Zero(t, targets)
+	t.Logf("ordinary paused id=%s token=1 replay=ok conflict=AlreadyExists future=10 targets=0", id)
 }
 
 // Only the disposable seed driver closes its own records. The migration
