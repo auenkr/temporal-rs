@@ -32,8 +32,10 @@ missing cases and the separate batch accounting failures.
 ## Choose a baseline and artifact
 
 The [reset across signals follow-up](temporal-sdk-reset-signals.md) adds
-**Temporal SDK reset across signals** on `1ea79c47c`. It has no inputs
-and produces `temporal-sdk-reset-signals` with both forked histories.
+**Temporal SDK reset across signals** on `1ea79c47c`. The default pair
+produces `temporal-sdk-reset-signals`. On `53945a17c`, select `mixed=true`
+for five arms including all Frontend and History pairs with Go Matching
+and Worker. This produces `temporal-sdk-reset-mixed`.
 
 
 Arm letters are **Frontend, History, Matching, system Worker** in that
