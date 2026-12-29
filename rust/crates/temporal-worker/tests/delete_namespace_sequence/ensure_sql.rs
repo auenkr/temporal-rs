@@ -4,6 +4,35 @@ use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_workflow::{ActivityContext, ActivityInfo};
 
 const ENSURE: &str = "EnsureNoExecutionsAdvVisibilityActivity";
+
+#[tokio::test]
+#[ignore = "disposable Actions SQL and loopback gRPC fixture"]
+async fn heartbeat_transport() {
+    use temporal_rpc::client::{Connection,Target};
+    use temporal_workflow::worker::{self,Frontend,WorkerConfig};
+    use tokio_util::sync::CancellationToken;
+    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(),"true");
+    let port:u16=std::env::var("ENSURE_FIXTURE_PORT").unwrap().parse().unwrap();
+    assert!(port>=1024 && port!=7233);
+    let connection=Connection::new(Target::Host(format!("127.0.0.1:{port}")),Default::default()).unwrap();
+    let ns="evals-reclaim-full";
+    let counter=Arc::new(Traced(Reads(manager().await,Mutex::default()),Mutex::default()));
+    let (queue,registry)=ReclaimVisibility::new(ns,"11111111-1111-4111-8111-111111111111",counter.clone()).unwrap().ensure_registry();
+    let mut config=WorkerConfig::new(ns,queue,"ensure-fixture");
+    config.activity_pollers=1;
+    config.concurrent_activities=1;
+    let stop=CancellationToken::new();
+    let signal=std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("stop-rust");
+    let shutdown=stop.clone();
+    tokio::spawn(async move{
+        while !signal.exists(){tokio::time::sleep(std::time::Duration::from_millis(20)).await;}
+        shutdown.cancel();
+    });
+    worker::run(Frontend::new(connection),config,Arc::new(registry),stop).await.unwrap();
+    let calls=counter.1.lock().unwrap();
+    assert_eq!(calls.len(),4);
+    assert!(calls.iter().all(|r|r[5]==6));
+}
 struct Traced(Reads, Mutex<Vec<Value>>);
 
 #[async_trait]

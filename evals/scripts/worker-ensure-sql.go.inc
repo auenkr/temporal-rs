@@ -40,7 +40,7 @@ func (r *observedSQL) CountWorkflowExecutions(ctx context.Context, req *manager.
 	r.calls = append(r.calls, []any{req.NamespaceID, req.Namespace, req.Query, caller.CallerName, caller.CallerType, result.Count})
 	return result, nil
 }
-func TestEnsureSQL(t *testing.T) {
+func ensureManager(t *testing.T) manager.VisibilityManager {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	logger := log.NewNoopLogger()
 	cfg := &config.SQL{PluginName: "postgres12", ConnectProtocol: "tcp", ConnectAddr: "127.0.0.1:5432", DatabaseName: "reclaim_visibility_eval", User: "reclaim_reader", Password: "reader", MaxConns: 3}
@@ -51,7 +51,12 @@ func TestEnsureSQL(t *testing.T) {
 		MetricsHandler:                 metrics.NoopMetricsHandler, Logger: logger, Serializer: serialization.NewSerializer(),
 	}, &visibility.ManagerConfig{MaxReadQPS: func() int { return 1000 }, MaxWriteQPS: func() int { return 1000 }, OperatorRPSRatio: func() float64 { return 0.2 }, SlowQueryThreshold: func() time.Duration { return time.Second }})
 	require.NoError(t, err)
-	defer m.Close()
+	t.Cleanup(m.Close)
+	return m
+}
+
+func TestEnsureSQL(t *testing.T) {
+	m := ensureManager(t)
 	data, err := os.ReadFile(os.Getenv("ENSURE_CASES"))
 	require.NoError(t, err)
 	var cases [][]any
