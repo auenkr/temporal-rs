@@ -1,5 +1,8 @@
 # Manual SDK canary integration
 
+See the [canary runbook](sdk-canary-runbook.md) for dispatch prerequisites,
+workflow selection, artifact names and failure interpretation.
+
 From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
 On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
 for application worker loss and **f7c0108a5** for the earlier evidence.
