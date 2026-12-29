@@ -35,15 +35,17 @@ import (
 func TestParentCommands(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	cases := []string{"create", "failed", "duplicate", "summary", "force"}
-	asyncRamp:=os.Getenv("DEPLOY_ASYNC")=="1"
-var captured *deploy.SyncVersionStateUpdateArgs
-batch := asyncRamp || os.Getenv("DEPLOY_BATCH") == "1"
+	asyncRamp := os.Getenv("DEPLOY_ASYNC") == "1"
+	var captured *deploy.SyncVersionStateUpdateArgs
+	batch := asyncRamp || os.Getenv("DEPLOY_BATCH") == "1"
 	if batch {
 		cases = []string{"batch_set", "batch_change", "batch_clear", "batch_empty", "batch_zero", "batch_nowait", "batch_describe_failed", "batch_sync_failed", "batch_wait_failed"}
 	}
-	if asyncRamp {cases=[]string{"async_set","async_change","async_clear","async_identity","async_sync_failed","version_batches","version_write_error","version_wait_error","version_empty","version_zero"}}
-for _, scenario := range cases {
-child:=strings.HasPrefix(scenario,"version_")
+	if asyncRamp {
+		cases = []string{"async_set", "async_change", "async_clear", "async_identity", "async_sync_failed", "version_batches", "version_write_error", "version_wait_error", "version_empty", "version_zero"}
+	}
+	for _, scenario := range cases {
+		child := strings.HasPrefix(scenario, "version_")
 		t.Run(scenario, func(t *testing.T) {
 			fail := scenario == "failed" || strings.HasSuffix(scenario, "_failed")
 			service := &mockService{tasks: make(chan *ws.PollWorkflowTaskQueueResponse, 1), done: make(chan *ws.RespondWorkflowTaskCompletedRequest, 1), failed: make(chan string, 1)}
@@ -78,17 +80,18 @@ child:=strings.HasPrefix(scenario,"version_")
 			var responded bool
 			var starts, memos int
 			opts := workflow.RegisterOptions{Name: WorkerDeploymentWorkflowType}
-			var runner any=parent
-var initial proto.Message=params
-if child {
-require.NotNil(t,captured)
-plan.syncArgs=captured
-opts.Name=WorkerDeploymentVersionWorkflowType
-runner=func(ctx workflow.Context,args *deploy.WorkerDeploymentVersionWorkflowArgs)error{
-return VersionWorkflow(ctx,func()DeploymentWorkflowVersion{return VersionDataRevisionNumber},func()time.Duration{return 5*time.Minute},func()time.Duration{return 3*time.Minute},args)}
-initial=plan.versionInput()
-}
-w.RegisterWorkflowWithOptions(runner,opts)
+			var runner any = parent
+			var initial proto.Message = params
+			if child {
+				require.NotNil(t, captured)
+				plan.syncArgs = captured
+				opts.Name = WorkerDeploymentVersionWorkflowType
+				runner = func(ctx workflow.Context, args *deploy.WorkerDeploymentVersionWorkflowArgs) error {
+					return VersionWorkflow(ctx, func() DeploymentWorkflowVersion { return VersionDataRevisionNumber }, func() time.Duration { return 5 * time.Minute }, func() time.Duration { return 3 * time.Minute }, args)
+				}
+				initial = plan.versionInput()
+			}
+			w.RegisterWorkflowWithOptions(runner, opts)
 			require.NoError(t, w.Start())
 			defer w.Stop()
 			input, err := dc.ToPayloads(initial)
@@ -113,8 +116,12 @@ w.RegisterWorkflowWithOptions(runner,opts)
 						args, err = dc.ToPayloads(plan.update)
 						require.NoError(t, err)
 					}
-					if child {method=SyncVersionState;args,err=dc.ToPayloads(captured);require.NoError(t,err)}
-body, err := anypb.New(&update.Request{Meta: &update.Meta{UpdateId: "u"}, Input: &update.Input{Name: method, Args: args}})
+					if child {
+						method = SyncVersionState
+						args, err = dc.ToPayloads(captured)
+						require.NoError(t, err)
+					}
+					body, err := anypb.New(&update.Request{Meta: &update.Meta{UpdateId: "u"}, Input: &update.Input{Name: method, Args: args}})
 					require.NoError(t, err)
 					task.Messages = []*protocol.Message{{Id: "u/request", ProtocolInstanceId: "u", SequencingId: &protocol.Message_EventId{EventId: started - 1}, Body: body}}
 				}
@@ -153,7 +160,9 @@ body, err := anypb.New(&update.Request{Meta: &update.Meta{UpdateId: "u"}, Input:
 						require.Zero(t, scheduled)
 						if batch {
 							result, activityFailed = plan.activity(t, a.ActivityType.Name, a.Input)
-if scenario=="async_set" {captured=plan.syncArgs}
+							if scenario == "async_set" {
+								captured = plan.syncArgs
+							}
 						} else {
 							require.Equal(t, "StartWorkerDeploymentVersionWorkflow", a.ActivityType.Name)
 							var req deploy.StartWorkerDeploymentVersionRequest
@@ -206,45 +215,45 @@ if scenario=="async_set" {captured=plan.syncArgs}
 							t.Fatalf("unexpected update %s", id)
 						}
 					case enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION:
-require.True(t,child && responded && !plan.signaled)
-plan.signaled=true
-a:=cmd.GetSignalExternalWorkflowExecutionCommandAttributes()
-require.Equal(t,PropagationCompleteSignal,a.SignalName)
-require.Equal(t,GenerateDeploymentWorkflowID("demo"),a.Execution.WorkflowId)
-var done deploy.PropagationCompletionInfo
-require.NoError(t,dc.FromPayloads(a.Input,&done))
-require.Equal(t,"build",done.BuildId)
-require.EqualValues(t,8,done.RevisionNumber)
-e:=event(hist,enums.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED)
-e.Attributes=&h.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes{SignalExternalWorkflowExecutionInitiatedEventAttributes:&h.SignalExternalWorkflowExecutionInitiatedEventAttributes{WorkflowTaskCompletedEventId:completed,Namespace:a.Namespace,WorkflowExecution:a.Execution,SignalName:a.SignalName,Input:a.Input,Control:a.Control,Header:a.Header}}
-f:=event(hist,enums.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED)
-f.Attributes=&h.HistoryEvent_ExternalWorkflowExecutionSignaledEventAttributes{ExternalWorkflowExecutionSignaledEventAttributes:&h.ExternalWorkflowExecutionSignaledEventAttributes{InitiatedEventId:e.EventId,Namespace:a.Namespace,WorkflowExecution:a.Execution,Control:a.Control}}
-case enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
+						require.True(t, child && responded && !plan.signaled)
+						plan.signaled = true
+						a := cmd.GetSignalExternalWorkflowExecutionCommandAttributes()
+						require.Equal(t, PropagationCompleteSignal, a.SignalName)
+						require.Equal(t, GenerateDeploymentWorkflowID("demo"), a.Execution.WorkflowId)
+						var done deploy.PropagationCompletionInfo
+						require.NoError(t, dc.FromPayloads(a.Input, &done))
+						require.Equal(t, "build", done.BuildId)
+						require.EqualValues(t, 8, done.RevisionNumber)
+						e := event(hist, enums.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED)
+						e.Attributes = &h.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes{SignalExternalWorkflowExecutionInitiatedEventAttributes: &h.SignalExternalWorkflowExecutionInitiatedEventAttributes{WorkflowTaskCompletedEventId: completed, Namespace: a.Namespace, WorkflowExecution: a.Execution, SignalName: a.SignalName, Input: a.Input, Control: a.Control, Header: a.Header}}
+						f := event(hist, enums.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED)
+						f.Attributes = &h.HistoryEvent_ExternalWorkflowExecutionSignaledEventAttributes{ExternalWorkflowExecutionSignaledEventAttributes: &h.ExternalWorkflowExecutionSignaledEventAttributes{InitiatedEventId: e.EventId, Namespace: a.Namespace, WorkflowExecution: a.Execution, Control: a.Control}}
+					case enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION:
 						a := cmd.GetContinueAsNewWorkflowExecutionCommandAttributes()
 						if child {
-require.True(t,plan.signaled)
-require.Equal(t,len(plan.want),starts)
-var next deploy.WorkerDeploymentVersionWorkflowArgs
-require.NoError(t,dc.FromPayloads(a.Input,&next))
-require.True(t,proto.Equal(initial,&next),"continued state differs: %v / %v",initial,&next)
-} else {
-var next deploy.WorkerDeploymentWorkflowArgs
-						require.NoError(t, dc.FromPayloads(a.Input, &next))
-						if batch {
-							require.True(t, responded)
-							plan.verify(t, &next, starts, memos, fail)
+							require.True(t, plan.signaled)
+							require.Equal(t, len(plan.want), starts)
+							var next deploy.WorkerDeploymentVersionWorkflowArgs
+							require.NoError(t, dc.FromPayloads(a.Input, &next))
+							require.True(t, proto.Equal(initial, &next), "continued state differs: %v / %v", initial, &next)
 						} else {
-							require.Equal(t, scenario != "force" && scenario != "summary", responded)
-							require.Equal(t, map[bool]int{true: 1, false: 0}[scenario == "create" || scenario == "failed"], starts)
-							require.Equal(t, map[bool]int{true: 2, false: 1}[scenario == "create" || scenario == "summary"], memos)
-							if scenario == "failed" || scenario == "force" {
-								require.Empty(t, next.State.Versions)
+							var next deploy.WorkerDeploymentWorkflowArgs
+							require.NoError(t, dc.FromPayloads(a.Input, &next))
+							if batch {
+								require.True(t, responded)
+								plan.verify(t, &next, starts, memos, fail)
 							} else {
-								require.Equal(t, "request-1", next.State.Versions["demo.build"].CreateRequestId)
+								require.Equal(t, scenario != "force" && scenario != "summary", responded)
+								require.Equal(t, map[bool]int{true: 1, false: 0}[scenario == "create" || scenario == "failed"], starts)
+								require.Equal(t, map[bool]int{true: 2, false: 1}[scenario == "create" || scenario == "summary"], memos)
+								if scenario == "failed" || scenario == "force" {
+									require.Empty(t, next.State.Versions)
+								} else {
+									require.Equal(t, "request-1", next.State.Versions["demo.build"].CreateRequestId)
+								}
 							}
 						}
-						}
-e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+						e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
 						e.Attributes = &h.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{WorkflowExecutionContinuedAsNewEventAttributes: &h.WorkflowExecutionContinuedAsNewEventAttributes{WorkflowType: typ, Input: a.Input, WorkflowTaskCompletedEventId: completed, NewExecutionRunId: uuid.NewString()}}
 						finished = true
 					default:
@@ -290,15 +299,15 @@ e := event(hist, enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
 }
 
 type batchPlan struct {
-syncArgs *deploy.SyncVersionStateUpdateArgs
-signaled bool
-checks []map[string]int64
-	mode    string
-	update  *deploy.SetRampingVersionArgs
-	want    []string
-	index   int
-	batch   int
-	pending map[string]int64
+	syncArgs *deploy.SyncVersionStateUpdateArgs
+	signaled bool
+	checks   []map[string]int64
+	mode     string
+	update   *deploy.SetRampingVersionArgs
+	want     []string
+	index    int
+	batch    int
+	pending  map[string]int64
 }
 
 const batchDescribe = "DescribeVersionFromWorkerDeployment"
@@ -309,11 +318,11 @@ func newBatchPlan(mode string, p *deploy.WorkerDeploymentWorkflowArgs) *batchPla
 	r := &deployment.RoutingConfig{CurrentVersion: "demo.build", RevisionNumber: 7}
 	p.State = &deploy.WorkerDeploymentLocalState{RoutingConfig: r, SyncBatchSize: 2, CreateTime: timestamppb.New(time.Unix(11, 0)), ConflictToken: []byte("existing")}
 	update := &deploy.SetRampingVersionArgs{Identity: "fixture", Version: "__unversioned__", Percentage: 37.5, ConflictToken: []byte("existing")}
-	if mode == "batch_clear" || mode == "batch_change" || mode=="async_change" || mode=="async_clear" || mode=="async_identity" {
+	if mode == "batch_clear" || mode == "batch_change" || mode == "async_change" || mode == "async_clear" || mode == "async_identity" {
 		r.RampingVersion = "__unversioned__"
 		r.RampingVersionPercentage = 25
 		r.RampingVersionChangedTime = timestamppb.New(time.Unix(22, 0))
-		if mode == "batch_clear" || mode=="async_clear" {
+		if mode == "batch_clear" || mode == "async_clear" {
 			update.Version = ""
 			update.Percentage = 0
 		}
@@ -332,14 +341,17 @@ func newBatchPlan(mode string, p *deploy.WorkerDeploymentWorkflowArgs) *batchPla
 	case "batch_wait_failed":
 		want = want[:3]
 	}
-	if strings.HasPrefix(mode,"async_") {
-r.CurrentVersionChangedTime=timestamppb.New(time.Unix(17,0))
-p.State.Versions=map[string]*deploy.WorkerDeploymentVersionSummary{"demo.build":{Version:"demo.build",CreateTime:p.State.CreateTime,FirstActivationTime:r.CurrentVersionChangedTime,Status:enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}}
-p.State.PropagatingRevisions=map[string]*deploy.PropagatingRevisions{"build":{RevisionNumbers:[]int64{7}}}
-want=[]string{"SyncWorkerDeploymentVersion"}
-if mode=="async_identity" {update.Percentage=25;want=nil}
-}
-return &batchPlan{mode: mode, update: update, want: want}
+	if strings.HasPrefix(mode, "async_") {
+		r.CurrentVersionChangedTime = timestamppb.New(time.Unix(17, 0))
+		p.State.Versions = map[string]*deploy.WorkerDeploymentVersionSummary{"demo.build": {Version: "demo.build", CreateTime: p.State.CreateTime, FirstActivationTime: r.CurrentVersionChangedTime, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}}
+		p.State.PropagatingRevisions = map[string]*deploy.PropagatingRevisions{"build": {RevisionNumbers: []int64{7}}}
+		want = []string{"SyncWorkerDeploymentVersion"}
+		if mode == "async_identity" {
+			update.Percentage = 25
+			want = nil
+		}
+	}
+	return &batchPlan{mode: mode, update: update, want: want}
 }
 func (p *batchPlan) activity(t *testing.T, name string, input *common.Payloads) (*common.Payloads, bool) {
 	t.Helper()
@@ -351,23 +363,27 @@ func (p *batchPlan) activity(t *testing.T, name string, input *common.Payloads) 
 	var result proto.Message
 	switch name {
 	case "SyncWorkerDeploymentVersion":
-var req deploy.SyncVersionStateActivityArgs
-require.NoError(t,dc.FromPayloads(input,&req))
-require.Equal(t,"demo",req.DeploymentName)
-require.Equal(t,"demo.build",req.Version)
-require.Equal(t,"SyncWorkerDeploymentVersion-8",req.RequestId)
-p.syncArgs=req.UpdateArgs
-r:=req.UpdateArgs.RoutingConfig
-require.EqualValues(t,8,r.RevisionNumber)
-require.Equal(t,p.update.Version,r.RampingVersion)
-require.Nil(t,r.RampingDeploymentVersion)
-require.Equal(t,"build",r.CurrentDeploymentVersion.BuildId)
-require.Equal(t,p.update.Percentage,req.UpdateArgs.RampPercentage)
-if p.mode=="async_clear" {require.Nil(t,req.UpdateArgs.RampingSinceTime)} else if p.mode=="async_change" {require.EqualValues(t,22,req.UpdateArgs.RampingSinceTime.Seconds)}
-result=&deploy.SyncVersionStateActivityResult{Summary:&deploy.WorkerDeploymentVersionSummary{Version:req.Version,Status:enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,CreateTime:req.UpdateArgs.RoutingUpdateTime}}
-case versionWrite,versionCheck:
-return p.propagate(t,name,input)
-case batchDescribe:
+		var req deploy.SyncVersionStateActivityArgs
+		require.NoError(t, dc.FromPayloads(input, &req))
+		require.Equal(t, "demo", req.DeploymentName)
+		require.Equal(t, "demo.build", req.Version)
+		require.Equal(t, "SyncWorkerDeploymentVersion-8", req.RequestId)
+		p.syncArgs = req.UpdateArgs
+		r := req.UpdateArgs.RoutingConfig
+		require.EqualValues(t, 8, r.RevisionNumber)
+		require.Equal(t, p.update.Version, r.RampingVersion)
+		require.Nil(t, r.RampingDeploymentVersion)
+		require.Equal(t, "build", r.CurrentDeploymentVersion.BuildId)
+		require.Equal(t, p.update.Percentage, req.UpdateArgs.RampPercentage)
+		if p.mode == "async_clear" {
+			require.Nil(t, req.UpdateArgs.RampingSinceTime)
+		} else if p.mode == "async_change" {
+			require.EqualValues(t, 22, req.UpdateArgs.RampingSinceTime.Seconds)
+		}
+		result = &deploy.SyncVersionStateActivityResult{Summary: &deploy.WorkerDeploymentVersionSummary{Version: req.Version, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, CreateTime: req.UpdateArgs.RoutingUpdateTime}}
+	case versionWrite, versionCheck:
+		return p.propagate(t, name, input)
+	case batchDescribe:
 		var req deploy.DescribeVersionFromWorkerDeploymentActivityArgs
 		require.NoError(t, dc.FromPayloads(input, &req))
 		require.Equal(t, "demo.build", req.Version)
@@ -431,13 +447,16 @@ case batchDescribe:
 }
 func (p *batchPlan) verify(t *testing.T, next *deploy.WorkerDeploymentWorkflowArgs, starts, memos int, failed bool) {
 	require.Equal(t, len(p.want), starts)
-	rev:=int64(7)
-if strings.HasPrefix(p.mode,"async_") {
-want:=[]int64{7}
-if !failed && starts>0 {rev++; want=append(want,rev)}
-require.Equal(t,want,next.State.PropagatingRevisions["build"].RevisionNumbers)
-}
-require.Equal(t,rev,next.State.RoutingConfig.RevisionNumber)
+	rev := int64(7)
+	if strings.HasPrefix(p.mode, "async_") {
+		want := []int64{7}
+		if !failed && starts > 0 {
+			rev++
+			want = append(want, rev)
+		}
+		require.Equal(t, want, next.State.PropagatingRevisions["build"].RevisionNumbers)
+	}
+	require.Equal(t, rev, next.State.RoutingConfig.RevisionNumber)
 	if failed {
 		require.Zero(t, memos)
 		require.Equal(t, []byte("existing"), next.State.ConflictToken)
@@ -452,51 +471,67 @@ require.Equal(t,rev,next.State.RoutingConfig.RevisionNumber)
 	}
 }
 
-const versionWrite="SyncDeploymentVersionUserData"
-const versionCheck="CheckWorkerDeploymentUserDataPropagation"
+const versionWrite = "SyncDeploymentVersionUserData"
+const versionCheck = "CheckWorkerDeploymentUserDataPropagation"
 
-func(p *batchPlan)versionInput()*deploy.WorkerDeploymentVersionWorkflowArgs{
-since:=p.syncArgs.RoutingConfig.CurrentVersionChangedTime
-v:=&deploy.VersionLocalState{Version:&deploy.WorkerDeploymentVersion{DeploymentName:"demo",BuildId:"build"},CreateTime:timestamppb.New(time.Unix(11,0)),FirstActivationTime:since,CurrentSinceTime:since,LastCurrentTime:since,RoutingUpdateTime:since,Status:enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,RevisionNumber:4,SyncBatchSize:2,TaskQueueFamilies:map[string]*deploy.VersionLocalState_TaskQueueFamilyData{}}
-for _,name:=range []string{"z","m","a"} {
-v.TaskQueueFamilies[name]=&deploy.VersionLocalState_TaskQueueFamilyData{TaskQueues:map[int32]*deploy.TaskQueueVersionData{2:{},1:{}}}
-}
-p.want=[]string{versionWrite,versionWrite,versionCheck,versionCheck}
-p.checks=[]map[string]int64{{"a":11,"m":12},{"z":13}}
-switch p.mode{
-case "version_empty": v.TaskQueueFamilies=nil;p.want=nil
-case "version_zero": v.SyncBatchSize=0;p.want=[]string{versionWrite,versionCheck,versionCheck,versionCheck,versionCheck};p.checks=[]map[string]int64{{},{"a":11},{"m":12},{"z":13}}
-case "version_write_error": p.want=p.want[:3];p.checks=p.checks[1:]
-case "version_wait_error": p.want=p.want[:3]
-}
-return &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName:queue,NamespaceId:"fixture-id",VersionState:v}
+func (p *batchPlan) versionInput() *deploy.WorkerDeploymentVersionWorkflowArgs {
+	since := p.syncArgs.RoutingConfig.CurrentVersionChangedTime
+	v := &deploy.VersionLocalState{Version: &deploy.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "build"}, CreateTime: timestamppb.New(time.Unix(11, 0)), FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, RevisionNumber: 4, SyncBatchSize: 2, TaskQueueFamilies: map[string]*deploy.VersionLocalState_TaskQueueFamilyData{}}
+	for _, name := range []string{"z", "m", "a"} {
+		v.TaskQueueFamilies[name] = &deploy.VersionLocalState_TaskQueueFamilyData{TaskQueues: map[int32]*deploy.TaskQueueVersionData{2: {}, 1: {}}}
+	}
+	p.want = []string{versionWrite, versionWrite, versionCheck, versionCheck}
+	p.checks = []map[string]int64{{"a": 11, "m": 12}, {"z": 13}}
+	switch p.mode {
+	case "version_empty":
+		v.TaskQueueFamilies = nil
+		p.want = nil
+	case "version_zero":
+		v.SyncBatchSize = 0
+		p.want = []string{versionWrite, versionCheck, versionCheck, versionCheck, versionCheck}
+		p.checks = []map[string]int64{{}, {"a": 11}, {"m": 12}, {"z": 13}}
+	case "version_write_error":
+		p.want = p.want[:3]
+		p.checks = p.checks[1:]
+	case "version_wait_error":
+		p.want = p.want[:3]
+	}
+	return &deploy.WorkerDeploymentVersionWorkflowArgs{NamespaceName: queue, NamespaceId: "fixture-id", VersionState: v}
 }
 
-func(p *batchPlan)propagate(t *testing.T,name string,input *common.Payloads)(*common.Payloads,bool){
-dc:=sdk.PreferProtoDataConverter
-if name==versionCheck{
-var req deploy.CheckWorkerDeploymentUserDataPropagationRequest
-require.NoError(t,dc.FromPayloads(input,&req))
-require.True(t,proto.Equal(&req,&deploy.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions:p.checks[0]}))
-p.checks=p.checks[1:]
-return nil,p.mode=="version_wait_error"
-}
-var req deploy.SyncDeploymentVersionUserDataRequest
-require.NoError(t,dc.FromPayloads(input,&req))
-require.True(t,proto.Equal(req.UpdateRoutingConfig,p.syncArgs.RoutingConfig))
-require.EqualValues(t,4,req.UpsertVersionData.RevisionNumber)
-require.Equal(t,enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,req.UpsertVersionData.Status)
-want:=[]string{"a","m","z"}
-if p.mode!="version_zero"{if p.index==1{want=want[:2]}else{want=want[2:]}}
-require.Len(t,req.Sync,len(want))
-maxima:=map[string]int64{}
-for i,entry:=range req.Sync{
-require.Equal(t,want[i],entry.Name)
-require.Equal(t,[]enums.TaskQueueType{1,2},entry.Types)
-maxima[entry.Name]=map[string]int64{"a":11,"m":12,"z":13}[entry.Name]
-}
-if p.mode=="version_write_error" && p.index==1{return nil,true}
-out,err:=dc.ToPayloads(&deploy.SyncDeploymentVersionUserDataResponse{TaskQueueMaxVersions:maxima})
-require.NoError(t,err)
-return out,false
+func (p *batchPlan) propagate(t *testing.T, name string, input *common.Payloads) (*common.Payloads, bool) {
+	dc := sdk.PreferProtoDataConverter
+	if name == versionCheck {
+		var req deploy.CheckWorkerDeploymentUserDataPropagationRequest
+		require.NoError(t, dc.FromPayloads(input, &req))
+		require.True(t, proto.Equal(&req, &deploy.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions: p.checks[0]}))
+		p.checks = p.checks[1:]
+		return nil, p.mode == "version_wait_error"
+	}
+	var req deploy.SyncDeploymentVersionUserDataRequest
+	require.NoError(t, dc.FromPayloads(input, &req))
+	require.True(t, proto.Equal(req.UpdateRoutingConfig, p.syncArgs.RoutingConfig))
+	require.EqualValues(t, 4, req.UpsertVersionData.RevisionNumber)
+	require.Equal(t, enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, req.UpsertVersionData.Status)
+	want := []string{"a", "m", "z"}
+	if p.mode != "version_zero" {
+		if p.index == 1 {
+			want = want[:2]
+		} else {
+			want = want[2:]
+		}
+	}
+	require.Len(t, req.Sync, len(want))
+	maxima := map[string]int64{}
+	for i, entry := range req.Sync {
+		require.Equal(t, want[i], entry.Name)
+		require.Equal(t, []enums.TaskQueueType{1, 2}, entry.Types)
+		maxima[entry.Name] = map[string]int64{"a": 11, "m": 12, "z": 13}[entry.Name]
+	}
+	if p.mode == "version_write_error" && p.index == 1 {
+		return nil, true
+	}
+	out, err := dc.ToPayloads(&deploy.SyncDeploymentVersionUserDataResponse{TaskQueueMaxVersions: maxima})
+	require.NoError(t, err)
+	return out, false
 }

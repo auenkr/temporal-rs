@@ -81,10 +81,21 @@ async fn batched_ramps() {
 
 #[tokio::test]
 #[ignore = "requires pinned asynchronous ramp histories"]
-async fn asynchronous_ramps(){
-for case in ["async_set","async_change","async_clear","async_identity","async_sync_failed","version_batches","version_write_error","version_wait_error","version_empty","version_zero"]{
-compare_parent(case).await;
-}
+async fn asynchronous_ramps() {
+    for case in [
+        "async_set",
+        "async_change",
+        "async_clear",
+        "async_identity",
+        "async_sync_failed",
+        "version_batches",
+        "version_write_error",
+        "version_wait_error",
+        "version_empty",
+        "version_zero",
+    ] {
+        compare_parent(case).await;
+    }
 }
 
 async fn compare_parent(case: &str) {
@@ -105,10 +116,10 @@ async fn compare_parent(case: &str) {
     .unwrap();
     println!("replayed {case}");
     let turns = match case {
-"async_set"|"async_change"|"async_clear"|"async_sync_failed"|"version_empty"=>3,
-"version_batches"=>7,
-"version_wait_error"|"version_write_error"=>6,
-"version_zero"=>8,
+        "async_set" | "async_change" | "async_clear" | "async_sync_failed" | "version_empty" => 3,
+        "version_batches" => 7,
+        "version_wait_error" | "version_write_error" => 6,
+        "version_zero" => 8,
         "batch_set" | "batch_change" | "batch_clear" => 7,
         "batch_nowait" | "batch_sync_failed" => 6,
         "batch_zero" | "batch_wait_failed" => 5,
@@ -173,7 +184,11 @@ async fn compare_parent(case: &str) {
                 (
                     Command::ScheduleActivityTaskCommandAttributes(mut a),
                     Command::ScheduleActivityTaskCommandAttributes(mut b),
-                ) if matches!(b.activity_type.as_ref().unwrap().name.as_str(),"CheckUnversionedRampUserDataPropagation"|"CheckWorkerDeploymentUserDataPropagation") =>
+                ) if matches!(
+                    b.activity_type.as_ref().unwrap().name.as_str(),
+                    "CheckUnversionedRampUserDataPropagation"
+                        | "CheckWorkerDeploymentUserDataPropagation"
+                ) =>
                 {
                     // Go protobuf map entry order is unspecified. Keep metadata
                     // and every other command attribute in the comparison.
@@ -194,17 +209,21 @@ async fn compare_parent(case: &str) {
                 ) => {
                     canonical_versions(&mut a.search_attributes);
                     canonical_versions(&mut b.search_attributes);
-                    if case.starts_with("version_"){
-use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersionWorkflowArgs as Args;
-let decode=|input:&mut temporal_proto::temporal::api::common::v1::Payloads|{
-assert_eq!(input.payloads.len(),1);
-Args::decode(std::mem::take(&mut input.payloads[0].data)).unwrap()
-};
-assert_eq!(decode(a.input.as_mut().unwrap()),decode(b.input.as_mut().unwrap()));
-assert_eq!(a,b);
-continue;
-}
-let x: WorkerDeploymentWorkflowArgs =
+                    if case.starts_with("version_") {
+                        use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersionWorkflowArgs as Args;
+                        let decode =
+                            |input: &mut temporal_proto::temporal::api::common::v1::Payloads| {
+                                assert_eq!(input.payloads.len(), 1);
+                                Args::decode(std::mem::take(&mut input.payloads[0].data)).unwrap()
+                            };
+                        assert_eq!(
+                            decode(a.input.as_mut().unwrap()),
+                            decode(b.input.as_mut().unwrap())
+                        );
+                        assert_eq!(a, b);
+                        continue;
+                    }
+                    let x: WorkerDeploymentWorkflowArgs =
                         value::to_message(value::first(a.input.take().as_ref())).unwrap();
                     let y: WorkerDeploymentWorkflowArgs =
                         value::to_message(value::first(b.input.take().as_ref())).unwrap();

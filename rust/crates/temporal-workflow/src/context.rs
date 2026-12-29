@@ -759,6 +759,8 @@ impl Context {
                 }),
                 signal_name: signal.to_owned(),
                 input,
+                // The Go SDK includes a header even without context propagators.
+                header: Some(Default::default()),
                 control: env.commands.next_id()?.to_string(),
                 ..Default::default()
             };

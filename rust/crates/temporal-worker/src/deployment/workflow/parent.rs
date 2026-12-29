@@ -175,7 +175,12 @@ impl Route {
                 false,
             ));
         }
-        if batched || (self.unversioned_ramp(s) && d.versions.get(&r.current_version).is_some_and(|v| v.compute_config.is_none())) {
+        if batched
+            || (self.unversioned_ramp(s)
+                && d.versions
+                    .get(&r.current_version)
+                    .is_some_and(|v| v.compute_config.is_none()))
+        {
             return self.validate_manager(d);
         }
         let demoting = self.key == UNVERSIONED

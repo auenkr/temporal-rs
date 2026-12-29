@@ -105,7 +105,7 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
     let data = &version.data;
     let id = data.version.clone().unwrap_or_default();
     let size = data.sync_batch_size;
-    let write_limit = if size > 0 {size as usize} else {usize::MAX};
+    let write_limit = if size > 0 { size as usize } else { usize::MAX };
     let entries = data
         .task_queue_families
         .iter()
@@ -146,7 +146,7 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
             if pending.task_queue_max_versions.len() >= size.max(0) as usize {
                 checks.push(std::mem::take(&mut pending));
             }
-            pending.task_queue_max_versions.insert(name,value);
+            pending.task_queue_max_versions.insert(name, value);
         }
         if !pending.task_queue_max_versions.is_empty() {
             checks.push(pending);
