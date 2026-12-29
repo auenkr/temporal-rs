@@ -312,7 +312,39 @@ impl WorkflowApi {
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
-        let loaded = lease.load(shard.clone(), settings.clone()).await;
+        let mut loaded = lease.load(shard.clone(), settings.clone()).await;
+        if matches!(loaded, Ok(Start::FlushBeforeUse))
+            && former
+            && !direct
+            && ns.active_cluster_name() == local
+            && task.base_execution_info.is_none()
+            && successor.history.is_empty()
+            && batches.len() == 1
+            && completion::closing_task(batches[0].iter().map(|event| &**event))
+        {
+            // Go LoadMutableState persists the failover failure and reschedule
+            // before NDC handles the old completion. Keep the run locked across
+            // both transactions and never acknowledge a failed second begin.
+            Box::pin(completion::validate_flush(
+                shard.as_ref(),
+                lease.state().expect("loaded"),
+                &history,
+                first,
+                last,
+                active_version,
+            ))
+            .await?;
+            lease = Box::pin(lease.persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            ))
+            .await?;
+            loaded = lease.load(shard.clone(), settings.clone()).await;
+            tracing::info!(run_id = %key.run_id, "persisted failover task before former completion");
+        }
         if redrive && !matches!(loaded, Ok(Start::Ready)) {
             loaded?;
             return Err(Error::NotPorted("signal redrive during failover"));

@@ -104,6 +104,10 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
 	completion := os.Getenv("DELAYED_COMPLETION") == "true"
+	flush := os.Getenv("STARTED_FLUSH") == "true"
+	if flush && (!completion || divergent || mode != "stream" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("STREAM_COMMIT") != "cold") {
+		return fmt.Errorf("started flush requires isolated cold completion relay")
+	}
 	markers := []string{"delayed-marker"}
 	if os.Getenv("DELAYED_MARKERS") == "true" {
 		markers = append(markers, "second-marker", "third-marker")
@@ -208,7 +212,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return err
 			}
 		}
-		r.gate.Store(true)
+		r.gate.Store(!flush)
 	}
 	runs := []*commonpb.WorkflowExecution{first, marker}
 	count := 3
@@ -240,6 +244,14 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			committed, err = fullLocalHistory(local, b.workflow, name, first)
 			if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
 				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
+			}
+			if flush {
+				if err := awaitRestore(ctx, "replicated started task", func(ctx context.Context) error {
+					return checkFlushRow(ctx, a, first.RunId, false)
+				}); err != nil {
+					return err
+				}
+				r.gate.Store(true)
 			}
 			if completion {
 				commands := make([]*commandpb.Command, 0, len(markers)+1)
@@ -322,6 +334,11 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			return err
 		}
 	}
+	if flush {
+		if err := checkFlushRow(ctx, a, first.RunId, false); err != nil {
+			return fmt.Errorf("started task changed before release: %w", err)
+		}
+	}
 	close(r.release)
 	if r.disconnect != nil {
 		if cut {
@@ -330,6 +347,13 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return err
 			}
 		} else if err := awaitRestore(ctx, "committed before disconnect", func(ctx context.Context) error {
+			if flush {
+				// A normal history read can itself trigger the flush. Prove the
+				// new schedule and saved fork directly in SQL before reading.
+				if err := checkFlushRow(ctx, a, first.RunId, true); err != nil {
+					return err
+				}
+			}
 			if err := exact(ctx, first, count); err != nil {
 				return err
 			}
@@ -381,7 +405,15 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if r.disconnect != nil && (r.retryStream.Load() <= r.originalStream.Load() || r.markerStream.Load() < r.retryStream.Load()) {
 			return fmt.Errorf("missing replacement stream retry or marker")
 		}
-		if mode == "stream" && (r.attempt.Load() < 2+resetProbes() || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
+		validRange := r.mixedLast.Load() > r.firstID.Load()
+		if flush {
+			// Only the completion batch is held. Signals and start have crossed.
+			validRange = r.mixedLast.Load() == r.firstID.Load() && r.firstID.Load() > 0
+			if err := checkFlushRow(ctx, a, first.RunId, true); err != nil {
+				return err
+			}
+		}
+		if mode == "stream" && (r.attempt.Load() < 2+resetProbes() || r.unsafeAck.Load() || !validRange || r.resetID.Load() <= r.mixedLast.Load()) {
 			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
 		}
 		if formerNegative() && (r.unsafeAck.Load() || r.attempt.Load() < 4) {
