@@ -59,7 +59,7 @@ pub struct Global {
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
-    per_host: bool,
+    global_identity: Option<String>,
 }
 
 pub(crate) fn check_namespace(name: &str) -> Result<(), String> {
@@ -104,7 +104,7 @@ impl Global {
             deletion: None,
             reclaim_visibility: None,
             scanner: None,
-            per_host: false,
+            global_identity: None,
             history_scan: None,
             bound_scanners: Default::default(),
         })
@@ -112,7 +112,8 @@ impl Global {
 
     /// Run the isolated global queue group once on each participating host.
     pub fn with_per_host_placement(mut self) -> Self {
-        self.per_host = true;
+        let hostname = gethostname::gethostname();
+        self.global_identity = Some(format!("temporal-system@{}", hostname.to_string_lossy()));
         self
     }
 
@@ -284,8 +285,20 @@ impl Global {
         };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
+        // Go injects os.Hostname into workerManager. The standalone
+        // parent-close processor instead receives the advertised address.
+        if let Some(owner) = &self.global_identity
+            && matches!(
+                queue,
+                DEFAULT_WORKER_TASK_QUEUE
+                    | DLQ_ACTIVITY_TASK_QUEUE
+                    | temporal_common::primitives::MIGRATION_ACTIVITY_TASK_QUEUE
+                    | temporal_common::primitives::MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE
+            )
+        {
+            options.identity.clone_from(owner);
+        }
         if queue == parent_close::TASK_QUEUE {
-            // Go binds this processor to membership, independently of namespace allocation.
             options.identity.clone_from(&self.parent_identity);
             let positive = |v: i64| v.max(1) as usize;
             options.workflow_pollers = positive(
@@ -316,7 +329,9 @@ impl Global {
 #[async_trait]
 impl NamespaceRuntime for Global {
     fn per_host_namespace(&self) -> Option<&str> {
-        self.per_host.then_some(self.namespace.as_str())
+        self.global_identity
+            .as_ref()
+            .map(|_| self.namespace.as_str())
     }
 
     fn components(&self, namespace: &Namespace) -> Vec<&'static str> {

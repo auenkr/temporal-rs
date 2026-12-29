@@ -4632,6 +4632,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures",
+ "gethostname",
  "murmur3",
  "prost",
  "prost-types",

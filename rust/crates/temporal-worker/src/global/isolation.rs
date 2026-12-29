@@ -21,7 +21,16 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
             .with_migration(Arc::new(Offline), Arc::new(Offline))
             .unwrap();
         assert_eq!(global.per_host_namespace(), None);
+        for (queue, _) in global.queues(false) {
+            assert_eq!(global.options(queue, "ring-owner").identity, "ring-owner");
+        }
         let global = global.with_per_host_placement();
+        assert_eq!(
+            global
+                .options(scanner::TASK_QUEUE, "scanner-owner")
+                .identity,
+            "scanner-owner"
+        );
         assert_eq!(global.per_host_namespace(), Some(name));
         for enabled in [false, true] {
             let queues = global.queues(enabled);
@@ -41,11 +50,13 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
                 expected.swap_remove(index);
                 let options = global.options(queue, "scoped-owner");
                 assert_eq!(options.namespace, name);
-                if queue == parent_close::TASK_QUEUE {
-                    assert_eq!(options.identity, format!("temporal-system@{address}"));
+                let hostname = gethostname::gethostname();
+                let owner = if queue == parent_close::TASK_QUEUE {
+                    address
                 } else {
-                    assert_eq!(options.identity, "scoped-owner");
-                }
+                    hostname.to_str().unwrap()
+                };
+                assert_eq!(options.identity, format!("temporal-system@{owner}"));
             }
             assert!(expected.is_empty());
         }
