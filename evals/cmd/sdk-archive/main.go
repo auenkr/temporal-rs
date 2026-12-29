@@ -238,7 +238,7 @@ func run() error {
 			e := executions[id]
 			filter := fmt.Sprintf("WorkflowId = '%s' AND (WorkflowType = 'ArchiveEcho' AND RunId = '%s') AND ExecutionStatus = 'Completed'", id, e.RunId)
 			r := &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 1, Query: filter}
-			page, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+			page, err := listArchive(ctx, c, r)
 			if err != nil || len(page.GetExecutions()) != 1 || len(page.NextPageToken) == 0 || !proto.Equal(page.Executions[0].Execution, e) {
 				return fmt.Errorf("filtered visibility %s: %v %v", e, page, err)
 			}
@@ -246,19 +246,19 @@ func run() error {
 				return err
 			}
 			r.NextPageToken = page.NextPageToken
-			last, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+			last, err := listArchive(ctx, c, r)
 			if err != nil || len(last.Executions) != 0 || len(last.NextPageToken) != 0 {
 				return fmt.Errorf("terminal cursor %s: %v %v", id, last, err)
 			}
 			fmt.Printf("archival.visibility %s filtered=1 terminal=0\n", e)
 		}
 		for _, filter := range []string{"ExecutionStatus = 'Terminated'", "WorkflowId = 'archive-target' AND RunId = '" + executions["archive-control"].RunId + "'"} {
-			page, err := svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: filter, PageSize: 1})
+			page, err := listArchive(ctx, c, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: filter, PageSize: 1})
 			if err != nil || len(page.Executions) != 0 || len(page.NextPageToken) != 0 {
 				return fmt.Errorf("negative filter %s: %v %v", filter, page, err)
 			}
 		}
-		_, err = svc.ListArchivedWorkflowExecutions(ctx, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "ExecutionStatus = 'Running'", PageSize: 1})
+		_, err = listArchive(ctx, c, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, Query: "ExecutionStatus = 'Running'", PageSize: 1})
 		var invalid *serviceerror.InvalidArgument
 		if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
 			return fmt.Errorf("running filter: %v", err)
@@ -281,7 +281,6 @@ func archiveCursor(ctx context.Context, c client.Client, ns, dir, stage string, 
 	r := &api.ListArchivedWorkflowExecutionsRequest{
 		Namespace: ns, PageSize: 1, Query: "WorkflowType = 'ArchiveEcho' AND ExecutionStatus = 'Completed'",
 	}
-	svc := c.WorkflowService()
 	path := filepath.Join(dir, "page-one.token")
 	start := 1
 	if stage != "" {
@@ -297,7 +296,7 @@ func archiveCursor(ctx context.Context, c client.Client, ns, dir, stage string, 
 		if err := save(name+"-request", r); err != nil {
 			return err
 		}
-		page, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+		page, err := listArchive(ctx, c, r)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
@@ -321,11 +320,23 @@ func archiveCursor(ctx context.Context, c client.Client, ns, dir, stage string, 
 		r.NextPageToken = page.NextPageToken
 	}
 	r.NextPageToken = []byte("invalid-archive-cursor")
-	_, err := svc.ListArchivedWorkflowExecutions(ctx, r)
+	_, err := listArchive(ctx, c, r)
 	var invalid *serviceerror.InvalidArgument
 	if !errors.As(err, &invalid) && status.Code(err) != codes.InvalidArgument {
 		return fmt.Errorf("malformed archive token: %v", err)
 	}
 	fmt.Printf("archive cursor stage=%q start=%d terminal=empty malformed=InvalidArgument\n", stage, start)
 	return nil
+}
+
+// Leave namespace visibility capacity for the filter and cursor controls.
+func listArchive(ctx context.Context, c client.Client, req *api.ListArchivedWorkflowExecutionsRequest) (*api.ListArchivedWorkflowExecutionsResponse, error) {
+	if os.Getenv("CANARY_ARCHIVE_CURSOR") == "true" {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return c.WorkflowService().ListArchivedWorkflowExecutions(ctx, req)
 }
