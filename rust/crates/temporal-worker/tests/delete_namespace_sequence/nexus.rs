@@ -107,11 +107,39 @@ async fn registered_nexus() {
         client: client.clone(),
         trace: Mutex::default(),
     });
+    let registry = probe(&client, pages.clone());
+    let mut rows = Vec::new();
+    for case in cases {
+        let bypass = case["bypass"].as_bool().unwrap_or(false);
+        let _guard = client.override_setting(
+            &keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET,
+            bypass,
+        );
+        *pages.trace.lock().unwrap() = Trace {
+            pages: serde_json::from_value(case["pages"].clone()).unwrap(),
+            size: Some(client.override_setting(&keys::NEXUS_ENDPOINT_LIST_DEFAULT_PAGE_SIZE, 2)),
+            ..Default::default()
+        };
+        let chain = execute(&registry, case["id"].as_str().unwrap(), "orders").await;
+        let trace = pages.trace.lock().unwrap();
+        assert_eq!(trace.calls.is_empty(), bypass);
+        rows.push(json!([case["name"], NAME, trace.calls, chain]));
+    }
+    if let Some(dir) = std::env::var_os("NEXUS_RESULTS") {
+        std::fs::write(
+            std::path::PathBuf::from(dir).join("rust.json"),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn probe(client: &Arc<MemoryClient>, pages: Arc<dyn EndpointPages + Send>) -> Arc<Registry> {
     let mut registry = Registry::new();
     register_nexus_validation(
         &mut registry,
         &Collection::new(client.clone()),
-        pages.clone(),
+        pages,
     );
     registry.workflow("ValidatedSequence", |ctx, input| async move {
         let options = LocalActivityOptions {
@@ -129,66 +157,50 @@ async fn registered_nexus() {
         assert!(result.is_none());
         Ok(None)
     });
-    let registry = Arc::new(registry);
-    let mut rows = Vec::new();
-    for case in cases {
-        let bypass = case["bypass"].as_bool().unwrap_or(false);
-        let _guard = client.override_setting(
-            &keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET,
-            bypass,
-        );
-        *pages.trace.lock().unwrap() = Trace {
-            pages: serde_json::from_value(case["pages"].clone()).unwrap(),
-            size: Some(client.override_setting(&keys::NEXUS_ENDPOINT_LIST_DEFAULT_PAGE_SIZE, 2)),
-            ..Default::default()
-        };
-        let (mut task, _, _) = first_task();
-        let start = &mut task.response.history.as_mut().unwrap().events[0];
-        let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes
-        else {
-            panic!("missing start")
-        };
-        attrs.input = Some(Payloads {
-            payloads: vec![value::json(&case["id"]), value::json("orders")],
-        });
-        let mut run = Run::new(registry.clone(), Default::default());
-        let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
-        else {
-            panic!("missing completion")
-        };
-        assert_eq!(request.commands.len(), 2);
-        let Some(Command::RecordMarkerCommandAttributes(marker)) = &request.commands[0].attributes
-        else {
-            panic!("missing marker")
-        };
-        assert_eq!(marker.marker_name, "LocalActivity");
-        let data: Value = value::from_json(value::first(marker.details.get("data"))).unwrap();
-        assert_eq!(data["ActivityType"], NAME);
-        let mut chain = vec![];
-        let mut failure = marker.failure.as_ref();
-        while let Some(f) = failure {
-            let Some(FailureInfo::ApplicationFailureInfo(app)) = &f.failure_info else {
-                panic!("unexpected failure {f:?}")
-            };
-            chain.push(json!([app.r#type, app.non_retryable, f.message]));
-            failure = f.cause.as_deref();
-        }
-        match &request.commands[1].attributes {
-            Some(Command::CompleteWorkflowExecutionCommandAttributes(_)) => {
-                assert!(chain.is_empty())
-            }
-            Some(Command::FailWorkflowExecutionCommandAttributes(_)) => assert!(!chain.is_empty()),
-            other => panic!("unexpected result {other:?}"),
-        }
-        let trace = pages.trace.lock().unwrap();
-        assert_eq!(trace.calls.is_empty(), bypass);
-        rows.push(json!([case["name"], NAME, trace.calls, chain]));
-    }
-    if let Some(dir) = std::env::var_os("NEXUS_RESULTS") {
-        std::fs::write(
-            std::path::PathBuf::from(dir).join("rust.json"),
-            serde_json::to_vec(&rows).unwrap(),
-        )
-        .unwrap();
-    }
+    Arc::new(registry)
 }
+
+async fn execute(registry: &Arc<Registry>, id: &str, name: &str) -> Vec<Value> {
+    let (mut task, _, _) = first_task();
+    let start = &mut task.response.history.as_mut().unwrap().events[0];
+    let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes
+    else {
+        panic!("missing start")
+    };
+    attrs.input = Some(Payloads {
+        payloads: vec![value::json(id), value::json(name)],
+    });
+    let mut run = Run::new(registry.clone(), Default::default());
+    let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
+    else {
+        panic!("missing completion")
+    };
+    assert_eq!(request.commands.len(), 2);
+    let Some(Command::RecordMarkerCommandAttributes(marker)) = &request.commands[0].attributes
+    else {
+        panic!("missing marker")
+    };
+    assert_eq!(marker.marker_name, "LocalActivity");
+    let data: Value = value::from_json(value::first(marker.details.get("data"))).unwrap();
+    assert_eq!(data["ActivityType"], NAME);
+    let mut chain = vec![];
+    let mut failure = marker.failure.as_ref();
+    while let Some(f) = failure {
+        let Some(FailureInfo::ApplicationFailureInfo(app)) = &f.failure_info else {
+            panic!("unexpected failure {f:?}")
+        };
+        chain.push(json!([app.r#type, app.non_retryable, f.message]));
+        failure = f.cause.as_deref();
+    }
+    match &request.commands[1].attributes {
+        Some(Command::CompleteWorkflowExecutionCommandAttributes(_)) => {
+            assert!(chain.is_empty())
+        }
+        Some(Command::FailWorkflowExecutionCommandAttributes(_)) => assert!(!chain.is_empty()),
+        other => panic!("unexpected result {other:?}"),
+    }
+    chain
+}
+
+#[path = "nexus_storage.rs"]
+mod storage;

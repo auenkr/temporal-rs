@@ -1,0 +1,102 @@
+name: Worker Nexus read-only storage
+on:
+  push:
+    branches: [wip/dec29-nexus-storage]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixture sources on runner
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/delete_namespace_sequence/nexus{,_storage}.rs
+          gofmt -w ../evals/scripts/worker-nexus-storage.go.inc
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+      - name: Prepare disposable databases and pinned Go probe
+        working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh worker_nexus_empty worker_nexus_empty_visibility
+          ../evals/scripts/setup-postgres.sh worker_nexus_seeded worker_nexus_seeded_visibility
+          cp ../evals/scripts/worker-nexus-storage.go.inc service/worker/deletenamespace/eval_nexus_storage_test.go
+          go test -c -o ../bin/nexus.test -tags disable_grpc_modules,test_dep -vet=off ./service/worker/deletenamespace
+          ../bin/nexus.test -test.v -test.run '^TestNexusStorageSeed$'
+          export PGPASSWORD="$SQL_PASSWORD"
+          admin() { psql -X -v ON_ERROR_STOP=1 -h "$SQL_HOST" -U "$SQL_USER" "$@"; }
+          admin -d worker_nexus_seeded -f "$RESULTS/seed.sql"
+          admin -d postgres -c "CREATE ROLE nexus_reader LOGIN PASSWORD 'reader' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+          for db in worker_nexus_empty worker_nexus_seeded; do
+            admin -d "$db" -c 'GRANT SELECT ON nexus_endpoints, nexus_endpoints_partition_status TO nexus_reader'
+            admin -d postgres -c "ALTER DATABASE $db SET default_transaction_read_only=on"
+          done
+      - name: Compare registered validation against the same read-only tables
+        run: |
+          export PGPASSWORD=reader
+          snapshot() {
+            for db in worker_nexus_empty worker_nexus_seeded; do
+              echo "$db"
+              reader() { psql -XAtq -v ON_ERROR_STOP=1 -h "$SQL_HOST" -U nexus_reader -d "$db" -c "$1"; }
+              test "$(reader 'SHOW transaction_read_only')" = on
+              for table in nexus_endpoints nexus_endpoints_partition_status; do
+                test "$(reader "SELECT has_table_privilege('$table','INSERT,UPDATE,DELETE,TRUNCATE')")" = f
+              done
+              expected='0|0'
+              if [[ "$db" == worker_nexus_seeded ]]; then expected='4|1'; fi
+              test "$(reader 'SELECT (SELECT count(*) FROM nexus_endpoints), (SELECT count(*) FROM nexus_endpoints_partition_status)')" = "$expected"
+              reader 'SELECT id,version,data_encoding,data FROM nexus_endpoints ORDER BY id'
+              reader 'SELECT id,version FROM nexus_endpoints_partition_status ORDER BY id'
+            done
+          }
+          snapshot > "$RESULTS/before"
+          bin/nexus.test -test.v -test.run '^TestNexusStorageRead$'
+          snapshot > "$RESULTS/after-go"
+          cmp "$RESULTS/before" "$RESULTS/after-go"
+          cd rust
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence nexus::registered_nexus -- --exact
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence nexus::storage::postgres_validation -- --ignored --exact --nocapture
+          snapshot > "$RESULTS/after-rust"
+          cmp "$RESULTS/before" "$RESULTS/after-rust"
+          cd "$RESULTS"
+          jq -e 'length == 8 and (map(.[4] | length) | add == 15)' go.json
+          diff -u <(jq . go.json) <(jq . rust.json)
+          cmp go.json rust.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-nexus-storage
+          path: results/
