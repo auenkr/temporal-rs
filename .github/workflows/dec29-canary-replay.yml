@@ -1,0 +1,97 @@
+name: Manual canary retained controls
+on:
+  push:
+    branches: [wip/dec29-6d9c48-recovery-replay]
+    paths: [.github/workflows/dec29-canary-replay.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go evals/internal/cluster/canary_crash.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Check manual triggers and replay only retained ledger evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test ! -s results/format.patch
+          sha256sum -c results/binaries.sha256
+          ruby -ryaml -e 'ARGV.each { |path| abort path unless YAML.load_file(path).fetch(true).keys == ["workflow_dispatch"] }' .github/workflows/temporal-sdk-{canary,live,soak,app-loss,long-history,frontend-cursor}.yml
+          ruby -ryaml -e 'inputs = YAML.load_file(ARGV.first).fetch(true).fetch("workflow_dispatch").fetch("inputs"); abort unless inputs.keys.sort == %w[mixed rust_worker sdk_defaults] && inputs.values.all? { |x| x.fetch("default") == false }' .github/workflows/temporal-sdk-app-loss.yml
+          while read -r mode source artifact sha name; do
+            dir="$RUNNER_TEMP/$mode"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > meta.json
+            jq -e --arg name "$name" --argjson id "$artifact" '.name == $name and .id == $id and .expired == false' meta.json
+            test "$(jq -r .workflow_run.id meta.json)" = "$source"
+            test "$(jq -r .workflow_run.head_sha meta.json)" = "$sha"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            echo "$(jq -r .digest meta.json | cut -d: -f2)  source.zip" | sha256sum -c
+            unzip -q source.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            export CANARY_CRASH=false CANARY_ACTIVITY_CRASH=false CANARY_CURSOR=false CANARY_APP_MIXED=false
+            cmp results/go-revision "$dir/go-revision"
+            if [[ "$mode" == baseline || "$mode" == defaults ]]; then
+              python3 evals/scripts/check-sdk-app-loss.py "$dir" | tail -1
+              if [[ "$mode" == defaults ]]; then
+                python3 evals/scripts/check-sdk-dispatch.py "$dir" dispatch.json
+                diff -u <(jq -S . dispatch.json) <(jq -S . "$dir/dispatch.json")
+              fi
+            fi
+          done <<'PAIRS'
+          baseline 52469385146 18122438473 1387ed94bc481be74760e28ecb0b10ef8220a23f temporal-sdk-app-loss
+          defaults 52470994884 18122958783 bb8022cf4143afeb8b0440b80ff1a9cb33546fed temporal-sdk-app-defaults
+          gow 52472788340 18124404732 5c07e37eb0c9867572e73459e208c46bd89ae521 temporal-sdk-app-mixed
+          rustw 52475061782 18124544678 4a1a5b806ad3c0cd82abea4a4db4739e3e382ea6 temporal-sdk-app-rust-worker
+          PAIRS
+          python3 evals/scripts/check-sdk-recovery-controls.py "$RUNNER_TEMP/gow" "$RUNNER_TEMP/rustw" | tee matrix.txt
+          for role in Frontend History Matching Worker; do
+            test "$(grep -c "^$role pair " matrix.txt)" = 8
+          done
+          grep -F '55 matrix rejections passed' matrix.txt
