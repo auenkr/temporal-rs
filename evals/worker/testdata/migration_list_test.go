@@ -134,6 +134,10 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	wait(0)
+	if chasmKind == "activity" && os.Getenv("LIST_PREPUBLICATION") == "1" {
+		checkPendingVisibility(t, ctx, c, cli.WorkflowService(), ns, frontend, history, wait)
+		return
+	}
 	const queue = "isolated-list-driver"
 	driver := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflow(listSeed)

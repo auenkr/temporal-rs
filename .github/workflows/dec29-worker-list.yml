@@ -1,7 +1,7 @@
-name: Standalone visibility after History replacement
+name: Standalone visibility before first publication
 on:
   push:
-    branches: [wip/dec29-8fbc44-visibility-handoff]
+    branches: [wip/dec29-8fbc44-prepublication]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
     env:
       LIST_CHASM: activity
       LIST_HISTORY: ${{ matrix.history }}
-      LIST_HISTORY_SWAP: '1'
+      LIST_PREPUBLICATION: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -57,9 +57,9 @@ jobs:
           mkdir -p bin results
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           cd evals
-          gofmt -w worker/testdata/migration_list_{test,chasm_test,worker}.go
+          gofmt -w worker/testdata/migration_list_{test,chasm_test,pending_test,worker}.go
           git diff --exit-code -- worker/testdata
-          cp worker/testdata/migration_list_{test,chasm_test}.go cmd/evals/
+          cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
           cd ../go
           go build -o "$GO_SERVER" ./cmd/server
@@ -69,7 +69,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
-      - name: Replace History and verify both activity cohorts
+      - name: Crash History before publication and verify successor writes
         working-directory: evals
         run: |
           set -euo pipefail
@@ -82,7 +82,7 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified visibility handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=6" "$RESULTS/test.log"; then
+               ! grep -Fq "verified pending visibility frontend=$frontend from=$LIST_HISTORY to=$target writes=3" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
