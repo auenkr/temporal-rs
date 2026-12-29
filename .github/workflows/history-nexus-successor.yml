@@ -1,7 +1,5 @@
 name: Successor History HTTPS and inbound Nexus HTTP callbacks
 on:
-  push:
-    branches: [wip/dec29-acb703-nexus-successor]
   workflow_dispatch:
 permissions:
   contents: read
