@@ -204,6 +204,7 @@ impl QueueKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::slice::from_ref;
     use temporal_common::tqid::{TaskQueue, TaskQueueFamily};
     use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 
@@ -269,13 +270,13 @@ mod tests {
         assert_eq!(select("my_app:abc", &[]), deployment);
         assert_eq!(select("abc", &[]), QueueVersion::build_id("abc"));
         assert_eq!(select("my_app:abc", &[set.clone(), build.clone()]), build);
-        assert_eq!(select("my_app.abc", &[deployment.clone()]), deployment);
-        assert_eq!(select("", &[build.clone()]), QueueVersion::Unversioned);
+        assert_eq!(select("my_app.abc", from_ref(&deployment)), deployment);
+        assert_eq!(select("", from_ref(&build)), QueueVersion::Unversioned);
 
         let name = "__unversioned__";
         assert_eq!(select(name, &[]), QueueVersion::build_id(name));
         assert_eq!(select(name, &[deployment.clone(), build.clone()]), build);
-        assert_eq!(select(name, &[set.clone()]), QueueVersion::Unversioned);
+        assert_eq!(select(name, from_ref(&set)), QueueVersion::Unversioned);
 
         assert_eq!(set.described(), QueueVersion::Unversioned);
         assert_eq!(build.described(), build);
