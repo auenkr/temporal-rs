@@ -67,7 +67,7 @@ type controllerSwitch struct {
 
 func (s *controllerSwitch) start(identity string) {
 	s.identity = identity
-	if strings.HasPrefix(identity, "rust-") || s.provider != nil {
+	if strings.HasPrefix(identity, "rust-") || s.provider != nil || lostResize() {
 		cmd := exec.CommandContext(s.ctx, os.Getenv("PROVISION_WORKER"))
 		if strings.HasPrefix(identity, "go-") {
 			cmd = exec.CommandContext(s.ctx, os.Args[0], "-test.run=^TestControllerProcess$", "-test.v")
@@ -161,6 +161,8 @@ func (s *controllerSwitch) advance(next string) {
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), next+".pb"), data, 0600))
 	var actions []string
 	var updates, checks, timers int
+    var resizeID,pullID int64
+    var retried int
 	var last string
 	for _, ev := range hist.Events {
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
@@ -176,9 +178,19 @@ func (s *controllerSwitch) advance(next string) {
 		}
 		if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 			actions = append(actions, a.ActivityType.Name)
+            if a.ActivityType.Name=="PullStats"{pullID=ev.EventId}
+            if a.ActivityType.Name=="UpdateWorkerSetSize"{resizeID=ev.EventId}
 		}
-		if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
-			require.Equal(t, s.identity, a.Identity)
+		if a:=ev.GetActivityTaskStartedEventAttributes();lostResize() && a!=nil && a.ScheduledEventId==resizeID{
+            require.EqualValues(t,2,a.Attempt)
+            require.Equal(t,s.identity,a.Identity)
+            require.Equal(t,e.TIMEOUT_TYPE_START_TO_CLOSE,a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+            retried++
+        }
+        if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
+            expected:=s.identity
+            if a.ScheduledEventId==pullID{expected=resizeOrigin(expected)}
+            require.Equal(t, expected, a.Identity)
 			checks++
 		}
 		if a := ev.GetWorkflowExecutionUpdateCompletedEventAttributes(); a != nil {
@@ -188,7 +200,8 @@ func (s *controllerSwitch) advance(next string) {
 	}
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
-	if timerMode() && (s.identity == "go-switch-add" || s.identity == "rust-switch-patch") {
+	if timerMode() && (resizeOrigin(s.identity) == "go-switch-add" || resizeOrigin(s.identity) == "rust-switch-patch") {
+        if lostResize(){require.Equal(t,1,retried)}
 		require.Equal(t, len(timerCalls())+2, checks)
 		require.Equal(t, 4, timers)
 		require.Equal(t, append(timerCalls(), "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"), actions)
@@ -215,7 +228,8 @@ func (s *controllerSwitch) advance(next string) {
 	after := s.query()
 	require.Equal(t, before, after)
 	if fire {
-		s.verifyTimers(rid, prior)
+		if lostResize(){s.interruptResize(rid)}
+        s.verifyTimers(rid, prior)
 	}
 	desc, err := s.cli.DescribeWorkflowExecution(s.ctx, s.id, "")
 	require.NoError(t, err)

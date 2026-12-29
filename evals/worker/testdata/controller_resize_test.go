@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+    "strings"
+    e "go.temporal.io/api/enums/v1"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,13 +20,22 @@ import (
 	"go.temporal.io/sdk/worker"
 )
 
+func lostResize()bool{return os.Getenv("RESIZE_INTERRUPT")=="1"}
+func resizeOrigin(identity string)string{
+    switch identity{
+    case "rust-switch-retry-up":return "go-switch-add"
+    case "go-switch-retry-down":return "rust-switch-patch"
+    }
+    return identity
+}
+
 func resizeMode() bool     { return os.Getenv("CONTROLLER_RESIZE") == "1" }
 func observedPath() string { return filepath.Join(os.Getenv("RESULTS"), "capacity") }
 
 func registerResize(w worker.Worker) {
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.UpdateWorkerSetSizeActivityRequest) error {
 		info := activity.GetInfo(ctx)
-		if info.Attempt != 1 || r.ComputeConfig == nil || r.ComputeConfig.ProviderType != "test-worker-set" || r.ComputeConfig.NexusEndpoint != "" || r.ComputeConfig.Config != nil || r.UpdatedSize < 1 || r.UpdatedSize > 4 {
+		if (info.Attempt != 1 && !(lostResize() && info.Attempt==2)) || r.ComputeConfig == nil || r.ComputeConfig.ProviderType != "test-worker-set" || r.ComputeConfig.NexusEndpoint != "" || r.ComputeConfig.Config != nil || r.UpdatedSize < 1 || r.UpdatedSize > 4 {
 			return os.ErrPermission
 		}
 		prior, err := os.ReadFile(observedPath())
@@ -32,7 +43,8 @@ func registerResize(w worker.Worker) {
 			return err
 		}
 		path := filepath.Join(os.Getenv("RESULTS"), info.WorkflowExecution.RunID+".resize")
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+		if info.Attempt==2 { return reconcileResize(path,prior,r.UpdatedSize,info.ActivityID) }
+        f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 		if err != nil {
 			return err
 		}
@@ -40,7 +52,11 @@ func registerResize(w worker.Worker) {
 		if _, err = fmt.Fprintf(f, "%s->%d", prior, r.UpdatedSize); err != nil {
 			return err
 		}
-		return os.WriteFile(observedPath(), []byte(fmt.Sprint(r.UpdatedSize)), 0600)
+		if err=os.WriteFile(observedPath(), []byte(fmt.Sprint(r.UpdatedSize)), 0600); err!=nil || !lostResize(){return err}
+        if err=f.Sync();err!=nil{return err}
+        if err=os.WriteFile(path+".pending",[]byte(info.ActivityID),0600);err!=nil{return err}
+        <-ctx.Done()
+        return ctx.Err()
 	}, activity.RegisterOptions{Name: "UpdateWorkerSetSize"})
 }
 
@@ -76,7 +92,7 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 func (s *controllerSwitch) verifyResizeEffect(run string, prior, after wci.WorkerControllerInstanceLocalState) {
 	t := s.t
 	from, to := 1, 3
-	if s.identity == "rust-switch-patch" {
+	if resizeOrigin(s.identity) == "rust-switch-patch" {
 		from, to = 3, 2
 	}
 	require.EqualValues(t, from, prior.ScalingStatus["primary"]["worker_count"])
@@ -120,7 +136,12 @@ func resizePoll(ctx context.Context, r *instance.PullStatsActivityRequest) (*ins
 	for i := range resp.Actions {
 		resp.Actions[i].ScalingGroupKey = "primary"
 	}
-	return &instance.PullStatsActivityResponse{Actions: resp.Actions, UpdatedScalingStatus: map[string]wci.ScalingAlgorithmStatus{"primary": resp.Status}, NextPollSeconds: uint32(resp.NextPoll.Seconds())}, nil
+	if lostResize(){
+        // Keep the second stats deadline before the fresh one-minute validation timer.
+        interval:=40*time.Second
+        resp.NextPoll=&interval
+    }
+    return &instance.PullStatsActivityResponse{Actions: resp.Actions, UpdatedScalingStatus: map[string]wci.ScalingAlgorithmStatus{"primary": resp.Status}, NextPollSeconds: uint32(resp.NextPoll.Seconds())}, nil
 }
 
 func TestResizeBounds(t *testing.T) {
@@ -150,4 +171,68 @@ func TestResizeBounds(t *testing.T) {
 	data, err := json.Marshal(rows)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "resize-bounds.json"), data, 0600))
+}
+
+func reconcileResize(path string,observed []byte,size int32,id string)error{
+    receipt,err:=os.ReadFile(path)
+    if err!=nil{return err}
+    first,err:=os.ReadFile(path+".pending")
+    if err!=nil{return err}
+    if string(observed)!=fmt.Sprint(size)||!strings.HasSuffix(string(receipt),"->"+fmt.Sprint(size))||string(first)!=id{return os.ErrInvalid}
+    f,err:=os.OpenFile(path+".reconciled",os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600)
+    if err!=nil{return err}
+    defer f.Close()
+    _,err=f.WriteString(id)
+    return err
+}
+
+func (s *controllerSwitch) interruptResize(run string) {
+    t:=s.t
+    origin:=s.identity
+    to:=3
+    replacement:="rust-switch-retry-up"
+    if origin=="rust-switch-patch" {to=2;replacement="go-switch-retry-down"}
+    path:=filepath.Join(os.Getenv("RESULTS"),run+".resize")
+    var id string
+    for deadline:=time.Now().Add(25*time.Second);;{
+        b,err:=os.ReadFile(path+".pending")
+        if err==nil && len(b)>0{id=string(b);break}
+        require.True(t,time.Now().Before(deadline),"awaiting applied resize on %s",origin)
+        time.Sleep(100*time.Millisecond)
+    }
+    // Prove the server still has the first attempt in flight after application.
+    desc,err:=s.cli.DescribeWorkflowExecution(s.ctx,s.id,run)
+    require.NoError(t,err)
+    require.Len(t,desc.PendingActivities,1)
+    pending:=desc.PendingActivities[0]
+    require.Equal(t,id,pending.ActivityId)
+    require.Equal(t,"UpdateWorkerSetSize",pending.ActivityType.Name)
+    require.EqualValues(t,1,pending.Attempt)
+    require.Equal(t,e.PENDING_ACTIVITY_STATE_STARTED,pending.State)
+    require.Equal(t,origin,pending.LastWorkerIdentity)
+    before:=s.dump()
+    require.EqualValues(t,to,before.ScalingStatus["primary"]["worker_count"])
+    observed,err:=os.ReadFile(observedPath())
+    require.NoError(t,err)
+    require.Equal(t,fmt.Sprint(to),string(observed))
+    files:=[]string{observedPath(),path}
+    stats:=make([]os.FileInfo,len(files))
+    for i,file:=range files{stats[i],err=os.Stat(file);require.NoError(t,err)}
+    s.stop()
+    s.stop=func(){}
+    s.start(replacement)
+    for deadline:=time.Now().Add(155*time.Second);;{
+        b,err:=os.ReadFile(path+".reconciled")
+        if err==nil && len(b)>0{require.Equal(t,id,string(b));break}
+        require.True(t,time.Now().Before(deadline),"awaiting attempt two on %s",replacement)
+        time.Sleep(time.Second)
+    }
+    for i,file:=range files{
+        current,err:=os.Stat(file);require.NoError(t,err)
+        require.True(t,os.SameFile(stats[i],current))
+        require.Equal(t,stats[i].ModTime(),current.ModTime())
+    }
+    after:=s.dump()
+    require.Equal(t,before.ScalingStatus,after.ScalingStatus)
+    t.Logf("verified reconciliation %s to %s run=%s activity=%s observed=%d writes=1",origin,replacement,run,id,to)
 }

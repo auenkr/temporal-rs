@@ -141,13 +141,14 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(identity.starts_with("rust-switch-"));
         if env::var("CONTROLLER_RESIZE").as_deref() == Ok("1") {
             let scope = namespace.clone();
+            let lost=env::var("RESIZE_INTERRUPT").as_deref()==Ok("1");
             registry.activity("UpdateWorkerSetSize", move |ctx, input| {
                 let allowed = ctx.info.namespace == scope
                     && ctx.info.task_queue == "eval-controller-switch"
                     && ctx.info.workflow_type == "temporal-sys-worker-controller-instance-workflow"
                     && ctx.info.workflow_execution.workflow_id
                         == "temporal-sys-worker-controller-instance:eval-rust-created:created"
-                    && ctx.info.attempt == 1;
+                    && (ctx.info.attempt == 1 || lost && ctx.info.attempt==2);
                 async move {
                     use std::io::Write;
                     use temporal_workflow::{Error, value};
@@ -171,11 +172,26 @@ async fn main() -> anyhow::Result<()> {
                         .map_err(|_| invalid())?;
                     let observed =
                         std::fs::read_to_string(root.join("capacity")).map_err(|_| invalid())?;
+                    if ctx.info.attempt==2 {
+                        let receipt=std::fs::read_to_string(root.join(format!("{run}.resize"))).map_err(|_|invalid())?;
+                        let pending=std::fs::read_to_string(root.join(format!("{run}.resize.pending"))).map_err(|_|invalid())?;
+                        if observed!=size.to_string() || pending!=ctx.info.activity_id || !receipt.ends_with(&format!("->{size}")){
+                            return Err(invalid());
+                        }
+                        let mut ack=std::fs::File::create_new(root.join(format!("{run}.resize.reconciled"))).map_err(|_|invalid())?;
+                        ack.write_all(pending.as_bytes()).map_err(|_|invalid())?;
+                        return Ok(None);
+                    }
                     let mut effect = std::fs::File::create_new(root.join(format!("{run}.resize")))
                         .map_err(|_| invalid())?;
                     write!(effect, "{observed}->{size}").map_err(|_| invalid())?;
                     std::fs::write(root.join("capacity"), size.to_string())
                         .map_err(|_| invalid())?;
+                    if lost{
+                        effect.sync_all().map_err(|_|invalid())?;
+                        std::fs::write(root.join(format!("{run}.resize.pending")),ctx.info.activity_id.as_bytes()).map_err(|_|invalid())?;
+                        std::future::pending::<()>().await;
+                    }
                     Ok(None)
                 }
             });
