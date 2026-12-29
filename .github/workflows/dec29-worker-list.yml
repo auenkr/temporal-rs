@@ -1,7 +1,7 @@
-name: Paused hourly schedule abrupt History loss
+name: Paused schedule History loss before publication
 on:
   push:
-    branches: [wip/dec29-8fbc44-paused-crash]
+    branches: [wip/dec29-8fbc44-paused-pending]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -27,6 +27,7 @@ jobs:
       LIST_ORDINARY_PAUSED: '1'
       LIST_HISTORY_SWAP: '1'
       LIST_PAUSED_CRASH: '1'
+      LIST_PAUSED_PENDING: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -85,6 +86,7 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
                ! grep -Fq "verified paused handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=3 crash=true" "$RESULTS/test.log" ||
+               ! grep -Fq 'paused publication recovered rows=3' "$RESULTS/test.log" ||
                [[ $(grep -c 'owner absent id=.*targets=0' "$RESULTS/test.log") != 3 ]] ||
                [[ $(grep -c 'paused owner=.*targets=0' "$RESULTS/test.log") != 6 ]]; then
               failed=1

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +22,7 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflow/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -130,6 +132,30 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 		run string
 	}
 	var seeds []seed
+	var gate *pgx.Conn
+	if os.Getenv("LIST_PAUSED_PENDING") == "1" {
+		require.Equal(t, "1", os.Getenv("LIST_PAUSED_CRASH"))
+		require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+		require.Contains(t, []string{cluster.Go, cluster.Rust}, frontend)
+		require.Equal(t, "temporal_list_"+frontend, os.Getenv("DBNAME"))
+		require.Equal(t, "temporal_visibility_list_"+frontend, os.Getenv("VISIBILITY_DBNAME"))
+		cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=temporal sslmode=disable")
+		require.NoError(t, err)
+		cfg.Database, cfg.Password = os.Getenv("VISIBILITY_DBNAME"), os.Getenv("SQL_PASSWORD")
+		gate, err = pgx.ConnectConfig(ctx, cfg)
+		require.NoError(t, err)
+		defer gate.Close(ctx)
+		// Roll back each attempted publication. Sequence increments survive rollback.
+		_, err = gate.Exec(ctx, `CREATE SEQUENCE paused_attempt;
+CREATE FUNCTION reject_paused() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM nextval('paused_attempt');
+  RAISE EXCEPTION 'disposable paused visibility barrier' USING ERRCODE = '55P03';
+END $$;
+CREATE TRIGGER paused_gate BEFORE INSERT OR UPDATE ON executions_visibility
+FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
+		require.NoError(t, err)
+	}
 	for range 3 {
 		req := pausedListRequest(ns, uuid.NewString(), &tq.TaskQueue{Name: "unpolled-" + uuid.NewString()})
 		r, err := api.CreateSchedule(ctx, req)
@@ -137,7 +163,16 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 		require.Equal(t, []byte{1, 0, 0, 0, 0, 0, 0, 0}, r.ConflictToken)
 		seeds = append(seeds, seed{req, listChasmRoot(t, ctx, nsID, req.ScheduleId)})
 	}
-	wait(3)
+	if gate == nil {
+		wait(3)
+	} else {
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			var attempted bool
+			require.NoError(check, gate.QueryRow(ctx, "SELECT is_called FROM paused_attempt").Scan(&attempted))
+			require.True(check, attempted)
+		}, 45*time.Second, 250*time.Millisecond)
+		wait(0)
+	}
 	original := map[string]*ws.DescribeScheduleResponse{}
 	crash := os.Getenv("LIST_PAUSED_CRASH") == "1"
 	for _, owner := range []string{source, target} {
@@ -147,6 +182,40 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 				require.NotContains(t, c.PIDs(), "history")
 				for _, s := range seeds {
 					checkPausedWithoutOwner(t, ctx, nsID, s.req.ScheduleId, s.run, original[s.req.ScheduleId])
+				}
+				if gate != nil {
+					var count int
+					require.NoError(t, gate.QueryRow(ctx, "SELECT count(*) FROM executions_visibility").Scan(&count))
+					require.Zero(t, count)
+					store := pausedObserver(t, ctx)
+					defer store.Close(ctx)
+					rows, err := store.Query(ctx, "SELECT task_id,data FROM visibility_tasks")
+					require.NoError(t, err)
+					defer rows.Close()
+					pending := map[string]string{}
+					for rows.Next() {
+						var key int64
+						var data []byte
+						require.NoError(t, rows.Scan(&key, &data))
+						var task persistence.VisibilityTaskInfo
+						require.NoError(t, proto.Unmarshal(data, &task))
+						if task.NamespaceId != nsID {
+							continue
+						}
+						require.Positive(t, key)
+						require.Equal(t, key, task.TaskId)
+						info := task.GetChasmTaskInfo()
+						require.Equal(t, farm.Fingerprint32([]byte("scheduler.scheduler")), info.GetArchetypeId())
+						require.Equal(t, farm.Fingerprint32([]byte("core.visTask")), info.GetTypeId())
+						pending[task.WorkflowId] = task.RunId
+					}
+					require.NoError(t, rows.Err())
+					for _, s := range seeds {
+						require.Equal(t, s.run, pending[s.req.ScheduleId])
+					}
+					t.Logf("owner absent visibility=0 pending=%v", pending)
+					_, err = gate.Exec(ctx, "DROP TRIGGER paused_gate ON executions_visibility")
+					require.NoError(t, err)
 				}
 				require.NoError(t, c.StartStoppedHistory(ctx, target))
 			} else {
@@ -197,7 +266,19 @@ func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, a
 			require.True(t, proto.Equal(original[id], read(false)), "describe changed after replay or conflict for %s", id)
 			t.Logf("paused owner=%s id=%s run=%s describe=stable replay=ok conflict=AlreadyExists token=1 targets=0", owner, id, s.run)
 		}
+		if gate != nil && owner == source {
+			wait(0)
+			continue
+		}
 		wait(3)
+		if gate != nil {
+			for _, s := range seeds {
+				var count int
+				require.NoError(t, gate.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3 AND close_time IS NULL", nsID, s.req.ScheduleId, s.run).Scan(&count))
+				require.Equal(t, 1, count)
+			}
+			t.Log("paused publication recovered rows=3")
+		}
 	}
 	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
 }
