@@ -151,7 +151,9 @@ impl Shared {
         let mut checkpoint_cancel = false;
         let checkpoints = async {
             while let Some((details, done)) = checks.recv().await {
-                checkpoint_cancel |= self.beat(&task, &resource, details, interval, &cancel).await;
+                checkpoint_cancel |= self
+                    .beat(&task, &resource, details, interval, &cancel)
+                    .await;
                 let _ = done.send(());
             }
             std::future::pending::<()>().await;
