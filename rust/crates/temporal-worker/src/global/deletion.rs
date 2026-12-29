@@ -2,11 +2,91 @@ use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
     resolution::{NamespaceReader, get_namespace_info},
-    validation::GET_INFO,
+    validation::{
+        CHECK_NEXUS, CHECK_PROTECTED, EndpointPages, GET_INFO, validate_nexus, validate_protected,
+    },
 };
+use std::sync::Arc;
+use temporal_dynamicconfig::{Collection, keys};
 use temporal_persistence::manager::MetadataManager;
 use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_worker_versioning::search_attributes::WorkflowCounter;
 use temporal_workflow::{Error, Registry, value};
+
+/// Local reads for a single disposable namespace. No workflow or remote activity.
+#[derive(Clone)]
+pub struct ReclaimVisibility {
+    pub(super) namespace: String,
+    id: String,
+    counter: Arc<dyn WorkflowCounter>,
+}
+
+impl ReclaimVisibility {
+    pub fn new(
+        namespace: &str,
+        id: &str,
+        counter: Arc<dyn WorkflowCounter>,
+    ) -> Result<Self, String> {
+        super::check_namespace(namespace)?;
+        if !namespace
+            .strip_prefix("evals-reclaim-")
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || id.is_empty()
+            || id.trim() != id
+        {
+            return Err("expected a dedicated reclaim eval namespace and ID".into());
+        }
+        Ok(Self {
+            namespace: namespace.into(),
+            id: id.into(),
+            counter,
+        })
+    }
+
+    pub fn register(&self, registry: &mut Registry) {
+        let namespace = self.namespace.clone();
+        registry.activity("IsAdvancedVisibilityActivity", move |context, input| {
+            let namespace = namespace.clone();
+            async move {
+                let [name] = arguments::<1>(context.info.is_local, input)?;
+                if name != namespace {
+                    return Err(invalid_scope());
+                }
+                Ok(Some(value::single(value::json(&true))))
+            }
+        });
+        let reader = self.clone();
+        registry.activity(
+            "CountExecutionsAdvVisibilityActivity",
+            move |context, input| {
+                let reader = reader.clone();
+                async move {
+                    let [id, name] = arguments::<2>(context.info.is_local, input)?;
+                    if id != reader.id || name != reader.namespace {
+                        return Err(invalid_scope());
+                    }
+                    let query =
+                        temporal_searchattribute::sadefs::query_with_any_namespace_division("");
+                    let count = reader
+                        .counter
+                        .count_workflows(&id, &name, &query)
+                        .await
+                        .map_err(|err| crate::service_error(&err))?;
+                    Ok(Some(value::single(value::json(&count))))
+                }
+            },
+        );
+    }
+}
+
+fn invalid_scope() -> Error {
+    Error::application("invalid reclaim visibility scope", "InvalidArgument", true)
+}
 
 fn arguments<const COUNT: usize>(
     local: bool,
@@ -29,6 +109,7 @@ fn arguments<const COUNT: usize>(
 
 pub(super) struct Activities {
     pub metadata: MetadataManager,
+    pub endpoints: Arc<dyn EndpointPages + Send>,
     pub current_cluster: String,
 }
 
@@ -52,6 +133,54 @@ pub fn register_namespace_lookup(
         let reader = reader.clone();
         let cluster = cluster.clone();
         async move { lookup_info(&reader, &cluster, context.info.is_local, input).await }
+    });
+}
+
+/// Go returns time.Duration as signed JSON nanoseconds, including non-positive overrides.
+pub fn register_cache_refresh_interval(registry: &mut Registry, config: &Arc<Collection>) {
+    let interval = keys::NAMESPACE_CACHE_REFRESH_INTERVAL.get(config);
+    registry.activity("GetNamespaceCacheRefreshInterval", move |context, input| {
+        let interval = interval.clone();
+        async move {
+            arguments::<0>(context.info.is_local, input)?;
+            Ok(Some(value::single(value::json(&interval.get().as_nanos()))))
+        }
+    });
+}
+
+/// Resolve the protection list at execution time, even for an existing poller.
+pub fn register_protected_namespaces(registry: &mut Registry, config: &Arc<Collection>) {
+    let protected = keys::PROTECTED_NAMESPACES.get(config);
+    registry.activity(CHECK_PROTECTED, move |context, input| {
+        let protected = protected.clone();
+        async move {
+            let [name] = arguments::<1>(context.info.is_local, input)?;
+            validate_protected(&name, &protected.get())?;
+            Ok(None)
+        }
+    });
+}
+
+/// Only endpoint listing is available to this local activity.
+pub fn register_nexus_validation(
+    registry: &mut Registry,
+    config: &Arc<Collection>,
+    endpoints: Arc<dyn EndpointPages + Send>,
+) {
+    let bypass = keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET.get(config);
+    let size = keys::NEXUS_ENDPOINT_LIST_DEFAULT_PAGE_SIZE.get(config);
+    registry.activity(CHECK_NEXUS, move |context, input| {
+        let endpoints = endpoints.clone();
+        let size = size.clone();
+        let bypass = bypass.clone();
+        async move {
+            let [id, name] = arguments::<2>(context.info.is_local, input)?;
+            validate_nexus(&*endpoints, &id, &name, bypass.get(), || {
+                i32::try_from(size.get()).unwrap_or(-1)
+            })
+            .await?;
+            Ok(None)
+        }
     });
 }
 

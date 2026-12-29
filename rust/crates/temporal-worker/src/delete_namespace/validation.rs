@@ -131,21 +131,25 @@ pub async fn validate_nexus(
         let page = store.list(&request).await.map_err(|err| {
             Error::application(
                 format!("unable to list Nexus endpoints for namespace {name}: {err}"),
-                "",
+                "wrapError",
                 false,
             )
+            .with_cause(crate::service_error(&err))
         })?;
         for entry in page.entries {
-            let Some(spec) = entry.endpoint.spec.as_ref() else {
-                continue;
-            };
-            if let Some(Variant::Worker(worker)) =
-                spec.target.as_ref().and_then(|t| t.variant.as_ref())
-                && worker.namespace_id == id
+            let spec = entry.endpoint.spec.as_ref();
+            // Go's chained protobuf getters return the empty ID for a missing worker.
+            let target = match spec
+                .and_then(|s| s.target.as_ref())
+                .and_then(|t| t.variant.as_ref())
             {
+                Some(Variant::Worker(worker)) => worker.namespace_id.as_str(),
+                _ => "",
+            };
+            if target == id {
                 return Err(denied(format!(
                     "cannot delete a namespace that is a target of a Nexus endpoint {}",
-                    spec.name
+                    spec.map_or("", |s| s.name.as_str())
                 )));
             }
         }

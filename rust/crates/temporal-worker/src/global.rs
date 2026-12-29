@@ -31,7 +31,10 @@ mod deletion;
 mod isolation;
 pub mod migration;
 mod scanners;
-pub use deletion::register_namespace_lookup;
+pub use deletion::{
+    ReclaimVisibility, register_cache_refresh_interval, register_namespace_lookup,
+    register_nexus_validation, register_protected_namespaces,
+};
 pub use scanners::Scanner;
 
 struct HistoryScan {
@@ -50,6 +53,7 @@ pub struct Global {
     restore: Option<Arc<dyn crate::restore_namespace::RestoreActivities>>,
     migration: Option<migration::Bindings>,
     deletion: Option<deletion::Activities>,
+    reclaim_visibility: Option<ReclaimVisibility>,
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
@@ -90,6 +94,7 @@ impl Global {
             restore: None,
             migration: None,
             deletion: None,
+            reclaim_visibility: None,
             scanner: None,
             history_scan: None,
             bound_scanners: Default::default(),
@@ -139,13 +144,24 @@ impl Global {
         Ok(self)
     }
 
+    /// Install only the local visibility reads, independently of deletion metadata.
+    pub fn with_reclaim_visibility(mut self, reader: ReclaimVisibility) -> Result<Self, String> {
+        if self.namespace != reader.namespace || self.reclaim_visibility.is_some() {
+            return Err("invalid or duplicate reclaim visibility scope".into());
+        }
+        self.reclaim_visibility = Some(reader);
+        Ok(self)
+    }
+
     pub fn with_deletion_metadata(
         mut self,
         metadata: temporal_persistence::manager::MetadataManager,
+        endpoints: Arc<dyn crate::delete_namespace::validation::EndpointPages + Send>,
         current_cluster: &str,
     ) -> Self {
         self.deletion = Some(deletion::Activities {
             metadata,
+            endpoints,
             current_cluster: current_cluster.to_owned(),
         });
         self
@@ -177,7 +193,13 @@ impl Global {
         }
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
+        if let Some(reader) = &self.reclaim_visibility {
+            reader.register(&mut default);
+        }
         if let Some(activities) = &self.deletion {
+            register_cache_refresh_interval(&mut default, &self.config);
+            register_protected_namespaces(&mut default, &self.config);
+            register_nexus_validation(&mut default, &self.config, activities.endpoints.clone());
             deletion::register(&mut default, activities);
         }
         let migration = self
