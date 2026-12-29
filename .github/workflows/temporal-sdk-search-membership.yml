@@ -1,9 +1,6 @@
 name: Temporal SDK visibility membership changes across Frontend replacement
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-search-membership]
-    paths: [.github/workflows/temporal-sdk-search-membership.yml]
 permissions:
   contents: read
 jobs:

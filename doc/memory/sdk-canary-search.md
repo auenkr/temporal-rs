@@ -105,3 +105,31 @@ All three workflows stay open until the traversal finishes. Existing
 alias, history, PID, closed visibility and SQL checks apply to all three.
 This measures stable open results across a graceful restart. Concurrent
 writes, expired tokens and other visibility backends remain untested.
+
+## One newly matching execution between pages
+
+[Actions 52518403717](https://github.com/auenkr/temporal-rs/actions/runs/52518403717/job/162481352467)
+passed at `60be2826d3d9220df212a64fdff809eba53911e0` on 2026-12-29.
+The pinned Go control and both cross-language restarts returned green,
+red, completed done-blue and an empty terminal page. All observed the
+new match exactly once. Each passed 12 exact list/count pairs, six
+upserts and 33 events. Read-only SQL verified all nine histories,
+current pointers and final visibility rows.
+[Artifact 18144180895](https://github.com/auenkr/temporal-rs/actions/runs/52518403717/artifacts/18144180895)
+has seven-day retention. The branch-only push trigger was removed.
+
+The [membership workflow](../../.github/workflows/temporal-sdk-search-membership.yml)
+keeps History, Matching and Worker on pinned Go. The directory named
+`frontend` holds a Go → Go restart control, `gggg` holds Go → Rust and
+`rggg` holds Rust → Go. Each uses its own database pair and namespace.
+The public filter is `ProbeLabel IN ('red', 'green', 'done-blue') AND ProbeScore >= 1`.
+Page one returns green while blue is excluded. After the restart, the SDK
+rechecks the unchanged open rows, aliases and history prefixes. It signals
+only blue, waits for its done-blue/12 completion and requires the filtered
+count to advance from two to three before loading the saved token.
+
+The [pinned SQL store](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/persistence/visibility/store/sql/visibility_store.go#L273-L337)
+uses the token's query time and runs another selection. The probe checks
+one insertion into the remaining result set, ordered after the open rows.
+It does not test a removed match, a row moving ahead of the cursor,
+concurrent changes during a request or a general consistency guarantee.
