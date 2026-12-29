@@ -1,0 +1,39 @@
+name: Check retained graceful SQL evidence
+on:
+  push:
+    branches: [wip/dec29-6d9c48-open-sql]
+    paths: [.github/workflows/dec29-open-sql-replay.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ runner.temp }}/proof
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18121081936/zip" > proof.zip
+          echo "e7e8fb6ed9f98e656f897a02da2410f28b8582a8426d3d2ca9e58f88f3eb98d4  proof.zip" | sha256sum -c
+          unzip -q proof.zip -d "$RESULTS"
+          test "$(cat "$RESULTS/revision")" = dd326c5e7aef3a5b285e2923b64205d3a7dea974
+          git diff --exit-code -- evals/cmd/check-canary-sql/open.go
+          grep -F 'check-open-canary-sql.py "$RESULTS" |' .github/workflows/temporal-sdk-live.yml
+          python3 evals/scripts/check-open-canary-sql.py "$RESULTS" | tee "$RESULTS/open-sql.txt"
+          for arm in gggg frontend history matching worker; do
+            grep -F 'verified executions=9 current=6 histories=9 visibility=9' "$RESULTS/sql-$arm.txt"
+            grep -F '15 SQL rejection controls passed' "$RESULTS/sql-$arm.txt"
+          done
+          grep -F '8 live replacements, 45 distinct closed runs, 82 rejection controls passed' "$RESULTS/summary.txt"
+          sample="$RESULTS/frontend/live/canary-01-after-sql.json"
+          mv "$sample" "$RUNNER_TEMP/old"
+          if python3 evals/scripts/check-open-canary-sql.py "$RESULTS" 2>missing; then exit 1; fi
+          grep 'incomplete SQL snapshot set' missing
+          jq '.Next += 1' "$RUNNER_TEMP/old" > "$sample"
+          if python3 evals/scripts/check-open-canary-sql.py "$RESULTS" 2>changed; then exit 1; fi
+          grep 'SQL handoff mismatch' changed
