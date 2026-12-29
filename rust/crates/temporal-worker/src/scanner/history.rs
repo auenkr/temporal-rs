@@ -1,6 +1,5 @@
-//! History branch scavenging with retention verification disabled. Server startup is eval-only.
-//! Only explicit missing-state responses permit branch deletion. The separate
-//! retention adapter is not connected to the server or the branch scan.
+//! History branch scavenging. Only missing History state permits branch deletion.
+//! Server startup uses the unverified inventory. Retention requires explicit clients.
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -32,6 +31,8 @@ use temporal_proto::temporal::{
     },
 };
 use temporal_workflow::{ActivityContext, Error, Registry, value};
+
+mod retention;
 
 pub const WORKFLOW_ID: &str = "temporal-sys-history-scanner";
 pub const WORKFLOW_TYPE: &str = "temporal-sys-history-scanner-workflow";
@@ -230,20 +231,22 @@ pub fn register_activities(
     shards: std::num::NonZeroU32,
     min_age: std::time::Duration,
 ) {
-    register_limited(registry, branches, shards, min_age, || 100);
+    let age = TimeDelta::from_std(min_age).expect("valid history minimum age");
+    register_limited(registry, branches, shards, Arc::new(move || age), || 100);
 }
+
+type MinimumAge = Arc<dyn Fn() -> TimeDelta + Send + Sync>;
 
 pub(crate) fn register_limited(
     registry: &mut Registry,
     branches: Arc<dyn Branches>,
     shards: std::num::NonZeroU32,
-    min_age: std::time::Duration,
+    min_age: MinimumAge,
     qps: impl Fn() -> i64 + Send + Sync + 'static,
 ) {
     let shards = i32::try_from(shards.get()).expect("history shard count fits i32");
-    let min_age = chrono::Duration::from_std(min_age).expect("valid history minimum age");
     registry.activity(ACTIVITY, move |context, _| {
-        scan(context, branches.clone(), shards, min_age, qps())
+        scan(context, branches.clone(), shards, min_age.clone(), qps())
     });
 }
 
@@ -251,7 +254,7 @@ async fn scan(
     context: ActivityContext,
     branches: Arc<dyn Branches>,
     shards: i32,
-    min_age: chrono::Duration,
+    min_age: MinimumAge,
     qps: i64,
 ) -> Result<Option<Payloads>, Error> {
     if qps <= 0 {
@@ -305,8 +308,9 @@ async fn scan(
                 result=limiter.wait_n(1,None)=>result.map_err(|e|Error::application(e.to_string(),"ScannerRateLimit",false))?,
             }
             context.heartbeat(Some(checkpoint.clone()));
+            // Go's filterTask reads the current age on each row, after rate limiting.
             if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref()))
-                < min_age
+                < min_age()
             {
                 progress.skip_count += 1;
                 continue;

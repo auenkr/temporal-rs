@@ -265,14 +265,12 @@ impl Global {
         if let Some(history) = &self.history_scan {
             scanner::history::register_workflow(&mut scan);
             let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(&self.config);
+            let min_age = keys::HISTORY_SCANNER_DATA_MIN_AGE.get(&self.config);
             scanner::history::register_limited(
                 &mut scan,
                 history.branches.clone(),
                 history.shards,
-                keys::HISTORY_SCANNER_DATA_MIN_AGE
-                    .get(&self.config)
-                    .get()
-                    .to_std(),
+                Arc::new(move || chrono::TimeDelta::nanoseconds(min_age.get().as_nanos().max(0))),
                 move || qps.get(),
             );
         }
