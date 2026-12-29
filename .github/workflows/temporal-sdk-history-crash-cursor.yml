@@ -1,7 +1,5 @@
 name: Temporal SDK open cursor after History SIGKILL
 on:
-  push:
-    branches: [wip/dec29-sdk-history-crash-cursor]
   workflow_dispatch:
 permissions:
   contents: read
