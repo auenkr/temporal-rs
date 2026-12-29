@@ -1,0 +1,99 @@
+# Manual SDK canary integration
+
+Starting at a35b44979, pick 1f8128db4 then 1e8cbed63. On that base
+pick **3510a2e92** then **a8bf5ead0** and this note. The candidate
+contains three workflows with workflow_dispatch only. It includes the
+common SQL checker once. Do not also pick the individual development
+branches or validation triggers. No production service files changed.
+
+| Workflow | True inputs (all others default false) | Checks |
+|---|---|---|
+| Temporal public SDK canary | none | 16 static service combinations with stopped SQL |
+| Temporal live SDK rollback | none | Graceful signal wait with stopped SQL |
+| Temporal live SDK rollback | open_sql | Graceful plus held SQL before and after replacement |
+| Temporal live SDK rollback | crash | Signal-wait SIGKILL with stopped SQL |
+| Temporal live SDK rollback | crash, crash_open_sql | SIGKILL plus held signal-wait SQL |
+| Temporal live SDK rollback | activity_crash | Kill during attempt two with SDK activity barriers and stopped SQL |
+| Temporal live SDK rollback | activity_crash, crash_open_sql | Also reconcile the held retry row before and after SIGKILL |
+| Temporal bounded SDK soak | none | 120 overlapping roots per arm on all-Go and all-Rust with public backlog samples |
+
+Activity mode implies crash. The graceful open_sql input cannot accompany
+either crash mode. The crash_open_sql input requires at least one crash
+mode. The launcher keeps the SDK isolated, checks the
+owner and three peers and reads held SQL only when requested. The
+reporter requires matching death records for SIGKILL and rejects them
+for graceful handoffs. See the source notes for snapshot bounds, separate
+visibility reads, stop conditions and original run limitations.
+
+## Provenance and overlap
+
+* Static workflow and [evidence](sdk-canary-static-sql.md) from fc47cc1ae.
+* Live runner from 16a1eba83 includes [activity](sdk-canary-activity-crash-sql.md),
+  [signal-wait crash](sdk-canary-crash-sql.md) and [graceful](sdk-canary-graceful-sql.md)
+  final SQL. Its checker incorporates 96402bca4.
+* f18932593 adapts da02ba017 to this live runner. Shared hooks also
+  run for graceful open_sql as in f596bd1d9. See [graceful open](sdk-canary-open-sql.md)
+  and [crash open](sdk-canary-signal-kill-open-sql.md).
+* [Pending activity SQL](sdk-canary-pending-activity-sql.md) integrates
+  ad30eb5f4 and 506b5a7ab on the existing hooks. The reporter joins each
+  pending snapshot with both SDK Describe observations, the scheduled
+  activity and attempt-two callback. A signal-wait report rejects a
+  pending row. Death records remain mandatory only in crash modes.
+* [Bounded soak](temporal-sdk-soak.md) uses the net changes from
+  860c0050d to b86186e22. The shared checker still defaults to three
+  roots. Only soak requests 120. The soak does not use the three-root
+  SQL checker or claim continuous queue emptiness or sustained capacity.
+
+## Earlier four-source verification on 1f8128db4
+
+[Actions 52467458919](https://github.com/auenkr/temporal-rs/actions/runs/52467458919/job/162310827108)
+passed on 66fe0267b, which adds only a separate replay workflow to
+1f8128db4. The replay workflow was removed and is not a candidate pick.
+The job built the application, launcher, checker and server binaries,
+checked formatting and both manual-only trigger sets, pinned the source
+run and revision for each artifact and verified its archive digest.
+
+| Retained source run | Artifact | Replayed checks | Stopped SQL summaries |
+|---|---|---|---:|
+| 52462119529 | 18119334100 | Static 16 arms | 16 |
+| 52464399335 | 18121081936 | Graceful and 16 open snapshots | 5 |
+| 52465909915 | 18122370814 | Signal-wait SIGKILL and 16 open snapshots | 5 |
+| 52465557893 | 18121249552 | Activity SIGKILL and SDK attempt evidence | 5 |
+
+Both wrong-mode controls were rejected. The graceful source run's
+original reporting failure remains recorded. The combined reporter
+accepted its retained evidence. This was a build and replay only.
+No new cluster, database queries or live handoffs ran on the candidate.
+The stopped SQL checks used retained summaries, not database dumps.
+
+## Six-source verification on a8bf5ead0
+
+[Run 52469093613, job 162316148623](https://github.com/auenkr/temporal-rs/actions/runs/52469093613/job/162316148623)
+passed at 74d8bbe44. That revision only adds a temporary replay
+workflow on a separate branch. It built the Go SDK client, launcher,
+SQL checker, Go and Rust servers, checked formatting and confirmed all
+three candidate workflow trigger sets were manual only.
+
+The job replayed the four sources above plus the two below. It checked
+each run ID, source SHA, artifact digest and embedded revision. It
+verified 36 stopped SQL summaries and 48 held snapshots across graceful
+signal wait, SIGKILL signal wait and SIGKILL activity. Pending evidence
+is part of the last 16 snapshots, not 16 additional handoffs.
+
+| Source run | Artifact | Additional scope |
+|---|---|---|
+| 52467355944 | 18123365136 | 8 activity recoveries, 16 pending snapshots, 45 closed runs, 5 stopped SQL summaries |
+| 52465666683 | 18121178152 | 360 closed runs per arm, peak 3 open roots each, 3 final zero backlog samples per arm, 42 rejection controls |
+
+The combined reporter rejected graceful evidence as SIGKILL and vice
+versa, pending evidence in signal mode, activity mode without crash,
+and attempt one substituted into both SQL snapshots of the same pair.
+The last control checks the independent SDK join even when both SQL
+copies agree. The original live checker ran its own rejection controls
+on each source. The bounded soak verified 720 distinct closed runs.
+
+No services or databases were started for this replay. The original
+jobs supplied the PostgreSQL evidence, including mutation controls.
+This build and replay does not establish fresh end-to-end behavior
+of the combined revision, continuous pending state, or SQL coverage
+of the soak. Exclude the temporary replay branch from integration.
