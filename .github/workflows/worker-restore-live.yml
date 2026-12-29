@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go]
+        options: [rust-rust, both, go-rust, rust-go, compose]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'both' }}
+      RESTORE_CASE: ${{ inputs.path || 'compose' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -64,16 +64,23 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs}
-          cp crates/temporal-server/{tests/fixtures/restore_live.rs,src/services/worker/restore_live.rs}
-          sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod restore_live;' crates/temporal-server/src/services/worker.rs
-          sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, restore_live::provider(shared).await?)/' crates/temporal-server/src/services/worker.rs
-          grep -F 'restore_live::provider' crates/temporal-server/src/services/worker.rs
+          worker=crates/temporal-server/src/services/worker.rs
+          grep -F 'build_with_restore(shared, None).await' "$worker"
+          if [[ "$RESTORE_CASE" == compose ]]; then
+            sed -i '/build_with_restore(shared, None).await/c\    for target in ["temporal-system", "evals-restore-control", "evals-restore-", "evals-restore-missing"] { assert!(restore_visibility::build_scoped(shared, target).await.is_err()); }\n    restore_visibility::build_scoped(shared, "evals-restore-target").await' "$worker"
+            grep -F 'restore_visibility::build_scoped' "$worker"
+          else
+            cp crates/temporal-server/{tests/fixtures/restore_live.rs,src/services/worker/restore_live.rs}
+            sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod restore_live;' "$worker"
+            sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, restore_live::provider(shared).await?)/' "$worker"
+            grep -F 'restore_live::provider' "$worker"
+          fi
           cargo build -p temporal-server --locked --features worker-batch
       - working-directory: go
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$RESTORE_CASE" != rust-rust ]]; then
+          if [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
             cp ../evals/worker/testdata/restore_owner.go service/worker/
             cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
             sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
@@ -87,7 +94,7 @@ jobs:
           set -euo pipefail
           case "$RESTORE_CASE" in
             both) paths=(go-rust rust-go) ;;
-            rust-rust|go-rust|rust-go) paths=("$RESTORE_CASE") ;;
+            rust-rust|go-rust|rust-go|compose) paths=("$RESTORE_CASE") ;;
             *) exit 2 ;;
           esac
           root="$RESULTS"

@@ -48,17 +48,18 @@ func TestRestoreLive(t *testing.T) {
 	defer c.Kill()
 	peers := c.PIDs()
 	must(c.StopService("worker"))
+	compose := os.Getenv("RESTORE_PATH") == "compose"
 	first, second := cluster.Rust, cluster.Rust
 	switch os.Getenv("RESTORE_PATH") {
 	case "go-rust":
 		first = cluster.Go
 	case "rust-go":
 		second = cluster.Go
-	case "", "rust-rust":
+	case "", "rust-rust", "compose":
 	default:
 		t.Fatal("unsupported restore path")
 	}
-	t.Logf("restore takeover %s -> %s", first, second)
+	t.Logf("restore path=%s first=%s second=%s", os.Getenv("RESTORE_PATH"), first, second)
 	start := func(owner string) int {
 		impl["worker"] = owner
 		must(c.StartService(ctx, "worker"))
@@ -134,70 +135,91 @@ func TestRestoreLive(t *testing.T) {
 	}
 	job := pending()
 	require.Equal(t, restore.RestoreJobInput{NamespaceID: before.Info.Id, RestoreID: before.RestoreInfo.RestoreId, RestoreVersion: before.ConfigVersion}, job)
-	write("target.id", []byte(job.NamespaceID))
+	if !compose {
+		write("target.id", []byte(job.NamespaceID))
+	}
 	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_restore_live?sslmode=disable")
 	must(err)
 	defer db.Close(ctx)
 	a := start(first)
+	if compose {
+		wrong := job
+		wrong.NamespaceID = "32049b68-7872-4094-8e63-d0dd59896a83"
+		bad, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "wrong-target", TaskQueue: "default-worker-tq"}, restore.WorkflowName, wrong)
+		must(err)
+		require.ErrorContains(t, bad.Get(ctx, nil), "invalid restore namespace")
+		still, err := adm.GetNamespace(ctx, get)
+		must(err)
+		require.True(t, proto.Equal(before.RestoreInfo, still.RestoreInfo))
+		require.Equal(t, before.ConfigVersion, still.ConfigVersion)
+		t.Log("rejected system namespace job, real restore unchanged")
+	}
 	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "scoped-restore", TaskQueue: "default-worker-tq"}, restore.WorkflowName, job)
 	must(err)
 	const where = " FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)"
-	var raw, token []byte
 	var schedule int64
-	var checkpoint restore.RefreshHeartbeat
-	require.Eventually(t, func() bool {
-		blocked, err := os.ReadFile(file("blocked.token"))
-		if err != nil || len(blocked) == 0 {
-			return false
-		}
-		var data []byte
-		var sid int64
-		if db.QueryRow(ctx, "SELECT schedule_id,data"+where, run.GetRunID()).Scan(&sid, &data) != nil {
-			return false
-		}
-		var info persistence.ActivityInfo
-		var hb restore.RefreshHeartbeat
-		if proto.Unmarshal(data, &info) != nil || info.LastHeartbeatUpdateTime == nil || dc.FromPayloads(info.LastHeartbeatDetails, &hb) != nil || !bytes.Equal(blocked, hb.PageToken) {
-			return false
-		}
-		raw, token, schedule, checkpoint = data, blocked, sid, hb
-		return true
-	}, 90*time.Second, 300*time.Millisecond)
-	write("attempt-one.pb", raw)
-	var info persistence.ActivityInfo
-	must(proto.Unmarshal(raw, &info))
-	require.Equal(t, int32(1), info.Attempt)
-	require.Equal(t, identity(first, a), info.StartedIdentity)
-	require.False(t, checkpoint.ListingDone)
-	require.False(t, checkpoint.RefreshStartTime.IsZero())
-	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: checkpoint.RefreshStartTime}, checkpoint.RefreshStats)
-	files, err := filepath.Glob(file("refresh-*"))
-	must(err)
-	require.Len(t, files, 1)
-	t.Logf("A=%d schedule=%d SQL checkpoint processed=1 token bytes=%d", a, schedule, len(token))
-	must(c.CrashService("worker"))
-	write("resume", nil)
-	b := start(second)
-	require.NotEqual(t, a, b)
+	b := a
 	var result restore.RefreshStats
-	must(run.Get(ctx, &result))
-	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 3, RefreshStartTime: checkpoint.RefreshStartTime}, result)
-	resumed, err := os.ReadFile(file("resumed.token"))
-	must(err)
-	require.Equal(t, token, resumed)
-	for rid, wid := range runs {
-		path := file("refresh-" + rid)
-		data, err := os.ReadFile(path)
+	if compose {
+		must(run.Get(ctx, &result))
+		require.False(t, result.RefreshStartTime.IsZero())
+		require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 3, RefreshStartTime: result.RefreshStartTime}, result)
+	} else {
+		var raw, token []byte
+		var checkpoint restore.RefreshHeartbeat
+		require.Eventually(t, func() bool {
+			blocked, err := os.ReadFile(file("blocked.token"))
+			if err != nil || len(blocked) == 0 {
+				return false
+			}
+			var data []byte
+			var sid int64
+			if db.QueryRow(ctx, "SELECT schedule_id,data"+where, run.GetRunID()).Scan(&sid, &data) != nil {
+				return false
+			}
+			var info persistence.ActivityInfo
+			var hb restore.RefreshHeartbeat
+			if proto.Unmarshal(data, &info) != nil || info.LastHeartbeatUpdateTime == nil || dc.FromPayloads(info.LastHeartbeatDetails, &hb) != nil || !bytes.Equal(blocked, hb.PageToken) {
+				return false
+			}
+			raw, token, schedule, checkpoint = data, blocked, sid, hb
+			return true
+		}, 90*time.Second, 300*time.Millisecond)
+		write("attempt-one.pb", raw)
+		var info persistence.ActivityInfo
+		must(proto.Unmarshal(raw, &info))
+		require.Equal(t, int32(1), info.Attempt)
+		require.Equal(t, identity(first, a), info.StartedIdentity)
+		require.False(t, checkpoint.ListingDone)
+		require.False(t, checkpoint.RefreshStartTime.IsZero())
+		require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: checkpoint.RefreshStartTime}, checkpoint.RefreshStats)
+		files, err := filepath.Glob(file("refresh-*"))
 		must(err)
-		pid := b
-		if path == files[0] {
-			pid = a
+		require.Len(t, files, 1)
+		t.Logf("A=%d schedule=%d SQL checkpoint processed=1 token bytes=%d", a, schedule, len(token))
+		must(c.CrashService("worker"))
+		write("resume", nil)
+		b = start(second)
+		require.NotEqual(t, a, b)
+		must(run.Get(ctx, &result))
+		require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 3, RefreshStartTime: checkpoint.RefreshStartTime}, result)
+		resumed, err := os.ReadFile(file("resumed.token"))
+		must(err)
+		require.Equal(t, token, resumed)
+		for rid, wid := range runs {
+			path := file("refresh-" + rid)
+			data, err := os.ReadFile(path)
+			must(err)
+			pid := b
+			if path == files[0] {
+				pid = a
+			}
+			require.Equal(t, fmt.Sprintf("%d %s", pid, wid), string(data))
 		}
-		require.Equal(t, fmt.Sprintf("%d %s", pid, wid), string(data))
+		all, err := filepath.Glob(file("refresh-*"))
+		must(err)
+		require.Len(t, all, 3)
 	}
-	all, err := filepath.Glob(file("refresh-*"))
-	must(err)
-	require.Len(t, all, 3)
 	events := scoped.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var names []string
 	starts, completed := 0, 0
@@ -214,7 +236,7 @@ func TestRestoreLive(t *testing.T) {
 		}
 		if attrs := e.GetActivityTaskStartedEventAttributes(); attrs != nil {
 			require.Equal(t, identity(second, b), attrs.Identity)
-			if starts == 0 {
+			if starts == 0 && !compose {
 				require.Equal(t, schedule, attrs.ScheduledEventId)
 				require.Equal(t, int32(2), attrs.Attempt)
 				require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, attrs.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
@@ -247,5 +269,9 @@ func TestRestoreLive(t *testing.T) {
 	require.Greater(t, after.ConfigVersion, before.ConfigVersion)
 	require.Equal(t, job, pending())
 	must(sys.TerminateWorkflow(ctx, original, "", "end isolated test"))
-	t.Logf("B=%d resumed attempt=2 heartbeat timeout, 3 unique refreshes, memo=%+v, restore=%s completed version=%d", b, memo, job.RestoreID, after.ConfigVersion)
+	if compose {
+		t.Logf("scoped provider pid=%d both activities attempt=1 memo=%+v restore=%s completed version=%d", a, memo, job.RestoreID, after.ConfigVersion)
+	} else {
+		t.Logf("B=%d resumed attempt=2 heartbeat timeout, 3 unique refreshes, memo=%+v, restore=%s completed version=%d", b, memo, job.RestoreID, after.ConfigVersion)
+	}
 }
