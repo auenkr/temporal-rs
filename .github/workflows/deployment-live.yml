@@ -1,10 +1,12 @@
 name: Disposable deployment Matching handoff
 on:
+  push:
+    branches: [wip/dec29-deployment-poll]
   workflow_dispatch:
     inputs:
       matching:
         type: choice
-        options: [go, rust]
+        options: [go, rust, poll-pair]
         default: go
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
+      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'poll-pair' }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -51,7 +53,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build -p temporal-worker --locked --features sdk --example scheduler
-          if [[ "$DEPLOYMENT_MATCHING" == rust ]]; then
+          if [[ "$DEPLOYMENT_MATCHING" != go ]]; then
             cargo build -p temporal-server --locked
           fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -89,8 +91,28 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           jq --arg path "$PWD/cmd/evals/deployment_live_test.go" --arg fixture "$PWD/worker/testdata/deployment_live_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/live.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
-          grep -F 'verified external signal headers' "$RESULTS/test.log"
+          run_lifecycle() {
+            go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
+            grep -F 'verified external signal headers' "$RESULTS/test.log"
+          }
+          if [[ "$DEPLOYMENT_MATCHING" != poll-pair ]]; then
+            run_lifecycle
+            exit 0
+          fi
+          root=$RESULTS
+          export DEPLOYMENT_FROM_POLL=1
+          scripts/setup-postgres.sh temporal_poll_rust temporal_poll_rust_visibility
+          for peer in go rust; do
+            if [[ "$peer" == rust ]]; then
+              export DBNAME=temporal_poll_rust VISIBILITY_DBNAME=temporal_poll_rust_visibility
+            fi
+            export DEPLOYMENT_MATCHING=$peer RESULTS="$root/$peer"
+            mkdir "$RESULTS"
+            run_lifecycle
+            sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" | LC_ALL=C sort > "$root/$peer.txt"
+            test "$(wc -l < "$root/$peer.txt")" = 11
+          done
+          diff -u "$root/go.txt" "$root/rust.txt"
       - name: Compare Rust Matching with retained pinned Go results
         if: env.DEPLOYMENT_MATCHING == 'rust'
         shell: bash
