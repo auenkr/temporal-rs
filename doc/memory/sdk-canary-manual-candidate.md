@@ -37,6 +37,7 @@ branches or validation triggers. No production service files changed.
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 | Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
+| Public workflow batch cancellation | chain_query | Cancel eleven targets over six pages and check all five continuation tokens |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -423,7 +424,7 @@ evidence. Exclude the temporary replay branch from integration.
 
 ## History ownership and append recovery
 
-On 8ea94de00 take **fb9a1319e** and this note. The first integrates
+On 8ea94de00 take **fb9a1319e** and **1adadcb3f**. The first integrates
 the net change from f082af208 through c48902727. Skip the individual
 development triggers. The live launcher preserves both held SQL hooks
 and the existing activity and signal-wait checks. The new modes use
@@ -459,3 +460,34 @@ soak, application loss and batch controls, including the eleven batch
 launcher exclusions. Eight further invalid History configurations were
 rejected before startup. The job used retained artifacts only and did
 not start a cluster or query a database.
+
+## Six-page batch cancellation
+
+On 1adadcb3f take **2133f0506**, **db49000c8** and this note. These
+include 7ba448cfd and 4b2d49ad8 once. The [source run](worker-batch-public-chain.md)
+was 52483446917 at ed51fd6ac, artifact 18129296447. Explicit targets
+remain the default. chain_query implies both query and cap and takes
+precedence over the smaller cases. For replay use CANARY_BATCH_QUERY,
+CANARY_BATCH_CAP and CANARY_BATCH_CHAIN together. Retain the Frontend
+observations, namespace settings and canceled-count samples.
+
+Both Workers requested 1000 rows and received five two-row pages followed
+by one row. The observed lower bounds on visible cancellations before
+each fetch were 0, 0, 1, 3, 5 and 7. The first continuation has no
+observed prior completion. These samples do not establish exact commit
+times or a guarantee that previous pages finished before the next fetch.
+
+[Actions 52501034724, job 162422733308](https://github.com/auenkr/temporal-rs/actions/runs/52501034724/job/162422733308)
+passed on 923a627bb, which added only the temporary replay workflow
+to db49000c8. It built the tools and servers, checked twelve manual
+triggers and the three disabled batch options, verified the source
+identities and archive digests, and reproduced all four comparisons.
+The two six-page arms each passed six target and ownership controls
+plus nine chain rejections. The two retained SQL reports each showed
+14 executions, current pointers, histories and visibility rows, with
+11 canceled and three completed. Both non-targets were preserved.
+
+The replay rejected missing caps, mismatched ledger sizes and all
+20 invalid launcher configurations before startup. It started no
+services and queried no databases. SQL evidence belongs to the
+original jobs. Do not integrate the temporary replay workflow.
