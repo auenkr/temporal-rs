@@ -114,6 +114,15 @@ func deliverReappliedCallbacks(ctx context.Context, active *restoreCluster, db *
 		terminal = nodes
 		return nil
 	}); err != nil {
+		rows, sqlErr := db.sql(ctx, "SELECT encode(data,'hex') FROM history_immediate_tasks WHERE category_id=7")
+		fmt.Printf("delivery diagnostic outbound query err=%v\n", sqlErr)
+		for _, raw := range strings.Fields(rows) {
+			data, _ := hex.DecodeString(raw)
+			var task persistence.OutboundTaskInfo
+			if proto.Unmarshal(data, &task) == nil && task.RunId == run {
+				fmt.Printf("delivery diagnostic outbound %v\n", &task)
+			}
+		}
 		h, readErr := fullLocalHistory(ctx, active.workflow, start.Namespace, execution)
 		return fmt.Errorf("delivery %w history=%v read=%v", err, h, readErr)
 	}

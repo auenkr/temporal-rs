@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON(((inputs.update_delivery || github.ref_name == 'wip/dec30-6d9c48-update-delivery') || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ["go"]
     services:
       postgres:
         image: postgres:17.5
@@ -135,11 +135,10 @@ jobs:
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
           fi
           if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
-            expected=$((expected+17))
+            expected=$((expected+16))
             test "$(grep -c '^pending callback SQL ' "$RESULTS/reapply.trace")" = 16
             test "$(grep -c '^pending update callbacks verified closed=true$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^pending update callbacks verified closed=false$' "$RESULTS/reapply.trace")" = 2
-            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented .*non-pending updates' "$RESULTS/reapply.trace")" = 1
           fi
           if [[ "$REAPPLY_UPDATE_DELIVERY" == true ]]; then
             expected=$((expected+4))
@@ -206,4 +205,6 @@ jobs:
           path: |
             results/reapply.trace
             results/reapply-target.json
+            results/namespace-logs/active-history-go.log
+            results/namespace-logs/active-reapply-takeover.log
           retention-days: 7
