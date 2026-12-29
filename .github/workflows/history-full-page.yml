@@ -1,7 +1,5 @@
 name: Focused History page regression
 on:
-  push:
-    branches: [wip/dec29-history-reverse-raw-pages]
   workflow_dispatch:
 permissions:
   contents: read
