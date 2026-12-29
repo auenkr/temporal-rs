@@ -888,6 +888,23 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 			request.HistoryBatches = nil
 			original := proto.Clone(request)
 			drop(rows, false)
+			if lostCommit {
+				// Bind the snapshot to one execution and one current pointer, including
+				// the current row bytes, before any replacement can see the token.
+				base := snapshot
+				snapshot = func() string {
+					t.Helper()
+					cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", database, "-v", "wid="+target.WorkflowId, "-v", "rid="+target.RunId)
+					cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+					cmd.Stdin = strings.NewReader(`SELECT (SELECT count(*) FROM executions WHERE workflow_id=:'wid'),count(*),count(*) FILTER (WHERE run_id=uuid_send(:'rid'::uuid)),md5(string_agg(c::text,',')) FROM current_executions c WHERE workflow_id=:'wid';`)
+					out, err := cmd.CombinedOutput()
+					check(err)
+					if !bytes.HasPrefix(out, []byte("1|1|1|")) {
+						t.Fatalf("execution or current row mismatch: %s", out)
+					}
+					return base() + string(out)
+				}
+			}
 			before := snapshot()
 			replay := func() {
 				t.Helper()
@@ -901,6 +918,69 @@ AND query ILIKE '%FROM shards%FOR UPDATE%' AND ` + backend + ` = ANY(pg_blocking
 				verify(rows)
 			}
 			crash(first)
+			if lostCommit {
+				if snapshot() != before || !proto.Equal(original, request) {
+					t.Fatal("cold restart changed commit or durable rows")
+				}
+				gate := &commitReplayGate{sent: make(chan string, 2), release: make(chan struct{})}
+				direct := connect(first, grpc.WithStatsHandler(gate))
+				admin, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithStatsHandler(gate))
+				check(err)
+				defer admin.Close()
+				attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				results := make(chan error, 2)
+				go func() {
+					resp, err := direct.ImportWorkflowExecution(attempt, proto.Clone(request).(*historyservice.ImportWorkflowExecutionRequest))
+					if resp != nil {
+						err = fmt.Errorf("unexpected History response %v", resp)
+					}
+					results <- err
+				}()
+				go func() {
+					req := &adminservice.ImportWorkflowExecutionRequest{Namespace: name, Execution: target, VersionHistory: request.VersionHistory, Token: bytes.Clone(request.Token)}
+					resp, err := adminservice.NewAdminServiceClient(admin).ImportWorkflowExecution(attempt, req)
+					if resp != nil {
+						err = fmt.Errorf("unexpected Frontend response %v", resp)
+					}
+					results <- err
+				}()
+				seen := map[string]bool{}
+				for range 2 {
+					select {
+					case path := <-gate.sent:
+						seen[path] = true
+					case err := <-results:
+						t.Fatalf("early replay response %v", err)
+					case <-attempt.Done():
+						t.Fatalf("missing outbound replays %v", seen)
+					}
+				}
+				if !seen["history"] || !seen["frontend"] || len(results) != 0 || snapshot() != before {
+					t.Fatalf("cold replay overlap or snapshot mismatch %v", seen)
+				}
+				close(gate.release)
+				for range 2 {
+					err := <-results
+					if status.Code(err) != codes.AlreadyExists || status.Convert(err).Message() != "duplicate task, completing it" {
+						t.Fatalf("concurrent commit replay: %v", err)
+					}
+				}
+				if len(gate.sent) != 0 || snapshot() != before || !proto.Equal(original, request) {
+					t.Fatal("extra replay or changed durable state")
+				}
+				verify("1|4")
+				got := read(target)
+				if fmt.Sprint(got.HistoryNodeIds) != "[1 3 4 5]" || len(got.HistoryBatches) != 4 {
+					t.Fatalf("unexpected concurrent history %v", got.HistoryNodeIds)
+				}
+				for i, batch := range got.HistoryBatches {
+					if !proto.Equal(batch, raw.HistoryBatches[i]) {
+						t.Fatalf("concurrent replay changed batch %d", i)
+					}
+				}
+				t.Logf("cold concurrent commit replay %s -> %s History=AlreadyExists Frontend=AlreadyExists execution=1 current=1 nodes=[1 3 4 5]", first, second)
+			}
 			replay()
 			if lostCommit {
 				replay()
@@ -2578,6 +2658,38 @@ func (route *importRoute) verify(t *testing.T, caller int, result codes.Code) {
 	t.Logf("automatic caller=%d wire=%v", caller, trace)
 	if len(trace) < 3 || trace[0] != "127.0.0.1:7334/Aborted" || trace[1] != "127.0.0.1:7234/Unavailable" || trace[len(trace)-1] != "127.0.0.1:7334/"+result.String() {
 		t.Fatal("missing automatic redirect, interruption or recovery")
+	}
+}
+
+// Hold client delivery until both transports have emitted their payload.
+type commitReplayGate struct {
+	importSent
+	sent    chan string
+	release chan struct{}
+}
+
+func (g *commitReplayGate) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	out, ok := event.(*stats.OutPayload)
+	if !ok {
+		return
+	}
+	var path string
+	switch out.Payload.(type) {
+	case *historyservice.ImportWorkflowExecutionRequest:
+		path = "history"
+	case *adminservice.ImportWorkflowExecutionRequest:
+		path = "frontend"
+	default:
+		return
+	}
+	select {
+	case g.sent <- path:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
 	}
 }
 
