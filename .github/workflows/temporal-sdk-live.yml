@@ -1,8 +1,5 @@
 name: Temporal live SDK rollback
 on:
-  push:
-    branches: [wip/dec29-acb703-pending-sql]
-    paths: [.github/workflows/temporal-sdk-live.yml]
   workflow_dispatch:
     inputs:
       activity_crash:
@@ -32,9 +29,9 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_CRASH: ${{ (github.event_name == 'push' || inputs.activity_crash || inputs.crash) && 'true' || 'false' }}
-      CANARY_ACTIVITY_CRASH: ${{ (github.event_name == 'push' || inputs.activity_crash) && 'true' || 'false' }}
-      CANARY_OPEN_SQL: ${{ (github.event_name == 'push' || inputs.crash_open_sql) && 'true' || 'false' }}
+      CANARY_CRASH: ${{ (inputs.activity_crash || inputs.crash) && 'true' || 'false' }}
+      CANARY_ACTIVITY_CRASH: ${{ inputs.activity_crash && 'true' || 'false' }}
+      CANARY_OPEN_SQL: ${{ inputs.crash_open_sql && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
