@@ -32,10 +32,10 @@ import (
 const ensureNS = "evals-reclaim-full"
 const ensureCheck = "EnsureNoExecutionsAdvVisibilityActivity"
 
-func ensureProbe(ctx workflow.Context) error {
+func ensureProbe(ctx workflow.Context, interval time.Duration) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		TaskQueue: primitives.DeleteNamespaceActivityTQ, ActivityID: "check", StartToCloseTimeout: 15 * time.Second, HeartbeatTimeout: 8 * time.Second,
-		RetryPolicy: &temporal.RetryPolicy{InitialInterval: 2 * time.Second, BackoffCoefficient: 1, MaximumAttempts: 9},
+		RetryPolicy: &temporal.RetryPolicy{InitialInterval: interval, BackoffCoefficient: 1, MaximumAttempts: 9},
 	})
 	return workflow.ExecuteActivity(ctx, ensureCheck, "11111111-1111-4111-8111-111111111111", ensureNS, 1).Get(ctx, nil)
 }
@@ -91,6 +91,11 @@ func TestEnsureLiveRetry(t *testing.T) {
 		history = cluster.Go
 	}
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
+	swap := os.Getenv("ENSURE_SWAP") == "1"
+	interval := 2*time.Second
+	if swap {
+		interval = 6*time.Second
+	}
 	impl := map[string]string{"matching": cluster.Go, "history": history, "frontend": cluster.Go}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}, Impl: impl, Env: env, LogDir: filepath.Join(dir, "cluster")})
 	require.NoError(t, err)
@@ -138,11 +143,12 @@ func TestEnsureLiveRetry(t *testing.T) {
 					_ = cmd.Wait()
 				}
 			}()
-			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "evals-" + side + "-" + uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 90 * time.Second}, ensureProbe)
+			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "evals-" + side + "-" + uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 90 * time.Second}, ensureProbe,interval)
 			require.NoError(t, err)
 			var rows [][]any
 			var stamp time.Time
 			var schedule int64
+			var successor int
 			for attempt := int32(2); attempt <= 8; attempt++ {
 				var pending *ws.DescribeWorkflowExecutionResponse
 				require.Eventually(t, func() bool {
@@ -176,6 +182,25 @@ func TestEnsureLiveRetry(t *testing.T) {
 				require.Equal(t, outcome, ensureFailure(t, a.LastFailure, false))
 				rows = append(rows, []any{attempt, count, outcome})
 				t.Logf("worker=%s persisted attempt=%d heartbeat=%d at=%s", side, attempt, count, stamp)
+				if swap && attempt==7 {
+					before:=c.PIDs()
+					old:=impl["history"]
+					next:=cluster.Rust
+					if old==cluster.Rust {next=cluster.Go}
+					_,err:=verifiedExecutable(before["history"],old)
+					require.NoError(t,err)
+					require.NoError(t,c.StopService("history"))
+					require.NotContains(t,c.PIDs(),"history")
+					require.True(t,proto.Equal(info,ensureRow(t,ctx,run)),"activity changed during shutdown")
+					require.NoError(t,c.StartStoppedHistory(ctx,next))
+					after:=c.PIDs()
+					successor=after["history"]
+					require.NotEqual(t,before["history"],successor)
+					path,err:=verifiedExecutable(successor,next)
+					require.NoError(t,err)
+					for _,peer:=range []string{"matching","frontend"}{require.Equal(t,before[peer],after[peer])}
+					t.Logf("verified replacement worker=%s history=%s->%s old=%d successor=%d binary=%s",side,old,next,before["history"],successor,path)
+				}
 			}
 			var app *temporal.ApplicationError
 			require.ErrorAs(t, run.Get(ctx, nil), &app)
@@ -214,6 +239,13 @@ func TestEnsureLiveRetry(t *testing.T) {
 			require.Empty(t, d.PendingActivities)
 			require.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_FAILED, d.WorkflowExecutionInfo.Status)
 			require.Nil(t, ensureRow(t, ctx, run))
+			if swap {
+				require.Positive(t,successor)
+				require.Equal(t,successor,c.PIDs()["history"])
+				_,err:=verifiedExecutable(successor,impl["history"])
+				require.NoError(t,err)
+				t.Logf("verified terminal worker=%s successor=%d pending=0 SQL=0",side,successor)
+			}
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "stop-live-"+side), []byte("stop"), 0600))
 			require.NoError(t, cmd.Wait())
 			data, err := json.Marshal(rows)
