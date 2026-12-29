@@ -44,9 +44,8 @@ func (s *resetSwap) replace(ctx context.Context, active *restoreCluster, db *wor
 	if s.nextID != 0 {
 		nextID = s.nextID
 	}
-	if s.crash {
+	} else if s.crash {
 		nextID = 10
-	}
 	snapshot := func() (int64, string, error) {
 		row, err := db.sql(ctx, fmt.Sprintf(`SELECT s.range_id,encode(e.data,'hex')
 FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
@@ -86,7 +85,11 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1 AND e.next_event_id=%d AND e.db
 		if err := old.Wait(); err == nil || old.ProcessState == nil || old.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			return fmt.Errorf("expected History SIGKILL: %v", err)
 		}
-		fmt.Printf("reset SIGKILL source=%s pid=%d run=%s accepted=9\n", source, old.Process.Pid, reset)
+		if s.nextID == 11 {
+			fmt.Printf("child SIGKILL source=%s pid=%d parent=%s\n", source, old.Process.Pid, reset)
+		} else {
+			fmt.Printf("reset SIGKILL source=%s pid=%d run=%s accepted=9\n", source, old.Process.Pid, reset)
+		}
 	} else if err := stopRestoreServer(old); err != nil {
 		return err
 	}
