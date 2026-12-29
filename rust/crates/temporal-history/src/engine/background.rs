@@ -78,15 +78,14 @@ impl WorkflowApi {
                 event_id,
                 ..
             } => {
-                let (changed, timed_out) =
-                    state.time_out_due_activities(*timeout_type, *event_id, task.visibility_time)?;
+                let (changed, timed_out) = state.time_out_due_activities(
+                    *timeout_type,
+                    *event_id,
+                    task.visibility_time,
+                )?;
                 let services = shard.services();
                 for attempt in timed_out {
-                    attempt.record(
-                        &services.metrics,
-                        &self.dynamic,
-                        services.time_source.now(),
-                    );
+                    attempt.record(&services.metrics, &self.dynamic, services.time_source.now());
                 }
                 changed
             }

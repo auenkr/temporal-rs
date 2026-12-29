@@ -23,7 +23,8 @@ recorded them.
 Paired scenario: `history_activity_metrics`
 (`evals/internal/scenarios/history_activity_metrics.go`). It scrapes the History
 process at 127.0.0.1:9097 and requires the exact set of series, labels and values for
-the namespace. Timers are compared by number of samples only. It covers heartbeats with
+the namespace. Timers are compared by number of samples only. Prometheus label
+values have hyphens replaced by underscores, so names in a probe must allow for that. It covers heartbeats with
 and without details, a retried and a final failure, completion by ID and by token,
 cancellation, a final start-to-close timeout, a retried heartbeat timeout and a stale
 token. Not covered: versioned workers, time skipping, other timeout types.

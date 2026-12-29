@@ -42,7 +42,7 @@ var HistoryActivityMetrics = Scenario{Name: "history_activity_metrics", Once: tr
 		return &failurepb.Failure{Message: "failure", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "metrics", NonRetryable: final}}}
 	}
 	start := func(name string, change func(*commandpb.ScheduleActivityTaskCommandAttributes)) (pausedWorkflow, []byte, error) {
-		queue := "activity-metrics-" + name
+		queue := "activity_metrics_" + name
 		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "metrics")
 		if err != nil {
 			return pausedWorkflow{}, nil, err
@@ -166,7 +166,7 @@ var HistoryActivityMetrics = Scenario{Name: "history_activity_metrics", Once: tr
 	ended := func(operation, queue, activityType string, metrics ...string) {
 		for _, metric := range metrics {
 			metric, timeout, _ := strings.Cut(metric, "/")
-			labels := []string{"workflowType=metrics", "activityType=" + activityType, "taskqueue=activity-metrics-" + queue, "versioning_behavior=Unspecified"}
+			labels := []string{"workflowType=metrics", "activityType=" + activityType, "taskqueue=activity_metrics_" + queue, "versioning_behavior=Unspecified"}
 			if timeout != "" {
 				labels = append(labels, "timeout_type="+timeout)
 			}
@@ -274,6 +274,8 @@ func activitySeries(ctx context.Context, namespace string) (map[string]float64, 
 		"activity_heartbeat_count", "activity_payload_size", "stale_mutable_state",
 		"start_to_close_timeout", "schedule_to_start_timeout", "schedule_to_close_timeout", "heartbeat_timeout",
 	}
+	// Both reporters replace hyphens in label values.
+	namespace = strings.ReplaceAll(namespace, "-", "_")
 	series := make(map[string]float64)
 	for _, name := range names {
 		for _, sample := range families[name].GetMetric() {
