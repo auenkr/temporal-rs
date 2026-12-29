@@ -644,7 +644,6 @@ impl WorkflowApi {
 impl WorkflowApi {
     /// A conflicting workflow ID is a durable parent event, not a retryable transfer error.
     pub async fn child_already_exists(&self, task: &Task) -> Result<()> {
-use temporal_persistence::manager::execution::is_workflow_execution_not_found;
         use temporal_proto::temporal::api::enums::v1::StartChildWorkflowExecutionFailedCause;
         let TaskKind::StartChildExecution {
             initiated_event_id,
