@@ -38,6 +38,7 @@ type MakeProvider = dyn Fn(&str, &str) -> Result<Provider, String> + Send + Sync
 struct Targets {
     registry: Arc<Registry>,
     local: String,
+    remote: Option<String>,
     control_id: String,
     bindings: Mutex<Bindings>,
     make: Box<MakeProvider>,
@@ -55,6 +56,22 @@ fn eligible(ns: &Namespace, current: &str) -> bool {
         && ns.state() == NamespaceState::Registered
         && !ns.is_global()
         && ns.active_cluster_name() == current
+}
+
+fn target_allowed(ns: &Namespace, current: &str, remote: Option<&str>, starting: bool) -> bool {
+    let Some(peer) = remote else {
+        return eligible(ns, current);
+    };
+    dedicated(ns.name())
+        && ns.id() != SYSTEM_NAMESPACE_ID
+        && ns.state() == NamespaceState::Registered
+        && ns.is_global()
+        && !peer.trim().is_empty()
+        && peer != current
+        && ns.is_on_cluster(current)
+        && ns.is_on_cluster(ns.active_cluster_name())
+        && ns.cluster_names().iter().all(|c| c == current || c == peer)
+        && (!starting || (ns.is_on_cluster(peer) && ns.active_cluster_name() == current))
 }
 
 impl Targets {
@@ -76,7 +93,7 @@ impl Targets {
             .by_id(id)
             .await
             .map_err(Provider::lookup_error)?;
-        if ns.id() != id || !eligible(&ns, &self.local) {
+        if ns.id() != id || !target_allowed(&ns, &self.local, self.remote.as_deref(), false) {
             return Err(invalid());
         }
         // Only the first eligible UUID can consume a pending name. No I/O under the lock.
@@ -121,7 +138,17 @@ impl RestoreActivities for Targets {
 
 /// Pin the allowed UUIDs at construction. Never resolve an unknown job by name.
 pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn Service>, String> {
-    build(shared, targets, false).await
+    build(shared, targets, false, None).await
+}
+
+/// Explicit single global target on an isolated queue. Pin both cluster names.
+/// Allow later failover so the activity can close FAILED on the new active.
+pub async fn build_replicated(
+    shared: &Shared,
+    target: &str,
+    peer: &str,
+) -> Result<Box<dyn Service>, String> {
+    build(shared, &[target], false, Some(peer)).await
 }
 
 /// Explicitly reserve exact local names for targets registered after Worker startup.
@@ -130,13 +157,14 @@ pub async fn build_discovering(
     shared: &Shared,
     targets: &[&str],
 ) -> Result<Box<dyn Service>, String> {
-    build(shared, targets, true).await
+    build(shared, targets, true, None).await
 }
 
 async fn build(
     shared: &Shared,
     targets: &[&str],
     discover: bool,
+    remote: Option<&str>,
 ) -> Result<Box<dyn Service>, String> {
     let control = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     if !dedicated(&control)
@@ -171,7 +199,7 @@ async fn build(
             Err(e) => return Err(e.to_string()),
         };
         if ns.name() != target
-            || !eligible(&ns, current)
+            || !target_allowed(&ns, current, remote, true)
             || owner.id() == ns.id()
             || allowed
                 .insert(ns.id().to_owned(), target.to_owned())
@@ -188,13 +216,29 @@ async fn build(
     )
     .await?;
     let admin = shared.clients.admin(current).map_err(|e| e.to_string())?;
+    let metadata = shared.cluster.clone();
+    let clients = shared.clients.clone();
     let local = current.to_owned();
+    let peer = remote.map(str::to_owned);
     let dial: temporal_worker::dlq::Dial = Arc::new(move |cluster| {
-        if cluster != local {
+        if cluster == local {
+            return Ok(admin.clone());
+        }
+        if peer.is_none() {
             return Err(ServiceError::invalid_argument("non-local restore request"));
         }
-        Ok(admin.clone())
+        if peer.as_deref() != Some(cluster) {
+                // A newly added cluster must not be contacted or counted as skipped.
+                return Err(ServiceError::unavailable("restore destination outside pinned scope"));
+            }
+            if !metadata.all_cluster_info().get(cluster).is_some_and(|c| c.enabled && !c.rpc_address.trim().is_empty()) {
+                return Err(ServiceError::unavailable("restore peer unavailable"));
+            }
+        clients.admin(cluster)
     });
+    if let Some(peer) = remote {
+        dial(peer).map_err(|e| e.to_string())?;
+    }
     let config = shared.dynamic_config.clone();
     let namespaces = registry.clone();
     let cluster = current.to_owned();
@@ -216,11 +260,51 @@ async fn build(
     let routes = Targets {
         registry: registry.clone(),
         local: current.to_owned(),
+        remote: remote.map(str::to_owned),
         control_id: owner.id().into(),
         bindings: Mutex::new(bindings),
         make: Box::new(make),
     };
     super::build_with_restore(shared, Some(Arc::new(routes))).await
+}
+
+#[test]
+fn restore_remote_scope() {
+    use temporal_proto::temporal::server::api::persistence::v1::{
+        NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
+    };
+    let make = |active: &str, clusters: &[&str], global| Namespace::new(NamespaceDetail {
+        info: Some(NamespaceInfo {
+            id: "bc9b066a-f1a7-4770-ab57-c8f326edc890".into(),
+            name: "evals-restore-target".into(),
+            state: NamespaceState::Registered as i32,
+            ..Default::default()
+        }),
+        replication_config: Some(NamespaceReplicationConfig {
+            active_cluster_name: active.into(),
+            clusters: clusters.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }, global, 1);
+    let pair = &["peer", "local"];
+    let ns = make("local", pair, true);
+    assert!(target_allowed(&ns, "local", Some("peer"), true));
+    assert!(!target_allowed(&ns, "local", None, false));
+    let failover = make("peer", pair, true);
+    assert!(!target_allowed(&failover, "local", Some("peer"), true));
+    assert!(target_allowed(&failover, "local", Some("peer"), false));
+    for blocked in [
+        make("local", pair, false),
+        make("peer", &["peer"], true),
+        make("other", pair, true),
+        make("local", &["peer", "local", "other"], true),
+    ] {
+        assert!(!target_allowed(&blocked, "local", Some("peer"), false));
+    }
+    let removed = make("local", &["local"], true);
+    assert!(!target_allowed(&removed, "local", Some("peer"), true));
+    assert!(target_allowed(&removed, "local", Some("peer"), false));
 }
 
 pub struct RestoreVisibility {

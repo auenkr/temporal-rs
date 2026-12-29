@@ -1,5 +1,7 @@
 name: Restore refresh and completion against pinned Go
 on:
+  push:
+    branches: [wip/dec29-restore-remote]
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,6 +33,7 @@ jobs:
           git -C ../go rev-parse HEAD > "$RESTORE_RESULTS/pin"
           test "$(cat "$RESTORE_RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker/restore_visibility.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/restore_namespace{,/completion,/completion/tests,/execution,/execution/tests,/pages,/pages/tests}.rs
           gofmt -w ../evals/scripts/worker-restore-{completion,refresh,pages}.go.inc
           git diff -- crates ../evals | tee "$RESTORE_RESULTS/format.patch"
@@ -59,8 +62,13 @@ jobs:
           grep -F 'restore_requires_a_dedicated_namespace ... ok' "$RESTORE_RESULTS/tests.log"
           test "$(wc -l < "$RESTORE_RESULTS/rust.txt")" = 15
           diff -u "$RESTORE_RESULTS/go.txt" "$RESTORE_RESULTS/rust.txt"
-          test "$(wc -l < "$RESTORE_RESULTS/rust-refresh.txt")" = 12
+          test "$(wc -l < "$RESTORE_RESULTS/rust-refresh.txt")" = 15
           diff -u "$RESTORE_RESULTS/go-refresh.txt" "$RESTORE_RESULTS/rust-refresh.txt"
+      - name: Check scoped server routing guards
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-server --features worker-batch --lib services::worker::restore_visibility:: | tee "$RESTORE_RESULTS/scope.log"
+          grep -F 'restore_remote_scope ... ok' "$RESTORE_RESULTS/scope.log"
       - name: Decode Rust heartbeat and complete the resumed activity in Go
         working-directory: go
         env:
