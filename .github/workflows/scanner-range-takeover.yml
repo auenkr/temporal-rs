@@ -1,0 +1,117 @@
+name: Scanner range takeover
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec29-scanner-range-takeover]
+    paths: [.github/workflows/scanner-range-takeover.yml]
+permissions:
+  contents: read
+jobs:
+  takeover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
+    env:
+      SQL_HOST: 127.0.0.1
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_scanner_eval
+      VISIBILITY_DBNAME: temporal_scanner_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust worker
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build -p temporal-worker --locked --features sdk --example scanner
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the pinned Go cluster and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the scanner fixture once
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_execution_test.go" "$PWD/worker/testdata/scanner_execution_test.go" \
+            "$scanner/executions/eval_execution.go" "$PWD/worker/testdata/scanner_executions.go" \
+            "$PWD/cmd/evals/scanner_store_test.go" "$PWD/worker/testdata/scanner_store_test.go" \
+            "$PWD/cmd/evals/scanner_test.go" "$PWD/worker/testdata/scanner_test.go" \
+            "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
+            "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
+
+          go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -c -o "$RUNNER_TEMP/takeover.test" ./cmd/evals
+      - name: Compare both workers on both disposable stores
+        shell: bash
+        working-directory: go
+        env:
+          MYSQL_PORT: ${{ job.services.mysql.ports[3306] }}
+          SCENARIO: range-takeover
+        run: |
+          failed=0
+          for SQL_PLUGIN in postgres12 mysql8; do
+            export SQL_PLUGIN SQL_PORT=5432 SQL_USER=temporal
+            if [[ "$SQL_PLUGIN" == mysql8 ]]; then
+              export SQL_PORT="$MYSQL_PORT" SQL_USER=root
+              for db in "$DBNAME" "$VISIBILITY_DBNAME"; do
+                kind=temporal
+                if [[ "$db" == "$VISIBILITY_DBNAME" ]]; then kind=visibility; fi
+                "$SQL_TOOL" --db "$db" create
+                "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+                "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/mysql/v8/$kind/versioned"
+              done
+            else
+              ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            fi
+            log="$RUNNER_TEMP/$SQL_PLUGIN.log"
+            (cd ../evals/cmd/evals && "$RUNNER_TEMP/takeover.test" -test.v -test.timeout=10m -test.run '^TestTaskQueueScanner$/^range-takeover$') | tee "$log" || failed=1
+            grep -F -- '--- PASS: TestTaskQueueScanner/range-takeover (' "$log" || failed=1
+            test "$(grep -c 'verified takeover ' "$log")" = 2 || failed=1
+          done
+          test "$failed" = 0

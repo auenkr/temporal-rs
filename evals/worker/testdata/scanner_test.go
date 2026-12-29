@@ -845,6 +845,71 @@ func TestTaskQueueScanner(t *testing.T) {
 		})
 	}
 
+	t.Run("range-takeover", func(t *testing.T) {
+		outcomes := map[string][]string{}
+		for _, side := range sides {
+			t.Run(side, func(t *testing.T) {
+				cli, namespace := setup(t)
+				id := uuid.NewString()
+				// A short batch makes both scanners try the listed range immediately
+				// after deleting the expired tasks, without another task read.
+				f := scannerQueueFixture{name: "takeover", idle: 49, firstID: lockedTasks, expiries: hours(-1, 3)}
+				control := scannerQueueFixture{name: "unchanged", idle: 49}
+				seed(t, id, f)
+				seed(t, id, control)
+				release := lock(t)
+				defer release()
+				w := startWorker(t, side, cli, namespace)
+				run := startWorkflow(t, cli)
+				waitForDelete(t)
+				takeover, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				info := &persistencespb.TaskQueueInfo{
+					NamespaceId: id, Name: f.name, TaskType: taskType, Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+					LastUpdateTime: timestamppb.Now(),
+				}
+				_, err := tasks.UpdateTaskQueue(takeover, &persistence.UpdateTaskQueueRequest{
+					PrevRangeID: 7, RangeID: 8, TaskQueueInfo: info,
+				})
+				must(t, err)
+				live := &persistencespb.AllocatedTaskInfo{TaskId: lockedTasks + 100, Data: &persistencespb.TaskInfo{
+					NamespaceId: id, WorkflowId: "new-owner", RunId: uuid.NewString(), CreateTime: timestamppb.Now(),
+				}}
+				_, err = tasks.CreateTasks(takeover, &persistence.CreateTasksRequest{
+					TaskQueueInfo: &persistence.PersistedTaskQueueInfo{RangeID: 8, Data: info},
+					Tasks:         []*persistencespb.AllocatedTaskInfo{live}, Subqueues: []int{0},
+				})
+				must(t, err)
+				waitForDelete(t)
+				release()
+				finish(t, run)
+				eventually(t, "scanner totals", time.Minute, func() bool { return len(w.scans()) > 0 })
+				w.stop()
+				f.want = scannerQueueState{Exists: true, RangeID: 8, Tasks: []int64{live.TaskId}}
+				check(t, id, []scannerQueueFixture{f, control})
+				queue, err := tasks.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{NamespaceID: id, TaskQueue: f.name, TaskType: taskType})
+				must(t, err)
+				page, err := tasks.GetTasks(ctx, &persistence.GetTasksRequest{
+					NamespaceID: id, TaskQueue: f.name, TaskType: taskType, ExclusiveMaxTaskID: math.MaxInt64, PageSize: 16,
+				})
+				must(t, err)
+				if !proto.Equal(queue.TaskQueueInfo, info) || len(page.Tasks) != 1 || !proto.Equal(page.Tasks[0], live) {
+					t.Fatalf("new owner changed: queue=%v tasks=%v", queue, page.Tasks)
+				}
+				if got := w.scans(); !reflect.DeepEqual(got, []string{"3 tasks and 1 task queues deleted"}) {
+					t.Fatalf("unexpected scan totals %v", got)
+				}
+				events, owners := history(t, cli, namespace)
+				if len(owners) != 1 || !owners[side] || !strings.Contains(strings.Join(events, "\n"), "ActivityTaskStarted attempt 1\n") {
+					t.Fatalf("unexpected scanner history: %v %v", owners, events)
+				}
+				outcomes[side] = events
+				t.Logf("verified takeover %s range=8 live=%d run=%s", side, live.TaskId, live.Data.RunId)
+			})
+		}
+		same(t, outcomes)
+	})
+
 	if server {
 		t.Run("server", func(t *testing.T) {
 			cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
