@@ -86,7 +86,7 @@ policies or attempt 0 starts.
 
 * The same file runs Go's `ProcessBuffer` on starts with attempt 0, 1 and 2
   around each deadline, 2,025 rows. The test in `active.rs` reloads the same
-  start. With attempt 1 it must give its request at any age. With attempt 0
+  start. With attempt 1 or 2 it must give its request at any age. With attempt 0
   Rust must refuse it, and Go must drop it exactly by the rule above.
   `recordCatchup` also requires that `ProcessBuffer` keeps all that
   `ProcessTimeRange` just made.
