@@ -403,7 +403,9 @@ pub fn version_replay_registry(version: fn() -> i64) -> Registry {
 
 pub(crate) fn register_startup_probe(registry: &mut Registry) {
     register_legacy_version(registry, || 1);
-    registry.workflow(WORKFLOW_TYPE, |ctx, input| run(ctx, input, || 1, false, false));
+    registry.workflow(WORKFLOW_TYPE, |ctx, input| {
+        run(ctx, input, || 1, false, false)
+    });
 }
 
 fn register_legacy_version(registry: &mut Registry, version: fn() -> i64) {

@@ -65,8 +65,17 @@ scenario!(force);
 #[tokio::test]
 #[ignore = "requires pinned controller provisioning histories"]
 async fn provisioning() {
-    if std::env::var("DEPLOY_PROVISION").as_deref()!=Ok("1"){return;}
-    for case in ["provision_ok","provision_nil","provision_update_failed","provision_start_failed","provision_cleanup_failed","provision_duplicate"] {
+    if std::env::var("DEPLOY_PROVISION").as_deref() != Ok("1") {
+        return;
+    }
+    for case in [
+        "provision_ok",
+        "provision_nil",
+        "provision_update_failed",
+        "provision_start_failed",
+        "provision_cleanup_failed",
+        "provision_duplicate",
+    ] {
         compare_parent(case).await;
     }
 }
@@ -120,7 +129,9 @@ async fn compare_parent(case: &str) {
         run_id: "11111111-2222-4333-8444-555555555555".into(),
     };
     replay(
-        Arc::new(parent_registry(case, || panic!("revision must be recorded"))),
+        Arc::new(parent_registry(case, || {
+            panic!("revision must be recorded")
+        })),
         "fixture",
         exec,
         hist,
@@ -158,7 +169,7 @@ async fn compare_parent(case: &str) {
         } else {
             || 2
         };
-        let mut run = Run::new(Arc::new(parent_registry(case,revision)), Arc::new(options));
+        let mut run = Run::new(Arc::new(parent_registry(case, revision)), Arc::new(options));
         let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
         else {
             panic!("no completion")

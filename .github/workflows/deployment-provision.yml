@@ -1,7 +1,5 @@
 name: Isolated deployment provisioning commands
 on:
-  push:
-    branches: [wip/dec30-deployment-provision]
   workflow_dispatch:
 permissions:
   contents: read
