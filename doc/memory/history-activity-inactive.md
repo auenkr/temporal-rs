@@ -111,3 +111,4 @@ passed with Go as the new owner and failed with Rust, by the delay above. Run `5
 `833f9ce0a` has the fix and passed in all four modes, with 37 to 52 ms from failover to dispatch.
 Run `52607824893` on the same commit passed Clippy, 498 tests of `temporal-history` and all six
 one-cluster comparisons, but its format check failed on one line, corrected afterwards.
+Run `52611124102` on `24b8a225f` passed format, Clippy and the tests of `temporal-history`.

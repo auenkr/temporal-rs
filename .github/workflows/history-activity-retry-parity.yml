@@ -1,8 +1,5 @@
 name: History activity retry parity
 on:
-  push:
-    branches: [t3/claude-history-activity-retries]
-    paths: ['rust/**', '.github/workflows/history-activity-retry-parity.yml']
   workflow_dispatch:
 permissions:
   contents: read
