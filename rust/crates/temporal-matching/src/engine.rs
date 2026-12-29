@@ -468,12 +468,15 @@ impl Manager {
             .expect("queue installed before publication")
     }
 
-    /// The queue for a task or a poll, which also keep the partition loaded.
+    /// The queue for a task or a poll, which also keep the partition loaded, unless it has no such
+    /// queue.
     pub(crate) async fn physical(&self, version: QueueVersion) -> Result<Arc<PhysicalQueue>> {
-        if version != QueueVersion::Unversioned {
+        let versioned = version != QueueVersion::Unversioned;
+        let queue = self.physical_unmarked(version).await?;
+        if versioned {
             self.queue().mark_alive();
         }
-        self.physical_unmarked(version).await
+        Ok(queue)
     }
 
     /// The queue, without keeping the partition loaded.
