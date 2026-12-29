@@ -1,0 +1,40 @@
+name: Retained History close RPC evidence and formatting
+on:
+  push:
+    branches: [wip/dec29-6d9c48-reset-retained]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  retained:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=9e72674b7584ef76dddca7f6cf4a1bf16b26faa0
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18160588273"
+          gh api "$api" > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id==52558105894 and .workflow_run.head_sha==$sha and .name=="history-direct-reapply-rust"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip
+          trace=$(find . -name reapply.trace -print -quit)
+          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$trace")" = 18
+          test "$(grep -c '^remote cancellation and termination verified$' "$trace")" = 2
+          grep '^closure SQL ' "$trace" | sed 's/run=[^ ]* //' > rows
+          test "$(wc -l < rows)" = 12
+          diff -u <(head -6 rows) <(tail -6 rows)
+          git diff --exit-code "$sha" HEAD -- evals
+          test -z "$(gofmt -l evals/cmd/evals/history_{direct_reapply,reapply_close}.go)"
+          file=crates/temporal-history/src/engine/reset/reapply.rs
+          git show "$sha:rust/$file" > old.rs
+          cd rust
+          rustup toolchain install --no-self-update --component rustfmt
+          rustfmt --edition 2024 ../old.rs
+          cmp ../old.rs "$file"
+          rustfmt --edition 2024 --check "$file"
