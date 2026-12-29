@@ -32,8 +32,8 @@ mod isolation;
 pub mod migration;
 mod scanners;
 pub use deletion::{
-    register_cache_refresh_interval,
-    register_namespace_lookup, register_nexus_validation, register_protected_namespaces,
+    register_cache_refresh_interval, register_namespace_lookup, register_nexus_validation,
+    register_protected_namespaces,
 };
 pub use scanners::Scanner;
 
