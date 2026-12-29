@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
@@ -50,13 +52,21 @@ func (p *progressProbe) RetryProgress(ctx context.Context, lane string) (string,
 }
 
 func ParallelRetries(ctx workflow.Context) ([]string, error) {
+	return parallelRetries(ctx, time.Second)
+}
+
+func RetryHandoff(ctx workflow.Context) ([]string, error) {
+	return parallelRetries(ctx, 45*time.Second)
+}
+
+func parallelRetries(ctx workflow.Context, interval time.Duration) ([]string, error) {
 	var pending []workflow.Future
 	for _, lane := range []string{"failure", "timeout", "exhaust"} {
 		opts := workflow.ActivityOptions{
 			ActivityID:          lane,
 			StartToCloseTimeout: 30 * time.Second,
 			HeartbeatTimeout:    3 * time.Second,
-			RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 1, MaximumAttempts: 3},
+			RetryPolicy:         &temporal.RetryPolicy{InitialInterval: interval, BackoffCoefficient: 1, MaximumAttempts: 3},
 		}
 		pending = append(pending, workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "RetryProgress", lane))
 	}
@@ -84,18 +94,28 @@ func ParallelRetries(ctx workflow.Context) ([]string, error) {
 func retryCanary(ctx context.Context, c client.Client, dir string) error {
 	w := worker.New(c, "sdk-canary", worker.Options{DisableEagerActivities: true})
 	w.RegisterActivity(&progressProbe{c, dir})
-	w.RegisterWorkflow(ParallelRetries)
+	live := os.Getenv("CANARY_RETRY_HISTORY") == "true"
+	probe, timeout := ParallelRetries, 90*time.Second
+	if live {
+		probe, timeout = RetryHandoff, 3*time.Minute
+	}
+	w.RegisterWorkflow(probe)
 	if err := w.Start(); err != nil {
 		return err
 	}
 	defer w.Stop()
 	const id = "parallel-retries"
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 90 * time.Second}, ParallelRetries)
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: timeout}, probe)
 	if err != nil {
 		return err
 	}
 	if err := write(dir, "retry.json", map[string]string{"run": r.GetRunID()}); err != nil {
 		return err
+	}
+	if live {
+		if err := awaitRetrySwap(ctx, c, dir, id, r.GetRunID()); err != nil {
+			return err
+		}
 	}
 	var out []string
 	resultErr := r.Get(ctx, &out)
@@ -110,10 +130,59 @@ func retryCanary(ctx context.Context, c client.Client, dir string) error {
 		return fmt.Errorf("unexpected retry results %q: %v", out, resultErr)
 	}
 	replay := worker.NewWorkflowReplayer()
-	replay.RegisterWorkflow(ParallelRetries)
+	replay.RegisterWorkflow(probe)
 	if err := replay.ReplayWorkflowHistory(nil, h); err != nil {
 		return err
 	}
 	fmt.Printf("parallel retries run=%s replay passed\n", r.GetRunID())
 	return write(dir, "outcomes.json", out)
+}
+
+func awaitRetrySwap(ctx context.Context, c client.Client, dir, id, run string) error {
+	live := filepath.Join(dir, "live")
+	for _, stage := range []string{"before", "after"} {
+		open := filepath.Join(live, id+"-"+stage+"-open")
+		if err := os.Mkdir(open, 0700); err != nil {
+			return err
+		}
+		if err := poll(ctx, func() error {
+			d, err := c.DescribeWorkflowExecution(ctx, id, run)
+			if err != nil {
+				return err
+			}
+			if len(d.PendingActivities) != 3 || d.WorkflowExecutionInfo.GetExecution().GetRunId() != run {
+				return fmt.Errorf("pending count %d", len(d.PendingActivities))
+			}
+			for _, a := range d.PendingActivities {
+				if a.Attempt != 2 || a.State != enum.PENDING_ACTIVITY_STATE_SCHEDULED {
+					return fmt.Errorf("%s attempt=%d state=%s", a.ActivityId, a.Attempt, a.State)
+				}
+			}
+			return write(open, "pending.json", d.PendingActivities)
+		}); err != nil {
+			return err
+		}
+		h, err := collect(ctx, c, open, id, run)
+		if err != nil {
+			return err
+		}
+		if len(h.Events) != 7 {
+			return fmt.Errorf("unexpected retry prefix length %d", len(h.Events))
+		}
+		if stage == "before" {
+			if err := write(live, "pending", []string{id, run}); err != nil {
+				return err
+			}
+			if err := os.Rename(filepath.Join(live, "pending"), filepath.Join(live, id+".ready")); err != nil {
+				return err
+			}
+			if err := poll(ctx, func() error {
+				_, err := os.Stat(filepath.Join(live, id+".resume"))
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -11,7 +11,7 @@ import (
 // The SDK is blocked on .resume for both reads. Keep its process and
 // environment independent of the SQL checker.
 func openSQL(ctx context.Context, dir, id, stage string) error {
-	if os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
+	if os.Getenv("CANARY_RETRY_HISTORY") == "true" || os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
 		return runOpenSQL(ctx, dir, id, stage)
 	}
 	if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {

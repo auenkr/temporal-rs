@@ -17,6 +17,29 @@ def payload(data):
     return json.loads(base64.b64decode(item["data"], validate=True))
 
 
+live = os.getenv("CANARY_RETRY_HISTORY") == "true"
+
+
+def handoff(read, run, events, peers):
+    stem = "live/parallel-retries-"
+    require(peers == read(stem+"before") and read("after") == read(stem+"after"), "manifests")
+    progress = read("live/before-progress")
+    require(progress == read("live/after-progress") and len(progress) == 3, "progress changed")
+    for i, lane in enumerate(("failure", "timeout", "exhaust")):
+        row = progress[i]
+        require(row["ID"] == lane and row["Schedule"] == i+5 and row["Attempt"] == 2
+                and row["Progress"] == lane+"/1" and 0 < row["Heartbeat"] < row["Due"], "checkpoint")
+    proof = read(stem+"before-sql")
+    require(proof == read(stem+"after-sql") and proof["Next"] == 8 and proof["Run"] == run
+            and proof["Workflow"] == "parallel-retries" and proof["Branch"], "open branch")
+    for stage in ("before", "after"):
+        directory = stem + stage + "-open/"
+        require(read(directory+run)["events"] == events[:7], "open history")
+        pending = read(directory+"pending")
+        require(len(pending) == 3 and {a["activity_id"] for a in pending} == {"failure", "timeout", "exhaust"}
+                and all(a["attempt"] == 2 for a in pending), "pending")
+
+
 def verify(root, override=None):
     def read(name):
         if override and name in override:
@@ -27,17 +50,27 @@ def verify(root, override=None):
     peers = read("before")
     roles = ("frontend", "history", "matching", "worker")
     ns = peers["frontend"]["namespace"]
-    require(peers == read("after") and set(peers) == set(roles)
+    after = read("after")
+    require(set(after) == set(peers) == set(roles)
             and len({p["pid"] for p in peers.values()}) == 4, "roles")
-    for role in roles:
+    for role, letter in zip(roles, arm, strict=True):
         p = peers[role]
-        impl = "go" if arm == "gggg" else "rust"
+        impl = "go" if letter == "g" else "rust"
+        if live and role == "history":
+            target = "go" if impl == "rust" else "rust"
+            q = after[role]
+            require(q["impl"] == target and q["path"] == os.environ[target.upper()+"_SERVER"]
+                    and q["namespace"] == ns and q["pid"] > 0 and q["pid"] != p["pid"], "replacement")
+        else:
+            require(after[role] == p, "fixed role")
         require(p["impl"] == impl and p["pid"] > 0 and p["namespace"] == ns
                 and p["path"] == os.environ[impl.upper()+"_SERVER"], "implementation")
     run = read("retry")["run"]
     events = read(run)["events"]
     require(uuid.UUID(run).int and events[0]["workflowExecutionStartedEventAttributes"]
-            ["workflowType"]["name"] == "ParallelRetries", "identity")
+            ["workflowType"]["name"] == ("RetryHandoff" if live else "ParallelRetries"), "identity")
+    if live:
+        handoff(read, run, events, peers)
     require(f"{arm} SQL run={run} events={len(events)} current=1 visibility=1 stale=rejected"
             in (root / "sql.txt").read_text().splitlines(), "SQL")
     require([int(e["eventId"]) for e in events] == list(range(1, len(events)+1)), "ids")
@@ -114,14 +147,17 @@ def controls(root):
     reject("timeout-3", lambda row: row.__setitem__(2, "failure/2"), "progress")
     reject("history-pages/3", lambda pages: pages[1][0].update(nextPageToken=""), "cursor")
     reject("outcomes", lambda result: result.pop(), "results")
+    if live:
+        reject("live/after-progress", lambda rows: rows[0].update(Progress="timeout/1"), "progress changed")
+        reject("live/parallel-retries-after-sql", lambda proof: proof.update(Next=9), "open branch")
     reject("after", lambda peers: peers.pop("matching"), "roles")
 
 
 runs = set()
-for arm in ("gggg", "rrrr"):
+for arm in ("gggg", "grgg" if live else "rrrr"):
     root = Path(sys.argv[1]) / arm
     run = verify(root)
     require(run not in runs, "reused run")
     runs.add(run)
     controls(root)
-    print(arm, run, "nine callbacks, three durable outcomes and four negative controls verified")
+    print(arm, run, "nine callbacks, three durable outcomes and", 6 if live else 4, "negative controls verified")

@@ -254,6 +254,10 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_SIGNAL_CHAIN=true")
 		live = "history"
 	}
+	if mode == retryHistory {
+		cmd.Env = append(cmd.Env, "CANARY_RETRY=true")
+		live = "history"
+	}
 	if mode == windowHistory {
 		if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
 			cmd.Env = append(cmd.Env, windowCrash)
@@ -381,6 +385,7 @@ const (
 	policyHistory = "CANARY_POLICY_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
+	retryHistory  = "CANARY_RETRY_HISTORY=true"
 	windowHistory = "CANARY_WINDOW_HISTORY=true"
 	windowCrash   = "CANARY_WINDOW_CRASH=true"
 	windowSubmit  = "CANARY_WINDOW_SUBMIT=true"
@@ -420,7 +425,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 			above = true
 		}
 		switch entry {
-		case "CANARY_RETRY=true", "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
+		case "CANARY_RETRY=true", "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, retryHistory, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
 		case windowLoss:
 			lostReply = true
@@ -471,7 +476,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
 	valid := arm == "gggg" || arm == "rrrr" || mixed
-	if mode == resetHandoff || mode == timerHandoff || mode == windowHistory || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
+	if mode == resetHandoff || mode == timerHandoff || mode == retryHistory || mode == windowHistory || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
 		valid = arm == "gggg" || arm == "grgg"
 	}
 	if swap {
