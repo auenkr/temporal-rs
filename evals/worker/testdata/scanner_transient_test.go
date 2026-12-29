@@ -40,7 +40,7 @@ func (s *ScavengerTestSuite) TestTransientHandoff() {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	var calls []string
-	s.mockExecutionManager.EXPECT().GetAllHistoryTreeBranches(gomock.Any(), gomock.Any()).Times(3-start/100).DoAndReturn(
+	s.mockExecutionManager.EXPECT().GetAllHistoryTreeBranches(gomock.Any(), gomock.Any()).Times(3 - start/100).DoAndReturn(
 		func(ctx context.Context, req *persistence.GetAllHistoryTreeBranchesRequest) (*persistence.GetAllHistoryTreeBranchesResponse, error) {
 			page := 0
 			if len(req.NextPageToken) != 0 {
@@ -67,7 +67,7 @@ func (s *ScavengerTestSuite) TestTransientHandoff() {
 	if sender {
 		end = 200
 	}
-	s.mockHistoryClient.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Times(end-start).DoAndReturn(
+	s.mockHistoryClient.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Times(end - start).DoAndReturn(
 		func(ctx context.Context, req *historyservice.DescribeMutableStateRequest, _ ...grpc.CallOption) (*historyservice.DescribeMutableStateResponse, error) {
 			id := req.Execution.WorkflowId
 			mu.Lock()

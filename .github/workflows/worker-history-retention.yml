@@ -2,7 +2,7 @@ name: History scanner retention with recording Admin
 on:
   push:
     branches: [wip/dec30-prefetch-transient]
-    paths: [.github/workflows/worker-history-retention.yml]
+    paths: [evals/worker/testdata/scanner_transient_test.go]
   workflow_dispatch:
 permissions:
   contents: read
