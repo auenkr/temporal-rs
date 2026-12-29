@@ -31,13 +31,6 @@ func observeHistoryState(conn *grpc.ClientConn) {
 type blockerConn struct { *grpc.ClientConn }
 
 func (c blockerConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
-    if req, ok := args.(*PollMutableStateRequest); ok && req.GetExpectedNextEventId() > 0 {
-        start := time.Now().UTC()
-        err := c.ClientConn.Invoke(ctx, method, args, reply, opts...)
-        res := reply.(*PollMutableStateResponse)
-        fmt.Fprintf(os.Stderr, "shutdown-poll start=%s end=%s wf=%s run=%s status=%v next=%d code=%s\n", start.Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), req.GetExecution().GetWorkflowId(), res.GetExecution().GetRunId(), res.GetWorkflowStatus(), res.GetNextEventId(), status.Code(err))
-        return err
-    }
     if req, ok := args.(*RecordWorkflowTaskStartedRequest); ok {
         var p peer.Peer
         start, state := time.Now().UTC(), c.GetState()

@@ -161,7 +161,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("EVALS_SCENARIO") == "history_reactivation_concurrent" || os.Getenv("EVALS_SCENARIO") == "history_options" && os.Getenv("OPTIONS_TRANSPORT") == "true") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "HISTORY_FAULT_DIR="+os.Getenv("HISTORY_PEERS"))
 	}
-	if (service == "frontend" || service == "matching" || service == "worker") && impl == Go && os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
+	if (service == "frontend" || service == "matching") && impl == Go && os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCKER_TRACE=1")
 	}
 	if dir := os.Getenv("HISTORY_PEERS"); dir != "" && service != "history" && impl == Go {
