@@ -49,3 +49,46 @@ not turn that failure into a pass.
 On `ac3586889` take `7847ec51d` for manual after_publication and
 `53df500e0` for the separate pinned diagnostic. Skip all temporary
 push triggers and removals. No production changes.
+
+## Filestore contract and integration decision
+
+Go does not guarantee stable archive bytes. At the producer's Go pin
+`6f1263af4e13f70502187053004d4680d582e043`, the
+[archiver interfaces](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/archiver/interface.go#L44-L85)
+allow History retries and repeated visibility archival. Visibility requires
+lossless records. Neither interface requires immutable files or canonical JSON.
+
+* Go [history](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/archiver/filestore/history_archiver.go#L164-L178)
+  and [visibility](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/archiver/filestore/visibility_archiver.go#L106-L115)
+  both call [writeFile](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/archiver/filestore/util.go#L57-L78).
+  It removes the destination, creates it again and writes the new bytes.
+  The [codec](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/codec/jsonpb.go#L24-L145)
+  uses default protojson for a visibility message and wraps marshaled
+  history batches in an array. The [pinned protobuf Marshal documentation](https://pkg.go.dev/google.golang.org/protobuf@v1.36.12/encoding/protojson#Marshal)
+  explicitly disclaims stable output. The experiment did not measure Go-to-Go
+  repeatability or isolate a particular whitespace choice.
+* Rust [filestore publication](../../rust/crates/temporal-common/src/archival.rs#L103-L190)
+  serializes reflected messages with serde_json, syncs a temporary file,
+  persists it over the destination and syncs directories on Unix. This
+  replaces a file without Go's remove/create gap on the tested filesystem.
+  Neither path compares existing bytes before writing.
+* Go readers (history_archiver.go lines 240–246 and visibility_archiver.go
+  lines 198–203 above) decode JSON protobufs. Rust parses JSON values and
+  [decodes history](../../rust/crates/temporal-common/src/archival.rs#L60-L65)
+  and [visibility](../../rust/crates/temporal-common/src/archival.rs#L212-L223)
+  with descriptors. Insignificant JSON whitespace has no effect on these
+  readers. The eight successful final reads and visibility census support
+  compatibility for these records. They do not cover arbitrary schema changes.
+
+**Residual risk.** A reader racing Go's rewrite could observe a missing,
+empty or partial file. An interrupted write could leave that state behind.
+The snapshots bracket replacement and cannot establish uninterrupted
+availability or identify the writer of each file. No such read failure was
+observed. External consumers pinning byte digests would detect a change.
+
+**Recommendation.** Integrate the retained comparison as supplemental
+evidence only. Keep the strict producer failure visible and separate from
+the passing suite. For a future interoperability gate require exact file
+membership, parsed record equality, both public readers, complete pagination
+and final SQL cleanup. Report raw hashes independently. Preserve byte
+identity as a separate requirement for consumers that depend on it.
