@@ -37,6 +37,10 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			targets[0] = cluster.Go
 		}
 	}
+	control := os.Getenv("CANARY_RETRY_CONTROL")
+	if retries && control == "same" {
+		targets[0] = impl[role]
+	}
 	if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
 		targets = []string{cluster.Go, cluster.Rust}
 	}
@@ -170,6 +174,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			if err := os.WriteFile(filepath.Join(dir, id+"-death.json"), proof, 0600); err != nil {
 				return err
 			}
+		} else if retries && control == "none" {
+			// Match the approximate five-second membership handoff without stopping History.
+			time.Sleep(5 * time.Second)
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
@@ -191,7 +198,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 				return err
 			}
 		}
-		if crashCursor || crashWindow {
+		if retries && control == "none" {
+			fmt.Println("retry control retained History PID", c.PIDs()[role])
+		} else if crashCursor || crashWindow {
 			if err := c.RecoverHistory(ctx, next); err != nil {
 				return err
 			}

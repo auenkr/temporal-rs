@@ -3,6 +3,15 @@ package main
 import "testing"
 
 func TestDedicatedMode(t *testing.T) {
+	for _, control := range []string{"none", "same", "swap"} {
+		option := "CANARY_RETRY_CONTROL=" + control
+		if mode, err := dedicatedMode("grgg", "", []string{retryHistory, option}); err != nil || mode != retryHistory {
+			t.Fatal(control, mode, err)
+		}
+		if _, err := dedicatedMode("gggg", "", []string{"CANARY_RETRY=true", option}); err == nil {
+			t.Fatal("accepted static retry control", control)
+		}
+	}
 	const count = "CANARY_POLICY_CHILDREN=11"
 	for _, flags := range [][]string{{count}, {childHistory, count}, {policyHistory, "CANARY_POLICY_CHILDREN=9"}} {
 		if _, err := dedicatedMode("gggg", "", flags); err == nil {

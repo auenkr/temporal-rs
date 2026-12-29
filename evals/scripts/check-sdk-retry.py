@@ -18,13 +18,14 @@ def payload(data):
 
 
 live = os.getenv("CANARY_RETRY_HISTORY") == "true"
+control = os.getenv("CANARY_RETRY_CONTROL") or "swap"
 
 
 def nanos(timestamp):
     return timestamp["seconds"] * 1_000_000_000 + timestamp.get("nanos", 0)
 
 
-def handoff(read, run, events, peers):
+def handoff(read, run, events, peers, report):
     stem = "live/parallel-retries-"
     require(peers == read(stem+"before") and read("after") == read(stem+"after"), "manifests")
     progress = read("live/before-progress")
@@ -37,7 +38,8 @@ def handoff(read, run, events, peers):
     for row in progress:
         scheduled, started, callback = read("start-"+row["ID"])
         require(started >= released and callback >= started, "poll barrier")
-        print(peers["history"]["impl"], row["ID"], "SQL due", row["Due"], "SDK scheduled/start", scheduled, started,
+        if report:
+            print(peers["history"]["impl"], row["ID"], "SQL due", row["Due"], "SDK scheduled/start", scheduled, started,
               "start minus due ns", started-row["Due"])
     proof = read(stem+"before-sql")
     require(proof == read(stem+"after-sql") and proof["Next"] == 8 and proof["Run"] == run
@@ -72,8 +74,8 @@ def verify(root, override=None):
     for role, letter in zip(roles, arm, strict=True):
         p = peers[role]
         impl = "go" if letter == "g" else "rust"
-        if live and role == "history":
-            target = "go" if impl == "rust" else "rust"
+        if live and role == "history" and control != "none":
+            target = impl if control == "same" else ("go" if impl == "rust" else "rust")
             q = after[role]
             require(q["impl"] == target and q["path"] == os.environ[target.upper()+"_SERVER"]
                     and q["namespace"] == ns and q["pid"] > 0 and q["pid"] != p["pid"], "replacement")
@@ -86,7 +88,7 @@ def verify(root, override=None):
     require(uuid.UUID(run).int and events[0]["workflowExecutionStartedEventAttributes"]
             ["workflowType"]["name"] == ("RetryHandoff" if live else "ParallelRetries"), "identity")
     if live:
-        handoff(read, run, events, peers)
+        handoff(read, run, events, peers, override is None)
     require(f"{arm} SQL run={run} events={len(events)} current=1 visibility=1 stale=rejected"
             in (root / "sql.txt").read_text().splitlines(), "SQL")
     require([int(e["eventId"]) for e in events] == list(range(1, len(events)+1)), "ids")

@@ -417,7 +417,11 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var mode string
 	var swap, loss, pages, expiry, crashWindow, submit, lostReply, above bool
 	var change string
+	var control string
 	for _, entry := range env {
+		if strings.HasPrefix(entry, "CANARY_RETRY_CONTROL=") {
+			control = strings.TrimPrefix(entry, "CANARY_RETRY_CONTROL=")
+		}
 		if strings.HasPrefix(entry, "CANARY_POLICY_CHILDREN=") {
 			if entry != "CANARY_POLICY_CHILDREN=11" {
 				return "", fmt.Errorf("unsupported policy count")
@@ -445,6 +449,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		if strings.HasPrefix(entry, "CANARY_SEARCH_CHANGE=") {
 			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
 		}
+	}
+	if control != "" && (mode != retryHistory || (control != "same" && control != "none" && control != "swap")) {
+		return "", fmt.Errorf("invalid retry control")
 	}
 	if above && mode != policyHistory {
 		return "", fmt.Errorf("policy count requires the dedicated policy handoff")

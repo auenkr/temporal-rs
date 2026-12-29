@@ -23,11 +23,27 @@ def instrument():
                  f'{task}.TaskID, {task}.Stamp, time.Now().UnixNano())\n\t')
         insert(history / (file + ".go"), call, trace + call)
 
+    if os.getenv("CANARY_RETRY_CONTROL"):
+        anchor = "func (e *matchingEngineImpl) AddActivityTask("
+        matching = Path("go/service/matching/matching_engine.go")
+        source = matching.read_text()
+        if source.count(anchor) != 1:
+            raise SystemExit("ambiguous Matching activity clock")
+        start = source.index("taskInfo := &persistencespb.TaskInfo{", source.index(anchor))
+        matching.write_text(source[:start] + """println("M5_ADD", addRequest.GetExecution().GetRunId(),
+            addRequest.GetScheduledEventId(), addRequest.GetClock().GetClock(), addRequest.GetStamp(),
+            addRequest.GetClock().GetShardId(), now.UnixNano())
+        """ + source[start:])
+
     call = "e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)"
     insert(Path("go/service/matching/matching_engine.go"), "return " + call, """
+    println("M5_POLL", recordStartedRequest.WorkflowExecution.GetRunId(), recordStartedRequest.ScheduledEventId,
+        recordStartedRequest.GetClock().GetClock(), recordStartedRequest.Stamp, recordStartedRequest.RequestId, time.Now().UnixNano())
     m5Response, m5Err := """ + call + """
     if m5Err == nil {
         r := recordStartedRequest
+        println("M5_ACCEPT", r.WorkflowExecution.GetRunId(), r.ScheduledEventId, r.GetClock().GetClock(),
+            r.Stamp, r.RequestId, m5Response.GetAttempt(), time.Now().UnixNano())
         println("M5_STARTED", m5Response.GetAttempt(), r.WorkflowExecution.GetRunId(),
             r.ScheduledEventId, r.GetClock().GetClock(), r.Stamp,
             m5Response.GetStartedTime().AsTime().UnixNano(),
@@ -36,9 +52,10 @@ def instrument():
     return m5Response, m5Err""")
 
     trace = Path("rust/evals/activity-dispatch.rs").read_text()
-    call = "dispatch::activity_task(api, self.matching.as_ref(), request).await?;"
     for file in ["transfer.rs", "background.rs"]:
-        insert(Path("rust/crates/temporal-server/src/services/history") / file, call, trace + call)
+        method = "prepare_activity_transfer" if file == "transfer.rs" else "prepare_activity_retry"
+        anchor = f"if let Some(request) = api.{method}(task).await? {{"
+        insert(Path("rust/crates/temporal-server/src/services/history") / file, anchor, anchor + "\n" + trace)
 
 
 def verify():
