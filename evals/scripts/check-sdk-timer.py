@@ -20,8 +20,24 @@ types = ["WORKFLOW_EXECUTION_STARTED", *task, "ACTIVITY_TASK_SCHEDULED",
 
 
 def check(events):
+    fallback = expiry and len(events) == 20
+    expected = types
+    if fallback:
+        expected = types[:13] + ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_TIMED_OUT"] + types[13:]
     require([(int(e["eventId"]), e["eventType"]) for e in events] ==
             [(i, "EVENT_TYPE_" + t) for i, t in enumerate(types, 1)], "sequence")
+    if fallback:
+        sticky = events[13]["workflowTaskScheduledEventAttributes"]
+        timeout = events[14]["workflowTaskTimedOutEventAttributes"]
+        normal = events[15]["workflowTaskScheduledEventAttributes"]
+        started = events[16]["workflowTaskStartedEventAttributes"]
+        completed = events[17]["workflowTaskCompletedEventAttributes"]
+        require(sticky["taskQueue"]["kind"] == "TASK_QUEUE_KIND_STICKY" and
+                timeout["timeoutType"] == "TIMEOUT_TYPE_SCHEDULE_TO_START" and
+                timeout["scheduledEventId"] == "14" and not int(timeout.get("startedEventId", 0)) and
+                normal["taskQueue"]["kind"] == "TASK_QUEUE_KIND_NORMAL" and
+                normal["taskQueue"]["name"] == "sdk-canary" and started["scheduledEventId"] == "16" and
+                completed["scheduledEventId"] == "16" and completed["startedEventId"] == "17", "sticky fallback")
     start = events[0]["workflowExecutionStartedEventAttributes"]
     require(start["workflowType"]["name"] == ("TimerHandoff" if live else "TimerTimeout") and
             start["taskQueue"]["name"] == "sdk-canary", "start")
@@ -35,13 +51,13 @@ def check(events):
             expired["failure"]["timeoutFailureInfo"]["timeoutType"] == "TIMEOUT_TYPE_START_TO_CLOSE", "timeout")
     long, short = [e["timerStartedEventAttributes"] for e in events[10:12]]
     fired = events[12]["timerFiredEventAttributes"]
-    canceled = events[16]["timerCanceledEventAttributes"]
+    canceled = events[-2]["timerCanceledEventAttributes"]
     require(long["startToFireTimeout"] == ("180s" if live else "60s") and
             short["startToFireTimeout"] == ("60s" if live else "2s") and
             long["workflowTaskCompletedEventId"] == short["workflowTaskCompletedEventId"] == "10" and
             long["timerId"] != short["timerId"] and fired["timerId"] == short["timerId"] and
             fired["startedEventId"] == "12" and canceled["timerId"] == long["timerId"] and
-            canceled["startedEventId"] == "11" and canceled["workflowTaskCompletedEventId"] == "16", "timers")
+            canceled["startedEventId"] == "11" and canceled["workflowTaskCompletedEventId"] == str(len(events)-2), "timers")
     payload, = events[-1]["workflowExecutionCompletedEventAttributes"]["result"]["payloads"]
     require(json.loads(base64.b64decode(payload["data"], validate=True)) == "StartToClose/fired/canceled", "result")
 
@@ -109,14 +125,17 @@ for arm in ("gggg", "grgg" if live else "rrrr"):
     check(events)
     if live:
         check_handoff(peers, read("after.json"), arm, run, events, read)
-    require(f"{arm} SQL run={run} events=18 current=1 visibility=1 stale=rejected" in
+    require(f"{arm} SQL run={run} events={len(events)} current=1 visibility=1 stale=rejected" in
             (root / f"sql-{arm}.txt").read_text().splitlines(), "SQL")
-    for i, attr, key, value, reason in [
+    controls = [
         (6, "activityTaskTimedOutEventAttributes", "startedEventId", "5", "timeout"),
         (12, "timerFiredEventAttributes", "startedEventId", "11", "timers"),
-        (16, "timerCanceledEventAttributes", "startedEventId", "12", "timers"),
-        (17, None, "eventId", "19", "sequence"),
-    ]:
+        (-2, "timerCanceledEventAttributes", "startedEventId", "12", "timers"),
+        (-1, None, "eventId", "99", "sequence"),
+    ]
+    if expiry and len(events) == 20:
+        controls.append((14, "workflowTaskTimedOutEventAttributes", "scheduledEventId", "16", "sticky fallback"))
+    for i, attr, key, value, reason in controls:
         bad = copy.deepcopy(events)
         (bad[i][attr] if attr else bad[i])[key] = value
         try:
@@ -125,4 +144,4 @@ for arm in ("gggg", "grgg" if live else "rrrr"):
             require(str(exc) == reason, "wrong control")
         else:
             raise ValueError("accepted corrupt " + reason)
-    print(arm, run, receipt["result"], "events=18 controls=4 SQL=verified")
+    print(arm, run, receipt["result"], f"events={len(events)} controls={len(controls)} SQL=verified")

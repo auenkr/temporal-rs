@@ -96,7 +96,7 @@ func timerProbe(ctx context.Context, c client.Client, dir string) error {
 			return err
 		}
 		var proof struct{ Checked int64 }
-		if json.Unmarshal(raw, &proof) != nil || proof.Checked <= 0 || len(h.Events) != 18 ||
+		if json.Unmarshal(raw, &proof) != nil || proof.Checked <= 0 || (len(h.Events) != 18 && len(h.Events) != 20) ||
 			h.Events[12].GetTimerFiredEventAttributes() == nil || h.Events[12].EventTime.AsTime().UnixNano() <= proof.Checked {
 			return fmt.Errorf("missing post-outage timer fire")
 		}
