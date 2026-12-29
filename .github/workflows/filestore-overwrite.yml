@@ -34,6 +34,9 @@ jobs:
       - name: Resume visibility cursors saved during Go removal
         shell: bash
         run: python3 evals/filestore-overwrite/cursor.py "$(cat /tmp/probe-path)" | tee -a comparison.log
+      - name: Resume older history after latest version returns
+        shell: bash
+        run: python3 evals/filestore-overwrite/version.py "$(cat /tmp/probe-path)" | tee -a comparison.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

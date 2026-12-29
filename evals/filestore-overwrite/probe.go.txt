@@ -98,3 +98,47 @@ func TestCursorProbe(t *testing.T) {
 	require.NoError(t, os.WriteFile(os.Getenv("IDS"), data, 0600))
 	require.NoError(t, os.WriteFile(os.Getenv("OUTPUT"), page.NextPageToken, 0600))
 }
+
+func TestVersionProbe(t *testing.T) {
+	root := os.Getenv("ROOT")
+	if os.Getenv("PHASE") == "seed" {
+		for _, v := range []int64{9, 10} {
+			var batches []*historypb.History
+			for id := int64(1); id <= 3; id++ {
+				batches = append(batches, &historypb.History{Events: []*historypb.HistoryEvent{
+					{EventId: id, Version: v, EventType: enumspb.EVENT_TYPE_MARKER_RECORDED},
+				}})
+			}
+			data, err := encodeHistories(batches)
+			require.NoError(t, err)
+			name := constructHistoryFilename("ns", "workflow/雪", "run", v)
+			require.NoError(t, writeFile(filepath.Join(root, name), data, 0600))
+		}
+		return
+	}
+	uri, err := archiver.NewURI("file://" + root)
+	require.NoError(t, err)
+	token, err := os.ReadFile(os.Getenv("INPUT"))
+	require.NoError(t, err)
+	req := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "run", PageSize: 1}
+	if len(token) > 0 {
+		req.NextPageToken = token
+	}
+	if os.Getenv("PIN") == "yes" {
+		v := int64(10)
+		req.CloseFailoverVersion = &v
+	}
+	page, err := (&historyArchiver{}).Get(t.Context(), uri, req)
+	if os.Getenv("MISS") == "yes" {
+		require.Error(t, err)
+		require.Equal(t, codes.NotFound, serviceerror.ToStatus(err).Code())
+		require.NoError(t, os.WriteFile(os.Getenv("RESULT"), []byte("missing"), 0600))
+		return
+	}
+	require.NoError(t, err)
+	require.Len(t, page.HistoryBatches, 1)
+	require.Len(t, page.HistoryBatches[0].Events, 1)
+	event := page.HistoryBatches[0].Events[0]
+	require.NoError(t, os.WriteFile(os.Getenv("RESULT"), []byte(fmt.Sprintf("%d/%d", event.Version, event.EventId)), 0600))
+	require.NoError(t, os.WriteFile(os.Getenv("OUTPUT"), page.NextPageToken, 0600))
+}

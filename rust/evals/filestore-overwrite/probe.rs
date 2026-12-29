@@ -68,3 +68,28 @@ fn cursor() {
     fs::write(env::var_os("IDS").unwrap(), serde_json::to_vec(&ids).unwrap()).unwrap();
     fs::write(env::var_os("OUTPUT").unwrap(), page.next_page_token).unwrap();
 }
+
+#[test]
+fn version() {
+    use std::fs;
+    let token = fs::read(env::var_os("INPUT").unwrap()).unwrap();
+    let req = HistoryRequest {
+        namespace_id: "ns", workflow_id: "workflow/雪", run_id: "run",
+        close_failover_version: (env::var("PIN").unwrap() == "yes").then_some(10),
+        next_page_token: (!token.is_empty()).then_some(token.as_slice()), page_size: 1,
+    };
+    let root = PathBuf::from(env::var_os("ROOT").unwrap());
+    let result = read_history_page(&root, &req);
+    let path = env::var_os("RESULT").unwrap();
+    if env::var("MISS").unwrap() == "yes" {
+        assert!(matches!(result.err().unwrap().kind(), ErrorKind::NotFound(_)));
+        fs::write(path, "missing").unwrap();
+        return;
+    }
+    let page = result.unwrap();
+    assert_eq!(page.batches.len(), 1);
+    assert_eq!(page.batches[0].events.len(), 1);
+    let event = &page.batches[0].events[0];
+    fs::write(path, format!("{}/{}", event.version, event.event_id)).unwrap();
+    fs::write(env::var_os("OUTPUT").unwrap(), page.next_page_token.unwrap_or_default()).unwrap();
+}
