@@ -209,6 +209,16 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return fmt.Errorf("expected one committed mutation for phase %d: %v", phase, err)
 			}
 		}
+		if phase == 1 && os.Getenv("REAPPLY_PUBLIC_RESET") == "true" {
+			if mode != "sender" || active.address != "127.0.0.1:7233" {
+				return fmt.Errorf("public reset requires isolated Rust and Go peers")
+			}
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := publicResetRetry(ctx, active, db, name, target); err != nil {
+					return fmt.Errorf("public reset to %s: %w", target, err)
+				}
+			}
+		}
 		if phase == 1 && os.Getenv("REAPPLY_SDK_SWAP") == "true" {
 			if mode != "sender" || active.address != "127.0.0.1:7233" {
 				return fmt.Errorf("SDK swap requires isolated Rust and Go peers")
