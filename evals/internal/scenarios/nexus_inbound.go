@@ -30,8 +30,8 @@ type inboundOperation struct {
 	snapshot nexusSyncRow
 }
 
-func NexusInbound(owner string) Scenario {
-	return Scenario{Name: "nexus_inbound", Once: true, Run: func(ctx context.Context, env *Env) error {
+func NexusInbound(owner, scenario string) Scenario {
+	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
 			return fmt.Errorf("requires disposable History databases")
 		}
@@ -40,7 +40,7 @@ func NexusInbound(owner string) Scenario {
 			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
 		}
 		for _, pair := range pairs {
-			if err := inboundRound(ctx, env, pair[0], pair[1]); err != nil {
+			if err := inboundRound(ctx, env, pair[0], pair[1], scenario == "nexus_tls_successor"); err != nil {
 				return fmt.Errorf("inbound %s->%s: %w", pair[0], pair[1], err)
 			}
 		}
@@ -48,7 +48,7 @@ func NexusInbound(owner string) Scenario {
 	}}
 }
 
-func inboundRound(ctx context.Context, env *Env, from, to string) error {
+func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS bool) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -59,29 +59,47 @@ func inboundRound(ctx context.Context, env *Env, from, to string) error {
 		return err
 	}
 	callback := inboundFrontend + "/namespaces/" + env.Namespace + "/nexus/callback"
-	cases := []*inboundOperation{
-		{wire: "succeeded", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED},
-		{wire: "failed", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_FAILED},
-		{wire: "canceled", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED},
+	var cases []*inboundOperation
+	defer func() {
+		for _, op := range cases {
+			op.receiver.server.Close()
+		}
+	}()
+	capture := func() error {
+		for _, op := range []*inboundOperation{
+			{wire: "succeeded", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED},
+			{wire: "failed", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_FAILED},
+			{wire: "canceled", state: enums.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED},
+		} {
+			op.receiver, err = startNexusLoopback(ctx, env, callback, op.wire == "canceled")
+			if err != nil {
+				return err
+			}
+			cases = append(cases, op)
+			op.want, err = standaloneCapture(ctx, env, op.state, &op.token, nil, true, op.receiver.id, op.receiver.tokens)
+			if err != nil {
+				return fmt.Errorf("%s capture: %w", op.wire, err)
+			}
+			op.key.ns, op.key.id, op.key.run, err = commonnexus.CompletionTarget(op.want.Completion)
+			if err != nil || op.key.ns != ns.GetNamespaceInfo().GetId() || op.key.id != op.receiver.id || op.key.run == "" {
+				return fmt.Errorf("%s callback target mismatch: %v", op.wire, err)
+			}
+			op.snapshot, err = op.key.read(ctx)
+			if err != nil || op.snapshot.Version != 3 || op.snapshot.transition.TransitionCount != 2 {
+				return fmt.Errorf("%s start SQL: %v", op.wire, err)
+			}
+		}
+		if successorTLS {
+			for _, role := range []string{"wrong", "foreign"} {
+				if err := rejectedNexusTLS(ctx, env, role); err != nil {
+					return fmt.Errorf("%s TLS rejection: %w", role, err)
+				}
+			}
+		}
+		return nil
 	}
-	for _, op := range cases {
-		op.receiver, err = startNexusLoopback(ctx, env, callback, op.wire == "canceled")
-		if err != nil {
-			return err
-		}
-		defer op.receiver.server.Close()
-		op.want, err = standaloneCapture(ctx, env, op.state, &op.token, nil, true, op.receiver.id, op.receiver.tokens)
-		if err != nil {
-			return fmt.Errorf("%s capture: %w", op.wire, err)
-		}
-		op.key.ns, op.key.id, op.key.run, err = commonnexus.CompletionTarget(op.want.Completion)
-		if err != nil || op.key.ns != ns.GetNamespaceInfo().GetId() || op.key.id != op.receiver.id || op.key.run == "" {
-			return fmt.Errorf("%s callback target mismatch: %v", op.wire, err)
-		}
-		op.snapshot, err = op.key.read(ctx)
-		if err != nil || op.snapshot.Version != 3 || op.snapshot.transition.TransitionCount != 2 {
-			return fmt.Errorf("%s start SQL: %v", op.wire, err)
-		}
+	if err := capture(); err != nil {
+		return fmt.Errorf("original: %w", err)
 	}
 	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
@@ -91,6 +109,19 @@ func inboundRound(ctx context.Context, env *Env, from, to string) error {
 		return fmt.Errorf("expected History replacement with stable Frontend")
 	}
 	fmt.Printf("Inbound History %s->%s pid=%d->%d frontend=%d\n", from, to, original["history"], next["history"], next["frontend"])
+	if successorTLS {
+		for _, op := range cases {
+			if err := op.unchanged(ctx); err != nil {
+				return err
+			}
+		}
+		if err := cases[2].cancelInherited(ctx, env); err != nil {
+			return fmt.Errorf("inherited HTTPS cancellation: %w", err)
+		}
+		if err := capture(); err != nil {
+			return fmt.Errorf("successor: %w", err)
+		}
+	}
 	client := &http.Client{
 		Transport: &http.Transport{}, Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -109,13 +140,16 @@ func inboundRound(ctx context.Context, env *Env, from, to string) error {
 			}
 		}
 	}
+	if live := env.Cluster.PIDs(); live["history"] != next["history"] || live["frontend"] != original["frontend"] {
+		return fmt.Errorf("owner changed during callbacks")
+	}
 	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if env.Cluster.PIDs()["history"] == next["history"] {
 		return fmt.Errorf("missing cold Go reload")
 	}
-	for _, op := range cases {
+	for index, op := range cases {
 		if err := op.verify(ctx, env); err != nil {
 			return fmt.Errorf("%s cold: %w", op.wire, err)
 		}
@@ -124,9 +158,25 @@ func inboundRound(ctx context.Context, env *Env, from, to string) error {
 		}
 		op.receiver.mu.Lock()
 		once := len(op.receiver.hits) == 1 && op.receiver.hits[externalPath+"capture"] == 1 && op.receiver.invalid == ""
+		if successorTLS {
+			if index == 2 {
+				once = len(op.receiver.hits) == 2 && op.receiver.hits[externalPath+"capture"] == 1 &&
+					op.receiver.hits[externalPath+"capture/cancel"] == 1 && op.receiver.tlsCalls == 2 && op.receiver.invalid == ""
+			} else {
+				once = once && op.receiver.tlsCalls == 1
+			}
+		}
 		op.receiver.mu.Unlock()
 		if !once {
 			return fmt.Errorf("%s unexpected outbound requests", op.wire)
+		}
+		if successorTLS {
+			phase := "original"
+			if index >= 3 {
+				phase = "successor"
+			}
+			fmt.Printf("Nexus HTTPS %s->%s %s %s callback=200 rejected=4 db=%d transition=%d cold=equal\n", from, to, phase, op.wire, op.snapshot.Version, op.snapshot.transition.TransitionCount)
+			continue
 		}
 		fmt.Printf("Nexus inbound %s->%s %s wrong=400 malformed=400 accepted=200 duplicate=400 alternate=400 db=3->4 transition=2->3 cold=equal\n", from, to, op.wire)
 	}
@@ -174,8 +224,9 @@ func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) er
 			return fmt.Errorf("%s HTTP %d want %d: %v", step.name, resp.StatusCode, step.code, err)
 		}
 		if step.code == 200 {
+			before := op.snapshot
 			op.snapshot, err = op.key.read(ctx)
-			if err != nil || op.snapshot.Version != 4 || op.snapshot.transition.TransitionCount != 3 {
+			if err != nil || op.snapshot.Version != before.Version+1 || op.snapshot.transition.TransitionCount != before.transition.TransitionCount+1 {
 				return fmt.Errorf("completion SQL: %v", err)
 			}
 		} else if err := op.unchanged(ctx); err != nil {
@@ -195,5 +246,31 @@ func (op *inboundOperation) verify(ctx context.Context, env *Env) error {
 			return fmt.Errorf("terminal outcome mismatch explicit=%t status=%v: %v", run != "", desc.GetInfo().GetStatus(), err)
 		}
 	}
+	return nil
+}
+
+// The start and token belong to the old owner. The cancellation request is
+// submitted only after the new History process has passed the executable check.
+func (op *inboundOperation) cancelInherited(ctx context.Context, env *Env) error {
+	if op.wire != "canceled" || op.receiver.endpointID == "" {
+		return fmt.Errorf("expected the original cancellation case")
+	}
+	_, err := env.Client.WorkflowService().RequestCancelNexusOperationExecution(ctx, &wf.RequestCancelNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: op.key.id, RunId: op.key.run, RequestId: "cancel-control", Reason: cancelReason,
+	})
+	if err != nil {
+		return err
+	}
+	if err := op.receiver.waitCancel(ctx); err != nil {
+		return err
+	}
+	if err := persistedCancellation(ctx, op.key.ns, op.key.id, op.key.run, op.receiver.endpointID); err != nil {
+		return err
+	}
+	op.snapshot, err = op.key.read(ctx)
+	if err != nil || op.snapshot.Version != 5 || op.snapshot.transition.TransitionCount != 4 {
+		return fmt.Errorf("unexpected cancellation acknowledgment SQL: %v", err)
+	}
+	fmt.Println("Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4")
 	return nil
 }

@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      rust_inbound_frontend:
+        type: boolean
+        default: false
       rust_matching_origin:
         type: boolean
         default: false
@@ -69,7 +72,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      FRONTEND_IMPL: go
+      FRONTEND_IMPL: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.rust_inbound_frontend && 'rust' || 'go' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
       DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp') && 'config/history-eager.yaml' || (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
@@ -85,8 +88,28 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Send callbacks through the disposable Go Frontend
-        if: inputs.scenario == 'nexus_inbound'
+      - name: Set distinct outbound Nexus budgets on disposable namespaces
+        if: inputs.scenario == 'nexus_deadlines'
+        run: |
+          test "$DYNAMIC_CONFIG" = config/matrix.yaml
+          cat >> evals/config/matrix.yaml <<'EOF'
+
+          nexusoperation.callback.endpoint.template:
+            - value: "http://127.0.0.1:7243/namespaces/{{.NamespaceName}}/nexus/callback"
+          system.forceNexusEndpointRefreshOnRead:
+            - value: true
+          nexusoperation.request.stateAccessBuffer:
+            - value: 10s
+              constraints:
+                namespace: evals-deadline-short
+            - value: 7s
+          nexusoperation.retryPolicy:
+            - value:
+                InitialInterval: 30s
+                MaxInterval: 30s
+          EOF
+      - name: Send callbacks through the disposable Frontend
+        if: inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor'
         run: |
           test "$DYNAMIC_CONFIG" = config/matrix.yaml
           cat >> evals/config/matrix.yaml <<'EOF'
@@ -96,8 +119,35 @@ jobs:
           system.forceNexusEndpointRefreshOnRead:
             - value: true
           EOF
+      - name: Issue test-only loopback certificates for outbound History
+        if: inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor'
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/nexus-history-tls"
+          cd "$RUNNER_TEMP/nexus-history-tls"
+          for ca in local other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Fixture-$ca" \
+              -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+              -keyout "$ca.key" -out "$ca.pem"
+          done
+          for role in trusted wrong foreign; do
+            ca=local
+            ip=127.0.0.1
+            if [[ $role == wrong ]]; then ip=127.0.0.2; fi
+            if [[ $role == foreign ]]; then ca=other; fi
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=Fixture-$role" -keyout "$role.key" -out "$role.csr"
+            printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$ip" > extensions
+            openssl x509 -req -days 1 -in "$role.csr" -CA "$ca.pem" -CAkey "$ca.key" -CAcreateserial -extfile extensions -out "$role.pem"
+            openssl verify -purpose sslserver -verify_ip "$ip" -CAfile "$ca.pem" "$role.pem"
+          done
+          cat /etc/ssl/certs/ca-certificates.crt local.pem > roots.pem
+          for role in wrong foreign; do
+            if openssl verify -purpose sslserver -verify_ip 127.0.0.1 -CAfile roots.pem "$role.pem"; then exit 1; fi
+          done
+          rm local.key other.key
       - name: Set the external callback template on this disposable runner
-        if: inputs.scenario == 'nexus_external'
+        if: inputs.scenario == 'nexus_external' || inputs.scenario == 'nexus_external_tls'
         run: |
           test "$DYNAMIC_CONFIG" = config/matrix.yaml
           cat >> evals/config/matrix.yaml <<'EOF'
@@ -315,7 +365,7 @@ jobs:
               .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
               (.services | keys) == ["frontend","history","matching","worker"] and
               ([.services[].pid] | unique | length) == 4 and
-              (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL else "go" end) as $impl |
+              (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL elif .key == "frontend" then env.FRONTEND_IMPL else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done
@@ -341,6 +391,45 @@ jobs:
                 done ;;
             esac
           done
+      - name: Require matching Nexus deadline outcomes and persisted transitions
+        if: inputs.scenario == 'nexus_deadlines'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for side in go rust; do
+            for name in buffer operation short-task both-short stall; do
+              test "$(grep -Fxc "Nexus deadline $name verified" results/$side.trace)" = 1
+            done
+            sed -nE 's/^Nexus budgets ([a-z-]+) requests=.* (version=[0-9]+ transition=[0-9]+)$/\1 \2/p' results/$side.trace > results/$side.deadline
+            test "$(wc -l < results/$side.deadline)" = 5
+          done
+          diff -u results/go.deadline results/rust.deadline
+          cd rust
+          cargo test --locked -p temporal-server --lib chasm_deadline_precedence | tee ../results/precedence.trace
+          grep -F 'chasm_deadline_precedence ... ok' ../results/precedence.trace
+      - name: Verify successor HTTPS, certificate controls and HTTP completion
+        if: inputs.scenario == 'nexus_tls_successor'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for side in go rust; do
+            pairs=1
+            if [[ $side == rust ]]; then pairs=3; fi
+            trace=results/$side.trace
+            for role in wrong foreign; do
+              test "$(grep -Ec "^Nexus TLS control $role hellos=[1-9][0-9]* requests=0 backoff=1$" "$trace")" = "$((2*pairs))"
+            done
+            test "$(grep -Fxc 'Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4' "$trace")" = "$pairs"
+          done
+          for pair in go:go rust:go rust:rust go:rust; do
+            trace=results/rust.trace
+            if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            for phase in original successor; do
+              for state in succeeded failed canceled; do
+                expected='db=4 transition=3'
+                if [[ $phase == original && $state == canceled ]]; then expected='db=6 transition=5'; fi
+                test "$(grep -Fxc "Nexus HTTPS ${pair%:*}->${pair#*:} $phase $state callback=200 rejected=4 $expected cold=equal" "$trace")" = 1
+              done
+            done
+          done
       - name: Verify inbound Nexus callbacks across History replacement
         if: inputs.scenario == 'nexus_inbound'
         run: |
@@ -353,13 +442,16 @@ jobs:
             done
           done
       - name: Verify standalone Nexus Describe across History replacement
-        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external'
+        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external' || inputs.scenario == 'nexus_external_tls'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           for pair in go:go rust:go rust:rust go:rust; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
-            if [[ $EVALS_SCENARIO == nexus_external ]]; then
+            if [[ $EVALS_SCENARIO == nexus_external_tls ]]; then
+              test "$(grep -Fxc "Nexus TLS ${pair%:*}->${pair#*:} trusted=4 wrong=blocked foreign=blocked" "$trace")" = 1
+            fi
+            if [[ $EVALS_SCENARIO == nexus_external || $EVALS_SCENARIO == nexus_external_tls ]]; then
               test "$(grep -Fxc "Nexus external ${pair%:*}->${pair#*:} async=1 cancel=1 sync=1 redirect=1 followed=0 replay=0" "$trace")" = 1
             fi
             if [[ $EVALS_SCENARIO == nexus_cross_namespace ]]; then
@@ -375,6 +467,9 @@ jobs:
               test "$(grep -c "^Nexus Describe wake matched explicit=$flag " results/$side.trace)" = "$((2*pairs))"
             done
           done
+      - name: Remove disposable History TLS materials
+        if: always() && (inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor')
+        run: rm -rf "${RUNNER_TEMP:?}/nexus-history-tls"
       - name: Compare standalone Nexus terminate replay and deletion
         if: inputs.scenario == 'nexus_operation_close'
         run: |

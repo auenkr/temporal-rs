@@ -43,7 +43,7 @@ func NexusCancelSwap(owner, scenario string) Scenario {
 			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
 		}
 		for _, pair := range pairs {
-			if err := cancelSwapRound(ctx, env, target, pair[0], pair[1], scenario == "nexus_external"); err != nil {
+			if err := cancelSwapRound(ctx, env, target, pair[0], pair[1], scenario == "nexus_external" || scenario == "nexus_external_tls"); err != nil {
 				return fmt.Errorf("cancel swap %s->%s: %w", pair[0], pair[1], err)
 			}
 		}
@@ -104,6 +104,13 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string, ext
 		return fmt.Errorf("endpoint lookup: %v", err)
 	}
 	if fixture != nil {
+		if os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" {
+			for _, role := range []string{"wrong", "foreign"} {
+				if err := rejectedNexusTLS(ctx, env, role); err != nil {
+					return fmt.Errorf("%s certificate: %w", role, err)
+				}
+			}
+		}
 		if err := fixture.controls(ctx, env); err != nil {
 			return err
 		}

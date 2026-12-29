@@ -1,0 +1,44 @@
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus HTTPS go->go original succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->go original failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->go original canceled callback=200 rejected=4 db=6 transition=5 cold=equal
+Nexus HTTPS go->go successor succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->go successor failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->go successor canceled callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus HTTPS rust->go original succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->go original failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->go original canceled callback=200 rejected=4 db=6 transition=5 cold=equal
+Nexus HTTPS rust->go successor succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->go successor failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->go successor canceled callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus HTTPS rust->rust original succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->rust original failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->rust original canceled callback=200 rejected=4 db=6 transition=5 cold=equal
+Nexus HTTPS rust->rust successor succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->rust successor failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS rust->rust successor canceled callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus successor HTTPS inherited cancel attempts=1 db=3->5 transition=2->4
+Nexus TLS control wrong hellos=1 requests=0 backoff=1
+Nexus TLS control foreign hellos=1 requests=0 backoff=1
+Nexus HTTPS go->rust original succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->rust original failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->rust original canceled callback=200 rejected=4 db=6 transition=5 cold=equal
+Nexus HTTPS go->rust successor succeeded callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->rust successor failed callback=200 rejected=4 db=4 transition=3 cold=equal
+Nexus HTTPS go->rust successor canceled callback=200 rejected=4 db=4 transition=3 cold=equal

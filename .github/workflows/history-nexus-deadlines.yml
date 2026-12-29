@@ -1,0 +1,10 @@
+name: Standalone Nexus History deadline parity
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_deadlines

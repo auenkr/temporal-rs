@@ -8,10 +8,11 @@ use temporal_history::error::Error;
 use temporal_history::queues::TaskError;
 use temporal_history::time::Duration;
 use temporal_nexus::client::{
-    CallError, StartFailure, WireError, add_operation_timeout, cancel_timeout, start_timeout,
+    CallError, StartFailure, WireError, add_operation_timeout,
 };
 use temporal_nexus::failure::NexusFailure;
 use temporal_persistence::{PersistenceError, manager::NexusEndpointManager, time};
+use temporal_proto::temporal::api::enums::v1::TimeoutType;
 use temporal_proto::temporal::api::failure::v1::{
     Failure, TimeoutFailureInfo, failure::FailureInfo,
 };
@@ -55,7 +56,7 @@ fn failed_start(error: CallError) -> Result<InvocationResult, TaskError> {
         StartFailure::Rejected(cause) => InvocationResult::Failed(cause),
         StartFailure::Retry(cause) => InvocationResult::AttemptFailed(cause),
         StartFailure::TimedOut(kind) => InvocationResult::TimedOut(Failure {
-            message: "operation timed out before start could be delivered".into(),
+            message: "operation timed out".into(),
             failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                 timeout_type: kind as i32,
                 ..Default::default()
@@ -81,6 +82,39 @@ fn links(
         .collect()
 }
 
+// CHASM distinguishes a terminal operation timeout from a short task budget.
+// Keep the legacy HSM helpers independent of this decision.
+fn request_budget(
+    task_left: Duration,
+    minimum: Duration,
+    starting: bool,
+    schedule_to_start: Option<Duration>,
+    start_to_close: Option<Duration>,
+    schedule_to_close: Option<Duration>,
+) -> Result<Duration, CallError> {
+    let close = schedule_to_close.map(|d| (d, TimeoutType::ScheduleToClose));
+    let operation = if starting {
+        schedule_to_start
+            .map(|d| (d, TimeoutType::ScheduleToStart))
+            .or(close)
+    } else {
+        start_to_close
+            .map(|d| (d, TimeoutType::StartToClose))
+            .into_iter()
+            .chain(close)
+            .min_by_key(|(d, _)| *d)
+    };
+    if let Some((left, kind)) = operation
+        && left < minimum
+    {
+        return Err(CallError::TooLate(kind));
+    }
+    if task_left < minimum || task_left <= Duration::ZERO {
+        return Err(CallError::TimedOut("request timed out".into()));
+    }
+    Ok(operation.map_or(task_left, |(left, _)| task_left.min(left)))
+}
+
 #[allow(deprecated)]
 pub(super) async fn dispatch(
     matching: &dyn MatchingClient,
@@ -90,10 +124,23 @@ pub(super) async fn dispatch(
     shard: &dyn temporal_history::shard::ShardContext,
     authorizer: &dyn Authorizer,
     http: &reqwest::Client,
+    started: tokio::time::Instant,
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
     let starting = matches!(delivery.variant, request::Variant::StartOperation(_));
     let failed = |error| {
+        if matches!(error, CallError::TimedOut(_)) {
+            let failure = Failure {
+                message: "request timed out".into(),
+                failure_info: Some(FailureInfo::ServerFailureInfo(Default::default())),
+                ..Default::default()
+            };
+            return Ok(if starting {
+                Outcome::Start(InvocationResult::AttemptFailed(failure))
+            } else {
+                Outcome::Cancel(CancelResult::AttemptFailed(failure))
+            });
+        }
         if starting {
             failed_start(error).map(Outcome::Start)
         } else {
@@ -115,36 +162,38 @@ pub(super) async fn dispatch(
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)
         .value(source.name());
-    let limit = Duration::from_secs(10);
-    let timeout = if starting {
+    let buffer = nexus_operation::STATE_ACCESS_BUFFER
+        .get(config)
+        .value(source.name());
+    let task_left = Duration::from_secs(11)
+        - Duration::from(started.elapsed())
+        - buffer.max(Duration::ZERO);
+    if starting {
         add_operation_timeout(
             &mut delivery.header,
             delivery.start_to_close,
             delivery.schedule_to_close,
         );
-        start_timeout(
-            limit,
-            minimum,
-            delivery.schedule_to_start,
-            delivery.schedule_to_close,
-        )
-    } else {
-        cancel_timeout(
-            limit,
-            minimum,
-            delivery.start_to_close,
-            delivery.schedule_to_close,
-        )
-    };
-    let timeout = match timeout {
+    }
+    let timeout = match request_budget(
+        task_left,
+        minimum,
+        starting,
+        delivery.schedule_to_start,
+        delivery.start_to_close,
+        delivery.schedule_to_close,
+    ) {
         Ok(timeout) => timeout,
         Err(error) => return failed(error),
     };
     let worker = match target {
         Some(Variant::External(external)) => {
-            return match external_request(http, config, source, &external.url, delivery, timeout)
-                .await?
-            {
+            let call = external_request(http, config, source, &external.url, delivery, timeout);
+            let response = match tokio::time::timeout(timeout.to_std(), call).await {
+                Ok(response) => response?,
+                Err(_) => Err(CallError::TimedOut("request timed out".into())),
+            };
+            return match response {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => failed(error),
             };
@@ -153,7 +202,7 @@ pub(super) async fn dispatch(
             if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty() => worker,
         _ => return failed(CallError::endpoint_not_registered()),
     };
-    let timeout = timeout.to_std();
+    let deadline = tokio::time::Instant::now() + timeout.to_std();
     let services = shard.services();
     let target = services.namespaces.by_id(&worker.namespace_id).await?;
     if target.state() != temporal_proto::temporal::api::enums::v1::NamespaceState::Registered
@@ -193,6 +242,10 @@ pub(super) async fn dispatch(
             Ok(Decision::Deny(_)) => return failed(CallError::dispatch_denied()),
             Err(_) => return Err(TaskError::Retry),
         }
+    }
+    let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if timeout.is_zero() {
+        return failed(CallError::TimedOut("request timed out".into()));
     }
     request.set_timeout(timeout);
     let answer = match tokio::time::timeout(timeout, matching.dispatch_nexus_task(request)).await {
@@ -388,4 +441,44 @@ async fn send_external(
             links: to_links(&links),
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chasm_deadline_precedence() {
+        let min = Duration::from_millis(1500);
+        let short = Duration::from_secs(1);
+        let long = Duration::from_secs(20);
+        let budget = |task, starting, schedule, start, close| {
+            request_budget(task, min, starting, schedule, start, close)
+        };
+        assert!(matches!(
+            budget(short, true, None, None, Some(long)),
+            Err(CallError::TimedOut(_))
+        ));
+        assert!(matches!(
+            budget(short, false, None, Some(long), None),
+            Err(CallError::TimedOut(_))
+        ));
+        assert!(matches!(
+            budget(short, true, Some(short), None, Some(long)),
+            Err(CallError::TooLate(TimeoutType::ScheduleToStart))
+        ));
+        assert!(matches!(
+            budget(long, false, None, Some(short), Some(long)),
+            Err(CallError::TooLate(TimeoutType::StartToClose))
+        ));
+        assert!(matches!(
+            budget(long, false, None, Some(long), Some(short)),
+            Err(CallError::TooLate(TimeoutType::ScheduleToClose))
+        ));
+        assert!(matches!(
+            budget(long, false, None, Some(short), Some(short)),
+            Err(CallError::TooLate(TimeoutType::StartToClose))
+        ));
+        assert_eq!(budget(min, true, None, Some(short), None).unwrap(), min);
+    }
 }

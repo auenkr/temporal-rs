@@ -152,6 +152,16 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if service == "history" && (os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" || os.Getenv("EVALS_SCENARIO") == "nexus_tls_successor") {
+		dir := os.Getenv("RUNNER_TEMP")
+		db := os.Getenv("DBNAME")
+		if os.Getenv("GITHUB_ACTIONS") != "true" || !filepath.IsAbs(dir) || os.Getenv("SQL_HOST") != "127.0.0.1" ||
+			(db != "temporal_baseline" && db != "temporal_rust_history") {
+			return fmt.Errorf("Nexus TLS requires disposable Actions storage")
+		}
+		roots := filepath.Join(dir, "nexus-history-tls", "roots.pem")
+		cmd.Env = append(append([]string{}, cmd.Env...), "SSL_CERT_FILE="+roots)
+	}
 	if scenario := os.Getenv("EVALS_SCENARIO"); service == "matching" && os.Getenv("GITHUB_ACTIONS") == "true" && (scenario == "history_standalone_unsent_swap" || scenario == "history_standalone_lost_ack" || scenario == "history_standalone_lost_ack_partitions" || scenario == "history_standalone_lost_ack_cancel") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "UNSENT_GATE="+os.Getenv("UNSENT_GATE"))
 	}
