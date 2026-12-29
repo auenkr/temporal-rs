@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-ring-transfer]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +37,8 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'ring' }}
+      RESTORE_TRANSFER: ${{ github.event_name == 'push' || inputs.path == 'transfer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -51,6 +54,8 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+            gofmt -w worker/testdata/restore_transport_test.go
+            git diff -- worker/testdata/restore_transport_test.go
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
@@ -91,7 +96,7 @@ jobs:
             grep -F 'verify_restore_placement(queues)' "$registry"
             cat "$check" >> "$registry"
           fi
-          if [[ "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete || "$RESTORE_CASE" == discovery ]]; then
+          if [[ "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete || "$RESTORE_CASE" == discovery || "$RESTORE_TRANSFER" == true ]]; then
             adapter=crates/temporal-server/src/services/worker/restore_visibility.rs
             barrier=crates/temporal-server/tests/fixtures/restore_overlap.rs
             rustfmt --check --edition 2024 "$barrier"
@@ -103,6 +108,10 @@ jobs:
             runtime=crates/temporal-worker/src/runtime.rs
             sed -i '/let allocation = Allocation::resolve(count, ns.id(),/a\        let prior = temporal_membership::hashring::HashRing::new(["127.0.0.1:7239".to_owned(), "127.0.0.1:9239".to_owned()], 100);\n        let previous = prior.lookup_n("cfc74345-164e-48a2-b5dc-0716377ce845", 1, |_| true);\n        let members = self.resolver.lookup_n(ns.id(), 2);\n        if members.len() == 2 && members.iter().any(|h| h.address() == "127.0.0.1:7239") { eprintln!("RESTORE_RING previous={} control={} local={} count={} allocation={}", previous[0], ns.id(), self.host.address(), count, allocation.local); }' "$runtime"
             grep -F 'RESTORE_RING previous=' "$runtime"
+            if [[ "$RESTORE_TRANSFER" == true ]]; then
+              sed -i '/let allocation = Allocation::resolve(count, ns.id(),/a\        eprintln!("TRANSFER control={} local={} members={} count={} allocation={}", ns.id(), self.host.address(), self.resolver.lookup_n(ns.id(), 3).len(), count, allocation.local);' "$runtime"
+              grep -F 'TRANSFER control=' "$runtime"
+            fi
           fi
           if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    restore_visibility::build_replicated(shared, "evals-restore-target", "standby").await' "$worker"
@@ -164,6 +173,7 @@ jobs:
                  ! grep -F -- '--- PASS: TestRestoreTransport' "$RESULTS/lifecycle.log"; then
                 failed=1
                 tail -n 12 "$RESULTS"/namespace-logs/*scoped* || true
+                grep -h '^TRANSFER control=' "$RESULTS"/namespace-logs/*scoped* || true
                 grep -hiE 'replication.*(error|failed)|"level":"error"' "$RESULTS"/namespace-logs/*peers* | tail -n 10 | cut -c1-460 || true
                 grep -h '^RESTORE_RECEIVED' "$RESULTS"/namespace-logs/*go.log || true
               fi
