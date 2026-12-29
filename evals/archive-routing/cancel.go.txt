@@ -1,0 +1,52 @@
+
+func (s *WorkflowHandlerSuite) TestArchiveCallerCancel() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(tests.Namespace).Return(tests.NamespaceID, nil).Times(3)
+	s.mockArchivalMetadata.EXPECT().GetHistoryConfig().Return(archiver.NewEnabledArchivalConfig()).Times(2)
+	probes := make(chan string, 2)
+	live := make(chan string, 3)
+	s.mockHistoryClient.EXPECT().GetMutableState(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *historyservice.GetMutableStateRequest, _ ...grpc.CallOption) (*historyservice.GetMutableStateResponse, error) {
+			if err := os.WriteFile(os.Getenv("PROBE_STARTED"), nil, 0600); err != nil { panic(err) }
+			select {
+			case <-ctx.Done():
+				if ctx.Err() != context.Canceled { panic(ctx.Err()) }
+				probes <- "canceled"
+				return nil, ctx.Err()
+			case <-time.After(1200 * time.Millisecond):
+				probes <- "ready"
+				return &historyservice.GetMutableStateResponse{}, nil
+			}
+		}).Times(2)
+	s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *historyservice.GetWorkflowExecutionHistoryRequest, _ ...grpc.CallOption) (*historyservice.GetWorkflowExecutionHistoryResponse, error) {
+			if ctx.Err() != nil {
+				if ctx.Err() != context.Canceled { panic(ctx.Err()) }
+				live <- "canceled"
+				return nil, ctx.Err()
+			}
+			live <- fmt.Sprintf("skip=%t", req.Request.SkipArchival)
+			return &historyservice.GetWorkflowExecutionHistoryResponse{Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+				History: &historypb.History{Events: []*historypb.HistoryEvent{{EventId: 7}}}, NextPageToken: []byte("live-next"),
+			}}, nil
+		}).Times(3)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	s.NoError(err)
+	server := grpc.NewServer()
+	workflowservice.RegisterWorkflowServiceServer(server, wh)
+	defer server.Stop()
+	go server.Serve(listener)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/tmp/cancel-client", listener.Addr().String(), tests.Namespace.String(), "go").CombinedOutput()
+	s.T().Logf("\n%s", output)
+	s.NoError(err)
+	s.Len(probes, 2)
+	s.Len(live, 3)
+	s.Equal("canceled", <-probes)
+	s.Equal("ready", <-probes)
+	s.Equal("skip=true", <-live)
+	s.Equal("canceled", <-live)
+	s.Equal("skip=false", <-live)
+	s.T().Log("PROBES canceled,ready LIVE skip,canceled-context,complete")
+}

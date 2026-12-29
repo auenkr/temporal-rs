@@ -1,0 +1,57 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	common "go.temporal.io/api/common/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+func main() {
+	conn, err := grpc.NewClient("passthrough:///"+os.Args[1], grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	client := wf.NewWorkflowServiceClient(conn)
+	for _, name := range []string{"skip", "cancel", "complete"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if name == "cancel" {
+			if _, err := os.Stat(os.Getenv("PROBE_STARTED")); !os.IsNotExist(err) { panic("stale probe marker") }
+			go func() {
+				for ctx.Err() == nil {
+					if _, err := os.Stat(os.Getenv("PROBE_STARTED")); err == nil {
+						cancel()
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+		start := time.Now()
+		got, err := client.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
+			Namespace: os.Args[2], MaximumPageSize: 10, SkipArchival: name == "skip",
+			Execution: &common.WorkflowExecution{WorkflowId: "workflow-id", RunId: "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"},
+		})
+		fmt.Printf("CALL %s elapsed=%s code=%s context=%v\n", name, time.Since(start), status.Code(err), ctx.Err())
+		if name == "cancel" {
+			if !errors.Is(ctx.Err(), context.Canceled) || status.Code(err) != codes.Canceled || got != nil {
+				panic("caller did not cancel the active probe")
+			}
+			// Observe any work that outlives the full 1200 ms mock delay.
+			time.Sleep(1700 * time.Millisecond)
+		} else if err != nil || ctx.Err() != nil || got.GetArchived() || string(got.GetNextPageToken()) != "live-next" ||
+			len(got.GetHistory().GetEvents()) != 1 || got.History.Events[0].EventId != 7 {
+			panic(fmt.Sprintf("unexpected live result %v %v", got, err))
+		}
+		cancel()
+	}
+}
