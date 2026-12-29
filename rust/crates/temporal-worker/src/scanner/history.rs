@@ -1,6 +1,5 @@
-//! History branch scavenging with retention verification disabled. Server startup is eval-only.
-//! Only explicit missing-state responses permit branch deletion. The separate
-//! retention adapter is not connected to the server or the branch scan.
+//! History branch scavenging. Only missing History state permits branch deletion.
+//! Server startup uses the unverified inventory. Retention requires explicit clients.
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -32,6 +31,8 @@ use temporal_proto::temporal::{
     },
 };
 use temporal_workflow::{ActivityContext, Error, Registry, value};
+
+mod retention;
 
 pub const WORKFLOW_ID: &str = "temporal-sys-history-scanner";
 pub const WORKFLOW_TYPE: &str = "temporal-sys-history-scanner-workflow";

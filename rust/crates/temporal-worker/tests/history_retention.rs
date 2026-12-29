@@ -13,6 +13,9 @@ use temporal_proto::temporal::server::api::{
 use temporal_worker::scanner::history::{apply_retention, retention_proposal};
 use tonic::{Request, Response, Status};
 
+#[path = "history_retention/composition.rs"]
+mod composition;
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<DeleteWorkflowExecutionRequest>>);
 
@@ -59,6 +62,7 @@ async fn history_retention_matches_go() {
     ] {
         let bytes = read(&format!("{name}.state"));
         let response = DescribeMutableStateResponse::decode(bytes.as_slice()).unwrap();
+        composition::compare(name, &response, &dir).await;
         let admin = Recorder::default();
         let mut called = 0;
         let mut lookup = |id: &str| {
