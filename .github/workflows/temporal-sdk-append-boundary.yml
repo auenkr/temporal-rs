@@ -1,7 +1,5 @@
 name: Temporal SDK in-flight append recovery
 on:
-  push:
-    branches: [wip/dec29-sdk-append-boundary]
   workflow_dispatch:
 permissions:
   contents: read
