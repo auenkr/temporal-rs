@@ -1,0 +1,12 @@
+[
+  {"name":"empty","id":"wanted","pages":["empty"]},
+  {"name":"bypass","id":"wanted","bypass":true,"pages":["unavailable"]},
+  {"name":"first-match","id":"wanted","pages":["match","unavailable"]},
+  {"name":"second-match","id":"wanted","pages":["other","match","unavailable"]},
+  {"name":"sparse","id":"wanted","pages":["empty","external","absent","match"]},
+  {"name":"miss","id":"wanted","pages":["other","external","absent","empty"]},
+  {"name":"case","id":"WANTED","pages":["match"]},
+  {"name":"empty-id","id":"","pages":["external"]},
+  {"name":"first-error","id":"wanted","pages":["unavailable"]},
+  {"name":"later-error","id":"wanted","pages":["empty","other","not-found"]}
+]

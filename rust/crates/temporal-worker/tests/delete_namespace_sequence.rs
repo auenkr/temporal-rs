@@ -343,6 +343,9 @@ mod validation_cases;
 #[path = "delete_namespace_sequence/protected.rs"]
 mod protected;
 
+#[path = "delete_namespace_sequence/nexus.rs"]
+mod nexus;
+
 #[path = "delete_namespace_sequence/sql_lookup.rs"]
 mod sql_lookup;
 
