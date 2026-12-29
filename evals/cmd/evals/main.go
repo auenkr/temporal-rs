@@ -484,6 +484,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_inspection" {
 		selected = []scenarios.Scenario{scenarios.HistoryInspection}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_superseded" {
+		selected = []scenarios.Scenario{scenarios.HistorySuperseded}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_reverse" {
 		selected = []scenarios.Scenario{scenarios.HistoryReverse(impl["history"])}
 	}

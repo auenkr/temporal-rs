@@ -1,0 +1,12 @@
+name: PostgreSQL superseded History pages
+on:
+  push:
+    branches: [wip/dec29-live-superseded]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pages:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_superseded
