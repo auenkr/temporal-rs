@@ -47,6 +47,11 @@ func standaloneTarget(ctx context.Context, env, target *Env, state enumspb.Nexus
 		return nil, err
 	}
 	defer w.Stop()
+	return standaloneCapture(ctx, env, state, callback, callbacks, checkStart, id, op.token)
+}
+
+func standaloneCapture(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback, checkStart bool, id string, tokens <-chan string) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+	queue := "standalone-" + id
 	wf := env.Client.WorkflowService()
 	input, err := converter.GetDefaultDataConverter().ToPayload("input")
 	if err != nil {
@@ -85,7 +90,7 @@ func standaloneTarget(ctx context.Context, env, target *Env, state enumspb.Nexus
 	}
 	var raw string
 	select {
-	case raw = <-op.token:
+	case raw = <-tokens:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-time.After(30 * time.Second):

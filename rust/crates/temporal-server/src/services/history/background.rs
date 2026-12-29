@@ -191,6 +191,7 @@ impl Background {
                         namespace.as_ref(),
                         shard.as_ref(),
                         self.authorizer.as_ref(),
+                        &self.callbacks.http,
                         delivery,
                     )
                     .await?;

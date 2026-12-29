@@ -85,6 +85,17 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Set the external callback template on this disposable runner
+        if: inputs.scenario == 'nexus_external'
+        run: |
+          test "$DYNAMIC_CONFIG" = config/matrix.yaml
+          cat >> evals/config/matrix.yaml <<'EOF'
+
+          nexusoperation.callback.endpoint.template:
+            - value: "http://127.0.0.1:7243/callback/{{.NamespaceName}}/{{.NamespaceID}}"
+          system.forceNexusEndpointRefreshOnRead:
+            - value: true
+          EOF
       - name: Refresh the disposable endpoint registry on reads after rename
         if: inputs.scenario == 'nexus_cross_namespace'
         run: |
@@ -238,6 +249,10 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
+      - name: Check Nexus client serialization and response handling
+        if: inputs.scenario == 'nexus_external'
+        working-directory: rust
+        run: cargo test --locked -p temporal-nexus --lib client::tests::
       - name: Exercise public partition 3 pickup and Matching replacement
         if: inputs.partition_three
         working-directory: evals
@@ -315,12 +330,15 @@ jobs:
             esac
           done
       - name: Verify standalone Nexus Describe across History replacement
-        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace'
+        if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           for pair in go:go rust:go rust:rust go:rust; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            if [[ $EVALS_SCENARIO == nexus_external ]]; then
+              test "$(grep -Fxc "Nexus external ${pair%:*}->${pair#*:} async=1 cancel=1 sync=1 redirect=1 followed=0 replay=0" "$trace")" = 1
+            fi
             if [[ $EVALS_SCENARIO == nexus_cross_namespace ]]; then
               test "$(grep -Fxc "Nexus cross ${pair%:*}->${pair#*:} start=target cancel=target name=updated completion=source target_rows=0 control=unchanged" "$trace")" = 1
             fi

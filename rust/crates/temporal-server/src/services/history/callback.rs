@@ -17,7 +17,7 @@ use temporal_nexus::{client, content};
 use crate::startup::Shared;
 
 pub(super) struct Delivery {
-    http: Client,
+    pub(super) http: Client,
     history: Arc<dyn temporal_client::HistoryClient>,
     settings: Arc<Collection>,
 }
