@@ -1,0 +1,50 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	common "go.temporal.io/api/common/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+func main() {
+	conn, err := grpc.NewClient("passthrough:///"+os.Args[1], grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	client := wf.NewWorkflowServiceClient(conn)
+	for _, c := range []struct {
+		name string
+		skip bool
+		ms   int
+	}{{"warmup", true, 5000}, {"short-skip", true, 500}, {"short-probe", false, 500}, {"long-probe", false, 5000}} {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.ms)*time.Millisecond)
+		got, err := client.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
+			Namespace: os.Args[2], MaximumPageSize: 10, SkipArchival: c.skip,
+			Execution: &common.WorkflowExecution{WorkflowId: "workflow-id", RunId: "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"},
+		})
+		expired := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		cancel()
+		fmt.Printf("CALL %s skip=%t budget_ms=%d elapsed=%s code=%s expired=%t\n", c.name, c.skip, c.ms, time.Since(start), status.Code(err), expired)
+		if c.name == "short-probe" && os.Args[3] == "go" {
+			if !expired || status.Code(err) != codes.DeadlineExceeded || got != nil {
+				panic("expected caller deadline expiry")
+			}
+			continue
+		}
+		if err != nil || expired || got.GetArchived() || string(got.GetNextPageToken()) != "live-next" ||
+			len(got.GetHistory().GetEvents()) != 1 || got.History.Events[0].EventId != 7 {
+			panic(fmt.Sprintf("unexpected live result %v %v", got, err))
+		}
+	}
+}

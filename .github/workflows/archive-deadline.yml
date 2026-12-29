@@ -1,0 +1,59 @@
+name: Disabled archive caller deadline
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  handlers:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.language == 'rust'
+        with:
+          workspaces: rust
+      - name: Build shared gRPC client
+        run: |
+          cp evals/archive-routing/deadline-client.go.txt /tmp/deadline-client.go
+          (cd go && go build -o /tmp/deadline-client /tmp/deadline-client.go)
+      - name: Go Frontend with delayed state probe
+        if: matrix.language == 'go'
+        shell: bash
+        run: |
+          testfile=go/service/frontend/workflow_handler_test.go
+          sed -i '/^import ($/a "net"\n"os/exec"' "$testfile"
+          cat evals/archive-routing/deadline.go.txt >> "$testfile"
+          (cd go && go test -count=1 -v -run '^TestWorkflowHandlerSuite$/^TestArchiveCallerDeadline$' ./service/frontend) | tee calls.log
+      - name: Rust Frontend with delayed state probe
+        if: matrix.language == 'rust'
+        shell: bash
+        run: |
+          tests=rust/crates/temporal-frontend/src/workflow_handler/tests
+          sed -i '/^impl History {$/,/^}$/ { /async fn answer/a\        if method == "get_mutable_state" { tokio::time::sleep(std::time::Duration::from_millis(1200)).await; }
+          }' "$tests.rs"
+          test "$(grep -c 'from_millis(1200)' "$tests.rs")" = 1
+          cat rust/evals/archive-routing/deadline.rs >> "$tests/histories.rs"
+          (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-frontend --lib archive_caller_deadline -- --nocapture) | tee calls.log
+      - name: Verify client observations
+        run: |
+          test "$(grep -c 'CALL ' calls.log)" = 4
+          grep 'CALL short-skip .*code=OK expired=false' calls.log
+          grep 'CALL long-probe .*code=OK expired=false' calls.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: archive-deadline-${{ matrix.language }}
+          path: calls.log
+          retention-days: 7

@@ -1,0 +1,50 @@
+
+func (s *WorkflowHandlerSuite) TestArchiveCallerDeadline() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(tests.Namespace).Return(tests.NamespaceID, nil).Times(4)
+	s.mockArchivalMetadata.EXPECT().GetHistoryConfig().Return(archiver.NewDisabledArchvialConfig()).Times(2)
+	probes := make(chan string, 2)
+	live := make(chan string, 4)
+	s.mockHistoryClient.EXPECT().GetMutableState(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *historyservice.GetMutableStateRequest, _ ...grpc.CallOption) (*historyservice.GetMutableStateResponse, error) {
+			select {
+			case <-ctx.Done():
+				probes <- "expired"
+				time.Sleep(50 * time.Millisecond) // Let the caller observe its own deadline before returning.
+				return nil, ctx.Err()
+			case <-time.After(1200 * time.Millisecond):
+				probes <- "ready"
+				return &historyservice.GetMutableStateResponse{}, nil
+			}
+		}).Times(2)
+	s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *historyservice.GetWorkflowExecutionHistoryRequest, _ ...grpc.CallOption) (*historyservice.GetWorkflowExecutionHistoryResponse, error) {
+			if ctx.Err() != nil {
+				live <- "expired"
+				return nil, ctx.Err()
+			}
+			live <- fmt.Sprintf("skip=%t", req.Request.SkipArchival)
+			return &historyservice.GetWorkflowExecutionHistoryResponse{Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+				History: &historypb.History{Events: []*historypb.HistoryEvent{{EventId: 7}}}, NextPageToken: []byte("live-next"),
+			}}, nil
+		}).Times(4)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	s.NoError(err)
+	server := grpc.NewServer()
+	workflowservice.RegisterWorkflowServiceServer(server, wh)
+	defer server.Stop()
+	go server.Serve(listener)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/tmp/deadline-client", listener.Addr().String(), tests.Namespace.String(), "go").CombinedOutput()
+	s.T().Logf("\n%s", output)
+	s.NoError(err)
+	s.Len(probes, 2)
+	s.Len(live, 4)
+	s.Equal("expired", <-probes)
+	s.Equal("ready", <-probes)
+	s.Equal("skip=true", <-live)
+	s.Equal("skip=true", <-live)
+	s.Equal("expired", <-live)
+	s.Equal("skip=false", <-live)
+}
