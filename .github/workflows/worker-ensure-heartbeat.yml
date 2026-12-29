@@ -42,7 +42,7 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/delete_namespace_sequence/{ensure_sql,visibility_sql}.rs crates/temporal-workflow/src/registry.rs
           gofmt -w ../evals/scripts/worker-ensure-{sql,heartbeat}.go.inc
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-workflow/src/worker/activity.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-workflow/src/worker/activity.rs crates/temporal-worker/src/global/deletion/ensure.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Seed disposable visibility and lock down both readers
         env:
@@ -68,6 +68,7 @@ jobs:
           snapshot() { read_sql 'SELECT row_to_json(v) FROM executions_visibility v ORDER BY namespace_id,run_id' > "$RESULTS/$1"; }
           snapshot before
           cd rust
+          cargo test --locked -p temporal-worker --lib global::deletion::ensure::tests::
           cargo test --locked -p temporal-worker --test delete_namespace_sequence --no-run --message-format=json > ../build.json
           export RUST_PROBE="$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="delete_namespace_sequence" and .executable!=null) | .executable' ../build.json)"
           test -x "$RUST_PROBE"

@@ -23,21 +23,28 @@ use super::{Shared, unregistered};
 use crate::{ActivityContext, ActivityInfo, Error, local};
 
 type Outcome = Result<Option<Payloads>, Error>;
+type Checkpoint = (Option<Payloads>, oneshot::Sender<()>);
 
 tokio::task_local! {
-    static CHECKPOINT: mpsc::Sender<oneshot::Sender<()>>;
+    static CHECKPOINT: mpsc::Sender<Checkpoint>;
 }
 
 impl ActivityContext {
     /// In a remote activity's main task, send a detail-free heartbeat and
     /// wait for cancellation feedback before issuing the next read.
     pub async fn heartbeat_and_wait(&self) {
+        self.heartbeat_with_details_and_wait(None).await;
+    }
+
+    /// Wait for the remote worker's heartbeat RPC to finish before returning
+    /// retryable failure. Transport errors still follow the worker's policy.
+    pub async fn heartbeat_with_details_and_wait(&self, details: Option<Payloads>) {
         let Ok(sender) = CHECKPOINT.try_with(Clone::clone) else {
-            self.heartbeat(None);
+            self.heartbeat(details);
             return;
         };
         let (done, response) = oneshot::channel();
-        if sender.send(done).await.is_ok() {
+        if sender.send((details, done)).await.is_ok() {
             let _ = response.await;
         }
     }
@@ -143,8 +150,8 @@ impl Shared {
         };
         let mut checkpoint_cancel = false;
         let checkpoints = async {
-            while let Some(done) = checks.recv().await {
-                checkpoint_cancel |= self.beat(&task, &resource, None, interval, &cancel).await;
+            while let Some((details, done)) = checks.recv().await {
+                checkpoint_cancel |= self.beat(&task, &resource, details, interval, &cancel).await;
                 let _ = done.send(());
             }
             std::future::pending::<()>().await;

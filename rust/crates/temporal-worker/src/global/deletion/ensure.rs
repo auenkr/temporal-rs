@@ -67,7 +67,8 @@ impl ReclaimVisibility {
                     .with_details(details()));
                 }
             }
-            ctx.heartbeat(Some(details()));
+            // The next attempt compares its count with this heartbeat.
+            ctx.heartbeat_with_details_and_wait(Some(details())).await;
             return Err(Error::application(
                 format!("{count} executions are still exist"),
                 "ExecutionsStillExist",
