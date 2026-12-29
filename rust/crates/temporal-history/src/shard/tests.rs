@@ -711,6 +711,8 @@ impl ExecutionStore for FakeStore {
             nodes.retain(|node| {
                 if request.reverse_order {
                     node.node_id < cursor
+                        || (node.node_id == cursor
+                            && transaction.is_some_and(|tx| node.transaction_id > tx))
                 } else {
                     node.node_id > cursor
                         || (node.node_id == cursor
@@ -721,10 +723,10 @@ impl ExecutionStore for FakeStore {
         let mut next_page_token = Vec::new();
         let limit = request.page_size.max(1) as usize;
         if nodes.len() > limit {
-            // Forward SQL cursors order equal node IDs by descending transaction.
+            // Equal IDs sort by descending transaction forward and ascending in reverse.
             let last = &nodes[limit - 1];
             next_page_token.extend_from_slice(&last.node_id.to_be_bytes());
-            if !request.reverse_order && nodes[limit].node_id == last.node_id {
+            if nodes[limit].node_id == last.node_id {
                 next_page_token.extend_from_slice(&last.transaction_id.to_be_bytes());
             }
             nodes.truncate(limit);
