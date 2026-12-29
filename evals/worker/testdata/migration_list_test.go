@@ -155,6 +155,11 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}
 	}
 	wait(3)
+	if chasmKind == "activity" && os.Getenv("LIST_LIFECYCLE_ONLY") == "1" {
+		require.Equal(t, cluster.Go, history)
+		checkListActivityLifecycle(t, ctx, cli.WorkflowService(), ns, seeds)
+		return
+	}
 	since := time.Now()
 	type reference struct {
 		input listProbeInput
@@ -330,6 +335,9 @@ func TestReadOnlyMigrationList(t *testing.T) {
 			}
 		}
 		t.Logf("verified CHASM frontend=%s kind=%s history=%s matching=%s archetype=%d roots=3", frontend, chasmKind, history, cluster.Go, archetype)
+		if chasmKind == "activity" {
+			checkListActivityLifecycle(t, ctx, cli.WorkflowService(), ns, seeds)
+		}
 	}
 	t.Logf("verified list-only frontend=%s pages=12 guards=8 counts-disabled=4", frontend)
 }

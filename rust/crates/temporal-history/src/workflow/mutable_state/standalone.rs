@@ -2,6 +2,7 @@
 mod dispatch;
 mod retry;
 mod validity;
+mod visibility;
 use super::*;
 use a::ActivityExecutionStatus as Phase;
 use prost::Message;
@@ -367,11 +368,7 @@ impl MutableState {
             },
         );
         self.activity_node("Outcome", None, &a::ActivityOutcome::default());
-        self.activity_node(
-            "Visibility",
-            Some(temporal_chasm::visibility::component_id()),
-            &ChasmVisibilityData::default(),
-        );
+        self.enqueue_activity_visibility()?;
         if let Some(sa) = start.search_attributes {
             self.activity_node(
                 &temporal_chasm::path::encode(&["Visibility", "SA"], false)?,
@@ -727,7 +724,7 @@ impl MutableState {
         self.activity_node("Outcome", None, &outcome);
         self.update_state_status(State::Completed, Status::Terminated)?;
         self.execution_info.close_time = Some(to_proto_timestamp(self.now()));
-        Ok(())
+        self.enqueue_activity_visibility()
     }
 
     pub(crate) fn update_paused_options(
@@ -780,6 +777,7 @@ impl MutableState {
             }
             self.activity_node("", Some(archetype()), &root);
             self.activity_node("LastAttempt", None, &attempt);
+            self.enqueue_activity_visibility()?;
         }
         Ok((
             !replay,
@@ -958,6 +956,7 @@ impl MutableState {
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
                 if !keep_paused {
+                    self.enqueue_activity_visibility()?;
                     self.enqueue_standalone_dispatch(attempt.stamp, false)?;
                 }
                 return Ok(WriteResult::Applied);
@@ -979,6 +978,7 @@ impl MutableState {
                     .ok_or_else(|| Error::internal("stamp overflow"))?;
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
+                self.enqueue_activity_visibility()?;
                 return Ok(WriteResult::Applied);
             }
             Update::Unpause(req) => {
@@ -1006,6 +1006,7 @@ impl MutableState {
                 attempt.dispatch_time = Some(to_proto_timestamp(due.max(resume)));
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
+                self.enqueue_activity_visibility()?;
                 if due > resume {
                     self.persist_standalone_dispatch(attempt.stamp, true, due)?;
                 } else {
@@ -1228,6 +1229,7 @@ impl MutableState {
             },
         )?;
         self.execution_info.close_time = now;
+        self.enqueue_activity_visibility()?;
         Ok(WriteResult::Applied)
     }
 }
