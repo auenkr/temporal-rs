@@ -52,6 +52,7 @@ impl NamespacePersistence for Metadata {
 struct History {
     id: String,
     target: String,
+    persisted: Option<i64>,
     reads: Mutex<Vec<(String, bool)>>,
 }
 
@@ -72,11 +73,17 @@ impl HistoryService for History {
         self.reads.lock().unwrap().push(observed);
         let mut response = result?;
         if run == self.target {
-            // Age only this copy of the seeded run. Never modify the database.
             let state = response.get_mut().database_mutable_state.as_mut().unwrap();
             assert_eq!(state.execution_state.as_ref().unwrap().run_id, run);
             let info = state.execution_info.as_mut().unwrap();
-            info.last_update_time = Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(27)));
+            if let Some(expected) = self.persisted {
+                let updated = from_proto_timestamp(info.last_update_time.as_ref());
+                assert_eq!(updated.timestamp_nanos_opt(), Some(expected));
+                assert!(Utc::now() - updated > TimeDelta::hours(26));
+                println!("verified persisted age run={run} updated={updated}");
+            } else {
+                info.last_update_time = Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(27)));
+            }
         }
         Ok(response)
     }
@@ -122,9 +129,13 @@ pub(super) async fn run(admin: SeedOnly, namespace: String, target: String) {
         Property::fixed(false),
         &Handler::noop(),
     );
+    let persisted = env::var("SEEDED_UPDATE_NS").ok().map(|s| s.parse().unwrap());
+    let seeded = env::var("RETENTION_PERSISTED").as_deref() == Ok("1");
+    assert_eq!(persisted.is_some(), seeded);
     let history = Arc::new(History {
         id,
         target: target.clone(),
+        persisted,
         reads: Mutex::default(),
     });
     let branches = history::PersistentBranches {
@@ -140,16 +151,13 @@ pub(super) async fn run(admin: SeedOnly, namespace: String, target: String) {
     let key = &keys::EXECUTION_DATA_DURATION_BUFFER;
     let _buffer = settings.override_setting(key, Duration::from_hours(2));
     let _verify = settings.override_setting(&keys::HISTORY_SCANNER_VERIFY_RETENTION, true);
+    let age = &keys::HISTORY_SCANNER_DATA_MIN_AGE;
+    let _age = settings.override_setting(age, Duration::from_hours(48));
+    let _qps = settings.override_setting(&keys::SCANNER_PERSISTENCE_MAX_QPS, 20);
     let config = Collection::new(settings);
     let branches = branches.with_retention(namespaces, admin.clone(), config.clone());
     let mut registry = Registry::new();
-    history::register_workflow(&mut registry);
-    history::register_activities(
-        &mut registry,
-        branches,
-        4.try_into().unwrap(),
-        std::time::Duration::from_secs(48 * 3600),
-    );
+    history::register_configured(&mut registry, branches, 4.try_into().unwrap(), &config);
     registry.run_activities_as(scanner::activity_caller());
     let identity = format!("retention-poller-{pass}");
     let mut options = scanner::worker_config(&namespace, &identity, &config);

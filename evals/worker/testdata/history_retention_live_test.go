@@ -125,6 +125,57 @@ func TestHistoryRetentionLive(t *testing.T) {
 	active := start(target.WorkflowId, false)
 	recent := start("retention-"+uuid.NewString(), true)
 	dir := t.TempDir()
+	open := func(db string) *sql.DB {
+		store, err := sql.Open("pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+db+"?sslmode=disable")
+		must(err)
+		t.Cleanup(func() { store.Close() })
+		return store
+	}
+	db, vis := open(os.Getenv("DBNAME")), open(os.Getenv("VISIBILITY_DBNAME"))
+	persisted := os.Getenv("RETENTION_PERSISTED") == "1"
+	if persisted {
+		if os.Getenv("RETENTION_POLLER") != "1" || target.RunId == active.RunId || target.WorkflowId != active.WorkflowId {
+			t.Fatal("expected isolated poller with a distinct running successor")
+		}
+		original, err := after(target)
+		must(err)
+		old := original.GetDatabaseMutableState()
+		if old.GetExecutionState().GetRunId() != target.RunId || old.GetExecutionState().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+			t.Fatal("seed is not the terminated run")
+		}
+		nsBytes, runBytes, current := uuid.MustParse(id), uuid.MustParse(target.RunId), uuid.MustParse(active.RunId)
+		var raw []byte
+		must(db.QueryRowContext(ctx, "SELECT data FROM executions WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3", nsBytes[:], target.WorkflowId, runBytes[:]).Scan(&raw))
+		var info pb.WorkflowExecutionInfo
+		must(proto.Unmarshal(raw, &info))
+		if info.NamespaceId != id || info.WorkflowId != target.WorkflowId || !proto.Equal(info.LastUpdateTime, old.GetExecutionInfo().GetLastUpdateTime()) {
+			t.Fatal("mismatched persisted target")
+		}
+		updated := time.Now().UTC().Add(-27 * time.Hour)
+		info.LastUpdateTime = timestamppb.New(updated)
+		aged, err := proto.Marshal(&info)
+		must(err)
+		// Compare the original bytes and require the exact same-ID successor.
+		result, err := db.ExecContext(ctx, `UPDATE executions e SET data=$1
+			WHERE e.namespace_id=$2 AND e.workflow_id=$3 AND e.run_id=$4 AND e.data=$5
+			AND EXISTS (SELECT 1 FROM current_executions c WHERE c.shard_id=e.shard_id
+			AND c.namespace_id=e.namespace_id AND c.workflow_id=e.workflow_id AND c.run_id=$6)`,
+			aged, nsBytes[:], target.WorkflowId, runBytes[:], raw, current[:])
+		must(err)
+		n, err := result.RowsAffected()
+		must(err)
+		if n != 1 {
+			t.Fatalf("expected one aged fixture row, got %d", n)
+		}
+		fresh, err := after(target)
+		must(err)
+		old.ExecutionInfo.LastUpdateTime = info.LastUpdateTime
+		if !proto.Equal(old, fresh.DatabaseMutableState) {
+			t.Fatal("History did not reload the exact aged state")
+		}
+		t.Setenv("SEEDED_UPDATE_NS", fmt.Sprint(updated.UnixNano()))
+		t.Logf("verified persisted seed run=%s updated=%s", target.RunId, updated)
+	}
 	controls := map[string]*common.WorkflowExecution{"target": target, "running": active, "recent": recent}
 	for label, execution := range controls {
 		resp, err := after(execution)
@@ -133,13 +184,6 @@ func TestHistoryRetentionLive(t *testing.T) {
 		must(err)
 		must(os.WriteFile(filepath.Join(dir, label), data, 0600))
 	}
-	open := func(db string) *sql.DB {
-		store, err := sql.Open("pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+db+"?sslmode=disable")
-		must(err)
-		t.Cleanup(func() { store.Close() })
-		return store
-	}
-	db, vis := open(os.Getenv("DBNAME")), open(os.Getenv("VISIBILITY_DBNAME"))
 	check := func(pass int) {
 		t.Helper()
 		for label, e := range controls {
@@ -189,13 +233,23 @@ func TestHistoryRetentionLive(t *testing.T) {
 	if os.Getenv("RETENTION_POLLER") == "1" {
 		inventory := open("temporal_history_inventory_eval")
 		trees := map[string]uuid.UUID{}
-		for label, e := range controls {
+		branches := map[string]*common.WorkflowExecution{"target": target, "running": active, "recent": recent}
+		wantSkips := 0
+		if persisted {
+			branches["young"] = target
+			wantSkips = 1
+		}
+		for label, e := range branches {
+			age := 72 * time.Hour
+			if label == "young" {
+				age = 47 * time.Hour
+			}
 			tree, branch := uuid.New(), uuid.New()
 			trees[label] = tree
 			shard := servercommon.WorkflowIDToHistoryShard(id, e.WorkflowId, 4)
 			data, err := proto.Marshal(&pb.HistoryTreeInfo{
 				BranchInfo: &pb.HistoryBranch{TreeId: tree.String(), BranchId: branch.String()},
-				ForkTime:   timestamppb.New(time.Now().Add(-72 * time.Hour)),
+				ForkTime:   timestamppb.New(time.Now().Add(-age)),
 				Info:       id + ":" + e.WorkflowId + ":" + e.RunId,
 			})
 			must(err)
@@ -249,7 +303,7 @@ func TestHistoryRetentionLive(t *testing.T) {
 					completed++
 				}
 			}
-			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || progress.ErrorCount != 0 || progress.SkipCount != 0 || progress.CurrentPage != 1 {
+			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || progress.ErrorCount != 0 || int(progress.SkipCount) != wantSkips || progress.CurrentPage != 1 {
 				t.Fatalf("pass %d workflow=%d activity=%d/%d progress=%+v", pass, workflows, started, completed, progress)
 			}
 			must(os.WriteFile(filepath.Join(dir, fmt.Sprintf("done-%d", pass)), nil, 0600))

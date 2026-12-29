@@ -263,15 +263,11 @@ impl Global {
             scanner::register_activities(&mut scan, tasks.clone(), self.metrics.clone());
         }
         if let Some(history) = &self.history_scan {
-            scanner::history::register_workflow(&mut scan);
-            let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(&self.config);
-            let min_age = keys::HISTORY_SCANNER_DATA_MIN_AGE.get(&self.config);
-            scanner::history::register_limited(
+            scanner::history::register_configured(
                 &mut scan,
                 history.branches.clone(),
                 history.shards,
-                Arc::new(move || chrono::TimeDelta::nanoseconds(min_age.get().as_nanos().max(0))),
-                move || qps.get(),
+                &self.config,
             );
         }
         scan.run_activities_as(scanner::activity_caller());
