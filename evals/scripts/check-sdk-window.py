@@ -81,6 +81,62 @@ def reject(fn, reason, obj, key, wrong):
         obj[key] = old
 
 
+def attempts(rows, run):
+    require(len({row["pid"] for row in rows}) == 1, "worker PID")
+    tokens = set()
+    indices = set()
+    replies = {}
+    for row in rows:
+        token = row["token"]
+        if row["kind"] == "callback":
+            index = row["index"]
+            require(row["run"] == run and row["id"] == f"echo-{index:03d}" and row["attempt"] == 1 and
+                    index not in indices and token not in tokens and len(token) == 64, "callback entry")
+            indices.add(index)
+            tokens.add(token)
+        else:
+            require(row["kind"] == "completion" and token in tokens, "unmatched completion")
+            replies.setdefault(token, []).append(row["status"])
+    require(indices == set(range(250)) and set(replies) == tokens, "missing activity")
+    for statuses in replies.values():
+        require(statuses[-1] == "OK" and all(s in {"Unavailable", "DeadlineExceeded", "ResourceExhausted"}
+                                            for s in statuses[:-1]), "completion status")
+    return sum(len(v)-1 for v in replies.values())
+
+
+def crash_proof(read, arm, run, peers, impl, held, starts, events):
+    prefix = "live/activity-window"
+    death = read(prefix+"-death")
+    expected = {"role": "history", "pid": peers["history"]["pid"], "signal": "SIGKILL",
+                "workflow": "activity-window", "run": run, "from": peers["history"]["impl"], "to": impl}
+
+    def verify_death():
+        require(death == expected, "wrong death")
+
+    verify_death()
+    reject(verify_death, "wrong death", death, "pid", 0)
+    require(read(prefix+"-reaped-sql") == held and read("live/reaped-starts") == starts, "reaped SQL")
+    rows = [json.loads(line) for line in (root / arm / "application/dispatch.jsonl").read_text().splitlines()]
+    retries = attempts(rows, run)
+    reject(lambda: attempts(rows, run), "callback entry", rows[0], "attempt", 2)
+    duplicate = rows + [rows[0]]
+    try:
+        attempts(duplicate, run)
+    except ValueError as exc:
+        require(str(exc) == "callback entry", "wrong duplicate control")
+    else:
+        raise ValueError("accepted callback duplicate")
+    # A transient reply followed by success can repeat the completion RPC,
+    # while the history still requires exactly one completion per schedule.
+    i = next(i for i, r in enumerate(rows) if r["kind"] == "completion")
+    retry = rows[:i] + [dict(rows[i], status="Unavailable")] + rows[i:]
+    require(attempts(retry, run) == retries+1, "RPC retry control")
+    completed = [e for e in events if "activityTaskCompletedEventAttributes" in e]
+    reject(lambda: window(events), "completion link", completed[1], "activityTaskCompletedEventAttributes",
+           completed[0]["activityTaskCompletedEventAttributes"])
+    print(arm, "SIGKILL", death["pid"], "callbacks=250 durable=250 observed RPC retries", retries)
+
+
 def handoff(read, arm, run, peers, events):
     prefix = "live/activity-window"
     after = read("after")
@@ -103,12 +159,16 @@ def handoff(read, arm, run, peers, events):
     for i, start in enumerate(starts):
         require(start["ID"] == f"echo-{i:03d}" and start["Schedule"] == i+5 and start["Attempt"] == 1
                 and start["Started"] == -124 and start["StartNanos"] > 0 and start["Request"], "held start")
+    if crash:
+        crash_proof(read, arm, run, peers, impl, held, starts, events)
     print(arm, "History", peers["history"]["impl"], "->", impl, "pending=25/25/0", held["Branch"])
 
 
 root = Path(sys.argv[1])
 runs = set()
 live = os.environ.get("CANARY_WINDOW_HISTORY") == "true"
+crash = os.environ.get("CANARY_WINDOW_CRASH") == "true"
+require(not crash or live, "crash without handoff")
 for arm in ("gggg", "grgg" if live else "rrrr"):
     def read(name):
         return json.loads((root / arm / (name+".json")).read_text())

@@ -12,6 +12,7 @@ import (
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/status"
 )
 
 func appDefaults() bool { return os.Getenv("CANARY_APP_DEFAULTS") == "true" }
@@ -93,6 +94,19 @@ func traceDispatch(opts *client.Options) {
 			}
 		}
 		return nil
+	}
+	opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
+}
+
+// Separate completion RPC observations from actual callback executions.
+// Retries below the gRPC interceptor are not observable here.
+func traceWindowCompletions(opts *client.Options) {
+	intercept := func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, conn, options...)
+		if r, ok := req.(*api.RespondActivityTaskCompletedRequest); ok {
+			dispatchRecord(map[string]any{"kind": "completion", "token": fingerprint(r.GetTaskToken()), "status": status.Code(err).String()})
+		}
+		return err
 	}
 	opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
 }

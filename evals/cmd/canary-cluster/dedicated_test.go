@@ -102,3 +102,16 @@ func TestDedicatedModeTimerExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedModeWindowCrash(t *testing.T) {
+	for _, arm := range []string{"gggg", "grgg"} {
+		if mode, err := dedicatedMode(arm, "", []string{windowHistory, windowCrash}); err != nil || mode != windowHistory {
+			t.Fatal(arm, mode, err)
+		}
+	}
+	for _, flags := range [][]string{{windowCrash}, {windowCrash, "CANARY_WINDOW=true"}, {windowCrash, timerHandoff}, {windowHistory, windowCrash, "CANARY_CRASH=true"}} {
+		if _, err := dedicatedMode("gggg", "", flags); err == nil {
+			t.Fatal("accepted incompatible window crash", flags)
+		}
+	}
+}

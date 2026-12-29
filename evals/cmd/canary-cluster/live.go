@@ -27,6 +27,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	policies := os.Getenv("CANARY_POLICY_HISTORY") == "true"
 	signals := os.Getenv("CANARY_SIGNAL_HISTORY") == "true"
 	window := os.Getenv("CANARY_WINDOW_HISTORY") == "true"
+	crashWindow := os.Getenv("CANARY_WINDOW_CRASH") == "true"
 	single := window || timer || signals || reset || local || search || children || policies
 	if single {
 		targets = []string{cluster.Rust}
@@ -129,7 +130,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			if err := os.WriteFile(filepath.Join(dir, id+"-death.json"), proof, 0600); err != nil {
 				return err
 			}
-		} else if os.Getenv("CANARY_CRASH") == "true" {
+		} else if crashWindow || os.Getenv("CANARY_CRASH") == "true" {
 			var open []string
 			raw, err := os.ReadFile(ready)
 			if err != nil {
@@ -168,12 +169,20 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
+		if crashWindow {
+			if role != "history" || c.PIDs()[role] != 0 {
+				return fmt.Errorf("History not reaped")
+			}
+			if err := openSQL(ctx, dir, id, "reaped"); err != nil {
+				return err
+			}
+		}
 		if expiry {
 			if err := waitForExpiry(ctx, c, dir, id); err != nil {
 				return err
 			}
 		}
-		if crashCursor {
+		if crashCursor || crashWindow {
 			if err := c.RecoverHistory(ctx, next); err != nil {
 				return err
 			}

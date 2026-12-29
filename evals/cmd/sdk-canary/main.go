@@ -284,6 +284,12 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns}
+	if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
+		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
+			return err
+		}
+		traceWindowCompletions(&opts)
+	}
 	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
 		opts.Identity = appIdentity(os.Getpid())
 		if appDefaults() {

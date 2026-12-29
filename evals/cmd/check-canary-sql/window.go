@@ -114,7 +114,7 @@ func verifyWindow(dir, stage string, p openProof, h *history.History, rows []act
 	if err != nil {
 		return err
 	}
-	if stage == "after" {
+	if stage == "after" || stage == "reaped" {
 		raw, err := os.ReadFile(filepath.Join(dir, "before-starts.json"))
 		if err != nil || string(raw) != string(data) {
 			return fmt.Errorf("changed activity starts: %v", err)

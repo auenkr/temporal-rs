@@ -37,6 +37,10 @@ type windowGate struct {
 
 func (g *windowGate) WindowEcho(ctx context.Context, index int) (int, error) {
 	info := activity.GetInfo(ctx)
+	if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
+		dispatchRecord(map[string]any{"kind": "callback", "run": info.WorkflowExecution.RunID, "id": info.ActivityID,
+			"index": index, "attempt": info.Attempt, "token": fingerprint(info.TaskToken)})
+	}
 	g.mu.Lock()
 	if index < 0 || index >= windowTotal || g.seen[index] || info.Attempt != 1 ||
 		info.ActivityID != fmt.Sprintf("echo-%03d", index) {

@@ -255,6 +255,9 @@ func run() error {
 		live = "history"
 	}
 	if mode == windowHistory {
+		if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
+			cmd.Env = append(cmd.Env, windowCrash)
+		}
 		cmd.Env = append(cmd.Env, "CANARY_WINDOW=true")
 		live = "history"
 	}
@@ -370,6 +373,7 @@ const (
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
 	windowHistory = "CANARY_WINDOW_HISTORY=true"
+	windowCrash   = "CANARY_WINDOW_CRASH=true"
 	signalHistory = "CANARY_SIGNAL_HISTORY=true"
 	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
@@ -395,12 +399,14 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages, expiry bool
+	var swap, loss, pages, expiry, crashWindow bool
 	var change string
 	for _, entry := range env {
 		switch entry {
 		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
+		case windowCrash:
+			crashWindow = true
 		case timerExpiry:
 			expiry = true
 		case searchSwap:
@@ -420,6 +426,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
 		return "", fmt.Errorf("search pages require Frontend replacement")
+	}
+	if crashWindow && mode != windowHistory {
+		return "", fmt.Errorf("window crash requires window handoff")
 	}
 	if expiry && mode != timerHandoff {
 		return "", fmt.Errorf("timer expiry requires History handoff")
@@ -442,7 +451,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+		if (crashWindow && entry == windowCrash) || (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}
