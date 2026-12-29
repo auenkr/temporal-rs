@@ -1,11 +1,13 @@
-# Durable PostgreSQL scanner recovery after a transient inspection
+# Durable SQL scanner recovery after a transient inspection
 
-Select history_transient_only in scanner.yml. It uses the existing disposable
-PostgreSQL crash fixture and a scanner-only loopback proxy. The proxy returns
+Select history_transient_only in scanner.yml. The history_transient_store
+choice defaults to postgres12 and also accepts mysql8. The choice affects
+only this manual scenario. It uses the existing disposable SQL crash fixture
+and a scanner-only loopback proxy. The proxy returns
 Unavailable once for the live execution at inventory position 2 and forwards
 the other calls to real History. A separate live probe at position 180 must
 succeed before SIGKILL. The outgoing worker must have committed one orphan
-deletion and be waiting on a PostgreSQL history_node lock for another.
+deletion and be waiting on a history_node lock for another.
 
 The fixture reads the primary activity_info_maps row by namespace, workflow
 and run. It checks attempt one, started identity, heartbeat timestamp and
@@ -43,5 +45,36 @@ prefix. The proxy tracks these two runs, not every History call.
 The Go snapshot here was earlier than the locked in-memory snapshot in
 worker-history-transient-handoff.md. First-page deletion positions differ
 by sender so that Rust can finish page one before the blocked deletion.
-No MySQL or database failover claim follows. The final manual selector
-and failure-only timeout diagnostic were added after the focused run.
+The final manual selector and failure-only timeout diagnostic were added
+after the initial focused run.
+
+## Final selector and MySQL 8.4
+
+[PostgreSQL 52631764276](https://github.com/auenkr/temporal-rs/actions/runs/52631764276)
+on combined f2229d1e0 passed the guard job and all three crash cases with
+history_transient_only=true. The workflow, example and Go fixture matched
+c098c89e3. The pre-crash probe diagnostic rejects duplicate reads or a
+missing probe at the 35-second deadline. All probes arrived exactly once,
+so these runs did not exercise the failure message.
+
+[MySQL 52632295017](https://github.com/auenkr/temporal-rs/actions/runs/52632295017)
+on 055ee9dab selected history_transient_only=true and
+history_transient_store=mysql8. The guard job and all three MySQL 8.4
+jobs passed. The fixture uses UUID_TO_BIN without byte swapping for the
+two BINARY(16) keys in activity_info_maps. Only the existing disposable
+loopback endpoints are accepted, PostgreSQL on 5432 and MySQL on 33306.
+
+* [Go to Rust](https://github.com/auenkr/temporal-rs/actions/runs/52632295017/job/162873466842)
+  persisted zero counts for page one. Rust replayed both probes and
+  finished with 5 successes, 2 errors and 197 skips.
+* [Rust to Go](https://github.com/auenkr/temporal-rs/actions/runs/52632295017/job/162873467388)
+  persisted 99 skips and one error for page one. Go read only the later
+  probe on retry and finished with 4 successes, 3 errors and 197 skips.
+* [Go to Go](https://github.com/auenkr/temporal-rs/actions/runs/52632295017/job/162873467539)
+  reproduced the read-ahead skip with 3 successes, 2 errors and 100 skips.
+
+All six jobs matched SQL against the API before and after SIGKILL.
+Each mixed handoff recovered the blocked orphan and retained exactly 203
+tree and node IDs per table. The Go-only controls retained 204 including
+the skipped orphan. This measures Worker takeover on a live database.
+Database failover and the diagnostic's negative path remain untested.
