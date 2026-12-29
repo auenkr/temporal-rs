@@ -85,6 +85,11 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Refresh the disposable endpoint registry on reads after rename
+        if: inputs.scenario == 'nexus_cross_namespace'
+        run: |
+          test "$DYNAMIC_CONFIG" = config/matrix.yaml
+          printf '\nsystem.forceNexusEndpointRefreshOnRead:\n  - value: true\n' >> evals/config/matrix.yaml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -317,7 +322,7 @@ jobs:
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
             if [[ $EVALS_SCENARIO == nexus_cross_namespace ]]; then
-              test "$(grep -Fxc "Nexus cross ${pair%:*}->${pair#*:} start=target cancel=target completion=source target_rows=0 control=unchanged" "$trace")" = 1
+              test "$(grep -Fxc "Nexus cross ${pair%:*}->${pair#*:} start=target cancel=target name=updated completion=source target_rows=0 control=unchanged" "$trace")" = 1
             fi
             test "$(grep -Ec "^Nexus cancel swap ${pair%:*}->${pair#*:} pid=[0-9]+->[0-9]+ db=3->5->6->7 transitions=2->4->5->6 attempts=1 canceled$" "$trace")" = 1
           done

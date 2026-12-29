@@ -90,6 +90,24 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	if err != nil || len(list.GetEndpoints()) != 1 {
 		return fmt.Errorf("endpoint lookup: %v", err)
 	}
+	var renamed string
+	if target != env {
+		entry := list.Endpoints[0]
+		if entry.GetSpec().GetTarget().GetWorker().GetNamespace() != target.Namespace || entry.Spec.Target.GetWorker().TaskQueue != queue {
+			return fmt.Errorf("unexpected worker target for %s", queue)
+		}
+		renamed = "renamed-" + id
+		entry.Spec.Name = renamed
+		operator := env.Client.OperatorService()
+		update := &operatorservice.UpdateNexusEndpointRequest{Id: entry.Id, Version: entry.Version, Spec: entry.Spec}
+		updated, err := operator.UpdateNexusEndpoint(ctx, update)
+		if err != nil || updated.GetEndpoint().GetId() != entry.Id || updated.GetEndpoint().GetVersion() != entry.Version+1 || !proto.Equal(updated.Endpoint.Spec, entry.Spec) {
+			return fmt.Errorf("rename endpoint: %v", err)
+		}
+		if _, err := operator.UpdateNexusEndpoint(ctx, update); status.Code(err) != codes.FailedPrecondition {
+			return fmt.Errorf("stale endpoint update: %v", err)
+		}
+	}
 	key := nexusSyncKey{ns: ns, id: id, run: run}
 	started, err := key.read(ctx)
 	if err != nil {
@@ -106,7 +124,7 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	if _, err := op.NewNexusOperationServiceClient(first).RequestCancelNexusOperation(ctx, request); err != nil {
 		return err
 	}
-	if err := answerCancel(ctx, target, id, 1, false); err != nil {
+	if err := answerCancelEndpoint(ctx, target, id, 1, false, renamed); err != nil {
 		return err
 	}
 	if err := persistedCancellation(ctx, ns, id, run, list.Endpoints[0].Id); err != nil {
@@ -274,7 +292,7 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 		if err != nil || count != "0" {
 			return fmt.Errorf("unexpected target execution count %q: %v", count, err)
 		}
-		fmt.Printf("Nexus cross %s->%s start=target cancel=target completion=source target_rows=0 control=unchanged\n", from, to)
+		fmt.Printf("Nexus cross %s->%s start=target cancel=target name=updated completion=source target_rows=0 control=unchanged\n", from, to)
 	}
 	fmt.Printf("Nexus cancel swap %s->%s pid=%d->%d db=%d->%d->%d->%d transitions=%d->%d->%d->%d attempts=1 canceled\n", from, to, old, next, started.Version, accepted.Version, replayed.Version, end.Version, started.transition.TransitionCount, accepted.transition.TransitionCount, replayed.transition.TransitionCount, end.transition.TransitionCount)
 	return nil
