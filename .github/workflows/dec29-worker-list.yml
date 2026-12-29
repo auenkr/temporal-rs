@@ -1,7 +1,7 @@
-name: Paused schedule History loss after visibility commit
+name: Paused schedule visibility checkpoint after replay
 on:
   push:
-    branches: [wip/dec29-8fbc44-paused-preack]
+    branches: [wip/dec29-8fbc44-paused-checkpoint]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -28,6 +28,7 @@ jobs:
       LIST_HISTORY_SWAP: '1'
       LIST_PAUSED_CRASH: '1'
       LIST_PAUSED_PREACK: '1'
+      LIST_PAUSED_CHECKPOINT: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -85,7 +86,8 @@ jobs:
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
+            if ! ../bin/list.test -test.v -test.timeout=12m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
+               ! grep -Fq 'paused checkpoint acked=3 removed=3 unchanged targets=0' "$RESULTS/test.log" ||
                ! grep -Fq "verified paused handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=3 crash=true" "$RESULTS/test.log" ||
                ! grep -Fq 'paused preack replay rows=3 unchanged' "$RESULTS/test.log" ||
                [[ $(grep -c 'owner absent id=.*targets=0' "$RESULTS/test.log") != 3 ]] ||

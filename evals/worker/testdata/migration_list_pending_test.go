@@ -379,7 +379,7 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			// original RPC deadlines and observe natural persistence separately.
 			observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 			defer cancel()
-			waitVisibilityCheckpoint(t, observe, store, tracked)
+			waitVisibilityCheckpoint(t, observe, store, tracked, 2)
 			require.Equal(t, after["history"], c.PIDs()["history"])
 			var final string
 			require.NoError(t, vis.QueryRow(observe, "SELECT jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&final))
@@ -465,9 +465,9 @@ func waitVisibilityCleanupGap(t *testing.T, ctx context.Context, db *pgx.Conn, t
 	}
 }
 
-func waitVisibilityCheckpoint(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask) {
+func waitVisibilityCheckpoint(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask, expected int) {
 	t.Helper()
-	require.Len(t, tracked, 2)
+	require.Len(t, tracked, expected)
 	start := time.Now()
 	last := map[string]string{}
 	ticker := time.NewTicker(time.Second)

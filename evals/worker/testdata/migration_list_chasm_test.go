@@ -178,6 +178,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	crash := os.Getenv("LIST_PAUSED_CRASH") == "1"
 	preack := os.Getenv("LIST_PAUSED_PREACK") == "1"
 	var verifyReplay func(int)
+	var checkpoint func(context.Context)
 	for _, owner := range []string{source, target} {
 		if owner == target {
 			if crash {
@@ -186,7 +187,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 					for _, s := range seeds {
 						runs[s.req.ScheduleId] = s.run
 					}
-					verifyReplay = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
+					verifyReplay, checkpoint = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
 				}
 				require.NoError(t, c.CrashService("history"))
 				require.NotContains(t, c.PIDs(), "history")
@@ -290,6 +291,14 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 		if preack && owner == target {
 			verifyReplay(c.PIDs()["history"])
 			t.Log("paused preack replay rows=3 unchanged")
+			if os.Getenv("LIST_PAUSED_CHECKPOINT") == "1" {
+				pid := c.PIDs()["history"]
+				observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
+				defer cancel()
+				checkpoint(observe)
+				require.Equal(t, pid, c.PIDs()["history"])
+				t.Log("paused checkpoint acked=3 removed=3 unchanged targets=0")
+			}
 		}
 		if gate != nil {
 			for _, s := range seeds {
@@ -303,7 +312,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
 }
 
-func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) func(int) {
+func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) (func(int), func(context.Context)) {
 	t.Helper()
 	require.Len(t, runs, 3)
 	require.Equal(t, "temporal_list_"+frontend, os.Getenv("DBNAME"))
@@ -344,14 +353,14 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 		require.NoError(t, rows.Err())
 	}
 	require.Len(t, tasks, 3)
-	snapshot := func() string {
+	snapshot := func(ctx context.Context) string {
 		var records string
 		var count int
 		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*), jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&count, &records))
 		require.Equal(t, 3, count)
 		return records
 	}
-	original := snapshot()
+	original := snapshot(ctx)
 	check := func(pid int) {
 		t.Helper()
 		for run, task := range tasks {
@@ -370,10 +379,19 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 			}, 45*time.Second, 250*time.Millisecond)
 			t.Logf("visibility success pid=%d run=%s task=%d", pid, run, task.task.TaskId)
 		}
-		require.Equal(t, original, snapshot())
+		require.Equal(t, original, snapshot(ctx))
 	}
 	check(source)
-	return check
+	return check, func(observe context.Context) {
+		waitVisibilityCheckpoint(t, observe, store, tasks, 3)
+		require.Equal(t, original, snapshot(observe))
+		for id, run := range runs {
+			require.Equal(t, run, listChasmRoot(t, observe, nsID, id))
+			var targets int
+			require.NoError(t, store.QueryRow(observe, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2", nsID, id+"-target").Scan(&targets))
+			require.Zero(t, targets)
+		}
+	}
 }
 
 func checkPausedWithoutOwner(t *testing.T, ctx context.Context, nsID, id, run string, original *ws.DescribeScheduleResponse) {
