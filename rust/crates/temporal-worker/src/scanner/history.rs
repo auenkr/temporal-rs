@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::stream::{FuturesUnordered, StreamExt};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use temporal_common::{
@@ -225,6 +226,19 @@ struct Progress {
     next_page_token: Option<String>,
 }
 
+impl Progress {
+    fn record(&mut self, success: bool) {
+        if success {
+            self.success_count += 1;
+        } else {
+            self.error_count += 1;
+        }
+    }
+}
+
+// service/worker/scanner/history/scavenger.go runs ten task workers.
+const INSPECTORS: usize = 10;
+
 pub fn register_activities(
     registry: &mut Registry,
     branches: Arc<dyn Branches>,
@@ -324,10 +338,22 @@ async fn scan(
         // Publish only completed pages, even while blocked halfway through
         // the next one. Go retries consume these same counters and cursor.
         let checkpoint = value::single(value::json(&progress));
+        let mut pending = FuturesUnordered::new();
         for branch in page.branches {
-            tokio::select! {
-                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
-                result=limiter.wait_n(1,None)=>result.map_err(|e|Error::application(e.to_string(),"ScannerRateLimit",false))?,
+            // Keep one rate reservation while servicing pending RPCs. Poll
+            // ready completions before admitting the next branch.
+            let permit = limiter.wait_n(1, None);
+            tokio::pin!(permit);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                    Some(ok) = pending.next(), if !pending.is_empty() => progress.record(ok),
+                    result = &mut permit, if pending.len() < INSPECTORS => {
+                        result.map_err(|e| Error::application(e.to_string(), "ScannerRateLimit", false))?;
+                        break;
+                    }
+                }
             }
             context.heartbeat(Some(checkpoint.clone()));
             // Go's filterTask reads the current age on each row, after rate limiting.
@@ -337,9 +363,18 @@ async fn scan(
                 progress.skip_count += 1;
                 continue;
             }
+            pending.push(inspect(branches.as_ref(), branch, shards));
+        }
+        // No detached work on cancellation. The cursor cannot advance past
+        // a slow inspection even when later rows have finished.
+        loop {
             tokio::select! {
+                biased;
                 () = context.cancel.cancelled() => return Err(Error::canceled(None)),
-                ok = inspect(branches.as_ref(),branch,shards) => if ok {progress.success_count+=1;} else {progress.error_count+=1;}
+                result = pending.next() => match result {
+                    Some(ok) => progress.record(ok),
+                    None => break,
+                },
             }
         }
         progress.current_page += 1;
