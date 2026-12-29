@@ -84,14 +84,36 @@ func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER")}
+	if probe != nil {
+		switch os.Getenv("DEPLOYMENT_MATCHING") {
+		case "", cluster.Go:
+		case cluster.Rust:
+			impl["matching"] = cluster.Rust
+			binaries[cluster.Rust] = os.Getenv("RUST_SERVER")
+		default:
+			t.Fatal("unknown deployment Matching implementation")
+		}
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Binaries: binaries,
 		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Kill()
+	if probe != nil {
+		for _, service := range cluster.Services {
+			binary := binaries[impl[service]]
+			pid := serviceProcess(t, c, service, binary)
+			defer func() {
+				if serviceProcess(t, c, service, binary) != pid {
+					t.Fatalf("%s was replaced during handoff", service)
+				}
+			}()
+		}
+	}
 	env, err := scenarios.Setup(ctx, c)
 	if err != nil {
 		t.Fatal(err)

@@ -1,8 +1,16 @@
 name: Disposable deployment Matching handoff
 on:
+  push:
+    branches: [wip/dec29-deployment-rust-matching]
   workflow_dispatch:
+    inputs:
+      matching:
+        type: choice
+        options: [go, rust]
+        default: go
 permissions:
   contents: read
+  actions: read
 jobs:
   deployment:
     runs-on: ubuntu-24.04
@@ -29,6 +37,8 @@ jobs:
       VISIBILITY_DBNAME: temporal_worker_eval_visibility
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'rust' }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -39,11 +49,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build the SDK Core workflow worker and SDK activity worker
+      - name: Build the isolated Worker and selected Matching server
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo build -p temporal-worker --locked --features sdk --example scheduler
+          if [[ "$DEPLOYMENT_MATCHING" == rust ]]; then
+            cargo build -p temporal-server --locked
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -81,6 +94,21 @@ jobs:
           jq --arg path "$PWD/cmd/evals/deployment_live_test.go" --arg fixture "$PWD/worker/testdata/deployment_live_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/live.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
           grep -F 'verified external signal headers' "$RESULTS/test.log"
+      - name: Compare Rust Matching with retained pinned Go results
+        if: env.DEPLOYMENT_MATCHING == 'rust'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52562735277 -n deployment-live -D "$RUNNER_TEMP/pinned"
+          grep -F -- '--- PASS: TestDeploymentLive ' "$RUNNER_TEMP/pinned/test.log"
+          project() {
+            sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((settled two families|dual replay|verified external signal headers).*)$/\1/p' "$1" | LC_ALL=C sort
+          }
+          project "$RUNNER_TEMP/pinned/test.log" > "$RESULTS/go.txt"
+          project "$RESULTS/test.log" > "$RESULTS/rust.txt"
+          test "$(wc -l < "$RESULTS/go.txt")" = 8
+          diff -u "$RESULTS/go.txt" "$RESULTS/rust.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
