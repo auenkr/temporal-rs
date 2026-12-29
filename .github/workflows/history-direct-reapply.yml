@@ -17,6 +17,10 @@ on:
         type: boolean
         description: Compare disabled and cleared time-skipping options with pinned Go History
         default: false
+      reset_ids:
+        type: boolean
+        description: Compare default and disabled reset request ID deduplication
+        default: false
       remote_callbacks:
         type: boolean
         description: Attach standby workflow callbacks to remote option events
@@ -54,7 +58,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        reset_id: ${{ fromJSON(inputs.reset_ids && '["default","rollback"]' || '[""]') }}
+        history: ${{ fromJSON((inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -83,7 +88,8 @@ jobs:
       REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
-      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_RESET_ID: ${{ matrix.reset_id }}
+      REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
@@ -126,6 +132,9 @@ jobs:
           fi
           if [[ "$REAPPLY_UPDATE_DELIVERY" == true ]]; then
             printf '\ncallback.allowedAddresses:\n  - value:\n      - Pattern: "127.0.0.1:18988"\n        AllowInsecure: true\n' >> "$DYNAMIC_CONFIG"
+          fi
+          if [[ "$REAPPLY_RESET_ID" == rollback ]]; then
+            printf '\nhistory.enableResetWorkflowRequestIdDeduplication:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           expected=8
@@ -183,6 +192,9 @@ jobs:
             test "$(grep -c '^SDK reset swap RUST_SERVER -> GO_SERVER ' "$RESULTS/reapply.trace")" = 1
             test "$(grep -c '^SDK reset replay verified ' "$RESULTS/reapply.trace")" = 2
           fi
+          if [[ -n "$REAPPLY_RESET_ID" ]]; then
+            test "$(grep -c "^reset ID mode=$REAPPLY_RESET_ID " "$RESULTS/reapply.trace")" -eq $((2*owners))
+          fi
           if [[ "$REAPPLY_REMOTE_UPDATES" == true ]]; then
             expected=$((expected+4*owners))
             test "$(grep -c '^remote updates verified$' "$RESULTS/reapply.trace")" -eq $((1*owners))
@@ -197,14 +209,15 @@ jobs:
       - name: Check formatting of direct reapplication
         if: env.REAPPLY_UPDATE_CALLBACKS == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
+          set -eo pipefail
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs)
           (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs)
           test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-direct-reapply-${{ matrix.history }}
+          name: history-direct-reapply-${{ matrix.history }}${{ matrix.reset_id && format('-{0}', matrix.reset_id) || '' }}
           path: |
             results/reapply.trace
             results/reapply-target.json

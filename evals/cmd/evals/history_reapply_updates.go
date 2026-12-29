@@ -129,6 +129,11 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 	if _, err := uuid.Parse(reset); err != nil || reset == base.RunId {
 		return fmt.Errorf("reset identity %q", reset)
 	}
+	if mode := os.Getenv("REAPPLY_RESET_ID"); mode != "" {
+		if err := checkResetRequestIDs(ctx, db, base.RunId, reset, start.RequestId, mode); err != nil {
+			return err
+		}
+	}
 	version, err := check(reset, 6, 7, map[int64]*update.Request{5: b})
 	if err != nil {
 		return err
@@ -155,5 +160,28 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 		return fmt.Errorf("changed reset base %v: %v", after, err)
 	}
 	fmt.Println("remote updates verified")
+	return nil
+}
+
+func checkResetRequestIDs(ctx context.Context, db *workerCluster, base, reset, original, mode string) error {
+	for _, run := range []string{base, reset} {
+		key := uuid.MustParse(run)
+		row, err := db.sql(ctx, fmt.Sprintf("SELECT encode(state,'hex') FROM executions WHERE run_id=decode('%x','hex')", key[:]))
+		if err != nil {
+			return err
+		}
+		data, err := hex.DecodeString(row)
+		var state persistence.WorkflowExecutionState
+		if err != nil || proto.Unmarshal(data, &state) != nil || state.RunId != run {
+			return fmt.Errorf("invalid reset execution state for %s", run)
+		}
+		id := state.CreateRequestId
+		ptr := state.RequestIds[id]
+		fresh := run == reset && mode == "default"
+		if _, err := uuid.Parse(id); err != nil || (id != original) != fresh || id == run || len(state.RequestIds) != 1 || ptr.GetEventType() != enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED || ptr.GetEventId() != 1 {
+			return fmt.Errorf("reset ID mode=%s run=%s original=%s create=%s requests=%v", mode, run, original, id, state.RequestIds)
+		}
+		fmt.Printf("reset ID mode=%s run=%s original=%s create=%s fresh=%t\n", mode, run, original, id, fresh)
+	}
 	return nil
 }
