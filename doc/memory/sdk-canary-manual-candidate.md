@@ -4,7 +4,7 @@ From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
 On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
 for application worker loss and **f7c0108a5** for the earlier evidence.
 On f7c0108a5 take **959031c4f**, **e6e392f02**, **0c951cf86**,
-**9a181384b**, **f314bb6b6** and this note in order. The alternative earlier
+**9a181384b**, **f314bb6b6** and **95d28418c** in order. The alternative earlier
 route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
@@ -27,6 +27,7 @@ branches or validation triggers. No production service files changed.
 | SDK application worker crash recovery | none | Replace the Go SDK application process during attempt one and reconcile the retry and stopped SQL |
 | SDK application worker crash recovery | sdk_defaults | Trace sticky and eager SDK task delivery on both homogeneous arms |
 | SDK application worker crash recovery | mixed | Use SDK defaults across eight Frontend, History and Matching combinations with Go system Worker |
+| SDK application worker crash recovery | rust_worker | Use SDK defaults across the complementary eight combinations with Rust system Worker |
 | Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
 
 Long history and baseline application loss each use static all-Go and all-Rust
@@ -39,7 +40,7 @@ The launcher keeps worker loss separate from live swaps, long histories
 and soak. Sticky caching and eager dispatch stay disabled for this
 baseline. [SDK defaults](sdk-canary-application-defaults.md) come from
 b9d02bd6d and fc023c1f0. [Mixed](sdk-canary-application-mixed.md) uses
-feee93dfe and 40b83fd8b. Both inputs default to false. Mixed implies
+feee93dfe and 40b83fd8b. All three inputs default to false. Rust Worker implies mixed mode and takes precedence over the Go Worker selection. Mixed implies
 SDK defaults. Sticky delivery records establish routing only, without
 measuring cache hits. The [cursor workflow](temporal-sdk-frontend-cursor.md)
 uses the net change through 0835a0306 including the SDK readiness probe.
@@ -213,3 +214,58 @@ rejected the opposite soak setting for each. No services or databases
 ran during replay. SQL mutation counts come from the original jobs.
 The mixed source fixes the system Worker to Go. Exclude the replay
 branch and any later Rust system Worker matrix from this evidence.
+
+## Complete recovery matrix
+
+On 95d28418c take **382681c07**, **1e0c4ecb9** and this note.
+The first adapts e49cc3e1d to the consolidated launcher. It preserves
+the soak, history and live exclusions. These picks include the
+[Rust Worker source notes](sdk-canary-application-rust-worker.md) from
+248830f6e. Skip the original picks and transient triggers.
+
+Use the two unpacked mixed ledgers in Go Worker then Rust Worker order.
+In an Actions checkout with GO_SERVER and RUST_SERVER set to the matching
+built binaries, run the following for the comparison and negative controls.
+
+```sh
+python3 evals/scripts/check-sdk-recovery-controls.py "$GO_LEDGER" "$RUST_LEDGER"
+```
+
+The underlying compare-sdk-workers.py accepts the same arguments for
+the positive comparison alone. Each input must contain exactly its
+eight planned arms. Role order is Frontend, History, Matching and
+system Worker. The two sources have different repository revisions
+and the same pinned Go server. The checker compares ordered application
+outcomes and reports observed routing differences separately. Each
+configuration contributes three recoveries. Comparing it with four
+neighbors does not add more independent recoveries.
+
+The combined matrix excludes the two homogeneous control ledgers,
+live server swaps and other SDK modes. The application uses the Go SDK
+throughout. Rust system Worker namespace scope does not prove batch
+job execution. Stopped SQL summaries describe the original service
+runs and provide no snapshot at application process death.
+
+[Actions 52477223974, job 162342815565](https://github.com/auenkr/temporal-rs/actions/runs/52477223974/job/162342815565)
+passed at 0e222c76d, which adds only the temporary verifier to 1e0c4ecb9.
+It built both servers and the evaluation tools, checked the six manual
+triggers and required all three loss inputs to default to false.
+It checked artifact names, IDs, source runs, revision files, archive
+digests and the Go pin before replay.
+
+| Source | Run | Artifact | Revision |
+|---|---|---|---|
+| Disabled baseline | 52469385146 | 18122438473 | 1387ed94b |
+| SDK defaults | 52470994884 | 18122958783 | bb8022cf4 |
+| Mixed Go Worker | 52472788340 | 18124404732 | 5c07e37eb |
+| Mixed Rust Worker | 52475061782 | 18124544678 | 4a1a5b806 |
+
+The two controls each passed six recoveries separately. The 16 mixed
+arms contributed 48 recoveries, 144 distinct closed runs and 16 matched
+SQL reports. All 32 single-role comparisons matched, eight per role.
+No routing differences were observed. The replay used temporary copies
+for 55 targeted rejections. These comprised 16 omitted arms, 16 missing
+roles, 16 implementation substitutions, two missing batch scopes, two
+duplicate plan entries, two unexpected live directories and reversed
+ledger order. Each had to fail for its expected reason. No services or
+databases were started for the replay.
