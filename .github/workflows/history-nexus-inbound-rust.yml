@@ -1,5 +1,7 @@
 name: Rust Frontend inbound Nexus callback parity
 on:
+  push:
+    branches: [wip/dec29-acb703-nexus-inbound-rust]
   workflow_dispatch:
 permissions:
   contents: read
