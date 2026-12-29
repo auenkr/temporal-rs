@@ -39,6 +39,9 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	swapHistory := os.Getenv("CANARY_SWAP_HISTORY") == "true"
 	crashCursor := os.Getenv("CANARY_CURSOR_CRASH") == "true"
+	if os.Getenv("CANARY_SPLIT_APPEND") == "true" && (os.Getenv("CANARY_APPEND_FAULT") != "true" || os.Getenv("CANARY_REVERSE_APPEND") == "true") {
+		return fmt.Errorf("split requires forward append faults")
+	}
 	if os.Getenv("CANARY_APPEND_FAULT") == "true" && !crashCursor {
 		return fmt.Errorf("append fixture requires cursor crash")
 	}

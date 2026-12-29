@@ -56,10 +56,15 @@ def verify_append(records, ns, run, step, settled):
             and original["identity"] == "append-fixture", "changed request")
     require(records["ended"][0] == rid and records["ended"][1], "missing failed call")
     phase, request, start, boundary, signals, nodes, waiter = records["inflight"]
+    committed = 0 if split else step - 1
     require(records["stopped"] == records["inflight"] and request == rid
-            and start == 329 + 4 * (step - 1) and signals == nodes == step - 1,
+            and start == 329 + 4 * (step - 1) and signals == committed
+            and nodes == (1 if split else committed),
             "wrong SQL signal evidence")
-    if step == 1:
+    if split:
+        require(phase == "state-write-blocked" and waiter > 0 and boundary == start,
+                "missing mutable state barrier")
+    elif step == 1:
         require(phase == "node-insert-blocked" and waiter > 0 and boundary == start,
                 "missing blocked insert")
     else:
@@ -67,10 +72,10 @@ def verify_append(records, ns, run, step, settled):
                 "missing committed signal")
     prior = records["prior"]
     require(start - 1 <= len(prior) <= start + 3 and prior == settled[:len(prior)]
-            and (step == 2 or len(prior) == start - 1), "wrong pre-retry prefix")
+            and (committed or len(prior) == start - 1), "wrong pre-retry prefix")
     require(records["accepted"] == [rid, start + 4, 1] and len(settled) == start + 3,
             "missing signal after retry")
-    for events, count in ((prior, step - 1), (settled, 1)):
+    for events, count in ((prior, committed), (settled, 1)):
         matches = [e["workflowExecutionSignaledEventAttributes"] for e in events
                    if e.get("workflowExecutionSignaledEventAttributes", {}).get("signalName") == signal]
         require(len(matches) == count and all(a["input"] == original["input"] for a in matches),
@@ -114,7 +119,10 @@ closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
 crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
 append_fault = os.getenv("CANARY_APPEND_FAULT") == "true"
+split = os.getenv("CANARY_SPLIT_APPEND") == "true"
+require(not split or append_fault, "split requires append faults")
 reverse = os.getenv("CANARY_REVERSE_APPEND") == "true"
+require(not (split and reverse), "split requires forward append faults")
 require(not reverse or append_fault, "reverse requires append faults")
 require(not append_fault or crash_cursor, "missing crash mode")
 require(not crash_cursor or swap_history, "cursor death requires History swap")

@@ -118,7 +118,19 @@ func interruptAppend(parent context.Context, c *cluster.Cluster, dir, name, run 
 	if next != int64(329+4*(step-1)) {
 		return 0, fmt.Errorf("unexpected append start %d", next)
 	}
-	if step == 1 {
+	split := os.Getenv("CANARY_SPLIT_APPEND") == "true"
+	if split {
+		_, err = db.Exec(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(72199);
+CREATE OR REPLACE FUNCTION hold_state() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.workflow_id='canary-01' AND NEW.signal_id=encode(NEW.run_id,'hex')::uuid::text || '-append-%d' THEN
+   PERFORM pg_advisory_xact_lock(72199);
+   RAISE EXCEPTION 'abandon interrupted mutable state';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER hold_state BEFORE INSERT ON signals_requested_sets FOR EACH ROW EXECUTE FUNCTION hold_state()`, step))
+	} else if step == 1 {
 		_, err = db.Exec(ctx, `SELECT pg_advisory_lock(72199);
 CREATE FUNCTION hold_node() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -148,8 +160,11 @@ CREATE TRIGGER tag_signal AFTER INSERT ON signals_requested_sets FOR EACH ROW EX
 	}
 	waiter := 0
 	phase := "commit-response-held"
-	if step == 1 {
+	if split || step == 1 {
 		phase = "node-insert-blocked"
+		if split {
+			phase = "state-write-blocked"
+		}
 		for waiter == 0 {
 			err = db.QueryRow(ctx, `SELECT coalesce(max(pid),0) FROM pg_locks WHERE locktype='advisory' AND objid=72199 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`).Scan(&waiter)
 			if err != nil {
@@ -175,7 +190,23 @@ CREATE TRIGGER tag_signal AFTER INSERT ON signals_requested_sets FOR EACH ROW EX
 			return err
 		}
 		fmt.Printf("%s %s request=%s next=%d signal=%d node=%d waiter=%d\n", stage, phase, request, boundary, signals, nodes, waiter)
-		if signals != step-1 || nodes != step-1 || (step == 1 && boundary != next) || (step == 2 && boundary <= next) {
+		if split {
+			if signals != 0 || nodes != 1 || boundary != next {
+				return fmt.Errorf("expected only the history node to be committed")
+			}
+			var tx int64
+			var data []byte
+			if err := db.QueryRow(ctx, "SELECT -txn_id,data FROM history_node WHERE tree_id=uuid_send($1::text::uuid) AND node_id=$2", run, next).Scan(&tx, &data); err != nil {
+				return err
+			}
+			evidence, err := json.Marshal(map[string]any{"Tx": tx, "Data": data})
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(file+"-"+stage+"-node.json", evidence, 0600); err != nil {
+				return err
+			}
+		} else if signals != step-1 || nodes != step-1 || (step == 1 && boundary != next) || (step == 2 && boundary <= next) {
 			return fmt.Errorf("unexpected commit evidence")
 		}
 		raw, err := json.Marshal([]any{phase, request, next, boundary, signals, nodes, waiter})
@@ -194,7 +225,9 @@ CREATE TRIGGER tag_signal AFTER INSERT ON signals_requested_sets FOR EACH ROW EX
 	if err := os.WriteFile(file+".killed", nil, 0600); err != nil {
 		return 0, err
 	}
-	if step == 1 {
+	if split {
+		_, err = db.Exec(ctx, "SELECT pg_advisory_unlock(72199); DROP TRIGGER hold_state ON signals_requested_sets")
+	} else if step == 1 {
 		_, err = db.Exec(ctx, "SELECT pg_advisory_unlock(72199); DROP TRIGGER hold_node ON history_node")
 	} else {
 		_, err = db.Exec(ctx, "DROP TRIGGER tag_signal ON signals_requested_sets")
