@@ -147,7 +147,7 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
     })
 }
 
-/// Dedicated eval queues share the namespace manager's ownership and drain logic.
+/// Dedicated eval queues use ring allocation unless per-host placement is requested.
 #[cfg(feature = "worker-batch")]
 async fn build_global(
     shared: &Shared,
@@ -230,6 +230,11 @@ async fn build_global(
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
         migration_fixture::bind(global, shared)?
+    } else {
+        global
+    };
+    let global = if std::env::var("TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL").as_deref() == Ok("1") {
+        global.with_per_host_placement()
     } else {
         global
     };

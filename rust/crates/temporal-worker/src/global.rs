@@ -59,9 +59,10 @@ pub struct Global {
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
+    per_host: bool,
 }
 
-fn check_namespace(name: &str) -> Result<(), String> {
+pub(crate) fn check_namespace(name: &str) -> Result<(), String> {
     if !name.starts_with("evals-") || name.len() <= 6 || name.trim() != name {
         return Err("global worker requires a dedicated evals- namespace".into());
     }
@@ -103,9 +104,16 @@ impl Global {
             deletion: None,
             reclaim_visibility: None,
             scanner: None,
+            per_host: false,
             history_scan: None,
             bound_scanners: Default::default(),
         })
+    }
+
+    /// Run the isolated global queue group once on each participating host.
+    pub fn with_per_host_placement(mut self) -> Self {
+        self.per_host = true;
+        self
     }
 
     /// Never attach a restore implementation to an ordinary global worker.
@@ -307,6 +315,10 @@ impl Global {
 
 #[async_trait]
 impl NamespaceRuntime for Global {
+    fn per_host_namespace(&self) -> Option<&str> {
+        self.per_host.then_some(self.namespace.as_str())
+    }
+
     fn components(&self, namespace: &Namespace) -> Vec<&'static str> {
         if namespace.name() != self.namespace {
             return Vec::new();
