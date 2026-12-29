@@ -1,5 +1,7 @@
 name: Continuous Nexus Frontend TLS across History replacement
 on:
+  push:
+    branches: [wip/dec29-acb703-nexus-continuous]
   workflow_dispatch:
 permissions:
   contents: read
