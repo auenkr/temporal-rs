@@ -1,6 +1,11 @@
 name: Temporal SDK pending timers across History replacement
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      expire_offline:
+        description: Keep History stopped through the short timer deadline
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,6 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_TIMER_HANDOFF: "true"
+      CANARY_TIMER_EXPIRY: ${{ inputs.expire_offline && 'true' || 'false' }}
       TIMER_ARMS: 'gggg grgg'
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -65,7 +71,7 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Replace History after terminal timeout with both timers pending in separate fresh namespaces
+      - name: Replace History after terminal timeout in separate fresh namespaces
         shell: bash
         run: |
           failed=0
@@ -96,7 +102,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-timer-handoff
+          name: ${{ env.CANARY_TIMER_EXPIRY == 'true' && 'temporal-sdk-timer-expiry' || 'temporal-sdk-timer-handoff' }}
           path: results
           if-no-files-found: error
           retention-days: 7

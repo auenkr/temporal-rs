@@ -9,6 +9,7 @@ import sys
 import uuid
 
 live = os.environ.get("CANARY_TIMER_HANDOFF") == "true"
+expiry = os.environ.get("CANARY_TIMER_EXPIRY") == "true"
 sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
 require = sdk["require"]
 task = ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED"]
@@ -45,6 +46,10 @@ def check(events):
     require(json.loads(base64.b64decode(payload["data"], validate=True)) == "StartToClose/fired/canceled", "result")
 
 
+def verify_window(proof, short, long):
+    require(proof["stopped"] < short < proof["sample"] <= proof["checked"] < long, "outage window")
+
+
 def check_handoff(before, after, arm, run, events, read):
     prefix = "live/timer-timeout"
     require(read(prefix+"-before.json") == before and read(prefix+"-after.json") == after, "manifests")
@@ -55,16 +60,30 @@ def check_handoff(before, after, arm, run, events, read):
             after == dict(before, history=new), "replacement")
     require(read(prefix+".resume") == ["timer-timeout", run] and
             read(prefix+"-before-open/"+run+".json")["events"] == events[:12], "prefix")
+    stage = "stopped" if expiry else "after"
     held = read(prefix+"-before-sql.json")
-    require(held == read(prefix+"-after-sql.json") and held["Next"] == 13 and held["Run"] == run and
+    require(held == read(prefix+"-"+stage+"-sql.json") and held["Next"] == 13 and held["Run"] == run and
             held["Workflow"] == "timer-timeout" and uuid.UUID(held["Branch"]).int and
             held["Shard"] > 0 and len(held["HistorySHA256"]) == 64, "open SQL")
     deadlines = read("live/before-deadlines.json")
     long, short = [e["timerStartedEventAttributes"]["timerId"] for e in events[10:12]]
-    require(deadlines == read("live/after-deadlines.json") and set(deadlines) == {long, short} and
+    require(deadlines == read("live/"+stage+"-deadlines.json") and set(deadlines) == {long, short} and
             deadlines[long] > deadlines[short] > 0, "deadlines")
     require(f'timer branch={held["Branch"]} next=13 pending=2/2/0' in
             (root / f"sql-{arm}.txt").read_text().splitlines(), "timer SQL")
+    if expiry:
+        proof = read("live/outage.json")
+        require(read("replay.json") == [run, "StartToClose/fired/canceled"], "replay")
+        verify_window(proof, deadlines[short], deadlines[long])
+        for key, value in (("stopped", deadlines[short]), ("sample", deadlines[short]),
+                           ("checked", deadlines[long])):
+            try:
+                verify_window(dict(proof, **{key: value}), deadlines[short], deadlines[long])
+            except ValueError as exc:
+                require(str(exc) == "outage window", "wrong window control")
+            else:
+                raise ValueError("accepted invalid outage window")
+        print(arm, "offline at deadline, replay passed, window controls=3")
     print(arm, before["history"]["impl"], "->", impl, "pending=2/2/0 branch", held["Branch"])
 
 

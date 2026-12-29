@@ -251,6 +251,9 @@ func run() error {
 		cmd.Env = append(cmd.Env, localLoss)
 	}
 	if mode == timerHandoff {
+		if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+			cmd.Env = append(cmd.Env, timerExpiry)
+		}
 		cmd.Env = append(cmd.Env, "CANARY_TIMER_TIMEOUT=true")
 		live = "history"
 	}
@@ -349,6 +352,7 @@ const (
 	localHistory  = "CANARY_LOCAL_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
+	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
 	searchPages   = "CANARY_SEARCH_PAGES=true"
 )
@@ -372,12 +376,14 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages bool
+	var swap, loss, pages, expiry bool
 	var change string
 	for _, entry := range env {
 		switch entry {
 		case "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, localHistory:
 			mode = entry
+		case timerExpiry:
+			expiry = true
 		case searchSwap:
 			swap = true
 		case searchPages:
@@ -395,6 +401,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
 		return "", fmt.Errorf("search pages require Frontend replacement")
+	}
+	if expiry && mode != timerHandoff {
+		return "", fmt.Errorf("timer expiry requires History handoff")
 	}
 	if (swap && mode != search) || (loss && mode != localActivity) {
 		return "", fmt.Errorf("search swap or local loss missing its dedicated mode")
@@ -414,7 +423,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+		if (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}

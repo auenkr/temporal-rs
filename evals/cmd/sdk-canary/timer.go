@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -82,11 +83,32 @@ func timerProbe(ctx context.Context, c client.Client, dir string) error {
 	}
 	var result string
 	err = r.Get(ctx, &result)
-	if _, e := collect(ctx, c, dir, id, r.GetRunID()); e != nil {
+	h, e := collect(ctx, c, dir, id, r.GetRunID())
+	if e != nil {
 		return e
 	}
 	if err != nil || result != "StartToClose/fired/canceled" {
 		return fmt.Errorf("timer result %q: %v", result, err)
+	}
+	if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+		raw, err := os.ReadFile(filepath.Join(dir, "live", "outage.json"))
+		if err != nil {
+			return err
+		}
+		var proof struct{ Checked int64 }
+		if json.Unmarshal(raw, &proof) != nil || proof.Checked <= 0 || len(h.Events) != 18 ||
+			h.Events[12].GetTimerFiredEventAttributes() == nil || h.Events[12].EventTime.AsTime().UnixNano() <= proof.Checked {
+			return fmt.Errorf("missing post-outage timer fire")
+		}
+		replayer := worker.NewWorkflowReplayer()
+		replayer.RegisterWorkflow(TimerHandoff)
+		if err := replayer.ReplayWorkflowHistory(nil, h); err != nil {
+			return err
+		}
+		fmt.Printf("timer replay passed run=%s fired=%d\n", r.GetRunID(), h.Events[12].EventTime.AsTime().UnixNano())
+		if err := write(dir, "replay.json", []string{r.GetRunID(), result}); err != nil {
+			return err
+		}
 	}
 	return write(dir, "timer.json", map[string]string{"run": r.GetRunID(), "result": result})
 }
@@ -115,6 +137,19 @@ func awaitTimerSwap(ctx context.Context, c client.Client, dir, id, run string) e
 	}
 	if err := os.Rename(filepath.Join(live, "pending"), filepath.Join(live, id+".ready")); err != nil {
 		return err
+	}
+	if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+		// The normal 40-second poll ends before the one-minute timer.
+		for {
+			if _, err := os.Stat(filepath.Join(live, id+".resume")); !os.IsNotExist(err) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
 	}
 	return poll(ctx, func() error {
 		_, err := os.Stat(filepath.Join(live, id+".resume"))

@@ -22,6 +22,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	local := os.Getenv("CANARY_LOCAL_HISTORY") == "true"
 	search := os.Getenv("CANARY_SEARCH_SWAP") == "true"
 	timer := os.Getenv("CANARY_TIMER_HANDOFF") == "true"
+	expiry := os.Getenv("CANARY_TIMER_EXPIRY") == "true"
 	single := timer || reset || local || search
 	if single {
 		targets = []string{cluster.Rust}
@@ -155,6 +156,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
+		if expiry {
+			if err := waitForExpiry(ctx, c, dir, id); err != nil {
+				return err
+			}
+		}
 		if crashCursor {
 			if err := c.RecoverHistory(ctx, next); err != nil {
 				return err
@@ -174,8 +180,10 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		if err := check("live/" + id + "-after"); err != nil {
 			return err
 		}
-		if err := openSQL(ctx, dir, id, "after"); err != nil {
-			return err
+		if !expiry {
+			if err := openSQL(ctx, dir, id, "after"); err != nil {
+				return err
+			}
 		}
 		if err := os.Rename(ready, filepath.Join(dir, id+".resume")); err != nil {
 			return err

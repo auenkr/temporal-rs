@@ -96,7 +96,11 @@ func checkOpen(dir, workflow, stage string) error {
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		valid = workflow == "local-42"
 	}
-	if !valid || (stage != "before" && stage != "after") {
+	second := "after"
+	if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+		second = "stopped"
+	}
+	if !valid || (stage != "before" && stage != second) {
 		return fmt.Errorf("unexpected open stage")
 	}
 	arm := filepath.Base(filepath.Dir(dir))
@@ -202,7 +206,7 @@ FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 LIMIT 2`, s.
 			return err
 		}
 	}
-	if stage == "after" {
+	if stage == second {
 		var before openProof
 		if err := read(dir, workflow+"-before-sql.json", &before); err != nil {
 			return err

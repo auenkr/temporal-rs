@@ -89,3 +89,16 @@ func TestDedicatedModePages(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedModeTimerExpiry(t *testing.T) {
+	for _, arm := range []string{"gggg", "grgg"} {
+		if mode, err := dedicatedMode(arm, "", []string{timerExpiry, timerHandoff}); err != nil || mode != timerHandoff {
+			t.Fatal(arm, mode, err)
+		}
+	}
+	for _, flags := range [][]string{{timerExpiry}, {timerExpiry, "CANARY_TIMER_TIMEOUT=true"}, {timerHandoff, timerExpiry, localHistory}} {
+		if _, err := dedicatedMode("gggg", "", flags); err == nil {
+			t.Fatal("accepted incompatible timer expiry", flags)
+		}
+	}
+}

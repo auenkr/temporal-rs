@@ -40,8 +40,9 @@ func verifyTimers(dir, stage string, shard int32, h *history.History, rows []tim
 		event := h.Events[info.StartedEventId-1]
 		a := event.GetTimerStartedEventAttributes()
 		delay := map[int64]time.Duration{11: 3 * time.Minute, 12: time.Minute}[info.StartedEventId]
+		due := stage == "stopped" && info.StartedEventId == 12
 		if a.GetTimerId() != row.ID || a.GetStartToFireTimeout().AsDuration() != delay ||
-			!info.ExpiryTime.AsTime().Equal(event.EventTime.AsTime().Add(delay)) || !info.ExpiryTime.AsTime().After(time.Now()) {
+			!info.ExpiryTime.AsTime().Equal(event.EventTime.AsTime().Add(delay)) || info.ExpiryTime.AsTime().After(time.Now()) == due {
 			return fmt.Errorf("timer %s no longer pending at original deadline", row.ID)
 		}
 		expiries[row.ID] = info.ExpiryTime.AsTime().UnixNano()
@@ -58,7 +59,11 @@ func verifyTimers(dir, stage string, shard int32, h *history.History, rows []tim
 
 func closedTimers(ctx context.Context, dir, run string, s *snapshot) error {
 	var p openProof
-	if err := read(dir, "live/timer-timeout-after-sql.json", &p); err != nil {
+	stage := "after"
+	if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
+		stage = "stopped"
+	}
+	if err := read(dir, "live/timer-timeout-"+stage+"-sql.json", &p); err != nil {
 		return err
 	}
 	if p.Run != run || p.Next != 13 || p.Namespace != s.Namespace || p.Shard != s.Current[0].Shard || p.Branch != s.Nodes[run][0].Branch {
