@@ -7,6 +7,15 @@ from pathlib import Path
 
 sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
 require, load, roles = sdk["require"], sdk["load"], sdk["ROLES"]
+mode = os.getenv("CANARY_CRASH", "false")
+require(mode in ("true", "false"), "unknown crash mode")
+crash = mode == "true"
+
+
+def verify_death(row, role, wid, rid, old, new):
+    require(row == {"role": role, "workflow": wid, "run": rid, "signal": "SIGKILL",
+                    "pid": old["pid"], "from": old["impl"], "to": new["impl"]},
+            "wrong death record")
 
 
 def transitions(role, before, middle, final):
@@ -43,9 +52,21 @@ def verify_live(role, data, directory):
         except ValueError:
             continue
         raise ValueError("accepted incorrect replacement")
-    for wid in ("canary-01", "canary-02"):
+    deaths = {p.name for p in directory.glob("*-death.json")}
+    require(deaths == ({"canary-01-death.json", "canary-02-death.json"} if crash else set()),
+            "unexpected death evidence")
+    for wid, old, new in (("canary-01", initial, middle), ("canary-02", middle, final)):
         rid = data[wid + ".result"][1]
         require(load(directory / (wid + ".resume")) == [wid, rid], "handoff identity")
+        if crash:
+            death = load(directory / (wid + "-death.json"))
+            verify_death(death, role, wid, rid, old[role], new[role])
+            for change in ({"signal": "SIGTERM"}, {"pid": new[role]["pid"]}, {"run": "wrong"}):
+                try:
+                    verify_death({**death, **change}, role, wid, rid, old[role], new[role])
+                except ValueError:
+                    continue
+                raise ValueError("accepted incorrect death record")
         history = data[rid + ".json"]["events"]
         prefix = None
         for stage in ("before", "after"):
@@ -89,4 +110,7 @@ for arm in ("gggg", *roles):
         require(actual == baseline, f"{arm} differs from Go")
     print(arm, "verified", len(runs), "closed runs")
 require(len(ids) == 45, "wrong execution total")
-print("8 live replacements, 45 distinct closed runs, 82 rejection controls passed")
+if crash:
+    print("8 SIGKILL recoveries, 45 distinct closed runs, 106 rejection controls passed")
+else:
+    print("8 live replacements, 45 distinct closed runs, 82 rejection controls passed")

@@ -66,7 +66,10 @@ func handoff(ctx context.Context, c client.Client, dir, id, run string) error {
 			return err
 		}
 		if phase == "before" {
-			if err := write(dir, id+".ready", []string{id, run}); err != nil {
+			if err := write(dir, id+".pending", []string{id, run}); err != nil {
+				return err
+			}
+			if err := os.Rename(filepath.Join(dir, id+".pending"), filepath.Join(dir, id+".ready")); err != nil {
 				return err
 			}
 		}

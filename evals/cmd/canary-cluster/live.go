@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,7 +44,31 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		if err := check("live/" + id + "-before"); err != nil {
 			return err
 		}
-		if err := c.StopService(role); err != nil {
+		if os.Getenv("CANARY_CRASH") == "true" {
+			var open []string
+			raw, err := os.ReadFile(ready)
+			if err != nil {
+				return err
+			}
+			if json.Unmarshal(raw, &open) != nil || len(open) != 2 || open[0] != id || open[1] == "" {
+				return fmt.Errorf("missing open run for %s", id)
+			}
+			pid, err := c.CrashCanaryService(role)
+			if err != nil {
+				return err
+			}
+			proof, err := json.Marshal(map[string]any{
+				"role": role, "pid": pid, "signal": "SIGKILL", "workflow": id, "run": open[1],
+				"from": impl[role], "to": next,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("reaped %s\n", proof)
+			if err := os.WriteFile(filepath.Join(dir, id+"-death.json"), proof, 0600); err != nil {
+				return err
+			}
+		} else if err := c.StopService(role); err != nil {
 			return err
 		}
 		// The launcher owns the implementation map passed to cluster.Start.

@@ -1,6 +1,14 @@
 name: Temporal live SDK rollback
 on:
   workflow_dispatch:
+    inputs:
+      crash:
+        type: boolean
+        description: Kill and reap the selected service instead of graceful shutdown
+        default: false
+  push:
+    branches: [wip/dec29-sdk-canary-crash]
+    paths: [.github/workflows/temporal-sdk-live.yml]
 permissions:
   contents: read
 jobs:
@@ -16,6 +24,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      CANARY_CRASH: ${{ github.event_name == 'push' || inputs.crash }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -43,7 +52,7 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go evals/internal/cluster/canary_crash.go | tee results/format.patch
           go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
           go version -m bin/sdk-canary | tee results/modules.txt
           grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
@@ -87,7 +96,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-live
+          name: ${{ env.CANARY_CRASH == 'true' && 'temporal-sdk-crash' || 'temporal-sdk-live' }}
           path: results
           if-no-files-found: error
           retention-days: 7
