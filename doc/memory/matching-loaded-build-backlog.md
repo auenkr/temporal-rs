@@ -174,8 +174,9 @@ History refuses to start a task twice, so a second dispatch never reaches a poll
 only shows in `tasks_dropped` with reason `invalid`. The check adds a copy of a started
 task on purpose to see that this is counted.
 
-Go dispatches two started activities again, in each of the four runs. Rust did so in
-none. In the first run the Go log shows a second instance of the pinned queue of
+Go dispatched two started activities again in each of the four runs below, and in two
+of the three later crash runs (not in 52609959879), so it depends on timing. Rust did
+so in none. In the first run the Go log shows a second instance of the pinned queue of
 partition 5 starting while the idle one stops, and `Activity task already started`
 twice after the next reload. Go removes a versioned queue from its partition before it
 saves the ack level, and its matcher still runs meanwhile. That a waiting task then
@@ -197,6 +198,51 @@ Limits:
 
 - One Matching host on PostgreSQL. Tasks are added and polled directly in Matching.
   Frontend, History and Worker are Go.
-- Takeover is a graceful stop, not a crash. At most 6 tasks of a type wait at once.
+- Takeover here is a graceful stop. For a crash see the next section. At most 6 tasks of a type wait at once.
+- Pinned workflow tasks, ramping versions, sticky queues and the fair backlog were
+  not run.
+
+## Takeover after a crash
+
+Branch `t3/claude-matching-crash-delivery`, on top of the branch above. It only adds a
+check (`inspectCrash`). No mismatch was found that needs a change in Rust.
+
+Matching is killed with SIGKILL and replaced by the other implementation, Go to Rust
+and then Rust to Go. The ack level is normally saved about once a minute and on a
+graceful stop, so after a crash the next owner can read tasks again that were already
+started or moved. Two things are counted separately:
+
+- Worker-visible: a poll returns a task token. A second one for a task is a duplicate.
+- Internal reoffer: Matching offers the task again, History answers that it is already
+  started, and Matching drops it. It only shows in `tasks_dropped`, reason `invalid`.
+
+Before the crash each family has tasks on the root and partition 5. One poll round
+starts two workflow tasks and two activities. Results, the same in both directions and
+in all three runs:
+
+| Tasks | Waiting at the crash | Returned to a worker | Internal reoffers |
+| --- | --- | --- | --- |
+| Workflow tasks for the current version | 4 | each once | 2, as many as were started |
+| Pinned activities, 4 moved from the default queue and 4 stored in the pinned queue | 6 | each once | 6, as many as 2 started and 4 moved |
+| Pinned activities, version registered only after the takeover | 4 | each once | 0 |
+
+No started task was returned to a worker again. A second poll round was empty and the
+backlog was 0. The other services kept their processes.
+
+The four extra activity reoffers fit the move: the default queue's ack level was not
+saved, so the new owner moves those tasks again and a second copy exists. Only the
+totals per type and partition are measured, not which task was dropped. The split
+between the partitions varies by run. The check accepts from 1 up to the number of
+started and moved tasks, since an ack level saved just before the crash lowers it.
+
+Results on Actions, all for `12531bd99` and all passed: 52606993200, 52609953849 and
+52609959879.
+
+Limits:
+
+- One Matching host on PostgreSQL. Tasks are added and polled directly in Matching.
+  Frontend, History and Worker are Go.
+- The crash happens between polls. A crash after History records a start but before the
+  worker gets the reply was not tested. Neither was one during a write or a move.
 - Pinned workflow tasks, ramping versions, sticky queues and the fair backlog were
   not run.
