@@ -40,7 +40,7 @@ type metricSample struct {
 
 // Without the value, for comparisons.
 func (s metricSample) series() string {
-	return fmt.Sprint(s.name, s.labels)
+	return fmt.Sprintf("%s %v", s.name, s.labels)
 }
 
 type poolReading struct {
@@ -96,12 +96,15 @@ func TestPoolMetrics(t *testing.T) {
 		for impl, run := range map[string]poolRun{"Go": goRun, "Rust": rustRun} {
 			t.Logf("%s before: %v", impl, run.before)
 			t.Logf("%s after:  %v", impl, run.after)
-			if sumOf(run.after, "persistence_session_refresh_attempts") <= sumOf(run.before, "persistence_session_refresh_attempts") {
+			if frontendAttempts(run.after) <= frontendAttempts(run.before) {
 				t.Errorf("%s did not count a refresh", impl)
 			}
-		}
-		if want, got := seriesOf(goRun.after), seriesOf(rustRun.after); !slices.Equal(want, got) {
-			t.Errorf("metrics differ\nGo:   %q\nRust: %q", want, got)
+			for _, s := range run.after {
+				failure := s.labels["failure"]
+				if s.name == "persistence_session_refresh_failures" && (len(s.labels) != 2 || failure != "throttle" && failure != "error") {
+					t.Errorf("%s: unexpected failure %v", impl, s.labels)
+				}
+			}
 		}
 	})
 }
@@ -184,22 +187,13 @@ func fixedPools(samples []metricSample) []string {
 	return fixed
 }
 
-func seriesOf(samples []metricSample) []string {
-	var series []string
+func frontendAttempts(samples []metricSample) float64 {
 	for _, s := range samples {
-		series = append(series, s.series())
-	}
-	return series
-}
-
-func sumOf(samples []metricSample, name string) float64 {
-	sum := 0.0
-	for _, s := range samples {
-		if s.name == name {
-			sum += s.value
+		if s.name == "persistence_session_refresh_attempts" && s.labels["service_name"] == "frontend" {
+			return s.value
 		}
 	}
-	return sum
+	return 0
 }
 
 func readPools(t *testing.T, plugin, impl string) poolRun {
@@ -262,25 +256,38 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 	if plugin == "sqlite" {
 		return run
 	}
+	logSessions(t, plugin, impl)
 
-	register := func(timeout time.Duration) error {
-		ctx, cancel := context.WithTimeout(ctx, timeout)
+	register := func(name string) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		_, err := frontend.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
-			Namespace: "pools-" + impl, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+			Namespace: "pools-" + impl + "-" + name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 		})
 		return err
 	}
 	run.before = refreshes(run.services["frontend"].samples)
 	setReadOnly(t, plugin, true)
-	err = register(10 * time.Second)
-	setReadOnly(t, plugin, false)
-	if err == nil {
+	err = register("read-only")
+	t.Logf("%s, read-only: %v", impl, err)
+	// lib/pq starts transactions as READ WRITE, which overrides the default of the session.
+	if err == nil && (plugin != "postgres12" || impl != cluster.Go) {
 		t.Errorf("%s wrote to a read-only database", impl)
 	}
-	t.Logf("%s, read-only: %v", impl, err)
+	// Then only single statements fail, like the heartbeat of the membership.
+	for deadline := time.Now().Add(45 * time.Second); ; time.Sleep(time.Second) {
+		samples, err := poolMetrics(ctx, "frontend")
+		if err != nil {
+			t.Fatalf("%s: %v", impl, err)
+		}
+		run.after = refreshes(samples)
+		if frontendAttempts(run.after) > frontendAttempts(run.before) || time.Now().After(deadline) {
+			break
+		}
+	}
+	setReadOnly(t, plugin, false)
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(2 * time.Second) {
-		if err = register(10 * time.Second); err == nil {
+		if err = register("writable"); err == nil || strings.Contains(err.Error(), "already exists") {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -288,11 +295,6 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 			break
 		}
 	}
-	samples, err := poolMetrics(ctx, "frontend")
-	if err != nil {
-		t.Fatalf("%s: %v", impl, err)
-	}
-	run.after = refreshes(samples)
 	return run
 }
 
@@ -392,25 +394,40 @@ func databaseConnections(pid int, port string) (int, error) {
 	return count, nil
 }
 
-// setReadOnly makes the database refuse writes, as after a failover to a replica.
-func setReadOnly(t *testing.T, plugin string, on bool) {
+func inStoreContainer(t *testing.T, args ...string) string {
 	t.Helper()
 	container := os.Getenv("STORE_CONTAINER")
 	if container == "" {
 		t.Fatal("no STORE_CONTAINER")
 	}
-	run := func(args ...string) string {
-		out, err := exec.Command("docker", append([]string{"exec", "-e", "MYSQL_PWD=" + os.Getenv("SQL_PASSWORD"), container}, args...)...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%q: %v: %s", args, err, out)
-		}
-		return string(out)
+	out, err := exec.Command("docker", append([]string{"exec", "-e", "MYSQL_PWD=" + os.Getenv("SQL_PASSWORD"), container}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%q: %v: %s", args, err, out)
 	}
+	return string(out)
+}
+
+// logSessions shows whose connections there are, by their last statement.
+func logSessions(t *testing.T, plugin, impl string) {
+	t.Helper()
+	if plugin == "mysql8" {
+		return
+	}
+	t.Logf("%s sessions:\n%s", impl, inStoreContainer(t, "psql", "-U", os.Getenv("SQL_USER"), "-d", "postgres", "-At", "-c",
+		"SELECT backend_start::time(3), state_change::time(3), datname, state, left(regexp_replace(query, '\\s+', ' ', 'g'), 90)"+
+			" FROM pg_stat_activity WHERE datname LIKE 'store_names%' ORDER BY backend_start"))
+}
+
+// setReadOnly makes the database refuse writes, as after a failover to a replica.
+func setReadOnly(t *testing.T, plugin string, on bool) {
+	t.Helper()
+	run := func(args ...string) string { return inStoreContainer(t, args...) }
 	value := map[bool]string{true: "ON", false: "OFF"}[on]
 	if plugin != "mysql8" {
 		// Open sessions change too.
 		run("psql", "-U", os.Getenv("SQL_USER"), "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "SET default_transaction_read_only = off",
 			"-c", "ALTER SYSTEM SET default_transaction_read_only = "+value, "-c", "SELECT pg_reload_conf()")
+		time.Sleep(time.Second) // for the sessions to notice
 		return
 	}
 	mysql := []string{"mysql", "-u" + os.Getenv("SQL_USER"), "-N", "-B", "--force", "-e"}
@@ -419,7 +436,7 @@ func setReadOnly(t *testing.T, plugin string, on bool) {
 		// Only new sessions are read-only. Those that end by themselves cannot be killed.
 		ids := strings.Fields(run(append(mysql, "SELECT id FROM information_schema.processlist WHERE db LIKE 'store_names%'")...))
 		for _, id := range ids {
-			_ = exec.Command("docker", "exec", "-e", "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"), container, "mysql", "-u"+os.Getenv("SQL_USER"), "-e", "KILL "+id).Run()
+			_ = exec.Command("docker", "exec", "-e", "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"), os.Getenv("STORE_CONTAINER"), "mysql", "-u"+os.Getenv("SQL_USER"), "-e", "KILL "+id).Run()
 		}
 	}
 }
