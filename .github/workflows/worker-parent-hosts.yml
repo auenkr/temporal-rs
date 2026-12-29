@@ -1,7 +1,5 @@
 name: Scoped parent-close two-host takeover
 on:
-  push:
-    branches: [wip/dec29-parent-inflight]
   workflow_dispatch:
     inputs:
       inflight:
@@ -32,7 +30,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: parent_hosts
-      PARENT_INFLIGHT: ${{ github.event_name == 'push' || inputs.inflight }}
+      PARENT_INFLIGHT: ${{ inputs.inflight }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
