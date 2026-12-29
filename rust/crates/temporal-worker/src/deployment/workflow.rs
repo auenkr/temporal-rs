@@ -10,6 +10,7 @@ pub mod reads;
 pub use propagation::register_matching;
 mod version;
 pub use creation::register_start;
+pub(crate) use version::compute::register_controller_status;
 #[cfg(feature = "sdk")]
 pub(crate) use version::compute::register_status;
 
