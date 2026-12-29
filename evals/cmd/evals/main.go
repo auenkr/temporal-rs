@@ -951,6 +951,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				if err := historyPeerProof(ctx, dir, proofName, impl["history"], "after", c.PIDs()); err != nil {
 					return err
 				}
+				if scenario.Name == "child_workflow" && s.Status == report.Passed {
+					if err := env.WriteChildEvents(ctx, dir, n); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)

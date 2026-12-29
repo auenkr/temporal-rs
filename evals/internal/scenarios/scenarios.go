@@ -39,6 +39,7 @@ type Env struct {
 	BatchOwner *string
 	worker     worker.Worker
 	observed   *[]client.WorkflowRun
+	terminated []childClose
 }
 
 type Scenario struct {
