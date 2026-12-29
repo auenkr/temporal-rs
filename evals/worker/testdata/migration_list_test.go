@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,11 @@ func listProbe(ctx workflow.Context, in listProbeInput) error {
 		TaskQueue: in.Queue, StartToCloseTimeout: 15 * time.Second,
 		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
 	})
+	if in.Method == "CountWorkflow" || in.Method == "ShardedCountWorkflow" {
+		return workflow.ExecuteActivity(ctx, in.Method, &ws.CountWorkflowExecutionsRequest{
+			Namespace: in.Namespace, Query: in.Query,
+		}).Get(ctx, nil)
+	}
 	return workflow.ExecuteActivity(ctx, in.Method, &ws.ListWorkflowExecutionsRequest{
 		Namespace: in.Namespace, Query: in.Query, PageSize: in.Size, NextPageToken: in.Token,
 	}).Get(ctx, nil)
@@ -86,7 +92,10 @@ func TestReadOnlyMigrationList(t *testing.T) {
 	ns := "evals-migration-" + uuid.NewString()
 	env, err := serverEnvironment()
 	require.NoError(t, err)
-	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "COUNT_GATE="+t.TempDir())
+	for _, entry := range env {
+		require.False(t, strings.HasPrefix(entry, "TEMPORAL_WORKER_MIGRATION_COUNTS="))
+	}
+	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_LIST=1")
 	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Go}
 	original := cluster.Services
 	cluster.Services = []string{"matching", "history", "frontend"}
@@ -148,18 +157,29 @@ func TestReadOnlyMigrationList(t *testing.T) {
 			run, err := cli.ExecuteWorkflow(ctx, options(), listProbe, in)
 			require.NoError(t, err)
 			err = run.Get(ctx, nil)
-			if reject {
+			count := in.Method == "CountWorkflow" || in.Method == "ShardedCountWorkflow"
+			if count {
+				var app *temporal.ApplicationError
+				require.ErrorAs(t, err, &app)
+				require.Equal(t, "ActivityNotRegisteredError", app.Type())
+				prefix := "unable to find activity type: " + in.Method + ". Supported types: "
+				require.True(t, strings.HasPrefix(app.Message(), prefix), app.Message())
+				supported := strings.TrimPrefix(app.Message(), prefix)
+				require.NotContains(t, supported, "CountWorkflow")
+				require.Contains(t, supported, strings.Replace(in.Method, "CountWorkflow", "ListWorkflows", 1))
+			} else if reject {
 				var app *temporal.ApplicationError
 				require.ErrorAs(t, err, &app)
 				require.Equal(t, "InvalidArgument", app.Type())
 				require.True(t, app.NonRetryable())
 				require.Equal(t, "invalid migration list request", app.Message())
 				return listProbePage{}, ""
+			} else {
+				require.NoError(t, err)
 			}
-			require.NoError(t, err)
 			it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var data string
-			var scheduled, started int64
+			var scheduled, started, failed int64
 			for it.HasNext() {
 				e, err := it.Next()
 				require.NoError(t, err)
@@ -182,6 +202,7 @@ func TestReadOnlyMigrationList(t *testing.T) {
 					started = e.EventId
 				}
 				if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
+					require.False(t, count)
 					require.Positive(t, started)
 					require.Equal(t, started, a.StartedEventId)
 					require.Equal(t, scheduled, a.ScheduledEventId)
@@ -189,6 +210,20 @@ func TestReadOnlyMigrationList(t *testing.T) {
 					require.Len(t, a.Result.GetPayloads(), 1)
 					data = string(a.Result.Payloads[0].Data)
 				}
+				if a := e.GetActivityTaskFailedEventAttributes(); a != nil {
+					require.True(t, count)
+					require.Zero(t, failed)
+					require.Positive(t, started)
+					require.Equal(t, started, a.StartedEventId)
+					require.Equal(t, scheduled, a.ScheduledEventId)
+					require.Equal(t, "ActivityNotRegisteredError", a.Failure.GetApplicationFailureInfo().GetType())
+					failed = e.EventId
+				}
+			}
+			if count {
+				require.Positive(t, failed)
+				t.Logf("unregistered frontend=%s queue=%s method=%s", frontend, in.Queue, in.Method)
+				return listProbePage{}, ""
 			}
 			var page listProbePage
 			require.NoError(t, json.Unmarshal([]byte(data), &page))
@@ -198,6 +233,8 @@ func TestReadOnlyMigrationList(t *testing.T) {
 			for _, in := range []listProbeInput{
 				{ns, query, primitives.MigrationActivityTQ, "ListWorkflows", 2, nil},
 				{ns, query, primitives.MigrationShardedActivityTQ, "ShardedListWorkflows", 2, nil},
+				{ns, query, primitives.DefaultWorkerTaskQueue, "ListWorkflows", 2, nil},
+				{ns, query, primitives.DefaultWorkerTaskQueue, "ShardedListWorkflows", 2, nil},
 			} {
 				seen := map[string]string{}
 				for _, size := range []int{2, 1, 0} {
@@ -223,7 +260,7 @@ func TestReadOnlyMigrationList(t *testing.T) {
 			require.NoError(t, c.CrashService("worker"))
 			continue
 		}
-		require.Len(t, pages, 6)
+		require.Len(t, pages, 12)
 		for i, ref := range pages {
 			page, data := probe(ref.input, false)
 			require.JSONEq(t, comparableListPage(t, ref.data, since), comparableListPage(t, data, since))
@@ -234,17 +271,24 @@ func TestReadOnlyMigrationList(t *testing.T) {
 				_, next := probe(resume, false)
 				require.JSONEq(t, pages[i+1].data, next)
 			}
-			t.Logf("matched frontend=%s method=%s resumed=%t page=%s", frontend, ref.input.Method, len(ref.input.Token) > 0, data)
+			t.Logf("matched frontend=%s queue=%s method=%s resumed=%t page=%s", frontend, ref.input.Queue, ref.input.Method, len(ref.input.Token) > 0, data)
 		}
-		for _, bad := range []int32{-1, 0, 1001} {
-			in := pages[0].input
-			in.Size = bad
-			probe(in, true)
+		for _, offset := range []int{0, 6} {
+			for _, bad := range []int32{-1, 0, 1001} {
+				in := pages[offset].input
+				in.Size = bad
+				probe(in, true)
+			}
+			other := pages[offset+3].input
+			other.Namespace = "other"
+			probe(other, true)
+			for _, i := range []int{offset, offset + 3} {
+				in := pages[i].input
+				in.Method = strings.Replace(in.Method, "ListWorkflows", "CountWorkflow", 1)
+				probe(in, false)
+			}
 		}
-		other := pages[3].input
-		other.Namespace = "other"
-		probe(other, true)
 	}
 	wait(3)
-	t.Logf("verified list frontend=%s pages=6 guards=4", frontend)
+	t.Logf("verified list-only frontend=%s pages=12 guards=8 counts-disabled=4", frontend)
 }

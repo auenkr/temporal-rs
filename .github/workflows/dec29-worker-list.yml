@@ -49,15 +49,15 @@ jobs:
           mkdir -p bin results
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           cd evals
-          test -z "$(gofmt -l worker/testdata/migration_list_test.go)"
+          test -z "$(gofmt -l worker/testdata/migration_list_{test,worker}.go)"
           cp worker/testdata/migration_list_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
           cd ../go
           worker="$PWD/service/worker/worker.go"
-          sed 's/NewWorker(sdkClient, activityWorkerOptions.TaskQueue,/NewWorker(wm.countClient(activityWorkerOptions.TaskQueue, sdkClient), activityWorkerOptions.TaskQueue,/' "$worker" > "$RUNNER_TEMP/worker.go"
-          test "$(grep -c 'wm.countClient(' "$RUNNER_TEMP/worker.go")" = 1
+          sed -E 's/NewWorker\(sdkClient, (activityWorkerOptions.TaskQueue|primitives.DefaultWorkerTaskQueue),/NewWorker(wm.listClient(\1, sdkClient), \1,/' "$worker" > "$RUNNER_TEMP/worker.go"
+          test "$(grep -c 'wm.listClient(' "$RUNNER_TEMP/worker.go")" = 2
           jq -n --arg w "$worker" --arg go "$PWD" --arg tmp "$RUNNER_TEMP" --arg src "$GITHUB_WORKSPACE/evals/worker/testdata" \
-            '{Replace:{($w):($tmp+"/worker.go"),($go+"/service/worker/eval_count.go"):($src+"/count_handoff_worker.go")}}' > "$RUNNER_TEMP/list.json"
+            '{Replace:{($w):($tmp+"/worker.go"),($go+"/service/worker/eval_list.go"):($src+"/migration_list_worker.go")}}' > "$RUNNER_TEMP/list.json"
           go build -overlay "$RUNNER_TEMP/list.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the opt-in Worker and check the read-only guards
@@ -77,7 +77,7 @@ jobs:
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" || ! grep -Fq "verified list frontend=$frontend pages=6 guards=4" "$RESULTS/test.log"; then
+            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" || ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log"; then
               failed=1
             fi
           done
