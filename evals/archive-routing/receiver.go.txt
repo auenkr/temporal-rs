@@ -33,9 +33,9 @@ func (receiver) GetMutableState(ctx context.Context, req *h.GetMutableStateReque
 	}
 }
 
-func (receiver) GetWorkflowExecutionHistory(ctx context.Context, req *h.GetWorkflowExecutionHistoryRequest) (*h.GetWorkflowExecutionHistoryResponse, error) {
+func (receiver) GetWorkflowExecutionHistory(ctx context.Context, req *h.GetWorkflowExecutionHistoryRequest) (*h.GetWorkflowExecutionHistoryResponseWithRaw, error) {
 	fmt.Println("received live", req.GetRequest().GetExecution().GetWorkflowId(), req.GetRequest().GetSkipArchival())
-	return &h.GetWorkflowExecutionHistoryResponse{Response: &wf.GetWorkflowExecutionHistoryResponse{
+	return &h.GetWorkflowExecutionHistoryResponseWithRaw{Response: &wf.GetWorkflowExecutionHistoryResponse{
 		History: &history.History{Events: []*history.HistoryEvent{{EventId: 7}}}, NextPageToken: []byte("live-next"),
 	}}, nil
 }
