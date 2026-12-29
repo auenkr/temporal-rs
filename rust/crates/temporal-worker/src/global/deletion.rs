@@ -2,8 +2,10 @@ use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
     resolution::{NamespaceReader, get_namespace_info},
-    validation::GET_INFO,
+    validation::{CHECK_PROTECTED, GET_INFO, validate_protected},
 };
+use std::sync::Arc;
+use temporal_dynamicconfig::{Collection, keys};
 use temporal_persistence::manager::MetadataManager;
 use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_workflow::{Error, Registry, value};
@@ -52,6 +54,19 @@ pub fn register_namespace_lookup(
         let reader = reader.clone();
         let cluster = cluster.clone();
         async move { lookup_info(&reader, &cluster, context.info.is_local, input).await }
+    });
+}
+
+/// Resolve the protection list at execution time, even for an existing poller.
+pub fn register_protected_namespaces(registry: &mut Registry, config: &Arc<Collection>) {
+    let protected = keys::PROTECTED_NAMESPACES.get(config);
+    registry.activity(CHECK_PROTECTED, move |context, input| {
+        let protected = protected.clone();
+        async move {
+            let [name] = arguments::<1>(context.info.is_local, input)?;
+            validate_protected(&name, &protected.get())?;
+            Ok(None)
+        }
     });
 }
 

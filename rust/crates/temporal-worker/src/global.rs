@@ -31,7 +31,7 @@ mod deletion;
 mod isolation;
 pub mod migration;
 mod scanners;
-pub use deletion::register_namespace_lookup;
+pub use deletion::{register_namespace_lookup, register_protected_namespaces};
 pub use scanners::Scanner;
 
 struct HistoryScan {
@@ -169,6 +169,7 @@ impl Global {
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
         if let Some(activities) = &self.deletion {
+            register_protected_namespaces(&mut default, &self.config);
             deletion::register(&mut default, activities);
         }
         let migration = self
