@@ -1,0 +1,44 @@
+name: Retained pending update callback comparison
+on:
+  push:
+    branches: [wip/dec30-6d9c48-reset-update-callback]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  retained:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=088597b5463591cf36c480593fc2d52b834e1af2
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18180725458"
+          gh api "$api" > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id==52603243507 and .workflow_run.head_sha==$sha and .name=="history-direct-reapply-rust"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip
+          trace=$(find . -name reapply.trace -print -quit)
+          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$trace")" = 25
+          test "$(grep -c '^pending update callbacks verified closed=false$' "$trace")" = 2
+          test "$(grep -c '^pending update callbacks verified closed=true$' "$trace")" = 2
+          test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented .*non-pending updates' "$trace")" = 1
+          grep '^pending callback SQL ' "$trace" | sed 's/run=[^ ]* //' > rows
+          test "$(wc -l < rows)" = 16
+          diff -u <(head -8 rows) <(tail -8 rows)
+          git diff --exit-code "$sha" HEAD -- evals
+          git diff --exit-code "$sha" HEAD -- rust ":!rust/crates/temporal-history/src/workflow/mutable_state/callbacks/update.rs"
+          test -z "$(gofmt -l evals/cmd/evals/history_{direct_reapply,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,replication_reapply}.go)"
+          file=crates/temporal-history/src/workflow/mutable_state/callbacks/update.rs
+          git show "$sha:rust/$file" > old.rs
+          cd rust
+          rustup toolchain install --no-self-update --component rustfmt
+          rustfmt --edition 2024 ../old.rs
+          cmp ../old.rs "$file"
+          rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs
+          rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs
