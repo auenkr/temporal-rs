@@ -1,7 +1,5 @@
 name: Disposable deployment Matching handoff
 on:
-  push:
-    branches: [wip/dec29-deployment-live]
   workflow_dispatch:
 permissions:
   contents: read

@@ -67,10 +67,10 @@ func TestScheduleTakeover(t *testing.T) {
 
 type deploymentProbe struct {
 	namespace, namespaceID, queue string
-	client client.Client
-	matching matchingservice.MatchingServiceClient
-	startGo, startRust func() func()
-	command func(...string) *exec.Cmd
+	client                        client.Client
+	matching                      matchingservice.MatchingServiceClient
+	startGo, startRust            func() func()
+	command                       func(...string) *exec.Cmd
 }
 
 func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
