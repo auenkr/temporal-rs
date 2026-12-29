@@ -1,7 +1,5 @@
 name: Filestore overwrite reader comparison
 on:
-  push:
-    branches: [wip/dec29-acb703-filestore-overwrite]
   workflow_dispatch:
 permissions:
   contents: read
