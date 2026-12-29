@@ -20,9 +20,17 @@ impl Bindings {
         Ok(bindings)
     }
 
-    pub(super) fn read_queues(&self, default: &mut Registry, reads: Reads) -> [(&'static str, Registry); 2] {
+    pub(super) fn read_queues(
+        &self,
+        default: &mut Registry,
+        reads: Reads,
+    ) -> [(&'static str, Registry); 2] {
         [
-            (MIGRATION_ACTIVITY_TASK_QUEUE, "CountWorkflow", "ListWorkflows"),
+            (
+                MIGRATION_ACTIVITY_TASK_QUEUE,
+                "CountWorkflow",
+                "ListWorkflows",
+            ),
             (
                 MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
                 "ShardedCountWorkflow",

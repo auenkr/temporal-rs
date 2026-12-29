@@ -119,10 +119,7 @@ impl Global {
     }
 
     /// Read counts from this isolated namespace without registering migration workflows.
-    pub fn with_migration_counts(
-        self,
-        frontend: Arc<dyn WorkflowService>,
-    ) -> Result<Self, String> {
+    pub fn with_migration_counts(self, frontend: Arc<dyn WorkflowService>) -> Result<Self, String> {
         self.with_migration_reads(frontend, migration::Reads::Counts)
     }
 
@@ -134,7 +131,11 @@ impl Global {
         if self.migration.is_some() {
             return Err("migration already configured".into());
         }
-        self.migration = Some(migration::Bindings::reads(&self.namespace, frontend, reads)?);
+        self.migration = Some(migration::Bindings::reads(
+            &self.namespace,
+            frontend,
+            reads,
+        )?);
         Ok(self)
     }
 

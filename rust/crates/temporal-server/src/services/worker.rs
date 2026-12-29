@@ -213,7 +213,9 @@ async fn build_global(
         (false, false) => global,
         (true, false) => global.with_migration_counts(shared.clients.frontend())?,
         (false, true) => global.with_migration_reads(shared.clients.frontend(), Reads::Lists)?,
-        (true, true) => global.with_migration_reads(shared.clients.frontend(), Reads::CountsAndLists)?,
+        (true, true) => {
+            global.with_migration_reads(shared.clients.frontend(), Reads::CountsAndLists)?
+        }
     };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {

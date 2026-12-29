@@ -40,7 +40,9 @@ fn convert(response: ListWorkflowExecutionsResponse) -> Result<Page, Error> {
     let mut close = zero();
     let mut executions = Vec::with_capacity(response.executions.len());
     for info in response.executions {
-        let division = info.search_attributes.as_ref()
+        let division = info
+            .search_attributes
+            .as_ref()
             .and_then(|attrs| attrs.indexed_fields.get(TEMPORAL_NAMESPACE_DIVISION));
         let id = crate::batcher::archetype_id(division).map_err(|e| crate::service_error(&e))?;
         let execution = info.execution.unwrap_or_default();
@@ -75,20 +77,30 @@ pub(super) async fn page(
     let [arg] = input.as_ref().map_or(&[][..], |p| p.payloads.as_slice()) else {
         return Err(invalid());
     };
-    let body: ListWorkflowExecutionsRequest = value::to_message(Some(arg)).map_err(|_| invalid())?;
+    let body: ListWorkflowExecutionsRequest =
+        value::to_message(Some(arg)).map_err(|_| invalid())?;
     let limit = body.page_size;
-    if ctx.info.is_local || body.namespace != ctx.info.namespace || !(1..=MAX_PAGE).contains(&limit) {
+    if ctx.info.is_local || body.namespace != ctx.info.namespace || !(1..=MAX_PAGE).contains(&limit)
+    {
         return Err(invalid());
     }
     let caller = CallerInfo::background(&body.namespace, caller_type::PREEMPTABLE);
     let mut request = Request::new(body);
     caller.apply(request.metadata_mut());
-    request.metadata_mut().insert("xdc-redirection", "false".parse().unwrap());
-    let response = frontend.list_workflow_executions(request).await
+    request
+        .metadata_mut()
+        .insert("xdc-redirection", "false".parse().unwrap());
+    let response = frontend
+        .list_workflow_executions(request)
+        .await
         .map_err(|status| crate::service_error(&status.into()))?
         .into_inner();
     if response.executions.len() > limit as usize {
-        return Err(Error::application("oversized migration page", "DataLoss", true));
+        return Err(Error::application(
+            "oversized migration page",
+            "DataLoss",
+            true,
+        ));
     }
     Ok(Some(value::single(value::json(&convert(response)?))))
 }
@@ -104,7 +116,8 @@ mod tests {
         WorkflowExecutionInfo {
             search_attributes: Some(SearchAttributes {
                 indexed_fields: [(TEMPORAL_NAMESPACE_DIVISION.into(), value::json(division))]
-                    .into_iter().collect(),
+                    .into_iter()
+                    .collect(),
             }),
             ..Default::default()
         }
@@ -113,22 +126,31 @@ mod tests {
     #[test]
     fn page_preserves_divisions_and_last_present_timestamps() {
         let mut first = entry("403648407");
-        first.close_time = Some(temporal_persistence::time::to_proto(temporal_persistence::time::epoch()));
+        first.close_time = Some(temporal_persistence::time::to_proto(
+            temporal_persistence::time::epoch(),
+        ));
         let mut second = entry(&crate::batcher::workflow_archetype_id().to_string());
         second.start_time = first.close_time;
         let page = convert(ListWorkflowExecutionsResponse {
             executions: vec![first, second, entry("legacy")],
             next_page_token: vec![0, 255].into(),
-        }).unwrap();
-        assert_eq!(serde_json::to_value(page).unwrap(), serde_json::json!({
-            "Executions":[{"archetype_id":403648407},{},{}],
-            "NextPageToken":"AP8=", "Error":null,
-            "LastStartTime":"1970-01-01T00:00:00Z",
-            "LastCloseTime":"1970-01-01T00:00:00Z"
-        }));
-        assert!(convert(ListWorkflowExecutionsResponse {
-            executions: vec![entry("123bad")],
-            ..Default::default()
-        }).is_err());
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            serde_json::json!({
+                "Executions":[{"archetype_id":403648407},{},{}],
+                "NextPageToken":"AP8=", "Error":null,
+                "LastStartTime":"1970-01-01T00:00:00Z",
+                "LastCloseTime":"1970-01-01T00:00:00Z"
+            })
+        );
+        assert!(
+            convert(ListWorkflowExecutionsResponse {
+                executions: vec![entry("123bad")],
+                ..Default::default()
+            })
+            .is_err()
+        );
     }
 }
