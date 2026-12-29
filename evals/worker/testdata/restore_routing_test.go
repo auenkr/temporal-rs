@@ -45,8 +45,13 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	var seeds [2]map[string]string
 	shared := os.Getenv("RESTORE_CASE") == "shared" || compete
 	barrierDiscovery := os.Getenv("RESTORE_CASE") == "discovery"
+	startupOverlap := os.Getenv("RESTORE_CASE") == "startup-overlap"
 	discovery := barrierDiscovery || os.Getenv("RESTORE_PATH") == "startup-discovery"
-	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared || barrierDiscovery
+	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared || barrierDiscovery || startupOverlap
+	if startupOverlap {
+		require.True(t, discovery)
+		require.Equal(t, cluster.Rust, side)
+	}
 	var hosts *restoreHosts
 	if overlap {
 		counts = []int64{3, 5, 2}
@@ -213,6 +218,15 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 			runs[i] = submit(names[i], jobs[i])
 		}
 		checkpoints, advance = restoreOverlap(t, ctx, hosts, runs, counts)
+		if startupOverlap {
+			// Both page gates remain closed until advance rechecks the SQL snapshot.
+			verify(submit("excluded-in-flight", jobs[2]), jobs[2], "InvalidArgument", 2)
+			for i := range runs {
+				crossed := jobs[i]
+				crossed.RestoreID = jobs[1-i].RestoreID
+				verify(submit(fmt.Sprintf("crossed-in-flight-%d", i), crossed), crossed, "NamespaceRestoreStopped", i)
+			}
+		}
 		if compete {
 			for i, run := range runs {
 				again, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: run.GetID(), TaskQueue: "default-worker-tq", WorkflowIDConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING}, restore.WorkflowName, jobs[i])
@@ -235,6 +249,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		}
 		verify(runs[i], jobs[i], "", i)
 		if i == 1 {
+			if startupOverlap {
+				verify(submit("excluded-after-second", jobs[2]), jobs[2], "InvalidArgument", 2)
+			}
 			unchanged(0)
 			if compete {
 				checkSharedRestoreQueue(t, ctx, scoped, hosts, 0)
@@ -249,6 +266,10 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	}
 	if overlap {
 		advance(-1)
+	}
+	if startupOverlap {
+		verify(submit("excluded-after-drain", jobs[2]), jobs[2], "InvalidArgument", 2)
+		unchanged(2)
 	}
 	if compete {
 		for round := 1; round <= 16 && !hosts.ready(); round++ {
