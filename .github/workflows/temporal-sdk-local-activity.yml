@@ -1,7 +1,5 @@
 name: SDK local activity restart and replay
 on:
-  push:
-    branches: [wip/dec29-sdk-local-activity]
   workflow_dispatch:
 permissions:
   contents: read
