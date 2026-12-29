@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      continuous_tls:
+        type: boolean
+        default: false
       native_https:
         type: boolean
         default: false
@@ -75,7 +78,8 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      NEXUS_NATIVE_HTTPS: ${{ inputs.scenario == 'nexus_inbound' && inputs.native_https && 'true' || 'false' }}
+      NEXUS_CONTINUOUS_TLS: ${{ inputs.continuous_tls && 'true' || 'false' }}
+      NEXUS_NATIVE_HTTPS: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.native_https && 'true' || 'false' }}
       FRONTEND_IMPL: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.rust_inbound_frontend && 'rust' || 'go' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
@@ -138,7 +142,9 @@ jobs:
               -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
               -keyout "$ca.key" -out "$ca.pem"
           done
-          for role in trusted wrong foreign; do
+          roles=(trusted wrong foreign)
+          if [[ $NEXUS_NATIVE_HTTPS == true ]]; then roles+=(frontend); fi
+          for role in "${roles[@]}"; do
             ca=local
             ip=127.0.0.1
             if [[ $role == wrong ]]; then ip=127.0.0.2; fi
@@ -153,6 +159,12 @@ jobs:
             if openssl verify -purpose sslserver -verify_ip 127.0.0.1 -CAfile roots.pem "$role.pem"; then exit 1; fi
           done
           rm local.key other.key
+          if [[ $NEXUS_CONTINUOUS_TLS == true ]]; then
+            # The embedded template otherwise shares a root setting with internode RPC.
+            sed '/TEMPORAL_TLS_FRONTEND_SERVER_NAME/,/TEMPORAL_TLS_SERVER_CA_CERT_DATA/s/"TEMPORAL_TLS_SERVER_CA_CERT"/"NEXUS_FRONTEND_ROOT"/g' \
+              "$GITHUB_WORKSPACE/go/common/config/config_template_embedded.yaml" > continuous.yaml
+            test "$(grep -c NEXUS_FRONTEND_ROOT continuous.yaml)" = 2
+          fi
       - name: Set the external callback template on this disposable runner
         if: inputs.scenario == 'nexus_external' || inputs.scenario == 'nexus_external_tls'
         run: |
@@ -413,7 +425,7 @@ jobs:
           cd rust
           cargo test --locked -p temporal-server --lib chasm_deadline_precedence | tee ../results/precedence.trace
           grep -F 'chasm_deadline_precedence ... ok' ../results/precedence.trace
-      - name: Verify successor HTTPS, certificate controls and HTTP completion
+      - name: Verify successor HTTPS, certificate controls and callback completion
         if: inputs.scenario == 'nexus_tls_successor'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
@@ -429,6 +441,13 @@ jobs:
           for pair in go:go rust:go rust:rust go:rust; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            if [[ $NEXUS_NATIVE_HTTPS == true ]]; then
+              test "$(grep -Fxc "Native HTTPS ${pair%:*}->${pair#*:} frontend=$FRONTEND_IMPL trusted=30 wrongIP=blocked unknownCA=blocked grpc=verified" "$trace")" = 1
+            fi
+            if [[ $NEXUS_CONTINUOUS_TLS == true ]]; then
+              pid=$(jq -er '.services.frontend.pid' "${trace%.trace}.json")
+              test "$(grep -Fxc "Continuous HTTPS ${pair%:*}->${pair#*:} pid=$pid held=before,stopped,after fresh=3 leaf=stable" "$trace")" = 1
+            fi
             for phase in original successor; do
               for state in succeeded failed canceled; do
                 expected='db=4 transition=3'
