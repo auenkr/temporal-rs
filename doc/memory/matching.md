@@ -495,10 +495,11 @@ which waits for the write; use `user_data` only in background jobs and callbacks
 Go and Rust leave rows of completed tasks in `tasks`, so a test must not expect an empty table. A reader
 deletes rows only when a task completes, and only if the ack level has moved by
 `matching.maxTaskDeleteBatchSize` (100) or the last deletion was more than `matching.taskDeleteInterval`
-(15 s) ago (`shouldGCLocked` in `pri_task_reader.go`, `maybe_delete` in `fifo_reader.rs`). Nothing deletes
-rows later on. The row of a task that completes soon after a deletion stays until another task completes
-or the queue is loaded again. The ack level itself is written about once a minute, so after that time
-the row is below it and the task is not dispatched again.
+(15 s) ago (`shouldGCLocked` in `pri_task_reader.go`, `maybe_delete` in `fifo_reader.rs`). These thresholds
+are evaluated on task completion. Normal idle unload and reload alone provide no deletion deadline.
+Once the acknowledgement is durable, the next reader starts above it even if the row remains.
+A later backlog completion can trigger deletion. Expiry scanning and migration draining have
+separate conditions. See [passive cleanup bounds](history-child-cleanup-bounds.md).
 
 Measured on `wip/m4-drain` in run 51543347636, 75 s after the workers had started: Go Matching left rows
 on 10 of 90 queues and Rust Matching on 19 of 90. All of them were at or below the stored ack level. Why
