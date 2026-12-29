@@ -17,7 +17,7 @@ import (
 
 // Sample an established session and a new handshake independently. The
 // namespace endpoint reads Frontend state even while History is stopped.
-func continuousSwap(ctx context.Context, env *Env, from, to string, originalOp *inboundOperation) error {
+func continuousSwap(ctx context.Context, env *Env, from, to string, originalOp *inboundOperation, automatic *automaticCallback) error {
 	cfg, err := cluster.NexusClientTLS()
 	if err != nil {
 		return err
@@ -82,6 +82,11 @@ func continuousSwap(ctx context.Context, env *Env, from, to string, originalOp *
 					return err
 				}
 			}
+			if automatic != nil {
+				if err := automatic.start(ctx, env); err != nil {
+					return fmt.Errorf("native callback during outage: %w", err)
+				}
+			}
 			if err := env.Cluster.StartStoppedHistory(ctx, to); err != nil {
 				return err
 			}
@@ -91,6 +96,9 @@ func continuousSwap(ctx context.Context, env *Env, from, to string, originalOp *
 				return fmt.Errorf("HTTPS %s fresh=%t: %w", stage, fresh, err)
 			}
 		}
+	}
+	if automatic != nil {
+		return automatic.recovered(ctx, env)
 	}
 	return nil
 }
