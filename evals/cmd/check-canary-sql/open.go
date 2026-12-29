@@ -49,6 +49,8 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		}
 	} else if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		kind = "TimerHandoff"
+	} else if workflow == "activity-window" && os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
+		kind = "ActivityWindow"
 	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		kind, queue = "LocalDecision", "sdk-local"
 	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
@@ -131,6 +133,8 @@ func checkOpen(dir, workflow, stage string) error {
 		valid = workflow == "signal-parent" || workflow == "signal-child"
 	} else if os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		valid = workflow == "timer-timeout" && (filepath.Base(filepath.Dir(dir)) == "gggg" || filepath.Base(filepath.Dir(dir)) == "grgg")
+	} else if os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
+		valid = workflow == "activity-window"
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		valid = workflow == "local-42"
 	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
@@ -207,6 +211,12 @@ AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 				return err
 			}
 		}
+		if workflow == "activity-window" {
+			activities, err = windowRows(ctx, tx, s.Namespace, id)
+			if err != nil {
+				return err
+			}
+		}
 		if workflow == "timer-timeout" {
 			timers, err = readTimers(ctx, tx, s.Namespace, id)
 			if err != nil {
@@ -245,6 +255,11 @@ FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 LIMIT 2`, s.
 	if heldActivity() {
 		proof.Pending, err = checkPending(dir, &proof, &sdk, activities)
 		if err != nil {
+			return err
+		}
+	}
+	if workflow == "activity-window" {
+		if err := verifyWindow(dir, stage, proof, &sdk, activities); err != nil {
 			return err
 		}
 	}

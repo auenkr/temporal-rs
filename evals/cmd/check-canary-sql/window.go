@@ -2,19 +2,28 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	enum "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func checkWindow(dir string) error {
 	arm := filepath.Base(dir)
-	if (arm != "gggg" && arm != "rrrr") || os.Getenv("DBNAME") != "canary_"+arm || os.Getenv("VISIBILITY_DBNAME") != "canary_visibility_"+arm {
+	live := os.Getenv("CANARY_WINDOW_HISTORY") == "true"
+	alternate := "rrrr"
+	if live {
+		alternate = "grgg"
+	}
+	if (arm != "gggg" && arm != alternate) || os.Getenv("DBNAME") != "canary_"+arm || os.Getenv("VISIBILITY_DBNAME") != "canary_visibility_"+arm {
 		return fmt.Errorf("wrong window database")
 	}
 	var peers map[string]struct{ Namespace string }
@@ -45,10 +54,71 @@ func checkWindow(dir string) error {
 	if err := validate(); err != nil {
 		return err
 	}
+	if live {
+		var held openProof
+		if err := read(dir, "live/activity-window-after-sql.json", &held); err != nil {
+			return err
+		}
+		if held.Run != p.Run || held.Namespace != s.Namespace || held.Shard != s.Current[0].Shard || held.Branch != s.Nodes[p.Run][0].Branch {
+			return fmt.Errorf("window branch changed")
+		}
+		if err := inspect(ctx, os.Getenv("DBNAME"), func(tx pgx.Tx) error {
+			rows, err := windowRows(ctx, tx, s.Namespace, p.Run)
+			if err != nil || len(rows) != 0 {
+				return fmt.Errorf("remaining window activities=%d: %v", len(rows), err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("branch=%s pending=25/25/0\n", held.Branch)
+	}
 	s.Current[0].ID = uuid.Nil.String()
 	if err := validate(); err == nil || err.Error() != "current "+uuid.Nil.String() {
 		return fmt.Errorf("stale pointer control: %v", err)
 	}
 	fmt.Printf("%s SQL run=%s events=%d current=1 visibility=1 stale=rejected\n", arm, p.Run, len(h.Events))
 	return nil
+}
+
+func windowRows(ctx context.Context, tx pgx.Tx, ns, run string) ([]activityRow, error) {
+	return query[activityRow](ctx, tx, `SELECT shard_id,schedule_id,data FROM activity_info_maps
+WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id='activity-window'
+AND run_id=uuid_send($2::text::uuid) ORDER BY schedule_id LIMIT 26`, ns, run)
+}
+
+func verifyWindow(dir, stage string, p openProof, h *history.History, rows []activityRow) error {
+	var callbacks map[string]string
+	if err := read(dir, "callbacks.json", &callbacks); err != nil {
+		return err
+	}
+	if len(rows) != 25 || len(callbacks) != 25 || len(h.Events) != 29 || p.Next != 30 {
+		return fmt.Errorf("held window rows=%d callbacks=%d next=%d", len(rows), len(callbacks), p.Next)
+	}
+	var proof []pendingProof
+	for i, row := range rows {
+		id := fmt.Sprintf("echo-%03d", i)
+		a := h.Events[4+i].GetActivityTaskScheduledEventAttributes()
+		var info persistence.ActivityInfo
+		if row.Schedule != int64(i+5) || row.Shard != p.Shard || a.GetActivityId() != id || callbacks[id] != p.Run ||
+			proto.Unmarshal(row.Data, &info) != nil || info.ScheduledEventId != row.Schedule || info.ActivityId != id ||
+			info.ActivityType.GetName() != "WindowEcho" || info.TaskQueue != "sdk-canary" || !info.HasRetryPolicy ||
+			info.Attempt != 1 || info.StartedEventId != -124 || !info.StartedTime.IsValid() || info.StartedTime.Seconds <= 0 ||
+			info.RequestId == "" || info.StartedIdentity == "" || info.CancelRequested {
+			return fmt.Errorf("invalid held start %s schedule=%d started=%d attempt=%d", id, row.Schedule, info.StartedEventId, info.Attempt)
+		}
+		proof = append(proof, pendingProof{id, info.ActivityType.Name, info.TaskQueue, info.RequestId, info.StartedIdentity,
+			row.Schedule, info.StartedEventId, info.StartedTime.AsTime().UnixNano(), info.Attempt})
+	}
+	data, err := json.Marshal(proof)
+	if err != nil {
+		return err
+	}
+	if stage == "after" {
+		raw, err := os.ReadFile(filepath.Join(dir, "before-starts.json"))
+		if err != nil || string(raw) != string(data) {
+			return fmt.Errorf("changed activity starts: %v", err)
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, stage+"-starts.json"), data, 0600)
 }

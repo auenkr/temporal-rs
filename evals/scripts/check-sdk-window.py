@@ -81,25 +81,59 @@ def reject(fn, reason, obj, key, wrong):
         obj[key] = old
 
 
+def handoff(read, arm, run, peers, events):
+    prefix = "live/activity-window"
+    after = read("after")
+    pid = after["history"]["pid"]
+    impl = "rust" if arm == "gggg" else "go"
+    replacement = dict(peers["history"], pid=pid, impl=impl, path=os.environ[impl.upper()+"_SERVER"])
+    require(pid > 0 and pid not in {p["pid"] for p in peers.values()} and
+            after == dict(peers, history=replacement) and read(prefix+"-before") == peers and
+            read(prefix+"-after") == after, "History replacement")
+    require(read(prefix+"-before-open/"+run)["events"] == read(prefix+"-after-open/"+run)["events"]
+            == events[:29], "held prefix")
+    held = read(prefix+"-before-sql")
+    require(held == read(prefix+"-after-sql") and held["Next"] == 30 and held["Run"] == run and
+            held["Workflow"] == "activity-window" and uuid.UUID(held["Branch"]).int and
+            f'branch={held["Branch"]} pending=25/25/0' in (root / arm / "sql.txt").read_text().splitlines(),
+            "held branch")
+    starts = read("live/before-starts")
+    require(starts == read("live/after-starts") and len(starts) == 25 and
+            read("live/callbacks") == {f"echo-{i:03d}": run for i in range(25)}, "callbacks")
+    for i, start in enumerate(starts):
+        require(start["ID"] == f"echo-{i:03d}" and start["Schedule"] == i+5 and start["Attempt"] == 1
+                and start["Started"] == -124 and start["StartNanos"] > 0 and start["Request"], "held start")
+    print(arm, "History", peers["history"]["impl"], "->", impl, "pending=25/25/0", held["Branch"])
+
+
 root = Path(sys.argv[1])
 runs = set()
-for arm, impl in (("gggg", "go"), ("rrrr", "rust")):
+live = os.environ.get("CANARY_WINDOW_HISTORY") == "true"
+for arm in ("gggg", "grgg" if live else "rrrr"):
     def read(name):
         return json.loads((root / arm / (name+".json")).read_text())
 
     peers = read("before")
     ns = peers["frontend"]["namespace"]
-    require(peers == read("after") and set(peers) == set(sdk["ROLES"]) and
-            len({p["pid"] for p in peers.values()}) == 4 and
-            all(p["impl"] == impl and p["namespace"] == ns and p["path"] == os.environ[impl.upper()+"_SERVER"]
-                for p in peers.values()), "peers")
+    require((live or peers == read("after")) and set(peers) == set(sdk["ROLES"]) and
+            len({p["pid"] for p in peers.values()}) == 4, "peers")
+    for role, letter in zip(sdk["ROLES"], arm, strict=True):
+        p = peers[role]
+        impl = "go" if letter == "g" else "rust"
+        require(p["pid"] > 0 and p["impl"] == impl and p["namespace"] == ns and
+                p["path"] == os.environ[impl.upper()+"_SERVER"], "fallback")
     run = read("window")["run"]
     require(uuid.UUID(run).int and run not in runs and read("outcomes") == list(range(1, 251)), "run")
     runs.add(run)
     events = read(run)["events"]
     window(events)
+    if live:
+        handoff(read, arm, run, peers, events)
     first = next(e["activityTaskCompletedEventAttributes"] for e in events if "activityTaskCompletedEventAttributes" in e)
     reject(lambda: window(events), "completion link", first, "startedEventId", "0")
+    if live:
+        reject(lambda: window(events), "completion link", first, "scheduledEventId", "0")
+        reject(lambda: window(events), "sequence", events[-1], "eventId", "0")
     require(f"{arm} SQL run={run} events={len(events)} current=1 visibility=1 stale=rejected" in
             (root / arm / "sql.txt").read_text().splitlines(), "SQL")
     for size in (31, 127):
