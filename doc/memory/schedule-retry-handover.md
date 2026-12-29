@@ -56,7 +56,7 @@ Two traps:
   Frontend down again, it is dropped at attempt 11 and the action is not given
   back.
 
-Four things that broke the live test, not the servers:
+Four things that broke the live test, none in the retry code:
 
 * A History that never called Frontend blocks on its first call when Frontend
   is down, and does not fail, so Go counts no attempt. Each History starts one
@@ -75,12 +75,13 @@ Four things that broke the live test, not the servers:
 | e306d11a2 | [52605347807](https://github.com/auenkr/temporal-rs/actions/runs/52605347807) | Live Go baseline passed; Go to Rust passed: attempt 7 kept, started 25ms after it was due. The rest failed on the interval above |
 | 36a410367 | [52614708036](https://github.com/auenkr/temporal-rs/actions/runs/52614708036) | Both directions passed with a start, and the limit from Go to Rust. The limit from Rust to Go failed on the client backoff above |
 | 7caae3a0a | [52621645705](https://github.com/auenkr/temporal-rs/actions/runs/52621645705) | All four passed in both directions. The run itself is red: at the end Go Frontend, restarted 2 seconds before, did not stop within 60 seconds |
+| 8c007b828 | [52629934814](https://github.com/auenkr/temporal-rs/actions/runs/52629934814) | All four passed in both directions, with the Go baseline; the run is green |
 | 5356e1e02 | [52604772576](https://github.com/auenkr/temporal-rs/actions/runs/52604772576) | `scheduler_recurring` still passes |
 | 5356e1e02 | [52604761985](https://github.com/auenkr/temporal-rs/actions/runs/52604761985) | `scheduler_once` still passes, with its late start |
 | 5356e1e02 | [52605492402](https://github.com/auenkr/temporal-rs/actions/runs/52605492402) | `scheduler_catchup` still passes, traced |
 | 5356e1e02 | [52604783828](https://github.com/auenkr/temporal-rs/actions/runs/52604783828) | `scheduler_unlimited`: passed with Rust History; the run failed twice, both times with Go History, on the reconnect race in [chasm.md](chasm.md) |
 
-The live runs had one iteration for each direction, on PostgreSQL, with a
+Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
 
 ## Limits
