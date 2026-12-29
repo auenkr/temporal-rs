@@ -110,7 +110,9 @@ impl WorkflowApi {
                 token.versioned_transition = transition;
             }
             let waiting = running && (close || token.first_event_id == token.next_event_id);
-            if waiting && req.wait_new_event {
+            // Go requests EndEventID on a fresh close-only read even when
+            // WaitNewEvent is false. Only explicit long polls retain a cursor.
+            if waiting && (req.wait_new_event || (close && !continuation)) {
                 let end = *deadline.get_or_insert_with(|| {
                     self.history_poll_deadline(state.namespace().name(), caller_deadline)
                 });
