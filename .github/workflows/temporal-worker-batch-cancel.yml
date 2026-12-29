@@ -1,5 +1,8 @@
 name: Public workflow batch cancellation
 on:
+  push:
+    branches: [wip/dec29-acb703-batch-cancel]
+    paths: [.github/workflows/temporal-worker-batch-cancel.yml]
   workflow_dispatch:
 permissions:
   contents: read
