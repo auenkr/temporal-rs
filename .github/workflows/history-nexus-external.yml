@@ -1,7 +1,5 @@
 name: Standalone Nexus external loopback
 on:
-  push:
-    branches: [wip/dec29-acb703-nexus-external]
   workflow_dispatch:
 permissions:
   contents: read
