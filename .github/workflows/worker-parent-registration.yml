@@ -1,5 +1,7 @@
 name: Worker parent-close registration
 on:
+  push:
+    branches: [wip/dec29-worker-host-integration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,9 +27,13 @@ jobs:
           files=(crates/temporal-worker/src/global{,/isolation,/parent_registration}.rs crates/temporal-workflow/src/registry.rs)
           rustfmt --edition 2024 --config skip_children=true "${files[@]}"
           git diff -- crates
-          cargo test --locked -p temporal-worker --lib global:: | tee /tmp/tests
+          cargo test --locked -p temporal-worker --lib -- global::isolation::parent_ global::isolation::per_host_ global::tests::shared_namespaces_are_not_enabled runtime::tests::per_host:: | tee /tmp/tests
+          grep -F 'per_host_placement_preserves_parent_registration_and_migration_queues ... ok' /tmp/tests
+          grep -F 'parent_identity_follows_membership_only ... ok' /tmp/tests
+          grep -F 'independent_global_groups_without_ring_ownership ... ok' /tmp/tests
           grep -F 'parent_registration_tracks_enablement_and_rejects_queue_aliases ... ok' /tmp/tests
           grep -F 'parent_registration_requires_exact_handlers_by_poll_kind ... ok' /tmp/tests
           grep -F 'shared_namespaces_are_not_enabled ... ok' /tmp/tests
           git diff --exit-code -- crates
+          cargo check --locked -p temporal-server --features eval-migration-catchup
         shell: bash
