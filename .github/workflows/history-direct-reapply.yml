@@ -5,6 +5,18 @@ on:
     branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
     inputs:
+      accepted_crash:
+        type: boolean
+        description: Replace the graceful SDK handoff with SIGKILL after durable acceptance
+        default: false
+      sdk_swap:
+        type: boolean
+        description: Check SDK delivery after replacing History in both directions following admission
+        default: false
+      reset_delivery:
+        type: boolean
+        description: Include remote updates and verify reset worker delivery and duplicate outcomes
+        default: false
       remote_updates:
         type: boolean
         description: Compare update admission and closed reset on Rust then fresh Go History
@@ -22,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -43,7 +55,10 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
-      REAPPLY_REMOTE_UPDATES: ${{ inputs.remote_updates && 'true' || 'false' }}
+      REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
+      REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
@@ -88,16 +103,35 @@ jobs:
             test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
           fi
+          if [[ "$REAPPLY_ACCEPTED_CRASH" == true ]]; then
+            expected=$((expected+2))
+            test "$(grep -c '^reset SIGKILL source=GO_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset SIGKILL source=RUST_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^reset accepted SQL ' "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c '^reset completion SQL .* event=14 batch=13$' "$RESULTS/reapply.trace")" = 4
+          fi
+          owners=2
+          if [[ "$REAPPLY_SDK_SWAP" == true ]]; then
+            owners=4
+            test "$(grep -c '^SDK reset swap GO_SERVER -> RUST_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^SDK reset swap RUST_SERVER -> GO_SERVER ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^SDK reset replay verified ' "$RESULTS/reapply.trace")" = 2
+          fi
           if [[ "$REAPPLY_REMOTE_UPDATES" == true ]]; then
-            expected=$((expected+8))
-            test "$(grep -c '^remote updates verified$' "$RESULTS/reapply.trace")" = 2
-            test "$(grep -c '^update SQL ' "$RESULTS/reapply.trace")" = 10
+            expected=$((expected+4*owners))
+            test "$(grep -c '^remote updates verified$' "$RESULTS/reapply.trace")" -eq $((1*owners))
+            test "$(grep -c '^update SQL ' "$RESULTS/reapply.trace")" -eq $((5*owners))
+          fi
+          if [[ "$REAPPLY_RESET_DELIVERY" == true ]]; then
+            expected=$((expected+2*owners))
+            test "$(grep -c '^reset worker delivery verified$' "$RESULTS/reapply.trace")" -eq $((1*owners))
+            test "$(grep -c '^reset completion SQL ' "$RESULTS/reapply.trace")" -eq $((2*owners))
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
         if: env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_updates,replication_reapply}.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/engine/reset/reapply.rs)
           test ! -s results/format.patch
       - if: always()
