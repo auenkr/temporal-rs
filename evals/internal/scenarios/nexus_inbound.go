@@ -99,9 +99,17 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	if err := capture(); err != nil {
 		return fmt.Errorf("original: %w", err)
 	}
+	var automatic *automaticCallback
+	if os.Getenv("NEXUS_AUTOMATIC") == "true" {
+		automatic = &automaticCallback{}
+		defer automatic.close()
+		if err := automatic.prepare(ctx, env, ns.GetNamespaceInfo().GetId()); err != nil {
+			return fmt.Errorf("prepare automatic sender: %w", err)
+		}
+	}
 	continuous := cluster.ContinuousNexusTLS()
 	if continuous {
-		if err := continuousSwap(ctx, env, from, to, cases[0]); err != nil {
+		if err := continuousSwap(ctx, env, from, to, cases[0], automatic); err != nil {
 			return err
 		}
 	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
@@ -178,6 +186,12 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 			return fmt.Errorf("Frontend changed at cold reload")
 		}
 		fmt.Printf("Continuous HTTPS %s->%s pid=%d held=before,stopped,after fresh=3 leaf=stable\n", from, to, original["frontend"])
+	}
+	if automatic != nil {
+		if err := automatic.cold(ctx, env); err != nil {
+			return fmt.Errorf("automatic cold: %w", err)
+		}
+		fmt.Printf("Native sender %s->%s http=503,200 retryHeaders=0 attempts=2 db=3->4 transition=2->3 cold=equal\n", from, to)
 	}
 	for index, op := range cases {
 		if err := op.verify(ctx, env); err != nil {
