@@ -76,11 +76,11 @@ func TestPerHostLive(t *testing.T) {
 
 	const a = "temporal-system@127.0.0.1:7239"
 	const b = "temporal-system@127.0.0.1:7249"
-	hostname,err:=os.Hostname()
-require.NoError(t,err)
-require.NotEmpty(t,hostname)
-owner:="temporal-system@"+hostname
-probe := func(pid int) {
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+	require.NotEmpty(t, hostname)
+	owner := "temporal-system@" + hostname
+	probe := func(pid int) {
 		if kind != cluster.Rust {
 			return
 		}
@@ -102,7 +102,7 @@ probe := func(pid int) {
 		raw, err := proto.Marshal(h)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, run.GetRunID()+".pb"), raw, 0600))
-		t.Logf("verified owner=%s run=%s only_worker_pid=%d", owner, run.GetRunID(),pid)
+		t.Logf("verified owner=%s run=%s only_worker_pid=%d", owner, run.GetRunID(), pid)
 	}
 	first := pids["worker"]
 	probe(first)
@@ -123,30 +123,34 @@ probe := func(pid int) {
 	require.NotEqual(t, first, second)
 	_, err = verifiedExecutable(second, kind)
 	require.NoError(t, err)
-	const parent="temporal-sys-processor-parent-close-policy"
-check:=func(queue string,kind enums.TaskQueueType,want ...string){
+	const parent = "temporal-sys-processor-parent-close-policy"
+	check := func(queue string, kind enums.TaskQueueType, want ...string) {
 		var ids []string
 		require.Eventually(t, func() bool {
 			r, e := cli.WorkflowService().DescribeTaskQueue(ctx, &ws.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueue.TaskQueue{Name: queue}, TaskQueueType: kind})
 			if e != nil || len(r.Pollers) != len(want) {
 				return false
 			}
-			ids=nil
-for _,p:=range r.Pollers{ids=append(ids,p.Identity)}
+			ids = nil
+			for _, p := range r.Pollers {
+				ids = append(ids, p.Identity)
+			}
 			return true
 		}, 35*time.Second, 250*time.Millisecond, queue)
 		require.ElementsMatch(t, want, ids)
 		slices.Sort(ids)
-		t.Logf("queue=%s kind=%s owners=%v", queue, kind,ids)
+		t.Logf("queue=%s kind=%s owners=%v", queue, kind, ids)
 	}
 	// Matching coalesces identical pollers on the same OS host. Verify
-// both processes separately via the address-based parent processor.
-check(parent,enums.TASK_QUEUE_TYPE_WORKFLOW,a,b)
-check(parent,enums.TASK_QUEUE_TYPE_ACTIVITY,a,b)
-check(primitives.DefaultWorkerTaskQueue,enums.TASK_QUEUE_TYPE_WORKFLOW,owner)
-check(primitives.DefaultWorkerTaskQueue,enums.TASK_QUEUE_TYPE_ACTIVITY,owner)
-for _,q:=range []string{"temporal-sys-dlq-activity-tq",primitives.MigrationActivityTQ,primitives.MigrationShardedActivityTQ}{check(q,enums.TASK_QUEUE_TYPE_ACTIVITY,owner)}
-require.NoError(t, c.StopService("worker"))
+	// both processes separately via the address-based parent processor.
+	check(parent, enums.TASK_QUEUE_TYPE_WORKFLOW, a, b)
+	check(parent, enums.TASK_QUEUE_TYPE_ACTIVITY, a, b)
+	check(primitives.DefaultWorkerTaskQueue, enums.TASK_QUEUE_TYPE_WORKFLOW, owner)
+	check(primitives.DefaultWorkerTaskQueue, enums.TASK_QUEUE_TYPE_ACTIVITY, owner)
+	for _, q := range []string{"temporal-sys-dlq-activity-tq", primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ} {
+		check(q, enums.TASK_QUEUE_TYPE_ACTIVITY, owner)
+	}
+	require.NoError(t, c.StopService("worker"))
 	probe(second)
 	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
 	require.NoError(t, cmd.Wait())

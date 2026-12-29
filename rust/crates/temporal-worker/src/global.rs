@@ -329,7 +329,9 @@ impl Global {
 #[async_trait]
 impl NamespaceRuntime for Global {
     fn per_host_namespace(&self) -> Option<&str> {
-        self.global_identity.as_ref().map(|_| self.namespace.as_str())
+        self.global_identity
+            .as_ref()
+            .map(|_| self.namespace.as_str())
     }
 
     fn components(&self, namespace: &Namespace) -> Vec<&'static str> {
