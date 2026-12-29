@@ -22,24 +22,46 @@ other: a store name cannot tell `pgx` from `lib/pq`.
 before, so changing the stores alone would not have fixed it.
 Other uses in Go only compare the name with Elasticsearch's, or treat both PostgreSQL names alike.
 
+## Pool metrics: a gap
+
+With PostgreSQL and MySQL, Go's `DatabaseHandle` counts connects and reconnects, and reports the pool every
+minute with the label `db_kind` (`main` or `visibility`). Rust defines these metrics in
+`temporal-common/src/metrics/defs.rs` and records none of them, so dashboards built on them are empty:
+
+- `persistence_sql_max_open_conn`, `persistence_sql_open_conn`, `persistence_sql_idle_conn` and
+  `persistence_sql_in_use`, for both kinds
+- `persistence_session_refresh_attempts`, and `persistence_session_refresh_failures` after a failure
+
+Go's SQLite plugin has no such handle and reports none, like Rust. To close the gap, `Db` in
+`sql/db.rs` needs a metrics handler and the kind of database. Not done.
+
 ## Comparison
 
-`TestStoreNames` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml`, starts Go services with a
-Go and then a Rust Frontend on the same databases, for each PostgreSQL plugin. The two responses must be
-equal except for version and membership info, and the metrics label must have the same values.
+`TestStoreNames` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml` in one job per SQL plugin,
+starts Go services with a Go and then a Rust Frontend on the same databases. SQLite uses two files that the
+four processes share.
+
+- The two responses must be equal except for version and membership info.
+- Listing executions must produce the same visibility metrics with the same store and database labels.
+- The pool metrics must have the same names and kinds. While Rust has none, that part is skipped, not passed.
+  Once Rust reports any, they must all match.
 
 ## Evidence
 
 - Actions 52603496736 at 7418cd17e, without the fix: `postgres12` passed. With `postgres12_pgx`, Rust
   reported `postgres12_pgx` in both responses and the label, Go `postgres12`.
-- Actions 52604832689 at 312062d4d, with the fix: everything matched with both plugins.
+- Actions 52604832689 at 312062d4d, with the fix: everything matched with both PostgreSQL plugins.
 - At the same commit: 52604832901 (checks and all eval combinations), 52604832700 (Persistence suites on
   the three databases, with the cursor comparison per driver, Worker, Matching and Validation) and
   52604832767 (scanner) passed.
+- Actions 52620273829 at 7b1eb4361: `postgres12`, `postgres12_pgx`, `mysql8` and `sqlite` matched in both
+  responses and the visibility metrics. SQLite had no pool metrics in Go or Rust. For the other three plugins Go
+  had nine (four gauges for two kinds, and the attempts), Rust none.
 
 ## Limits
 
 - Only the Frontend was replaced, and only its metrics were read. The other services use the same manager.
-- MySQL, SQLite, Elasticsearch and dual visibility were not run here. The change does not affect their names.
+- Names and labels of metrics are compared, not their values. Error metrics did not occur.
+- Elasticsearch, Cassandra and dual visibility were not run.
 - The worker's scanner guards accept `postgres12` but not `postgres12_pgx` from the configuration. They
   protect disposable databases and were left alone.
