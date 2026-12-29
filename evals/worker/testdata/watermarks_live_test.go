@@ -22,7 +22,7 @@ func TestWatermarksLive(t *testing.T) {
 	suffix := history
 	if disabled {
 		suffix += "_disabled"
-		require.Empty(t,os.Getenv("LEGACY_DLQ_CONFIG"))
+		require.Empty(t, os.Getenv("LEGACY_DLQ_CONFIG"))
 	}
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
 	for k, v := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_watermark_" + suffix, "VISIBILITY_DBNAME": "temporal_visibility_watermark_" + suffix} {
@@ -51,9 +51,9 @@ func TestWatermarksLive(t *testing.T) {
 	defer conn.Close()
 	client := hs.NewHistoryServiceClient(conn)
 	if disabled {
-		resp,err:=client.GetReplicationStatus(ctx,&hs.GetReplicationStatusRequest{})
-		t.Logf("disabled history=%s status=%s shards=%d",history,status.Code(err),len(resp.GetShards()))
-		require.EqualError(t,err,"rpc error: code = Unavailable desc = The cluster has global namespace disabled. The operation is not supported.")
+		resp, err := client.GetReplicationStatus(ctx, &hs.GetReplicationStatusRequest{})
+		t.Logf("disabled history=%s status=%s shards=%d", history, status.Code(err), len(resp.GetShards()))
+		require.EqualError(t, err, "rpc error: code = Unavailable desc = The cluster has global namespace disabled. The operation is not supported.")
 		return
 	}
 	read := func() map[int32]int64 {
@@ -61,7 +61,7 @@ func TestWatermarksLive(t *testing.T) {
 		defer stop()
 		resp, err := client.GetReplicationStatus(call, &hs.GetReplicationStatusRequest{})
 		if err != nil || len(resp.Shards) != 4 {
-			t.Logf("waiting for complete shard snapshot: %v, shards=%d",err,len(resp.GetShards()))
+			t.Logf("waiting for complete shard snapshot: %v, shards=%d", err, len(resp.GetShards()))
 			return nil
 		}
 		ids := map[int32]int64{}
