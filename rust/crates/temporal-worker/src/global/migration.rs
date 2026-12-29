@@ -36,13 +36,13 @@ pub enum Reads {
 }
 
 pub struct Bindings {
-    reads: Option<Reads>,
+    pub(super) reads: Option<Reads>,
     namespace: String,
     classic: Arc<dyn Activities>,
     sharded: Arc<dyn Activities>,
 }
 
-const COMMON: [&str; 13] = [
+pub(super) const COMMON: [&str; 13] = [
     "GetMetadata",
     "GetMaxReplicationTaskIDs",
     "WaitReplication",
