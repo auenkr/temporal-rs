@@ -3,6 +3,7 @@ use temporal_dynamicconfig::{Collection, keys};
 use temporal_namespace::Registry as Namespaces;
 
 struct Verified {
+    scope: Option<String>,
     inventory: PersistentBranches,
     namespaces: Arc<Namespaces>,
     admin: Arc<dyn AdminService>,
@@ -10,6 +11,31 @@ struct Verified {
 }
 
 impl PersistentBranches {
+    /// Recheck verification after opening SQL. A config change during startup
+    /// must never silently grant or drop the requested capability.
+    pub fn configured(
+        self,
+        namespaces: Arc<Namespaces>,
+        retention: Option<(String, Arc<dyn AdminService>)>,
+        config: Arc<Collection>,
+    ) -> Result<Arc<dyn Branches>, String> {
+        let verify = keys::HISTORY_SCANNER_VERIFY_RETENTION.get(&config).get();
+        match (verify, retention) {
+            (false, None) => Ok(Arc::new(self)),
+            (true, Some((name, admin))) => {
+                crate::global::check_namespace(&name)?;
+                Ok(Arc::new(Verified {
+                    scope: Some(name),
+                    inventory: self,
+                    namespaces,
+                    admin,
+                    config,
+                }))
+            }
+            _ => Err("history retention verification and scoped Admin must agree".into()),
+        }
+    }
+
     /// Supply the current cluster's Admin and namespace registry together.
     /// Plain inventories never acquire retention authority via dynamic config.
     pub fn with_retention(
@@ -19,6 +45,7 @@ impl PersistentBranches {
         config: Arc<Collection>,
     ) -> Arc<dyn Branches> {
         Arc::new(Verified {
+            scope: None,
             inventory: self,
             namespaces,
             admin,
@@ -109,6 +136,9 @@ impl Verified {
                 let ns = resolved?;
                 if ns.id() != namespace {
                     return Err(ServiceError::internal("resolved namespace ID mismatch"));
+                }
+                if self.scope.as_deref().is_some_and(|name| name != ns.name()) {
+                    return Err(ServiceError::internal("retention namespace outside scope"));
                 }
                 let retention = TimeDelta::nanoseconds(ns.retention().as_nanos());
                 Ok((ns.name().to_owned(), retention))

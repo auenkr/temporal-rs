@@ -27,6 +27,8 @@ use temporal_membership::ServiceName;
 use temporal_membership::ServiceResolver;
 #[cfg(feature = "worker-batch")]
 use temporal_namespace_store::replication::TaskExecutor;
+#[cfg(feature = "worker-batch")]
+use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminService;
 use temporal_worker::replicator;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
 #[cfg(feature = "worker-batch")]
@@ -123,6 +125,26 @@ pub async fn build_with_restore(
     shared: &Shared,
     restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>,
 ) -> Result<Box<dyn Service>, String> {
+    build_scoped(shared, restore, None).await
+}
+
+/// Only an explicit caller may supply a seed-restricted Admin client.
+/// Stock startup cannot acquire this capability from configuration.
+#[cfg(feature = "worker-batch")]
+pub async fn build_with_retention(
+    shared: &Shared,
+    namespace: String,
+    admin: Arc<dyn AdminService>,
+) -> Result<Box<dyn Service>, String> {
+    build_scoped(shared, None, Some((namespace, admin))).await
+}
+
+#[cfg(feature = "worker-batch")]
+async fn build_scoped(
+    shared: &Shared,
+    restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>,
+    retention: Option<(String, Arc<dyn AdminService>)>,
+) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
     let mut managers = Vec::new();
     if std::env::var_os(DEPLOYMENT_EVAL).is_some()
@@ -134,11 +156,14 @@ pub async fn build_with_restore(
     if restore.is_some() && !is_set(GLOBAL_NAMESPACE) {
         return Err("restore requires an isolated global worker".into());
     }
+    if retention.is_some() && !is_set(GLOBAL_NAMESPACE) {
+        return Err("retention requires an isolated global worker".into());
+    }
     if is_set(GLOBAL_NAMESPACE) {
         if std::env::var_os(BATCH_NAMESPACE) == std::env::var_os(GLOBAL_NAMESPACE) {
             return Err("global eval and batch workers require distinct namespaces".into());
         }
-        managers.push(build_global(shared, restore).await?);
+        managers.push(build_global(shared, restore, retention).await?);
     }
     if is_set(BATCH_NAMESPACE) {
         managers.push(build_batch(shared)?);
@@ -189,8 +214,20 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
 async fn build_global(
     shared: &Shared,
     restore: Option<Arc<dyn temporal_worker::restore_namespace::RestoreActivities>>,
+    retention: Option<(String, Arc<dyn AdminService>)>,
 ) -> Result<NamespaceManager, String> {
     let namespace = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
+    let scan_history = history_inventory_enabled(
+        &namespace,
+        retention.as_ref().map(|(name, _)| name.as_str()),
+        std::env::var("TEMPORAL_WORKER_HISTORY_SCANNER_EVAL").as_deref() == Ok("1"),
+        keys::HISTORY_SCANNER_ENABLED
+            .get(&shared.dynamic_config)
+            .get(),
+        keys::HISTORY_SCANNER_VERIFY_RETENTION
+            .get(&shared.dynamic_config)
+            .get(),
+    )?;
     let clients = shared.clients.clone();
     let dlq = temporal_worker::dlq::Dlq {
         history: clients.history(),
@@ -241,12 +278,8 @@ async fn build_global(
     } else {
         global
     };
-    let global = if std::env::var("TEMPORAL_WORKER_HISTORY_SCANNER_EVAL").as_deref() == Ok("1")
-        && keys::HISTORY_SCANNER_ENABLED
-            .get(&shared.dynamic_config)
-            .get()
-    {
-        with_history_inventory(shared, global).await?
+    let global = if scan_history {
+        with_history_inventory(shared, global, retention).await?
     } else {
         global
     };
@@ -494,6 +527,7 @@ impl Service for Worker {
 async fn with_history_inventory(
     shared: &Shared,
     global: temporal_worker::global::Global,
+    retention: Option<(String, Arc<dyn AdminService>)>,
 ) -> Result<temporal_worker::global::Global, String> {
     use temporal_persistence::{
         manager::{Calls, ExecutionManager, RetryPolicy},
@@ -508,15 +542,14 @@ async fn with_history_inventory(
         .and_then(|s| s.sql.clone())
         .ok_or("history scanner eval requires SQL")?;
     if !isolated_history_sql(&sql)
-        || keys::HISTORY_SCANNER_VERIFY_RETENTION
-            .get(&shared.dynamic_config)
-            .get()
         || keys::SCANNER_PERSISTENCE_MAX_QPS
             .get(&shared.dynamic_config)
             .get()
             <= 0
     {
-        return Err("history scanner requires isolated loopback SQL, disabled retention verification and positive scanner QPS".into());
+        return Err(
+            "history scanner requires isolated loopback SQL and positive scanner QPS".into(),
+        );
     }
     let shards = std::num::NonZeroU32::new(
         u32::try_from(persistence.num_history_shards).map_err(|e| e.to_string())?,
@@ -531,14 +564,37 @@ async fn with_history_inventory(
         Calls::new(RetryPolicy::default(), None),
         Default::default(),
     );
-    Ok(global.with_history_scanner(
-        Arc::new(PersistentBranches {
-            executions,
-            history: shared.clients.history(),
-        }),
-        shards,
-        shared.clients.frontend(),
-    ))
+    let branches = PersistentBranches {
+        executions,
+        history: shared.clients.history(),
+    }
+    .configured(
+        shared.namespaces.clone(),
+        retention,
+        shared.dynamic_config.clone(),
+    )?;
+    Ok(global.with_history_scanner(branches, shards, shared.clients.frontend()))
+}
+
+#[cfg(feature = "worker-batch")]
+fn history_inventory_enabled(
+    namespace: &str,
+    retention: Option<&str>,
+    opted_in: bool,
+    enabled: bool,
+    verify: bool,
+) -> Result<bool, String> {
+    let active = opted_in && enabled;
+    if let Some(expected) = retention {
+        if !active || !verify || expected != namespace {
+            return Err("retention requires the exact enabled history scanner namespace".into());
+        }
+    } else if active && verify {
+        return Err(
+            "history scanner requires disabled retention verification without Admin".into(),
+        );
+    }
+    Ok(active)
 }
 
 // The PostgreSQL connector applies trimmed host and port attributes after
@@ -559,8 +615,25 @@ fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
 
 #[cfg(all(test, feature = "worker-batch"))]
 mod history_inventory_tests {
-    use super::isolated_history_sql;
+    use super::{history_inventory_enabled, isolated_history_sql};
     use temporal_config::Sql;
+
+    #[test]
+    fn retention_requires_exact_scope_and_both_switches() {
+        let name = "evals-seed";
+        for opt in [false, true] {
+            for enabled in [false, true] {
+                for verify in [false, true] {
+                    let check =
+                        |scope| history_inventory_enabled(name, scope, opt, enabled, verify);
+                    assert!(check(Some("evals-other")).is_err());
+                    let authorized = opt && enabled && verify;
+                    assert_eq!(check(Some(name)).ok(), authorized.then_some(true));
+                    assert_eq!(check(None).ok(), (!authorized).then_some(opt && enabled));
+                }
+            }
+        }
+    }
 
     #[test]
     fn rejects_target_overrides_before_opening_inventory() {

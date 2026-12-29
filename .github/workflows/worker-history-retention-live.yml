@@ -72,6 +72,9 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$RETENTION_POLLER" == 1 ]]; then
+            cargo test --locked -p temporal-server --features worker-batch --lib history_inventory_tests
+          fi
           if [[ "$RETENTION_HISTORY" == rust || "$RETENTION_FRONTEND" == rust ]]; then
             cargo build --locked -p temporal-server
           fi
@@ -117,3 +120,4 @@ jobs:
           cd ../rust
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,scanner/history.rs}
           rustfmt --edition 2024 --check crates/temporal-worker/tests/history_retention_live.rs
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/scanner/history/retention.rs
