@@ -131,3 +131,8 @@ path. They do not measure unique workers. This run does not combine
 forwarding with peer faults or simultaneous task delivery.
 [Artifact 18147431508](https://github.com/auenkr/temporal-rs/actions/runs/52526123051/artifacts/18147431508)
 retains the logs, counters and process evidence for seven days.
+
+The [concurrent arrival probe](matching-cancel-arrival.md) covers the
+next stage. Once the root selects a task, only the child poll remains
+outstanding while History records the start. This changes the expected
+shutdown count from two to one.

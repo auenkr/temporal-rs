@@ -1,9 +1,6 @@
 name: Matching shutdown during a forwarded task start
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-arrival]
-    paths: [.github/workflows/matching-cancel-arrival.yml]
 permissions:
   contents: read
 jobs:
