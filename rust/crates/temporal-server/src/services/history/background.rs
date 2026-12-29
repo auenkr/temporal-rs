@@ -178,6 +178,8 @@ impl Background {
                 if chasm.category == Category::OUTBOUND
                     && temporal_history::engine::nexus_cancel::is_delivery(chasm) =>
             {
+                // Go starts the outbound task budget before loading the component.
+                let started = tokio::time::Instant::now();
                 if let Some(delivery) = api.prepare_operation_delivery(task).await? {
                     let namespace = shard
                         .services()
@@ -192,6 +194,7 @@ impl Background {
                         shard.as_ref(),
                         self.authorizer.as_ref(),
                         &self.callbacks.http,
+                        started,
                         delivery,
                     )
                     .await?;
