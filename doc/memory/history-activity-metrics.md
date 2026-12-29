@@ -31,3 +31,14 @@ token. Not covered: versioned workers, time skipping, other timeout types.
 
 Still missing: activity metrics of the standalone (CHASM) path and of the pause, reset,
 unpause and update-options requests.
+
+## Evidence
+
+Run `52592487896` on `dfdcb788e` passed: format, Clippy and tests of `temporal-history`,
+and the start, force, metrics, by-ID and terminal comparisons. Go and Rust printed the
+same 30 series. The first attempt, `52588633858` on `72f32592e`, failed on the all-Go leg
+because the probe expected hyphens in label values.
+
+`history-activity-retry-parity.yml` is manual now. It checks the format of
+`temporal-history` only, because `nexus_cancel.rs` in `temporal-server` is not formatted
+on main (`b4d3a0548`).
