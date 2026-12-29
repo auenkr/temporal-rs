@@ -1,0 +1,62 @@
+# Public partition 3 restart after lost acknowledgement
+
+Branch wip/dec29-acb703 starts at b3834b924, a descendant of 829fde410.
+Earlier synthetic runs 52193256878 and 52198276389 did not poll through
+Frontend. Run 52190994928 observed forwarding without Matching replacement.
+
+Runner-only overlays select partition 3 for both writes on fresh fixture
+queues. Go History loses the first successful Matching response. Rust
+History replays after takeover. The first public poll goes to the root
+or directly to partition 3. Observe the actual physical acknowledgement,
+outcome, reader watermark and deletion result independently of routing.
+Compare physical keys and bytes, queue and subqueue watermarks, and the
+single public attempt across graceful Matching restarts and both swaps.
+
+After replacement, ForceLoad initializes the reader without polling.
+Wait 16 seconds before the root duplicate poll to separate deletion age
+from delivery order. The original token must complete with the exact
+result. The audit requires one start and one completion. This controlled
+placement cannot establish the actual order in the historical incident.
+
+## Public delivery evidence
+
+[Actions 52445553422](https://github.com/auenkr/temporal-rs/actions/runs/52445553422)
+at 0aad8c7e51c1f6ba233e13f1a53f437672085a5c passed all eight cases
+against Go 6f1263af4e13f70502187053004d4680d582e043 on disposable
+PostgreSQL 17.5. [Go origin](https://github.com/auenkr/temporal-rs/actions/runs/52445553422/job/162238806889)
+and [Rust origin](https://github.com/auenkr/temporal-rs/actions/runs/52445553422/job/162238806684)
+each ran both routes with both receivers. Each case recorded two accepted
+priority tasks, one attempt-one public start, no token from the second
+poll and one verified completion. Both task tables were empty for the
+fixture queue at completion and the immediate final check.
+
+| Matching origin → receiver | Forwarded first run | Local first run |
+| --- | --- | --- |
+| Go → Go | 01a2c006-dfd7-76d9-8e0b-a11d63b411c9 | 01a2c007-e2ec-72d9-bbac-71035fb7514f |
+| Go → Rust | 01a2c008-ed15-7db5-a48b-219b0a2aad6a | 01a2c009-fb1d-71c2-8784-55708050d283 |
+| Rust → Go | 01a2c002-cfa2-73f3-8548-b789e486ea7f | 01a2c003-d15c-7548-a6ad-6e1dff4fa614 |
+| Rust → Rust | 01a2c004-d312-799d-9238-b0592eebd6cf | 01a2c005-d4e4-714a-a188-ebc9775e3c80 |
+
+**Forwarded first.** ID 1 advanced the reader to 1 and deletion below 2
+removed one row. Only the original ID 2 survived pickup, the started
+checkpoint and restart. The receiver acknowledged ID 2 at watermark
+100000 and deletion below 100001 removed one row.
+
+**Local first.** ID 2 passed zero tasks at watermark 0. No deletion ran
+despite reader ages of 22831–24877 ms. Both original rows survived pickup,
+the started checkpoint and restart. The receiver forwarded IDs 1 then 2.
+Their acknowledgements advanced to 1 then 100000. Deletions below 2 and
+100001 each removed one row. The earlier out-of-order local acknowledgement
+did not persist as a skip.
+
+**Persisted state.** The queue and subqueue 0 matched throughout. Both
+were 0 at staging and started under lease 1. Immediately following graceful
+replacement, lease 1 held 1 for forwarded pickup and 0 for local pickup.
+At final read lease 2 retained those same values even with no tasks left.
+The reader's in-memory 100000 was not a persisted checkpoint at that time.
+No later flush, abrupt death or natural selection frequency is inferred.
+
+The controlled local case reproduces the two-row symptom on both services.
+There is no demonstrated Rust divergence or reason to change GC. Keep the
+original default-routing checks separate. The focused caller triggers only
+on wip/dec29-acb703 and leaves the default acknowledgement trace untouched.
