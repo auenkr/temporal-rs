@@ -98,8 +98,10 @@ pub async fn build_with_restore(
 ) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
     let mut managers = Vec::new();
-    if std::env::var_os(DEPLOYMENT_EVAL).is_some() && (!is_set(BATCH_NAMESPACE)
-        || std::env::var_os(DEPLOYMENT_EVAL) != std::env::var_os(BATCH_NAMESPACE)) {
+    if std::env::var_os(DEPLOYMENT_EVAL).is_some()
+        && (!is_set(BATCH_NAMESPACE)
+            || std::env::var_os(DEPLOYMENT_EVAL) != std::env::var_os(BATCH_NAMESPACE))
+    {
         return Err("deployment registration requires the exact batch namespace".into());
     }
     if restore.is_some() && !is_set(GLOBAL_NAMESPACE) {

@@ -115,14 +115,29 @@ impl Components {
     }
 
     /// Real registration and propagation for a dedicated evaluation namespace.
-    pub fn with_deployment_registration(mut self, matching: Arc<dyn MatchingService>) -> Result<Self, String> {
-        let Dependencies { namespace, config, .. } = &self.dependencies;
+    pub fn with_deployment_registration(
+        mut self,
+        matching: Arc<dyn MatchingService>,
+    ) -> Result<Self, String> {
+        let Dependencies {
+            namespace, config, ..
+        } = &self.dependencies;
         deployment::validate(namespace)?;
-        if keys::MATCHING_DEPLOYMENT_WORKFLOW_VERSION.get(config).value(namespace) != 2
-            || keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT.get(config).value(namespace) != 100
-            || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL.get(config).get()
+        if keys::MATCHING_DEPLOYMENT_WORKFLOW_VERSION
+            .get(config)
+            .value(namespace)
+            != 2
+            || keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
+                .get(config)
+                .value(namespace)
+                != 100
+            || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
+                .get(config)
+                .get()
         {
-            return Err("deployment registration requires revision 2 and default routing settings".into());
+            return Err(
+                "deployment registration requires revision 2 and default routing settings".into(),
+            );
         }
         self.bind_deployment(Deployment::Registration(matching))?;
         Ok(self)
@@ -289,20 +304,34 @@ impl NamespaceRuntime for Components {
                     }
                     use crate::deployment::workflow;
                     match &self.deployment {
-                    Some(Deployment::Registration(matching)) if component == REGISTRATION => {
-                        workflow::register(&mut registry, || 2);
-                        workflow::register_routing(&mut registry, self.dependencies.history.clone(), namespace.id().to_owned(), keys::MAX_ID_LENGTH_LIMIT.get(&self.dependencies.config).get());
-                        workflow::register_matching(&mut registry, matching.clone(), namespace.id().to_owned());
-                    }
-                    Some(Deployment::Probe(provider)) if component == DEPLOYMENT => {
-                    let discovery = crate::deployment::workflow::reads::VersionDiscovery::new(
-                        self.dependencies.history.clone(),
-                        &namespace,
-                        self.dependencies.config.clone(),
-                    );
-                    deployment::register(&mut registry, provider.clone(), discovery);
-                    }
-                    _ => return Err(RuntimeError::Fatal("deployment provider mismatch".into())),
+                        Some(Deployment::Registration(matching)) if component == REGISTRATION => {
+                            workflow::register(&mut registry, || 2);
+                            workflow::register_routing(
+                                &mut registry,
+                                self.dependencies.history.clone(),
+                                namespace.id().to_owned(),
+                                keys::MAX_ID_LENGTH_LIMIT
+                                    .get(&self.dependencies.config)
+                                    .get(),
+                            );
+                            workflow::register_matching(
+                                &mut registry,
+                                matching.clone(),
+                                namespace.id().to_owned(),
+                            );
+                        }
+                        Some(Deployment::Probe(provider)) if component == DEPLOYMENT => {
+                            let discovery =
+                                crate::deployment::workflow::reads::VersionDiscovery::new(
+                                    self.dependencies.history.clone(),
+                                    &namespace,
+                                    self.dependencies.config.clone(),
+                                );
+                            deployment::register(&mut registry, provider.clone(), discovery);
+                        }
+                        _ => {
+                            return Err(RuntimeError::Fatal("deployment provider mismatch".into()));
+                        }
                     }
                 }
                 DUMMY => dummy::register(&mut registry),

@@ -1,7 +1,5 @@
 name: Isolated deployment provider
 on:
-  push:
-    branches: [wip/dec29-deployment-provider]
   workflow_dispatch:
 permissions:
   contents: read

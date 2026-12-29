@@ -38,7 +38,13 @@ pub(super) fn register(
     namespace_id: String,
     max: i64,
 ) {
-    register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC, DELETE, WCI]);
+    register_actions(
+        registry,
+        history,
+        namespace_id,
+        max,
+        &[REGISTER, SYNC, DELETE, WCI],
+    );
 }
 
 pub(crate) fn register_routing(
