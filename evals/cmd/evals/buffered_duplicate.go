@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	history "go.temporal.io/api/history/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -26,6 +27,44 @@ type bufferedReplay struct {
 	pending         string
 	restarting      bool
 	failure         error
+}
+
+// Sample for more than two default Go cleanup intervals with jitter.
+// A retained row at the bound is a censored observation, not a deletion.
+func (r *bufferedReplay) observeCleanup(ctx context.Context, a *restoreCluster, launch, durable time.Time) error {
+	r.mu.Lock()
+	id, expected := r.first.GetSourceTaskId(), r.pending
+	r.mu.Unlock()
+	if id <= 0 || expected == "" || durable.IsZero() {
+		return fmt.Errorf("missing pre-kill task or durable checkpoint")
+	}
+	db := &workerCluster{restoreCluster: a}
+	query := fmt.Sprintf("SELECT encode(data,'hex') FROM replication_tasks WHERE shard_id=1 AND task_id=%d", id)
+	var last time.Duration
+	for {
+		row, err := db.sql(ctx, query)
+		if err != nil {
+			return err
+		}
+		elapsed := time.Since(durable)
+		if row == "" {
+			fmt.Printf("buffered cleanup removed task=%d last_present_ms=%d absent_ms=%d launch_to_ack_ms=%d\n", id, last.Milliseconds(), elapsed.Milliseconds(), durable.Sub(launch).Milliseconds())
+			return nil
+		}
+		if row != expected {
+			return fmt.Errorf("replication task %d changed during cleanup observation", id)
+		}
+		last = elapsed
+		if elapsed >= 150*time.Second {
+			fmt.Printf("buffered cleanup retained task=%d last_present_ms=%d launch_to_ack_ms=%d\n", id, last.Milliseconds(), durable.Sub(launch).Milliseconds())
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // The reader checkpoint can lag even if the task row has disappeared.
