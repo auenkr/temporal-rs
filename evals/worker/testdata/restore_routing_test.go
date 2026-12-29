@@ -12,13 +12,16 @@ import (
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	restore "go.temporal.io/server/service/worker/restorenamespace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -41,11 +44,30 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	compete := os.Getenv("RESTORE_CASE") == "compete"
 	var seeds [2]map[string]string
 	shared := os.Getenv("RESTORE_CASE") == "shared" || compete
-	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared
+	discovery := os.Getenv("RESTORE_CASE") == "discovery"
+	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared || discovery
+	var hosts *restoreHosts
 	if overlap {
 		counts = []int64{3, 5, 2}
 	}
 	for i, name := range names {
+		if discovery && i == 1 {
+			if side == cluster.Go {
+				must(os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "target.id"), []byte(jobs[0].NamespaceID), 0600))
+			}
+			hosts = start()
+			for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+				require.Eventually(t, func() bool {
+					response, err := scoped.WorkflowService().DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{
+						Namespace: "evals-restore-control", TaskQueue: &tq.TaskQueue{Name: "default-worker-tq"}, TaskQueueType: kind,
+					})
+					return err == nil && len(response.Pollers) == 1 && hosts.pids[response.Pollers[0].Identity] > 0
+				}, 40*time.Second, 200*time.Millisecond)
+			}
+			_, err := adm.GetNamespace(ctx, &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: name}})
+			require.Equal(t, codes.NotFound, status.Code(err), "late target must be absent while polling: %v", err)
+			t.Logf("workflow and activity pollers=%v before registration of %s", hosts.pids, name)
+		}
 		dest := dial(name)
 		defer dest.Close()
 		for n := range counts[i] {
@@ -76,12 +98,14 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		must(dc.FromPayloads(e.GetWorkflowExecutionStartedEventAttributes().Input, &jobs[i]))
 		require.Equal(t, restore.RestoreJobInput{NamespaceID: b.Info.Id, RestoreID: b.RestoreInfo.RestoreId, RestoreVersion: b.ConfigVersion}, jobs[i])
 	}
-	if side == cluster.Go {
+	if side == cluster.Go && !discovery {
 		for i, file := range []string{"target.id", "second.id"} {
 			must(os.WriteFile(filepath.Join(os.Getenv("RESULTS"), file), []byte(jobs[i].NamespaceID), 0600))
 		}
 	}
-	hosts := start()
+	if !discovery {
+		hosts = start()
+	}
 	unchanged := func(i int) {
 		now := get(i)
 		require.True(t, proto.Equal(before[i].RestoreInfo, now.RestoreInfo))
@@ -155,6 +179,17 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		require.Equal(t, started, failed+completed)
 		require.Equal(t, failure != "", failed == 1)
 		t.Logf("activity owners=%v case=%s failure=%q processed=%d", owners, run.GetID(), failure, result.ProcessedCount)
+	}
+	if discovery {
+		missing := jobs[1]
+		missing.NamespaceID = "bc9b066a-f1a7-4770-ab57-c8f326edc890"
+		verify(submit("missing-target", missing), missing, "NamespaceRestoreStopped", 1)
+		if side == cluster.Rust {
+			verify(submit("excluded-before-binding", jobs[2]), jobs[2], "InvalidArgument", 2)
+		}
+		for j := range jobs {
+			unchanged(j)
+		}
 	}
 	for i := range 2 {
 		crossed := jobs[i]
