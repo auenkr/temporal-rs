@@ -175,6 +175,48 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 	if err := errors.Join(numericErrors...); err != nil {
 		return err
 	}
+	// A missing namespace gives a stable handler response after successful binding.
+	const matching = "/namespaces/temporal-system-absent/schedules/probe/matching-times?"
+	const instant = "2024-02-29T01:02:03Z"
+	if err := probe("time-control", "GET", matching+"startTime="+instant+"&endTime="+instant, "", ""); err != nil {
+		return err
+	}
+	control := observed["time-control"]
+	if control.Status != 404 || control.Code != 5 {
+		return fmt.Errorf("unexpected matching-times control: %+v", control)
+	}
+	var timeErrors []error
+	for i, raw := range []string{
+		"bad", "", "2024-02-30T00:00:00Z", "2024-01-01T00:00:00", "2024-01-01T00:00:60Z",
+		"0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01", "1h30m",
+		"2024-02-29T1:02:03Z", "2024-02-29T01:02:03,123Z", "2024-02-29T01:02:03.123456789999Z",
+		"2024-02-29T02:32:03+01:30", "2024-02-29T01:02:03+24:00",
+	} {
+		label := fmt.Sprintf("time-%d", i)
+		path, field := matching+"startTime="+instant+"&endTime=", "end_time"
+		if i%2 == 0 {
+			path, field = "/api/v1"+matching+"endTime="+instant+"&start_time=", "start_time"
+		}
+		if err := probe(label, "GET", path+url.QueryEscape(raw), "", ""); err != nil {
+			return err
+		}
+		want := control
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err == nil && (parsed.UTC().Year() < 1 || parsed.UTC().Year() > 9999) {
+			err = fmt.Errorf("%s before 0001-01-01", raw)
+		}
+		if err != nil {
+			want.Status, want.Code = 400, 3
+			want.Message = fmt.Sprintf("parsing field %q: %v", field, err)
+		}
+		got := observed[label]
+		if got.Status != want.Status || got.Code != want.Code || got.Message != want.Message {
+			timeErrors = append(timeErrors, fmt.Errorf("%s: got %+v, want %+v", label, got, want))
+		}
+	}
+	if err := errors.Join(timeErrors...); err != nil {
+		return err
+	}
 	if err := start("frontend-gateway", true); err != nil {
 		return err
 	}

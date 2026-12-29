@@ -219,6 +219,66 @@ impl Decoder for Wire {
     }
 }
 
+fn query_timestamp(raw: &str) -> Result<Json, String> {
+    let utc = temporal_persistence_visibility::sql::CursorTime::parse_rfc3339_nano(raw)?;
+    // grpc-gateway uses this message for either protobuf timestamp bound.
+    if !(-62_135_596_800..=253_402_300_799).contains(&utc.timestamp()) {
+        return Err(format!("{raw} before 0001-01-01"));
+    }
+    let text = temporal_persistence::time::to_rfc3339_nano(utc);
+    Ok(Json::String(text))
+}
+
+#[test]
+fn query_timestamp_normalizes_before_decoding() {
+    for raw in [
+        "2024-02-29T1:02:03,123456789999Z",
+        "2024-02-29T02:32:03.123456789+01:30",
+    ] {
+        let parsed = query_timestamp(raw).unwrap();
+        assert_eq!(parsed, "2024-02-29T01:02:03.123456789Z");
+    }
+    assert!(query_timestamp("0001-01-01T00:00:00+00:01").is_err());
+    assert!(query_timestamp("9999-12-31T23:59:59-00:01").is_err());
+}
+
+#[test]
+fn query_timestamp_bindings() {
+    let (_, routes) = bindings().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut times = Vec::new();
+    for route in routes {
+        if !matches!(route.verb, Method::GET | Method::DELETE) {
+            continue;
+        }
+        let mut pending = vec![route.method.input()];
+        while let Some(message) = pending.pop() {
+            if !seen.insert(message.full_name().to_owned()) {
+                continue;
+            }
+            for field in message.fields() {
+                if let Kind::Message(child) = field.kind() {
+                    match child.full_name() {
+                        "google.protobuf.Timestamp" | "google.protobuf.Duration" => {
+                            times.push((message.name().to_owned(), field.name().to_owned()));
+                        }
+                        _ => pending.push(child),
+                    }
+                }
+            }
+        }
+    }
+    times.sort();
+    let request = "ListScheduleMatchingTimesRequest";
+    assert_eq!(
+        times,
+        [
+            (request.to_owned(), "end_time".to_owned()),
+            (request.to_owned(), "start_time".to_owned()),
+        ]
+    );
+}
+
 // strconv.ParseInt checks the unsigned magnitude before applying signed bounds.
 fn query_integer(raw: &str, signed: bool, bits: u32) -> Result<Json, String> {
     let error = |reason: &str| {
@@ -346,6 +406,9 @@ fn parameter(
             }
             Kind::Uint64 | Kind::Fixed64 if query => {
                 query_integer(raw, false, 64).map_err(invalid)?
+            }
+            Kind::Message(m) if query && m.full_name() == "google.protobuf.Timestamp" => {
+                query_timestamp(raw).map_err(invalid)?
             }
             Kind::Enum(descriptor) if query => {
                 // grpc-gateway converts Atoi's machine integer to an int32 enum number.
