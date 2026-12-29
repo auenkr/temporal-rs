@@ -1,0 +1,312 @@
+name: Combined canary launcher and retained checks
+on:
+  push:
+    branches: [wip/dec29-6d9c48-consolidated-check]
+    paths: [.github/workflows/dec29-combined-replay.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - name: Check 30 manual triggers and build launchers, clients and SQL reader
+        shell: bash
+        run: |
+          ruby -ryaml -e 'abort unless ARGV.size==30; ARGV.each { |p| abort p unless YAML.load_file(p).fetch(true).keys==["workflow_dispatch"] }' .github/workflows/temporal-sdk-*.yml .github/workflows/temporal-worker-batch-cancel.yml
+          mkdir bin
+          for name in sdk-canary sdk-archive canary-cluster archive-cluster check-canary-sql; do
+            test -z "$(gofmt -l evals/cmd/$name/*.go)"
+            go -C evals build -mod=readonly -o ../bin/$name ./cmd/$name
+          done
+          for name in sdk-canary sdk-archive; do
+            go version -m bin/$name > modules
+            grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' modules
+            if grep -E 'go.temporal.io/server|/evals/internal/' modules; then exit 1; fi
+          done
+          go -C evals test -mod=readonly -count=1 -v ./cmd/canary-cluster -run TestDedicatedMode
+          export SQL_HOST=127.0.0.1 SQL_PORT=5432 RESULTS="$RUNNER_TEMP/no-start"
+          reject() {
+            if env "$@" bin/canary-cluster gggg >out 2>&1; then exit 1; fi
+            grep -F 'requires isolated flags' out
+          }
+          reject CANARY_RESET_SIGNALS=true CANARY_SEARCH_ATTRIBUTES=true
+          reject CANARY_LOCAL_ACTIVITY=true CANARY_SOAK=true
+          reject CANARY_SEARCH_ATTRIBUTES=true CANARY_BATCH_CANCEL=true
+          reject CANARY_SIGNAL_CHAIN=true CANARY_TIMER_TIMEOUT=true
+          reject CANARY_TIMER_TIMEOUT=true CANARY_LOCAL_ACTIVITY=true
+          reject CANARY_SIGNAL_HISTORY=true CANARY_CHILD_HISTORY=true
+          reject CANARY_POLICY_HISTORY=true CANARY_TIMER_HANDOFF=true
+          reject CANARY_CHILD_CANCEL=true CANARY_LOCAL_ACTIVITY=true
+          test ! -e "$RESULTS"
+      - name: Verify retained producer identities and replay checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pin=$(git -C go rev-parse HEAD)
+          test "$pin" = 6f1263af4e13f70502187053004d4680d582e043
+          while read -r dir run id sha name; do
+            api="repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            gh api "$api" > meta.json
+            jq -e --argjson id "$id" --argjson run "$run" --arg sha "$sha" --arg name "$name" '
+              .id==$id and .name==$name and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha' meta.json
+            gh api "$api/zip" > saved.zip
+            echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+            unzip -q saved.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            test "$(cat "$dir/go-revision")" = "$pin"
+          done <<'PAIRS'
+          reset 52511267057 18139069739 9f0b241a77cf1629a098b1f70e6e92f8a32ee444 temporal-sdk-reset-signals
+          mixed 52513178426 18142350828 ae41a11ed1ca3fcafa3453385f954943f598cbdb temporal-sdk-reset-mixed
+          local 52512122806 18140692468 34116cfe16bbc66294f0de7e3e5a3d556fbf281b sdk-local-activity
+          search 52512927891 18142325748 f1bac62321cfdffdc4c13fc10fff8dfe925f4860 temporal-sdk-search-attributes
+          archive 52512839799 18141244221 a3e80be73941258d9f2760fb7168349b60390d26 temporal-sdk-archive
+          handoff 52516042085 18142522332 4b5926c7c542198874e3ce0efddd8f87360ca1fb temporal-sdk-reset-handoff
+          loss 52513836138 18140824188 8fbb5e66b9ba98cb10a031d8fdf665c60ce8c16f sdk-local-activity
+          marker 52515866332 18141904976 efe0b82719ed0a63150ec4354a787e302c4d4518 sdk-local-history
+          swap 52514745036 18143150525 49fffa09df392c94cf0cb5323228e9a0f2bfae68 temporal-sdk-search-swap
+          timer 52520383717 18144039595 3cf1be701c6a04269ae79396d4374fdf2743a811 temporal-sdk-timer
+          signal 52519081839 18145010189 f5ce0943ddbec95bbf56cf0de26e5fc2fc8bc663 sdk-signal-chain
+          pages 52516634404 18143800292 8eb7db6699ab358d6e2badd5e589a8b11bb22475 temporal-sdk-search-pages
+          membership 52518403717 18144180895 60be2826d3d9220df212a64fdff809eba53911e0 temporal-sdk-search-membership
+          readers 52518267516 18143946725 0003d5e5825bccc45881c1dfa377eb322b4e3bbb temporal-sdk-archive-swap
+          pendingtimer 52522949283 18146217196 215ff150a3808144bac6badb4de9fe88ac7c6acb temporal-sdk-timer-handoff
+          offline 52526727130 18147891307 2e789161c8b1f1abba43ecb11c84d6ec540294a8 temporal-sdk-timer-expiry
+          signalswap 52521403882 18144118745 3691168abc3b110c0c98d098578d0df8a4007d9d sdk-signal-history
+          children 52523200036 18146061501 3a345359afe2ab30df8d7ba37800c3b59105b8e3 sdk-child-cancel
+          family 52524920598 18146343307 bc68b5fb2d9d4e6e365d984de4831e0f55e33e72 sdk-child-history
+          policy 52526816778 18147302064 4f1e5207a4a6548cdff13fcd044c61e8a72c8c4d sdk-policy-history
+          visibilitytoken 52522585903 18145357065 cb6421f0fb6b1b005e3858ddcc781ad5dcbe3f04 temporal-sdk-archive-cursor
+          eventtoken 52524597535 18146811390 87cf9c4f8ef2507f0ba5ba106710475c28b1a1ca temporal-sdk-archive-history
+          PAIRS
+          python3 evals/scripts/check-sdk-reset.py mixed --mixed --homogeneous reset
+          python3 evals/scripts/check-sdk-search.py search
+          python3 evals/scripts/check-sdk-archive.py archive
+          for arm in gggg rggg grgg rrgg; do
+            diff -u <(printf '0\n0\n0\n') "archive/sql-$arm.txt"
+          done
+          for arm in gggg rrrr; do
+            for pair in red:11 blue:12; do
+              key=${pair%:*}
+              rid=$(jq -r --arg key "$key" '.runs[$key]' "search/$arm/search.json")
+              grep -Fx "verified history, pointer, visibility $rid done-$key ${pair#*:}" "search/sql-$arm.txt"
+            done
+            cmp "local/$arm/before.json" "local/$arm/after.json"
+            test "$(grep -c 'closed replay passed' "local/$arm.log")" = 2
+          done
+          for n in 41 42; do diff -u local/{gggg,rrrr}/local-$n.result; done
+          python3 evals/scripts/check-sdk-reset.py handoff --handoff
+          CANARY_SEARCH_SWAP=true python3 evals/scripts/check-sdk-search.py swap
+          for arm in gggg rrgg grgg rggg; do
+            for pair in red:11 blue:12; do
+              key=${pair%:*}
+              rid=$(jq -r --arg key "$key" '.runs[$key]' "swap/$arm/search.json")
+              grep -Fx "verified history, pointer, visibility $rid done-$key ${pair#*:}" "swap/sql-$arm.txt"
+            done
+          done
+          for arm in gggg rrrr; do
+            cmp loss/$arm/{before,after}.json
+            test "$(grep -c 'SIGKILL before marker' loss/$arm.log)" = 2
+            test "$(grep -c 'timeout marker resume remote echo closed replay passed' loss/$arm.log)" = 2
+            for n in 41 42; do
+              run=$(jq -r '.[0]' loss/$arm/local-$n.death)
+              cmp loss/$arm/local-$n-{blocked,reaped}/$run.json
+              jq -e '.events|length==3' loss/$arm/local-$n-blocked/$run.json
+            done
+          done
+          for n in 41 42; do diff -u loss/{gggg,rrrr}/local-$n.result; done
+          for arm in gggg grgg; do
+            d=marker/$arm
+            cmp "$d/before.json" "$d/live/local-42-before.json"
+            cmp "$d/after.json" "$d/live/local-42-after.json"
+            cmp "$d/live/local-42-before-sql.json" "$d/live/local-42-after-sql.json"
+            run=$(jq -r .Run "$d/live/local-42-before-sql.json")
+            grep -Fx "closed SQL run=$run events=16 marker=5 current=1 visibility=1" "$d/closed-sql.txt"
+            jq -se --arg arm "$arm" '
+              .[0] as $a | .[1] as $b |
+              ($a | del(.history)) == ($b | del(.history)) and
+              ($a.history.pid != $b.history.pid) and
+              ($a.history.namespace == $b.history.namespace) and
+              ([$a.history.impl,$b.history.impl] == (if $arm == "gggg" then ["go","rust"] else ["rust","go"] end))
+            ' "$d/before.json" "$d/after.json"
+            grep -F 'EchoEven marker resume remote echo closed replay passed' marker/$arm.log
+          done
+          diff -u marker/{gggg,grgg}/local-42.result
+          cat > evals/cmd/sdk-canary/retained_test.go <<'GO'
+          package main
+          import ("testing"; "os"; "path/filepath"; "go.temporal.io/sdk/worker"; "go.temporal.io/api/history/v1"; "google.golang.org/protobuf/encoding/protojson")
+          func TestLocalReplay(t *testing.T) {
+            for _, pair := range []string{"local/gggg","local/rrrr","loss/gggg","loss/rrrr","marker/gggg","marker/grgg"} {
+              dir:=filepath.Join(os.Getenv("GITHUB_WORKSPACE"),pair)
+              paths,err:=filepath.Glob(filepath.Join(dir,"????????-????-????-????-????????????.json"))
+              count:=2; if pair[:6]=="marker" {count=1}
+              if err!=nil || len(paths)!=count { t.Fatal(pair,paths,err) }
+              for _,path:=range paths {
+                raw,err:=os.ReadFile(path); if err!=nil {t.Fatal(err)}
+                h:=new(history.History); if err:=protojson.Unmarshal(raw,h);err!=nil{t.Fatal(err)}
+                if count==1 {
+                  for _,stage:=range []string{"before","after"} {
+                    if err:=verifyLocalPrefix(filepath.Join(dir,"live","local-42-"+stage+"-open",filepath.Base(path)),h);err!=nil{t.Fatal(err)}
+                  }
+                }
+                r:=worker.NewWorkflowReplayer(); r.RegisterWorkflow(LocalDecision)
+                if err:=r.ReplayWorkflowHistory(nil,h);err!=nil{t.Fatal(err)}
+                t.Log(path)
+              }
+            }
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/sdk-canary -run TestLocalReplay
+          python3 evals/scripts/check-sdk-timer.py timer
+          CANARY_ARCHIVE_SWAP=true python3 evals/scripts/check-sdk-archive.py readers
+          for arm in gggg grgg rggg rrgg; do
+            diff -u <(printf '0\n0\n0\n') "readers/sql-$arm.txt"
+          done
+          CANARY_SEARCH_SWAP=true CANARY_SEARCH_PAGES=true python3 evals/scripts/check-sdk-search.py pages
+          CANARY_SEARCH_SWAP=true CANARY_SEARCH_PAGES=true CANARY_SEARCH_CHANGE=swap python3 evals/scripts/check-sdk-search.py membership
+          for d in pages/{gggg,rrgg} membership/{frontend,gggg,rggg}; do
+            for pair in red:11 blue:12 green:13; do
+              key=${pair%:*}
+              rid=$(jq -er --arg key "$key" '.runs[$key]' "$d/search.json")
+              grep -Fx "verified history, pointer, visibility $rid done-$key ${pair#*:}" "${d%/*}/sql-${d#*/}.txt"
+            done
+          done
+          cmp signal/{gggg,rrrr}/echo.json
+          for arm in gggg rrrr; do
+            cmp signal/$arm/{before,after}.json
+            grep -Fx 'signal SQL verified two histories, current and visibility rows, five rejection controls' signal/$arm/sql.txt
+          done
+          cat > evals/cmd/sdk-canary/expanded_test.go <<'GO'
+          package main
+          import ("testing";"os";"path/filepath";"encoding/json";"go.temporal.io/sdk/worker";"go.temporal.io/api/history/v1";"google.golang.org/protobuf/encoding/protojson")
+          func TestExpandedReplay(t *testing.T) {
+            label:="café"
+            packet:=echoPacket{9007199254740993,-2.75,&label,nil,[]string{"one","","三"},map[string]string{"region":"east","empty":""}}
+            for _,arm:=range []string{"gggg","rrrr"} {
+              read:=func(dir,name string)[]byte{
+                raw,err:=os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"),dir,arm,name+".json"))
+                if err!=nil{t.Fatal(err)}
+                return raw
+              }
+              var ids []string
+              var timer struct{Run string}
+              if json.Unmarshal(read("signal","chain"),&ids)!=nil || len(ids)!=2 ||ids[0]==ids[1] || json.Unmarshal(read("timer","timer"),&timer)!=nil{t.Fatal(arm)}
+              for i,id:=range append(ids,timer.Run){
+                dir:="signal";if i==2 {dir="timer"}
+                h:=new(history.History)
+                if err:=protojson.Unmarshal(read(dir,id),h);err!=nil{t.Fatal(err)}
+                r:=worker.NewWorkflowReplayer();r.RegisterWorkflow(TimerTimeout);r.RegisterWorkflow(SignalChild);r.RegisterWorkflow(SignalParent)
+                if i<2 {
+                  if err:=checkSignalEvents(h,i==1,[]string{"signal-child","signal-parent"}[i],ids[1-i],packet);err!=nil{t.Fatal(err)}
+                }
+                if err:=r.ReplayWorkflowHistory(nil,h);err!=nil{t.Fatal(err)}
+                t.Log(arm,id,len(h.Events))
+              }
+            }
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/sdk-canary -run TestExpandedReplay
+          CANARY_TIMER_HANDOFF=true python3 evals/scripts/check-sdk-timer.py pendingtimer
+          CANARY_TIMER_HANDOFF=true CANARY_TIMER_EXPIRY=true python3 evals/scripts/check-sdk-timer.py offline
+          CANARY_ARCHIVE_SWAP=true CANARY_ARCHIVE_CURSOR=true python3 evals/scripts/check-sdk-archive.py visibilitytoken
+          CANARY_ARCHIVE_SWAP=true CANARY_ARCHIVE_HISTORY=true python3 evals/scripts/check-sdk-archive.py eventtoken
+          for d in visibilitytoken eventtoken; do
+            for arm in gggg rggg grgg rrgg; do
+              diff -u <(printf '0\n0\n0\n') "$d/sql-$arm.txt"
+            done
+          done
+          cmp signalswap/{gggg,grgg}/echo.json
+          cmp children/{gggg,rrrr}/outcomes.json
+          for d in family policy; do cmp "$d"/{gggg,grgg}/outcomes.json; done
+          for arm in gggg rrrr; do
+            cmp children/$arm/{before,after}.json
+            grep -F 'five rejected stale pointers' children/$arm/sql.txt
+          done
+          for arm in gggg grgg; do
+            grep -F 'five rejection controls' signalswap/$arm/sql.txt
+            test "$(grep -c '^checkpoint ' signalswap/$arm.log)" = 4
+            test "$(grep -c '^pending policies verified' policy/$arm.log)" = 2
+            for pair in signalswap:signal family:cancel policy:policy; do
+              d=${pair%:*}
+              parent=${pair#*:}-parent
+              dir=$d/$arm
+              cmp "$dir/before.json" "$dir/live/$parent-before.json"
+              cmp "$dir/after.json" "$dir/live/$parent-after.json"
+              jq -se --arg arm "$arm" '
+                .[0] as $a | .[1] as $b |
+                ($a | del(.history)) == ($b | del(.history)) and
+                ($a.history.pid != $b.history.pid) and
+                ($a.history.namespace == $b.history.namespace) and
+                ([$a.history.impl,$b.history.impl] == (if $arm == "gggg" then ["go","rust"] else ["rust","go"] end))
+              ' "$dir/before.json" "$dir/after.json"
+              count=4
+              if [ "$d" != signalswap ]; then
+                count=10
+                cmp "$dir/live/before-family.json" "$dir/live/after-family.json"
+                cmp "$dir/live/after-family.json" "$dir/children.json"
+                grep -F 'five rejected stale pointers' "$dir/closed-sql.txt"
+              fi
+              test "$(grep -c '^open SQL .*controls=5' "$dir.log")" = "$count"
+              for file in "$dir"/live/*-before-sql.json; do
+                cmp "$file" "${file%-before-sql.json}-after-sql.json"
+              done
+            done
+          done
+          cat > evals/cmd/sdk-canary/consolidated_test.go <<'GO'
+          package main
+          import ("testing";"os";"path/filepath";"encoding/json";"go.temporal.io/sdk/worker";"go.temporal.io/api/history/v1";"google.golang.org/protobuf/encoding/protojson";"google.golang.org/protobuf/proto")
+          func TestConsolidatedReplay(t *testing.T) {
+            total:=0
+            for _,suite:=range []string{"pendingtimer","offline","signalswap","children","family","policy"} {
+              other:="grgg"; if suite=="children"{other="rrrr"}
+              for _,arm:=range []string{"gggg",other}{
+                dir:=filepath.Join(os.Getenv("GITHUB_WORKSPACE"),suite,arm)
+                read:=func(name string)[]byte{b,err:=os.ReadFile(filepath.Join(dir,name+".json"));if err!=nil{t.Fatal(err)};return b}
+                runs:=map[string]string{}
+                switch suite {
+                case "pendingtimer","offline":
+                  var p struct{Run string}; if json.Unmarshal(read("timer"),&p)!=nil{t.Fatal(dir)};runs["timer-timeout"]=p.Run
+                case "signalswap":
+                  var ids []string;if json.Unmarshal(read("chain"),&ids)!=nil || len(ids)!=2{t.Fatal(dir)};runs["signal-parent"]=ids[0];runs["signal-child"]=ids[1]
+                default:
+                  if json.Unmarshal(read("children"),&runs)!=nil || len(runs)!=5{t.Fatal(dir)}
+                }
+                for name,id:=range runs{
+                  h:=new(history.History);if err:=protojson.Unmarshal(read(id),h);err!=nil{t.Fatal(err)}
+                  if suite!="children" {
+                    for _,stage:=range []string{"before","after"}{
+                      if stage=="after" && name=="timer-timeout"{continue}
+                      prefix:=new(history.History);if err:=protojson.Unmarshal(read("live/"+name+"-"+stage+"-open/"+id),prefix);err!=nil{t.Fatal(err)}
+                      if len(prefix.Events)<4 ||len(prefix.Events)>=len(h.Events)|| !proto.Equal(prefix,&history.History{Events:h.Events[:len(prefix.Events)]}){t.Fatal(dir,name,stage)}
+                    }
+                  }
+                  if suite=="signalswap"{
+                    label:="café";packet:=echoPacket{9007199254740993,-2.75,&label,nil,[]string{"one","","三"},map[string]string{"region":"east","empty":""}}
+                    peer:="signal-parent";if name==peer{peer="signal-child"}
+                    if err:=checkSignalEvents(h,name=="signal-child",peer,runs[peer],packet);err!=nil{t.Fatal(err)}
+                  }
+                  if name=="cancel-parent"{if _,err:=cancelLinks(h);err!=nil{t.Fatal(err)}}
+                  r:=worker.NewWorkflowReplayer()
+                  for _,fn:=range []any{TimerHandoff,SignalHandoffParent,SignalChild,CancelParent,CancelHandoffParent,CancelTarget,ClosePolicyParent}{r.RegisterWorkflow(fn)}
+                  if err:=r.ReplayWorkflowHistory(nil,h);err!=nil{t.Fatal(suite,name,err)}
+                  total++; t.Log(suite,arm,name,len(h.Events))
+                }
+              }
+            }
+            if total!=38{t.Fatal(total)}
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/sdk-canary -run TestConsolidatedReplay
