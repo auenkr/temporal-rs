@@ -57,7 +57,7 @@ func TestHistoryRetentionLive(t *testing.T) {
 	ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	must(err)
 	id := ns.NamespaceInfo.Id
-	if !strings.HasPrefix(env.Namespace, "evals-") || ns.Config.WorkflowExecutionRetentionPeriod.AsDuration() != 24*time.Hour {
+	if !strings.HasPrefix(env.Namespace, "evals-") || ns.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
 		t.Fatal("unexpected scanner namespace or retention")
 	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))

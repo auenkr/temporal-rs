@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [wip/dec29-scanner-admin-live]
-    paths: [.github/workflows/worker-history-retention-live.yml]
+    paths: [.github/workflows/worker-history-retention-live.yml, evals/worker/testdata/history_retention_live_test.go]
 permissions:
   contents: read
 jobs:
