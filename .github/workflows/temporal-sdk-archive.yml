@@ -1,5 +1,8 @@
 name: Public SDK history and visibility archival
 on:
+  push:
+    branches: [wip/dec29-acb703-sdk-archive]
+    paths: [.github/workflows/temporal-sdk-archive.yml]
   workflow_dispatch:
 permissions:
   contents: read
