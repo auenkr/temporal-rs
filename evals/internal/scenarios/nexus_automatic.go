@@ -94,17 +94,25 @@ func (a *automaticCallback) prepare(ctx context.Context, env *Env, ns string) er
 // Read-only observation. Temporal owns scheduling, serialization and delivery.
 func (a *automaticCallback) observe(ctx context.Context, want enums.CallbackState, attempt int32) error {
 	return eventually(ctx, 35*time.Second, func() error {
+		stored, err := a.stored(ctx, attempt)
+		if err != nil {
+			return err
+		}
 		desc, err := a.sender.DescribeWorkflowExecution(ctx, a.workflow, a.run)
 		if err != nil {
 			return err
 		}
 		if len(desc.Callbacks) != 1 {
-			return fmt.Errorf("sender callbacks=%d", len(desc.Callbacks))
+			return fmt.Errorf("sender SQL matched but Describe callbacks=%d", len(desc.Callbacks))
 		}
 		cb := desc.Callbacks[0]
 		if cb.State != want || cb.Attempt != attempt {
 			return fmt.Errorf("sender state=%s attempt=%d", cb.State, cb.Attempt)
 		}
+		if err := compareSenderState(stored, cb); err != nil {
+			return err
+		}
+		fmt.Printf("Sender SQL and Describe state=%s attempt=%d equal=true\n", cb.State, attempt)
 		if attempt == 1 {
 			if cb.LastAttemptFailure == nil || cb.NextAttemptScheduleTime == nil {
 				return fmt.Errorf("missing persisted backoff")
