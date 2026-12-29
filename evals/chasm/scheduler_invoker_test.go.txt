@@ -12,8 +12,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/scheduler/internal"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"google.golang.org/protobuf/encoding/protodelim"
@@ -84,6 +86,7 @@ func TestRustInvoker(t *testing.T) {
 	write("expected", state)
 	recordPolicies(t)
 	recordCatchup(t)
+	recordDeadline(t)
 }
 
 // The configured default and minimum. The fractions and signs are what a dynamic setting can have.
@@ -108,8 +111,60 @@ func writeRow(t *testing.T, file *os.File, windows [2]time.Duration, messages ..
 	}
 }
 
+// processBuffer runs Go's task on the starts, which are in the invoker afterwards.
+func processBuffer(t *testing.T, env *testEnv, windows [2]time.Duration, now time.Time, starts []*schedulespb.BufferedStart) *scheduler.Invoker {
+	config := defaultConfig()
+	config.Tweakables = func(string) scheduler.Tweakables { return withCatchup(windows) }
+	handler := scheduler.NewInvokerProcessBufferTaskHandler(scheduler.InvokerTaskHandlerOptions{
+		Config: config, MetricsHandler: metrics.NoopMetricsHandler, BaseLogger: log.NewNoopLogger(), SpecProcessor: env.SpecProcessor,
+	})
+	env.TimeSource.Update(now)
+	ctx := env.MutableContext()
+	i := env.Scheduler.Invoker.Get(ctx)
+	require.True(t, now.Equal(ctx.Now(i)))
+	i.InvokerState = &schedulerpb.InvokerState{BufferedStarts: starts}
+	require.NoError(t, handler.Execute(ctx, i, chasm.TaskAttributes{}, &schedulerpb.InvokerProcessBufferTask{}))
+	return i
+}
+
+// What ProcessBuffer makes of a start that is no longer new, for the test in active.rs: the policies,
+// the time, the start, and the invoker and counts afterwards. Only an attempt of 0 can expire.
+func recordDeadline(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.Scheduler
+	file, err := os.Create(os.Getenv("CHASM_IDS") + ".deadline")
+	require.NoError(t, err)
+	defer file.Close()
+	at := time.Unix(1700000008, 0).UTC()
+	for _, windows := range catchupTweakables {
+		for _, window := range []*durationpb.Duration{nil, {}, {Seconds: 1}, {Seconds: 12}, {Seconds: 300}} {
+			s.Schedule.Policies = &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, CatchupWindow: window}
+			for _, limit := range []time.Duration{
+				time.Second, 5 * time.Second, 7 * time.Second, 10 * time.Second, 12 * time.Second,
+				20500 * time.Millisecond, 25 * time.Second, 300 * time.Second, 365 * 24 * time.Hour,
+			} {
+				for _, offset := range []time.Duration{-1, 0, 1} {
+					now := at.Add(limit + offset)
+					for attempt := range int64(3) {
+						start := &schedulespb.BufferedStart{
+							NominalTime: timestamppb.New(at), ActualTime: timestamppb.New(at), DesiredTime: timestamppb.New(at),
+							RequestId:     internal.GenerateRequestID("namespace", "business", 1, "", at, at),
+							WorkflowId:    internal.GenerateWorkflowID("target", at),
+							OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, Attempt: attempt,
+						}
+						before := proto.Clone(start)
+						s.Info = &schedulepb.ScheduleInfo{}
+						i := processBuffer(t, env, windows, now, []*schedulespb.BufferedStart{start})
+						writeRow(t, file, windows, s.Schedule.Policies, timestamppb.New(now), before, i.InvokerState, s.Info)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Which actions the generator misses, for the test in active.rs. Rust buffers one start at a time, so
-// only the first one is recorded.
+// only the first one is recorded. ProcessBuffer runs in the same transaction and must not drop any.
 func recordCatchup(t *testing.T) {
 	env := newTestEnv(t)
 	s := env.Scheduler
@@ -142,6 +197,13 @@ func recordCatchup(t *testing.T) {
 					if len(result.BufferedStarts) > 0 {
 						s.Info.ActionCount = 1
 						next = result.BufferedStarts[0].ActualTime
+						missed := s.Info.MissedCatchupWindow
+						kept := processBuffer(t, env, windows, now, result.BufferedStarts).BufferedStarts
+						require.Len(t, kept, len(result.BufferedStarts))
+						for _, start := range kept {
+							require.EqualValues(t, 1, start.Attempt)
+						}
+						require.Equal(t, missed, s.Info.MissedCatchupWindow)
 					}
 					s.Info.FutureActionTimes = []*timestamppb.Timestamp{next}
 					writeRow(t, file, windows, s.Schedule.Policies, timestamppb.New(now), s.Info)

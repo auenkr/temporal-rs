@@ -454,6 +454,46 @@ pub(super) mod tests {
         }
     }
 
+    fn every_seven_seconds(
+        policies: SchedulePolicies,
+        create_time: Option<prost_types::Timestamp>,
+    ) -> SchedulerState {
+        SchedulerState {
+            namespace_id: "namespace".into(),
+            schedule_id: "business".into(),
+            schedule: Some(Schedule {
+                spec: Some(ScheduleSpec {
+                    interval: vec![IntervalSpec {
+                        interval: Some(to_proto_duration(Duration::from_secs(7))),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                action: Some(ScheduleAction {
+                    action: Some(Action::StartWorkflow(NewWorkflowExecutionInfo {
+                        workflow_id: "target".into(),
+                        workflow_type: Some(WorkflowType {
+                            name: "type".into(),
+                        }),
+                        task_queue: Some(TaskQueue {
+                            name: "queue".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                }),
+                policies: Some(policies),
+                state: Some(ScheduleState::default()),
+            }),
+            info: Some(ScheduleInfo {
+                create_time,
+                ..Default::default()
+            }),
+            conflict_token: 1,
+            ..Default::default()
+        }
+    }
+
     /// The configured default and minimum, persisted policies, the time, and what Go's
     /// `ProcessTimeRange` makes of them: the creation time, the missed actions, whether an action
     /// starts, and the time of that start or of the next wakeup.
@@ -474,38 +514,7 @@ pub(super) mod tests {
             let expected = ScheduleInfo::decode_length_delimited(&mut data).unwrap();
             backend.now = from_proto_timestamp(Some(&now));
             let row = format!("{:?} {policies:?} at {now:?}", backend.scheduler);
-            let state = SchedulerState {
-                schedule: Some(Schedule {
-                    spec: Some(ScheduleSpec {
-                        interval: vec![IntervalSpec {
-                            interval: Some(to_proto_duration(Duration::from_secs(7))),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    action: Some(ScheduleAction {
-                        action: Some(Action::StartWorkflow(NewWorkflowExecutionInfo {
-                            workflow_id: "target".into(),
-                            workflow_type: Some(WorkflowType {
-                                name: "type".into(),
-                            }),
-                            task_queue: Some(TaskQueue {
-                                name: "queue".into(),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        })),
-                    }),
-                    policies: Some(policies),
-                    state: Some(ScheduleState::default()),
-                }),
-                info: Some(ScheduleInfo {
-                    create_time: expected.create_time,
-                    ..Default::default()
-                }),
-                conflict_token: 1,
-                ..Default::default()
-            };
+            let state = every_seven_seconds(policies, expected.create_time);
             let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, state).unwrap();
             let actual = tree
                 .update::<Scheduler, _>(
@@ -538,5 +547,97 @@ pub(super) mod tests {
             rows += 1;
         }
         assert_eq!(rows, 4100);
+    }
+
+    /// Go's `startWorkflowDeadline` applies when `ProcessBuffer` readies a start, which is never
+    /// persisted before that in a schedule that is dispatched here. A start with an attempt does not
+    /// expire, however late it is, so the persisted one must still produce its request.
+    #[test]
+    #[ignore = "requires Go scheduler deadline fixtures"]
+    fn a_ready_start_does_not_expire_as_in_go() {
+        let data = fs::read(format!("{}.deadline", std::env::var("CHASM_IDS").unwrap())).unwrap();
+        let mut data = data.as_slice();
+        let mut registry = Registry::default();
+        registry.register(library()).unwrap();
+        let registry = Arc::new(registry);
+        let mut backend = Backend::new(false);
+        let (mut rows, mut expired) = (0, 0);
+        while !data.is_empty() {
+            let configured = tweakables(&mut data);
+            let policies = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
+            let now = prost_types::Timestamp::decode_length_delimited(&mut data).unwrap();
+            let now = from_proto_timestamp(Some(&now));
+            let start = BufferedStart::decode_length_delimited(&mut data).unwrap();
+            let after = InvokerState::decode_length_delimited(&mut data).unwrap();
+            let info = ScheduleInfo::decode_length_delimited(&mut data).unwrap();
+            let row = format!("{configured:?} {policies:?} at {now}: {start:?}");
+
+            // Buffer the start in time and dispatch it later.
+            let fire = from_proto_timestamp(start.actual_time.as_ref());
+            backend.scheduler = Tweakables::default();
+            backend.now = fire;
+            let created = to_proto_timestamp(fire - chrono::Duration::seconds(7));
+            let state = every_seven_seconds(policies.clone(), Some(created));
+            let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, state).unwrap();
+            tree.update::<Scheduler, _>(
+                &mut backend,
+                &ComponentRef::default(),
+                Intent::Progress,
+                |ctx, root| {
+                    let inv = ctx.set_component(root, INVOKER, InvokerState::default())?;
+                    let g = ctx.set_component(
+                        root,
+                        ComponentField::<Generator>::new("Generator"),
+                        GeneratorState::default(),
+                    )?;
+                    generate(ctx, root, g, inv)?;
+                    ctx.data_mut(inv)?.buffered_starts[0].attempt = start.attempt;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let nodes = tree.close(&mut backend, None).unwrap().updated;
+            backend.commit();
+            backend.scheduler = configured;
+            backend.now = now;
+            let tree = Tree::load(registry.clone(), &backend, nodes).unwrap();
+            let (starts, valid, request) = tree
+                .read::<Scheduler, _>(&backend, &ComponentRef::default(), |ctx, root| {
+                    let inv = ctx.component(root, INVOKER)?.unwrap();
+                    let valid = Execute.validate(
+                        ctx,
+                        inv,
+                        &TaskInvocation::default(),
+                        &InvokerExecuteTask::default(),
+                    )?;
+                    let starts = ctx.data(inv)?.buffered_starts.clone();
+                    Ok((starts, valid, request(ctx, root)))
+                })
+                .unwrap();
+            assert_eq!(starts, [start.clone()], "{row}");
+
+            if start.attempt > 0 {
+                assert_eq!(after.buffered_starts, starts, "{row}");
+                assert_eq!(info.missed_catchup_window, 0, "{row}");
+                assert!(valid, "{row}");
+                // A retry that Go counted is not taken over.
+                assert_eq!(
+                    request.ok().map(|r| r.request_id),
+                    (start.attempt == 1).then(|| start.request_id.clone()),
+                    "{row}"
+                );
+            } else {
+                // The only starts that expire in Go. They are refused here, and never sent.
+                let window = catchup_window(&policies, configured).max(Duration::from_secs(5));
+                let late = now > temporal_common::clock::add(fire, window);
+                assert_eq!(after.buffered_starts.is_empty(), late, "{row}");
+                assert_eq!(info.missed_catchup_window, i64::from(late), "{row}");
+                assert!(!valid && request.is_err(), "{row}");
+                expired += usize::from(late);
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 2025);
+        assert!(expired > 0);
     }
 }

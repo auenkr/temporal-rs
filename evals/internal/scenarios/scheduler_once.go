@@ -274,5 +274,83 @@ func SchedulerOnce(name string) []Scenario {
 			return schedulerDeleteLoss(ctx, env.Namespace, ns, id, run, fire.Add(period), recorded)
 		}}}
 	}
-	return []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveScheduler: observe}}
+	selected := []Scenario{{Name: name, Once: true, Run: create}, {Name: name + "_replay", Once: true, Run: verify, ObserveScheduler: observe}}
+	// The traced run accounts for each call of the two scenarios above.
+	if name == "scheduler_once" && os.Getenv("HISTORY_TRACE") != "true" {
+		selected = append(selected, Scenario{Name: name + "_late", Once: true, Run: schedulerLate})
+	}
+	return selected
+}
+
+// schedulerLate buffers a start in time, but keeps Frontend down until the catch-up window has passed.
+// Go's startWorkflowDeadline does not apply to a start that is ready, so it must run and not be missed.
+func schedulerLate(ctx context.Context, env *Env) error {
+	const period, window = 30 * time.Second, 10 * time.Second
+	id := "late-" + uuid.NewString()
+	c := env.Client.WorkflowService()
+	n, err := c.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		return err
+	}
+	ns := n.NamespaceInfo.Id
+	// Frontend must have stopped before the boundary.
+	if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < 25*time.Second {
+		time.Sleep(wait + 100*time.Millisecond)
+	}
+	if _, err := c.CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: &schedulepb.Schedule{
+		Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
+		Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, CatchupWindow: durationpb.New(window)},
+		State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1},
+		Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "late"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}}}},
+	}}); err != nil {
+		return err
+	}
+	_, s, err := schedulerRoot(ctx, ns, id, true)
+	if err != nil || s == nil {
+		return fmt.Errorf("created schedule %v %v", s, err)
+	}
+	fire := s.GetInfo().GetCreateTime().AsTime().Truncate(period).Add(period)
+	if err := env.Cluster.StopService("frontend"); err != nil {
+		return err
+	}
+	if !time.Now().Before(fire) {
+		return fmt.Errorf("frontend stopped after the boundary %v", fire)
+	}
+	time.Sleep(time.Until(fire.Add(window + 2*time.Second)))
+	_, s, err = schedulerRoot(ctx, ns, id, true)
+	if err != nil {
+		return err
+	}
+	_, invoker, _, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return err
+	}
+	starts := invoker.GetBufferedStarts()
+	if len(starts) != 1 || starts[0].GetAttempt() < 1 || starts[0].GetRunId() != "" || !starts[0].GetActualTime().AsTime().Equal(fire) ||
+		s.GetSchedule().GetState().GetRemainingActions() != 0 || s.GetInfo().GetActionCount() != 0 || s.GetInfo().GetMissedCatchupWindow() != 0 {
+		return fmt.Errorf("start is not pending after its window: %v %v", starts, s)
+	}
+	fmt.Printf("late start pending with attempt %d after its window\n", starts[0].GetAttempt())
+	if err := env.Cluster.StartService(ctx, "frontend"); err != nil {
+		return err
+	}
+	if err := eventually(ctx, 75*time.Second, func() error {
+		_, s, err = schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		if s.GetInfo().GetActionCount() != 1 || len(s.GetInfo().GetRecentActions()) != 1 {
+			return fmt.Errorf("waiting for the late start %v", s)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	action := s.Info.RecentActions[0]
+	late := action.GetActualTime().AsTime().Sub(fire)
+	if s.Info.MissedCatchupWindow != 0 || !action.GetScheduleTime().AsTime().Equal(fire) || late <= window || action.GetStartWorkflowResult().GetRunId() == "" {
+		return fmt.Errorf("wrong late start %v", s)
+	}
+	fmt.Printf("late start ran %s after %s with a window of %s\n", late, fire, window)
+	return schedulerTargetCount(ctx, ns, id, 1)
 }
