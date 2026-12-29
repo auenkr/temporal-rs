@@ -1,10 +1,12 @@
 name: Disposable deployment Matching handoff
 on:
+  push:
+    branches: [wip/dec29-deployment-concurrent]
   workflow_dispatch:
     inputs:
       matching:
         type: choice
-        options: [go, rust, poll-pair, auto]
+        options: [go, rust, poll-pair, auto, concurrent]
         default: go
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
+      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'concurrent' }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -67,7 +69,7 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          if [[ "$DEPLOYMENT_MATCHING" != auto ]]; then
+          if [[ "$DEPLOYMENT_MATCHING" != auto && "$DEPLOYMENT_MATCHING" != concurrent ]]; then
             ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           fi
       - name: Compare isolated ramps, signals and closed histories
@@ -95,9 +97,12 @@ jobs:
             go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
             grep -F 'verified external signal headers' "$RESULTS/test.log"
           }
-          if [[ "$DEPLOYMENT_MATCHING" == auto ]]; then
+          if [[ "$DEPLOYMENT_MATCHING" == auto || "$DEPLOYMENT_MATCHING" == concurrent ]]; then
             root=$RESULTS
             export DEPLOYMENT_FROM_POLL=1
+            if [[ "$DEPLOYMENT_MATCHING" == concurrent ]]; then
+              export DEPLOYMENT_CONCURRENT=1
+            fi
             for peer in go rust; do
               for owner in go rust; do
                 case_id="${peer}_${owner}"
@@ -107,9 +112,18 @@ jobs:
                 scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
                 run_lifecycle
                 grep -F "automatic parent created by $owner-scheduler with request" "$RESULTS/test.log"
-                sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((automatic parent created|registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" |
-                  sed "s/^automatic parent created by $owner-scheduler /automatic parent created /" | LC_ALL=C sort > "$root/$case_id.txt"
-                test "$(wc -l < "$root/$case_id.txt")" = 12
+                creator="s/^automatic parent created by $owner-scheduler /automatic parent created /"
+                lines=12
+                if [[ "${DEPLOYMENT_CONCURRENT:-}" == 1 ]]; then
+                  grep -F "admitted two updates on" "$RESULTS/test.log"
+                  grep -F "recovered both updates once" "$RESULTS/test.log"
+                  # Either verified registration can win. Retain its ID in the raw log.
+                  creator="s/^automatic parent created by $owner-scheduler with request .*/automatic parent created/"
+                  lines=13
+                fi
+                sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((automatic parent created|recovered both updates|registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" |
+                  sed "$creator" | LC_ALL=C sort > "$root/$case_id.txt"
+                test "$(wc -l < "$root/$case_id.txt")" = "$lines"
                 diff -u "$root/go_go.txt" "$root/$case_id.txt"
               done
             done
