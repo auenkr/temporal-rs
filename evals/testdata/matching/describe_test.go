@@ -335,6 +335,37 @@ func TestMatchingDescribeParity(t *testing.T) {
 				compare("token-"+token, page)
 			}
 		}
+		// A V2 build ID may also parse as a V32 version. The loaded queue wins.
+		const build = "legacy:blue"
+		family := "legacy-" + owner
+		directive := &internalpb.TaskVersionDirective{
+			BuildId: &internalpb.TaskVersionDirective_AssignedBuildId{AssignedBuildId: build},
+		}
+		_, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+			NamespaceId: id, ScheduledEventId: 2, VersionDirective: directive,
+			TaskQueue: &queuepb.TaskQueue{Name: "/_sys/" + family + "/1", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Execution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+		})
+		check(err)
+		time.Sleep(2 * time.Second)
+		legacyBuild, err := client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+			NamespaceId: id, OnlyIfLoaded: true, ReportStats: true,
+			TaskQueuePartition: &internalpb.TaskQueuePartition{
+				TaskQueue: family, TaskQueueType: workflow,
+				PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 1},
+			},
+			Versions: &queuepb.TaskQueueVersionSelection{BuildIds: []string{build}},
+		})
+		check(err)
+		info := legacyBuild.VersionsInfoInternal[build].GetPhysicalTaskQueueInfo()
+		if len(legacyBuild.VersionsInfoInternal) != 1 || info.GetTaskQueueStats().GetApproximateBacklogCount() != 1 {
+			t.Fatalf("%s lost loaded build backlog: %v", owner, legacyBuild)
+		}
+		normalizeDescribeStats(info.TaskQueueStats)
+		for _, stats := range info.TaskQueueStatsByPriorityKey {
+			normalizeDescribeStats(stats)
+		}
+		compare("loaded-build-partition", legacyBuild)
 		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
 		check(direct.Close())
 	}
