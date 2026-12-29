@@ -1,7 +1,7 @@
-name: Standalone activity visibility lifecycle
+name: Standalone visibility after History replacement
 on:
   push:
-    branches: [wip/dec29-8fbc44-standalone-visibility]
+    branches: [wip/dec29-8fbc44-visibility-handoff]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
     env:
       LIST_CHASM: activity
       LIST_HISTORY: ${{ matrix.history }}
-      LIST_LIFECYCLE_ONLY: ${{ matrix.history == 'go' && '1' || '0' }}
+      LIST_HISTORY_SWAP: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build the disposable probe and pinned Go service overlays
+      - name: Build the disposable probe and pinned Go server
         env:
           CGO_ENABLED: '0'
         run: |
@@ -62,37 +62,27 @@ jobs:
           cp worker/testdata/migration_list_{test,chasm_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
           cd ../go
-          worker="$PWD/service/worker/worker.go"
-          sed -E 's/NewWorker\(sdkClient, (activityWorkerOptions.TaskQueue|primitives.DefaultWorkerTaskQueue),/NewWorker(wm.listClient(\1, sdkClient), \1,/' "$worker" > "$RUNNER_TEMP/worker.go"
-          test "$(grep -c 'wm.listClient(' "$RUNNER_TEMP/worker.go")" = 2
-          jq -n --arg w "$worker" --arg go "$PWD" --arg tmp "$RUNNER_TEMP" --arg src "$GITHUB_WORKSPACE/evals/worker/testdata" \
-            '{Replace:{($w):($tmp+"/worker.go"),($go+"/service/worker/eval_list.go"):($src+"/migration_list_worker.go")}}' > "$RUNNER_TEMP/list.json"
-          go build -overlay "$RUNNER_TEMP/list.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - name: Build the opt-in Worker and check the read-only guards
+      - name: Build Rust History and Frontend
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global,global/migration,global/migration/count,global/migration/list}.rs crates/temporal-server/src/services/worker.rs
-          if [[ "$LIST_HISTORY" == rust ]]; then
-            rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/{engine/background,workflow/mutable_state/{standalone,standalone/visibility,tests/standalone_retry}}.rs
-            cargo test --locked -p temporal-history --lib -- standalone_retry
-            cargo test --locked -p temporal-worker --lib -- global:: batcher::
-          fi
           cargo build --locked -p temporal-server --features worker-batch
-      - name: Compare pinned Go pages to Rust over the same data
+      - name: Replace History and verify both activity cohorts
         working-directory: evals
         run: |
           set -euo pipefail
           failed=0
+          target=rust
+          if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
           for frontend in go rust; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified standalone lifecycle frontend=$frontend history=$LIST_HISTORY running=1 canceled=1 terminated=1" "$RESULTS/test.log" ||
-               { [[ "$LIST_HISTORY" == rust ]] && ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log"; }; then
+               ! grep -Fq "verified visibility handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=6" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \

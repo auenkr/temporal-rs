@@ -83,7 +83,7 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 
 // Only the disposable seed driver closes its own records. The migration
 // Workers never receive a write capability.
-func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.WorkflowServiceClient, ns string, seeds map[string]string) {
+func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.WorkflowServiceClient, ns string, seeds map[string]string, swap func()) {
 	t.Helper()
 	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
 	require.Len(t, seeds, 3)
@@ -101,7 +101,7 @@ func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.Workfl
 			})
 			require.NoError(c, err)
 			require.Empty(c, res.NextPageToken)
-			require.Len(c, res.Executions, 3)
+			require.Len(c, res.Executions, len(seeds))
 			seen := map[string]enums.ActivityExecutionStatus{}
 			for _, a := range res.Executions {
 				require.Equal(c, seeds[a.ActivityId], a.RunId)
@@ -126,16 +126,32 @@ func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.Workfl
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	check()
-	_, err := api.TerminateActivityExecution(ctx, &ws.TerminateActivityExecutionRequest{
-		Namespace: ns, ActivityId: ids[0], RunId: seeds[ids[0]], RequestId: uuid.NewString(), Reason: "disposable listing test",
-	})
-	require.NoError(t, err)
-	want[ids[0]] = enums.ACTIVITY_EXECUTION_STATUS_TERMINATED
-	_, err = api.RequestCancelActivityExecution(ctx, &ws.RequestCancelActivityExecutionRequest{
-		Namespace: ns, ActivityId: ids[1], RunId: seeds[ids[1]], RequestId: uuid.NewString(), Reason: "disposable listing test",
-	})
-	require.NoError(t, err)
-	want[ids[1]] = enums.ACTIVITY_EXECUTION_STATUS_CANCELED
-	check()
-	t.Logf("verified standalone lifecycle frontend=%s history=%s running=1 canceled=1 terminated=1", os.Getenv("LIST_FRONTEND"), os.Getenv("LIST_HISTORY"))
+	if swap != nil {
+		swap()
+		check()
+		t.Log("pre-replacement records retained their identities and timestamps")
+		fresh := seedListChasm(t, ctx, api, ns, "activity")
+		require.Len(t, fresh, 3)
+		for id, run := range fresh {
+			require.NotContains(t, seeds, id)
+			seeds[id] = run
+			want[id] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+			ids = append(ids, id)
+		}
+		check()
+	}
+	for i := 0; i < len(ids); i += 3 {
+		_, err := api.TerminateActivityExecution(ctx, &ws.TerminateActivityExecutionRequest{
+			Namespace: ns, ActivityId: ids[i], RunId: seeds[ids[i]], RequestId: uuid.NewString(), Reason: "disposable listing test",
+		})
+		require.NoError(t, err)
+		want[ids[i]] = enums.ACTIVITY_EXECUTION_STATUS_TERMINATED
+		_, err = api.RequestCancelActivityExecution(ctx, &ws.RequestCancelActivityExecutionRequest{
+			Namespace: ns, ActivityId: ids[i+1], RunId: seeds[ids[i+1]], RequestId: uuid.NewString(), Reason: "disposable listing test",
+		})
+		require.NoError(t, err)
+		want[ids[i+1]] = enums.ACTIVITY_EXECUTION_STATUS_CANCELED
+		check()
+		t.Logf("verified standalone lifecycle frontend=%s history=%s running=1 canceled=1 terminated=1 batch=%d", os.Getenv("LIST_FRONTEND"), os.Getenv("LIST_HISTORY"), i/3)
+	}
 }
