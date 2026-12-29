@@ -87,6 +87,7 @@ named option unless the row calls for a combination.
 | Workflow | Input | Effect and artifact |
 |---|---|---|
 | Activity window handoff | [crash_history](sdk-activity-window.md) | SIGKILL with 25 callbacks held, `sdk-window-crash` |
+| Activity window handoff | [submit_offline](sdk-activity-window.md) | Send 25 completions while History is down, implies crash and requires retained baseline 18148689663, `sdk-window-submit` |
 | Timer handoff | `expire_offline` | Stop through the short deadline, `temporal-sdk-timer-expiry` |
 | Archive | [transfer_cursor](sdk-archive-cursor.md) | Transfer the first archived visibility token, `temporal-sdk-archive-cursor` |
 | Archive | [transfer_history](sdk-archive-history-token.md) | Transfer the first archived event token, `temporal-sdk-archive-history` |

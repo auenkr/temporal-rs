@@ -136,3 +136,54 @@ is nine workflow task triplets. Go → Rust had 240 scheduled, started
 and completed workflow tasks, Rust → Go had 249 of each. Both had 250
 activity schedules, starts and completions with no other event count
 differences. Take the net change from `187f7a704` for manual-only use.
+
+## Submit completion payloads before restarting History
+
+The manual `submit_offline` option implies `crash_history`. It leaves the
+graceful and crash-with-held-callbacks cases available. The workflow
+checks the original [crash artifact 18148689663](https://github.com/auenkr/temporal-rs/actions/runs/52534517891/artifacts/18148689663)
+against its producer revision, run, name, digest and Go pin. The paired
+comparison depends on availability of that seven-day artifact.
+
+Once SIGKILL is confirmed and the second snapshot is saved, the launcher
+releases the first 25 callbacks while History is absent. A client-side
+gRPC stats handler records OutPayload for RespondActivityTaskCompleted
+and publishes one file per distinct token fingerprint. The launcher
+requires all 25 fingerprints before starting a third read-only SQL
+check. At that point History must still be absent, all 25 starts must
+still match the earlier snapshots and the next ID must still be 30.
+Only then may the replacement start. The original SDK history must be
+an exact prefix of the completed history.
+
+The checker counts distinct callback indices, outbound gRPC payloads,
+completion interceptor statuses and persisted completion events
+separately. Every held token must have a send between the release and
+the end of the submitted SQL check. Successful responses must come
+later. Two controls reject an invalid submission window and an early
+success. Repeated payloads can be transport retries. One callback and
+one durable completion per index remain mandatory. An outbound payload
+is client evidence and cannot by itself establish server receipt.
+
+[Actions 52536479368](https://github.com/auenkr/temporal-rs/actions/runs/52536479368/job/162542938005)
+passed at `bb040719d` with [artifact 18149954421](https://github.com/auenkr/temporal-rs/actions/runs/52536479368/artifacts/18149954421).
+The submitted snapshot still had 25 pending starts, 29 events and
+next ID 30. All first 25 tokens were sent again after that snapshot.
+Both workflows returned exactly the same 250 indexed results as the
+retained crash baseline. Each had 250 callback entries, 250 durable
+completions, no pending rows at close and successful SDK replay.
+The retained crash baseline recorded zero completion RPC retries.
+
+| History | Run | Payloads by submitted snapshot | Total sends | Completion RPC retries | History events |
+|---|---|---:|---:|---:|---:|
+| Go → Rust | `01a2c222-a9ec-7f39-b2ad-c4da853bfdac` | 51 | 330 | 80 | 1451 |
+| Rust → Go | `063aa73a-bf43-4825-af24-31d794eeae8f` | 50 | 334 | 84 | 1460 |
+
+[Per-token inspection 52538468502](https://github.com/auenkr/temporal-rs/actions/runs/52538468502)
+checked alternating send and response records for every callback. All
+164 transient responses were Unavailable on the first 25 tokens in
+each direction. Go → Rust had 20 tokens with four sends and five with
+five sends. Rust → Go had 16 with four sends and nine with five sends.
+Each ended with one OK. All subsequent 225 tokens per arm succeeded
+on the first send. The nine-event difference came from 233 versus 236
+completed workflow task triplets. These are observations for this run,
+not fixed retry counts. Integrate the net change from `caf31a3a8`.
