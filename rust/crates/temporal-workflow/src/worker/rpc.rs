@@ -236,6 +236,53 @@ impl HistoryPages for Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use temporal_rpc::client::Target;
+
+    fn client() -> Client {
+        let target = Target::Host("127.0.0.1:7233".into());
+        let frontend = Frontend::new(Connection::new(target, Default::default()).unwrap());
+        Client::new(frontend, &WorkerConfig::new("test", "queue", "worker"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_backoff_cannot_outlive_the_call_budget() {
+        let attempts = Cell::new(0);
+        let budget = Duration::from_millis(50);
+        let start = Instant::now();
+        let error = client()
+            .call_within(budget, (), |_, _| {
+                attempts.set(attempts.get() + 1);
+                async { Err::<Response<()>, _>(Status::unavailable("offline")) }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(Code::from(error.status().code), Code::DeadlineExceeded);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(start.elapsed(), budget);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_error_during_retry_returns_without_another_backoff() {
+        let attempts = Cell::new(0);
+        let last = Cell::new(Instant::now());
+        let error = client()
+            .call((), |_, _| {
+                attempts.set(attempts.get() + 1);
+                last.set(Instant::now());
+                let status = if attempts.get() == 1 {
+                    Status::unavailable("offline")
+                } else {
+                    Status::not_found("gone")
+                };
+                async move { Err::<Response<()>, _>(status) }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(Code::from(error.status().code), Code::NotFound);
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(last.get(), Instant::now());
+    }
 
     #[test]
     fn calls_are_repeated_after_some_errors() {
