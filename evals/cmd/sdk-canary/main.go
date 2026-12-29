@@ -317,6 +317,8 @@ func run() error {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 			return err
 		}
+	} else if os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true" {
+		return searchCanary(ctx, c, ns, dir)
 	} else if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 		return batchCancel(ctx, c, ns, dir)
 	} else {

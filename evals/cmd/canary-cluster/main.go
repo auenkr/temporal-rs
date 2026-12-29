@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -38,6 +39,17 @@ func run() error {
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	cold := os.Getenv("CANARY_COLD_READ") == "true"
+	search := os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true"
+	if search {
+		if live != "" || (arm != "gggg" && arm != "rrrr") {
+			return fmt.Errorf("search requires static arms")
+		}
+		for _, setting := range os.Environ() {
+			if strings.HasPrefix(setting, "CANARY_") && setting != "CANARY_SEARCH_ATTRIBUTES=true" {
+				return fmt.Errorf("search requires isolated flags")
+			}
+		}
+	}
 	if cold && (live != "" || os.Getenv("CANARY_VERIFY_COLD") != "true" || os.Getenv("CANARY_SPLIT_APPEND") != "true" || (arm != "gggg" && arm != "rrrr")) {
 		return fmt.Errorf("unexpected cold reader %s", arm)
 	}
@@ -235,6 +247,9 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if search {
+		cmd.Env = append(cmd.Env, "CANARY_SEARCH_ATTRIBUTES=true")
+	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
 		if batchQuery {

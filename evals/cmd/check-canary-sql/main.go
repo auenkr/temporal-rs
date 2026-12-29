@@ -320,6 +320,9 @@ func runCheck() error {
 	if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 		return checkBatch(os.Args[1])
 	}
+	if os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true" {
+		return checkSearch(os.Args[1])
+	}
 	l, err := load(os.Args[1])
 	if err != nil {
 		return err
