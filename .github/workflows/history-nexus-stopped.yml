@@ -1,0 +1,42 @@
+name: Nexus callback during History outage and replay after recovery
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  callbacks:
+    strategy:
+      fail-fast: false
+      matrix:
+        frontend: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_tls_successor
+      native_https: true
+      continuous_tls: true
+      stopped_callback: true
+      rust_inbound_frontend: ${{ matrix.frontend == 'rust' }}
+  compare:
+    needs: callbacks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare stopped responses separately from recovered outcomes
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          for frontend in go rust; do
+            id=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq "[.artifacts[] | select(.name == \"nexus-https-$frontend\" and .expired == false)] | if length == 1 then .[0].id else error(\"missing or duplicate evidence\") end")
+            gh api "$api/artifacts/$id/zip" > "$frontend.zip"
+            for phase in Stopped Recovered; do
+              unzip -p "$frontend.zip" go.trace rust.trace | grep "^$phase callback " | sort > "$frontend.$phase"
+              test "$(wc -l < "$frontend.$phase")" = 4
+              cat "$frontend.$phase"
+            done
+          done
+          diff -u go.Recovered rust.Recovered
+          diff -u go.Stopped rust.Stopped
