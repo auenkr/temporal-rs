@@ -2,7 +2,7 @@ use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
     resolution::{NamespaceReader, get_namespace_info},
-    validation::{CHECK_PROTECTED, GET_INFO, validate_protected},
+    validation::{CHECK_NEXUS, CHECK_PROTECTED, EndpointPages, GET_INFO, validate_nexus, validate_protected},
 };
 use std::sync::Arc;
 use temporal_dynamicconfig::{Collection, keys};
@@ -31,6 +31,7 @@ fn arguments<const COUNT: usize>(
 
 pub(super) struct Activities {
     pub metadata: MetadataManager,
+    pub endpoints: Arc<dyn EndpointPages + Send>,
     pub current_cluster: String,
 }
 
@@ -65,6 +66,29 @@ pub fn register_protected_namespaces(registry: &mut Registry, config: &Arc<Colle
         async move {
             let [name] = arguments::<1>(context.info.is_local, input)?;
             validate_protected(&name, &protected.get())?;
+            Ok(None)
+        }
+    });
+}
+
+/// Only endpoint listing is available to this local activity.
+pub fn register_nexus_validation(
+    registry: &mut Registry,
+    config: &Arc<Collection>,
+    endpoints: Arc<dyn EndpointPages + Send>,
+) {
+    let bypass = keys::ALLOW_DELETE_NAMESPACE_IF_NEXUS_ENDPOINT_TARGET.get(config);
+    let size = keys::NEXUS_ENDPOINT_LIST_DEFAULT_PAGE_SIZE.get(config);
+    registry.activity(CHECK_NEXUS, move |context, input| {
+        let endpoints = endpoints.clone();
+        let size = size.clone();
+        let bypass = bypass.clone();
+        async move {
+            let [id, name] = arguments::<2>(context.info.is_local, input)?;
+            validate_nexus(&*endpoints, &id, &name, bypass.get(), || {
+                i32::try_from(size.get()).unwrap_or(-1)
+            })
+            .await?;
             Ok(None)
         }
     });

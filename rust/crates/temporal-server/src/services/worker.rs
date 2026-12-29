@@ -180,7 +180,15 @@ async fn build_global(
         Some(activities) => global.with_restore(activities)?,
         None => global,
     };
-    let global = global.with_deletion_metadata(metadata, shared.cluster.current_cluster_name());
+    let endpoints = shared
+        .persistence
+        .nexus_endpoint_manager()
+        .map_err(|e| e.to_string())?;
+    let global = global.with_deletion_metadata(
+        metadata,
+        Arc::new(endpoints),
+        shared.cluster.current_cluster_name(),
+    );
     let global = if scanner_target::enabled(
         &shared.config.persistence,
         std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1"),

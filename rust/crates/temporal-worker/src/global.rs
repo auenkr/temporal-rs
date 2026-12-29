@@ -31,7 +31,7 @@ mod deletion;
 mod isolation;
 pub mod migration;
 mod scanners;
-pub use deletion::{register_namespace_lookup, register_protected_namespaces};
+pub use deletion::{register_namespace_lookup, register_nexus_validation, register_protected_namespaces};
 pub use scanners::Scanner;
 
 struct HistoryScan {
@@ -133,10 +133,12 @@ impl Global {
     pub fn with_deletion_metadata(
         mut self,
         metadata: temporal_persistence::manager::MetadataManager,
+        endpoints: Arc<dyn crate::delete_namespace::validation::EndpointPages + Send>,
         current_cluster: &str,
     ) -> Self {
         self.deletion = Some(deletion::Activities {
             metadata,
+            endpoints,
             current_cluster: current_cluster.to_owned(),
         });
         self
@@ -170,6 +172,7 @@ impl Global {
         dlq::register_activities(&mut default, self.dlq.clone());
         if let Some(activities) = &self.deletion {
             register_protected_namespaces(&mut default, &self.config);
+            register_nexus_validation(&mut default, &self.config, activities.endpoints.clone());
             deletion::register(&mut default, activities);
         }
         let migration = self
