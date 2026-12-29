@@ -157,6 +157,22 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	var snapshot string
 	if replay != nil {
+		source, target := os.Getenv("GO_SERVER"), os.Getenv("GO_SERVER")
+		switch mode {
+		case "go":
+		case "receiver":
+			target = os.Getenv("RUST_SERVER")
+		case "sender":
+			source = os.Getenv("RUST_SERVER")
+		case "sender-rust":
+			source, target = os.Getenv("RUST_SERVER"), os.Getenv("RUST_SERVER")
+		default:
+			return fmt.Errorf("unsupported duplicate pair %q", mode)
+		}
+		if len(b.peers) != 2 || a.peers[0].Path != source || b.peers[0].Path != target {
+			return fmt.Errorf("unexpected History binaries for %s", mode)
+		}
+		fmt.Printf("buffered pair sender=%s pid=%d receiver=%s pid=%d\n", source, a.peers[0].Process.Pid, target, b.peers[0].Process.Pid)
 		if err := awaitRestore(ctx, "buffered ACK withheld", func(ctx context.Context) error {
 			return replay.checkpoint(ctx, a, false)
 		}); err != nil {
@@ -174,14 +190,13 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		return fmt.Errorf("missing isolated History for %s", restart.name)
 	}
 	oldPID := restart.peers[0].Process.Pid
+	// The sender selector describes cell A. Restart the actual receiver
+	// binary when B is promoted, including Rust sender to Go receiver.
+	binary := restart.peers[0].Path
 	if err := stopRestoreServer(restart.peers[0]); err != nil {
 		return err
 	}
 	restart.peers[0] = nil
-	binary := os.Getenv("GO_SERVER")
-	if mode == "sender" || mode == "receiver" || mode == "sender-rust" {
-		binary = os.Getenv("RUST_SERVER")
-	}
 	if replay != nil {
 		if err := replay.checkpoint(ctx, a, false); err != nil {
 			return err
@@ -196,6 +211,9 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	}
 	fmt.Printf("buffered restart cell=%s binary=%s old=%d new=%d\n", restart.name, binary, oldPID, restart.peers[0].Process.Pid)
 	if replay != nil {
+		if restart.peers[0].Process.Pid == oldPID || restart.peers[0].Path != binary {
+			return fmt.Errorf("receiver process was not replaced with the expected binary")
+		}
 		if err := awaitRestore(ctx, "buffered retry durably acknowledged", func(ctx context.Context) error {
 			return replay.checkpoint(ctx, a, true)
 		}); err != nil {

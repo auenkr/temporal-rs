@@ -1,11 +1,14 @@
 name: Buffered signals from former History owner
 on:
+  push:
+    branches: [wip/dec29-8fbc44-buffered-rust-sender]
+    paths-ignore: ['doc/**']
   workflow_dispatch:
     inputs:
       promoted:
-        description: Promoted History with both former owners, or duplicate with Go sender and both promoted owners
+        description: Promoted owner or duplicate delivery from Go (duplicate) or Rust (duplicate-rust)
         type: choice
-        options: [rust, go, duplicate]
+        options: [rust, go, duplicate, duplicate-rust]
         default: rust
 permissions:
   contents: read
@@ -42,7 +45,7 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      BUFFERED_DUPLICATE: ${{ inputs.promoted == 'duplicate' && 'true' || 'false' }}
+      BUFFERED_DUPLICATE: ${{ (github.event_name == 'push' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -79,7 +82,7 @@ jobs:
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare retained and reapplied signals after cold restart
         env:
-          PROMOTED: ${{ inputs.promoted }}
+          PROMOTED: ${{ inputs.promoted || 'duplicate-rust' }}
         run: |
           set -eo pipefail
           cd evals
@@ -88,6 +91,7 @@ jobs:
           owners=(receiver sender-rust)
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
           if [[ "$PROMOTED" == duplicate ]]; then owners=(go receiver); fi
+          if [[ "$PROMOTED" == duplicate-rust ]]; then owners=(sender sender-rust); fi
           for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
             if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
@@ -97,13 +101,16 @@ jobs:
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
             if [[ "$owner" == receiver || "$owner" == sender-rust ]]; then
               grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
-            elif [[ "$PROMOTED" == duplicate ]]; then
+            elif [[ "$BUFFERED_DUPLICATE" == true ]]; then
               grep -F "buffered restart cell=standby binary=$GO_SERVER " "$RESULTS/control.log" || failed=1
             else
               grep -F "buffered restart cell=active " "$RESULTS/control.log" || failed=1
             fi
             grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
-            if [[ "$PROMOTED" == duplicate ]]; then
+            if [[ "$BUFFERED_DUPLICATE" == true ]]; then
+              if [[ "$PROMOTED" == duplicate-rust ]]; then
+                grep -F "buffered pair sender=$RUST_SERVER " "$RESULTS/control.log" || failed=1
+              fi
               grep 'buffered duplicate verified both history trees unchanged' "$RESULTS/control.log" || failed=1
             fi
           done
