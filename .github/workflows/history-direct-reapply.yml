@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reset-update-callback]
   workflow_dispatch:
     inputs:
+      update_callbacks:
+        type: boolean
+        description: Verify CHASM attachments for pending updates on running and reset targets
+        default: false
       remote_clock:
         type: boolean
         description: Compare disabled and cleared time-skipping options with pinned Go History
@@ -46,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(((inputs.update_callbacks || github.ref_name == 'wip/dec30-6d9c48-reset-update-callback') || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -66,6 +70,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
+      REAPPLY_UPDATE_CALLBACKS: ${{ (inputs.update_callbacks || github.ref_name == 'wip/dec30-6d9c48-reset-update-callback') && 'true' || 'false' }}
       REAPPLY_REMOTE_CLOCK: ${{ inputs.remote_clock && 'true' || 'false' }}
       REAPPLY_REMOTE_CALLBACKS: ${{ inputs.remote_callbacks && 'true' || 'false' }}
       REAPPLY_REMOTE_OPTIONS: ${{ (inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options) && 'true' || 'false' }}
@@ -111,6 +116,9 @@ jobs:
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
+            printf '\nhistory.enableUpdateCallbacks:\n  - value: true\nhistory.enableUpdateCallbackRequestIDMirroring:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           expected=8
           if [[ "$REAPPLY_REMOTE_CLOSE" == true ]]; then
@@ -118,11 +126,18 @@ jobs:
             test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
           fi
+          if [[ "$REAPPLY_UPDATE_CALLBACKS" == true ]]; then
+            expected=$((expected+17))
+            test "$(grep -c '^pending callback SQL ' "$RESULTS/reapply.trace")" = 16
+            test "$(grep -c '^pending update callbacks verified closed=true$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^pending update callbacks verified closed=false$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented .*non-pending updates' "$RESULTS/reapply.trace")" = 1
+          fi
           if [[ "$REAPPLY_REMOTE_CLOCK" == true ]]; then
             expected=$((expected+13))
             test "$(grep -c '^remote clock verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^clock SQL ' "$RESULTS/reapply.trace")" = 14
-            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented ' "$RESULTS/reapply.trace")" = 1
+            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented .*time skipping' "$RESULTS/reapply.trace")" = 1
           fi
           if [[ "$REAPPLY_REMOTE_OPTIONS" == true ]]; then
             expected=$((expected+13))
@@ -162,11 +177,11 @@ jobs:
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
-        if: env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        if: env.REAPPLY_UPDATE_CALLBACKS == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
-          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset,time_skipping}}.rs)
-          (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/workflow/mutable_state/mod.rs)
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
+          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs)
+          (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs)
           test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -419,8 +419,10 @@ impl WorkflowApi {
                 run.reapply_event(event, &reset.excluded)?;
             }
         }
-        for event in reset.extra_events {
-            run.reapply_event(&event, &reset.excluded)?;
+        for mut event in reset.extra_events {
+            if reapply::keep_remote_event(&run, &mut event)? {
+                run.reapply_event(&event, &reset.excluded)?;
+            }
         }
         for (options, mask) in reset.updates {
             workflow_options::merge_and_apply(&mut run, &options, &mask, String::new())?;
