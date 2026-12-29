@@ -300,6 +300,11 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
     } else {
         runtime
     };
+    let runtime = match std::env::var("TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL") {
+        Ok(name) => runtime.with_deployment_deletion(&name)?,
+        Err(std::env::VarError::NotPresent) => runtime,
+        Err(e) => return Err(e.to_string()),
+    };
     let hostname = format!("rust-worker-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(runtime))
 }
