@@ -1,9 +1,6 @@
 name: Matching eager budget
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-eager-budget]
-    paths: [.github/workflows/matching-eager-budget.yml]
 permissions:
   contents: read
 jobs:
