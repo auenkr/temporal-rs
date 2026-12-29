@@ -14,6 +14,45 @@ use temporal_workflow::{ActivityContext, Error};
 struct Offline;
 
 #[tokio::test]
+async fn per_host_placement_preserves_parent_registration_and_migration_queues() {
+    let name = "evals-migration-hosts";
+    for address in ["127.0.0.1:7239", "127.0.0.1:7249"] {
+        let global = isolated_at(name, address)
+            .with_migration(Arc::new(Offline), Arc::new(Offline))
+            .unwrap();
+        assert_eq!(global.per_host_namespace(), None);
+        let global = global.with_per_host_placement();
+        assert_eq!(global.per_host_namespace(), Some(name));
+        for enabled in [false, true] {
+            let queues = global.queues(enabled);
+            parent_registration::validate(&queues, enabled).unwrap();
+            assert!(parent_registration::validate(&queues, !enabled).is_err());
+            let mut expected = vec![
+                DEFAULT_WORKER_TASK_QUEUE,
+                DLQ_ACTIVITY_TASK_QUEUE,
+                MIGRATION_ACTIVITY_TASK_QUEUE,
+                MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+            ];
+            if enabled {
+                expected.push(parent_close::TASK_QUEUE);
+            }
+            for (queue, _) in queues {
+                let index = expected.iter().position(|q| *q == queue).unwrap();
+                expected.swap_remove(index);
+                let options = global.options(queue, "scoped-owner");
+                assert_eq!(options.namespace, name);
+                if queue == parent_close::TASK_QUEUE {
+                    assert_eq!(options.identity, format!("temporal-system@{address}"));
+                } else {
+                    assert_eq!(options.identity, "scoped-owner");
+                }
+            }
+            assert!(expected.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn parent_registration_tracks_enablement_and_rejects_queue_aliases() {
     let global = isolated("evals-parent-registration");
     let mut queues = global.queues(false);
