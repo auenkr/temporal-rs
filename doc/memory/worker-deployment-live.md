@@ -28,6 +28,25 @@ Rust promoted the version with that token. Both queues completed a workflow with
 
 This closed a coverage gap without a runtime change. The parent must already be on the isolated queue, and the example History adapter directs version starts there. This leaves automatic parent creation on the per-namespace queue, concurrent first polls, activity pollers, public deployment mutation APIs and production startup unverified. No shared polling or guard changes.
 
+## Automatic parent creation on first poll
+
+Take the net wip/dec29-deployment-auto delta over 72536c539. Select auto in the manual deployment-live workflow. The earlier seeded and empty-parent options remain available. [Actions 52570474662](https://github.com/auenkr/temporal-rs/actions/runs/52570474662/job/162660938241) at 030a9cca5 passed. Artifact 18166736093 contains four test logs, four matching sets of 12 observations and 84 protobuf histories.
+
+Each case used new loopback PostgreSQL databases, pinned Go Frontend and History, and a new evals-* namespace. The fixture stopped the disposable Go background Worker before namespace creation and checked its absence before selecting temporal-sys-per-ns-tq. The isolated Go or Rust example Worker polled that queue in this namespace alone. The Go activity fixture registered RegisterWorkerInVersion with the ID length provider used by the version start request. The Rust example's child queue selection matched the system client's own queue. Neither Matching implementation needed an overlay to redirect its start request.
+
+| Matching | Initial deployment Worker | Matching PID | Closed parent + version histories |
+|---|---|---:|---:|
+| Go | Go | 33158 | 13 + 8 |
+| Go | Rust | 33716 | 13 + 8 |
+| Rust | Go | 34265 | 13 + 8 |
+| Rust | Rust | 34815 | 13 + 8 |
+
+Both canonical workflow IDs returned NotFound before the first SDK poll. The first parent history showed the matching service start, correct namespace and deployment, no initial routing or versions, and the live-z registration update in the first run. The creation request ID was _auto_create_10833596585003541936-12042746758232299745-1 in all four cases. First-run workflow completions and first-attempt activities belonged to the selected Worker. Registration of live-a followed both first continuations and preserved both first-run IDs, parent creation ID and conflict token. Each family had one accepted registration and one registration activity.
+
+After registration Rust promoted the build. Both families delivered work and the Rust, Go and Rust ramp sequence ended drained at routing revision 5 and version revision 3. Both replayers accepted all closed histories. Each case checked five propagation signals, one demotion and one summary. The comparison verifies the expected initial owner separately before removing that label, stripping file locations and sorting observations.
+
+These are sequential workflow polls on isolated namespaces. Concurrent first polls, activity polling, stock Worker discovery and ownership, public deployment mutation APIs, Rust Frontend and Rust History remain outside this result. No server startup, namespace guards or production registrations changed.
+
 ## Other external signal callers
 
 Integration's [52560410199](https://github.com/auenkr/temporal-rs/actions/runs/52560410199/job/162625864928) checked the shared header change on the combined base with retained Go artifacts from 52266663308 (18038161791 sharded and 18038132228 user data). Eight sharded and six user-data histories passed, with 39 and 18 paired commands, exact header matches on one and six signals respectively, and the guarded dispatch checks. These migration checks use retained synthetic histories. No live replication was started.
