@@ -1,11 +1,13 @@
 name: Buffered signals from former History owner
 on:
+  push:
+    branches: [wip/dec29-8fbc44-mapped-retry]
   workflow_dispatch:
     inputs:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry]
         default: rust
 permissions:
   contents: read
@@ -42,12 +44,13 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
-      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MAPPED_LOSS: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MAPPED_RETRY: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
       MAPPED_DELTA: ${{ (inputs.promoted == 'mapped-delta') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
@@ -129,6 +132,10 @@ jobs:
               grep -F 'cold intermediate requestBase=1' "$RESULTS/control.log" || failed=1
               if [[ "$MAPPED_LOSS" == true ]]; then
                 grep -F 'cold intermediate requestBase=2' "$RESULTS/control.log" || failed=1
+                if [[ "$MAPPED_RETRY" == true ]]; then
+                  grep -F 'repair injected Unavailable' "$RESULTS/control.log" || failed=1
+                  grep -F 'repair retry retained' "$RESULTS/control.log" || failed=1
+                fi
               elif [[ "$MAPPED_DELTA" == true ]]; then
                 grep -F 'post-repair delta applied before ACK' "$RESULTS/control.log" || failed=1
               else
