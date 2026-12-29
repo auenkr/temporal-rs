@@ -67,3 +67,14 @@ The Rust History delta from 7304a2790 through 80f41423d persists the logical tas
 - The same run failed overall on the new pinned Go lifecycle control. Go schedule and execution timestamps differed by 16 and 15 microseconds respectively. Rust had passed exact equality on each read. At 80f41423d [Go control job 162311807525](https://github.com/auenkr/temporal-rs/actions/runs/52467762365/job/162311807525), artifact 18121568407, passed both Frontends checking ordered timestamps that stay stable across closure. Only the Go control was rerun. The Rust source in 80f41423d matches the runner-formatted blobs tested in the first run. The notes commit restores both lanes and formatting checks.
 
 The fixture used disposable PostgreSQL, UUID namespaces, 45-second visibility waits and 200 ms Worker probe pacing. The pinned Go control skipped previously covered migration pages. The revised cross-read timestamp assertion has only run on Go History. Live tests cover immediate creation, cancellation and termination, not every retry or pause transition, replication, owner replacement or backfill of previously missing rows. Integration can take the four Rust History files without the isolated workflow trigger.
+
+## Standalone visibility across History replacement
+
+[Run 52468647356](https://github.com/auenkr/temporal-rs/actions/runs/52468647356) tested 311e23695 against pinned Go 6f1263af4e13f70502187053004d4680d582e043. Both Frontends passed in each direction with Go Matching.
+
+- [Go to Rust](https://github.com/auenkr/temporal-rs/actions/runs/52468647356/job/162314712457), artifact 18123286670.
+- [Rust to Go](https://github.com/auenkr/temporal-rs/actions/runs/52468647356/job/162314712949), artifact 18123695461.
+
+Each case kept the original Frontend and Matching PIDs and reused its own PostgreSQL execution and visibility databases. SwapHistory stopped the first History, waited for membership departure and verified the replacement executable. The fixture checked a different History PID. Three unpolled activities were visible before replacement and listed again immediately after takeover, before creating three more. The new owner terminated one and canceled another in each group, leaving one running per group. Each read checked the exact ID/run set and statuses. Both directions used the same ordered schedule and execution timestamps, stable across reads, and required close time only for closed records with close no earlier than execution. All six CHASM roots retained their run IDs and the namespace stayed registered. Visibility checks retained the 45-second deadline.
+
+No service changes, migration Worker calls, direct visibility writes or backfill. This covers graceful replacement with already visible open records and subsequent updates. It does not prove recovery of queued unpublished writes, abrupt process loss, records closed before replacement, or repair of rows missing before the fix.
