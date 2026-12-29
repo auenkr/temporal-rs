@@ -32,11 +32,18 @@ def read(directory):
     return {p.name: load(p) for p in directory.iterdir() if p.suffix in (".result", ".json")}
 
 
-def validate(data, arm):
+def validate(data, arm, replaced=None):
     plan = [f"canary-{n:02}" for n in range(1, 4)]
     require(data["plan.json"] == plan, "unexpected plan")
     services = data["before.json"]
-    require(services == data["after.json"], "service replacement")
+    if replaced is None:
+        require(services == data["after.json"], "service replacement")
+    else:
+        require(replaced in ROLES and arm == "gggg", "invalid live arm")
+        after = data["after.json"]
+        require(after[replaced]["pid"] != services[replaced]["pid"], "missing rollback")
+        restored = dict(after[replaced], pid=services[replaced]["pid"])
+        require(services == {**after, replaced: restored}, "unexpected peer replacement")
     require(set(services) == {"frontend", "history", "matching", "worker"}, "service set")
     require(len({p["pid"] for p in services.values()}) == 4, "shared process")
     require(len({p["namespace"] for p in services.values()}) == 1, "namespace mismatch")
@@ -108,7 +115,7 @@ def validate(data, arm):
     return expected
 
 
-def controls(data, arm):
+def controls(data, arm, replaced=None):
     first = data["canary-01.result"][1]
     for label, mutate in {
         "empty": lambda d: d["plan.json"].clear(),
@@ -125,7 +132,7 @@ def controls(data, arm):
         bad = copy.deepcopy(data)
         mutate(bad)
         try:
-            validate(bad, arm)
+            validate(bad, arm, replaced)
         except (ValueError, KeyError):
             continue
         raise ValueError(f"accepted {label} evidence")
@@ -135,7 +142,7 @@ def controls(data, arm):
         for stage in ("before.json", "after.json"):
             bad[stage][role].update(impl=other, path=os.environ[other.upper() + "_SERVER"])
         try:
-            validate(bad, arm)
+            validate(bad, arm, replaced)
         except ValueError as err:
             require(str(err) == f"{role} fallback", "wrong rejection")
             continue

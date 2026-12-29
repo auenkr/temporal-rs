@@ -23,8 +23,33 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+var started = make(chan string, 1)
+var release = make(chan string)
+
 func Retry(ctx context.Context, value string) (string, error) {
-	attempt := activity.GetInfo(ctx).Attempt
+	info := activity.GetInfo(ctx)
+	attempt := info.Attempt
+	if inFlight(value) {
+		dir := filepath.Join(os.Args[2], "live")
+		identity := []any{info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, attempt}
+		if err := write(dir, fmt.Sprintf("%s-attempt-%d.json", value, attempt), identity); err != nil {
+			return "", err
+		}
+		if attempt == 2 {
+			started <- info.ActivityID
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case run := <-release:
+				if run != info.WorkflowExecution.RunID {
+					return "", errors.New("wrong activity release")
+				}
+			}
+			if err := write(dir, value+"-return.json", identity); err != nil {
+				return "", err
+			}
+		}
+	}
 	if attempt == 1 {
 		return "", errors.New("canary intentional first failure")
 	}
@@ -35,7 +60,7 @@ func Child(ctx workflow.Context, value string) (string, error) {
 	return value + "/child", nil
 }
 
-func Root(ctx workflow.Context, id, previous string) (string, error) {
+func Root(ctx workflow.Context, id, previous string, held bool) (string, error) {
 	if previous != "" {
 		return previous + "/continued", nil
 	}
@@ -49,11 +74,16 @@ func Root(ctx workflow.Context, id, previous string) (string, error) {
 	if err := workflow.Sleep(ctx, time.Second); err != nil {
 		return "", err
 	}
-	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+	options := workflow.ActivityOptions{
 		StartToCloseTimeout:    10 * time.Second,
 		ScheduleToCloseTimeout: 30 * time.Second,
 		RetryPolicy:            &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: time.Second},
-	})
+	}
+	if held {
+		options.StartToCloseTimeout = 60 * time.Second
+		options.ScheduleToCloseTimeout = 75 * time.Second
+	}
+	act := workflow.WithActivityOptions(ctx, options)
 	var echoed string
 	if err := workflow.ExecuteActivity(act, Retry, value).Get(ctx, &echoed); err != nil {
 		return "", err
@@ -63,7 +93,7 @@ func Root(ctx workflow.Context, id, previous string) (string, error) {
 	if err := workflow.ExecuteChildWorkflow(child, Child, echoed).Get(ctx, &result); err != nil {
 		return "", err
 	}
-	return "", workflow.NewContinueAsNewError(ctx, Root, id, result)
+	return "", workflow.NewContinueAsNewError(ctx, Root, id, result, held)
 }
 
 func write(dir, name string, value any) error {
@@ -120,7 +150,7 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 90 * time.Second,
 		WorkflowIDReusePolicy: enum.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, Root, id, "")
+	}, Root, id, "", inFlight(id))
 	if err != nil {
 		return err
 	}
@@ -137,8 +167,31 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	if err != nil || state != "waiting/"+id {
 		return fmt.Errorf("query %q: %v", state, err)
 	}
+	if os.Getenv("CANARY_HANDOFF") == "true" && !inFlight(id) && (id == "canary-01" || id == "canary-02") {
+		if err := handoff(ctx, c, dir, id, first, ""); err != nil {
+			return err
+		}
+	}
 	if err := c.SignalWorkflow(ctx, id, first, "release", id); err != nil {
 		return err
+	}
+	if inFlight(id) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case aid := <-started:
+			if aid == "" {
+				return errors.New("missing activity ID")
+			}
+			if err := handoff(ctx, c, dir, id, first, aid); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case release <- first:
+		}
 	}
 	var result string
 	if err := run.Get(ctx, &result); err != nil {
