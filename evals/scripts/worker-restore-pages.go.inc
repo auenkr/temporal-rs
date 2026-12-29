@@ -40,7 +40,7 @@ func TestPageInterruption(t *testing.T) {
 		} else {
 			te.env.SetHeartbeatDetails(checkpoint)
 		}
-		page := attempt-1
+		page := attempt - 1
 		te.visibility.EXPECT().ListWorkflowExecutions(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
 			require.Equal(t, "ns", req.Namespace.String())
 			require.Equal(t, testNamespaceID, req.NamespaceID.String())
@@ -57,7 +57,7 @@ func TestPageInterruption(t *testing.T) {
 				return nil, serviceerror.NewUnavailable("page interrupted")
 			}
 			return &manager.ListWorkflowExecutionsResponse{Executions: []*workflowpb.WorkflowExecutionInfo{executionInfo("gone"), executionInfo("retry")}}, nil
-		}).Times(3-attempt)
+		}).Times(3 - attempt)
 		var calls refreshLog
 		calls.expect(t, te, testActive, func(id string, n int) error {
 			if id == "bad" {
@@ -79,7 +79,7 @@ func TestPageInterruption(t *testing.T) {
 			require.Error(t, err)
 			select {
 			case checkpoint = <-beats:
-			case <-time.After(2*time.Second):
+			case <-time.After(2 * time.Second):
 				t.Fatal("missing checkpoint")
 			}
 			require.Equal(t, token, checkpoint.PageToken)

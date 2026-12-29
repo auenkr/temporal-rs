@@ -15,7 +15,9 @@ use temporal_common::{
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_namespace::{Namespace, Registry};
 use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionInfo;
-use temporal_searchattribute::sadefs::{TEMPORAL_NAMESPACE_DIVISION, query_with_any_namespace_division};
+use temporal_searchattribute::sadefs::{
+    TEMPORAL_NAMESPACE_DIVISION, query_with_any_namespace_division,
+};
 use temporal_workflow::{ActivityContext, value};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 
@@ -59,7 +61,11 @@ impl Provider {
             registry,
             admin,
             current,
-            refresh: Refresh::Pages(Pages { namespace_id, visibility, config }),
+            refresh: Refresh::Pages(Pages {
+                namespace_id,
+                visibility,
+                config,
+            }),
         }
     }
 }
@@ -100,7 +106,11 @@ impl Checkpoint {
 impl Pages {
     pub(super) fn check_scope(&self, job: &Job) -> Result<(), Error> {
         if job.namespace_id.is_empty() || job.namespace_id != self.namespace_id {
-            return Err(Error::application("invalid restore namespace", "InvalidArgument", true));
+            return Err(Error::application(
+                "invalid restore namespace",
+                "InvalidArgument",
+                true,
+            ));
         }
         Ok(())
     }
@@ -117,7 +127,10 @@ impl Pages {
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         let ns = loop {
-            if let Some(ns) = provider.check_running(job, Instant::now() < deadline).await? {
+            if let Some(ns) = provider
+                .check_running(job, Instant::now() < deadline)
+                .await?
+            {
                 break ns;
             }
             state.heartbeat(ctx);
@@ -127,15 +140,22 @@ impl Pages {
         let caller = CallerInfo::background(ns.name(), caller_type::PREEMPTABLE);
         scope::with_caller(caller, async {
             if state.stats.refresh_start_time == ZERO_TIME {
-                state.stats.total_estimate = self.visibility.count(&ns, &query).await.map_err(|e| service_error(&e))?;
-                state.stats.refresh_start_time = Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                state.stats.total_estimate = self
+                    .visibility
+                    .count(&ns, &query)
+                    .await
+                    .map_err(|e| service_error(&e))?;
+                state.stats.refresh_start_time =
+                    Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true);
             }
             let rate = keys::NAMESPACE_RESTORE_REFRESH_RPS.get(&self.config);
             let name = ns.name().to_owned();
             let worker = ExecutionRefresher {
                 registry: provider.registry.clone(),
                 admin: provider.admin.clone(),
-                limiter: Arc::new(DynamicRateLimiter::outgoing(move || rate.value(&name) as f64)),
+                limiter: Arc::new(DynamicRateLimiter::outgoing(move || {
+                    rate.value(&name) as f64
+                })),
             };
             let period = Duration::from_secs(15);
             let mut ticks = interval_at(Instant::now() + period, period);
@@ -143,7 +163,11 @@ impl Pages {
             while !state.listing_done {
                 let current = std::mem::take(&mut token);
                 let page = async {
-                    let page = self.visibility.list(&ns, &query, 1000, &current).await.map_err(|e| service_error(&e))?;
+                    let page = self
+                        .visibility
+                        .list(&ns, &query, 1000, &current)
+                        .await
+                        .map_err(|e| service_error(&e))?;
                     let count = page.executions.len() as i64;
                     let skipped = self.process(ctx, &worker, job, page.executions).await?;
                     Ok::<_, Error>((page.next_token, count, skipped))
@@ -168,7 +192,8 @@ impl Pages {
                 state.heartbeat(ctx);
             }
             Ok(state.stats)
-        }).await
+        })
+        .await
     }
 
     async fn process(
@@ -181,14 +206,24 @@ impl Pages {
         // Validate the whole page before issuing the first mutation.
         let mut work = Vec::with_capacity(executions.len());
         for info in executions {
-            let division = info.search_attributes.as_ref().and_then(|a| a.indexed_fields.get(TEMPORAL_NAMESPACE_DIVISION));
+            let division = info
+                .search_attributes
+                .as_ref()
+                .and_then(|a| a.indexed_fields.get(TEMPORAL_NAMESPACE_DIVISION));
             let execution = info.execution.unwrap_or_default();
             let id = archetype_id(division).map_err(|e| {
-                Error::application(format!("execution {}: {e}", execution.workflow_id), "", false)
+                Error::application(
+                    format!("execution {}: {e}", execution.workflow_id),
+                    "",
+                    false,
+                )
             })?;
             work.push((execution, id));
         }
-        let limit = keys::NAMESPACE_RESTORE_REFRESH_CONCURRENCY.get(&self.config).get().max(1) as usize;
+        let limit = keys::NAMESPACE_RESTORE_REFRESH_CONCURRENCY
+            .get(&self.config)
+            .get()
+            .max(1) as usize;
         stream::iter(work)
             .map(|(execution, id)| async move {
                 worker.refresh(job, &execution, id, &ctx.cancel).await

@@ -84,9 +84,10 @@ impl ExecutionRefresher {
                     cluster = next.to_owned();
                     delay = Duration::from_secs(1);
                 }
-                self.limiter.wait_n(1, None).await.map_err(|e| {
-                    temporal_workflow::Error::application(e.to_string(), "", false)
-                })?;
+                self.limiter
+                    .wait_n(1, None)
+                    .await
+                    .map_err(|e| temporal_workflow::Error::application(e.to_string(), "", false))?;
                 let result = self
                     .send(job, execution, archetype_id, &cluster, ns.name())
                     .await;
