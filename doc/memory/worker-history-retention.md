@@ -108,3 +108,27 @@ This demonstrates unchanged durable results on a repeated explicit-run
 request against Go Admin and History. It does not exercise a Rust server,
 automatic polling, real-time retention expiry or concurrent cleanup.
 No production registration or guard changed.
+
+## Rust History with Go Admin
+
+[Actions 52564040525](https://github.com/auenkr/temporal-rs/actions/runs/52564040525/job/162638492281)
+passed at `2fe5eade1` against disposable PostgreSQL 17.5. The same
+[manual fixture](../../.github/workflows/worker-history-retention-live.yml)
+now accepts `history=rust` or `history=go`. This run selected Rust History
+from startup. The executable, single-service command and sole listener on
+127.0.0.1:7234 identified Rust PID 31575 before seeding and after both
+calls. Go Matching 31559, Frontend 31576 and Worker 31577 stayed fixed.
+
+The three SQL vectors matched the retained Go control 52562240383 above
+at every step. The old run `ea2fa6f5-17dc-4c91-a779-fccb72d94556`
+disappeared on the first call and stayed absent on replay. The running
+successor `8dbe9f67-955c-49a7-b024-21f99ee47ff4` shared its workflow ID.
+It and the recent closed control `094344f7-79c5-49a1-b973-7a8c11f2d5cb`
+kept their original database mutable-state protobufs. The first response
+had no warnings. Replay returned OK with the same exact warning template
+and the seeded workflow and run IDs. Both reads of the deleted target
+returned NotFound. No runtime change was needed.
+
+This is a static substitution using the original clock and stale snapshot
+controls. It does not exercise a running service replacement between
+deletions, Rust Frontend or automatic scanner activation.

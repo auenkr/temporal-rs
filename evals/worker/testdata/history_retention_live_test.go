@@ -46,11 +46,19 @@ func TestHistoryRetentionLive(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	switch owner := os.Getenv("RETENTION_HISTORY"); owner {
+	case cluster.Go, cluster.Rust:
+		impl["history"] = owner
+	default:
+		t.Fatalf("unknown History implementation %q", owner)
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")}, Impl: impl, Env: serverEnv, LogDir: t.TempDir(),
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
+		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
 	})
 	must(err)
 	defer c.Kill()
+	owners := serviceOwners(t, c, "history", 7234, impl["history"], nil, false)
 	env, err := scenarios.Setup(ctx, c)
 	must(err)
 	defer env.Close()
@@ -151,5 +159,6 @@ func TestHistoryRetentionLive(t *testing.T) {
 			t.Fatal("Rust adapter did not run")
 		}
 		check(pass)
+		serviceOwners(t, c, "history", 7234, impl["history"], owners, false)
 	}
 }

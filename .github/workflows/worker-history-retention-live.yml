@@ -1,6 +1,12 @@
 name: History retention against disposable Admin
 on:
   workflow_dispatch:
+    inputs:
+      history:
+        description: History implementation with Go peers
+        type: choice
+        options: [go, rust]
+        default: go
 permissions:
   contents: read
 jobs:
@@ -24,6 +30,8 @@ jobs:
       VISIBILITY_DBNAME: temporal_scanner_eval_visibility
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RETENTION_HISTORY: ${{ inputs.history }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -47,6 +55,9 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$RETENTION_HISTORY" == rust ]]; then
+            cargo build --locked -p temporal-server
+          fi
           cargo test --locked -p temporal-worker --test history_retention_live --no-run --message-format=json > "$RUNNER_TEMP/build.json"
           exe=$(jq -ser '[.[] | select(.target.name=="history_retention_live" and .executable!=null) | .executable] | last' "$RUNNER_TEMP/build.json")
           test -x "$exe"
@@ -67,6 +78,7 @@ jobs:
           go test -mod=mod -overlay="$RUNNER_TEMP/overlay.json" -count=1 -timeout=5m -v -run '^TestHistoryRetentionLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
           grep -F -- '--- PASS: TestHistoryRetentionLive' "$RUNNER_TEMP/live.log"
           test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
+          test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
           gofmt -d "$fixture"
           cd ../rust
           rustfmt --edition 2024 --check crates/temporal-worker/tests/history_retention_live.rs
