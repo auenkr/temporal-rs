@@ -37,7 +37,7 @@ impl SqlShardStore {
 #[async_trait]
 impl ShardStore for SqlShardStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     fn cluster_name(&self) -> &str {
