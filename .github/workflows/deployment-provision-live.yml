@@ -1,7 +1,13 @@
 name: Isolated controller provisioning
 on:
+  push:
+    branches: [wip/dec30-controller-switch]
   workflow_dispatch:
     inputs:
+      controller_switch:
+        description: Alternate private controller workers and replay each continued run
+        type: boolean
+        default: false
       rust_controller:
         description: Use the private Rust test controller in the Rust scaling arm
         type: boolean
@@ -34,8 +40,9 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      PROVISION_SCALING: ${{ inputs.scaling && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ inputs.rust_controller && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (github.event_name == 'push' || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (github.event_name == 'push' || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (github.event_name == 'push' || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -56,9 +63,9 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_provision_test.go
+          gofmt -w worker/testdata/{deployment_provision,controller_switch}_test.go
           git diff -- worker/testdata > "$RESULTS/go-format.patch"
-          cp worker/testdata/deployment_provision_test.go cmd/evals/
+          cp worker/testdata/{deployment_provision,controller_switch}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -88,6 +95,12 @@ jobs:
         shell: bash
         run: |
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          if [[ "$CONTROLLER_SWITCH" == 1 ]]; then
+            test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
+            test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 4
+            test "$(grep -c 'verified scaling ' "$RESULTS/live.log")" = 3
+            exit 0
+          fi
           test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 2
           if [[ "$PROVISION_SCALING" == 1 ]]; then
             if [[ "$PROVISION_RUST_CONTROLLER" == 1 ]]; then
