@@ -52,8 +52,13 @@ pub(crate) fn register_routing(
     history: Arc<dyn HistoryService>,
     namespace_id: String,
     max: i64,
+    deletion: bool,
 ) {
-    register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC]);
+    if deletion {
+        register(registry, history, namespace_id, max);
+    } else {
+        register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC]);
+    }
 }
 
 fn register_actions(
