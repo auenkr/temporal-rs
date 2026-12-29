@@ -4,6 +4,7 @@ use temporal_frontend::chain::ClientCertificate;
 mod nexus;
 mod openapi;
 mod payloads;
+mod query_bytes;
 use crate::startup::Shared;
 use axum::{
     Router,
@@ -482,6 +483,7 @@ fn parameter(
                     strconv::quote(raw)
                 ))
             })?),
+            Kind::Bytes if query => Json::String(query_bytes::canonical(raw).map_err(invalid)?),
             Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 if query => {
                 query_integer(raw, true, 32).map_err(invalid)?
             }

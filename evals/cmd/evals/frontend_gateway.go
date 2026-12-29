@@ -197,6 +197,9 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 			return err
 		}
 	}
+	if err := gatewayPages(ctx, impl, checkQuery); err != nil {
+		queryErrors = append(queryErrors, err)
+	}
 	if err := errors.Join(queryErrors...); err != nil {
 		return err
 	}
