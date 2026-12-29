@@ -337,6 +337,9 @@ async fn compare_and_replay() {
     }
 }
 
+#[path = "delete_namespace_sequence/interval.rs"]
+mod interval;
+
 #[path = "delete_namespace_sequence/validation.rs"]
 mod validation_cases;
 

@@ -32,6 +32,7 @@ mod isolation;
 pub mod migration;
 mod scanners;
 pub use deletion::{
+    register_cache_refresh_interval,
     register_namespace_lookup, register_nexus_validation, register_protected_namespaces,
 };
 pub use scanners::Scanner;
@@ -173,6 +174,7 @@ impl Global {
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
         if let Some(activities) = &self.deletion {
+            register_cache_refresh_interval(&mut default, &self.config);
             register_protected_namespaces(&mut default, &self.config);
             register_nexus_validation(&mut default, &self.config, activities.endpoints.clone());
             deletion::register(&mut default, activities);

@@ -60,6 +60,18 @@ pub fn register_namespace_lookup(
     });
 }
 
+/// Go returns time.Duration as signed JSON nanoseconds, including non-positive overrides.
+pub fn register_cache_refresh_interval(registry: &mut Registry, config: &Arc<Collection>) {
+    let interval = keys::NAMESPACE_CACHE_REFRESH_INTERVAL.get(config);
+    registry.activity("GetNamespaceCacheRefreshInterval", move |context, input| {
+        let interval = interval.clone();
+        async move {
+            arguments::<0>(context.info.is_local, input)?;
+            Ok(Some(value::single(value::json(&interval.get().as_nanos()))))
+        }
+    });
+}
+
 /// Resolve the protection list at execution time, even for an existing poller.
 pub fn register_protected_namespaces(registry: &mut Registry, config: &Arc<Collection>) {
     let protected = keys::PROTECTED_NAMESPACES.get(config);
