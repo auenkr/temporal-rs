@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation]
         default: rust-rust
 permissions:
   contents: read
@@ -35,9 +35,10 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
