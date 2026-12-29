@@ -316,6 +316,9 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_TIMER_TIMEOUT") == "true" {
+		return timerProbe(ctx, c, dir)
+	}
 	if os.Getenv("CANARY_RESET_SIGNALS") == "true" {
 		return resetSignals(ctx, c, ns, dir)
 	}

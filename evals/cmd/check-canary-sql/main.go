@@ -311,6 +311,9 @@ func runCheck() error {
 	if (len(os.Args) != 2 && len(os.Args) != 4) || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
 	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_TIMER_TIMEOUT") == "true" {
+		return checkTimer(os.Args[1])
+	}
 	if os.Getenv("CANARY_RESET_HANDOFF") == "true" {
 		if len(os.Args) == 4 {
 			return checkOpen(os.Args[1], os.Args[2], os.Args[3])

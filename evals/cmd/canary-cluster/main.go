@@ -356,7 +356,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var swap, loss bool
 	for _, entry := range env {
 		switch entry {
-		case reset, search, localActivity, resetHandoff, localHistory:
+		case "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory:
 			mode = entry
 		case searchSwap:
 			swap = true
