@@ -114,18 +114,28 @@ impl Activities for Wait {
         }
         let params: Params = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
+        poll_status(&ctx,self.0.as_ref(),&params.remote_cluster,CallerInfo::system(caller_type::PREEMPTABLE),|shards|params.ready(shards)).await
+    }
+}
+
+pub(super) async fn poll_status(
+    ctx: &ActivityContext,
+    history: &dyn HistoryService,
+    remote: &str,
+    caller: CallerInfo,
+    ready: impl Fn(Vec<ShardReplicationStatus>) -> Result<bool, Error> + Send + Sync,
+) -> Result<Option<Payloads>, Error> {
         let wait = async {
             loop {
                 let mut request = Request::new(GetReplicationStatusRequest {
-                    remote_clusters: vec![params.remote_cluster.clone()],
+                    remote_clusters: vec![remote.to_owned()],
                 });
-                CallerInfo::system(caller_type::PREEMPTABLE).apply(request.metadata_mut());
-                let resp = self
-                    .0
+                caller.apply(request.metadata_mut());
+                let resp = history
                     .get_replication_status(request)
                     .await
                     .map_err(|status| crate::service_error(&status.into()))?;
-                if params.ready(resp.into_inner().shards)? {
+                if ready(resp.into_inner().shards)? {
                     return Ok(None);
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -133,11 +143,10 @@ impl Activities for Wait {
             }
         };
         tokio::select! {
-        biased;
-        ()=ctx.cancel.cancelled()=>Err(crate::service_error(&tonic::Status::cancelled("context canceled").into())),
-        result=wait=>result,
+            biased;
+            () = ctx.cancel.cancelled() => Err(crate::service_error(&tonic::Status::cancelled("context canceled").into())),
+            result = wait => result,
         }
-    }
 }
 #[cfg(test)]
 mod tests;
