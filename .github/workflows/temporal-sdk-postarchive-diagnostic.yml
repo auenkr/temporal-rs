@@ -1,5 +1,8 @@
 name: Inspect retained SDK post-publication files
 on:
+  push:
+    branches: [wip/dec29-acb703-history-postarchive]
+    paths: [.github/workflows/temporal-sdk-postarchive-diagnostic.yml]
   workflow_dispatch:
 permissions:
   contents: read
