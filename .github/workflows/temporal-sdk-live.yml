@@ -1,6 +1,11 @@
 name: Temporal live SDK rollback
 on:
   workflow_dispatch:
+    inputs:
+      open_sql:
+        description: Read held signal-wait runs before and after graceful replacement
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -68,16 +73,22 @@ jobs:
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
       - name: Replace and roll back each service during open SDK runs
         shell: bash
+        env:
+          CANARY_OPEN_SQL: ${{ inputs.open_sql }}
         run: |
           failed=0
           for arm in frontend history matching worker; do
             echo "::group::$arm Go to Rust to Go"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
-            (cd evals && CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
+            (cd evals && DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
+      - name: Link open SQL snapshots to SDK handoffs
+        if: always() && !cancelled() && inputs.open_sql
+        run: python3 evals/scripts/check-open-canary-sql.py | tee "$RESULTS/open-sql.txt"
+        shell: bash
       - name: Check each stopped database pair against its SDK ledger
         if: always() && !cancelled()
         shell: bash
