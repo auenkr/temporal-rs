@@ -26,8 +26,14 @@ import (
 
 const switchQueue = "eval-controller-switch"
 
-func switchWorkflow(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
-	return instance.Workflow(ctx, func() instance.WorkerControllerInstanceWorkflowVersion { return instance.CancelTimersOnDeleteVersion }, func() bool { return true }, func() int { return 100 }, func() time.Duration { return 6 * time.Hour }, args, &instance.Activities{})
+func switchWorkflow() func(workflow.Context, *wci.WorkerControllerInstanceWorkflowArgs) error {
+	interval := 6 * time.Hour
+	if timerMode() {
+		interval = time.Minute
+	}
+	return func(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
+		return instance.Workflow(ctx, func() instance.WorkerControllerInstanceWorkflowVersion { return instance.CancelTimersOnDeleteVersion }, func() bool { return true }, func() int { return 100 }, func() time.Duration { return interval }, args, &instance.Activities{})
+	}
 }
 
 // No provider or remote clients. Validate the local task assignments and return their receipt.
@@ -72,15 +78,27 @@ func (s *controllerSwitch) start(identity string) {
 }
 func (s *controllerSwitch) runGo(identity string) {
 	w := worker.New(s.cli, switchQueue, worker.Options{Identity: identity, DisableRegistrationAliasing: true})
-	w.RegisterWorkflowWithOptions(switchWorkflow, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+	if timerMode() {
+		registerPoll(w)
+	}
+	w.RegisterWorkflowWithOptions(switchWorkflow(), workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.ValidateSpecRequest) error {
 		_, err := assignments(*r.Spec)
 		return err
 	}, activity.RegisterOptions{Name: "ValidateSpec"})
-	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.InvokeWorkersToRegisterTaskQueuesRequest) (map[string][]e.TaskQueueType, error) {
+	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.InvokeWorkersToRegisterTaskQueuesRequest) (any, error) {
 		receipt, err := assignments(r.WorkerControllerInstanceSpec)
 		if g, ok := r.WorkerControllerInstanceSpec.ScalingGroupSpecs["secondary"]; ok && err == nil && os.Getenv("CONTROLLER_INTERRUPT") == "1" {
 			err = callProvider(identity, activity.GetInfo(ctx).WorkflowExecution.RunID, g.Compute.Config.GetData())
+		}
+		if timerMode() {
+			scaling := map[string]wci.ScalingAlgorithmStatus{}
+			for name := range receipt {
+				if prior := r.ScalingStatus[name]; prior != nil {
+					scaling[name] = prior
+				}
+			}
+			return map[string]any{"assignments": receipt, "scaling_status": scaling}, err
 		}
 		return receipt, err
 	}, activity.RegisterOptions{Name: "InvokeWorkersToRegisterTaskQueues"})
@@ -163,17 +181,35 @@ func (s *controllerSwitch) advance(next string) {
 	}
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
-	require.Equal(t, 2, checks)
-	require.Equal(t, 2, timers)
-	require.Equal(t, []string{"ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)
+	if timerMode() && (s.identity == "go-switch-add" || s.identity == "rust-switch-patch") {
+		require.Equal(t, 4, checks)
+		require.Equal(t, 4, timers)
+		require.Equal(t, []string{"PullStats", "ValidateSpec", "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)
+	} else {
+		require.Equal(t, 2, checks)
+		require.Equal(t, 2, timers)
+		require.Equal(t, []string{"ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)
+	}
 	require.Equal(t, rid, hist.Events[len(hist.Events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId())
 	before := s.query()
 	old := s.identity
+	fire := timerMode() && (next == "go-switch-add" || next == "rust-switch-patch")
+	var prior wci.WorkerControllerInstanceLocalState
+	if fire {
+		prior = s.dump()
+		require.True(t, prior.NextPollTime.AsTime().After(time.Now()))
+	}
 	s.stop()
 	s.stop = func() {}
+	if fire {
+		s.waitFired(rid)
+	}
 	s.start(next)
 	after := s.query()
 	require.Equal(t, before, after)
+	if fire {
+		s.verifyTimers(rid, prior)
+	}
 	desc, err := s.cli.DescribeWorkflowExecution(s.ctx, s.id, "")
 	require.NoError(t, err)
 	require.Equal(t, rid, desc.WorkflowExecutionInfo.Execution.RunId)
@@ -185,7 +221,7 @@ func (s *controllerSwitch) replay(hist *h.History, data []byte, old string) {
 	t := s.t
 	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{DataConverter: sdk.PreferProtoDataConverter})
 	require.NoError(t, err)
-	replayer.RegisterWorkflowWithOptions(switchWorkflow, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+	replayer.RegisterWorkflowWithOptions(switchWorkflow(), workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 	goErr := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist)
 	cmd := exec.CommandContext(s.ctx, os.Getenv("PROVISION_WORKER"))
 	cmd.Env = append(s.env, "SWITCH_WORKER=replay", "SWITCH_RUN="+s.run)

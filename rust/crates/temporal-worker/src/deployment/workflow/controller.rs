@@ -94,6 +94,7 @@ fn updated(mut groups: Groups, args: &Update) -> Result<Groups, Error> {
 }
 
 const REGISTER: &str = "InvokeWorkersToRegisterTaskQueues";
+const PULL: &str = "PullStats";
 const CHECK: &str = "ValidateSpec";
 const CONTROLLER: &str = "temporal-sys-worker-controller-instance-workflow";
 
@@ -102,6 +103,24 @@ pub fn register_test_controller(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
+    register(registry, namespace, ns_id, false)
+}
+
+/// Opt-in private timer fixture with a shortened initial poll and validation interval.
+pub fn register_test_controller_timers(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    register(registry, namespace, ns_id, true)
+}
+
+fn register(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+    timers: bool,
+) -> Result<(), String> {
     if !namespace
         .strip_prefix("evals-deployment-")
         .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
@@ -109,7 +128,7 @@ pub fn register_test_controller(
     {
         return Err("expected disposable deployment namespace".into());
     }
-    for action in [CHECK, REGISTER] {
+    for action in [CHECK, REGISTER].into_iter().chain(timers.then_some(PULL)) {
         let scope = namespace.clone();
         registry.activity(action, move |ctx, input| {
             let allowed = ctx.info.namespace == scope
@@ -117,6 +136,7 @@ pub fn register_test_controller(
                     ctx.info.task_queue.as_str(),
                     "eval-provision-parent" | SWITCH
                 )
+                && (!timers || ctx.info.task_queue == SWITCH)
                 && ctx.info.workflow_type == CONTROLLER
                 && ctx
                     .info
@@ -127,15 +147,43 @@ pub fn register_test_controller(
                 if !allowed {
                     return Err(invalid("unexpected validation scope"));
                 }
-                let groups: Groups =
+                let request: Value =
                     value::from_json(value::first(input.as_ref())).map_err(invalid)?;
+                let groups: Groups = serde_json::from_value(if timers && action != CHECK {
+                    request["scaling_group_specs"].clone()
+                } else {
+                    request.clone()
+                })
+                .map_err(invalid)?;
                 validate(&groups)?;
+                let mut scaling = Groups::new();
+                if timers && action != CHECK {
+                    for name in groups.keys() {
+                        let prior = &request["scaling_status"][name];
+                        if action == PULL {
+                            let n = prior["polls"].as_u64().unwrap_or_default();
+                            scaling.insert(name.clone(), json!({"polls":n.saturating_add(1)}));
+                        } else if !prior.is_null() {
+                            scaling.insert(name.clone(), prior.clone());
+                        }
+                    }
+                }
+                if action == PULL {
+                    return Ok(Some(value::single(value::json(
+                        &json!({"scaling_status":scaling,"next_poll_seconds":80}),
+                    ))));
+                }
                 // Local test-invoke records the requested task types without launching workers.
                 if action == REGISTER {
                     let assignments: BTreeMap<_, _> = groups
                         .iter()
                         .map(|(name, spec)| (name, &spec["task_types"]))
                         .collect();
+                    if timers {
+                        return Ok(Some(value::single(value::json(
+                            &json!({"assignments":assignments,"scaling_status":scaling}),
+                        ))));
+                    }
                     return Ok(Some(value::single(value::json(&assignments))));
                 }
                 Ok(None)
@@ -143,7 +191,7 @@ pub fn register_test_controller(
         });
     }
     registry.workflow(CONTROLLER, move |ctx, input| {
-        run_controller(ctx, input, namespace.clone(), ns_id.clone())
+        run_controller(ctx, input, namespace.clone(), ns_id.clone(), timers)
     });
     Ok(())
 }
@@ -154,6 +202,8 @@ struct Controller {
     validation: Option<Value>,
     conflict: Option<String>,
     dirty: bool,
+    scaling: Groups,
+    deadline: Value,
 }
 
 async fn run_controller(
@@ -161,6 +211,7 @@ async fn run_controller(
     input: Option<Payloads>,
     namespace: String,
     ns_id: String,
+    timers: bool,
 ) -> WorkflowResult {
     let args: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
     let info = ctx.info();
@@ -171,7 +222,8 @@ async fn run_controller(
         .as_str()
         .ok_or_else(|| invalid("missing build"))?;
     let switching = info.task_queue == SWITCH;
-    if info.namespace != namespace
+    if timers && !switching
+        || info.namespace != namespace
         || (!switching && info.task_queue != "eval-provision-parent")
         || args["namespace_name"] != namespace
         || args["namespace_id"] != ns_id
@@ -196,7 +248,9 @@ async fn run_controller(
             carried = json!({"create_time":{"seconds":now.timestamp(),"nanos":now.timestamp_subsec_nanos()},"scaling_state":null});
         } else {
             if !carried["pending_task_add_signals"].is_null()
-                || !carried["scaling_state"].is_null() && carried["scaling_state"] != json!({})
+                || !timers
+                    && !carried["scaling_state"].is_null()
+                    && carried["scaling_state"] != json!({})
             {
                 return Err(invalid("unsupported pending controller work").into());
             }
@@ -204,6 +258,15 @@ async fn run_controller(
                 serde_json::from_value(carried["spec"]["scaling_group_specs"].clone())
                     .map_err(invalid)?;
             validate(&restored.groups)?;
+            if timers && !carried["scaling_state"].is_null() {
+                restored.scaling =
+                    serde_json::from_value(carried["scaling_state"].clone()).map_err(invalid)?;
+                if restored.scaling.iter().any(|(name, status)| {
+                    !restored.groups.contains_key(name) || status["polls"].as_u64().is_none()
+                }) {
+                    return Err(invalid("unexpected test scaling state").into());
+                }
+            }
             restored.validation = Some(carried["validation_state"].clone());
         }
         restored.conflict = Some(
@@ -218,11 +281,20 @@ async fn run_controller(
     let finish = state.clone();
     let check = state.clone();
     let created = carried["create_time"].clone();
+    let created_time = created.clone();
     let query = state.clone();
     ctx.set_query_handler("describe-wci",move |_| {
         let current = query.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(value::single(value::json(&json!({"deployment_name":name,"deployment_build_id":build,"create_time":created,"conflict_token":current.conflict,"spec":{"scaling_group_specs":current.groups},"validation_state":current.validation}))))
     });
+    if timers {
+        let view = state.clone();
+        ctx.set_query_handler("dump-local-state",move |_|{
+            let data=view.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(value::single(value::json(&json!({"spec":{"scaling_group_specs":data.groups},"scaling_state":data.scaling,"next_poll_time":data.deadline,"validation_state":data.validation,"conflict_token":data.conflict,"create_time":created_time}))))
+        });
+    }
+    let target = version.clone();
     let lock = temporal_workflow::Lock::new();
     ctx.set_update_handler(
         "update-worker-controller-instance",
@@ -261,7 +333,7 @@ async fn run_controller(
             let lock = lock.clone();
             async move {
                 lock.lock(&ctx).await?;
-                let result = apply(&ctx, &state, &version, change).await;
+                let result = apply(&ctx, &state, &version, change, timers).await;
                 state.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
                 lock.unlock();
                 result
@@ -277,6 +349,7 @@ async fn run_controller(
     ctx.get_version("timerSelector", -1, 1);
     let now = ctx.now();
     let poll = &carried["next_poll_time"];
+    let initial = if timers { 20 } else { 300 };
     let remaining = if let Some(seconds) = poll["seconds"].as_i64() {
         let deadline = chrono::DateTime::from_timestamp(
             seconds,
@@ -289,22 +362,53 @@ async fn run_controller(
             .ok_or_else(|| invalid("poll outside test window"))?
     } else {
         carried["next_poll_time"] =
-            json!({"seconds":now.timestamp()+300,"nanos":now.timestamp_subsec_nanos()});
-        300_000_000_000
+            json!({"seconds":now.timestamp()+initial,"nanos":now.timestamp_subsec_nanos()});
+        initial * 1_000_000_000
     };
-    let stats = ctx.new_timer(Duration::from_nanos(remaining), "");
-    let periodic = ctx.new_timer(Duration::from_secs(21600), "");
-    ctx.wait_until(|| {
-        stats.is_ready()
-            || periodic.is_ready()
-            || (ctx.all_handlers_finished()
-                && finish.lock().unwrap_or_else(PoisonError::into_inner).dirty)
-    })
-    .await?;
-    if stats.is_ready() || periodic.is_ready() {
-        return Err(invalid("periodic controller work unsupported").into());
+    finish
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .deadline = carried["next_poll_time"].clone();
+    let mut stats = ctx.new_timer(Duration::from_nanos(remaining), "");
+    let interval = Duration::from_secs(if timers { 60 } else { 21600 });
+    let mut periodic = ctx.new_timer(interval, "");
+    loop {
+        ctx.wait_until(|| {
+            stats.is_ready()
+                || periodic.is_ready()
+                || (ctx.all_handlers_finished()
+                    && finish.lock().unwrap_or_else(PoisonError::into_inner).dirty)
+        })
+        .await?;
+        if finish.lock().unwrap_or_else(PoisonError::into_inner).dirty
+            && ctx.all_handlers_finished()
+        {
+            break;
+        }
+        if !timers {
+            return Err(invalid("periodic controller work unsupported").into());
+        }
+        if stats.is_ready() {
+            stats.get().await?;
+            let seconds = pull_stats(&ctx, &finish).await?;
+            let now = ctx.now();
+            finish
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .deadline =
+                json!({"seconds":now.timestamp()+seconds,"nanos":now.timestamp_subsec_nanos()});
+            stats = ctx.new_timer(Duration::from_secs(seconds), "");
+        } else if periodic.is_ready() {
+            periodic.get().await?;
+            revalidate(&ctx, &finish, &target).await;
+            periodic = ctx.new_timer(interval, "");
+        }
     }
     let data = finish.lock().unwrap_or_else(PoisonError::into_inner);
+    if timers {
+        carried["next_poll_time"] = data.deadline.clone();
+        carried["scaling_state"] = json!(data.scaling);
+    }
     carried["spec"] = json!({"scaling_group_specs":data.groups});
     carried["validation_state"] = json!(data.validation);
     carried["conflict_token"] = json!(data.conflict);
@@ -317,11 +421,90 @@ async fn run_controller(
     })))
 }
 
+async fn pull_stats(ctx: &Context, state: &Mutex<Controller>) -> Result<i64, Error> {
+    let req = {
+        let data = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if data.groups.is_empty() {
+            return Ok(300);
+        }
+        json!({"scaling_group_specs":data.groups,"scaling_status":data.scaling})
+    };
+    let Ok(raw) = ctx
+        .execute_activity(creation::activity_options(1), PULL, [value::json(&req)])
+        .get()
+        .await
+    else {
+        return Ok(300);
+    };
+    let reply: Value = value::from_json(value::first(raw.as_ref())).map_err(invalid)?;
+    if !reply["actions"].is_null() && reply["actions"] != json!([]) {
+        return Err(invalid("provider actions unsupported"));
+    }
+    let seconds = reply["next_poll_seconds"]
+        .as_i64()
+        .filter(|s| (1..=300).contains(s))
+        .ok_or_else(|| invalid("bad poll interval"))?;
+    let next: Groups = serde_json::from_value(reply["scaling_status"].clone()).map_err(invalid)?;
+    let mut data = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if next.keys().ne(data.groups.keys()) || next.values().any(|v| v["polls"].as_u64().is_none()) {
+        return Err(invalid("unexpected scaling status"));
+    }
+    data.scaling = next;
+    Ok(seconds)
+}
+
+async fn revalidate(ctx: &Context, state: &Mutex<Controller>, version: &str) {
+    let groups = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .groups
+        .clone();
+    if groups.is_empty() {
+        return;
+    }
+    let now = ctx.now();
+    let mut options = creation::activity_options(3);
+    options.start_to_close = Duration::from_secs(15);
+    let mut status = json!({"last_validation_time":now.to_rfc3339_opts(chrono::SecondsFormat::AutoSi,true),"status":"success"});
+    if let Err(e) = ctx
+        .execute_activity(options, CHECK, [value::json(&groups)])
+        .get()
+        .await
+    {
+        use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
+        let Some(cause) = e.failure().cause.as_deref() else {
+            return;
+        };
+        if !matches!(
+            cause.failure_info,
+            Some(FailureInfo::ApplicationFailureInfo(_))
+        ) {
+            return;
+        }
+        status["status"] = json!("failed");
+        status["err_message"] = json!(cause.message);
+    }
+    state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .validation = Some(status.clone());
+    let _ = ctx
+        .signal_workflow(
+            version,
+            "",
+            "sync-validation-status",
+            [value::json(&status)],
+        )
+        .get()
+        .await;
+}
+
 async fn apply(
     ctx: &Context,
     state: &Mutex<Controller>,
     version: &str,
     change: Update,
+    timers: bool,
 ) -> Result<Option<Payloads>, Error> {
     let current = state
         .lock()
@@ -337,6 +520,12 @@ async fn apply(
         ctx.execute_activity(options, CHECK, [value::json(&next)])
             .get()
             .await?;
+        let request = if timers {
+            let data = state.lock().unwrap_or_else(PoisonError::into_inner);
+            json!({"scaling_group_specs":next,"scaling_status":data.scaling})
+        } else {
+            json!(next)
+        };
         let receipt = ctx
             .execute_activity(
                 temporal_workflow::ActivityOptions {
@@ -344,11 +533,22 @@ async fn apply(
                     ..creation::activity_options(1)
                 },
                 REGISTER,
-                [value::json(&next)],
+                [value::json(&request)],
             )
             .get()
             .await?;
-        let assigned: Groups = value::from_json(value::first(receipt.as_ref())).map_err(invalid)?;
+        let reply: Value = value::from_json(value::first(receipt.as_ref())).map_err(invalid)?;
+        let assigned: Groups = serde_json::from_value(if timers {
+            reply["assignments"].clone()
+        } else {
+            reply.clone()
+        })
+        .map_err(invalid)?;
+        let scaling: Groups = if timers {
+            serde_json::from_value(reply["scaling_status"].clone()).map_err(invalid)?
+        } else {
+            Groups::new()
+        };
         if assigned.len() != next.len()
             || next
                 .iter()
@@ -375,6 +575,7 @@ async fn apply(
             tracing::debug!(?e, "version unavailable for validation signal");
         }
         let mut data = state.lock().unwrap_or_else(PoisonError::into_inner);
+        data.scaling = scaling;
         data.groups = next;
         data.conflict = change.conflict_token;
     }
