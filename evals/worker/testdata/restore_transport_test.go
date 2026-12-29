@@ -135,6 +135,100 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 	return nextID, schedule, hb.RefreshStartTime
 }
 
+// Stop only the standby Frontend. Keep the same Worker, History stores and activity attempt.
+func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string) time.Time {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	dir := os.Getenv("RESULTS")
+	logs := func(name string) string {
+		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", name+".log"))
+		must(err)
+		return string(data)
+	}
+	db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
+	must(err)
+	defer db.Close(ctx)
+	var raw []byte
+	var schedule int64
+	var info persistence.ActivityInfo
+	var hb restore.RefreshHeartbeat
+	read := func() bool {
+		if db.QueryRow(ctx, "SELECT schedule_id,data FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)", runID).Scan(&schedule, &raw) != nil {
+			return false
+		}
+		hb = restore.RefreshHeartbeat{}
+		return proto.Unmarshal(raw, &info) == nil && info.LastHeartbeatUpdateTime != nil && converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb) == nil
+	}
+	require.Eventually(t, func() bool {
+		token, err := os.ReadFile(filepath.Join(dir, "evals-restore-target.token"))
+		return err == nil && len(token) > 0 && read() && string(token) == string(hb.PageToken)
+	}, 90*time.Second, 250*time.Millisecond)
+	require.Equal(t, owner, info.StartedIdentity)
+	require.Equal(t, int32(1), info.Attempt)
+	require.False(t, hb.ListingDone)
+	require.False(t, hb.RefreshStartTime.IsZero())
+	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: hb.RefreshStartTime}, hb.RefreshStats)
+	saved, sid := hb, schedule
+	must(os.WriteFile(filepath.Join(dir, "before-outage.pb"), raw, 0600))
+	for _, name := range []string{"active-go", "standby-go"} {
+		require.Equal(t, 1, strings.Count(logs(name), "RESTORE_RECEIVED "))
+	}
+	old := b.frontend.Process.Pid
+	must(b.frontend.Process.Kill())
+	require.Error(t, b.frontend.Wait())
+	b.frontend = nil
+	must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
+	// Require two failed application-level refresh attempts to the same peer.
+	var failed []string
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-"+side+".log"))
+		if err != nil {
+			return false
+		}
+		failed = nil
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "RESTORE_RETRY ") {
+				failed = append(failed, line)
+			}
+		}
+		return len(failed) >= 2
+	}, 100*time.Second, 250*time.Millisecond)
+	fields := strings.Fields(failed[0])
+	require.Len(t, fields, 4)
+	require.Equal(t, "standby", fields[1])
+	require.Equal(t, job.NamespaceID, fields[2])
+	rid := fields[3]
+	require.Contains(t, runs, rid)
+	for _, line := range failed {
+		require.Equal(t, failed[0], line)
+	}
+	// Observe a fresh persisted heartbeat while retries continue, not just the old row.
+	since := time.Now()
+	require.Eventually(t, func() bool {
+		return read() && info.LastHeartbeatUpdateTime.AsTime().After(since)
+	}, 75*time.Second, 250*time.Millisecond)
+	require.Equal(t, sid, schedule)
+	require.Equal(t, owner, info.StartedIdentity)
+	require.Equal(t, int32(1), info.Attempt)
+	require.Equal(t, saved, hb)
+	must(os.WriteFile(filepath.Join(dir, "during-outage.pb"), raw, 0600))
+	receipt := fmt.Sprintf("RESTORE_RECEIVED %s %s %s %d", job.NamespaceID, runs[rid], rid, job.RestoreVersion)
+	require.Contains(t, logs("active-go"), receipt)
+	require.NotContains(t, logs("standby-go"), receipt)
+	require.Equal(t, 2, strings.Count(logs("active-go"), "RESTORE_RECEIVED "))
+	ns, err := admin.NewAdminServiceClient(a.conn).GetNamespace(ctx, &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: "evals-restore-target"}})
+	must(err)
+	require.Equal(t, job.RestoreID, ns.RestoreInfo.RestoreId)
+	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_RUNNING, ns.RestoreInfo.State)
+	t.Logf("standby pid=%d down owner=%s schedule=%d checkpoint=1/3 token=%d bytes fresh heartbeat, repeated %s", old, owner, sid, len(hb.PageToken), failed[0])
+	b.frontend, err = b.launch(ctx, os.Getenv("GO_SERVER"), "recovered", "frontend")
+	must(err)
+	require.NotEqual(t, old, b.frontend.Process.Pid)
+	must(b.ready(ctx))
+	t.Logf("standby recovered pid=%d", b.frontend.Process.Pid)
+	return saved.RefreshStartTime
+}
+
 // Only the scoped restore owner changes. Bootstrap Workers keep namespace replication live.
 func TestRestoreTransport(t *testing.T) {
 	const target = "evals-restore-target"
@@ -234,7 +328,16 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
-	if startup {
+	outage := os.Getenv("RESTORE_OUTAGE") == "true"
+	if outage {
+		require.False(t, ring)
+		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "RESTORE_OVERLAP=1")
+		if side == "rust" {
+			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_PEER=standby")
+		} else {
+			must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
+		}
+	} else if startup {
 		require.Equal(t, "rust", side)
 		require.False(t, ring)
 		const single = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET=" + target
@@ -344,6 +447,9 @@ func TestRestoreTransport(t *testing.T) {
 		t.Logf("confirmed %s %s", side, ringEvidence)
 	}
 	timeout := 90 * time.Second
+	if outage {
+		timeout = 5 * time.Minute
+	}
 	if transfer {
 		require.True(t, ring)
 		timeout = 5 * time.Minute
@@ -355,10 +461,12 @@ func TestRestoreTransport(t *testing.T) {
 	var start time.Time
 	if transfer {
 		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
+	} else if outage {
+		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs)
 	}
 	var result restore.RefreshStats
 	must(run.Get(ctx, &result))
-	if transfer {
+	if transfer || outage {
 		require.Equal(t, start, result.RefreshStartTime)
 	}
 	require.False(t, result.RefreshStartTime.IsZero())
@@ -410,6 +518,12 @@ func TestRestoreTransport(t *testing.T) {
 		}))
 		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", c.name+"-go.log"))
 		must(err)
+		if outage && c == b {
+			recovered, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "standby-recovered.log"))
+			must(err)
+			require.Equal(t, 2, strings.Count(string(recovered), "RESTORE_RECEIVED "))
+			data = append(append(data, '\n'), recovered...)
+		}
 		var got, want []string
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.HasPrefix(line, "RESTORE_RECEIVED ") {
