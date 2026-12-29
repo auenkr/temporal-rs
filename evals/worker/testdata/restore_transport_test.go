@@ -96,11 +96,20 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 	t.Logf("owner=%s SQL schedule=%d checkpoint=1/3 token=%d bytes", id, schedule, len(hb.PageToken))
 	nextDir := filepath.Join(dir, "successor")
 	must(os.Mkdir(nextDir, 0700))
+	side, successor := os.Getenv("RESTORE_PATH"), "rust"
+	if os.Getenv("RESTORE_MIXED") == "true" {
+		if side == "rust" {
+			successor = "go"
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "target.id"))
+		must(err)
+		must(os.WriteFile(filepath.Join(nextDir, "target.id"), data, 0600))
+	}
 	a.env = append(a.env, fmt.Sprintf("WORKER_GRPC_PORT=%d", port), "WORKER_MEMBERSHIP_PORT=8938", "RESTORE_DIR="+nextDir)
-	next, err := a.launch(ctx, os.Getenv("RUST_SERVER"), "scoped-next", "worker")
+	next, err := a.launch(ctx, os.Getenv(strings.ToUpper(successor)+"_SERVER"), "scoped-next", "worker")
 	must(err)
 	a.peers = append(a.peers, next)
-	_, err = verifiedExecutable(next.Process.Pid, "rust")
+	_, err = verifiedExecutable(next.Process.Pid, successor)
 	must(err)
 	require.NotEqual(t, owner.Process.Pid, next.Process.Pid)
 	wait := func(label string, localPort int, hosts, allocation int) {
@@ -112,7 +121,7 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 		t.Log(want)
 	}
 	wait("next", port, 3, 0)
-	wait("rust", initial, 3, 1)
+	wait(side, initial, 3, 1)
 	must(owner.Process.Kill())
 	require.Error(t, owner.Wait())
 	wait("next", port, 2, 1)
@@ -120,7 +129,7 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 		data, err := os.ReadFile(filepath.Join(nextDir, token))
 		return err == nil && string(data) == string(hb.PageToken)
 	}, 100*time.Second, 250*time.Millisecond)
-	nextID := fmt.Sprintf("temporal-system@rust-global-%d@evals-restore-control", next.Process.Pid)
+	nextID := fmt.Sprintf("temporal-system@%s-global-%d@evals-restore-control", successor, next.Process.Pid)
 	t.Logf("successor=%s resumed exact token", nextID)
 	must(os.WriteFile(filepath.Join(nextDir, "evals-restore-target.release"), nil, 0600))
 	return nextID, schedule, hb.RefreshStartTime
@@ -227,10 +236,14 @@ func TestRestoreTransport(t *testing.T) {
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	var ringEvidence string
 	transfer := os.Getenv("RESTORE_TRANSFER") == "true"
+	mixed := os.Getenv("RESTORE_MIXED") == "true"
+	if mixed {
+		require.True(t, ring && transfer)
+	}
 	var selected, successor int
 	var controlID string
 	if ring {
-		require.Equal(t, "rust", side)
+		require.True(t, mixed || side == "rust")
 		const previous = "cfc74345-164e-48a2-b5dc-0716377ce845"
 		oldOwner := restoreOwnerFor(previous, 9239)
 		t.Logf("52592925705 control=%s pinned Go owner=%s", previous, oldOwner)
@@ -238,6 +251,9 @@ func TestRestoreTransport(t *testing.T) {
 		must(err)
 		key := ns.NamespaceInfo.Id
 		controlID = key
+		if mixed {
+			a.env = append(a.env, "RESTORE_CONTROL_ID="+key, "RESTORE_OVERLAP=1")
+		}
 		if transfer {
 			selected, successor = transferPorts(t, key)
 		}
@@ -249,6 +265,9 @@ func TestRestoreTransport(t *testing.T) {
 			if restoreOwnerFor(key, port) == address {
 				a.env = append(a.env, fmt.Sprintf("WORKER_GRPC_PORT=%d", port))
 				ringEvidence = fmt.Sprintf("RESTORE_RING previous=%s control=%s local=%s count=1 allocation=1", oldOwner, key, address)
+				if side == "go" {
+					ringEvidence = fmt.Sprintf("TRANSFER control=%s local=%s members=2 count=1 allocation=1", key, address)
+				}
 				break
 			}
 		}
@@ -262,12 +281,12 @@ func TestRestoreTransport(t *testing.T) {
 	must(err)
 	defer stopRestoreServer(owner)
 	identity := fmt.Sprintf("restore-go-%d@%s", owner.Process.Pid, control)
-	if side == "rust" {
+	if side == "rust" || mixed {
 		host, err := os.Hostname()
 		must(err)
 		identity = "temporal-system@" + host
 		if ring {
-			identity = fmt.Sprintf("temporal-system@rust-global-%d@%s", owner.Process.Pid, control)
+			identity = fmt.Sprintf("temporal-system@%s-global-%d@%s", side, owner.Process.Pid, control)
 		}
 		_, err = verifiedExecutable(owner.Process.Pid, side)
 		must(err)
@@ -280,11 +299,11 @@ func TestRestoreTransport(t *testing.T) {
 		}
 	}
 	if ring {
-		log, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-rust.log"))
+		log, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-"+side+".log"))
 		must(err)
 		require.Contains(t, string(log), ringEvidence)
 		require.Contains(t, string(log), "127.0.0.1:7239")
-		t.Logf("confirmed Rust %s", ringEvidence)
+		t.Logf("confirmed %s %s", side, ringEvidence)
 	}
 	timeout := 90 * time.Second
 	if transfer {
