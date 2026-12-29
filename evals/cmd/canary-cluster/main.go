@@ -108,7 +108,12 @@ func run() error {
 			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
 		}
 	}
-	if os.Getenv("CANARY_LONG_HISTORY") == "true" {
+	if os.Getenv("CANARY_CURSOR") == "true" {
+		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {
+			return fmt.Errorf("cursor transfer requires graceful frontend replacement")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_CURSOR=true")
+	} else if os.Getenv("CANARY_LONG_HISTORY") == "true" {
 		if live != "" || os.Getenv("CANARY_SOAK") == "true" || (arm != "gggg" && arm != "rrrr") {
 			return fmt.Errorf("unsupported history arm %s", arm)
 		}
