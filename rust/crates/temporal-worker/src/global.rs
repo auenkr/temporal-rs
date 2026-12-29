@@ -373,7 +373,10 @@ impl NamespaceRuntime for Global {
             for (client, make) in [
                 (task_client, scanner::start_request as scanner::StartRequest),
                 (history_client, scanner::history_request),
-                (self.executions_starter.as_ref(), scanner::executions_request),
+                (
+                    self.executions_starter.as_ref(),
+                    scanner::executions_request,
+                ),
             ] {
                 let Some(client) = client else { continue };
                 let client = client.clone();
@@ -381,7 +384,8 @@ impl NamespaceRuntime for Global {
                 let identity = plan.options.identity.clone();
                 let token = startup.clone();
                 starters.spawn(async move {
-                    scanner::start_queue(client.as_ref(), &namespace, &identity, &token, make).await;
+                    scanner::start_queue(client.as_ref(), &namespace, &identity, &token, make)
+                        .await;
                 });
             }
             let mut tasks = JoinSet::new();
