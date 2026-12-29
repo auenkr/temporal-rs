@@ -9,7 +9,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains six workflows with workflow_dispatch only. It includes the
+contains eight workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -29,6 +29,8 @@ branches or validation triggers. No production service files changed.
 | SDK application worker crash recovery | mixed | Use SDK defaults across eight Frontend, History and Matching combinations with Go system Worker |
 | SDK application worker crash recovery | rust_worker | Use SDK defaults across the complementary eight combinations with Rust system Worker |
 | Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
+| Temporal SDK open cursor transfer | none | Append twice during traversal and replace Frontend with Go History held fixed |
+| Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -217,7 +219,7 @@ branch and any later Rust system Worker matrix from this evidence.
 
 ## Complete recovery matrix
 
-On 95d28418c take **382681c07**, **1e0c4ecb9** and this note.
+On 95d28418c take **382681c07**, **1e0c4ecb9** and **4d5913e29**.
 The first adapts e49cc3e1d to the consolidated launcher. It preserves
 the soak, history and live exclusions. These picks include the
 [Rust Worker source notes](sdk-canary-application-rust-worker.md) from
@@ -269,3 +271,51 @@ roles, 16 implementation substitutions, two missing batch scopes, two
 duplicate plan entries, two unexpected live directories and reversed
 ledger order. Each had to fail for its expected reason. No services or
 databases were started for the replay.
+
+## Open cursor integration
+
+On 4d5913e29 take **a29555613** and this note. The code integrates the
+net change from 0835a0306 through f082af208 without the temporary triggers.
+Keep the earlier recovery and combined branches at their tested revisions.
+The launcher isolates open traversal from soak, application loss, activity
+crash and closed cursor modes. The SDK passes the growing flag explicitly
+at start and continue-as-new.
+
+Each source has its own pinned all-Go control and one Go → Rust → Go
+Frontend traversal. In the second traversal History stays on the
+implementation shown below. Go Matching and system Worker remain fixed.
+The Rust History workflow also uses Go History for its all-Go control.
+
+| History during Frontend replacement | Source run | Artifact | Revision |
+|---|---|---|---|
+| [Go](temporal-sdk-open-cursor.md) | 52474439375 | 18126430068 | 4ad99b2c9 |
+| [Rust](temporal-sdk-rust-history-cursor.md) | 52476418788 | 18126746884 | 4f5e9d7b8 |
+
+For retained history validation set CANARY_OPEN_CURSOR=true and select
+CANARY_RUST_HISTORY=false for the first source or true for the second.
+Leave CANARY_CURSOR unset. Both use page size 17. The open traversal
+ends before the finish signal. Go Frontend serves the final page.
+This does not cover History replacement, appends racing that page or
+a gap larger than a single fetch.
+
+[Actions 52478777611, job 162347880419](https://github.com/auenkr/temporal-rs/actions/runs/52478777611/job/162347880419)
+passed at c350457f0, differing from a29555613 only by a temporary
+validation workflow. It built both servers and evaluation binaries,
+checked formatting and verified all eight workflows were manual only.
+It checked artifact names, IDs, source runs, embedded revisions, Go pins
+and archive digests for both open sources, the earlier closed cursor
+source and the four application recovery sources.
+
+Each open source passed 18 closed runs and 54 public rejection controls.
+Both traversals in each source had settled lengths 328, 332 and 336,
+final open page IDs 312–336 and 361 events after closure. The handoffs
+resumed at 57 and 142. All four retained SQL summaries matched their
+namespaces and reported 15 rejected mutations each. The two swapped
+History settings failed with history fallback. Rust History with open
+mode disabled also failed for the expected reason.
+
+The closed cursor replay passed 48 public controls. The recovery replay
+again passed 32 single-role comparisons and 55 matrix rejections.
+The validation job used retained evidence without starting servers
+or querying databases. The source runs establish the service behavior.
+Exclude the temporary replay branch from integration.
