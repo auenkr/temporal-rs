@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec29-restore-overlap]
   workflow_dispatch:
     inputs:
       path:
