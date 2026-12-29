@@ -1,7 +1,5 @@
 name: Disabled archive Frontend routing
 on:
-  push:
-    branches: [wip/dec29-acb703-archive-routing]
   workflow_dispatch:
 permissions:
   contents: read
