@@ -43,7 +43,8 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
           go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
           go version -m bin/sdk-canary | tee results/modules.txt
           grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
@@ -51,7 +52,7 @@ jobs:
           go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
-          sha256sum bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
       - name: Run all-Go baseline
         working-directory: evals
         run: |
@@ -74,6 +75,23 @@ jobs:
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
             (cd evals && CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Check each stopped database pair against its SDK ledger
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          sha256sum -c results/binaries.sha256
+          failed=0
+          for arm in gggg frontend history matching worker; do
+            echo "::group::SQL $arm"
+            export DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm"
+            if bin/check-canary-sql "$RESULTS/$arm" 2>&1 | tee "$RESULTS/sql-$arm.txt"; then
+              echo "$arm verified $DBNAME and $VISIBILITY_DBNAME" >> "$GITHUB_STEP_SUMMARY"
+            else
+              failed=1
+            fi
             echo "::endgroup::"
           done
           exit "$failed"
