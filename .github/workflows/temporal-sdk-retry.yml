@@ -1,8 +1,6 @@
 name: SDK parallel retries with heartbeat progress
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-6d9c48-retry]
 permissions:
   contents: read
 jobs:
