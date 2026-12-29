@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap]
         default: rust-rust
 permissions:
   contents: read
@@ -93,7 +93,7 @@ jobs:
             grep -F 'verify_restore_placement(queues)' "$registry"
             cat "$check" >> "$registry"
           fi
-          if [[ "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete || "$RESTORE_CASE" == discovery || "$RESTORE_TRANSFER" == true ]]; then
+          if [[ "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete || "$RESTORE_CASE" == discovery || "$RESTORE_CASE" == startup-overlap || "$RESTORE_TRANSFER" == true ]]; then
             adapter=crates/temporal-server/src/services/worker/restore_visibility.rs
             barrier=crates/temporal-server/tests/fixtures/restore_overlap.rs
             rustfmt --check --edition 2024 "$barrier"
@@ -119,6 +119,11 @@ jobs:
           elif [[ "$RESTORE_CASE" == routing || "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    let a = "evals-restore-target";\n    for invalid in [&[][..], &[a, a], &[a, "temporal-system"], &[a, "evals-restore-control"], &[a, "evals-restore-missing"]] { assert!(restore_visibility::build_targets(shared, invalid).await.is_err()); }\n    restore_visibility::build_targets(shared, &[a, "evals-restore-second"]).await' "$worker"
             grep -F 'restore_visibility::build_targets' "$worker"
+          elif [[ "$RESTORE_CASE" == startup-overlap ]]; then
+            # Permit the visibility page barrier only. Keep the startup selector and registry intact.
+            test "$(git diff --name-only --relative HEAD -- crates)" = "$adapter"
+            git diff HEAD -- "$adapter" > "$RESULTS/visibility-barrier.patch"
+            grep -F 'TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS' "$worker"
           elif [[ "$RESTORE_CASE" == startup || "$RESTORE_CASE" == startup-routing ]]; then
             git diff --exit-code HEAD -- crates
             rustfmt --check --edition 2024 --config skip_children=true "$worker"
@@ -136,7 +141,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$RESTORE_CASE" == startup || "$RESTORE_CASE" == startup-routing ]]; then
+          if [[ "$RESTORE_CASE" == startup || "$RESTORE_CASE" == startup-routing || "$RESTORE_CASE" == startup-overlap ]]; then
             git diff --exit-code HEAD -- service
           elif [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
             cp ../evals/worker/testdata/restore_owner.go service/worker/
@@ -200,6 +205,7 @@ jobs:
           fi
           case "$RESTORE_CASE" in
             startup-routing) paths=(startup-eager startup-discovery) ;;
+            startup-overlap) paths=(startup-discovery) ;;
             compete) paths=(route-go) ;;
             routing|overlap|shared|discovery) paths=(route-go route-rust) ;;
             both) paths=(go-rust rust-go) ;;
