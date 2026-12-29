@@ -36,7 +36,17 @@ impl CursorTime {
 
     /// `time.Parse(time.RFC3339, text)`. The error has the text of Go's `time.ParseError`.
     pub(super) fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_layout(text, LAYOUT)
+    }
+
+    /// Go's RFC3339Nano accepts the same fractions but names its layout in errors.
+    pub fn parse_rfc3339_nano(text: &str) -> Result<Time, String> {
+        Self::parse_layout(text, "2006-01-02T15:04:05.999999999Z07:00").map(Self::to_utc)
+    }
+
+    fn parse_layout(text: &str, layout: &'static str) -> Result<Self, String> {
         Parser {
+            layout,
             text: text.as_bytes(),
             rest: text.as_bytes(),
         }
@@ -112,6 +122,7 @@ fn fraction(time: NaiveDateTime) -> String {
 
 /// Follows `parse` in Go's `time/format.go` for the one layout that JSON uses.
 struct Parser<'a> {
+    layout: &'static str,
     text: &'a [u8],
     rest: &'a [u8],
 }
@@ -235,7 +246,7 @@ impl Parser<'_> {
     fn cannot_parse(&self, element: &str) -> String {
         self.failure(&format!(
             " as {}: cannot parse {} as {}",
-            quote(LAYOUT.as_bytes()),
+            quote(self.layout.as_bytes()),
             quote(self.rest),
             quote(element.as_bytes())
         ))
