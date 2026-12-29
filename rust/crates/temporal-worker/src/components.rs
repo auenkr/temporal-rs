@@ -264,7 +264,7 @@ impl NamespaceRuntime for Components {
                         &namespace,
                         self.dependencies.config.clone(),
                     );
-                    deployment::register(&mut registry, provider, discovery);
+                    deployment::register(&mut registry, provider, discovery, &namespace);
                 }
                 DUMMY => dummy::register(&mut registry),
                 other => {

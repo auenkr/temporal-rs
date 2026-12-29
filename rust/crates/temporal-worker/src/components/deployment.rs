@@ -6,9 +6,17 @@ use temporal_proto::temporal::server::api::deployment::v1::{
 };
 use temporal_workflow::{ActivityContext, Error, value};
 
+mod ramp;
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
+
 /// Both start directions are mandatory. Providers must simulate the calls without creating deployments.
 #[async_trait]
 pub trait MockDeploymentStarts: Send + Sync {
+    /// Only recording Matching doubles may be supplied to this isolated probe.
+    fn ramp_recorder(&self) -> Option<Arc<dyn MatchingService>> {
+        None
+    }
+
     fn reads(&self, _: reads::VersionDiscovery) -> Option<Arc<dyn reads::VersionReader>> {
         None
     }
@@ -36,9 +44,13 @@ pub(super) fn register(
     registry: &mut Registry,
     providers: Arc<dyn MockDeploymentStarts>,
     discovery: reads::VersionDiscovery,
+    namespace: &Namespace,
 ) {
     crate::deployment::workflow::register_startup_probe(registry);
     if let Some(reader) = providers.reads(discovery) {
+        if let Some(recorder) = providers.ramp_recorder() {
+            ramp::register(registry, reader.clone(), recorder, namespace.name(), namespace.id());
+        }
         reads::register(registry, reader);
     }
     let parent = providers.clone();

@@ -1,0 +1,59 @@
+name: Scoped deployment ramp dependency
+on:
+  push:
+    branches: [wip/dec29-deployment-ramp]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixtures and record revision
+        working-directory: rust
+        run: |
+          mkdir "$RESULTS"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          test "$(cat "$RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components.rs,components/deployment.rs,components/deployment/ramp.rs,components/deployment/ramp/tests.rs}
+          gofmt -w ../evals/worker/testdata/deployment_ramp_oracle_test.go
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+      - name: Capture pinned activity calls and responses
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cp ../evals/worker/testdata/deployment_ramp_oracle_test.go service/worker/workerdeployment/
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestRampDependency$' -v ./service/worker/workerdeployment | tee "$RESULTS/go.log"
+          grep -F -- '--- PASS: TestRampDependency ' "$RESULTS/go.log"
+        shell: bash
+      - name: Check registered deployment dependency, cancellation and scope
+        working-directory: rust
+        shell: bash
+        run: |
+          cargo test --locked -p temporal-worker --lib -- components::deployment:: --include-ignored | tee "$RESULTS/rust.log"
+          grep -F 'pinned_ramp ... ok' "$RESULTS/rust.log"
+          grep -F 'ramp_rejects_out_of_scope_and_cancelled_tasks ... ok' "$RESULTS/rust.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: deployment-ramp
+          path: results
