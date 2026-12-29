@@ -1,0 +1,46 @@
+
+func (s *WorkflowHandlerSuite) TestDisabledArchiveRouting() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	for _, skip := range []bool{false, true} {
+		for probe, probeErr := range []error{nil, serviceerror.NewNotFound("probe"), serviceerror.NewUnavailable("probe"), serviceerror.NewDeadlineExceeded("probe")} {
+			for live, liveErr := range []error{nil, serviceerror.NewNotFound("live"), serviceerror.NewUnavailable("live")} {
+				req := &workflowservice.GetWorkflowExecutionHistoryRequest{
+					Namespace: tests.Namespace.String(), MaximumPageSize: 10, SkipArchival: skip,
+					Execution: &commonpb.WorkflowExecution{WorkflowId: "workflow", RunId: "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"},
+				}
+				s.mockNamespaceCache.EXPECT().GetNamespaceID(tests.Namespace).Return(tests.NamespaceID, nil)
+				if !skip {
+					s.mockArchivalMetadata.EXPECT().GetHistoryConfig().Return(archiver.NewDisabledArchvialConfig())
+					state := &historyservice.GetMutableStateResponse{}
+					if probeErr != nil {
+						state = nil
+					}
+					s.mockHistoryClient.EXPECT().GetMutableState(gomock.Any(), &historyservice.GetMutableStateRequest{
+						NamespaceId: tests.NamespaceID.String(), Execution: req.Execution,
+					}).Return(state, probeErr)
+				}
+				reply := &historyservice.GetWorkflowExecutionHistoryResponse{Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+					History: &historypb.History{Events: []*historypb.HistoryEvent{{EventId: 7}}}, NextPageToken: []byte("live-next"),
+				}}
+				if liveErr != nil {
+					reply = nil
+				}
+				s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), &historyservice.GetWorkflowExecutionHistoryRequest{
+					NamespaceId: tests.NamespaceID.String(), Request: req,
+				}).Return(reply, liveErr)
+				got, err := wh.GetWorkflowExecutionHistory(context.Background(), req)
+				if liveErr != nil {
+					s.Nil(got)
+					s.ErrorIs(err, liveErr)
+				} else {
+					s.NoError(err)
+					s.False(got.Archived)
+					s.Equal([]byte("live-next"), got.NextPageToken)
+					s.Len(got.History.Events, 1)
+					s.Equal(int64(7), got.History.Events[0].EventId)
+				}
+				s.T().Logf("ROUTE skip=%t probe=%d live=%d", skip, probe, live)
+			}
+		}
+	}
+}

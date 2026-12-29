@@ -1,0 +1,51 @@
+name: Disabled archive Frontend routing
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  handlers:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: matrix.language == 'go'
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.language == 'rust'
+        with:
+          workspaces: rust
+      - name: Go handler with mocked History
+        if: matrix.language == 'go'
+        shell: bash
+        run: |
+          cat evals/archive-routing/handler.go.txt >> go/service/frontend/workflow_handler_test.go
+          (cd go && go test -count=1 -v -run '^TestWorkflowHandlerSuite$/^TestDisabledArchiveRouting$' ./service/frontend) | tee handler.log
+      - name: Rust handler with mocked History
+        if: matrix.language == 'rust'
+        shell: bash
+        run: |
+          cat rust/evals/archive-routing/handler.rs >> rust/crates/temporal-frontend/src/workflow_handler/tests/histories.rs
+          (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-frontend --lib disabled_archive_routing -- --nocapture) | tee handler.log
+      - name: Require every skip, probe and live combination exactly once
+        shell: bash
+        run: |
+          for skip in false true; do
+            for probe in 0 1 2 3; do
+              for live in 0 1 2; do
+                echo "ROUTE skip=$skip probe=$probe live=$live"
+              done
+            done
+          done > expected
+          grep -o 'ROUTE skip=.*' handler.log > actual
+          diff -u expected actual
