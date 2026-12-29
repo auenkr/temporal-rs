@@ -1,0 +1,127 @@
+use super::*;
+use chrono::{TimeDelta, Utc};
+use prost::Message;
+use std::sync::Mutex;
+use temporal_common::{error::ServiceError, go::Duration, timestamp::to_proto_timestamp};
+use temporal_dynamicconfig::{MemoryClient, client::OverrideGuard};
+use temporal_persistence::manager::history::{
+    DeleteHistoryBranchRequest, GetAllHistoryTreeBranchesResponse, HistoryBranchDetail,
+};
+use temporal_proto::temporal::server::api::persistence::v1::HistoryBranch;
+use temporal_workflow::{ActivityInfo, value};
+
+use crate::scanner::history;
+
+struct Inventory {
+    settings: Arc<MemoryClient>,
+    changes: Mutex<Vec<OverrideGuard>>,
+    described: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl history::Branches for Inventory {
+    async fn page(
+        &self,
+        _: i32,
+        token: Vec<u8>,
+    ) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError> {
+        assert!(token.is_empty());
+        let rows = [("raise", 2), ("protected", 2), ("lower", 5), ("orphan", 2)];
+        let branches = rows
+            .into_iter()
+            .map(|(name, hours)| HistoryBranchDetail {
+                info: format!("ns:{name}:run"),
+                fork_time: Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(hours))),
+                branch_info: Some(HistoryBranch {
+                    branch_id: name.into(),
+                    ..Default::default()
+                }),
+            })
+            .collect();
+        Ok(GetAllHistoryTreeBranchesResponse {
+            branches,
+            next_page_token: vec![],
+        })
+    }
+
+    async fn describe(&self, ns: &str, workflow: &str, run: &str) -> Result<(), ServiceError> {
+        assert_eq!((ns, run), ("ns", "run"));
+        self.described.lock().unwrap().push(workflow.into());
+        let hours = match workflow {
+            "raise" => 4,
+            "lower" => 1,
+            _ => return Err(ServiceError::not_found("missing")),
+        };
+        let key = &keys::HISTORY_SCANNER_DATA_MIN_AGE;
+        let age = Duration::from_hours(hours);
+        let guard = self.settings.override_setting(key, age);
+        self.changes.lock().unwrap().push(guard);
+        Ok(())
+    }
+
+    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
+        let branch = HistoryBranch::decode(request.branch_token.as_slice()).unwrap();
+        self.deleted.lock().unwrap().push(branch.branch_id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn live_minimum_age_protects_the_next_branch_on_the_same_page() {
+    let settings = MemoryClient::new();
+    let inventory = Arc::new(Inventory {
+        settings: settings.clone(),
+        changes: Mutex::default(),
+        described: Mutex::default(),
+        deleted: Mutex::default(),
+    });
+    let namespace = "evals-history-age";
+    let mut global = isolated(namespace);
+    global.config = Collection::new(settings.clone());
+    let shards = std::num::NonZeroU32::new(4).unwrap();
+    let global = global.with_history_scanner(inventory.clone(), shards, Arc::new(Offline));
+    let (_, registry) = global
+        .queues(false)
+        .into_iter()
+        .find(|(queue, _)| *queue == history::TASK_QUEUE)
+        .unwrap();
+    // Change the value after queue registration and twice during one activity.
+    let key = &keys::HISTORY_SCANNER_DATA_MIN_AGE;
+    let _initial = settings.override_setting(key, Duration::from_hours(1));
+    let now = Utc::now();
+    let context = ActivityContext {
+        info: ActivityInfo {
+            activity_id: "1".into(),
+            activity_type: history::ACTIVITY.into(),
+            attempt: 1,
+            namespace: namespace.into(),
+            task_queue: history::TASK_QUEUE.into(),
+            workflow_type: history::WORKFLOW_TYPE.into(),
+            workflow_execution: Default::default(),
+            scheduled_time: now,
+            started_time: now,
+            deadline: now + TimeDelta::hours(1),
+            heartbeat_timeout: temporal_workflow::Duration::from_secs(300),
+            is_local: false,
+            heartbeat_details: None,
+        },
+        cancel: CancellationToken::new(),
+        heartbeat: None,
+    };
+    let result = registry
+        .dispatch_for_test(context, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let counts: serde_json::Value = value::from_json(value::first(result.as_ref())).unwrap();
+    assert_eq!(counts["SuccessCount"], 3);
+    assert_eq!(counts["SkipCount"], 1);
+    assert_eq!(counts["ErrorCount"], 0);
+    let eligible = inventory.described.lock().unwrap().join(",");
+    assert_eq!(eligible, "raise,lower,orphan");
+    if let Ok(path) = std::env::var("SCANNER_AGE_RESULT") {
+        assert_eq!(eligible, std::fs::read_to_string(path).unwrap());
+    }
+    assert_eq!(inventory.deleted.lock().unwrap().as_slice(), ["orphan"]);
+}

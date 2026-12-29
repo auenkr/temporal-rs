@@ -13,6 +13,8 @@ use temporal_workflow::{ActivityContext, Error};
 
 struct Offline;
 
+mod scanner_age;
+
 #[tokio::test]
 async fn global_queue_manifest_and_negative_controls() {
     let name = "evals-migration-manifest";
