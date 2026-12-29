@@ -103,8 +103,8 @@ impl NamespaceManager {
         self.run_with_ready(stop, || {}).await
     }
 
-    /// Report readiness after listener registration. Namespace ownership is
-    /// established later, once the process joins the membership ring.
+    /// Report readiness after listener registration. Ring placement also
+    /// needs membership before it can establish ownership.
     pub async fn run_with_ready(
         self: Arc<Self>,
         stop: CancellationToken,
@@ -161,7 +161,9 @@ impl NamespaceManager {
                 let (signal, stopped) = (slot.changed.clone(), slot.stop.clone());
                 slots.insert(id.clone(), slot);
                 workers.spawn(async move {
-                    manager.manage(&id, &signal, &stopped, Placement::Ring(&limiter)).await;
+                    manager
+                        .manage(&id, &signal, &stopped, Placement::Ring(&limiter))
+                        .await;
                     id
                 });
             }
@@ -177,11 +179,14 @@ impl NamespaceManager {
     async fn run_per_host(&self, name: &str, stop: &CancellationToken, ready: impl FnOnce()) {
         let signal = Arc::new(Notify::new());
         let wake = signal.clone();
-        let callback = self.registry.register_callback("isolated global worker",move |_,_|wake.notify_one());
+        let callback = self
+            .registry
+            .register_callback("isolated global worker", move |_, _| wake.notify_one());
         ready();
         while !stop.is_cancelled() {
             if let Some(ns) = self.registry.cached(Lookup::Name(name)) {
-                self.manage(ns.id(),&signal,stop,Placement::PerHost(name)).await;
+                self.manage(ns.id(), &signal, stop, Placement::PerHost(name))
+                    .await;
             } else {
                 tokio::select! {
                     () = stop.cancelled() => break,
@@ -192,7 +197,11 @@ impl NamespaceManager {
         self.registry.unregister_callback(callback);
     }
 
-    fn desired(&self, ns: &Namespace, placement:Placement<'_>) -> Result<Option<Desired>, AllocationError> {
+    fn desired(
+        &self,
+        ns: &Namespace,
+        placement: Placement<'_>,
+    ) -> Result<Option<Desired>, AllocationError> {
         if !eligible(ns, &self.cluster) {
             return Ok(None);
         }
@@ -200,13 +209,18 @@ impl NamespaceManager {
         if components.is_empty() {
             return Ok(None);
         }
-        if let Placement::PerHost(name)=placement {
-            if ns.name()!=name || crate::global::check_namespace(name).is_err() || components!=["global"] {
+        if let Placement::PerHost(name) = placement {
+            if ns.name() != name
+                || crate::global::check_namespace(name).is_err()
+                || components != ["global"]
+            {
                 return Ok(None);
             }
-            let allocation=Allocation{total:1,local:1};
-            return Ok(WorkerPlan::new(name,&self.hostname,allocation,&Default::default())
-                .map(|plan|Desired{components,plan}));
+            let allocation = Allocation { total: 1, local: 1 };
+            return Ok(
+                WorkerPlan::new(name, &self.hostname, allocation, &Default::default())
+                    .map(|plan| Desired { components, plan }),
+            );
         }
         let count = keys::WORKER_PER_NAMESPACE_WORKER_COUNT
             .get(&self.config)
@@ -243,10 +257,17 @@ impl NamespaceManager {
                 break;
             }
             if let Placement::PerHost(name) = placement
-                && (name != ns.name() || self.registry.cached(Lookup::Name(name)).is_none_or(|current|current.id()!=id)) {
+                && (name != ns.name()
+                    || self
+                        .registry
+                        .cached(Lookup::Name(name))
+                        .is_none_or(|current| current.id() != id))
+            {
                 break;
             }
-            if matches!(placement,Placement::Ring(_)) && (subscriptions.is_none() || subscribed_name != ns.name()) {
+            if matches!(placement, Placement::Ring(_))
+                && (subscriptions.is_none() || subscribed_name != ns.name())
+            {
                 let notify = signal.clone();
                 let (_, c) = count.subscribe(ns.name(), move |_| notify.notify_one());
                 let notify = signal.clone();
@@ -255,7 +276,7 @@ impl NamespaceManager {
                 subscribed_name = ns.name().to_owned();
             }
             let mut failed = None;
-            match self.desired(&ns,placement) {
+            match self.desired(&ns, placement) {
                 Err(error) => failed = Some(error.to_string()),
                 Ok(None) => {
                     reserved = false;
@@ -268,7 +289,9 @@ impl NamespaceManager {
                 Ok(Some(next)) if active.as_ref().map(|a| &a.0) != Some(&next) => {
                     // Go reserves once per ownership period. A failed start must not spend
                     // another token, and a changed plan must not stop polling while waiting.
-                    if let Placement::Ring(limiter) = placement && !reserved {
+                    if let Placement::Ring(limiter) = placement
+                        && !reserved
+                    {
                         tokio::select! {
                             () = stop.cancelled() => break,
                             () = signal.notified() => continue,
@@ -280,7 +303,7 @@ impl NamespaceManager {
                             }
                         }
                     }
-                    if reserved || matches!(placement,Placement::PerHost(_)) {
+                    if reserved || matches!(placement, Placement::PerHost(_)) {
                         if let Some((_, token, worker)) = active.take() {
                             token.cancel();
                             let _ = worker.await;
