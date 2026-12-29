@@ -401,3 +401,33 @@ a reconnect. These are sampled intervals, not latency guarantees.
 This verifies workflow starts with transition history disabled. It does
 not establish unequal-shard activity sync, CHASM state transfer, recovery
 from missing history, tiered sender ACKs or dynamic topology changes.
+
+## Mapped SyncActivity
+
+[52600509693](https://github.com/auenkr/temporal-rs/actions/runs/52600509693)
+at a3dbbf945 passed Go to Rust and Rust to Go with empty format patches.
+Manual selector `mapped-activity` reuses the 4/8/2 topology and scopes
+the lag gate to the first SyncActivity carrying the expected heartbeat.
+[52598043318](https://github.com/auenkr/temporal-rs/actions/runs/52598043318)
+showed both directions on the wire but the SQL lookup encoded the UUID
+text. The corrected query encodes the 16-byte run ID.
+
+Both arms persisted the expected run-specific heartbeat at event 5,
+attempt 1 on source/standby/replica shards 1/1/1, 1/5/1 and 3/7/1.
+Read-only activity_info_maps checks matched details, heartbeat time,
+schedule time, stamp and version before releasing the withheld ACK and
+after cleanup. Local five-event histories matched across all clusters.
+Multiple task IDs can carry the same latest heartbeat. This tests state
+convergence and cursor safety, not one send per heartbeat.
+
+| Source | Prefix removed | Held task | Slow cursor | Hold | Observed removal after ACK |
+| --- | --- | --- | --- | --- | --- |
+| Go | 1048600 | 1048623 | 1048620 | 72.954 s | 24.322 s |
+| Rust | 1048598 | 1048623 | 1048601 | 72.962 s | 29.558 s |
+
+Sibling and replica cursors reached 1048626 while shard 5 lagged.
+Source shard 3 independently persisted progress beyond 1048598.
+All three shard 1 readers reached 1048626 before observed removal.
+This extends only the existing SyncActivity conversion and apply paths.
+No retry, failover or standalone transition is inferred. The manual
+trigger restoration and documentation were not rerun.
