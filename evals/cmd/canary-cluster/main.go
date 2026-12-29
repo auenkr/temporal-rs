@@ -240,6 +240,9 @@ func run() error {
 			return fmt.Errorf("local activity requires a dedicated static arm")
 		}
 		cmd.Env = append(cmd.Env, "CANARY_LOCAL_ACTIVITY=true")
+		if os.Getenv("CANARY_LOCAL_LOSS") == "true" {
+			cmd.Env = append(cmd.Env, "CANARY_LOCAL_LOSS=true")
+		}
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")

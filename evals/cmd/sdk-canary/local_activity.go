@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
@@ -41,6 +43,11 @@ func DecideLocal(ctx context.Context, value int) (localChoice, error) {
 		return localChoice{}, err
 	}
 	attempt := activity.GetInfo(ctx).Attempt
+	if os.Getenv("CANARY_LOCAL_LOSS") == "true" && os.Getenv("CANARY_APP_ATTEMPT") == "1" {
+		// The closed callback ledger is the barrier. Never return a result to
+		// this worker, even if the driver fails before sending SIGKILL.
+		select {}
+	}
 	if value == 42 && attempt == 1 {
 		return localChoice{}, errors.New("retry local decision once")
 	}
@@ -102,6 +109,48 @@ func localCanary(ctx context.Context, c client.Client, dir string) error {
 	return nil
 }
 
+func killBeforeMarker(ctx context.Context, c client.Client, dir, id, rid string, app *appProcess) error {
+	pid := app.cmd.Process.Pid
+	if err := poll(ctx, func() error {
+		b, err := os.ReadFile(filepath.Join(dir, id+".calls"))
+		if err != nil {
+			return err
+		}
+		if string(b) != fmt.Sprintf("%s local 1 %d\n", rid, pid) {
+			return fmt.Errorf("unexpected local barrier %q", b)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, phase := range []string{"blocked", "reaped"} {
+		path := filepath.Join(dir, id+"-"+phase)
+		if err := os.Mkdir(path, 0700); err != nil {
+			return err
+		}
+		h, err := collect(ctx, c, path, id, rid)
+		if err != nil {
+			return err
+		}
+		if len(h.Events) != 3 || h.Events[0].EventType != enum.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED ||
+			h.Events[1].EventType != enum.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED ||
+			h.Events[2].GetWorkflowTaskStartedEventAttributes().GetIdentity() != appIdentity(pid) || h.Events[2].EventId != 3 {
+			return fmt.Errorf("%s expected only start, schedule and first task pickup: %v", phase, h)
+		}
+		if phase == "blocked" {
+			if err := app.cmd.Process.Kill(); err != nil {
+				return err
+			}
+			err = app.cmd.Wait()
+			if _, ok := err.(*exec.ExitError); !ok || app.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				return fmt.Errorf("unexpected worker exit: %v", err)
+			}
+		}
+	}
+	fmt.Printf("%s run=%s pid=%d SIGKILL before marker\n", id, rid, pid)
+	return write(dir, id+".death", []any{rid, pid, "SIGKILL"})
+}
+
 func localRound(ctx context.Context, c client.Client, dir string, want localChoice) error {
 	id := fmt.Sprintf("local-%d", want.Value)
 	first, err := startApp(ctx, id, 1)
@@ -114,7 +163,7 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 		return err
 	}
 	rid := run.GetRunID()
-	if err := poll(ctx, func() error {
+	waitMarker := func() error {
 		it := c.GetWorkflowHistory(ctx, id, rid, false, enum.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for it.HasNext() {
 			e, err := it.Next()
@@ -126,12 +175,20 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 			}
 		}
 		return errors.New("waiting for local marker")
-	}); err != nil {
-		return err
 	}
-	first.stop()
-	if !first.cmd.ProcessState.Success() {
-		return fmt.Errorf("first worker failed: %v", first.cmd.ProcessState)
+	loss := os.Getenv("CANARY_LOCAL_LOSS") == "true"
+	if loss {
+		if err := killBeforeMarker(ctx, c, dir, id, rid, first); err != nil {
+			return err
+		}
+	} else {
+		if err := poll(ctx, waitMarker); err != nil {
+			return err
+		}
+		first.stop()
+		if !first.cmd.ProcessState.Success() {
+			return fmt.Errorf("first worker failed: %v", first.cmd.ProcessState)
+		}
 	}
 	second, err := startApp(ctx, id, 2)
 	if err != nil {
@@ -140,6 +197,11 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 	defer second.stop()
 	if first.cmd.Process.Pid == second.cmd.Process.Pid {
 		return errors.New("worker PID reused")
+	}
+	if loss {
+		if err := poll(ctx, waitMarker); err != nil {
+			return err
+		}
 	}
 	if err := c.SignalWorkflow(ctx, id, rid, "resume", true); err != nil {
 		return err
@@ -184,11 +246,21 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 			trace += "echo "
 		case enum.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
 			trace += "closed"
-		case enum.EVENT_TYPE_WORKFLOW_TASK_FAILED, enum.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enum.EVENT_TYPE_TIMER_STARTED:
+		case enum.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT:
+			a := e.GetWorkflowTaskTimedOutEventAttributes()
+			if !loss || a.StartedEventId != 3 || a.ScheduledEventId != 2 || a.TimeoutType != enum.TIMEOUT_TYPE_START_TO_CLOSE {
+				return fmt.Errorf("unexpected task timeout %v", e)
+			}
+			trace += "timeout "
+		case enum.EVENT_TYPE_WORKFLOW_TASK_FAILED, enum.EVENT_TYPE_TIMER_STARTED:
 			return fmt.Errorf("unexpected event %v", e)
 		}
 	}
-	if trace != "marker resume remote echo closed" {
+	wantTrace := "marker resume remote echo closed"
+	if loss {
+		wantTrace = "timeout " + wantTrace
+	}
+	if trace != wantTrace {
 		return fmt.Errorf("unexpected trace %q", trace)
 	}
 	replayer := worker.NewWorkflowReplayer()
@@ -197,8 +269,13 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 		return err
 	}
 	var expected string
+	localPID := first.cmd.Process.Pid
+	if loss {
+		expected = fmt.Sprintf("%s local 1 %d\n", rid, localPID)
+		localPID = second.cmd.Process.Pid
+	}
 	for i := int32(1); i <= want.Attempt; i++ {
-		expected += fmt.Sprintf("%s local %d %d\n", rid, i, first.cmd.Process.Pid)
+		expected += fmt.Sprintf("%s local %d %d\n", rid, i, localPID)
 	}
 	expected += fmt.Sprintf("%s %s 1 %d\n", rid, action, second.cmd.Process.Pid)
 	actual, err := os.ReadFile(filepath.Join(dir, id+".calls"))
