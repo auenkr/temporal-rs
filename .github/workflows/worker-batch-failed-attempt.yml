@@ -40,6 +40,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-workflow -- --check
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/{targets,tests}.rs
           cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
           grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
@@ -53,6 +54,7 @@ jobs:
           - test --locked -p temporal-workflow
           - test --locked -p temporal-worker --lib
           - clippy --locked -p temporal-workflow --all-targets -- -D warnings
+          - clippy --locked -p temporal-worker --lib -- -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -166,7 +168,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [refetch, loss, losscrash]
+        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late, refetch, loss, losscrash]
         worker: [go, rust]
     services:
       postgres:
