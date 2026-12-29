@@ -1,7 +1,5 @@
 name: Temporal SDK open cursor with Rust History
 on:
-  push:
-    branches: [wip/dec29-sdk-rust-history-cursor]
   workflow_dispatch:
 permissions:
   contents: read
