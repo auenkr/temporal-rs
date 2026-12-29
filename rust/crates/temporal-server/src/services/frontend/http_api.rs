@@ -344,6 +344,88 @@ fn query_integer_bounds() {
     }
 }
 
+// grpc-gateway normalizes complete field paths before filtering path variables.
+// Unknown fields and invalid descents keep their original spelling.
+fn normalized_query_key(mut message: MessageDescriptor, key: &str) -> Option<String> {
+    let mut parts = key.split('.').peekable();
+    let mut normalized = String::new();
+    while let Some(part) = parts.next() {
+        let field = message
+            .get_field_by_name(part)
+            .or_else(|| message.get_field_by_json_name(part))?;
+        normalized.push_str(field.name());
+        if parts.peek().is_some() {
+            let Kind::Message(child) = field.kind() else {
+                return None;
+            };
+            if field.is_list() || field.is_map() {
+                return None;
+            }
+            normalized.push('.');
+            message = child;
+        }
+    }
+    Some(normalized)
+}
+
+fn bind_query(body: &mut Json, binding: &Binding, text: &str) -> Result<(), Status> {
+    let descriptor = binding.method.input();
+    let mut query = std::collections::BTreeMap::new();
+    for (key, raw) in form_urlencoded::parse(text.as_bytes()) {
+        query.entry(key).or_insert_with(Vec::new).push(raw);
+    }
+    for (key, values) in query {
+        // The pinned gateway prepends a bracketed value to this key's values.
+        let bracket = key
+            .strip_suffix(']')
+            .filter(|s| !s.contains('\n'))
+            .and_then(|s| s.rsplit_once('['));
+        let (key, first) = match bracket {
+            Some((name, value)) => (name, Some(value)),
+            None => (key.as_ref(), None),
+        };
+        let normalized = normalized_query_key(descriptor.clone(), key);
+        let key = normalized.as_deref().unwrap_or(key);
+        if binding.parts.iter().any(|part| {
+            let Some(path) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) else {
+                return false;
+            };
+            key == path || key.strip_prefix(path).is_some_and(|s| s.starts_with('.'))
+        }) {
+            continue;
+        }
+        let raw: Vec<_> = first
+            .into_iter()
+            .chain(values.iter().map(|v| v.as_ref()))
+            .collect();
+        parameter(body, descriptor.clone(), key, &raw, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn query_nested_repeated_values_keep_order() {
+    let (_, routes) = bindings().unwrap();
+    let mut count = 0;
+    for route in routes {
+        if route.method.name() != "DescribeTaskQueue" {
+            continue;
+        }
+        let mut body = json!({});
+        let text = concat!(
+            "taskQueue.name=x&taskQueue.name=y&taskQueue.kind=1&",
+            "versions.buildIds=b&versions.buildIds=a&versions.buildIds=b&",
+            "taskQueueTypes=2&taskQueueTypes=1"
+        );
+        bind_query(&mut body, &route, text).unwrap();
+        assert_eq!(body["taskQueue"], json!({"kind": 1}));
+        assert_eq!(body["versions"]["buildIds"], json!(["b", "a", "b"]));
+        assert_eq!(body["taskQueueTypes"], json!([2, 1]));
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
 fn parameter(
     body: &mut Json,
     descriptor: MessageDescriptor,
@@ -368,8 +450,13 @@ fn parameter(
         .entry(field.json_name())
         .or_insert_with(|| old.unwrap_or(Json::Null));
     if let Some(rest) = rest {
-        let Kind::Message(nested) = field.kind() else {
-            return Err(Status::invalid_argument("invalid nested field"));
+        let nested = match field.kind() {
+            Kind::Message(m) if !field.is_list() && !field.is_map() => m,
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid path: {key:?} is not a message"
+                )));
+            }
         };
         if entry.is_null() {
             *entry = json!({});
@@ -477,14 +564,7 @@ async fn invoke(
         serde_json::from_slice(bytes).map_err(|e| Status::invalid_argument(e.to_string()))?
     };
     if method == Method::GET || method == Method::DELETE {
-        let mut query = std::collections::BTreeMap::new();
-        for (key, raw) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
-            query.entry(key).or_insert_with(Vec::new).push(raw);
-        }
-        for (key, values) in query {
-            let raw: Vec<&str> = values.iter().map(|value| value.as_ref()).collect();
-            parameter(&mut body, descriptor.clone(), &key, &raw, true)?;
-        }
+        bind_query(&mut body, binding, uri.query().unwrap_or_default())?;
     }
     for (part, actual) in binding.parts.iter().zip(path) {
         if let Some(key) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
