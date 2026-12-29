@@ -1,7 +1,5 @@
 name: Admin multi-host deep health comparison
 on:
-  push:
-    branches: [wip/dec29-acb703-admin-health]
   workflow_dispatch:
 permissions:
   contents: read
