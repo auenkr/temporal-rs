@@ -16,7 +16,8 @@ import (
 func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 	dir := os.Getenv("RUNNER_TEMP")
 	db := os.Getenv("DBNAME")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "nexus_inbound" ||
+	scenario := os.Getenv("EVALS_SCENARIO")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (scenario != "nexus_inbound" && scenario != "nexus_tls_successor") ||
 		os.Getenv("SQL_HOST") != "127.0.0.1" || !filepath.IsAbs(dir) ||
 		(db != "temporal_baseline" && db != "temporal_rust_history") {
 		return "", fmt.Errorf("requires disposable Actions Nexus databases")
@@ -30,7 +31,7 @@ func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 		return "", err
 	}
 	previous := c.cfg.Env
-	c.cfg.Env = append(append([]string{}, previous...), "TEMPORAL_TLS_FRONTEND_CERT="+dir+"/trusted.pem", "TEMPORAL_TLS_FRONTEND_KEY="+dir+"/trusted.key")
+	c.cfg.Env = append(append([]string{}, previous...), "TEMPORAL_TLS_FRONTEND_CERT="+dir+"/frontend.pem", "TEMPORAL_TLS_FRONTEND_KEY="+dir+"/frontend.key")
 	err = c.launch("frontend")
 	c.cfg.Env = previous
 	if err != nil {

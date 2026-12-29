@@ -155,7 +155,7 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		return fmt.Errorf("owner changed during callbacks")
 	}
 	if native {
-		fmt.Printf("Native HTTPS %s->%s frontend=%s trusted=15 wrongIP=blocked unknownCA=blocked grpc=verified\n", from, to, os.Getenv("FRONTEND_IMPL"))
+		fmt.Printf("Native HTTPS %s->%s frontend=%s trusted=%d wrongIP=blocked unknownCA=blocked grpc=verified\n", from, to, os.Getenv("FRONTEND_IMPL"), 5*len(cases))
 		if err := env.Cluster.SwapQuotaFrontend(ctx, os.Getenv("FRONTEND_IMPL")); err != nil {
 			return err
 		}
