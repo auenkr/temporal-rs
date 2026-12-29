@@ -20,7 +20,7 @@ pub trait RefreshExecutions: Send + Sync {
 }
 
 #[async_trait]
-trait Lookup: Send + Sync {
+pub(super) trait Lookup: Send + Sync {
     async fn lookup(&self, id: &str) -> Result<Arc<Namespace>, ServiceError>;
 }
 

@@ -6,7 +6,9 @@ use temporal_proto::temporal::api::common::v1::{Memo, RetryPolicy};
 use temporal_workflow::{ActivityOptions, Duration, Error, Registry, value};
 
 mod completion;
+mod execution;
 pub use completion::{Provider, RefreshExecutions};
+pub use execution::ExecutionRefresher;
 
 pub const WORKFLOW: &str = "temporal-sys-restore-namespace";
 pub const REFRESH: &str = "RefreshExecutions";
