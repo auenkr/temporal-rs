@@ -402,9 +402,10 @@ func outliveFrontend(t *testing.T, impl string) {
 	// The first heartbeat comes after 15 seconds. The server waits 60 seconds for one.
 	f := startBatchFixture(t, "outage", impl, 1, "BATCH_HEARTBEAT_TIMEOUT=60s")
 	worker, pid := f.identity(t)
-	f.wait(t, "third page", func() bool { return len(f.lists(t)) >= 3 })
-	// The next page is two seconds away. An attempt fails if it cannot fetch one.
-	time.Sleep(300 * time.Millisecond)
+	// An attempt fails if it cannot fetch a page. That can still happen after the Frontend is back,
+	// because the client of the Go Worker backs off, so all pages are fetched before the crash. The
+	// last targets then wait for the Frontend.
+	f.wait(t, "last page", func() bool { return len(f.lists(t)) == (batchTargets+1)/2 })
 	if err := f.c.CrashService("frontend"); err != nil {
 		t.Fatal(err)
 	}
