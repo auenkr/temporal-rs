@@ -1,9 +1,6 @@
 name: Guarded Worker scanner registration
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-scanner-partial]
-    paths: [.github/workflows/scanner-registration.yml]
 permissions:
   contents: read
 jobs:
@@ -52,7 +49,6 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs}
           cargo build -p temporal-server --locked --features worker-batch
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
           cargo build -p temporal-worker --locked --features sdk --example scanner
           cargo test --locked -p temporal-worker --lib global::
           cargo test --locked -p temporal-server --features worker-batch --lib scanner_target::
@@ -63,7 +59,6 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Check pinned Go scanner worker identity with a membership address
-        if: github.event_name == 'workflow_dispatch'
         working-directory: go
         shell: bash
         run: |
@@ -115,7 +110,6 @@ jobs:
             "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -c -o "$RUNNER_TEMP/scanner.test" ./cmd/evals
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
           cd cmd/evals
           for SCENARIO in history-disabled history-cross history-host; do
             export SCENARIO
@@ -125,7 +119,6 @@ jobs:
           test "$(grep -c 'verified cross workflow=' "$RUNNER_TEMP/history-cross.log")" = 2
           test "$(grep -c 'verified cross workflow=.*owner=temporal-system@127.0.0.1:7239' "$RUNNER_TEMP/history-host.log")" = 2
       - name: Check two live scanner Workers and owner shutdown
-        if: github.event_name == 'workflow_dispatch'
         working-directory: evals
         shell: bash
         run: |
@@ -143,7 +136,6 @@ jobs:
             test "$(grep -c 'unchanged cron ' "$log")" = 2
           done
       - name: Recover a blocked SQL scan on the surviving Worker
-        if: github.event_name == 'workflow_dispatch'
         working-directory: evals
         shell: bash
         run: |
