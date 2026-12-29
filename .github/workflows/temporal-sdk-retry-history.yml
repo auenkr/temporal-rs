@@ -1,8 +1,6 @@
 name: SDK retry progress across History replacement
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-6d9c48-retry-live]
 permissions:
   contents: read
 jobs:
