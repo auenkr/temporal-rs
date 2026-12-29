@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go, rust]
+        history: [go]
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     services:
@@ -30,6 +30,7 @@ jobs:
       LIST_PAUSED_PREACK: '1'
       LIST_PAUSED_CHECKPOINT: '1'
       LIST_PAUSED_SECOND_CRASH: '1'
+      LIST_PAUSED_ONE_SHARD: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -82,7 +83,7 @@ jobs:
           failed=0
           target=rust
           if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
-          # Only the two incomplete cases from 52513774744.
+          # Remaining Go to Rust case with Rust Frontend.
           for frontend in "$target"; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"

@@ -25,6 +25,7 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	servercommon "go.temporal.io/server/common"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -158,7 +159,15 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 		require.NoError(t, err)
 	}
 	for range 3 {
-		req := pausedListRequest(ns, uuid.NewString(), &tq.TaskQueue{Name: "unpolled-" + uuid.NewString()})
+		id := uuid.NewString()
+		if os.Getenv("LIST_PAUSED_ONE_SHARD") == "1" && len(seeds) > 0 {
+			// Share the first schedule's checkpoint without changing shard configuration.
+			shard := servercommon.WorkflowIDToHistoryShard(nsID, seeds[0].req.ScheduleId, 4)
+			for servercommon.WorkflowIDToHistoryShard(nsID, id, 4) != shard {
+				id = uuid.NewString()
+			}
+		}
+		req := pausedListRequest(ns, id, &tq.TaskQueue{Name: "unpolled-" + uuid.NewString()})
 		r, err := api.CreateSchedule(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, []byte{1, 0, 0, 0, 0, 0, 0, 0}, r.ConflictToken)
@@ -368,6 +377,9 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 			require.Equal(t, nsID, task.NamespaceId)
 			require.Equal(t, id, task.WorkflowId)
 			require.Equal(t, key, task.TaskId)
+			if os.Getenv("LIST_PAUSED_ONE_SHARD") == "1" {
+				require.Equal(t, servercommon.WorkflowIDToHistoryShard(nsID, id, 4), shard)
+			}
 			info := task.GetChasmTaskInfo()
 			require.Equal(t, farm.Fingerprint32([]byte("scheduler.scheduler")), info.GetArchetypeId())
 			require.Equal(t, farm.Fingerprint32([]byte("core.visTask")), info.GetTypeId())
