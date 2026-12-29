@@ -245,6 +245,11 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 	if err := errors.Join(timeErrors...); err != nil {
 		return err
 	}
+	if os.Getenv("GATEWAY_HISTORY_SWAP") == "true" {
+		if err := gatewayHistorySwap(ctx, services, impl); err != nil {
+			return err
+		}
+	}
 	if err := start("frontend-gateway", true); err != nil {
 		return err
 	}
